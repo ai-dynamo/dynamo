@@ -146,6 +146,11 @@ impl RouterPluginBuilder {
                 "request_classifier is configured but not installed; supply a resolved RouterPlugins bundle"
             );
         }
+        if config.conditional_disagg_enabled && self.plugins.request_classifier().is_some() {
+            anyhow::bail!(
+                "conditional_disagg_enabled cannot be combined with a request_classifier"
+            );
+        }
         Ok(())
     }
 

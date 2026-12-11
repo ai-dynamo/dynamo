@@ -206,11 +206,9 @@ Successful consumption adds no cleanup wait.
    admission and pinned to it), and `dispatch_kv_plan` sends the request with the bypass
    annotation. Otherwise the request takes the remote prefill path.
 
-A prefill binding that owns the request classifier suppresses the bypass, unless the decode
-router has a classifier of its own: a bypassed request would skip classification and the
-dispatch gate. `PrefillRouter` warns once per activation when conditional disaggregation is
-enabled but suppressed. A retry that carries a parked classifier lifecycle is not bypassed
-either, on any binding: `PrefillRouter` resumes the lifecycle on the remote prefill path.
+Conditional disaggregation cannot be combined with a `request_classifier`: startup config
+validation rejects that pairing because a bypass would skip prefill-side classification and
+gating.
 
 A bypassed request is not queued. It skips the prefill hop, whose queue admits disaggregated
 requests, and the decode set's queue is a pass-through; only the policy's decode busy

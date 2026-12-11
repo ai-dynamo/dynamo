@@ -953,13 +953,6 @@ impl PrefillRouter {
         state.take_request_lifecycle()
     }
 
-    /// Whether a classified attempt of `request` parked a lifecycle for this router.
-    pub(super) fn has_parked_lifecycle(&self, request: &PreprocessedRequest) -> bool {
-        request.migration_state.as_ref().is_some_and(|state| {
-            self.classifier_runtime.get().is_some() && state.has_request_lifecycle()
-        })
-    }
-
     /// Sends `request` to decode with no prefill hop: there is no prefill target.
     ///
     /// Nothing classifies the request here. A retry of a request that an earlier attempt

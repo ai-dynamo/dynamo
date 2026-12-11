@@ -1203,97 +1203,6 @@ async fn decode_stream_that_ends_in_failure_aborts_prefill_classifier_lifecycle(
     }
 }
 
-/// Conditional disaggregation that bypasses every request: nothing is cached, so the
-/// net-new ratio is 1.0, under the threshold.
-fn always_bypass() -> KvRouterConfig {
-    KvRouterConfig {
-        conditional_disagg_enabled: true,
-        conditional_disagg_eff_isl_ratio_threshold: 2.0,
-        ..Default::default()
-    }
-}
-
-#[tokio::test]
-async fn conditional_bypass_is_suppressed_only_by_a_classifier_the_prefill_binding_owns() {
-    // The prefill binding owns the classifier: a bypass would skip it, so the request takes
-    // the remote prefill path and is classified.
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
-    let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![50])]);
-    let fixture = DisaggFixture::with_wiring(
-        "test-prefill-cls-bypass-suppressed",
-        RouterMode::KV,
-        PrefillWiring {
-            classifier: Some(Box::new(RecordingClassifier {
-                events: tx,
-                backend_priority: None,
-                reject_with: None,
-            })),
-            router_config: Some(always_bypass()),
-            ..Default::default()
-        },
-        prefill_dispatch.clone(),
-        decode_dispatch.clone(),
-    )
-    .await;
-    assert!(fixture.prefill_router.conditional_disagg_enabled());
-    let stream = fixture
-        .run("req-owned", test_request(vec![1, 2, 3]))
-        .await
-        .unwrap();
-    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
-    assert_eq!(prefill_dispatch.calls(), 1);
-    assert_eq!(decode_dispatch.calls(), 1);
-    assert_eq!(
-        next_event(&mut rx).await,
-        ObservedEvent::Classify {
-            request_id: "req-owned".to_string()
-        }
-    );
-
-    // The classifier is configured but not installed on the prefill binding, so no hop
-    // classifies: the bypass stays available.
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let factory: dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory =
-        Arc::new(move |_context| {
-            Box::new(RecordingClassifier {
-                events: tx.clone(),
-                backend_priority: None,
-                reject_with: None,
-            })
-        });
-    let plugins = crate::plugins::RouterPluginBuilder::new(
-        dynamo_kv_router::plugins::host::RouterPlugins::default().with_request_classifier(factory),
-    );
-    assert!(plugins.has_request_classifier());
-    let prefill_dispatch = ScriptedDispatch::new(vec![]);
-    let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![51])]);
-    let fixture = DisaggFixture::with_wiring(
-        "test-prefill-cls-bypass-allowed",
-        RouterMode::KV,
-        PrefillWiring {
-            plugins: Some(plugins),
-            router_config: Some(always_bypass()),
-            ..Default::default()
-        },
-        prefill_dispatch.clone(),
-        decode_dispatch.clone(),
-    )
-    .await;
-    let stream = fixture
-        .run("req-unowned", test_request(vec![1, 2, 3]))
-        .await
-        .unwrap();
-    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
-    assert_eq!(
-        prefill_dispatch.calls(),
-        0,
-        "the request must bypass prefill"
-    );
-    assert_eq!(decode_dispatch.calls(), 1);
-    assert!(rx.try_recv().is_err(), "no hop classified the request");
-}
-
 #[tokio::test]
 async fn binding_without_the_classifier_starts_no_lifecycle() {
     // An earlier KV binding built the shared runtime; the current binding has no classifier,
@@ -1410,12 +1319,6 @@ async fn retry_on_a_binding_without_the_classifier_keeps_the_classified_attempts
     // A prefill target that is not KV-routed replaced the one that classified the request.
     for (namespace, router_config, prefill_fails) in [
         ("test-prefill-cls-retry-unowned", None, false),
-        // With conditional disaggregation on, the retry must also not be bypassed to decode.
-        (
-            "test-prefill-cls-retry-unowned-bypass",
-            Some(always_bypass()),
-            false,
-        ),
         ("test-prefill-cls-retry-unowned-fails", None, true),
     ] {
         let (tx, mut rx) = mpsc::unbounded_channel();

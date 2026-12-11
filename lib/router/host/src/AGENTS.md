@@ -88,9 +88,9 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   stream: it emits `Sent(prefill_worker)` and drives `Responding` / `Completed` / `Aborted`
   from the stream decode returns. Decode starts no lifecycle there. A prefill binding without
   the classifier starts none. `PrefillRouter` resumes a lifecycle that a classified attempt
-  parked on every later attempt, a pass-through included, and does not bypass such a retry to
-  decode, so decode never resumes it. Only a binding with the classifier reports its worker
-  to the lifecycle.
+  parked on every later attempt, a pass-through included, so decode never resumes it. Only a
+  binding with the classifier reports its worker to the lifecycle. Conditional disaggregation
+  and a configured `request_classifier` are rejected together at startup validation.
 - What the bindings of one `PrefillRouter` share, as the classifier runtime, is scoped to the
   router's cancellation token.
 - Never drop a decode leg that carries staged KV before it reaches its worker, except when its

@@ -774,17 +774,6 @@ impl PrefillRouter {
                         .handoff_needs_prefill
                         .store(binding.encoder_result_requires_prefill, Ordering::Release);
                     if router_ref.conditional_disagg_policy.is_enabled()
-                        && router_ref.classifier_suppresses_bypass(Some(&binding))
-                    {
-                        tracing::warn!(
-                            model_name = %router_ref.model_name,
-                            namespace = %router_ref.namespace,
-                            %endpoint_id,
-                            "Conditional disaggregation is enabled but suppressed: the prefill \
-                             router owns the request classifier, and a bypass to decode would \
-                             skip classification and the dispatch gate"
-                        );
-                    } else if router_ref.conditional_disagg_policy.is_enabled()
                         && router_ref.queueing_configured
                         && router_ref
                             .conditional_disagg_decode_busy_threshold

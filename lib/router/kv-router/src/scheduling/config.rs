@@ -860,8 +860,18 @@ fn validate_kv_router_config(config: &KvRouterConfig) -> Result<(), String> {
             "conditional_disagg decode-busy guard enabled: bypass is disabled when the selected decode worker's projected decode load exceeds this fraction of KV capacity"
         );
     }
-    if let Err(error) = config.loaded_policy_config() {
-        return Err(format!("router_policy_config: {error}"));
+    match config.loaded_policy_config() {
+        Err(error) => return Err(format!("router_policy_config: {error}")),
+        Ok(Some(policy_config))
+            if config.conditional_disagg_enabled
+                && policy_config.request_classifier().is_some() =>
+        {
+            return Err(
+                "conditional_disagg_enabled cannot be combined with a request_classifier in router_policy_config"
+                    .to_string(),
+            );
+        }
+        Ok(_) => {}
     }
     Ok(())
 }
@@ -2674,5 +2684,27 @@ policy_classes:
         let profile = disabled.policy_profile(None).unwrap();
         assert_eq!(profile.resolve_class_index(Some("interactive")), Ok(0));
         assert_eq!(profile.resolve_class_index(Some("batch")), Ok(1));
+    }
+
+    #[test]
+    fn conditional_disagg_rejects_request_classifier() {
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            r#"
+request_classifier:
+  type: thunderagent
+"#,
+        )
+        .unwrap();
+
+        let config = KvRouterConfig {
+            conditional_disagg_enabled: true,
+            router_policy_config: Some(policy_file.path().display().to_string()),
+            ..Default::default()
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("conditional_disagg_enabled"));
+        assert!(err.contains("request_classifier"));
     }
 }

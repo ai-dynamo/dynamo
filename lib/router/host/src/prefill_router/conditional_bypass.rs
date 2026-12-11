@@ -34,20 +34,6 @@ impl PrefillRouter {
                 if Arc::ptr_eq(&current, expected))
         })
     }
-
-    /// Whether `binding` rules out the conditional bypass: its prefill hop classifies the
-    /// request and the decode router could not.
-    pub(super) fn classifier_suppresses_bypass(
-        &self,
-        binding: Option<&super::PrefillBinding>,
-    ) -> bool {
-        binding.is_some_and(|binding| binding.owns_request_classifier)
-            && !self
-                .decode_routing_host
-                .get()
-                .and_then(|host| host.kv_router_if_enabled())
-                .is_some_and(|kv| kv.has_request_classifier())
-    }
 }
 
 fn decode_gate_allows_bypass(
@@ -96,27 +82,6 @@ impl PrefillRouter {
         // Conditional disagg chooses a cache-hot decode worker, so it only
         // applies to a KV-routed decode set.
         if !self.decode_router_mode.is_kv_routing() {
-            return Ok(None);
-        }
-
-        // A bypass sends the request straight to decode. When the prefill hop owns the
-        // request classifier and decode has none, that would skip classification and the
-        // dispatch gate.
-        if self.classifier_suppresses_bypass(self.binding.load().as_deref()) {
-            tracing::debug!(
-                request_id,
-                "Skipping conditional disagg because the prefill router owns the request classifier"
-            );
-            return Ok(None);
-        }
-
-        // A retry of a request the prefill hop classified carries that attempt's lifecycle.
-        // This router resumes it on the prefill path; a bypass would hand it to decode.
-        if self.has_parked_lifecycle(request) {
-            tracing::debug!(
-                request_id,
-                "Skipping conditional disagg because the request resumes a classifier lifecycle"
-            );
             return Ok(None);
         }
 
