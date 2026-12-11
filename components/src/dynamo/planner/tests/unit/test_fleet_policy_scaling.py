@@ -26,6 +26,7 @@ from dynamo.planner.core.agent_scaling import (
     decision_endpoint_origin,
     feasible_fleets,
 )
+from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.outcome_feedback import resident_workers
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -36,6 +37,7 @@ from dynamo.planner.core.types import (
     WorkerCounts,
 )
 from dynamo.planner.offline.replay_adapter import ReplayPlannerAdapter
+from dynamo.planner.offline.replay_signals import ReplaySignalFeeder
 from dynamo.planner.plugins.builtins import policy_engines
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
@@ -55,7 +57,15 @@ pytestmark = [
 
 MODEL = "decision-model"
 ENDPOINT = "http://localhost"
-AGENT = {"enabled": True, "base_url": ENDPOINT, "model": MODEL}
+# The tests here feed the policies replay telemetry; the frontend series
+# are covered at the end of the file.
+AGENT = {
+    "enabled": True,
+    "feedback": "telemetry",
+    "base_url": ENDPOINT,
+    "model": MODEL,
+}
+MPC = {"enabled": True, "feedback": "telemetry"}
 PERF_MODEL = {"model": "Qwen/Qwen3-0.6B", "system": "h200_sxm", "backend": "vllm"}
 
 
@@ -389,7 +399,7 @@ async def test_the_mpc_policy_plans_with_the_deployments_limits(stub_perf_model)
     planner = config(
         ais_perf_model=PERF_MODEL,
         min_endpoint=2,
-        mpc_scaling={"enabled": True, "max_replicas": 6, "cold_start_seconds": 10.0},
+        mpc_scaling={**MPC, "max_replicas": 6, "cold_start_seconds": 10.0},
     )
     engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
 
@@ -409,7 +419,7 @@ async def test_the_mpc_policy_plans_with_the_deployments_limits(stub_perf_model)
 async def test_the_mpc_policy_adds_workers_for_a_load_one_worker_cannot_serve(
     stub_perf_model,
 ):
-    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling={"enabled": True})
+    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling=MPC)
     engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
     callback, _ = engine.completion_feedback_request()
     tick = engine.initial_tick(0.0)
@@ -423,9 +433,7 @@ async def test_the_mpc_policy_adds_workers_for_a_load_one_worker_cannot_serve(
 
 
 async def test_the_mpc_policy_runs_a_disaggregated_fleet(stub_perf_model):
-    planner = config(
-        mode="disagg", ais_perf_model=PERF_MODEL, mpc_scaling={"enabled": True}
-    )
+    planner = config(mode="disagg", ais_perf_model=PERF_MODEL, mpc_scaling=MPC)
     engine = OrchestratorEngineAdapter(
         planner, capabilities(disagg=True), clock=VirtualClock()
     )
@@ -446,7 +454,7 @@ def test_a_rank_that_has_not_reported_again_keeps_its_frame(stub_perf_model):
     # The MPC counts a decode pass once, at the first decision that sees its
     # frame. The pipeline carries frames encoded, so the plugin must hand the
     # policy the same object for the same frame.
-    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling={"enabled": True})
+    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling=MPC)
     plugin = policy_engines.BuiltinMpcPropose(planner, capabilities(), VirtualClock())
 
     def frames(counter):
@@ -646,3 +654,130 @@ def test_the_decision_endpoint_must_be_a_plain_origin_with_a_protected_key(
 def test_a_key_may_go_to_https_or_to_loopback():
     assert decision_endpoint_origin("https://host/", "DECISION_KEY") == "https://host"
     assert decision_endpoint_origin("http://127.0.0.1:8000", "DECISION_KEY")
+
+
+# ---- feedback from the frontend's series ----------------------------------- #
+
+FRONTEND_AGENT = {"enabled": True, "base_url": ENDPOINT, "model": MODEL}
+
+
+def frontend_series(until_s, *, ttft_s=0.05, itl_s=0.01):
+    """The frontend's series of a deployment that serves ten requests in
+    every 5 s scrape, well within the objectives."""
+    series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
+    for end_s in range(5, until_s + 1, 5):
+        series.observe("ttft", end_s, ttft_s, 10)
+        series.add_mean("ttft", end_s, 10, 10 * ttft_s)
+        series.add_mean("osl", end_s, 10, 10 * 100)
+        series.add_itl(end_s, end_s, itl_s, 10 * 99)
+    return series
+
+
+def test_a_policy_reads_the_frontend_series_unless_told_otherwise(agent_client):
+    planner = config(agent_scaling=FRONTEND_AGENT)
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+
+    assert planner.agent_scaling.feedback == "frontend"
+    assert planner.reads_frontend_series()
+    # Replay telemetry is not handed to the policy itself.
+    assert engine.completion_feedback_request() is None
+    with ReplayPlannerAdapter(planner, engine, capabilities()) as replay:
+        _, interval_ms = replay.telemetry_request()
+    # It emulates the frontend's series instead, at their own sampling.
+    assert interval_ms == planner.burst_scaling.signals.replay_telemetry_interval_ms
+
+
+def test_frontend_feedback_needs_the_scrape_interval_it_was_derived_at():
+    with pytest.raises(ValidationError, match="scrape_interval_seconds must be 5"):
+        config(
+            agent_scaling=FRONTEND_AGENT,
+            burst_scaling={"signals": {"scrape_interval_seconds": 10}},
+        )
+
+
+async def frontend_ticks(engine, series, steps, *, feed_until=None):
+    """Tick ``engine`` at its scale interval over ``series``; the series stop
+    being fed at ``feed_until``."""
+    engine.attach_live_signals(series)
+    decisions, diagnostics = {}, []
+    tick = engine.initial_tick(0.0)
+    for _ in range(steps):
+        at = tick.at_s
+        series.advance(at, fed_until_s=None if feed_until is None else feed_until)
+        effects = await engine.tick(tick, tick_input(at))
+        if effects.scale_to is not None:
+            decisions[at] = effects.scale_to.num_decode
+        diagnostics.append(effects.diagnostics)
+        tick = effects.next_tick
+    await engine.shutdown()
+    return decisions, diagnostics
+
+
+async def test_the_agent_policy_decides_on_the_frontend_series(agent_client):
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=FRONTEND_AGENT), capabilities(), clock=VirtualClock()
+    )
+
+    decisions, _ = await frontend_ticks(engine, frontend_series(60), 2)
+
+    # The first tick has no readable scrape that began after the planner
+    # started; the second one decides.
+    assert decisions == {30.0: 2}
+    outcomes = agent_client[0]["state"]["current"]["outcomes"]
+    assert outcomes["good_rate"] == 1.0
+    assert outcomes["mean_ttft_ms"] == pytest.approx(50.0)
+    assert outcomes["mean_itl_ms"] == pytest.approx(10.0)
+    # Ten requests every 5 s on one 8-GPU worker.
+    assert outcomes["goodput_per_gpu"] == pytest.approx(10 / 40.0)
+
+
+async def test_the_mpc_policy_decides_on_the_frontend_series(stub_perf_model):
+    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling={"enabled": True})
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+
+    _, diagnostics = await frontend_ticks(engine, frontend_series(60), 6)
+
+    assert all(tick.short_circuit_reason == "" for tick in diagnostics)
+    controller = engine._builtins["mpc_propose"]._policy()
+    assert controller._observed_outcomes["completed_requests"] == 40
+    assert controller._observed_outcomes["good_rate"] == 1.0
+
+
+async def test_a_policy_holds_the_fleet_while_the_series_are_stale(agent_client):
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=FRONTEND_AGENT), capabilities(), clock=VirtualClock()
+    )
+
+    # Prometheus returns nothing after 30 s.
+    decisions, diagnostics = await frontend_ticks(
+        engine, frontend_series(30), 4, feed_until=30
+    )
+
+    assert decisions == {30.0: 2}
+    assert "stale" in diagnostics[-1].short_circuit_reason
+    assert len(agent_client) == 1
+
+
+def test_replay_enters_a_requests_latencies_when_it_completes_for_a_policy():
+    planner = config(agent_scaling=FRONTEND_AGENT)
+    feeder = ReplaySignalFeeder.create(planner)
+    # A request of 1,000 tokens at 10 ms per token that completed at 50 s got
+    # its first token at 40 s. A policy reads the scrape of its completion.
+    feeder.telemetry_callback(
+        {
+            "interval_start_ms": 49_900,
+            "sampled_at_ms": 50_000,
+            "traffic": {"avg_osl": 1000.0, "avg_isl": 100.0},
+            "completion_feedback": {
+                "latency_samples": [[200.0, 10.0]],
+                "latency_population": 1,
+            },
+        }
+    )
+    feeder.observe_tick({"now_ms": 55_000})
+    feeder.observe_tick({"now_ms": 60_000})
+
+    completion, earlier = feeder.signals.scrape_bin(9), feeder.signals.scrape_bin(7)
+    assert sum(completion.ttft_buckets) == 1 and sum(earlier.ttft_buckets) == 0
+    assert completion.ttft_sum_s == pytest.approx(0.2)
+    assert sum(completion.itl_buckets) == pytest.approx(999)

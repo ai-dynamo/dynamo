@@ -234,9 +234,10 @@ Requirements and limits:
 ## MPC and Agent Scaling (Experimental)
 
 > [!WARNING]
-> **Experimental.** Both policies run in planner-in-the-loop replay, where the simulator reports
-> the outcome of every completed request. A live Planner does not yet supply that feedback: with
-> one of them enabled it logs a warning and proposes no fleet.
+> **Experimental.** Both policies were developed in planner-in-the-loop replay. On a live Planner
+> they read the frontend's Prometheus series; that path is covered by unit tests and by replay
+> with emulated series only. Run with [`advisory: true`](../../../../reference/components/planner-configuration.mdx#advisory-mode)
+> first.
 
 The throughput and load loops size each pool on its own. `mpc_scaling` and `agent_scaling` each
 replace both loops with one policy that chooses the prefill and decode replicas together, toward
@@ -285,11 +286,21 @@ Requirements and limits:
 - `optimization_target: sla` and `mode` `agg` or `disagg`. A config that enables one policy has
   the load and throughput loops off, and cannot enable the other policy, `retune`, or
   `burst_scaling`.
-- Both learn from the completion feedback of the replay telemetry, sampled every 5 seconds: the
-  counts of completed and SLO-satisfying requests, the GPU-seconds, and a sample of TTFT and ITL
-  pairs. Neither substitutes a guess for a missing measurement. The feedback is scored against
-  the SLA of the replay, so set it to the Planner's `ttft_ms` and `itl_ms` (`sla_ttft_ms` and
-  `sla_itl_ms`, or `evaluation.sla`).
+- Both learn from the outcomes of completed requests, and neither substitutes a guess for a
+  missing measurement: without feedback a policy proposes no fleet.
+- `feedback: frontend`, the default, reads the outcomes from the frontend's Prometheus series,
+  one 5-second scrape at a time: the completed requests and the TTFT and ITL histograms. A live
+  Planner reads them from Prometheus, and replay emulates them. The share of requests within an
+  objective is read from the histogram bucket that holds it, so its resolution is the bucket
+  width of the frontend (`DYN_METRICS_TTFT_*`, `DYN_METRICS_ITL_*`); the ITL share counts token
+  gaps, not requests. Prometheus must scrape the frontend every 5 seconds
+  (`burst_scaling.signals.scrape_interval_seconds`). While it returns nothing newer than 10
+  seconds, the policy holds the fleet.
+- `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay
+  only. It is scored against the SLA of the replay, so set that to the Planner's `ttft_ms` and
+  `itl_ms` (`sla_ttft_ms` and `sla_itl_ms`, or `evaluation.sla`).
+- On 24 short traces of the Autoscaling Gym, `mpc_scaling` on the emulated frontend series
+  reached 97% of the goodput per GPU it reaches on telemetry feedback (77% on the worst trace).
 - The sections are fixed at startup.
 
 | Next | Guide |

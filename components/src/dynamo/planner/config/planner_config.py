@@ -2063,6 +2063,15 @@ class MpcScalingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
+    feedback: Literal["frontend", "telemetry"] = Field(
+        default="frontend",
+        description=(
+            "Where the outcomes of completed requests come from. 'frontend': "
+            "the frontend's Prometheus series, which a live planner reads and "
+            "replay emulates. 'telemetry': the per-request completion feedback "
+            "of replay telemetry; replay only."
+        ),
+    )
     adjustment_interval_seconds: int = Field(
         default=5,
         gt=0,
@@ -2130,6 +2139,15 @@ class AgentScalingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
+    feedback: Literal["frontend", "telemetry"] = Field(
+        default="frontend",
+        description=(
+            "Where the outcomes of completed requests come from. 'frontend': "
+            "the frontend's Prometheus series, which a live planner reads and "
+            "replay emulates. 'telemetry': the per-request completion feedback "
+            "of replay telemetry; replay only."
+        ),
+    )
     base_url: Optional[str] = Field(
         default=None,
         description="Origin of the decision endpoint, e.g. http://127.0.0.1:8000.",
@@ -3188,6 +3206,14 @@ class PlannerConfig(BaseModel):
                     )
             if policy == "agent_scaling" and self.max_gpu_budget <= 0:
                 raise ValueError("agent_scaling requires max_gpu_budget")
+            if (
+                getattr(self, policy).feedback == "frontend"
+                and self.burst_scaling.signals.scrape_interval_seconds != 5.0
+            ):
+                raise ValueError(
+                    f"{policy} reads one feedback sample per scrape of 5 s; "
+                    "burst_scaling.signals.scrape_interval_seconds must be 5"
+                )
             floors = (
                 [self.effective_decode_min_endpoint]
                 if self.mode == "agg"
@@ -3826,6 +3852,14 @@ class PlannerConfig(BaseModel):
         if self.agent_scaling.enabled:
             return "agent_scaling"
         return None
+
+    def reads_frontend_series(self) -> bool:
+        """Whether something reads the frontend's Prometheus series: a
+        ``burst_scaling`` option, or a whole-fleet policy for its feedback."""
+        policy = self.fleet_policy()
+        return self.burst_scaling.enabled or (
+            policy is not None and getattr(self, policy).feedback == "frontend"
+        )
 
     def scaling_enabled(self) -> bool:
         return (

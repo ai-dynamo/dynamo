@@ -10,12 +10,14 @@ the workers' capabilities, hands it each tick's observations, and returns its
 fleet as SET targets. Minimum endpoints, the GPU budget and every later stage
 of the pipeline apply to those targets as to any other proposal.
 
-Both policies learn from the outcomes of completed requests
-(``completion_feedback`` of a telemetry sample, see
-``core/outcome_feedback.py``). Replay delivers the samples through
-``on_completion_feedback``; a planner that never receives one decides nothing
-and says so. A decision that fails rejects the tick: the fleet is held and the
-tick records why.
+Both policies learn from the outcomes of completed requests, as
+completion-feedback samples (``core/outcome_feedback.py``). With
+``feedback: frontend`` the samples are built from the frontend's Prometheus
+series (``core/frontend_feedback.py``), which a live planner reads and replay
+emulates. With ``feedback: telemetry`` replay delivers its own per-request
+samples through ``on_completion_feedback``. A planner that has received no
+sample decides nothing and says so. A decision that fails rejects the tick:
+the fleet is held and the tick records why.
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ from dynamo.planner.config.planner_config import (
     ais_perf_model_role_config,
 )
 from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
+from dynamo.planner.core.frontend_feedback import FrontendFeedback
+from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.mpc_scaling import AISCapacityModel, MPCAutoscaler
 from dynamo.planner.core.outcome_feedback import COMPLETION_FEEDBACK_INTERVAL_S
 from dynamo.planner.core.types import (
@@ -89,6 +93,7 @@ class _PolicyEnginePropose:
 
     plugin_id = ""
     reason = ""
+    setting = ""
 
     def __init__(
         self,
@@ -102,6 +107,9 @@ class _PolicyEnginePropose:
         self._engine: Any = None
         self._feedback_seen = False
         self._warned = False
+        # The frontend's series and what turns them into feedback samples.
+        self._series: Optional[LiveSignals] = None
+        self._frontend_feedback: Optional[FrontendFeedback] = None
         # The frame last decoded for each rank, with its payload: a rank that
         # has not reported again keeps the same object, which is how the
         # policies tell a frame they have counted from a new one.
@@ -136,6 +144,33 @@ class _PolicyEnginePropose:
             "min_decode": max(1, config.effective_decode_min_endpoint),
             "min_prefill": max(1, config.effective_prefill_min_endpoint),
         }
+
+    @property
+    def reads_telemetry(self) -> bool:
+        """Whether the policy takes its feedback from replay telemetry."""
+        return getattr(self._config, self.setting).feedback == "telemetry"
+
+    def attach_frontend_series(self, series: Optional[LiveSignals]) -> None:
+        """Take the frontend series the host feeds; None detaches them."""
+        self._series = series
+
+    def _read_frontend_series(self, tick_input: TickInput) -> None:
+        """Hand the policy the scrapes that became readable since the last tick."""
+        if self._series is None:
+            return
+        if self._frontend_feedback is None:
+            limits = self._limits()
+            self._frontend_feedback = FrontendFeedback(
+                ttft_ms=self._config.ttft_ms,
+                itl_ms=self._config.itl_ms,
+                prefill_gpus=limits["prefill_gpus"],
+                decode_gpus=limits["decode_gpus"],
+            )
+        self._frontend_feedback.observe_fleet(
+            tick_input.now_s, tick_input.worker_counts
+        )
+        for sample in self._frontend_feedback.samples(self._series, tick_input.now_s):
+            self.on_completion_feedback(sample)
 
     @property
     def completion_feedback_interval_s(self) -> float:
@@ -213,21 +248,25 @@ class _PolicyEnginePropose:
         )
 
     async def Propose(self, req: ProposeStageRequest) -> ProposeStageResponse:
-        if not self._feedback_seen:
-            # Neither policy substitutes a guess for a missing measurement.
-            if not self._warned:
-                log.warning(
-                    "%s has received no completion feedback; it proposes no "
-                    "fleet until telemetry with completion_feedback arrives",
-                    self.plugin_id,
-                )
-                self._warned = True
-            return ProposeStageResponse(accept=AcceptResult())
         now_s = self._clock.now()
         try:
-            effects = await self._policy().tick(
-                ScheduledTick(at_s=now_s), self._tick_input(req, now_s)
-            )
+            tick_input = self._tick_input(req, now_s)
+            if not self.reads_telemetry:
+                self._read_frontend_series(tick_input)
+            if not self._feedback_seen:
+                # Neither policy substitutes a guess for a missing measurement.
+                if not self._warned:
+                    log.warning(
+                        "%s has received no completion feedback yet; it "
+                        "proposes no fleet until the %s deliver it",
+                        self.plugin_id,
+                        "replay telemetry"
+                        if self.reads_telemetry
+                        else "frontend's Prometheus series",
+                    )
+                    self._warned = True
+                return ProposeStageResponse(accept=AcceptResult())
+            effects = await self._policy().tick(ScheduledTick(at_s=now_s), tick_input)
         except Exception as exc:
             # A decision that failed holds the fleet for this tick, and says
             # so: a reject is recorded with the tick, where an exception would
@@ -256,6 +295,7 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
 
     plugin_id = "builtin_mpc_propose"
     reason = "mpc_scale"
+    setting = "mpc_scaling"
 
     def _build(self) -> MPCAutoscaler:
         config, settings = self._config, self._config.mpc_scaling
@@ -326,6 +366,7 @@ class BuiltinAgentPropose(_PolicyEnginePropose):
 
     plugin_id = "builtin_agent_propose"
     reason = "agent_scale"
+    setting = "agent_scaling"
 
     def _build(self) -> AgentAutoscaler:
         config, settings = self._config, self._config.agent_scaling

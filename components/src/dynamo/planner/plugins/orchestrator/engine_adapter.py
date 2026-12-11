@@ -535,6 +535,9 @@ class OrchestratorEngineAdapter:
         (``core/live_signals.py``) for the ``burst_scaling`` options; None
         detaches them."""
         self._scaling_state.live_signals = signals
+        policy = self._policy_builtin()
+        if policy is not None:
+            policy.attach_frontend_series(signals)
 
     def _builtin_registrations(self) -> dict[str, dict[str, Any]]:
         """``register_internal`` arguments (without the instance) of every
@@ -618,7 +621,7 @@ class OrchestratorEngineAdapter:
         for a sample that carries ``completion_feedback``, sampling interval
         in seconds), or None without such a policy."""
         policy = self._policy_builtin()
-        if policy is None:
+        if policy is None or not policy.reads_telemetry:
             return None
         return policy.on_completion_feedback, policy.completion_feedback_interval_s
 

@@ -55,7 +55,9 @@ OSL = f"{_FRONTEND}_{_NAMES.OUTPUT_SEQUENCE_TOKENS}"
 SERIES = (
     STARTED,
     f"{TTFT}_bucket",
+    f"{TTFT}_sum",
     f"{TTFT}_count",
+    f"{ITL}_bucket",
     f"{ITL}_sum",
     f"{ITL}_count",
     f"{ISL}_bucket",
@@ -255,8 +257,9 @@ class PrometheusSignalFeeder:
         def plain(name: str, j: int) -> float:
             return increments.get(name, {}).get("", {}).get(j, 0.0)
 
+        histograms = (("ttft", TTFT), ("isl", ISL), ("itl", ITL))
         edges: dict[str, list[tuple[float, str]]] = {}
-        for metric, base in (("ttft", TTFT), ("isl", ISL)):
+        for metric, base in histograms:
             les = chosen.get(f"{base}_bucket")
             if les is None:
                 continue
@@ -277,7 +280,10 @@ class PrometheusSignalFeeder:
             signals.add_mean(
                 "osl", end_s, plain(f"{OSL}_count", j), plain(f"{OSL}_sum", j)
             )
-            for metric, base in (("ttft", TTFT), ("isl", ISL)):
+            signals.add_mean(
+                "ttft", end_s, plain(f"{TTFT}_count", j), plain(f"{TTFT}_sum", j)
+            )
+            for metric, base in histograms:
                 if metric not in edges:
                     continue
                 by_le = increments.get(f"{base}_bucket", {})

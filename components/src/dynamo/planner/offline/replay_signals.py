@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Replay feeder of ``LiveSignals``: emulates the frontend's Prometheus
-series for the ``burst_scaling`` options from what the simulator reports.
+series for the ``burst_scaling`` options, and for the feedback of the
+whole-fleet policies, from what the simulator reports.
 
 Two simulator sources, both delivered in the replay loop:
 
@@ -50,8 +51,9 @@ class ReplaySignalFeeder:
 
     @classmethod
     def create(cls, planner_config: PlannerConfig) -> Optional[ReplaySignalFeeder]:
-        """None unless a ``burst_scaling`` option reads the frontend series."""
-        if not planner_config.burst_scaling.enabled:
+        """None unless a ``burst_scaling`` option or the feedback of a
+        whole-fleet policy reads the frontend series."""
+        if not planner_config.reads_frontend_series():
             return None
         return cls(planner_config)
 
@@ -63,6 +65,11 @@ class ReplaySignalFeeder:
             lag_scrapes=cfg.lag_scrapes,
         )
         self._last_tick_s = 0.0
+        # A whole-fleet policy reads every scrape once, as it becomes
+        # readable: an observation back-dated into a scrape it has read would
+        # be lost to it. For such a policy a request's observations are
+        # entered when the request completes.
+        self._at_completion = planner_config.fleet_policy() is not None
         # (interval_start_s, sampled_at_s, [(ttft_ms, itl_ms | None)],
         #  completions, mean osl, mean isl) since the last scaling tick.
         self._inbox: list[tuple[float, float, list, int, float, float]] = []
@@ -152,13 +159,16 @@ class ReplaySignalFeeder:
         spread over the decode."""
         gaps = max(osl - 1.0, 0.0) if itl_ms is not None else 0.0
         first_token_s = completed_s
-        if itl_ms is not None:
+        if itl_ms is not None and not self._at_completion:
             first_token_s = max(completed_s - gaps * itl_ms / 1000.0, 0.0)
         if isl > 0 and weight > 0:
             self.signals.observe("isl", first_token_s, isl, weight)
             self.signals.add_mean("isl", first_token_s, weight, isl * weight)
         if ttft_ms is not None and weight > 0:
             self.signals.observe("ttft", first_token_s, ttft_ms / 1000.0, weight)
+            self.signals.add_mean(
+                "ttft", first_token_s, weight, ttft_ms / 1000.0 * weight
+            )
         if itl_ms is not None and weight > 0 and gaps > 0:
             self.signals.add_itl(
                 first_token_s, completed_s, itl_ms / 1000.0, gaps * weight
