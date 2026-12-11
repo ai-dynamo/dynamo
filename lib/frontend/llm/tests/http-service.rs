@@ -3730,6 +3730,7 @@ async fn test_pooling_family_validation_errors_are_metered() {
 // =============================================================================
 
 use dynamo_discovery::types::openai::images::OpenAIImagesStreamingEngine;
+use dynamo_discovery::types::openai::videos::OpenAIVideosStreamingEngine;
 use dynamo_frontend_protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
 use dynamo_frontend_protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
 
@@ -3933,30 +3934,37 @@ impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosRespo
     }
 }
 
-/// The frontend owns the `seconds`, `nvext.fps`, and
-/// `nvext.num_inference_steps` lower bounds. A value below 1 returns a 400
-/// that states the rule. The engine does not see the request.
-#[tokio::test]
-async fn test_videos_non_positive_counts_return_400() {
+async fn start_videos_service(
+    engine: OpenAIVideosStreamingEngine,
+) -> (
+    u16,
+    Arc<Metrics>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
         .enable_model_endpoint(EndpointType::Videos, true)
         .unwrap();
     let card = ModelDeploymentCard::with_name_only("video-model");
-    service
-        .state_clone()
+    let state = service.state_clone();
+    state
         .manager()
-        .add_videos_model(
-            "video-model",
-            card.mdcsum(),
-            Arc::new(UncalledVideosEngine {}),
-        )
+        .add_videos_model("video-model", card.mdcsum(), engine)
         .unwrap();
     let token = CancellationToken::new();
     let task = service.spawn_with_listener(token.clone(), listener).await;
     wait_for_service_ready(port).await;
+    (port, state.metrics_clone(), token, task)
+}
 
+/// The frontend owns the `seconds`, `nvext.fps`, and
+/// `nvext.num_inference_steps` lower bounds. A value below 1 returns a 400
+/// that states the rule. The engine does not see the request.
+#[tokio::test]
+async fn test_videos_non_positive_counts_return_400() {
+    let (port, _, token, task) = start_videos_service(Arc::new(UncalledVideosEngine {})).await;
     for (body, rule) in [
         (
             serde_json::json!({"model": "video-model", "prompt": "cat", "seconds": 0}),
@@ -3998,6 +4006,107 @@ async fn test_videos_non_positive_counts_return_400() {
 
     token.cancel();
     task.await.unwrap().unwrap();
+}
+
+struct ErrorVideosEngine;
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
+    for ErrorVideosEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateVideoRequest>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        use dynamo_error::{BackendError, MaybeError};
+
+        let (request, context) = request.transfer(());
+        let error = if request.output_format.as_deref() == Some("avi") {
+            DynamoError::builder()
+                .error_type(DynamoErrorType::Backend(BackendError::InvalidArgument))
+                .public_message("output_format must be 'mp4'")
+                .build()
+        } else {
+            DynamoError::builder()
+                .error_type(DynamoErrorType::Backend(BackendError::Unknown))
+                .message("private video encoder diagnostic")
+                .build()
+        };
+        let responses = futures::stream::iter([Annotated::from_err(error)]);
+        Ok(ResponseStream::new(Box::pin(responses), context.context()))
+    }
+}
+
+#[tokio::test]
+async fn test_video_worker_errors_preserve_http_status_and_sse_failure() {
+    let (port, metrics, token, task) = start_videos_service(Arc::new(ErrorVideosEngine)).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://localhost:{port}/v1/videos/sync");
+    let body = serde_json::json!({"model": "video-model", "prompt": "cat"});
+
+    let response = client.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let error: serde_json::Value = response.json().await.unwrap();
+    assert!(
+        !error
+            .to_string()
+            .contains("private video encoder diagnostic")
+    );
+
+    let mut invalid = body.clone();
+    invalid["output_format"] = serde_json::json!("avi");
+    let response = client.post(&url).json(&invalid).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("output_format must be 'mp4'")
+    );
+
+    let mut streaming = body;
+    streaming["stream"] = serde_json::json!(true);
+    let response = client.post(&url).json(&streaming).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let text = response.text().await.unwrap();
+    let events: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    assert_eq!(events.len(), 2, "{text}");
+    let error: serde_json::Value = serde_json::from_str(events[0]).unwrap();
+    assert_eq!(error["error"]["code"], 500, "{text}");
+    assert!(!text.contains("private video encoder diagnostic"));
+    assert_eq!(events[1], "[DONE]");
+
+    for (request_type, error_type) in [
+        (RequestType::Unary, ErrorType::Internal),
+        (RequestType::Unary, ErrorType::Validation),
+        (RequestType::Stream, ErrorType::Internal),
+    ] {
+        wait_for_counter(
+            &metrics,
+            "video-model",
+            &Endpoint::Videos,
+            &request_type,
+            &Status::Error,
+            &error_type,
+            1,
+        )
+        .await;
+    }
+
+    token.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
