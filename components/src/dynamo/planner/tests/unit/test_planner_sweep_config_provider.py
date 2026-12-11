@@ -24,6 +24,7 @@ from aisim.sweeper.replay import BackendDeploymentSpec
 import dynamo.planner.simulation.provider as planner_provider_module
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.simulation import create_provider
+from dynamo.planner.simulation.config import PlannerRetuneConfig
 from dynamo.planner.simulation.load_predictor import LoadPredictorResult
 
 pytestmark = [
@@ -889,7 +890,7 @@ def test_policy_pruning_diagnostics_remain_visible(monkeypatch) -> None:
     )
 
     assert len(messages) == 1
-    assert "dropped 1 throughput-scaling policy" in messages[0]
+    assert "dropped 1 throughput-scaling or whole-fleet policy" in messages[0]
 
 
 def test_public_policy_and_min_workers_are_independent_dimensions() -> None:
@@ -1117,3 +1118,180 @@ def test_explicit_subset_rejects_incompatible_policy_and_preserves_inactive_null
         == PlannerConfig.model_fields["throughput_adjustment_interval_seconds"].default
     )
     assert spec.config["load_scaling_down_sensitivity"] == 90
+
+
+_SLA = {"ttft_ms": 2000.0, "itl_ms": 30.0}
+_MPC = {"mpc_scaling": {"enabled": True, "max_replicas": 4}}
+_AGENT = {
+    "agent_scaling": {
+        "enabled": True,
+        "base_url": "http://127.0.0.1:8000",
+        "model": "decision-model",
+    }
+}
+
+
+def _goodput_context() -> RecommendationAdapterContext:
+    sweep = _sweep_context(target="goodput", sla=_SLA)
+    return RecommendationAdapterContext(
+        engine={},
+        traffic={},
+        evaluation={"sla": _SLA},
+        optimization={"target": "goodput"},
+        sweep=sweep,
+    )
+
+
+@pytest.mark.parametrize("entry", [_MPC, _AGENT], ids=["mpc", "agent"])
+def test_prediction_runs_a_fleet_policy_in_place_of_both_loops(entry) -> None:
+    ((policy, block),) = entry.items()
+    other = {**_MPC, **_AGENT}.keys() - {policy}
+    spec = create_provider().compile_prediction(
+        {"policy": "enabled", "target": "sla", **entry}, _prediction_context(_SLA)
+    )
+
+    planner_config = spec.runtime_hooks[0].config["planner_config"]
+    assert planner_config[policy] == block
+    assert planner_config["enable_load_scaling"] is False
+    assert planner_config["enable_throughput_scaling"] is False
+    assert not other & planner_config.keys()
+    # The replay runner adds the perf model of the engines it replays.
+    assert "ais_perf_model" not in planner_config
+    assert spec.config[policy] == block
+    # The emitted section replays the same Planner.
+    again = create_provider().compile_prediction(spec.config, _prediction_context(_SLA))
+    assert again == spec
+
+
+@pytest.mark.parametrize(
+    ("section", "sla", "message"),
+    [
+        ({"policy": "disabled", **_MPC}, _SLA, "requires planner.policy: enabled"),
+        ({"policy": "enabled", **_MPC}, _SLA, "optimization_target='sla'"),
+        (
+            {"policy": "enabled", "target": "sla", **_AGENT},
+            {"e2e_ms": 5000.0},
+            "planner.agent_scaling requires evaluation.sla.ttft_ms",
+        ),
+        (
+            {
+                "policy": "enabled",
+                "target": "sla",
+                "enable_load_scaling": True,
+                **_MPC,
+            },
+            _SLA,
+            "enable_load_scaling must be false",
+        ),
+        (
+            {"policy": "enabled", "target": "sla", **_MPC, **_AGENT},
+            _SLA,
+            "cannot both be enabled",
+        ),
+    ],
+    ids=["disabled", "target", "sla", "loop", "both"],
+)
+def test_prediction_rejects_a_fleet_policy_it_cannot_run(section, sla, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        create_provider().compile_prediction(section, _prediction_context(sla))
+
+
+def test_recommendation_sweeps_fleet_policies_as_scaling_policy_choices() -> None:
+    adapter = create_provider()
+    plan = adapter.compile_recommendation(
+        {
+            "policy": "enabled",
+            "scaling_policy": {"preset": ["load_180_5", _MPC, _AGENT]},
+        },
+        _goodput_context(),
+    )
+    choices = plan.fragment.choices_by_branch["agg"]
+    assert choices["scaling_policy"] == ["load_180_5", _MPC, _AGENT]
+    assert plan.potential_runtime_hooks
+
+    for entry in (_MPC, _AGENT):
+        ((policy, block),) = entry.items()
+        selection = {name: values[0] for name, values in choices.items()}
+        spec = adapter.materialize_candidate(
+            plan, {**selection, "scaling_policy": entry}, _candidate_context()
+        )
+        # A candidate with both loops off is not a fixed fleet.
+        assert spec.config["policy"] == "enabled"
+        assert spec.config[policy] == block
+        planner_config = spec.runtime_hooks[0].config["planner_config"]
+        assert planner_config[policy] == block
+        assert planner_config["enable_load_scaling"] is False
+        assert planner_config["enable_throughput_scaling"] is False
+        assert planner_config["optimization_target"] == "sla"
+        assert (
+            PlannerConfig.model_validate(
+                planner_config,
+                context={planner_provider_module.AIS_PERF_MODEL_FROM_ENGINE: True},
+            ).fleet_policy()
+            == policy
+        )
+        predicted = adapter.compile_prediction(spec.config, _prediction_context(_SLA))
+        assert predicted.runtime_hooks == spec.runtime_hooks
+
+
+def test_recommendation_with_only_fleet_policies_searches_no_loop_knobs() -> None:
+    plan = create_provider().compile_recommendation(
+        {"policy": "enabled", "scaling_policy": {"preset": [_MPC, _AGENT]}},
+        _goodput_context(),
+    )
+    assert plan.fragment.choices_by_branch["agg"] == {
+        "policy": ["enabled"],
+        "scaling_policy": [_MPC, _AGENT],
+    }
+
+
+@pytest.mark.parametrize(
+    ("section", "target", "message"),
+    [
+        (
+            {"scaling_policy": {"preset": [_MPC]}},
+            "throughput",
+            "incompatible with the selected optimization target",
+        ),
+        (
+            {"scaling_policy": {"preset": [{"mpc_scaling": {"enabled": False}}]}},
+            "goodput",
+            "with enabled: true",
+        ),
+        (
+            {"scaling_policy": {"preset": [{**_MPC, **_AGENT}]}},
+            "goodput",
+            "names one of mpc_scaling and agent_scaling",
+        ),
+        (
+            {"scaling_policy": {"preset": [{"agent_scaling": {"enabled": True}}]}},
+            "goodput",
+            "requires base_url and model",
+        ),
+        (
+            {"scaling_policy": {"preset": [{"mpc_scaling": {"horizon": 3}}]}},
+            "goodput",
+            "horizon",
+        ),
+        (_MPC, "goodput", "under planner.scaling_policy.preset"),
+    ],
+    ids=["target", "off", "two", "endpoint", "unknown-key", "top-level"],
+)
+def test_recommendation_rejects_a_fleet_policy_it_cannot_sweep(
+    section, target, message
+) -> None:
+    sweep = _sweep_context(target=target, sla=_SLA)
+    context = RecommendationAdapterContext(
+        engine={},
+        traffic={},
+        evaluation={"sla": _SLA},
+        optimization={"target": target},
+        sweep=sweep,
+    )
+    with pytest.raises(ValueError, match=message):
+        create_provider().compile_recommendation(section, context)
+
+
+def test_retune_does_not_search_a_fleet_policy() -> None:
+    with pytest.raises(ValueError, match="retune tunes the load and throughput loops"):
+        PlannerRetuneConfig.model_validate({"scaling_policy": {"preset": [_MPC]}})

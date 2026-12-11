@@ -1551,6 +1551,121 @@ def test_use_engine_marker_without_engine_perf_model_error(
     assert native_calls == []
 
 
+def _replay_with_planner_hook(deployment, planner_config) -> ReplaySpec:
+    hook = RuntimeHookSpec(
+        provider="dynamo.planner",
+        kind="scaling_policy",
+        api_version=1,
+        config={"planner_config": planner_config},
+    )
+    return ReplaySpec(
+        backend_deployment=deployment,
+        workload={"trace_path": "tiny.jsonl", "trace_format": "dynamo"},
+        goal={"target": "throughput"},
+        adapters={"dynamo.planner": AdapterReplaySpec(runtime_hooks=(hook,))},
+    )
+
+
+@pytest.fixture
+def planner_calls(monkeypatch):
+    """The ``planner_config`` of each replay the runner starts; the replay
+    reports a Planner that ran ``builtin_mpc_propose``."""
+    calls: list[dict] = []
+
+    def record(traffic, **kwargs):
+        calls.append(kwargs["planner_config"])
+        return ReplayReport(
+            summary={"output_throughput_tok_s": 1.0},
+            per_request=None,
+            coverage={},
+            planner=PlannerReplayDetails(
+                total_ticks=3,
+                metadata={"builtin_plugin_ids": ["builtin_mpc_propose"]},
+            ),
+        )
+
+    monkeypatch.setattr(simulation, "run_traffic_replay", record)
+    return calls
+
+
+# The engines whose perf models mpc_scaling predicts with, in each mode.
+_PLANNED_ENGINES = pytest.mark.parametrize(
+    ("deployment", "roles"),
+    [
+        (_agg_deployment(), ("aggregated",)),
+        (_disagg_deployment(), ("prefill", "decode")),
+    ],
+    ids=["agg", "disagg"],
+)
+
+
+@_PLANNED_ENGINES
+def test_mpc_scaling_hook_takes_the_perf_model_of_the_replayed_engines(
+    deployment, roles, planner_calls
+) -> None:
+    for role in roles:
+        deployment = _with_ais_perf_model(deployment, role)
+    written = {"mode": deployment.deployment_mode, "mpc_scaling": {"enabled": True}}
+
+    report = (
+        simulation.DynamoReplayRunnerFactory()
+        .create(0)
+        .run(_replay_with_planner_hook(deployment, written))
+    )
+
+    (planner_config,) = planner_calls
+    assert planner_config == {
+        **written,
+        "ais_perf_model": [
+            performance_config(
+                simulation.DynamoReplayRunner._engine_args(deployment, role)
+            )
+            for role in roles
+        ],
+    }
+    assert [entry["worker_type"] for entry in planner_config["ais_perf_model"]] == [
+        *roles
+    ]
+    # A sweep records which built-in plugins scaled each candidate.
+    assert report.metadata["planner_builtin_plugin_ids"] == ["builtin_mpc_propose"]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        {"mode": "agg", "mpc_scaling": {"enabled": True}, "ais_perf_model": IDENTITY},
+        {"mode": "agg", "mpc_scaling": {"enabled": False}},
+        {"mode": "agg", "agent_scaling": {"enabled": True}},
+    ],
+    ids=["own model", "mpc off", "agent"],
+)
+def test_planner_hook_without_mpc_scaling_to_fill_is_passed_as_written(
+    written, planner_calls
+) -> None:
+    deployment = _with_ais_perf_model(_agg_deployment(), "aggregated")
+
+    simulation.DynamoReplayRunnerFactory().create(0).run(
+        _replay_with_planner_hook(deployment, written)
+    )
+
+    assert planner_calls == [written]
+
+
+def test_mpc_scaling_hook_without_engine_perf_model_error(planner_calls) -> None:
+    replay = _replay_with_planner_hook(
+        _agg_deployment(), {"mode": "agg", "mpc_scaling": {"enabled": True}}
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="^mpc_scaling needs an AIS perf model on the aggregated engine; "
+        "it has none$",
+    ):
+        simulation.DynamoReplayRunnerFactory().create(0).run(replay)
+
+    assert planner_calls == []
+
+
 @pytest.mark.parametrize(
     ("hook_config", "error", "message"),
     [

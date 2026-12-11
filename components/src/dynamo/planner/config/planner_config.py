@@ -2247,6 +2247,12 @@ class AgentScalingConfig(BaseModel):
         return self
 
 
+# Validation context key. True when the caller adds the perf model of the
+# replayed engines after validation, as the AISimulate replay runner does for
+# ``mpc_scaling``: ``ais_perf_model`` may then be unset.
+AIS_PERF_MODEL_FROM_ENGINE = "ais_perf_model_from_engine"
+
+
 def _enabled(value: Any) -> bool:
     """Whether a raw ``enabled`` value validates to true."""
     if isinstance(value, str):
@@ -3025,7 +3031,7 @@ class PlannerConfig(BaseModel):
         return updated
 
     @model_validator(mode="after")
-    def _validate_config(self) -> "PlannerConfig":
+    def _validate_config(self, info: ValidationInfo) -> "PlannerConfig":
         if self.mode == "prefill" and self.decode_min_endpoint is not None:
             raise ValueError("decode_min_endpoint is not supported when mode='prefill'")
         if self.mode == "decode" and self.prefill_min_endpoint is not None:
@@ -3234,7 +3240,8 @@ class PlannerConfig(BaseModel):
                     f"multiple of scheduling.scale_interval_seconds={tick:g}"
                 )
             if policy == "mpc_scaling":
-                if self.ais_perf_model is None:
+                from_engine = (info.context or {}).get(AIS_PERF_MODEL_FROM_ENGINE)
+                if self.ais_perf_model is None and not from_engine:
                     raise ValueError("mpc_scaling requires ais_perf_model")
                 if (
                     isinstance(self.ais_perf_model, AISPerfModelSpec)

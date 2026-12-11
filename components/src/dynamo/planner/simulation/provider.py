@@ -39,14 +39,19 @@ from tqdm import tqdm  # type: ignore[import-untyped]
 
 from dynamo.aisimulate.domains import stepped_numeric_values
 from dynamo.planner.config.defaults import SLAPlannerDefaults
-from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.config.planner_config import (
+    AIS_PERF_MODEL_FROM_ENGINE,
+    PlannerConfig,
+)
 
 from .config import (
     PLANNER_PASSTHROUGH,
     PLANNER_PUBLIC_TO_CONFIG,
+    FleetPolicyMapping,
     PlannerRecommendationConfig,
     Policy,
     inner_planner_config,
+    validate_preset_mapping,
 )
 from .load_predictor import (
     LOAD_PREDICTOR_PRESETS,
@@ -55,9 +60,11 @@ from .load_predictor import (
     sweep_load_predictor,
 )
 from .presets import (
+    FLEET_POLICIES,
     FPM_SAMPLING,
     LOAD_SENSITIVITY,
     SCALING_POLICIES,
+    fleet_policy,
     fpm_fields,
     load_sensitivity_fields,
     scaling_fields,
@@ -314,13 +321,20 @@ class ScalingPolicySearch(BaseModel):
 
     @model_validator(mode="after")
     def _validate_preset(self) -> ScalingPolicySearch:
-        _validate_preset_entries(
-            "scaling_policy",
-            self.preset,
-            frozenset(SCALING_POLICIES),
-            _SCALING_KEYS,
-            _SCALING_KEYS,
-        )
+        loops = []
+        for entry in self.preset:
+            if isinstance(entry, dict) and fleet_policy(entry) is not None:
+                validate_preset_mapping(FleetPolicyMapping, "scaling_policy", entry)
+            else:
+                loops.append(entry)
+        if loops or not self.preset:
+            _validate_preset_entries(
+                "scaling_policy",
+                loops,
+                frozenset(SCALING_POLICIES),
+                _SCALING_KEYS,
+                _SCALING_KEYS,
+            )
         return self
 
 
@@ -783,14 +797,30 @@ def _policy_filter(
     dropped: list[str | dict[str, Any]] = []
     for policy in policies:
         fields = scaling_fields(policy)
-        uses_throughput = bool(fields["enable_throughput_scaling"])
-        allowed = not uses_throughput or optimization_target == "sla"
+        # Throughput scaling and the whole-fleet policies scale to the SLA.
+        needs_sla = (
+            bool(fields["enable_throughput_scaling"])
+            or fleet_policy(policy) is not None
+        )
+        allowed = not needs_sla or optimization_target == "sla"
         if optimization_target == "sla" and (
             sla is None or sla.get("ttft_ms") is None or sla.get("itl_ms") is None
         ):
-            allowed = not uses_throughput
+            allowed = not needs_sla
         (kept if allowed else dropped).append(policy)
     return kept, dropped
+
+
+def _scales(entry: str | dict[str, Any]) -> bool:
+    """Whether a scaling-policy entry changes the fleet: it enables a scaling
+    mode or runs a whole-fleet policy."""
+
+    fields = scaling_fields(entry)
+    return bool(
+        fields["enable_throughput_scaling"]
+        or fields["enable_load_scaling"]
+        or fleet_policy(entry) is not None
+    )
 
 
 def _deployment_modes(
@@ -840,7 +870,7 @@ class DynamoPlannerSweepConfigProvider:
         unknown = (
             set(config)
             - PLANNER_PUBLIC_TO_CONFIG.keys()
-            - {"policy", *_PREDICTION_ONLY_FIELDS}
+            - {"policy", *_PREDICTION_ONLY_FIELDS, *FLEET_POLICIES}
         )
         if unknown:
             raise ValueError(f"Extra inputs are not permitted: {sorted(unknown)}")
@@ -859,6 +889,10 @@ class DynamoPlannerSweepConfigProvider:
                     "planner.advisory requires planner.policy: enabled: a "
                     "disabled planner makes no recommendations"
                 )
+            for name in FLEET_POLICIES:
+                block = config.get(name)
+                if isinstance(block, Mapping) and block.get("enabled"):
+                    raise ValueError(f"planner.{name} requires planner.policy: enabled")
             return AdapterReplaySpec(config={"policy": "disabled"})
         raw_sla = context.evaluation.get("sla")
         sla = raw_sla if isinstance(raw_sla, Mapping) else None
@@ -904,6 +938,13 @@ class DynamoPlannerSweepConfigProvider:
                 "advisory candidate never scales, so it is scored on its starting "
                 "replicas. Replay recommendations with aisimulate predict instead"
             )
+        for name in FLEET_POLICIES:
+            if name in config:
+                raise ValueError(
+                    f"planner.{name} is a scaling policy choice in aisimulate "
+                    f"recommend: list {{{name}: {{enabled: true}}}} under "
+                    "planner.scaling_policy.preset"
+                )
         public = PlannerRecommendationConfig.model_validate(config)
         policies = (
             set(public.policy.choices)
@@ -1104,8 +1145,9 @@ class DynamoPlannerSweepConfigProvider:
             if optimization_target != "sla":
                 target = str(_plain(context.goal.get("target", "throughput")))
                 tqdm.write(
-                    f"smart-sweep: dropped {len(dropped)} throughput-scaling "
-                    f"policy option(s) for target={target} (needs SLA): {dropped}"
+                    f"smart-sweep: dropped {len(dropped)} throughput-scaling or "
+                    f"whole-fleet policy option(s) for target={target} (needs SLA): "
+                    f"{dropped}"
                 )
             else:
                 tqdm.write(
@@ -1116,11 +1158,12 @@ class DynamoPlannerSweepConfigProvider:
         if not kept:
             if optimization_target != "sla":
                 raise ValueError(
-                    "every Planner scaling_policy enables throughput scaling, "
-                    "which requires a goodput target"
+                    "every Planner scaling_policy enables throughput scaling or a "
+                    "whole-fleet policy, which require a goodput target"
                 )
             raise ValueError(
-                "Planner throughput scaling requires evaluation.sla.ttft_ms and evaluation.sla.itl_ms"
+                "Planner throughput scaling and whole-fleet policies require "
+                "evaluation.sla.ttft_ms and evaluation.sla.itl_ms"
             )
 
         space.scaling_policy = ScalingPolicySearch(preset=kept)
@@ -1140,10 +1183,7 @@ class DynamoPlannerSweepConfigProvider:
             trace_format=str(trace_format) if trace_format is not None else None,
             show_progress=context.show_progress,
         )
-        scaling_possible = any(
-            fields["enable_throughput_scaling"] or fields["enable_load_scaling"]
-            for fields in (scaling_fields(policy) for policy in kept)
-        )
+        scaling_possible = any(_scales(policy) for policy in kept)
         local_choices: dict[str, list[JSONValue]] = {
             "scaling_policy": _json_choices(kept)
         }
@@ -1216,13 +1256,14 @@ class DynamoPlannerSweepConfigProvider:
                 "Planner scaling_policy selection must be a string or mapping"
             )
         scaling = scaling_fields(scaling_entry)
-        scaling_enabled = bool(
-            scaling["enable_throughput_scaling"] or scaling["enable_load_scaling"]
-        )
+        policy = fleet_policy(scaling_entry)
+        scaling_enabled = _scales(scaling_entry)
         candidate_config: dict[str, JSONValue] = {
             "scaling_policy": deepcopy(scaling_entry),
             **scaling,
         }
+        if policy is not None and isinstance(scaling_entry, dict):
+            candidate_config[policy] = deepcopy(scaling_entry[policy])
         policy_enabled = (
             str(selection.get("policy")) == "enabled"
             if public_schema
@@ -1319,7 +1360,7 @@ def _public_planner_config(
         },
         **{
             name: deepcopy(planner_config[name])
-            for name in _PREDICTION_ONLY_FIELDS
+            for name in (*_PREDICTION_ONLY_FIELDS, *FLEET_POLICIES)
             if planner_config.get(name) is not None
         },
     }
@@ -1401,7 +1442,7 @@ def _planner_config_payload(
             key.endswith("_interval_seconds") and candidate_config[key] is None
         ):
             payload[key] = candidate_config[key]
-    for key in _PREDICTION_ONLY_FIELDS:
+    for key in (*_PREDICTION_ONLY_FIELDS, *FLEET_POLICIES):
         if candidate_config.get(key) is not None:
             payload[key] = candidate_config[key]
     if max_num_gpus is not None:
@@ -1458,7 +1499,10 @@ def _planner_config_payload(
                 SLAPlannerDefaults.metric_pulling_prometheus_request_timeout_seconds
             ),
             "metric_reporting_prometheus_port": 0,
-        }
+        },
+        # The replay runner gives mpc_scaling the perf model of the engines
+        # it replays.
+        context={AIS_PERF_MODEL_FROM_ENGINE: True},
     )
     for interval, enabled in (
         ("throughput_adjustment_interval_seconds", resolved.enable_throughput_scaling),
@@ -1478,6 +1522,14 @@ def _planner_config_payload(
         raise ValueError(
             "Planner throughput scaling requires evaluation.sla.ttft_ms and evaluation.sla.itl_ms"
         )
+    policy = resolved.fleet_policy()
+    if policy is not None and (
+        sla is None or sla.get("ttft_ms") is None or sla.get("itl_ms") is None
+    ):
+        raise ValueError(
+            f"planner.{policy} requires evaluation.sla.ttft_ms and "
+            "evaluation.sla.itl_ms"
+        )
     # Serialize only adapter-owned fields, never environment-derived connection credentials.
     dumped = resolved.model_dump(
         mode="json", include=set(payload) | set(PLANNER_PUBLIC_TO_CONFIG.values())
@@ -1486,6 +1538,12 @@ def _planner_config_payload(
         # Hand the replay host the validated mapping as written, not the dump
         # with every RetuneConfig default filled in.
         dumped[_RETUNE] = deepcopy(payload[_RETUNE])
+    for name in FLEET_POLICIES:
+        if name in payload:
+            # Only the fields the section writes, as validated.
+            dumped[name] = getattr(resolved, name).model_dump(
+                mode="json", exclude_unset=True
+            )
     return dumped
 
 

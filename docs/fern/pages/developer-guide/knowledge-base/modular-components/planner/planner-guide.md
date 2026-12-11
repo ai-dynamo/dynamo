@@ -325,6 +325,7 @@ Requirements and limits:
 | Next | Guide |
 |---|---|
 | Look up every field and default | [`mpc_scaling` and `agent_scaling` reference](../../../../reference/components/planner-configuration.mdx#mpc-and-agent-scaling-experimental) |
+| Replay a policy offline, or compare both in a recommendation | [Replay MPC and Agent Scaling](aisimulate-planner-replay.mdx#replay-mpc-and-agent-scaling-experimental) |
 | The MPC's model and its settings | [Dynamo-MPC guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/mpc.md) |
 | The decision request and the model | [Dynamo-Agent guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/dynamo-agent.md) |
 

@@ -107,7 +107,8 @@ The other accepted keys keep their `PlannerConfig` names: `enable_throughput_sca
 `fpm_sample_bucket_size`, `load_scaling_down_sensitivity`, `load_min_observations`,
 `load_predictor`, `load_predictor_log1p`, `prophet_window_size`, `kalman_q_level`,
 `kalman_q_trend`, `kalman_r`, `kalman_min_points`, `load_predictor_warmup_trace`,
-[`advisory`](#replay-in-advisory-mode), and [`retune`](#simulate-retune-experimental). Any other
+[`advisory`](#replay-in-advisory-mode), [`retune`](#simulate-retune-experimental), and
+[`mpc_scaling` and `agent_scaling`](#replay-mpc-and-agent-scaling-experimental). Any other
 key fails with `Extra inputs are not permitted`. `load_predictor_warmup_trace` names a file, a
 directory of JSONL or JSONL.GZ shards, or a glob; a relative path resolves against the working
 directory.
@@ -547,6 +548,95 @@ default 20-second `observed_latency_window_seconds`, the TTFT of a request that 
 than 25 seconds (500 output tokens at 50 ms) is outside the window by then and never reaches
 `load.observed_latency`; a live Planner reads it one scrape after the first token. On traces with
 long outputs, replay therefore understates what `load.observed_latency` adds.
+
+## Replay MPC and Agent Scaling (Experimental)
+
+<Warning>
+**Experimental.** See [MPC and Agent Scaling](planner-guide.md#mpc-and-agent-scaling-experimental)
+for what the two policies do and what they require.
+</Warning>
+
+Add the `mpc_scaling` or the `agent_scaling` block of the
+[Planner configuration](../../../../reference/components/planner-configuration.mdx#mpc-and-agent-scaling-experimental)
+to the `planner` section, under its `PlannerConfig` name and with its `PlannerConfig` fields. The
+policy takes the place of the load and throughput loops:
+
+```yaml
+planner:
+  policy: enabled
+  target: sla
+  max_num_gpus: 8
+  mpc_scaling:
+    enabled: true
+    cold_start_seconds: 60
+evaluation:
+  sla: {ttft_ms: 2000, itl_ms: 50}
+```
+
+```yaml
+planner:
+  policy: enabled
+  target: sla
+  max_num_gpus: 8
+  agent_scaling:
+    enabled: true
+    base_url: http://127.0.0.1:18080
+    model: PelaAI/KnowLine-31B-Gen1
+evaluation:
+  sla: {ttft_ms: 2000, itl_ms: 50}
+```
+
+- Both policies require `target: sla`, and `evaluation.sla.ttft_ms` and `evaluation.sla.itl_ms`,
+  which become the Planner's `ttft_ms` and `itl_ms`. `enable_load_scaling` and
+  `enable_throughput_scaling` are off; setting either to `true` is rejected.
+- The section has no `ais_perf_model` key. `mpc_scaling` predicts with the performance model of
+  the engines the replay runs: that of `engine.workers.<role>.timing` when it is the default
+  AISimulate model, and otherwise the AISimulate estimates for `engine.model`, `engine.hardware`,
+  and `engine.backend`, as for the [Planner Performance Model](#planner-performance-model). Keep
+  `timing.type: default` so the policy's model and the simulated engines agree.
+- Set `cold_start_seconds` to the `startup_seconds` of the workers the replay adds.
+- `agent_scaling` calls its decision endpoint at every decision of the replay. The endpoint must
+  be reachable from the host that runs `aisimulate`, and the replay waits for each answer.
+- `planner.metadata.builtin_plugin_ids` names the plugin that decided: `builtin_mpc_propose` or
+  `builtin_agent_propose`. Until the first completion feedback arrives the policy holds the
+  fleet, so a replay shorter than a few decision intervals has no scaling events.
+
+In Python, write the same block in `planner_config`, together with `ais_perf_model` for
+`mpc_scaling`.
+
+### Compare the Policies in a Recommendation
+
+`aisimulate recommend` takes each policy as a choice of `scaling_policy`: a mapping with one key,
+`mpc_scaling` or `agent_scaling`, that holds the block with `enabled: true`. Each entry is one
+candidate, replayed with that policy and both loops off, next to the loop presets you list:
+
+```yaml
+planner:
+  policy: enabled
+  scaling_policy:
+    preset:
+      - load_180_5
+      - mpc_scaling: {enabled: true, cold_start_seconds: 60}
+      - agent_scaling:
+          enabled: true
+          base_url: http://127.0.0.1:18080
+          model: PelaAI/KnowLine-31B-Gen1
+evaluation:
+  sla: {ttft_ms: 2000, itl_ms: 50}
+optimization:
+  target: goodput_per_gpu
+```
+
+- The policies are no default choice: a recommendation searches them only when the preset lists
+  them. They need a goodput target and an SLA with `ttft_ms` and `itl_ms`; with another target
+  the entry is rejected.
+- Each MPC candidate predicts with the performance model of its own engine configuration.
+- `recommendation.json` records the plugins that scaled each candidate in
+  `candidates[].provenance.runner_metadata.planner_builtin_plugin_ids`, and each file under
+  `recommendations/` carries the policy block in its `planner` section, so `aisimulate predict`
+  replays it.
+- `mpc_scaling` or `agent_scaling` written directly in the `planner` section of a recommendation
+  config is rejected, and so is such an entry in `retune.planner.scaling_policy`.
 
 ## Simulate Retune (Experimental)
 

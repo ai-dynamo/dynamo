@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -195,6 +195,35 @@ def _ais_session_kwargs(
             perf_config, worker_type=engine_args["engine"]["worker_type"]
         )
     }
+
+
+def engine_perf_model(
+    mode: str,
+    engine_args: Mapping[str, dict[str, Any]],
+    performance_model_metadata: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """The AIS perf model config of each engine of a replay, as the
+    ``PlannerConfig.ais_perf_model`` value ``mpc_scaling`` predicts with.
+
+    ``engine_args`` holds the normalized engine arguments by worker type:
+    ``aggregated`` for ``mode='agg'``, ``prefill`` and ``decode`` for
+    ``'disagg'``. A worker type takes the perf model of its engine's timing
+    model, or else the AIS identity in ``performance_model_metadata``, as the
+    throughput regression bootstrap does.
+    """
+
+    identities = _ais_performance_model_configs(performance_model_metadata, mode)
+    configs = []
+    for worker_type, args in engine_args.items():
+        role = "decode" if worker_type == "decode" else "prefill"
+        session = _ais_session_kwargs(identities.get(role), args)
+        if session is None:
+            raise ValueError(
+                f"mpc_scaling needs an AIS perf model on the {worker_type} engine; "
+                "it has none"
+            )
+        configs.append(session["config"])
+    return configs
 
 
 def prepare_planner_replay(

@@ -27,7 +27,10 @@ from dynamo.planner.config.fleet_bounds import (
     feasible_decodes,
     feasible_fleet_count,
 )
-from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.config.planner_config import (
+    AIS_PERF_MODEL_FROM_ENGINE,
+    PlannerConfig,
+)
 from dynamo.planner.core import agent_scaling, mpc_scaling
 from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
 from dynamo.planner.core.base import NativePlannerBase
@@ -343,6 +346,27 @@ def test_the_pipeline_ticks_at_the_policys_interval(settings, scale_interval):
 def test_mpc_scaling_needs_the_performance_model_of_the_engines():
     with pytest.raises(ValidationError, match="mpc_scaling requires ais_perf_model"):
         config(mpc_scaling={"enabled": True})
+
+
+def test_mpc_scaling_validates_before_a_replay_adds_the_engines_model():
+    written = {
+        "mode": "agg",
+        "optimization_target": "sla",
+        "mpc_scaling": {"enabled": True},
+    }
+
+    planner = PlannerConfig.model_validate(
+        written, context={AIS_PERF_MODEL_FROM_ENGINE: True}
+    )
+
+    assert planner.fleet_policy() == "mpc_scaling"
+    assert planner.ais_perf_model is None
+    # Every other rule of the policy still applies.
+    with pytest.raises(ValidationError, match="optimization_target='sla'"):
+        PlannerConfig.model_validate(
+            {**written, "optimization_target": "throughput"},
+            context={AIS_PERF_MODEL_FROM_ENGINE: True},
+        )
 
 
 # ---- the builtin plugins --------------------------------------------------- #
