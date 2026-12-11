@@ -125,7 +125,7 @@ impl CalibrationTables {
                     "invalid prefill execution boundaries",
                 ));
             }
-            for test_p in std::iter::once(ps[0]).chain(boundaries.iter().map(|b| b + 1)) {
+            for test_p in std::iter::once(ps[0]).chain(boundaries.iter().map(|&b| b + 1)) {
                 self.predict_prefill_ms(test_p, self.prefill.d[0], false)?;
             }
         }
