@@ -887,9 +887,12 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
                 let py_future = tokio::task::spawn_blocking(move || {
                     Python::attach(|py| {
                         let py_instance_id =
-                            Py::new(py, crate::ModelCardInstanceId { inner: instance_id }).map_err(
-                                |e| anyhow::anyhow!("Failed to create Python ModelCardInstanceId: {e}"),
-                            )?;
+                            Py::new(py, crate::ModelCardInstanceId { inner: instance_id })
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "Failed to create Python ModelCardInstanceId: {e}"
+                                    )
+                                })?;
                         // Create Python ModelDeploymentCard wrapper
                         let py_card = ModelDeploymentCard { inner: card };
                         let py_card_obj = Py::new(py, py_card)
@@ -901,16 +904,23 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
                                 routed_envelope,
                             ),
                         )
-                        .map_err(|e| anyhow::anyhow!("Failed to create Python RoutedEngine: {e}"))?;
+                        .map_err(|e| {
+                            anyhow::anyhow!("Failed to create Python RoutedEngine: {e}")
+                        })?;
 
                         // Call Python async function to get a coroutine
                         let coroutine = callback
                             .call1(py, (py_instance_id, py_card_obj, py_routed))
-                            .map_err(|e| anyhow::anyhow!("Failed to call chat_engine_factory: {e}"))?;
+                            .map_err(|e| {
+                                anyhow::anyhow!("Failed to call chat_engine_factory: {e}")
+                            })?;
 
                         // Use the TaskLocals captured at registration time
-                        pyo3_async_runtimes::into_future_with_locals(&locals, coroutine.into_bound(py))
-                            .map_err(|e| anyhow::anyhow!("Failed to convert coroutine to future: {e}"))
+                        pyo3_async_runtimes::into_future_with_locals(
+                            &locals,
+                            coroutine.into_bound(py),
+                        )
+                        .map_err(|e| anyhow::anyhow!("Failed to convert coroutine to future: {e}"))
                     })
                 })
                 .await??;
