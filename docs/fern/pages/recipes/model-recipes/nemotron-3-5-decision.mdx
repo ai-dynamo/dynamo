@@ -383,6 +383,16 @@ prefix caching were disabled.
 </tbody>
 </table>
 
+### Decision Index 0.3 Accuracy
+
+The Decision Index 0.3 public suite was evaluated through Dynamo's
+`/v1/systemone` API on one GB300 GPU. Each run covered all **140,178 cases** across **43 datasets**, with no request errors.
+
+| Precision | Public Score |
+| --- | --- |
+| BF16 | **70.80** |
+| NVFP4 | **70.32** |
+
 ## Notes
 
 - The native worker uses `--endpoint-types none`, disables prefix caching, and
