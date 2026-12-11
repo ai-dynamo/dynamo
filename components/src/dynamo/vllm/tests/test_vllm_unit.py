@@ -937,12 +937,55 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     )
 
     publishers = vllm_main.setup_kv_event_publisher(
-        config, SimpleNamespace(), SimpleNamespace()
+        config, SimpleNamespace(), SimpleNamespace(num_hash_lookahead_tokens=0)
     )
 
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["image_token_id"] == 100
     assert publisher.call_args.kwargs["video_token_id"] == 200
+
+
+@pytest.mark.parametrize(
+    ("vllm_config", "expected"),
+    [
+        # vLLM 0.35 under MTP with three speculative tokens.
+        (SimpleNamespace(num_hash_lookahead_tokens=3), 3),
+        (SimpleNamespace(num_hash_lookahead_tokens=0), 0),
+    ],
+)
+def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, expected):
+    """The publisher drops stores whose lookahead differs from this value, so
+    it must be the lookahead vLLM hashes with."""
+    vllm_main = _load_vllm_main()
+    publisher = Mock()
+    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
+    monkeypatch.setattr(vllm_main, "get_configured_kv_event_block_size", lambda _: 16)
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main.ZmqEventPublisher,
+        "offset_endpoint_port",
+        lambda endpoint, data_parallel_rank: endpoint,
+    )
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=True,
+                endpoint="tcp://*:5557",
+            ),
+        ),
+        enable_local_indexer=True,
+        kv_state_endpoint=None,
+    )
+
+    publishers = vllm_main.setup_kv_event_publisher(
+        config, SimpleNamespace(), vllm_config
+    )
+
+    assert publishers is not None and len(publishers) == 1
+    assert publisher.call_args.kwargs["hash_lookahead_tokens"] == expected
 
 
 def _hybrid_vllm_config() -> SimpleNamespace:
@@ -961,6 +1004,7 @@ def _hybrid_vllm_config() -> SimpleNamespace:
         ),
         speculative_config=None,
         kv_transfer_config=None,
+        num_hash_lookahead_tokens=0,
         additional_config={
             "dynamo_kv_event_block_size": unit,
             "dynamo_kv_cache_groups": [
@@ -3404,6 +3448,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         ),
     )
     vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
+    vllm_config.num_hash_lookahead_tokens = 0
 
     await vllm_main.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,
