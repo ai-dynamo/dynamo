@@ -541,6 +541,8 @@ where
         installed
     }
 
+    /// The installed classifier runtime, for a host's tests.
+    #[cfg(any(test, feature = "testing"))]
     pub fn request_classifier_runtime(&self) -> Option<Arc<RequestClassifierRuntime>> {
         self.request_classifier.get().cloned()
     }
