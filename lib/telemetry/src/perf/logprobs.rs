@@ -957,6 +957,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -996,6 +997,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, token_logprobs)| ChatChoiceStream {
+                token_ids: None,
                 index: i as u32,
                 delta: ChatCompletionStreamResponseDelta {
                     content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -1355,6 +1357,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
