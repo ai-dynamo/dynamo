@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::http::HeaderMap;
 use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
 use dynamo_global_common::PoolKey;
-use dynamo_global_frontend::{Metrics, PoolSnapshot};
+use dynamo_global_frontend::{Metrics, PoolSnapshot, RelayGatedPoolCatalog};
 use dynamo_global_router::{
     InFlightTracker, Pool, PoolSelector, PoolTarget, RoundRobinSelector, RoutingRequest,
     SelectionCorePolicy, SelectionCoreSelector,
@@ -436,7 +436,6 @@ async fn unready_models_are_retried_not_unserved() {
     assert_eq!(response.headers()["retry-after"], "1");
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], 503);
-    // A model that no known pool serves is still not found.
     let ghost = post(
         &global.server.url,
         "v1/chat/completions",
@@ -451,6 +450,41 @@ async fn unready_models_are_retried_not_unserved() {
         .send_replace(Arc::new(PoolSnapshot::new(vec![blue])));
     let response = post(&global.server.url, "v1/chat/completions", &request).await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_new_replica_retries_models_until_its_pools_report() {
+    let pool_frontend = echo_pool_frontend().await;
+    let (discovered, candidates) = watch::channel(Arc::new(PoolSnapshot::new(vec![pool(
+        "blue",
+        MODEL,
+        &pool_frontend.url,
+    )])));
+    let cancel = CancellationToken::new();
+    let catalog = RelayGatedPoolCatalog::new(candidates, cancel.clone());
+    let in_flight = Arc::new(InFlightTracker::new());
+    let metrics = Metrics::new(Some(REGION.to_owned()), in_flight.clone());
+    let app = dynamo_global_frontend::app(
+        catalog.subscribe(),
+        Arc::new(RoundRobinSelector::new()),
+        in_flight,
+        client(),
+        metrics,
+    );
+    let global = serve_app(app, discovered).await;
+    // No Relay has reported the discovered pool to this replica yet, so it
+    // cannot tell an unknown model from one the pool will serve.
+    for model in [MODEL, "ghost"] {
+        let response = post(
+            &global.server.url,
+            "v1/chat/completions",
+            &chat(model, "hi", false),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "1");
+    }
+    cancel.cancel();
 }
 
 async fn listed_models(global: &GlobalFrontend) -> Vec<String> {

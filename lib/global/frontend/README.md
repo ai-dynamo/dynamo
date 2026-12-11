@@ -31,8 +31,11 @@ including `x-dynamo-session-id`, `x-request-id`, and `authorization`. The pool's
 status, headers, and body come back unchanged, streamed or not, including its
 error responses and SSE keep-alives. A request whose model no pool serves gets
 404, and one whose pool cannot be reached gets 503. A model whose pools are
-known but none is ready to take requests, as while a replica that has just
-started waits for their Relays, gets 503 with `Retry-After: 1`. `/v1/models`
+known but none is ready to take requests gets 503 with `Retry-After: 1`. So
+does any model without a routable pool while a pool that needs a Relay view has
+had none for less than 10 s, as when a replica has just started and its Relays
+have not reported yet: until then it cannot tell an unknown model from one that
+pool serves. `/v1/models`
 lists the configured models, `/health` is healthy while some pool has a
 frontend, and `/live` always answers.
 
