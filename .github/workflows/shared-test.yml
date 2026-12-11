@@ -464,6 +464,10 @@ jobs:
           TEST_TYPE: pre_merge_gpu_parallel
           PLATFORM_ARCH: ${{ matrix.platform }}
           DYNAMO_TEST_FRAMEWORK: ${{ inputs.framework }}
+          # TODO: remove this override after the requested thinking-budget retry validation.
+          PYTEST_ADDOPTS: >-
+            ${{ env.PYTEST_ADDOPTS }}
+            ${{ inputs.framework == 'sglang' && contains(github.event.head_commit.message, 'DD_425BWG') && '-s' || '' }}
           ENABLE_COVERAGE: ${{ inputs.enable_coverage }}
           # PARALLEL_MODE=auto + MAX_VRAM_GIB hands off to the VRAM-aware
           # orchestrator (tests/utils/pytest_parallel_gpu.py via tests/conftest.py)
