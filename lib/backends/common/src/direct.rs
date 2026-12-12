@@ -700,6 +700,12 @@ enum ProbeError {
 /// pipeline's requests have a direct dispatch to reach it. An action engine
 /// serves its sessions as one aggregated worker.
 fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<(), DynamoError> {
+    if config.controller_managed {
+        return Err(error(
+            ErrorType::Backend(BackendError::InvalidArgument),
+            "controller-managed serving admission is not supported in direct mode",
+        ));
+    }
     match engine {
         EngineKind::Llm(_) => validate_llm_model_input(config.model_input),
         EngineKind::Action(_) if config.disaggregation_mode != DisaggregationMode::Aggregated => {
@@ -1956,6 +1962,13 @@ mod tests {
             refusal: None,
         }));
         validate_direct_engine(&action, &config).unwrap();
+        let managed = WorkerConfig {
+            controller_managed: true,
+            ..WorkerConfig::default()
+        };
+        let rejected = validate_direct_engine(&action, &managed).unwrap_err();
+        assert!(is_configuration_error(&rejected));
+        assert!(rejected.to_string().contains("controller-managed"));
         let prefill = WorkerConfig {
             disaggregation_mode: DisaggregationMode::Prefill,
             ..WorkerConfig::default()

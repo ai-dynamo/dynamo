@@ -680,8 +680,11 @@ impl Discovery for KVStoreDiscovery {
 
         let key = kv::Key::new(key_path.clone());
 
-        // Delete the entry from the bucket
-        bucket.delete(&key).await?;
+        // A deferred endpoint may never have published a key.
+        match bucket.delete(&key).await {
+            Ok(()) | Err(kv::StoreError::MissingKey(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
 
         Ok(())
     }
