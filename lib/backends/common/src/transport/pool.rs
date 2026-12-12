@@ -414,7 +414,7 @@ mod tests {
             .expect("the engine port must be free after a rejected self-connect");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn startup_deadline_caps_connection_retries() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
