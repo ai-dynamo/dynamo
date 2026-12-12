@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -63,9 +63,10 @@ class _CheckpointLifecycleEngine:
         self.sleeping = False
         self.state = "running"
         self.worker_calls = []
+        self.generation_pauses = 0
 
     async def pause_generation(self):
-        pass
+        self.generation_pauses += 1
 
     async def release_kv_cache_memory(self):
         self.sleeping = True
@@ -98,20 +99,105 @@ class _CheckpointLifecycleEngine:
         pass
 
 
+def _snapshot_config(load_format=None, **engine_args):
+    return SimpleNamespace(
+        engine_args=SimpleNamespace(load_format=load_format, **engine_args)
+    )
+
+
 @pytest.mark.asyncio
-async def test_snapshot_pause_prepares_checkpoint_on_awake_engine(monkeypatch):
-    poll_delay = AsyncMock()
-    monkeypatch.setattr(snapshot.asyncio, "sleep", poll_delay)
+@pytest.mark.parametrize("gms_v1", [False, True])
+async def test_snapshot_pause_prepares_checkpoint_on_awake_engine(monkeypatch, gms_v1):
+    """With vLLM's lifecycle the engine is neither paused nor put to sleep
+    first, also with GMS V1, whose backend releases the weights in the prepare."""
+    monkeypatch.setattr("dynamo.vllm.handlers._CHECKPOINT_STATE_POLL_INTERVAL_SEC", 0)
+    if gms_v1:
+        monkeypatch.setenv("DYN_GMS_USE_V1", "true")
+    else:
+        monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
     engine = _CheckpointLifecycleEngine()
+    engine_client, checkpoint_lifecycle = snapshot._snapshot_engine_client(
+        _snapshot_config(), engine
+    )
+    assert engine_client is engine
     controller = VllmEnginePauseController(
-        snapshot._ReleaseOnlyKvCache(engine), prepare_for_process_checkpoint=True
+        engine_client,
+        prepare_for_process_checkpoint=True,
+        checkpoint_lifecycle=checkpoint_lifecycle,
     )
 
     assert await controller.pause(None) is True
     assert engine.state == "prepared"
-    poll_delay.assert_awaited_once_with(0.05)
+    assert engine.generation_pauses == 0
+    assert engine.worker_calls == []
     assert await controller.resume() is True
     assert engine.state == "running"
+
+
+@pytest.mark.parametrize(
+    "load_format, engine_args, gms_v1, has_lifecycle, expected",
+    [
+        # The legacy GMS worker unmaps its weights in sleep().
+        ("gms", {}, False, True, snapshot._GmsCheckpoint),
+        # A ModelExpress loader withdraws its publication in a sleep hook.
+        ("mx", {}, True, True, snapshot._GmsCheckpoint),
+        ("modelexpress", {}, True, True, snapshot._GmsCheckpoint),
+        # vLLM releases communicator memory in sleep().
+        (None, {"enable_nccl_comm_suspend": True}, True, True, snapshot._GmsCheckpoint),
+        # vLLM 0.33 has no lifecycle.
+        (None, {}, True, False, snapshot._GmsCheckpoint),
+        (None, {}, False, False, snapshot._ReleaseOnlyKvCache),
+    ],
+)
+def test_snapshot_engines_that_still_sleep_before_the_checkpoint(
+    monkeypatch, load_format, engine_args, gms_v1, has_lifecycle, expected
+):
+    monkeypatch.setenv("DYN_GMS_USE_V1", "true" if gms_v1 else "false")
+    engine = _CheckpointLifecycleEngine() if has_lifecycle else SimpleNamespace()
+
+    engine_client, checkpoint_lifecycle = snapshot._snapshot_engine_client(
+        _snapshot_config(load_format, **engine_args), engine
+    )
+
+    assert isinstance(engine_client, expected)
+    assert checkpoint_lifecycle is False
+
+
+@pytest.mark.asyncio
+async def test_snapshot_pause_without_lifecycle_releases_only_the_kv_cache(monkeypatch):
+    """vLLM 0.33's checkpoint_prepare expects a released KV cache."""
+    monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
+    methods = (
+        "pause_generation",
+        "release_kv_cache_memory",
+        "checkpoint_prepare",
+        "checkpoint_restore",
+        "wake_up",
+        "resume_generation",
+    )
+    engine = Mock(
+        spec=methods, **{name: AsyncMock(return_value=None) for name in methods}
+    )
+    engine_client, checkpoint_lifecycle = snapshot._snapshot_engine_client(
+        _snapshot_config(), engine
+    )
+    controller = VllmEnginePauseController(
+        engine_client,
+        prepare_for_process_checkpoint=True,
+        checkpoint_lifecycle=checkpoint_lifecycle,
+    )
+
+    assert await controller.pause(None) is True
+    assert await controller.resume() is True
+
+    assert engine.mock_calls == [
+        call.pause_generation(),
+        call.release_kv_cache_memory(),
+        call.checkpoint_prepare(),
+        call.checkpoint_restore(),
+        call.wake_up(),
+        call.resume_generation(),
+    ]
 
 
 @pytest.mark.asyncio
