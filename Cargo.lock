@@ -188,6 +188,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcstr"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
+
+[[package]]
 name = "arg_enum_proc_macro"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1581,12 +1587,16 @@ dependencies = [
 
 [[package]]
 name = "combine"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
+checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
 dependencies = [
  "bytes",
+ "futures-core",
  "memchr",
+ "pin-project-lite",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2919,13 +2929,17 @@ dependencies = [
  "futures",
  "k8s-openapi",
  "kube",
+ "redis",
  "reqwest 0.12.28",
+ "rustls",
+ "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2944,6 +2958,7 @@ dependencies = [
  "dynamo-global-discovery-client",
  "dynamo-global-router",
  "dynamo-global-router-store-dynamodb",
+ "dynamo-global-router-store-redis",
  "dynamo-global-view-broadcaster",
  "dynamo-global-view-receiver",
  "dynamo-llm",
@@ -3000,6 +3015,22 @@ dependencies = [
  "blake3",
  "dynamo-global-common",
  "dynamo-global-router",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "dynamo-global-router-store-redis"
+version = "1.9.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "dynamo-global-common",
+ "dynamo-global-router",
+ "redis",
+ "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",
@@ -9217,6 +9248,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "redis"
+version = "1.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ece4ecb6aedca8e106b6c9adde031be35d31e0e8573cc90c4370e4709a2e715f"
+dependencies = [
+ "arc-swap",
+ "arcstr",
+ "async-lock",
+ "backon",
+ "bytes",
+ "cfg-if",
+ "combine",
+ "futures-channel",
+ "futures-util",
+ "itoa",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustls",
+ "rustls-native-certs",
+ "ryu",
+ "sha1_smol",
+ "socket2 0.6.4",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "url",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10153,6 +10214,12 @@ dependencies = [
  "cpufeatures 0.2.17",
  "digest 0.10.7",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"

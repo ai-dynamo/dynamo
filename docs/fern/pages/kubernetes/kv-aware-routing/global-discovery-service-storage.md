@@ -2,29 +2,47 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Global Discovery Service Registration Storage
-subtitle: Keep pool registrations in memory or in a shared DynamoDB table
+subtitle: Keep pool registrations in memory, DynamoDB, or Redis
 ---
 
 **Experimental.** The Global Discovery Service keeps the registrations that [Pool Relays](pool-relay.md)
 send with `POST /pools`, with every `--pool-discovery` value. With `registrations`, it lists the
 registered pools. With `karmada` or `mcs`, it joins them with the EndpointSlices that Multi-Cluster
 Services imports. The registration store decides where those registrations live, and each store works
-in every mode. This page explains when to use each store, how to set up DynamoDB, and how to run and
+in every mode. This page explains when to use each store, how to set up a shared store, and how to run and
 verify the service. For every flag and endpoint, see
 [Global Discovery Service Configuration](../../reference/components/global-discovery-service-configuration.md).
 
 ## Choose a store
 
-| | `memory` (default) | `dynamodb` |
-| --- | --- | --- |
-| Replicas | One. Each replica keeps only the registrations it receives. | Any number. Every replica reads the same table. |
-| Restart | State is lost. | State survives. |
-| `complete` in `GET /pools` | `false` until one lease has passed after start. | The same, though a new replica lists every pool at once. |
-| Regions | One. | One, or several through a DynamoDB Global Table. |
-| Extra setup | None. | A table, IAM permissions, and AWS credentials for the pods. |
+| | `memory` (default) | `dynamodb` | `redis` |
+| --- | --- | --- | --- |
+| Replicas | One. Each replica keeps only the registrations it receives. | Any number use the same table. | Any number use the same Redis database and namespace. |
+| Discovery service restart | State is lost. | State survives. | Live leases remain in Redis. |
+| `complete` in `GET /pools` | `false` for one lease after start. | `false` for one lease after start. | `false` for one lease after start. |
+| Regions | One. | One, or several through a DynamoDB Global Table. | Service replicas connect to one Redis primary endpoint. |
+| Extra setup | None. | A table, IAM permissions, and AWS credentials for the Pods. | A Redis 7.4+ primary and its connection URL. |
 
-Use `memory` for a single-replica development or lab deployment. Use `dynamodb` when the service must
-survive restarts without a gap in the pool list, run more than one replica, or span AWS regions.
+Use `memory` for a single-replica development or lab deployment. Use either shared store
+to run more than one discovery service replica.
+
+## Configure Redis
+
+Set `DYN_GLOBAL_DISCOVERY_REDIS_URL` on each discovery service Pod from a Kubernetes Secret.
+Use a `redis://` or `rediss://` URL for the Redis primary. Add these container arguments:
+
+```yaml
+args:
+  - --registration-storage=redis
+  - --redis-namespace=production
+```
+
+Use the same namespace across service replicas. Give each deployment a distinct namespace if it
+shares the Redis database. Keep the existing flags for static routers or Kubernetes discovery.
+For router self-registration, add `--router-discovery=registrations` in registrations mode.
+
+Check `GET /healthz` for HTTP 200 and `GET /pools` for the expected live pools after Pool Relays
+renew their leases. With router self-registration, check `GET /routers` for the expected replicas.
 
 ## Create the table
 

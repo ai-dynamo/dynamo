@@ -203,9 +203,8 @@ async fn run() -> Result<()> {
     if !(args.headroom_factor >= 1.0 && args.headroom_factor.is_finite()) {
         bail!("--headroom-factor must be at least 1");
     }
-    if args.router_policy != RouterPolicy::Affinity && args.affinity.uses_dynamodb() {
-        bail!("--affinity-store dynamodb requires --router-policy affinity");
-    }
+    args.affinity
+        .validate(args.router_policy == RouterPolicy::Affinity)?;
     let selection_core_policy = (args.use_selection_core)
         .then(|| selection_core_policy(args.router_policy))
         .transpose()?;
@@ -531,6 +530,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn redis_affinity_requires_a_url_and_shared_scope() {
+        let base = [
+            "global-frontend",
+            "--pool=east/dynamo/blue=qwen@http://blue:8000",
+            "--router-policy=affinity",
+            "--region=east",
+            "--affinity-store=redis",
+        ];
+        let url = ["--affinity-redis-url=redis://localhost"];
+        let scope = ["--affinity-scope=production"];
+        assert!(Args::try_parse_from([&base[..], &url].concat()).is_err());
+        assert!(Args::try_parse_from([&base[..], &scope].concat()).is_err());
+        let args = Args::try_parse_from([&base[..], &url, &scope].concat()).unwrap();
+        assert!(args.affinity.validate(true).is_ok());
+        assert!(args.affinity.validate(false).is_err());
     }
 
     #[test]
