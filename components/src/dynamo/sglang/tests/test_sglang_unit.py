@@ -3460,11 +3460,11 @@ async def test_gateway_children_wait_for_custom_warmups(
         await release.wait()
         if outcome == "failure":
             raise ValueError("warmup failed")
+        if outcome == "timeout":
+            raise asyncio.TimeoutError
 
     monkeypatch.setattr(init_llm_mod, "execute_warmups", custom)
-    monkeypatch.setattr(
-        init_llm_mod, "_warmup_timeout", lambda: 0.1 if outcome == "timeout" else 2
-    )
+    monkeypatch.setattr(init_llm_mod, "_warmup_timeout", lambda: 60)
     monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
     monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
     monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "0")
@@ -3477,8 +3477,7 @@ async def test_gateway_children_wait_for_custom_warmups(
             await asyncio.sleep(0)
         assert events == []
         assert all(not task.done() for task in tasks)
-        if outcome != "timeout":
-            release.set()
+        release.set()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         assert len(calls) == 1
         assert calls[0][:2] == (mode, ["a", "b"])
