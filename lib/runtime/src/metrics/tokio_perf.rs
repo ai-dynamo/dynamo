@@ -4,7 +4,10 @@
 //! Tokio runtime metrics and event-loop canary
 
 use once_cell::sync::{Lazy, OnceCell};
-use prometheus::{Counter, Gauge, Histogram, HistogramOpts, IntCounterVec, IntGaugeVec, Opts};
+use prometheus::{
+    Counter, Gauge, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+    Opts,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -148,6 +151,31 @@ pub static TOKIO_QUEUE_OVERLOAD_WARNINGS_TOTAL: Lazy<Counter> = Lazy::new(|| {
     .expect("tokio queue_overload_warnings_total counter")
 });
 
+// --- Console logging ---
+pub static CONSOLE_LOG_DROPPED_LINES_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::new(
+        format!(
+            "{}_{}",
+            name_prefix::FRONTEND,
+            frontend_perf::CONSOLE_LOG_DROPPED_LINES_TOTAL
+        ),
+        "Console log lines dropped because stderr was not read fast enough",
+    )
+    .expect("console log dropped lines counter")
+});
+
+pub static CONSOLE_LOG_QUEUE_DEPTH: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::new(
+        format!(
+            "{}_{}",
+            name_prefix::FRONTEND,
+            frontend_perf::CONSOLE_LOG_QUEUE_DEPTH
+        ),
+        "Console log lines queued for stderr and not yet written",
+    )
+    .expect("console log queue depth gauge")
+});
+
 // --- Event loop canary ---
 pub static EVENT_LOOP_DELAY_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     Histogram::with_opts(
@@ -203,6 +231,8 @@ pub fn ensure_tokio_perf_metrics_registered_prometheus(
     registry.register(Box::new(TOKIO_QUEUE_OVERLOAD_WARNINGS_TOTAL.clone()))?;
     registry.register(Box::new(EVENT_LOOP_DELAY_SECONDS.clone()))?;
     registry.register(Box::new(EVENT_LOOP_STALL_TOTAL.clone()))?;
+    registry.register(Box::new(CONSOLE_LOG_DROPPED_LINES_TOTAL.clone()))?;
+    registry.register(Box::new(CONSOLE_LOG_QUEUE_DEPTH.clone()))?;
     let _ = PROMETHEUS_REGISTERED.set(());
     Ok(())
 }
@@ -234,10 +264,21 @@ pub async fn tokio_metrics_and_canary_loop(cancel: CancellationToken) {
         if now >= next_collect {
             next_collect = now + QUEUE_SAMPLE_INTERVAL;
             let queue_depths = sample_tokio_metrics(&mut prev_counters);
+            sync_console_log_metrics();
             if let Some(overload_duration) = queue_overload.observe(now, &queue_depths) {
                 warn_queue_overload(&queue_depths, overload_duration);
             }
         }
+    }
+}
+
+fn sync_console_log_metrics() {
+    let depth = crate::logging::console_queue_depth();
+    CONSOLE_LOG_QUEUE_DEPTH.set(i64::try_from(depth).unwrap_or(i64::MAX));
+    let dropped = crate::logging::console_dropped_lines();
+    let exported = CONSOLE_LOG_DROPPED_LINES_TOTAL.get();
+    if dropped > exported {
+        CONSOLE_LOG_DROPPED_LINES_TOTAL.inc_by(dropped - exported);
     }
 }
 
