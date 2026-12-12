@@ -25,6 +25,8 @@ struct MockWorker {
     stays_open: bool,
     gate: Arc<tokio::sync::Notify>,
     requests: Mutex<Vec<Recorded>>,
+    /// The number of requests that get the refusal of a full draft decoder as their first frame.
+    refusals: std::sync::atomic::AtomicUsize,
 }
 
 impl MockWorker {
@@ -37,6 +39,7 @@ impl MockWorker {
             stays_open,
             gate: Arc::new(tokio::sync::Notify::new()),
             requests: Mutex::new(Vec::new()),
+            refusals: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 }
@@ -57,7 +60,30 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Mock
         ));
         let (frame, stays_open, gate) = (self.frame.clone(), self.stays_open, self.gate.clone());
         let request_context = context.clone();
+        let refuse = self
+            .refusals
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |count| count.checked_sub(1),
+            )
+            .is_ok();
         let stream = async_stream::stream! {
+            if refuse {
+                yield Annotated {
+                    data: None,
+                    id: None,
+                    event: Some("error".to_string()),
+                    comment: None,
+                    error: Some(
+                        DynamoError::builder()
+                            .class(ErrorClass::CapacityExhausted)
+                            .message("the draft decoder is full")
+                            .build(),
+                    ),
+                };
+                return;
+            }
             gate.notified().await;
             yield Annotated::from_data(frame);
             if stays_open {
@@ -232,6 +258,10 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     let target_router = router(provider);
     target_router.set_test_binding(Some(binding(0, Some(prefill_worker.clone())).await));
     let mut session_order = SessionOrder::new("draft".to_string(), decoder_cards, 4096);
+    // The draft decoder is full for the first try: the first frame is a refusal.
+    adapter
+        .refusals
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     session_order.dispatch = Some(adapter.clone() as crate::LlmDispatch);
     target_router.set_session_order(session_order);
 
@@ -268,7 +298,9 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
         .unwrap()
         .unwrap();
 
-    let (adapter_request, adapter_instance, adapter_context) = adapter.requests.lock()[0].clone();
+    // The adapter refused the first try. The session order sent the request again.
+    assert_eq!(adapter.requests.lock().len(), 2);
+    let (adapter_request, adapter_instance, adapter_context) = adapter.requests.lock()[1].clone();
     assert_eq!(adapter_instance, Some(adapter_id));
     assert_eq!(
         adapter_request.extra_args,
