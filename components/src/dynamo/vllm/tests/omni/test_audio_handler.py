@@ -372,27 +372,12 @@ class TestEngineInputsFromAudio:
         stage.model_stage = "diffusion"
         handler.engine_client.stage_list = [stage]
 
-        req = NvCreateAudioSpeechRequest(
-            input="Hello world",
-            nvext=AudioNvExt(frontend_accepts_audio_chunks=True),
-        )
+        req = NvCreateAudioSpeechRequest(input="Hello world")
         inputs = await handler.build_engine_inputs(req)
         assert inputs.request_type == RequestType.AUDIO_GENERATION
         assert inputs.prompt["prompt"] == "Hello world"
         assert inputs.sampling_params_list is None
         assert inputs.stream_audio is True
-
-    @pytest.mark.asyncio
-    async def test_legacy_frontend_gets_complete_response(self):
-        """Workers aggregate audio unless the frontend advertises that it accepts chunks."""
-        handler = _make_audio_handler()
-        handler.engine_client.stage_list = None
-
-        inputs = await handler.build_engine_inputs(
-            NvCreateAudioSpeechRequest(input="hello")
-        )
-
-        assert inputs.stream_audio is False
 
     @pytest.mark.asyncio
     async def test_empty_input_rejected(self):
@@ -406,11 +391,7 @@ class TestEngineInputsFromAudio:
         """Speed from request is stored in EngineInputs."""
         handler = _make_audio_handler()
         handler.engine_client.stage_list = None  # non-TTS path
-        req = NvCreateAudioSpeechRequest(
-            input="hello",
-            speed=2.0,
-            nvext=AudioNvExt(frontend_accepts_audio_chunks=True),
-        )
+        req = NvCreateAudioSpeechRequest(input="hello", speed=2.0)
         inputs = await handler.build_engine_inputs(req)
         assert inputs.speed == 2.0
         assert inputs.stream_audio is False
@@ -420,6 +401,8 @@ class TestEngineInputsFromAudio:
         "request_args",
         [
             {"response_format": "mp3"},
+            {"response_format": "WAV"},
+            {"response_format": ""},
             {"response_format": "pcm", "data_source": "url"},
         ],
     )
@@ -428,11 +411,7 @@ class TestEngineInputsFromAudio:
         handler.engine_client.stage_list = None
 
         inputs = await handler.build_engine_inputs(
-            NvCreateAudioSpeechRequest(
-                input="hello",
-                nvext=AudioNvExt(frontend_accepts_audio_chunks=True),
-                **request_args,
-            )
+            NvCreateAudioSpeechRequest(input="hello", **request_args)
         )
 
         assert inputs.stream_audio is False
@@ -714,17 +693,13 @@ class TestAudexValidation:
     @requires_audex
     @pytest.mark.asyncio
     async def test_audex_never_streams_chunks(self):
-        """Audex takes the aggregate path even when the frontend accepts chunks.
+        """Audex takes the aggregate path even when the request could stream.
 
         Per-payload chunk streaming has not been validated for this pipeline, so
-        the response carries one complete waveform regardless of the frontend's
-        advertised capability.
+        the response carries one complete waveform for a default PCM/WAV request.
         """
         handler = _make_audex_handler("audex_thinker", "audex_code2wav")
-        req = NvCreateAudioSpeechRequest(
-            input="hello",
-            nvext=AudioNvExt(frontend_accepts_audio_chunks=True),
-        )
+        req = NvCreateAudioSpeechRequest(input="hello")
         inputs = await handler.build_engine_inputs(req, request_id="r1")
         assert inputs.stream_audio is False
 
