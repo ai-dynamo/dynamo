@@ -73,6 +73,7 @@ _KV_ROUTER_FIELDS: tuple[str, ...] = (
     "router_queue_policy",
     "shared_cache_multiplier",
     "conditional_disagg_enabled",
+    "conditional_disagg_media_requires_prefill",
     "conditional_disagg_policy",
     "conditional_disagg_eff_isl_threshold",
     "conditional_disagg_eff_isl_ratio_threshold",
@@ -91,6 +92,7 @@ LOAD_AWARE_CONDITIONAL_DISAGG_POLICIES: frozenset[str] = frozenset(
 
 _CONDITIONAL_DISAGG_CONFIG_FIELDS: dict[str, str] = {
     "policy": "conditional_disagg_policy",
+    "media_requires_prefill": "conditional_disagg_media_requires_prefill",
     "eff_isl_threshold": "conditional_disagg_eff_isl_threshold",
     "eff_isl_ratio_threshold": "conditional_disagg_eff_isl_ratio_threshold",
     "prefill_busy_threshold": "conditional_disagg_prefill_busy_threshold",
@@ -135,6 +137,12 @@ def _parse_conditional_disagg_config(value: str) -> dict[str, Any]:
         raise ValueError(
             "--router-conditional-disagg-config has unknown field(s): "
             + ", ".join(unknown)
+        )
+    if "media_requires_prefill" in parsed and not isinstance(
+        parsed["media_requires_prefill"], bool
+    ):
+        raise ValueError(
+            "--router-conditional-disagg-config media_requires_prefill must be a boolean"
         )
     if "policy" in parsed and not isinstance(parsed["policy"], str):
         raise ValueError("--router-conditional-disagg-config policy must be a string")
@@ -207,6 +215,7 @@ class KvRouterConfigBase(ConfigBase):
     shared_cache_multiplier: Optional[float] = None
     shared_cache_type: str = "none"
     conditional_disagg_enabled: bool = False
+    conditional_disagg_media_requires_prefill: bool = False
     conditional_disagg_config: Optional[dict[str, Any]] = None
     conditional_disagg_policy: str = "isl_bounding"
     conditional_disagg_eff_isl_threshold: int = 2048
@@ -683,7 +692,7 @@ class KvRouterArgGroup(ArgGroup):
                 "[EXPERIMENTAL] KV Router: JSON object for conditional "
                 "disaggregation policy settings. Supported fields: policy, "
                 "eff_isl_threshold, eff_isl_ratio_threshold, "
-                "prefill_busy_threshold, decode_busy_threshold."
+                "prefill_busy_threshold, decode_busy_threshold, media_requires_prefill."
             ),
             arg_type=_conditional_disagg_config_arg,
             dest="conditional_disagg_config",
