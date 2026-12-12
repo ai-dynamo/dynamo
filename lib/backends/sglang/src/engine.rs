@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
@@ -28,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{self, AbortRpc, Client, GRPC_SERVICE, Pool, Retry, WORKER_GROUP_KEY};
 use crate::discovery::{self, EngineInfo, sglang_eagle_enabled};
 use crate::listeners::{Listener, NodeListeners};
-use crate::native_http::{self, NativeHttp};
+use crate::native_http::{self, InputTokenLimits, NativeHttp};
 use crate::node::{self, NodeInfo, NodeTable};
 use crate::proto as pb;
 use crate::protocol::{FrameOutput, ResponseConverter, Target, build_generate_request};
@@ -51,6 +52,7 @@ pub struct SglangEngine {
 
 struct StartedState {
     listeners: NodeListeners,
+    input_token_limits: InputTokenLimits,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
     combined_token_limit: Option<u32>,
 }
@@ -374,6 +376,8 @@ impl LLMEngine for SglangEngine {
                 generate_engine_info(&node.engine),
             );
         }
+        let input_token_limits =
+            resolve_input_token_limits(&node.engine.model_path, deadline).await;
         let mut native_http = native_http.map(Vec::into_iter);
         let listeners = started
             .into_iter()
@@ -409,6 +413,7 @@ impl LLMEngine for SglangEngine {
         self.state
             .set(StartedState {
                 listeners,
+                input_token_limits,
                 kv_event_sources,
                 combined_token_limit,
             })
@@ -465,9 +470,13 @@ impl LLMEngine for SglangEngine {
             prefill_rank: dispatch.prefill_rank,
             global_dp_size: listeners.global_dp_size,
         };
-        if let Some(native_request) =
-            native_http::request(&request, dispatched.rid(), mode, target)?
-        {
+        if let Some(native_request) = native_http::request(
+            &request,
+            dispatched.rid(),
+            mode,
+            target,
+            &state.input_token_limits,
+        )? {
             let native_http = listener.native_http.clone().ok_or_else(|| {
                 client::invalid_argument(
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
@@ -490,8 +499,13 @@ impl LLMEngine for SglangEngine {
             .output_options
             .return_tokens_as_token_ids
             .unwrap_or(false);
-        let (grpc_request, rendezvous) =
-            build_generate_request(&request, dispatched.rid(), mode, target)?;
+        let (grpc_request, rendezvous) = build_generate_request(
+            &request,
+            dispatched.rid(),
+            mode,
+            target,
+            &state.input_token_limits,
+        )?;
         let is_prefill = mode.is_prefill();
         let mut prefill_handoff = if is_prefill { rendezvous } else { None };
         let cancel = self.cancel.child_token();
@@ -810,6 +824,56 @@ fn combined_token_limit(discovery: &EngineInfo) -> Option<u32> {
         .checked_sub(discovery.num_reserved_tokens?)
 }
 
+/// Bound configuration downloads within the remaining startup deadline.
+const INPUT_TOKEN_LIMITS_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read input-ID bounds from the model's `config.json`. SGLang does not
+/// report `vocab_size`, so use the local model directory or fetch the config
+/// (no weights) like the worker does. Any failure disables the check.
+async fn resolve_input_token_limits(model_path: &str, deadline: Instant) -> InputTokenLimits {
+    use dynamo_model_card::local_model::LocalModel;
+    use std::path::PathBuf;
+
+    let local = PathBuf::from(model_path);
+    let model_dir = if local.is_dir() {
+        Ok(local)
+    } else {
+        let fetch_deadline = deadline.min(Instant::now() + INPUT_TOKEN_LIMITS_FETCH_TIMEOUT);
+        tokio::time::timeout_at(fetch_deadline, LocalModel::fetch(model_path, true))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("model configuration fetch timed out")))
+    };
+    let config = model_dir.and_then(|dir| {
+        let path = dir.join("config.json");
+        let bytes = std::fs::read(&path)
+            .map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?;
+        Ok(serde_json::from_slice::<Value>(&bytes)?)
+    });
+    let limits = match config {
+        Ok(config) => InputTokenLimits::from_model_config(&config),
+        Err(error) => {
+            tracing::warn!(
+                model = %model_path,
+                %error,
+                "Unable to read model configuration; input token IDs are not checked against the vocabulary"
+            );
+            return InputTokenLimits::default();
+        }
+    };
+    match limits.vocab_size() {
+        Some(vocab_size) => tracing::info!(
+            model = %model_path,
+            vocab_size,
+            "Input token IDs are checked against the model vocabulary"
+        ),
+        None => tracing::warn!(
+            model = %model_path,
+            "Model configuration has no vocab_size; input token IDs are not checked against the vocabulary"
+        ),
+    }
+    limits
+}
+
 /// EAGLE reserves at least one draft-token slot per request, so a server that
 /// reports none predates the field and the reserve is unknown.
 fn lacks_draft_reserve(discovery: &EngineInfo) -> bool {
@@ -965,6 +1029,25 @@ mod tests {
     use crate::discovery;
     use crate::node::node_of;
     use crate::proto as pb;
+
+    #[tokio::test]
+    async fn input_token_limits_read_local_config_and_handle_invalid_config() {
+        let dir = std::env::temp_dir().join(format!("sglang-config-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"text_config":{"vocab_size":151936}}"#).unwrap();
+        let model = dir.to_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let valid = super::resolve_input_token_limits(model, deadline).await;
+        std::fs::write(&path, b"invalid JSON").unwrap();
+        let invalid = super::resolve_input_token_limits(model, deadline).await;
+        std::fs::remove_file(&path).unwrap();
+        let missing = super::resolve_input_token_limits(model, deadline).await;
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(valid.vocab_size(), Some(151936));
+        assert_eq!(invalid, super::InputTokenLimits::default());
+        assert_eq!(missing, super::InputTokenLimits::default());
+    }
 
     /// The registration of one listener's node.
     fn build_engine_config(
