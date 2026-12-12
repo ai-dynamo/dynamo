@@ -8,6 +8,7 @@ import time
 import pytest
 import requests
 
+from dynamo.common.engine_monitor import ENGINE_HEALTH_CHECK_INTERVAL
 from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME
 from tests.utils.device import get_default_vllm_block_size
 from tests.utils.http_checks import check_health_ready, check_models_api
@@ -21,6 +22,13 @@ pytestmark = [
     pytest.mark.fault_tolerance,
     pytest.mark.vllm,
 ]
+
+# After its engine core dies, a worker must stop reporting ready within two
+# engine health-check intervals, answer new requests with an HTTP status
+# instead of hanging, and exit on its own.
+UNREADY_DEADLINE_S = 2 * ENGINE_HEALTH_CHECK_INTERVAL
+REQUEST_STATUS_DEADLINE_S = 45
+WORKER_EXIT_DEADLINE_S = 10
 
 
 class DynamoWorkerProcess(ManagedProcess):
@@ -112,6 +120,24 @@ def send_completion_request(
         raise
 
 
+def seconds_until_unready(health_url: str, since: float, timeout_s: float) -> float:
+    """Poll a worker's /health until it stops reporting ready.
+
+    Returns the seconds elapsed since the monotonic time ``since``. A refused
+    connection counts as not ready: the worker may already have exited.
+    """
+    deadline = since + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            response = requests.get(health_url, timeout=1)
+        except requests.exceptions.RequestException:
+            return time.monotonic() - since
+        if not check_health_ready(response):
+            return time.monotonic() - since
+        time.sleep(0.1)
+    pytest.fail(f"{health_url} still reported ready after {timeout_s} s")
+
+
 @pytest.mark.gpu_1
 @pytest.mark.xpu_1
 @pytest.mark.e2e
@@ -198,11 +224,9 @@ def test_vllm_health_check_passive(
     predownload_models,
 ):
     """
-    End-to-end test for worker fault tolerance with migration support.
-
-    This test verifies that when a worker is killed during request processing,
-    the system can handle the failure gracefully and migrate the request to
-    another worker.
+    Kill an idle worker's vLLM engine core and check what the engine monitor
+    does: /health stops reporting ready within two health-check intervals, a
+    new request gets an HTTP status instead of hanging, and the worker exits.
     """
 
     # Step 1: Start the frontend
@@ -234,6 +258,7 @@ def test_vllm_health_check_passive(
             # Step 4: Find and kill vLLM engine processes to force the EngineDeadError condition.
             children = worker.subprocesses()
             logger.info(f"Worker children: {[child.pid for child in children]}")
+            killed_at = None
             for child in children:
                 cmdline = child.cmdline()
                 if len(cmdline) > 0 and cmdline[0] == "VLLM::EngineCore":
@@ -241,12 +266,44 @@ def test_vllm_health_check_passive(
                         f"Killing vLLM engine process {{ pid: {child.pid}, cmdline: '{' '.join(cmdline)}' }}"
                     )
                     child.kill()
+                    killed_at = time.monotonic()
                     break
+            assert killed_at is not None, "worker has no VLLM::EngineCore child"
 
-            time.sleep(6)  # Give some time for the worker to stabilize
+            # Step 5: /health stops reporting ready within two health-check intervals.
+            unready_after = seconds_until_unready(
+                f"http://localhost:{system_port}/health",
+                killed_at,
+                timeout_s=WORKER_EXIT_DEADLINE_S,
+            )
+            logger.info(
+                "/health stopped reporting ready %.2f s after the kill", unready_after
+            )
+            assert unready_after <= UNREADY_DEADLINE_S, (
+                f"/health reported ready for {unready_after:.2f} s after the engine "
+                f"core died; the limit is {UNREADY_DEADLINE_S} s"
+            )
 
-            # Step 5: Ensure the worker process has been stopped as a result of the EngineDeadError condition.
+            # Step 6: A request sent now gets an HTTP status instead of hanging.
+            response = send_completion_request(
+                "How old are you?",
+                16,
+                frontend_port=frontend_port,
+                timeout=REQUEST_STATUS_DEADLINE_S,
+            )
+            assert response.status_code >= 400, (
+                f"request after the engine core died returned {response.status_code}: "
+                f"{response.text[:200]}"
+            )
+
+            # Step 7: The worker exits on its own.
+            while (
+                worker.is_running()
+                and time.monotonic() - killed_at < WORKER_EXIT_DEADLINE_S
+            ):
+                time.sleep(0.1)
             if worker.is_running():
                 pytest.fail(
-                    "Worker should not be running after killing vLLM engine process."
+                    f"Worker still running {WORKER_EXIT_DEADLINE_S} s after its "
+                    "vLLM engine core was killed."
                 )
