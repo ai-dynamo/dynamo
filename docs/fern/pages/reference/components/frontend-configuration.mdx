@@ -1143,6 +1143,10 @@ The frontend exposes the following HTTP endpoints.
 Set `"stream": true` in a request to `/v1/videos` or `/v1/videos/sync` to receive
 worker responses as Server-Sent Events (SSE).
 
+For TensorRT-LLM and vLLM-Omni video workers, generation and encoding failures
+return an HTTP error for non-streaming requests. After an SSE response starts,
+the frontend sends the error in the stream.
+
 `POST /v1/responses` rejects duplicate JSON object fields in the request body
 with HTTP 400 before dispatching generation. Send each field once, including
 fields inside nested objects.
