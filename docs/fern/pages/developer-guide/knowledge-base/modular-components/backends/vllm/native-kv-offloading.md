@@ -159,7 +159,7 @@ Queried lower-tier indexer storage_tier=HostPinned queried_workers=2 matched_wor
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | `kv_cache_events_applied` stays at zero | Workers started without `--kv-events-config` | Pass it on every aggregated worker with `"enable_kv_cache_events": true`. |
-| GPU events apply, but no `storage_tier=HostPinned` activity | vLLM older than v0.24.0, or `self_describing_kv_events` not set | Upgrade vLLM and set the flag; neither misconfiguration raises an error. |
+| GPU events apply, but no `storage_tier=HostPinned` activity | vLLM older than v0.24.0, or `self_describing_kv_events` not set (`--kv-offloading-backend native` does not set it) | Upgrade vLLM and set the flag. Dynamo-managed vLLM workers log a warning at startup when KV event publishing is enabled and the flag is missing. |
 | No CPU store events although the flag is set | No complete offload block, or `cpu_bytes_to_use` is too small | Test with a prompt longer than the offload `block_size`, then increase the CPU pool if needed. |
 | Prefix matches never span workers | Non-deterministic Python block hashing | Export `PYTHONHASHSEED=0` for every worker process. |
 
