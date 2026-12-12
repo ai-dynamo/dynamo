@@ -81,6 +81,13 @@ class MockSamplingParams:
             )
 
 
+@dataclass
+class WatermarkMockSamplingParams(MockSamplingParams):
+    """Mock for TRT-LLM releases whose SamplingParams has `watermarking`."""
+
+    watermarking: bool | None = None
+
+
 class TestOverrideSamplingParams:
     """Tests for _override_sampling_params method.
 
@@ -218,6 +225,55 @@ class TestOverrideSamplingParams:
 
         with pytest.raises(TypeError, match="unexpected keyword argument"):
             _ = HandlerBase._override_sampling_params(sampling_params, request)
+
+    @pytest.mark.parametrize("watermarking", [False, True])
+    def test_watermarking_is_passed_through(self, watermarking):
+        sampling_params = WatermarkMockSamplingParams()
+        request = {"sampling_options": {"watermarking": watermarking}}
+
+        result = HandlerBase._override_sampling_params(sampling_params, request)
+
+        assert result.watermarking is watermarking
+
+    def test_null_watermarking_keeps_engine_default(self):
+        sampling_params = WatermarkMockSamplingParams()
+        request = {"sampling_options": {"watermarking": None, "temperature": 0.5}}
+
+        result = HandlerBase._override_sampling_params(sampling_params, request)
+
+        assert result.watermarking is None
+        assert result.temperature == 0.5
+
+    def test_watermarking_without_engine_support_is_invalid_argument(self):
+        # Older TRT-LLM releases have no SamplingParams.watermarking.
+        sampling_params = MockSamplingParams()
+        request = {"sampling_options": {"watermarking": False}}
+
+        with pytest.raises(InvalidArgument, match="watermarking"):
+            HandlerBase._override_sampling_params(sampling_params, request)
+
+    def test_null_watermarking_without_engine_support_is_ignored(self):
+        sampling_params = MockSamplingParams()
+        request = {"sampling_options": {"watermarking": None}}
+
+        result = HandlerBase._override_sampling_params(sampling_params, request)
+
+        assert result == sampling_params
+
+    @pytest.mark.parametrize("watermarking", [False, True])
+    def test_watermarking_with_installed_trtllm(self, watermarking):
+        sampling_params = SamplingParams()
+        request = {"sampling_options": {"watermarking": watermarking}}
+        if not hasattr(sampling_params, "watermarking"):
+            # TensorRT-LLM before 1.4.0rc4 has no SamplingParams.watermarking.
+            with pytest.raises(InvalidArgument, match="watermarking"):
+                HandlerBase._override_sampling_params(sampling_params, request)
+            return
+
+        result = HandlerBase._override_sampling_params(sampling_params, request)
+
+        assert isinstance(result, SamplingParams)
+        assert result.watermarking is watermarking
 
     def test_post_init_called_when_overriding(self):
         # This allows us to check that potential validation logic in `__post_init__` is run when
