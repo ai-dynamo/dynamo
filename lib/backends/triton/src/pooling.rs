@@ -5,7 +5,7 @@
 //!
 //! This is the Rust counterpart of the Python Triton worker's `pooling_common.py`, `classify_handler.py`, and `embedding_handler.py`.
 //! The frontend sends the OpenAI request as JSON; the sidecar forwards its text prompts to Triton as one BYTES tensor and wraps the `FP32` rows Triton returns in the OpenAI response.
-//! Tokenization stays inside the Triton model (typically an ensemble), so token-ID input is rejected.
+//! Tokenization stays inside the Triton model (typically an ensemble), so token-ID input is rejected, and any other request field reaches the model only through an optional input of the same name.
 
 mod classify;
 mod embeddings;
@@ -47,6 +47,9 @@ pub(crate) trait TextTask: Send + Sync + 'static {
         request: Value,
     ) -> Result<(Self::Request, Vec<String>), DynamoError>;
 
+    /// Request fields the task reads itself; any other set field is a control for the model.
+    const FIELDS: &'static [&'static str];
+
     /// Build the OpenAI response from one FP32 row per prompt.
     async fn respond(
         &self,
@@ -54,11 +57,63 @@ pub(crate) trait TextTask: Send + Sync + 'static {
         request: Self::Request,
         prompts: &[String],
         rows: Rows,
+        controls: &ControlInputs,
         context_id: &str,
     ) -> Result<Value, DynamoError>;
 
     /// Empty response returned to a health-check probe.
     fn probe_response(&self, model_name: &str) -> Value;
+}
+
+/// A request's controls, as (input name, wire datatype, one tensor element).
+#[derive(Default)]
+pub(crate) struct ControlInputs(Vec<(String, &'static str, Vec<u8>)>);
+
+/// The tensor element for `value` in an input of `data_type`, or `None` when its JSON type does not fit.
+fn control_element(value: &Value, data_type: inference::DataType) -> Option<Vec<u8>> {
+    use inference::DataType::*;
+    Some(match data_type {
+        TypeBool => vec![u8::from(value.as_bool()?)],
+        TypeInt8 => i8::try_from(value.as_i64()?).ok()?.to_le_bytes().to_vec(),
+        TypeInt16 => i16::try_from(value.as_i64()?).ok()?.to_le_bytes().to_vec(),
+        TypeInt32 => i32::try_from(value.as_i64()?).ok()?.to_le_bytes().to_vec(),
+        TypeInt64 => value.as_i64()?.to_le_bytes().to_vec(),
+        TypeUint8 => u8::try_from(value.as_u64()?).ok()?.to_le_bytes().to_vec(),
+        TypeUint16 => u16::try_from(value.as_u64()?).ok()?.to_le_bytes().to_vec(),
+        TypeUint32 => u32::try_from(value.as_u64()?).ok()?.to_le_bytes().to_vec(),
+        TypeUint64 => value.as_u64()?.to_le_bytes().to_vec(),
+        TypeFp32 => (value.as_f64()? as f32).to_le_bytes().to_vec(),
+        TypeFp64 => value.as_f64()?.to_le_bytes().to_vec(),
+        // A JSON object or array goes as its JSON text.
+        TypeString => match value {
+            Value::String(text) => bytes_tensor(std::iter::once(text.as_str())),
+            Value::Object(_) | Value::Array(_) => {
+                bytes_tensor(std::iter::once(value.to_string().as_str()))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// KServe wire datatype of an input a request field can fill.
+fn control_datatype(data_type: inference::DataType) -> Option<&'static str> {
+    use inference::DataType::*;
+    Some(match data_type {
+        TypeBool => "BOOL",
+        TypeInt8 => "INT8",
+        TypeInt16 => "INT16",
+        TypeInt32 => "INT32",
+        TypeInt64 => "INT64",
+        TypeUint8 => "UINT8",
+        TypeUint16 => "UINT16",
+        TypeUint32 => "UINT32",
+        TypeUint64 => "UINT64",
+        TypeFp32 => "FP32",
+        TypeFp64 => "FP64",
+        TypeString => "BYTES",
+        _ => return None,
+    })
 }
 
 /// A Triton model resolved to the tensors a [`TextTask`] reads and writes.
@@ -69,6 +124,8 @@ pub(crate) struct TextModel {
     max_batch_size: i32,
     /// Whether the output declares a `label_filename`, so Triton can name its classes.
     labelled: bool,
+    /// Optional `dims: [ 1 ]` inputs a request field can fill: name, type and wire datatype.
+    controls: Vec<(String, inference::DataType, &'static str)>,
     client: TritonClient,
 }
 
@@ -80,10 +137,17 @@ impl TextModel {
         client: TritonClient,
     ) -> Result<Self, DynamoError> {
         let label = T::LABEL;
-        let string_inputs: Vec<&str> = config
+        let mut string_inputs: Vec<&inference::ModelInput> = config
             .input
             .iter()
             .filter(|input| input.data_type == inference::DataType::TypeString as i32)
+            .collect();
+        // Optional STRING inputs take request fields, so beside them the text input is the required one.
+        if string_inputs.len() > 1 {
+            string_inputs.retain(|input| !input.optional);
+        }
+        let string_inputs: Vec<&str> = string_inputs
+            .iter()
             .map(|input| input.name.as_str())
             .collect();
         let input = resolve_tensor(
@@ -122,6 +186,20 @@ impl TextModel {
             )));
         }
 
+        let controls: Vec<_> = config
+            .input
+            .iter()
+            .filter(|candidate| candidate.name != input && candidate.dims == [1])
+            .filter_map(|candidate| {
+                let data_type = inference::DataType::try_from(candidate.data_type).ok()?;
+                Some((
+                    candidate.name.clone(),
+                    data_type,
+                    control_datatype(data_type)?,
+                ))
+            })
+            .collect();
+
         let fp32_outputs: Vec<&str> = config
             .output
             .iter()
@@ -145,6 +223,7 @@ impl TextModel {
             output,
             batched = config.max_batch_size > 0,
             labelled,
+            controls = ?controls.iter().map(|(name, _, _)| name).collect::<Vec<_>>(),
             "Triton text model resolved"
         );
         Ok(Self {
@@ -153,6 +232,7 @@ impl TextModel {
             output,
             max_batch_size: config.max_batch_size,
             labelled,
+            controls,
             client,
         })
     }
@@ -167,6 +247,40 @@ impl TextModel {
 
     fn batched(&self) -> bool {
         self.max_batch_size > 0
+    }
+
+    /// The tensor elements of the request's controls, refusing one the model declares no input for or whose JSON type does not fit that input.
+    pub(crate) fn control_inputs<T: TextTask>(
+        &self,
+        request: &Value,
+    ) -> Result<ControlInputs, DynamoError> {
+        let (label, name) = (T::LABEL, &self.name);
+        let mut inputs = Vec::new();
+        for (field, value) in request.as_object().into_iter().flatten() {
+            // `priority` is always on the wire, 0 when unset.
+            if T::FIELDS.contains(&field.as_str())
+                || value.is_null()
+                || (field == "priority" && *value == 0)
+            {
+                continue;
+            }
+            let Some((_, data_type, datatype)) =
+                self.controls.iter().find(|(input, _, _)| input == field)
+            else {
+                return Err(invalid_argument(format!(
+                    "the Triton {label} model '{name}' does not accept '{field}': it declares no optional '{field}' input with dims [ 1 ]. \
+                     Send the field unset, or declare that input in the model's config.pbtxt."
+                )));
+            };
+            let Some(element) = control_element(value, *data_type) else {
+                return Err(invalid_argument(format!(
+                    "the Triton {label} model '{name}' declares input '{field}' as {}, which does not fit '{field}': {value}.",
+                    data_type.as_str_name()
+                )));
+            };
+            inputs.push((field.clone(), *datatype, element));
+        }
+        Ok(ControlInputs(inputs))
     }
 
     /// Reject a prompt count the model's batching configuration cannot accept.
@@ -194,6 +308,7 @@ impl TextModel {
         &self,
         prompts: &[String],
         output: inference::model_infer_request::InferRequestedOutputTensor,
+        controls: &ControlInputs,
     ) -> inference::ModelInferRequest {
         // Shape [N, 1] for a batching model, else [N].
         let count = prompts.len() as i64;
@@ -202,28 +317,44 @@ impl TextModel {
         } else {
             vec![count]
         };
+        let mut inputs = vec![inference::model_infer_request::InferInputTensor {
+            name: self.input.clone(),
+            datatype: "BYTES".to_string(),
+            shape: shape.clone(),
+            ..Default::default()
+        }];
+        let mut raw_input_contents = vec![bytes_tensor(prompts.iter().map(String::as_str))];
+        for (name, datatype, element) in &controls.0 {
+            inputs.push(inference::model_infer_request::InferInputTensor {
+                name: name.clone(),
+                datatype: datatype.to_string(),
+                shape: shape.clone(),
+                ..Default::default()
+            });
+            raw_input_contents.push(element.repeat(prompts.len()));
+        }
         inference::ModelInferRequest {
             model_name: self.name.clone(),
-            inputs: vec![inference::model_infer_request::InferInputTensor {
-                name: self.input.clone(),
-                datatype: "BYTES".to_string(),
-                shape,
-                ..Default::default()
-            }],
+            inputs,
             outputs: vec![output],
-            raw_input_contents: vec![bytes_tensor(prompts.iter().map(String::as_str))],
+            raw_input_contents,
             ..Default::default()
         }
     }
 
     /// Run `prompts` through Triton and return one FP32 row per prompt.
-    pub(crate) async fn infer_rows(&self, prompts: &[String]) -> Result<Rows, DynamoError> {
+    pub(crate) async fn infer_rows(
+        &self,
+        prompts: &[String],
+        controls: &ControlInputs,
+    ) -> Result<Rows, DynamoError> {
         let request = self.request(
             prompts,
             inference::model_infer_request::InferRequestedOutputTensor {
                 name: self.output.clone(),
                 ..Default::default()
             },
+            controls,
         );
         let response = self.client.infer(request).await?;
         let (shape, values) = self.fp32_output(response)?;
@@ -251,6 +382,7 @@ impl TextModel {
         &self,
         prompt: &str,
         class_count: usize,
+        controls: &ControlInputs,
     ) -> Result<Vec<String>, DynamoError> {
         let request = self.request(
             std::slice::from_ref(&prompt.to_string()),
@@ -264,6 +396,7 @@ impl TextModel {
                 )]
                 .into(),
             },
+            controls,
         );
         let response = self.client.infer(request).await?;
         self.classes(&response)
@@ -446,28 +579,6 @@ pub(crate) fn text_prompts<T: TextTask>(input: PromptInput) -> Result<Vec<String
     }
 }
 
-/// Reject request controls the Triton model plan owns, so a client relying on them gets an error instead of a silently different result.
-pub(crate) fn reject_controls<T: TextTask>(
-    controls: &[(&str, bool)],
-    priority: i64,
-) -> Result<(), DynamoError> {
-    let label = T::LABEL;
-    if let Some((field, _)) = controls.iter().find(|(_, set)| *set) {
-        return Err(invalid_argument(format!(
-            "the Triton {label} worker does not honor '{field}'. \
-             Send the field unset, or run the model behind a backend that honors it (vLLM)."
-        )));
-    }
-    // `priority` is always on the wire with a default of 0, so only a non-default value is rejected.
-    if priority != 0 {
-        return Err(invalid_argument(format!(
-            "the Triton {label} worker does not honor 'priority'; Triton's scheduling queue is not exposed to the sidecar. \
-             Send priority unset (0), or run the model behind a backend that honors it (vLLM)."
-        )));
-    }
-    Ok(())
-}
-
 /// Response model name: the request's, or the Triton model's when the request leaves it empty.
 pub(crate) fn response_model(requested: String, model: &TextModel) -> String {
     if requested.is_empty() {
@@ -543,6 +654,7 @@ impl<T: TextTask> RawEngine for TextEngine<T> {
             return Ok(Box::pin(futures::stream::once(async move { Ok(response) })));
         }
 
+        let controls = self.model.control_inputs::<T>(&request)?;
         let (request, prompts) = self.task.parse(&self.model, request)?;
         let task = self.task.clone();
         let model = self.model.clone();
@@ -550,8 +662,8 @@ impl<T: TextTask> RawEngine for TextEngine<T> {
         let context = ctx.inner_arc();
         Ok(Box::pin(async_stream::stream! {
             let response = async {
-                let rows = model.infer_rows(&prompts).await?;
-                task.respond(&model, request, &prompts, rows, &context_id).await
+                let rows = model.infer_rows(&prompts, &controls).await?;
+                task.respond(&model, request, &prompts, rows, &controls, &context_id).await
             };
             tokio::select! {
                 _ = context.stopped() => return,
@@ -580,7 +692,7 @@ mod tests {
 
     use super::{
         Classify, Embeddings, PromptInput, Rows, TextModel, bytes_tensor, parse_bytes_tensor,
-        reject_controls, text_prompts,
+        text_prompts,
     };
 
     pub(super) fn tensor(
@@ -740,7 +852,7 @@ mod tests {
         ))
         .unwrap();
         let prompts = ["ab".to_string(), "c".to_string()];
-        let request = batched.request(&prompts, Default::default());
+        let request = batched.request(&prompts, Default::default(), &Default::default());
         assert_eq!(request.inputs[0].datatype, "BYTES");
         assert_eq!(request.inputs[0].shape, [2, 1]);
         assert_eq!(
@@ -755,7 +867,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            unbatched.request(&prompts[..1], Default::default()).inputs[0].shape,
+            unbatched
+                .request(&prompts[..1], Default::default(), &Default::default())
+                .inputs[0]
+                .shape,
             [1]
         );
     }
@@ -807,15 +922,193 @@ mod tests {
         );
     }
 
+    /// A classify model declaring the text input, a FP32 output and the `controls` inputs, all optional.
+    fn controls_config(
+        max_batch_size: i32,
+        controls: &[(&str, inference::DataType)],
+    ) -> inference::ModelConfig {
+        use inference::DataType::{TypeFp32, TypeString};
+        let mut inputs = vec![tensor("TEXT", TypeString, &[1])];
+        inputs.extend(
+            controls
+                .iter()
+                .map(|(name, data_type)| tensor(name, *data_type, &[1])),
+        );
+        let mut config = config(max_batch_size, &inputs, &[tensor("probs", TypeFp32, &[2])]);
+        for input in &mut config.input[1..] {
+            input.optional = true;
+        }
+        config
+    }
+
+    const ALL_CONTROLS: [(&str, inference::DataType); 8] = [
+        ("truncate_prompt_tokens", inference::DataType::TypeInt64),
+        ("truncation_side", inference::DataType::TypeString),
+        ("add_special_tokens", inference::DataType::TypeBool),
+        ("use_activation", inference::DataType::TypeBool),
+        ("dimensions", inference::DataType::TypeInt64),
+        ("cache_salt", inference::DataType::TypeString),
+        ("mm_processor_kwargs", inference::DataType::TypeString),
+        ("priority", inference::DataType::TypeInt64),
+    ];
+
     #[test]
-    fn rejects_controls_and_priority() {
-        assert!(reject_controls::<Classify>(&[("use_activation", false)], 0).is_ok());
-        let error = reject_controls::<Classify>(&[("a", false), ("cache_salt", true)], 0)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("does not honor 'cache_salt'"), "{error}");
-        let error = reject_controls::<Classify>(&[], 3).unwrap_err().to_string();
-        assert!(error.contains("'priority'"), "{error}");
+    fn resolves_control_inputs_at_startup() {
+        use inference::DataType::{TypeFp16, TypeInt32, TypeInt64};
+        let mut config = controls_config(8, &ALL_CONTROLS);
+        for (name, data_type, dims) in [("ids", TypeInt32, vec![-1]), ("scale", TypeFp16, vec![1])]
+        {
+            config.input.push(inference::ModelInput {
+                name: name.to_string(),
+                data_type: data_type as i32,
+                dims,
+                optional: true,
+                ..Default::default()
+            });
+        }
+        // Beside optional STRING inputs, the text input is the required one.
+        let model = resolve(&config).unwrap();
+        assert_eq!(model.input, "TEXT");
+        // Only `dims: [ 1 ]` inputs of a type a JSON value can fill take request fields.
+        let names: Vec<_> = model
+            .controls
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ALL_CONTROLS.map(|(name, _)| name));
+
+        let mut required = controls_config(8, &[("truncate_prompt_tokens", TypeInt64)]);
+        required.input[1].optional = false;
+        let error = resolve(&required).err().unwrap();
+        assert!(error.contains("[\"truncate_prompt_tokens\"]"), "{error}");
+    }
+
+    #[test]
+    fn sends_each_set_control_as_a_typed_tensor_per_prompt() {
+        let request = serde_json::json!({
+            "model": "m", "input": ["ab", "c"], "user": "u", "truncate_prompt_tokens": -1,
+            "truncation_side": "left", "add_special_tokens": true, "use_activation": false,
+            "dimensions": 64, "cache_salt": "salt", "mm_processor_kwargs": {"a": [1]},
+            "priority": 7, "nvext": null,
+        });
+        let prompts = ["ab".to_string(), "c".to_string()];
+        let batched = resolve(&controls_config(8, &ALL_CONTROLS)).unwrap();
+        let inputs = batched.control_inputs::<Classify>(&request).unwrap();
+        let request = batched.request(&prompts, Default::default(), &inputs);
+        let tensors: Vec<_> = request
+            .inputs
+            .iter()
+            .map(|input| {
+                (
+                    input.name.as_str(),
+                    input.datatype.as_str(),
+                    input.shape.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tensors,
+            [
+                ("TEXT", "BYTES", vec![2, 1]),
+                ("truncate_prompt_tokens", "INT64", vec![2, 1]),
+                ("truncation_side", "BYTES", vec![2, 1]),
+                ("add_special_tokens", "BOOL", vec![2, 1]),
+                ("use_activation", "BOOL", vec![2, 1]),
+                ("dimensions", "INT64", vec![2, 1]),
+                ("cache_salt", "BYTES", vec![2, 1]),
+                ("mm_processor_kwargs", "BYTES", vec![2, 1]),
+                ("priority", "INT64", vec![2, 1]),
+            ]
+        );
+        let raw = &request.raw_input_contents;
+        assert_eq!(raw[1], [(-1_i64).to_le_bytes(); 2].concat());
+        assert_eq!(raw[2], bytes_tensor(["left", "left"].into_iter()));
+        assert_eq!(raw[3], [1, 1]);
+        assert_eq!(raw[4], [0, 0]);
+        assert_eq!(raw[5], [64_i64.to_le_bytes(); 2].concat());
+        assert_eq!(raw[6], bytes_tensor(["salt", "salt"].into_iter()));
+        assert_eq!(
+            raw[7],
+            bytes_tensor([r#"{"a":[1]}"#, r#"{"a":[1]}"#].into_iter())
+        );
+        assert_eq!(raw[8], [7_i64.to_le_bytes(); 2].concat());
+
+        let unbatched = resolve(&controls_config(0, &ALL_CONTROLS)).unwrap();
+        let single = serde_json::json!({"input": "ab", "add_special_tokens": true});
+        let inputs = unbatched.control_inputs::<Classify>(&single).unwrap();
+        let request = unbatched.request(&prompts[..1], Default::default(), &inputs);
+        assert!(request.inputs.iter().all(|input| input.shape == [1]));
+        assert_eq!(request.raw_input_contents[1], [1]);
+
+        // `priority: 0` is the wire default, not a control.
+        let inputs = batched
+            .control_inputs::<Classify>(&serde_json::json!({"input": "a", "priority": 0}))
+            .unwrap();
+        assert_eq!(
+            batched
+                .request(&prompts, Default::default(), &inputs)
+                .inputs
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn refuses_a_control_whose_json_type_does_not_fit_its_input() {
+        use inference::DataType::{TypeBool, TypeInt8, TypeInt64, TypeString, TypeUint8};
+        let model = resolve(&controls_config(
+            8,
+            &[
+                ("truncate_prompt_tokens", TypeInt64),
+                ("add_special_tokens", TypeBool),
+                ("cache_salt", TypeString),
+                ("small", TypeInt8),
+                ("count", TypeUint8),
+            ],
+        ))
+        .unwrap();
+        for (field, value) in [
+            ("small", serde_json::json!(-128)),
+            ("count", serde_json::json!(255)),
+            ("cache_salt", serde_json::json!({"a": 1})),
+        ] {
+            let request = serde_json::json!({"input": "a", field: value});
+            assert!(
+                model.control_inputs::<Classify>(&request).is_ok(),
+                "{request}"
+            );
+        }
+        for (field, value, declared) in [
+            (
+                "truncate_prompt_tokens",
+                serde_json::json!("128"),
+                "TYPE_INT64",
+            ),
+            (
+                "truncate_prompt_tokens",
+                serde_json::json!(1.5),
+                "TYPE_INT64",
+            ),
+            ("add_special_tokens", serde_json::json!(1), "TYPE_BOOL"),
+            ("cache_salt", serde_json::json!(5), "TYPE_STRING"),
+            ("small", serde_json::json!(128), "TYPE_INT8"),
+            ("count", serde_json::json!(-1), "TYPE_UINT8"),
+        ] {
+            let request = serde_json::json!({"input": "a", field: value});
+            let error = match model.control_inputs::<Classify>(&request) {
+                Ok(_) => panic!("accepted {request}"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            let error = error.to_string();
+            assert!(
+                error.contains(&format!("declares input '{field}' as {declared}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -931,6 +1224,135 @@ mod tests {
         let header = String::from_utf8_lossy(&requests[2].1);
         assert!(header.contains(r#""classification":3"#), "{header}");
         assert!(header.contains(r#""shape":[1,1]"#), "{header}");
+    }
+
+    #[tokio::test]
+    async fn sends_controls_on_the_score_and_label_requests() {
+        use crate::http::tests::{Reply, infer_reply, serve, transport};
+
+        let (endpoint, server) = serve(vec![
+            Reply::json("200 OK", serde_json::json!({})),
+            infer_reply("probs", "FP32", &[1, 2], fp32(&[0.9, 0.1])),
+            infer_reply(
+                "probs",
+                "BYTES",
+                &[1, 2],
+                bytes_tensor(["0.9:0:positive", "0.1:1:negative"].into_iter()),
+            ),
+        ])
+        .await;
+        let endpoint =
+            dynamo_backend_common::transport::HttpEndpoint::parse(&endpoint, "test").unwrap();
+        let client = crate::client::TritonClient::from_http(
+            crate::http::HttpClient::connect(&endpoint, transport())
+                .await
+                .unwrap(),
+        );
+        let mut model_config = controls_config(8, &ALL_CONTROLS);
+        model_config.output[0].label_filename = "labels.txt".to_string();
+        let model = TextModel::new::<Classify>("model", &model_config, client).unwrap();
+        let engine = super::TextEngine::new(Classify::default(), model);
+
+        let response = generate(
+            &engine,
+            serde_json::json!({
+                "model": "model", "input": "good", "user": "u", "truncate_prompt_tokens": 128,
+                "truncation_side": "right", "add_special_tokens": false, "use_activation": false,
+            }),
+        )
+        .await;
+        assert_eq!(response["data"][0]["label"], "positive");
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        for (_, body) in &requests[1..3] {
+            let header: serde_json::Value = serde_json::Deserializer::from_slice(body)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            let inputs: Vec<_> = header["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|input| {
+                    format!(
+                        "{}:{}",
+                        input["name"].as_str().unwrap(),
+                        input["datatype"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            assert_eq!(
+                inputs,
+                [
+                    "TEXT:BYTES",
+                    "truncate_prompt_tokens:INT64",
+                    "truncation_side:BYTES",
+                    "add_special_tokens:BOOL",
+                    "use_activation:BOOL",
+                ]
+            );
+        }
+    }
+
+    async fn assert_refuses_control<T: super::TextTask>(
+        engine: &super::TextEngine<T>,
+        field: &str,
+        value: serde_json::Value,
+    ) {
+        let request = serde_json::json!({"model": "model", "input": "a", field: value});
+        let context = dynamo_backend_common::GenerateContext::new(
+            dynamo_backend_common::testing::mock_context(),
+            None,
+        );
+        let error = match dynamo_backend_common::RawEngine::generate(engine, request, context).await
+        {
+            Ok(_) => panic!("accepted undeclared '{field}'"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("does not accept '{field}'")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_an_undeclared_control_before_inference() {
+        let config = controls_config(8, &[]);
+        let client = crate::client::TritonClient::for_tests;
+        let classify = super::TextEngine::new(
+            Classify::default(),
+            TextModel::new::<Classify>("model", &config, client()).unwrap(),
+        );
+        for (field, value) in [
+            ("truncate_prompt_tokens", serde_json::json!(5)),
+            ("truncation_side", serde_json::json!("left")),
+            ("add_special_tokens", serde_json::json!(true)),
+            ("use_activation", serde_json::json!(false)),
+            ("cache_salt", serde_json::json!("s")),
+            ("mm_processor_kwargs", serde_json::json!({"a": 1})),
+            ("priority", serde_json::json!(1)),
+        ] {
+            assert_refuses_control(&classify, field, value).await;
+        }
+        let embeddings = super::TextEngine::new(
+            Embeddings,
+            TextModel::new::<Embeddings>("model", &config, client()).unwrap(),
+        );
+        for (field, value) in [
+            ("truncate_prompt_tokens", serde_json::json!(5)),
+            ("add_special_tokens", serde_json::json!(false)),
+            ("dimensions", serde_json::json!(8)),
+        ] {
+            assert_refuses_control(&embeddings, field, value).await;
+        }
     }
 
     #[tokio::test]
@@ -1123,7 +1545,7 @@ mod tests {
             "returned 1 row(s) for 2 input(s)",
             "declares batching but returned shape [6]; expected a leading batch axis",
         ] {
-            let error = match model.infer_rows(&prompts).await {
+            let error = match model.infer_rows(&prompts, &Default::default()).await {
                 Ok(_) => panic!("accepted a malformed output"),
                 Err(error) => error,
             };
@@ -1135,7 +1557,7 @@ mod tests {
         }
 
         // A Triton failure keeps its mapped error type.
-        let error = match model.infer_rows(&prompts).await {
+        let error = match model.infer_rows(&prompts, &Default::default()).await {
             Ok(_) => panic!("Triton failure ignored"),
             Err(error) => error,
         };

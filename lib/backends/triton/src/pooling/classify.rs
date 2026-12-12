@@ -16,9 +16,7 @@ use dynamo_frontend_protocols::openai::classify::{
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use super::{
-    PromptInput, Rows, TextModel, TextTask, reject_controls, response_model, text_prompts,
-};
+use super::{ControlInputs, PromptInput, Rows, TextModel, TextTask, response_model, text_prompts};
 
 /// Class labels by class index, learned from Triton once per model.
 type Labels = Arc<Vec<Option<String>>>;
@@ -44,7 +42,13 @@ impl Classify {
     ///
     /// Triton keeps a model's `label_filename` server-side and exposes labels only through the KServe classification extension, whose scores are rounded to six decimals.
     /// Probabilities therefore come from the raw FP32 output, and the labels are fetched with a classification request for every class and cached once the fetch succeeds.
-    async fn labels(&self, model: &TextModel, prompt: &str, class_count: usize) -> Labels {
+    async fn labels(
+        &self,
+        model: &TextModel,
+        prompt: &str,
+        class_count: usize,
+        controls: &ControlInputs,
+    ) -> Labels {
         let mut cache = self.labels.lock().await;
         if let Some(labels) = cache
             .labels
@@ -59,7 +63,7 @@ impl Classify {
         {
             return Arc::new(vec![None; class_count]);
         }
-        match model.classify(prompt, class_count).await {
+        match model.classify(prompt, class_count, controls).await {
             Ok(classes) => {
                 let labels = Arc::new(parse_labels(&classes, class_count));
                 cache.labels = Some(labels.clone());
@@ -83,6 +87,14 @@ impl TextTask for Classify {
     const FLAG: &'static str = "--classify";
 
     type Request = NvCreateClassifyRequest;
+    const FIELDS: &'static [&'static str] = &[
+        "model",
+        "input",
+        "user",
+        "request_id",
+        "nvext",
+        "encoding_format",
+    ];
 
     fn parse(
         &self,
@@ -107,21 +119,6 @@ impl TextTask for Classify {
             };
         let prompts = text_prompts::<Self>(input)?;
         model.check_batch::<Self>(&prompts)?;
-        // Tokenization, the classifier activation, processor kwargs, and prefix caching are owned by the Triton model.
-        reject_controls::<Self>(
-            &[
-                ("use_activation", request.use_activation.is_some()),
-                ("add_special_tokens", request.add_special_tokens.is_some()),
-                (
-                    "truncate_prompt_tokens",
-                    request.truncate_prompt_tokens.is_some(),
-                ),
-                ("truncation_side", request.truncation_side.is_some()),
-                ("mm_processor_kwargs", request.mm_processor_kwargs.is_some()),
-                ("cache_salt", request.cache_salt.is_some()),
-            ],
-            request.priority,
-        )?;
         Ok((request, prompts))
     }
 
@@ -131,6 +128,7 @@ impl TextTask for Classify {
         request: Self::Request,
         prompts: &[String],
         rows: Rows,
+        controls: &ControlInputs,
         context_id: &str,
     ) -> Result<Value, DynamoError> {
         let mut labels: Option<Labels> = None;
@@ -139,7 +137,7 @@ impl TextTask for Classify {
             let label = match argmax(row) {
                 Some(class) if model.labelled() => {
                     if labels.is_none() {
-                        labels = Some(self.labels(model, &prompts[0], row.len()).await);
+                        labels = Some(self.labels(model, &prompts[0], row.len(), controls).await);
                     }
                     labels
                         .as_ref()
@@ -267,22 +265,6 @@ mod tests {
                 json!({"model": "m", "input": ["a", "a", "a", "a", "a"]}),
                 "at most 4 prompts",
             ),
-            (
-                json!({"model": "m", "input": "a", "use_activation": false}),
-                "'use_activation'",
-            ),
-            (
-                json!({"model": "m", "input": "a", "truncation_side": "left"}),
-                "'truncation_side'",
-            ),
-            (
-                json!({"model": "m", "input": "a", "cache_salt": "s"}),
-                "'cache_salt'",
-            ),
-            (
-                json!({"model": "m", "input": "a", "priority": 1}),
-                "'priority'",
-            ),
             (json!({"model": "m"}), "invalid classify request"),
         ] {
             let error = parse(request.clone()).unwrap_err();
@@ -307,7 +289,7 @@ mod tests {
             .unwrap();
         let rows = Rows::new(vec![0.1, 0.7, 0.2, 0.5, 0.4, 0.1], &[2, 3], true).unwrap();
         let response = task
-            .respond(&model, request, &prompts, rows, "ctx")
+            .respond(&model, request, &prompts, rows, &Default::default(), "ctx")
             .await
             .unwrap();
         assert_eq!(response["id"], "classify-r1");
@@ -326,7 +308,7 @@ mod tests {
             .unwrap();
         let rows = Rows::new(vec![1.0, 0.0, 0.0], &[1, 3], true).unwrap();
         let response = task
-            .respond(&model, request, &prompts, rows, "ctx")
+            .respond(&model, request, &prompts, rows, &Default::default(), "ctx")
             .await
             .unwrap();
         assert_eq!(response["id"], "classify-ctx");
@@ -400,7 +382,7 @@ mod tests {
         let width = probs.len() as i64;
         let rows = Rows::new(probs, &[1, width], true).unwrap();
         let response = task
-            .respond(model, request, &prompts, rows, "ctx")
+            .respond(model, request, &prompts, rows, &Default::default(), "ctx")
             .await
             .unwrap();
         response["data"][0]["label"].clone()
