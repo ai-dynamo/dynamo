@@ -159,6 +159,35 @@ invalidates a conditional media plan: release its decode booking and return retr
 A failed decision falls back to remote prefill, except for `Cancelled` and `InvalidArgument`
 errors, which return to the client.
 
+### Session order of speculative decoding
+
+A decode set uses the session order when the card of its workers has, in `runtime_data`,
+`disagg_spec_decode` with `"version": 1` and `"order": "session"`, and `draft_model` with the
+name of a second model. The frontend then installs a `SessionOrder` on the `PrefillRouter` of
+that set and gives the decode `KvRouter` the cache term. Other sets do not change.
+
+The adapters are the decode workers of the draft model. One request to an adapter is one draft
+session. The prefill workers of the draft model stand for the draft prefill servers.
+
+1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
+2. Wait for a free session of an adapter that has a paired target decoder. Each adapter has
+   at most `sessions` open requests. This is the only wait.
+3. Select a prefill worker of the draft model (`reserve_prefill_worker`, no request) and read
+   `producer_index` from its card.
+4. Run the stock prefill leg and the adapter request at the same time. The adapter request is
+   the same request with `extra_args.disagg_spec_decode = {"version": 1, "producer_index": I}`.
+   It goes directly to the selected adapter.
+5. When the prefill result and the first frame of the adapter are there, send the decode
+   request with `extra_args.disagg_spec_decode = {"version": 1, "descriptor": D}`.
+   `routing.allowed_worker_ids` permits only the decoders whose `pairing` is that of the
+   adapter. The first frame does not go to the client.
+6. When the decode stream ends or the client drops it, stop the adapter request. The session
+   count of the adapter is free when the adapter closes its stream.
+
+The first frame of the adapter has a time limit of 30 s. A failure of the adapter request
+fails the client request and stops the other legs. There are no retries. Only KV routing
+applies `allowed_worker_ids`, thus the session order needs the KV router mode.
+
 ## What selection reads from a request
 
 | Input | Source |

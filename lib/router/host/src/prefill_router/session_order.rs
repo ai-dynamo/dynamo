@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The session order of disaggregated speculative decoding.
+//!
+//! A target model whose decode workers publish `disagg_spec_decode` with `"order": "session"`
+//! needs a draft session before its decode request. The draft model is a second model. Its
+//! decode workers are the adapters: one request to an adapter is one draft session. Its prefill
+//! workers stand for the draft prefill servers.
+//!
+//! For each request, [`PrefillRouter`] does these steps:
+//!
+//! 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
+//! 2. Wait for a free session of an adapter. This is the only wait.
+//! 3. Select the draft prefill server and read its `producer_index`. No request goes to it.
+//! 4. Run the stock prefill leg and the adapter request at the same time.
+//! 5. Send the decode request with the descriptor of the adapter, only to a target decoder
+//!    that has the pairing tag of the adapter.
+//! 6. Stop the adapter request when the decode stream ends.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use dynamo_model_card::{
+    local_model::runtime_config::ModelRuntimeConfig, model_card::ModelDeploymentCard,
+};
+use dynamo_router_protocol::worker::WorkerId;
+use dynamo_runtime::{
+    engine::AsyncEngineContext,
+    error::{DynamoError, ErrorClass},
+    pipeline::{
+        AsyncEngineContextProvider, Context, ManyOut, PushRouter, PushRouterOptions,
+        ResponseStream, RouterMode, SingleIn,
+    },
+    protocols::{EndpointId, annotated::Annotated, maybe_error::MaybeError},
+};
+use dynamo_scheduler::host::RoutingConstraints;
+use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
+use futures::StreamExt;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::{DraftModelPools, PrefillReservation, PrefillRouter};
+use crate::{LlmDispatch, routing_host::cancelled_error};
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+
+/// Key of the block in cards, in `extra_args` and in the first frame of the adapter.
+pub const DISAGG_SPEC_DECODE: &str = "disagg_spec_decode";
+const VERSION: u64 = 1;
+/// Card key of a target decoder: the name of the draft model.
+const DRAFT_MODEL: &str = "draft_model";
+/// Time limit for the first frame of the adapter.
+const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(30);
+
+type LlmStream = ManyOut<Annotated<LLMEngineOutput>>;
+
+/// Return the draft model when the card of a decode worker asks for the session order.
+pub fn session_draft_model(card: &ModelDeploymentCard) -> Option<String> {
+    let data = &card.runtime_config.runtime_data;
+    let block = data.get(DISAGG_SPEC_DECODE)?;
+    if block.get("version")?.as_u64()? != VERSION || block.get("order")?.as_str()? != "session" {
+        return None;
+    }
+    Some(data.get(DRAFT_MODEL)?.as_str()?.to_string())
+}
+
+fn block(config: &ModelRuntimeConfig) -> Option<&Value> {
+    config.runtime_data.get(DISAGG_SPEC_DECODE)
+}
+
+fn pairing(config: &ModelRuntimeConfig) -> Option<&str> {
+    block(config)?.get("pairing")?.as_str()
+}
+
+/// An error of the draft side. The migration stage does not try this class again.
+fn draft_error(message: String) -> DynamoError {
+    DynamoError::builder()
+        .class(ErrorClass::Unavailable)
+        .message(message)
+        .build()
+}
+
+/// Put the block into `extra_args` of the request.
+fn set_block(request: &mut PreprocessedRequest, value: Value) {
+    let mut extra_args = request
+        .extra_args
+        .take()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    extra_args[DISAGG_SPEC_DECODE] = value;
+    request.extra_args = Some(extra_args);
+}
+
+/// The path to the adapters: the decode endpoint of the draft model.
+struct Adapters {
+    endpoint_id: EndpointId,
+    router: PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    configs: RuntimeConfigWatch,
+}
+
+/// The session order of one target model. Install it with
+/// [`PrefillRouter::set_session_order`].
+pub struct SessionOrder {
+    draft_model: String,
+    /// Cards of the target decoders. Each card has the pairing tag of its decoder.
+    decoders: RuntimeConfigWatch,
+    /// Context length of the target model, for the default of `max_tokens`.
+    context_length: u32,
+    /// Open adapter requests: one semaphore with `sessions` permits for each adapter.
+    sessions: Mutex<HashMap<WorkerId, Arc<Semaphore>>>,
+    adapters: tokio::sync::Mutex<Option<Arc<Adapters>>>,
+    /// Final hop to the adapters. `None` uses the request plane.
+    pub(super) dispatch: Option<LlmDispatch>,
+}
+
+impl SessionOrder {
+    pub fn new(draft_model: String, decoders: RuntimeConfigWatch, context_length: u32) -> Self {
+        Self {
+            draft_model,
+            decoders,
+            context_length,
+            sessions: Mutex::new(HashMap::new()),
+            adapters: tokio::sync::Mutex::new(None),
+            dispatch: None,
+        }
+    }
+
+    /// Make `seed` and `max_tokens` explicit before the legs start.
+    pub(super) fn make_explicit(&self, request: &mut PreprocessedRequest) {
+        let prompt_len = request.token_ids.len() as u32;
+        request
+            .sampling_options
+            .seed
+            .get_or_insert_with(|| i64::from(rand::random::<u32>() >> 1));
+        request
+            .stop_conditions
+            .max_tokens
+            .get_or_insert(self.context_length.saturating_sub(prompt_len));
+    }
+
+    async fn adapters(
+        &self,
+        router: &PrefillRouter,
+        pools: &DraftModelPools,
+    ) -> Result<Arc<Adapters>> {
+        let endpoint_id = pools.adapters.id();
+        let mut adapters = self.adapters.lock().await;
+        if let Some(adapters) = adapters.as_ref().filter(|a| a.endpoint_id == endpoint_id) {
+            return Ok(adapters.clone());
+        }
+        let configs = router
+            .provider
+            .get_or_create_runtime_config_watcher(&pools.adapters)
+            .await?;
+        let router = PushRouter::from_client_with_options(
+            pools.adapters.client().await?,
+            RouterMode::Direct,
+            PushRouterOptions {
+                dispatch: self.dispatch.clone(),
+                // The adapter request has no frames after the first one. The inactivity
+                // limit of the fault detection must not end it or mark the adapter down.
+                fault_detection: false,
+                ..crate::plugins::push_router_options()
+            },
+        )
+        .await?;
+        let built = Arc::new(Adapters {
+            endpoint_id,
+            router,
+            configs,
+        });
+        *adapters = Some(built.clone());
+        Ok(built)
+    }
+
+    /// Get a session of an adapter and prepare the adapter request. The request starts in
+    /// [`Session::first_frame`].
+    pub(super) async fn open(
+        &self,
+        router: &PrefillRouter,
+        request: &PreprocessedRequest,
+        source: &Context<()>,
+    ) -> Result<Session> {
+        let client = source.context();
+        let Some(pools) = router.provider.draft_model_pools(&self.draft_model) else {
+            return Err(
+                draft_error(format!("draft model {} has no adapter", self.draft_model)).into(),
+            );
+        };
+        let adapters = self.adapters(router, &pools).await?;
+
+        let mut candidates = Vec::new();
+        {
+            let decoders = self.decoders.borrow();
+            for (adapter_id, config) in adapters.configs.borrow().iter() {
+                let sessions = block(config).and_then(|block| block.get("sessions")?.as_u64());
+                let (Some(tag), Some(sessions)) = (pairing(config), sessions) else {
+                    continue;
+                };
+                // An adapter is of use only when a target decoder has its pairing tag.
+                if !decoders
+                    .values()
+                    .any(|decoder| pairing(decoder) == Some(tag))
+                {
+                    continue;
+                }
+                let semaphore = self
+                    .sessions
+                    .lock()
+                    .entry(*adapter_id)
+                    .or_insert_with(|| Arc::new(Semaphore::new(sessions as usize)))
+                    .clone();
+                candidates.push((*adapter_id, tag.to_string(), semaphore));
+            }
+        }
+        if candidates.is_empty() {
+            return Err(draft_error(format!(
+                "draft model {} has no adapter with a paired target decoder",
+                self.draft_model
+            ))
+            .into());
+        }
+        // The adapter with the most free sessions is first.
+        candidates
+            .sort_by_key(|(_, _, semaphore)| std::cmp::Reverse(semaphore.available_permits()));
+        let waits = candidates.into_iter().map(|(adapter_id, tag, semaphore)| {
+            Box::pin(async move {
+                let permit = semaphore.acquire_owned().await?;
+                anyhow::Ok((adapter_id, tag, permit))
+            })
+        });
+        let (adapter_id, pairing, permit) = tokio::select! {
+            (admitted, _, _) = futures::future::select_all(waits) => admitted?,
+            _ = client.stopped() => return Err(cancelled_error(client.id())),
+        };
+
+        let (reservation, producer_index) = match &pools.prefill {
+            Some(prefill) => {
+                prefill
+                    .reserve_producer(source.id(), &request.token_ids)
+                    .await
+            }
+            None => (None, None),
+        };
+        let mut block = json!({"version": VERSION});
+        if let Some(producer_index) = producer_index {
+            block["producer_index"] = json!(producer_index);
+        }
+        let mut adapter_request = request.clone();
+        set_block(&mut adapter_request, block);
+        let adapter_request = Context::with_id_and_metadata(
+            adapter_request,
+            source.id().to_string(),
+            source.metadata().clone(),
+        );
+        tracing::debug!(
+            request_id = source.id(),
+            adapter_id,
+            pairing,
+            ?producer_index,
+            "Session order selected an adapter"
+        );
+        Ok(Session {
+            adapter_id,
+            pairing,
+            adapters,
+            decoders: self.decoders.clone(),
+            context: adapter_request.context(),
+            request: Some(adapter_request),
+            stream: None,
+            held: Some((permit, reservation)),
+        })
+    }
+}
+
+impl PrefillRouter {
+    /// Select a prefill worker of this model for the tokens: the KV-aware choice. No request
+    /// goes to the worker. Return the booking and the `producer_index` of the card of the
+    /// worker.
+    async fn reserve_producer(
+        &self,
+        request_id: &str,
+        token_ids: &[u32],
+    ) -> (Option<PrefillReservation>, Option<u64>) {
+        let reservation = match self
+            .reserve_prefill_worker(
+                request_id,
+                token_ids,
+                None,
+                None,
+                None,
+                0.0,
+                0,
+                None,
+                None,
+                RoutingConstraints::default(),
+            )
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                tracing::warn!(request_id, %error, "Session order found no draft prefill server");
+                return (None, None);
+            }
+        };
+        let producer_index = self
+            .binding()
+            .and_then(|binding| {
+                self.provider.worker_runtime_data(
+                    &binding.endpoint_id,
+                    reservation.worker_id(),
+                    DISAGG_SPEC_DECODE,
+                )
+            })
+            .and_then(|block| block.get("producer_index")?.as_u64());
+        (Some(reservation), producer_index)
+    }
+}
+
+/// One draft session: one open request to one adapter. The drop of the session stops the
+/// adapter request.
+pub(super) struct Session {
+    adapter_id: WorkerId,
+    pairing: String,
+    adapters: Arc<Adapters>,
+    decoders: RuntimeConfigWatch,
+    /// Context of the adapter request. A stop of this context ends the draft session.
+    context: Arc<dyn AsyncEngineContext>,
+    request: Option<SingleIn<PreprocessedRequest>>,
+    stream: Option<LlmStream>,
+    /// The session count of the adapter and the booking of the draft prefill server.
+    held: Option<(OwnedSemaphorePermit, Option<PrefillReservation>)>,
+}
+
+impl Session {
+    /// Send the adapter request and read its first frame. Return the descriptor. The first
+    /// frame does not go to the client.
+    pub(super) async fn first_frame(&mut self) -> Result<Value> {
+        let adapter_id = self.adapter_id;
+        let request = self
+            .request
+            .take()
+            .expect("the adapter request starts one time");
+        let frame = tokio::time::timeout(FIRST_FRAME_LIMIT, async {
+            let stream = self
+                .adapters
+                .router
+                .direct(request, adapter_id)
+                .await
+                .map_err(|error| {
+                    draft_error(format!(
+                        "the request to adapter {adapter_id} failed: {error:#}"
+                    ))
+                })?;
+            Ok::<_, DynamoError>(self.stream.insert(stream).next().await)
+        })
+        .await
+        .map_err(|_| {
+            draft_error(format!(
+                "adapter {adapter_id} sent no first frame in {} s",
+                FIRST_FRAME_LIMIT.as_secs()
+            ))
+        })??;
+        let Some(frame) = frame else {
+            return Err(draft_error(format!(
+                "adapter {adapter_id} closed the request before the first frame"
+            ))
+            .into());
+        };
+        if let Some(error) = frame.err() {
+            return Err(
+                draft_error(format!("adapter {adapter_id} refused the session: {error}")).into(),
+            );
+        }
+        frame
+            .data
+            .and_then(|output| output.disaggregated_params)
+            .and_then(|params| params.get(DISAGG_SPEC_DECODE)?.get("descriptor").cloned())
+            .ok_or_else(|| {
+                draft_error(format!(
+                    "the first frame of adapter {adapter_id} has no descriptor"
+                ))
+                .into()
+            })
+    }
+
+    /// Put the descriptor into the decode request. Permit only the target decoders that have
+    /// the pairing tag of the adapter.
+    pub(super) fn prepare_decode(&self, request: &mut PreprocessedRequest, descriptor: Value) {
+        set_block(
+            request,
+            json!({"version": VERSION, "descriptor": descriptor}),
+        );
+        let paired: HashSet<WorkerId> = self
+            .decoders
+            .borrow()
+            .iter()
+            .filter(|(_, config)| pairing(config) == Some(self.pairing.as_str()))
+            .map(|(decoder_id, _)| *decoder_id)
+            .collect();
+        request.routing_mut().allowed_worker_ids = Some(paired);
+    }
+
+    /// Wait until the adapter request fails. The adapter keeps the request open, thus an end
+    /// of its stream is a failure.
+    async fn failed(&mut self) -> DynamoError {
+        let adapter_id = self.adapter_id;
+        let Some(stream) = self.stream.as_mut() else {
+            return std::future::pending().await;
+        };
+        loop {
+            match stream.next().await {
+                Some(frame) => {
+                    if let Some(error) = frame.err() {
+                        return draft_error(format!("adapter {adapter_id} failed: {error}"));
+                    }
+                }
+                None => return draft_error(format!("adapter {adapter_id} closed the request")),
+            }
+        }
+    }
+
+    /// Pass the decode stream to the client and hold the session until that stream ends or
+    /// the client drops it. A failure of the adapter request fails the client request and
+    /// stops the decode leg.
+    pub(super) fn guard(mut self, mut decode: LlmStream) -> LlmStream {
+        let context = decode.context();
+        let decode_context = context.clone();
+        let stream = async_stream::stream! {
+            let mut failed = false;
+            while !failed {
+                let item = tokio::select! {
+                    biased;
+                    item = decode.next() => item,
+                    error = self.failed() => {
+                        failed = true;
+                        decode_context.stop_generating();
+                        Some(Annotated::from_err(error))
+                    }
+                };
+                match item {
+                    Some(item) => yield item,
+                    None => break,
+                }
+            }
+        };
+        ResponseStream::new(Box::pin(stream), context)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.context.stop_generating();
+        let held = self.held.take();
+        // The adapter request is open until the adapter closes its stream. Hold the session
+        // count and the booking until then.
+        if let (Some(mut stream), Ok(runtime)) =
+            (self.stream.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move {
+                while stream.next().await.is_some() {}
+                drop(held);
+            });
+        }
+    }
+}

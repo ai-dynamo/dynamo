@@ -678,6 +678,13 @@ impl ModelWatcher {
                 None
             };
 
+            // The session order of speculative decoding keeps the cache term on
+            // the decode leg. Decode has that term only with this setting.
+            let session_draft_model =
+                dynamo_router_host::prefill_router::session_draft_model(&card);
+            let mut decode_kv_config = router_config.kv_router_config.clone();
+            decode_kv_config.conditional_disagg_enabled |= session_draft_model.is_some();
+
             // Create the KV router whenever any routed pipeline will be built.
             // Python chat factories receive a Rust-routed engine, so they also
             // need the shared chooser in KV mode.
@@ -693,7 +700,7 @@ impl ModelWatcher {
                                 .clone(),
                             card.kv_cache_block_size,
                             &self.plugins,
-                            Some(router_config.kv_router_config.clone()),
+                            Some(decode_kv_config),
                             self.prefill_load_estimator.clone(),
                             card.worker_type,
                             WORKER_TYPE_DECODE, // This is the decode router
@@ -750,6 +757,19 @@ impl ModelWatcher {
             } else {
                 None
             };
+            if let (Some(prefill_chooser), Some(draft_model)) =
+                (&prefill_chooser, session_draft_model)
+            {
+                prefill_chooser.set_session_order(
+                    dynamo_router_host::prefill_router::SessionOrder::new(
+                        draft_model,
+                        self.manager
+                            .get_or_create_runtime_config_watcher(&endpoint)
+                            .await?,
+                        card.effective_context_length(),
+                    ),
+                );
+            }
 
             let encoder_chooser = if needs_preprocessed_routing {
                 Some(EncoderRouter::new_with_task_guard(
