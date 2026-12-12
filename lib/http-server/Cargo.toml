@@ -12,6 +12,7 @@ repository.workspace = true
 description = "Plane-independent production HTTP server for Dynamo services"
 
 [dependencies]
+dynamo-env-names = { workspace = true }
 dynamo-metrics = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
