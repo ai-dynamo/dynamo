@@ -85,10 +85,10 @@ For details on the cancellation architecture, see [Request Cancellation](../../.
 SGLang workers use Dynamo's graceful shutdown mechanism. When a `SIGTERM` or `SIGINT` is received:
 
 1. **Discovery unregister**: The worker is removed from service discovery so no new requests are routed to it
-2. **Grace period**: In-flight requests are allowed to complete
+2. **Grace period**: In-flight requests can keep running for a bounded grace period (configurable via `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS`, default 5s)
 3. **Deferred handlers**: SGLang's internal signal handlers (captured during startup via monkey-patching `loop.add_signal_handler`) are invoked after the graceful period
 
-This ensures zero dropped requests during rolling updates or scale-down events.
+When the grace period ends, the worker stops any generation that has not finished, and those requests end with an engine-shutdown error. The frontend can retry an interrupted request on another worker only when [request migration](../../../../../kubernetes/fault-tolerance/request-migration.md) is enabled (`--migration-limit` or `DYN_MIGRATION_LIMIT`, off by default) and the request is eligible for migration. For long generations, raise the grace period, and keep it below the pod's `terminationGracePeriodSeconds`.
 
 For more details, see [Graceful Shutdown](../../../../../kubernetes/fault-tolerance/graceful-shutdown.md).
 
