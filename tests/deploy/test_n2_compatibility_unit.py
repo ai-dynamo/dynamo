@@ -101,16 +101,16 @@ async def test_api_checks_rebuild_failed_port_forward(
 
 def test_matrix_uses_both_age_directions_without_candidate_controls():
     releases = json.loads((ROOT / "tests/deploy/n2/releases.json").read_text())
-    major, minor = map(int, DEFAULT_RELEASE_LINE.split("."))
-    previous = [releases[f"{major}.{minor - age}"] for age in (1, 2)]
+    n_minus_one = releases["1.7"]
+    n_minus_two = releases["1.6"]
     pairs = version_matrix(
         releases, DEFAULT_RELEASE_LINE, "candidate-fe", "candidate-wk"
     )
-    assert [(p.frontend, p.worker) for p in pairs] == [
-        (previous[0]["frontend"], "candidate-wk"),
-        ("candidate-fe", previous[0]["worker"]),
-        (previous[1]["frontend"], "candidate-wk"),
-        ("candidate-fe", previous[1]["worker"]),
+    assert pairs == [
+        VersionPair("old-frontend-1", n_minus_one["frontend"], "candidate-wk"),
+        VersionPair("old-worker-1", "candidate-fe", n_minus_one["worker"]),
+        VersionPair("old-frontend-2", n_minus_two["frontend"], "candidate-wk"),
+        VersionPair("old-worker-2", "candidate-fe", n_minus_two["worker"]),
     ]
 
 
@@ -139,7 +139,7 @@ def test_matrix_names_missing_release_catalog_entry():
 
 
 @pytest.mark.parametrize("scenario", ["chat", "embedding"])
-@pytest.mark.parametrize("worker_version", ["1.4.2", "1.5.0", "1.5.1", "1.6.0"])
+@pytest.mark.parametrize("worker_version", ["1.4.2", "1.5.0", "1.5.1", "1.7.1"])
 def test_example_patching_preserves_command_and_sets_component_versions(
     scenario, worker_version
 ):
