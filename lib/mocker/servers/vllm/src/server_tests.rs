@@ -340,12 +340,14 @@ fn role_validation_rejects_missing_ambiguous_or_malformed_handoffs() {
 
     let mut ambiguous = request("ambiguous");
     ambiguous.kv = Some(pb::KvCacheParameters {
-        kv_transfer_params: Some(Struct {
-            fields: BTreeMap::from([
-                ("do_remote_decode".to_string(), bool_value(true)),
-                ("do_remote_prefill".to_string(), bool_value(true)),
-            ]),
-        }),
+        kv_transfer_params_encoding: Some(
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(Struct {
+                fields: BTreeMap::from([
+                    ("do_remote_decode".to_string(), bool_value(true)),
+                    ("do_remote_prefill".to_string(), bool_value(true)),
+                ]),
+            }),
+        ),
         ..Default::default()
     });
     let error = PreparedRequest::new(ambiguous, &prefill_config, 4, None).unwrap_err();
@@ -354,12 +356,14 @@ fn role_validation_rejects_missing_ambiguous_or_malformed_handoffs() {
     for field in DECODE_RENDEZVOUS_FIELDS {
         let mut contradictory = request(field);
         contradictory.kv = Some(pb::KvCacheParameters {
-            kv_transfer_params: Some(Struct {
-                fields: BTreeMap::from([
-                    ("do_remote_decode".to_string(), bool_value(true)),
-                    (field.to_string(), number_value(1.0)),
-                ]),
-            }),
+            kv_transfer_params_encoding: Some(
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(Struct {
+                    fields: BTreeMap::from([
+                        ("do_remote_decode".to_string(), bool_value(true)),
+                        (field.to_string(), number_value(1.0)),
+                    ]),
+                }),
+            ),
             ..Default::default()
         });
         let error = PreparedRequest::new(contradictory, &prefill_config, 4, None).unwrap_err();
@@ -368,12 +372,14 @@ fn role_validation_rejects_missing_ambiguous_or_malformed_handoffs() {
 
     let mut malformed = request("malformed");
     malformed.kv = Some(pb::KvCacheParameters {
-        kv_transfer_params: Some(Struct {
-            fields: BTreeMap::from([
-                ("do_remote_prefill".to_string(), bool_value(true)),
-                ("remote_engine_id".to_string(), number_value(1.0)),
-            ]),
-        }),
+        kv_transfer_params_encoding: Some(
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(Struct {
+                fields: BTreeMap::from([
+                    ("do_remote_prefill".to_string(), bool_value(true)),
+                    ("remote_engine_id".to_string(), number_value(1.0)),
+                ]),
+            }),
+        ),
         ..Default::default()
     });
     let decode_config = MockerServerConfig {
@@ -613,9 +619,11 @@ fn decode_rejects_incomplete_or_flat_handoffs() {
     };
     let mut prefill_request = request("sentinel-source");
     prefill_request.kv = Some(pb::KvCacheParameters {
-        kv_transfer_params: Some(Struct {
-            fields: BTreeMap::from([("do_remote_decode".to_string(), bool_value(true))]),
-        }),
+        kv_transfer_params_encoding: Some(
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(Struct {
+                fields: BTreeMap::from([("do_remote_decode".to_string(), bool_value(true))]),
+            }),
+        ),
         ..Default::default()
     });
     let prepared = PreparedRequest::new(prefill_request, &prefill_config, 4, None).unwrap();
@@ -645,7 +653,9 @@ fn decode_rejects_incomplete_or_flat_handoffs() {
         }
         let mut decode_request = request("malformed-handoff");
         decode_request.kv = Some(pb::KvCacheParameters {
-            kv_transfer_params: Some(handoff),
+            kv_transfer_params_encoding: Some(
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(handoff),
+            ),
             ..Default::default()
         });
         let error = PreparedRequest::new(decode_request, &decode_config, 4, None).unwrap_err();

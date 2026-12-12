@@ -156,6 +156,7 @@ impl VllmMockerService {
                 })?
                 .unwrap_or_default(),
             effective_attention_block_size: Some(engine_args.block_size as u64),
+            num_hash_lookahead_tokens: None,
             rl_capabilities: None,
             proto_version: pb::VERSION.to_string(),
         };
@@ -528,6 +529,27 @@ impl pb::control_server::Control for VllmMockerService {
         _request: Request<pb::GetWeightVersionRequest>,
     ) -> Result<Response<pb::GetWeightVersionResponse>, Status> {
         Err(rl_control_unavailable())
+    }
+
+    async fn reset_prefix_cache(
+        &self,
+        _request: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        Err(Status::unimplemented("reset_prefix_cache"))
+    }
+
+    async fn start_profile(
+        &self,
+        _request: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        Err(Status::unimplemented("start_profile"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        Err(Status::unimplemented("stop_profile"))
     }
 }
 

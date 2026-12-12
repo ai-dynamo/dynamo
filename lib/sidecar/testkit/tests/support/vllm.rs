@@ -219,17 +219,11 @@ impl WireFixture for Fixture {
         assert_eq!(native.temperature, request.sampling_options.temperature);
         assert_eq!(
             native.decoding.as_ref().unwrap().presence_penalty,
-            request
-                .sampling_options
-                .presence_penalty
-                .unwrap_or_default()
+            request.sampling_options.presence_penalty
         );
         assert_eq!(
             native.decoding.as_ref().unwrap().frequency_penalty,
-            request
-                .sampling_options
-                .frequency_penalty
-                .unwrap_or_default()
+            request.sampling_options.frequency_penalty
         );
         assert!(native.response.as_ref().unwrap().output_logprobs);
         assert!(native.response.as_ref().unwrap().prompt_logprobs);
@@ -452,6 +446,9 @@ delegate_control! {
     finish_weight_update(pb::FinishWeightUpdateRequest) -> pb::FinishWeightUpdateResponse;
     update_weight_version(pb::UpdateWeightVersionRequest) -> pb::UpdateWeightVersionResponse;
     get_weight_version(pb::GetWeightVersionRequest) -> pb::GetWeightVersionResponse;
+    reset_prefix_cache(pb::ResetPrefixCacheRequest) -> pb::ResetPrefixCacheResponse;
+    start_profile(pb::StartProfileRequest) -> pb::StartProfileResponse;
+    stop_profile(pb::StopProfileRequest) -> pb::StopProfileResponse;
 }
 
 struct ControlledHealth {
@@ -608,7 +605,12 @@ impl HandoffFixture for Fixture {
             .into_iter()
             .find_map(|response| response.outputs?.finish_info?.kv_transfer_params)
             .expect("native prefill handoff");
-        let mut forwarded = decode_wire.kv.unwrap().kv_transfer_params.unwrap();
+        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+            mut forwarded,
+        )) = decode_wire.kv.unwrap().kv_transfer_params_encoding
+        else {
+            panic!("missing decode kv_transfer_params");
+        };
         assert_eq!(
             forwarded.fields["mocker_request_id"].kind,
             Some(prost_types_v14::value::Kind::StringValue(id.to_string()))
