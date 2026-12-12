@@ -23,6 +23,17 @@ def _carrier_absent(carrier_imports):
     carrier_imports()
 
 
+def test_import_error_describes_a_module_that_fails_to_load():
+    inner = ImportError("libavcodec.so: cannot open shared object file", name="av")
+    outer = ImportError("Please install vllm[audio] for audio support")
+    outer.__cause__ = inner
+
+    assert codec_errors.describe_import_error(outer) == (
+        "Please install vllm[audio] for audio support; failed to import module 'av': "
+        "libavcodec.so: cannot open shared object file"
+    )
+
+
 def test_video_message_names_codec_and_spec(monkeypatch):
     monkeypatch.setattr(codec_errors, "nvdec_available", lambda: True)
     err = video_decoder_missing("vllm", "opencv-python-headless", "cv2", "vp9")

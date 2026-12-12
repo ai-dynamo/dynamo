@@ -31,6 +31,7 @@ pytestmark = [
     pytest.mark.unit,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
+    pytest.mark.multimodal,
 ]
 
 
@@ -639,3 +640,62 @@ class TestImageLoaderCache:
         loader._cache_put("url2", _make_pil_image())
 
         assert len(loader._image_cache) == 0
+
+
+def _placeholder_import_error(module: str) -> ImportError:
+    """vLLM's lazy-import placeholder: a generic ImportError from the
+    ModuleNotFoundError that names the module."""
+    try:
+        try:
+            raise ModuleNotFoundError(f"No module named '{module}'", name=module)
+        except ModuleNotFoundError as mnfe:
+            raise ImportError("Please install vllm[audio] for audio support") from mnfe
+    except ImportError as outer:
+        return outer
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["data:audio/wav;base64,AAAA", "https://example.com/a"])
+@pytest.mark.parametrize(
+    "error, enrich",
+    [
+        (_placeholder_import_error("soundfile"), True),
+        (ImportError("Please install vllm[audio] for audio support"), False),
+        (ImportError("decoder failed to load", name="av"), False),
+    ],
+    ids=["chained-module", "unnamed-import", "named-import"],
+)
+async def test_connector_preserves_decoder_import_details(
+    url, error, enrich, monkeypatch
+):
+    """Both fetch routes add a hidden module name and preserve other import errors."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
+    monkeypatch.setattr(
+        media_connector_module, "fetch_bytes", AsyncMock(return_value=b"x")
+    )
+    monkeypatch.setattr(
+        connector_class.__mro__[1],
+        "load_from_url_async",
+        AsyncMock(side_effect=error),
+    )
+    connector = object.__new__(connector_class)
+    connector.allowed_media_domains = None
+    media_io = _stub_media_io()
+    media_io.load_bytes.side_effect = error
+
+    with pytest.raises(ImportError) as exc_info:
+        await connector.load_from_url_async(url, media_io)
+
+    if enrich:
+        assert exc_info.value.name == "soundfile"
+        assert (
+            "failed to import module 'soundfile': No module named 'soundfile'"
+            in str(exc_info.value)
+        )
+    else:
+        assert exc_info.value is error

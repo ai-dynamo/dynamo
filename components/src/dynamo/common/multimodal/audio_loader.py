@@ -28,6 +28,7 @@ from dynamo.common.multimodal.codec_errors import (
     SOUNDFILE_HOST_ERROR_CODES,
     MissingMediaDecoderError,
     audio_decoder_missing,
+    describe_import_error,
     raise_if_not_media,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri_head
@@ -218,11 +219,13 @@ class AudioLoader:
             # an unpinned stack; point at the validated bounded install
             # instead. NVDEC never decodes audio, so there is no hardware
             # alternative to mention.
+            cause = describe_import_error(exc)
             logger.error(
-                "No audio decoder available loading '%s'",
+                "No audio decoder available loading '%s': %s",
                 describe_media_source(audio_url),
+                cause,
             )
-            raise audio_decoder_missing("vllm", cause=str(exc)) from exc
+            raise audio_decoder_missing("vllm", cause=cause) from exc
         except Exception as exc:
             # Host resource exhaustion is a server fault, not invalid audio.
             if (
