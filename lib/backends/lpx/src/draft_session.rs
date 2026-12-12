@@ -26,6 +26,10 @@
 //! find the session on the draft decoder. A draft prefill server computes the
 //! draft state of the prompt and keeps a mirror of the prompt for the session.
 //! The adapter releases the mirror when the session is gone.
+//!
+//! The descriptor goes out at "ready", thus the target decoder can have it
+//! before "prefilled". The descriptor names the relay of the adapter, where
+//! the target decoder waits for "prefilled".
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,6 +50,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::prefilled_relay::{PrefilledRelay, RelayedSession};
 use crate::quasar::{Head, Prompt, Session};
 
 /// The key of the speculative decoding block in a model card, in the
@@ -89,6 +94,12 @@ pub struct DraftSessionOptions {
     pub draft_prefill_urls: Vec<String>,
     /// The API key of the draft prefill servers.
     pub api_key: Option<String>,
+    /// The address at which the target decoders reach this adapter. It is
+    /// the host part of `prefilled_relay` in the session descriptor.
+    pub prefilled_relay_host: String,
+    /// The port on which the adapter relays "prefilled" to the target
+    /// decoders. With port 0 the system selects a free port.
+    pub prefilled_relay_port: u16,
     /// The limit of each wait for the draft decoder or for a draft prefill
     /// server.
     pub timeout: Duration,
@@ -122,6 +133,11 @@ impl DraftSessionEngine {
                 "the session adapter needs a host of the draft decoder",
             ));
         }
+        if options.prefilled_relay_host.trim().is_empty() {
+            return Err(invalid_argument(
+                "the session adapter needs the address at which the target decoders reach it",
+            ));
+        }
         // The draft decoder and the draft prefill servers are peers in the
         // cluster, thus a proxy from the environment does not apply.
         let http = reqwest::Client::builder()
@@ -130,6 +146,13 @@ impl DraftSessionEngine {
             .map_err(|error| {
                 invalid_argument(format!("could not configure the HTTP client: {error}"))
             })?;
+        let cancel = CancellationToken::new();
+        let relay = PrefilledRelay::bind(
+            &options.prefilled_relay_host,
+            options.prefilled_relay_port,
+            cancel.clone(),
+        )
+        .await?;
         let head = Head::new(
             options.quasar_hosts,
             options.session_port,
@@ -182,7 +205,8 @@ impl DraftSessionEngine {
                 .collect(),
             api_key: options.api_key,
             timeout: options.timeout,
-            cancel: CancellationToken::new(),
+            relay,
+            cancel,
         };
         let engine = Self {
             sessions: Arc::new(sessions),
@@ -235,7 +259,9 @@ struct Sessions {
     draft_prefill_urls: Vec<String>,
     api_key: Option<String>,
     timeout: Duration,
-    /// Cancelled at cleanup. Each open session then closes.
+    relay: PrefilledRelay,
+    /// Cancelled at cleanup. Each open session then closes, and the relay
+    /// stops.
     cancel: CancellationToken,
 }
 
@@ -289,19 +315,26 @@ impl Sessions {
             "Draft session is open"
         );
 
+        // The relay must know the session before a target decoder has the
+        // descriptor.
+        let relayed = self.relay.session(session.request_id);
         let descriptor = json!({
             "request_id": session.request_id,
             "prompt_sha256": prompt.sha256(),
+            "prefilled_relay": self.relay.endpoint(),
         });
         drop(prompt);
         // The send fails when the frontend dropped the stream. The session
         // then closes immediately.
         let is_sent = output.send(Ok(first_frame(descriptor))).await.is_ok();
         let fault = if is_sent {
-            self.hold(&mut session, ctx, output).await
+            self.hold(&mut session, &relayed, ctx, output).await
         } else {
             None
         };
+        // The request is at its end. A target decoder that waits for
+        // "prefilled" gets a closed connection.
+        drop(relayed);
         let closed = self.close(session, draft_prefill_url).await;
         tracing::debug!(request_id = ctx.id(), "Draft session is closed");
         match fault {
@@ -310,11 +343,13 @@ impl Sessions {
         }
     }
 
-    /// Keeps the session open until the request stops. If the session fails
-    /// first, this function returns the fault.
+    /// Keeps the session open until the request stops, and tells the relay
+    /// when "prefilled" comes. If the session fails first, this function
+    /// returns the fault.
     async fn hold(
         &self,
         session: &mut Session,
+        relayed: &RelayedSession,
         ctx: &dyn AsyncEngineContext,
         output: &mpsc::Sender<Frame>,
     ) -> Option<DynamoError> {
@@ -324,7 +359,10 @@ impl Sessions {
                     "the draft decoder did not complete the prefill of the session in time",
                 ),
                 Ok(Err(error)) => error,
-                Ok(Ok(())) => session.fault().await,
+                Ok(Ok(())) => {
+                    relayed.prefilled();
+                    session.fault().await
+                }
             }
         };
         tokio::select! {
@@ -417,8 +455,8 @@ mod tests {
     use dynamo_backend_common::{ErrorType, FinishReason, SamplingOptions, StopConditions};
     use futures::StreamExt;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
     use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -530,6 +568,8 @@ mod tests {
                 format!("http://127.0.0.1:{draft_prefill_port}/"),
             ],
             api_key: Some("test-key".to_string()),
+            prefilled_relay_host: "127.0.0.1".to_string(),
+            prefilled_relay_port: 0,
             timeout: Duration::from_secs(5),
             worker: WorkerConfig {
                 namespace: "test-namespace".to_string(),
@@ -574,6 +614,13 @@ mod tests {
             .await
             .unwrap();
         let first = stream.next().await.unwrap().unwrap();
+        // The system selected the port of the relay.
+        let relay = first.disaggregated_params.as_ref().unwrap()[BLOCK_KEY]["descriptor"]
+            ["prefilled_relay"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(relay.starts_with("127.0.0.1:"), "{relay}");
         assert_eq!(
             json!(first),
             json!({
@@ -582,12 +629,28 @@ mod tests {
                     "request_id": 41,
                     "prompt_sha256":
                         "9030b73c19c7f5352d399b7d5ce7586c56a4fe7d3d1061ec9686fa45cec85935",
+                    "prefilled_relay": relay,
                 }}},
             })
         );
 
-        // The request stays open after "prefilled".
+        // The relay answers a target decoder only after "prefilled".
+        let mut target = BufReader::new(TcpStream::connect(&relay).await.unwrap());
+        target.write_all(b"{\"request_id\":41}\n").await.unwrap();
+        let mut relayed = String::new();
+        let early = timeout(Duration::from_millis(100), target.read_line(&mut relayed)).await;
+        assert!(early.is_err(), "the relay must wait: {relayed}");
         session.write_all(b"{\"prefilled\":41}\n").await.unwrap();
+        target.read_to_string(&mut relayed).await.unwrap();
+        assert_eq!(relayed, "{\"prefilled\":41}\n");
+        // The relay does not know the session 42: it sends no line.
+        let mut unknown = TcpStream::connect(&relay).await.unwrap();
+        unknown.write_all(b"{\"request_id\":42}\n").await.unwrap();
+        let mut reply = String::new();
+        unknown.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "");
+
+        // The request stays open after "prefilled".
         let idle = timeout(Duration::from_millis(100), stream.next()).await;
         assert!(idle.is_err(), "the request must stay open: {idle:?}");
 

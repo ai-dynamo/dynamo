@@ -127,6 +127,17 @@ pub struct DraftSessionArgs {
     #[arg(long = "draft-prefill-url")]
     pub draft_prefill_urls: Vec<String>,
 
+    /// The address at which the target decoders reach this adapter. With the
+    /// port of the relay, it goes into each session descriptor. A target
+    /// decoder connects to it to wait for "prefilled".
+    #[arg(long, env = "POD_IP")]
+    pub prefilled_relay_host: String,
+
+    /// The port on which the adapter relays "prefilled" to the target
+    /// decoders. With 0, the system selects a free port.
+    #[arg(long, default_value_t = 0)]
+    pub prefilled_relay_port: u16,
+
     /// The limit, in seconds, of each wait for the draft decoder or for a
     /// draft prefill server.
     #[arg(
@@ -157,6 +168,8 @@ impl DraftSessionArgs {
             api_key: std::env::var(DRAFT_PREFILL_API_KEY_ENV)
                 .ok()
                 .filter(|key| !key.is_empty()),
+            prefilled_relay_host: self.prefilled_relay_host,
+            prefilled_relay_port: self.prefilled_relay_port,
             timeout: Duration::from_secs(self.session_timeout_secs),
             worker: self.common.worker_config(),
         }
@@ -194,6 +207,8 @@ mod tests {
             "http://prefill-0.example:8000",
             "--draft-prefill-url",
             "http://prefill-1.example:8000",
+            "--prefilled-relay-host",
+            "adapter.example",
         ])
         .unwrap()
         .options();
@@ -211,6 +226,8 @@ mod tests {
                 "http://prefill-1.example:8000"
             ]
         );
+        assert_eq!(options.prefilled_relay_host, "adapter.example");
+        assert_eq!(options.prefilled_relay_port, 0);
         assert_eq!(options.timeout, Duration::from_secs(30));
         assert!(options.worker.namespace.starts_with("test-namespace"));
     }
