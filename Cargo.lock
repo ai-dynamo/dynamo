@@ -35,7 +35,7 @@ dependencies = [
 [[package]]
 name = "aisim-core"
 version = "0.15.0"
-source = "git+https://github.com/ai-dynamo/aisim.git?rev=0a87348f575a7751b7e79d99d3547c68c8a9f467#0a87348f575a7751b7e79d99d3547c68c8a9f467"
+source = "git+https://github.com/ai-dynamo/aisim.git?rev=59472ab76d6bf2fb9582e93449910e3511d8854f#59472ab76d6bf2fb9582e93449910e3511d8854f"
 dependencies = [
  "anyhow",
  "arrow-array",
