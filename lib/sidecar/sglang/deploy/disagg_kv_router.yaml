@@ -47,32 +47,26 @@ spec:
           securityContext:
             capabilities:
               add: ["IPC_LOCK"]
-          # All probes pass only for HealthCheckResponse.healthy=true;
-          # its raw protobuf encoding is 0x08 0x01.
+          # `inference` serves only while every rank on this node can take traffic;
+          # `liveness` stays SERVING through pause, sleep and weight updates.
           startupProbe:
-            exec:
-              command:
-              - python3
-              - -c
-              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            grpc:
+              port: 30001
+              service: inference
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 180
           readinessProbe:
-            exec:
-              command:
-              - python3
-              - -c
-              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            grpc:
+              port: 30001
+              service: inference
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 3
           livenessProbe:
-            exec:
-              command:
-              - python3
-              - -c
-              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            grpc:
+              port: 30001
+              service: liveness
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 6
@@ -141,30 +135,26 @@ spec:
           securityContext:
             capabilities:
               add: ["IPC_LOCK"]
+          # `inference` serves only while every rank on this node can take traffic;
+          # `liveness` stays SERVING through pause, sleep and weight updates.
           startupProbe:
-            exec:
-              command:
-              - python3
-              - -c
-              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            grpc:
+              port: 30001
+              service: inference
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 180
           readinessProbe:
-            exec:
-              command:
-              - python3
-              - -c
-              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            grpc:
+              port: 30001
+              service: inference
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 3
           livenessProbe:
-            exec:
-              command:
-              - python3
-              - -c
-              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            grpc:
+              port: 30001
+              service: liveness
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 6
