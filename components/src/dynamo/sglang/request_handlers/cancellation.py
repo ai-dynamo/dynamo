@@ -362,9 +362,16 @@ class CancellationMixin:
         return False
 
     @staticmethod
-    def _submit_abort(tokenizer_manager: Any, request_id: str, context_id: str) -> None:
+    def _submit_abort(
+        tokenizer_manager: Any, request_id: str, context_id: str, log_level: int
+    ) -> None:
         tokenizer_manager.abort_request(rid=request_id, abort_all=False)
-        logging.info("Aborted Request ID: %s", context_id)
+        if log_level == logging.DEBUG:
+            logging.debug(
+                "Aborted SGLang request %s for context %s", request_id, context_id
+            )
+        else:
+            logging.log(log_level, "Aborted Request ID: %s", context_id)
 
     @staticmethod
     def _requires_abort_retry(server_args: Any, dispatch_observed: bool) -> bool:
@@ -407,15 +414,17 @@ class CancellationMixin:
         request_id: str,
         registry: Mapping[str, Any] | None,
         context_id: str,
+        *,
+        log_level: int = logging.INFO,
     ) -> None:
         state = registry.get(request_id) if registry is not None else None
         if registry is None or state is None:
-            self._submit_abort(tokenizer_manager, request_id, context_id)
+            self._submit_abort(tokenizer_manager, request_id, context_id, log_level)
             return
         dispatch_observed = await self._wait_for_dispatch(registry, request_id, state)
         if registry.get(request_id) is not state:
             return
-        self._submit_abort(tokenizer_manager, request_id, context_id)
+        self._submit_abort(tokenizer_manager, request_id, context_id, log_level)
         server_args = resolved_server_args(self.config.server_args)
         if self._requires_abort_retry(server_args, dispatch_observed):
             self._start_abort_retry(tokenizer_manager, request_id, registry, state)
