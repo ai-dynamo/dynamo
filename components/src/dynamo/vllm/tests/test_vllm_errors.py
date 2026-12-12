@@ -8,6 +8,7 @@ import asyncio
 import pytest
 from vllm.v1.engine.exceptions import EngineGenerateError
 
+from dynamo.llm import exceptions as dynamo_exceptions
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.errors import (
     _translate_vllm_client_errors,
@@ -99,8 +100,6 @@ async def test_generator_busy_and_faulted_errors_are_worker_scoped(
     vllm_error, dynamo_error
 ):
     from vllm import exceptions as vllm_exceptions
-
-    from dynamo.llm import exceptions as dynamo_exceptions
 
     error = getattr(vllm_exceptions, vllm_error)()
 
