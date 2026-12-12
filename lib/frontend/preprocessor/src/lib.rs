@@ -1310,6 +1310,16 @@ fn resolve_routing_image_prompt_layout(
     if kind == mm_routing::image::ImagePromptKind::RepeatedPad {
         return Ok(RoutingImagePromptLayout::RepeatedPad);
     }
+    if let mm_routing::image::ImagePromptKind::Delimited {
+        image_start,
+        image_end,
+    } = kind
+    {
+        return Ok(RoutingImagePromptLayout::WrappedRepeatedPad {
+            image_start,
+            image_end,
+        });
+    }
 
     let resolve_segmented_control = |label: &str, token: &str| -> Result<TokenIdType> {
         let ids = encode_routing_segment(tokenizer, token, true)?;
@@ -15536,6 +15546,63 @@ mod tests {
                 .is_none(),
             "Generate must keep token-only routing without a verified worker span contract"
         );
+    }
+
+    /// A Gemma 4 image prompt is measured as the backend expands it: each
+    /// `<|image|>` becomes `<|image>`, the feature tokens and `<image|>`. That
+    /// length lets the frontend size an omitted `max_tokens` (issue #20652).
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn gemma4_image_routing_measures_the_expanded_prompt() {
+        let model_dir = mm_routing::dmm::tests::gemma4_model_dir();
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+            "google/gemma-4-31B-it",
+            Some("gemma4"),
+            model_dir.path(),
+        )
+        .unwrap();
+        let kind = counter.routing_prompt_kind().unwrap();
+        let mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        let mut preprocessor = match Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap()) {
+            Ok(preprocessor) => preprocessor,
+            Err(_) => panic!("test preprocessor unexpectedly shared"),
+        };
+        preprocessor.routing_image_prompt_layout = Some(
+            resolve_routing_image_prompt_layout(
+                preprocessor.tokenizer.as_ref(),
+                kind,
+                Some(258880),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            preprocessor.routing_image_prompt_layout,
+            Some(RoutingImagePromptLayout::WrappedRepeatedPad {
+                image_start: 255999,
+                image_end: 258882,
+            })
+        );
+        preprocessor.image_token_counter = Some(counter);
+        preprocessor.routing_image_token_id = Some(258880);
+        preprocessor.kv_cache_block_size = 16;
+
+        // <bos><|turn>user\n<|image|>Describe.<turn|>\n<|turn>model\n
+        let token_ids = [
+            2, 105, 2364, 107, 258880, 82858, 236761, 106, 107, 105, 4368, 107,
+        ];
+        let image = [MmRoutingEntry::Image {
+            mm_hash: 0x1234,
+            width: 800,
+            height: 600,
+        }];
+        let info = preprocessor
+            .build_mm_exact_routing_info(&image, &token_ids, None)
+            .expect("Gemma 4 image routing info");
+        assert_eq!(info.expanded_prompt_len, token_ids.len() - 1 + 266 + 2);
     }
 
     #[cfg(feature = "mm-routing")]

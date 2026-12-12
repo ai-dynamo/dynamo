@@ -28,6 +28,13 @@ pub(crate) enum ImagePromptKind {
     KimiK3,
     /// vLLM wraps each expanded image-token run in `<img>` and `</img>`.
     Nemotron,
+    /// The backend replaces the image pad with the feature-token run between
+    /// these ids, which the planner's configuration names (Gemma 4's
+    /// `<|image>` and `<image|>`).
+    Delimited {
+        image_start: TokenIdType,
+        image_end: TokenIdType,
+    },
 }
 
 /// Maps image dimensions to model-visible token counts using the model's HF
