@@ -3,7 +3,8 @@
 
 //! Wire types of vLLM's fault-tolerance HTTP API (`/v1/fault_tolerance/*`,
 //! vLLM 0.34.0; vLLM's Rust front end serves the same with vllm#69913),
-//! plus the two OpenAI routes used to wake an idle engine.
+//! plus the two OpenAI routes used to wake an idle engine. vLLM main also
+//! takes a `pause` order (vllm#65200), which is no round.
 //!
 //! The readers are tolerant: unknown fields are ignored, and a status string
 //! this crate does not know is kept as [`EngineStatus::Unknown`], which the
@@ -173,7 +174,8 @@ fn engine_id(id: Option<&Value>) -> Option<u64> {
     }
 }
 
-/// A recovery instruction of `POST {base}/v1/fault_tolerance/apply`.
+/// The instruction of a recovery round. A `pause` is no round, so it is not
+/// one of these (see [`ApplyInstruction`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Instruction {
@@ -190,12 +192,45 @@ impl fmt::Display for Instruction {
     }
 }
 
+/// The `instruction` of `POST {base}/v1/fault_tolerance/apply`: a round's,
+/// or `pause`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyInstruction {
+    Retry,
+    ScaleDown,
+    /// Stop a healthy engine, so that it reports `unhealthy`, ready for a
+    /// round. Only vLLM main knows it (vllm#65200); vLLM 0.34.0, 0.35.0 and
+    /// the Rust front end of vllm#69913 refuse it with HTTP 400.
+    Pause,
+}
+
+impl From<Instruction> for ApplyInstruction {
+    fn from(instruction: Instruction) -> Self {
+        match instruction {
+            Instruction::Retry => Self::Retry,
+            Instruction::ScaleDown => Self::ScaleDown,
+        }
+    }
+}
+
 /// Body of `POST {base}/v1/fault_tolerance/apply`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApplyRequest {
-    pub instruction: Instruction,
+    pub instruction: ApplyInstruction,
     pub params: Value,
     pub request_id: String,
+}
+
+/// vLLM's `pause` order. It takes no params. vLLM answers it 202 whatever
+/// the engine then does, and records nothing about it: only the engine's
+/// status shows whether it took.
+pub fn pause_order(request_id: String) -> ApplyRequest {
+    ApplyRequest {
+        instruction: ApplyInstruction::Pause,
+        params: Value::Object(Map::new()),
+        request_id,
+    }
 }
 
 /// The `params` of one round. `removed` must be empty for a retry. `store`,
@@ -359,7 +394,7 @@ mod tests {
     #[test]
     fn instructions_use_the_wire_names() {
         let order = ApplyRequest {
-            instruction: Instruction::ScaleDown,
+            instruction: Instruction::ScaleDown.into(),
             params: json!({"removed_dp_ranks": [2]}),
             request_id: "w-e1-r1-00000001".to_string(),
         };
@@ -372,6 +407,19 @@ mod tests {
             })
         );
         assert_eq!(Instruction::Retry.to_string(), "retry");
+        assert_eq!(
+            ApplyInstruction::from(Instruction::Retry),
+            ApplyInstruction::Retry
+        );
+        let pause = pause_order("w-e1-p1-1a2b3c4d".to_string());
+        assert_eq!(
+            serde_json::to_value(&pause).unwrap(),
+            json!({
+                "instruction": "pause",
+                "params": {},
+                "request_id": "w-e1-p1-1a2b3c4d",
+            })
+        );
     }
 
     // The bodies below are vllm#69913's Rust front end at fbaf15596d, copied
