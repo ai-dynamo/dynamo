@@ -3288,13 +3288,10 @@ class InstrumentedScheduler(AsyncScheduler):
                     else:
                         params = request.kv_transfer_params
                         is_remote_prefill = bool(
-                            isinstance(params, dict)
-                            and params.get("do_remote_prefill")
+                            isinstance(params, dict) and params.get("do_remote_prefill")
                         )
                     if is_remote_prefill:
-                        decode_kv.add(
-                            request.num_computed_tokens or request.num_tokens
-                        )
+                        decode_kv.add(request.num_computed_tokens or request.num_tokens)
                     else:
                         prefill.add(request.num_tokens)
                 else:

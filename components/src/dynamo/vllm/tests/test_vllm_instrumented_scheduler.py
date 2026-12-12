@@ -834,7 +834,6 @@ def test_waiting_remote_prefill_respects_connector_and_prefill_engine_flags():
     """Connector absence or may_load_async=False keeps WAITING requests in
     prefill, including prefill-side requests with do_remote_decode=True.
     """
-    # Prefill engine: do_remote_decode=True, do_remote_prefill=False -> prefill.
     prefill_connector = SimpleNamespace(
         may_load_async=lambda req: bool(
             req.kv_transfer_params and req.kv_transfer_params.get("do_remote_prefill")
@@ -875,7 +874,6 @@ def test_waiting_remote_prefill_respects_connector_and_prefill_engine_flags():
     assert q_no_conn.sum_prefill_tokens == 512
     assert q_no_conn.num_decode_requests == 0
 
-    # Custom connector returning may_load_async=True without do_remote_prefill.
     custom_connector = SimpleNamespace(may_load_async=lambda _req: True)
     q_custom = _run_compute_queued(
         waiting=[
