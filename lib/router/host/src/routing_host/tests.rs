@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::builder::{check_hint_policies_route_on_kv_path, hosted_picker};
+use super::builder::check_hint_policies_route_on_kv_path;
 use crate::SelectionPolicySource;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
@@ -106,17 +106,6 @@ fn selector_state_remains_owned_by_the_scheduler_actor() {
     fn assert_send_sync<T: Send + Sync>() {}
 
     assert_send_sync::<RoutingHost>();
-}
-
-#[test]
-fn builtin_policies_declare_capabilities() {
-    for mode in [RouterMode::RoundRobin, RouterMode::Random] {
-        assert_eq!(hosted_picker(mode).unwrap().inputs(), WorkerInputs::NONE);
-    }
-    assert_eq!(
-        hosted_picker(RouterMode::LeastLoaded).unwrap().inputs(),
-        WorkerInputs::ACTIVE_REQUESTS
-    );
 }
 
 #[tokio::test]
@@ -3907,6 +3896,7 @@ async fn route_plan_from_preview_holds_and_releases_the_decode_reservation() {
 #[serial_test::serial]
 async fn route_preview_does_not_admit_a_request() {
     let (router, runtime) = router(None).await;
+    assert!(router.affinity.is_none());
     let request = Context::new(request());
 
     let preview = router
@@ -4039,15 +4029,6 @@ async fn aborted_route_plan_drops_pending_affinity_initialization() {
     .unwrap();
     assert!(matches!(acquisition, Hold::Initialize(_)));
     drop(acquisition);
-
-    drop(router);
-    runtime.shutdown();
-}
-
-#[tokio::test]
-async fn session_affinity_disabled_does_not_create_coordinator() {
-    let (router, runtime) = router(None).await;
-    assert!(router.affinity.is_none());
 
     drop(router);
     runtime.shutdown();

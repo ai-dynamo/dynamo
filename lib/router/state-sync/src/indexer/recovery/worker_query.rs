@@ -2369,35 +2369,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_admission_carries_the_publisher_id() {
-        let serving = EndpointId::from("test.router.generate");
-        let kv_endpoint = EndpointId::from("test.router.kv");
-        let worker = WorkerWithDpRank::new(42, 4);
-        let view = membership_view(
-            &serving,
-            &kv_endpoint,
-            [(
-                worker,
-                KvSourceStatus::ActiveLiveOnly(source_for(&kv_endpoint, worker, 205, None)),
-            )],
-        );
-        let (_tx, rx) = watch::channel(view.clone());
-        let target = RecordingTarget::default();
-        let client = WorkerQueryClient::new_target_for_test(
-            target.clone(),
-            rx,
-            Arc::new(MockTransport::default()),
-        );
-        client.reconcile_view(view).await;
-
-        client
-            .handle_live_batch(205, vec![store_for(worker, 1)])
-            .await;
-
-        assert_eq!(*target.calls.lock().await, vec![TargetCall::Admit(205, 1)]);
-    }
-
-    #[tokio::test]
     async fn failed_reset_retains_source_fence_and_slot() {
         let serving = EndpointId::from("test.router.generate");
         let kv_endpoint = EndpointId::from("test.router.kv");

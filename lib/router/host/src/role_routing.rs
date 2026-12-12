@@ -224,24 +224,11 @@ mod tests {
     }
 
     #[test]
-    fn advertised_prefill_kv_config_never_tracks_active_blocks() {
-        let mut advertised = RouterConfig::new(RouterMode::KV, KvRouterConfig::default());
-        advertised.kv_router_config.router_track_active_blocks = true;
-        advertised.kv_router_config.router_temperature = 0.5;
-
-        let resolved =
-            prefill_routing(Some(advertised), decode(RouterMode::RoundRobin, None)).unwrap();
-
-        assert_eq!(resolved.router_mode, RouterMode::KV);
-        let kv_router_config = resolved.kv_router_config.expect("advertised KV config");
-        assert!(!kv_router_config.router_track_active_blocks);
-        assert_eq!(kv_router_config.router_temperature, 0.5);
-    }
-
-    #[test]
     fn prefill_hop_never_tracks_output_blocks() {
         let by_flag = KvRouterConfig {
+            router_track_active_blocks: true,
             router_track_output_blocks: true,
+            router_temperature: 0.5,
             ..Default::default()
         };
         let policy_file = tempfile::NamedTempFile::new().unwrap();
@@ -251,6 +238,7 @@ mod tests {
         )
         .unwrap();
         let mut by_policy_file = KvRouterConfig {
+            router_temperature: 0.5,
             router_policy_config: Some(policy_file.path().display().to_string()),
             ..Default::default()
         };
@@ -285,6 +273,7 @@ mod tests {
             assert_eq!(resolved.validate(), Ok(()), "{case}");
             assert!(!resolved.router_track_active_blocks, "{case}");
             assert!(!resolved.router_track_output_blocks, "{case}");
+            assert_eq!(resolved.router_temperature, 0.5, "{case}");
         }
     }
 }

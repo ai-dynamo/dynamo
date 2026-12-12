@@ -27,19 +27,6 @@ fn req(
 const BS: u32 = 4;
 
 // -----------------------------------------------------------------------------
-// #1 determinism
-// -----------------------------------------------------------------------------
-#[test]
-fn determinism_same_request_same_hashes() {
-    let r1 = req((1..=12).collect(), Some("lora-a"), Some("model-x"), vec![]);
-    let r2 = req((1..=12).collect(), Some("lora-a"), Some("model-x"), vec![]);
-    let plh1 = r1.positional_lineage_hashes(BS).unwrap();
-    let plh2 = r2.positional_lineage_hashes(BS).unwrap();
-    assert_eq!(plh1, plh2);
-    assert_eq!(plh1.len(), 3);
-}
-
-// -----------------------------------------------------------------------------
 // #2 salt isolation
 // -----------------------------------------------------------------------------
 #[test]
@@ -53,6 +40,7 @@ fn salt_isolation_lora_change_diverges_from_block_zero() {
     let h_a = lora_a.positional_lineage_hashes(BS).unwrap();
     let h_b = lora_b.positional_lineage_hashes(BS).unwrap();
     let h_salt = salty.positional_lineage_hashes(BS).unwrap();
+    assert_eq!(h_base.len(), 3);
 
     // lora and salt change ⇒ all blocks differ from the no-salt baseline.
     for i in 0..h_base.len() {

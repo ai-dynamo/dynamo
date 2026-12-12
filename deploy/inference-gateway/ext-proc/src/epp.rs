@@ -2626,31 +2626,13 @@ mod tests {
         }
     }
 
-    /// Two unnamed pods used to alias: both keyed under `by_pod[""]`, so the
-    /// second upsert retracted the first's entries and reinstalled the same ids
-    /// against its own endpoint, silently making the first unreachable.
-    #[test]
-    fn worker_index_unnamed_pods_do_not_alias_each_other() {
-        let mut index = WorkerEndpointIndex::new(true);
-        index.upsert(&unnamed_pod("10.0.0.1"));
-        index.upsert(&unnamed_pod("10.0.0.2"));
-
-        assert!(
-            index.endpoints.is_empty(),
-            "unnamed pods must not be indexed: {:?}",
-            index.endpoints
-        );
-        assert!(
-            index.by_pod.is_empty(),
-            "an unnamed pod must not occupy the \"\" key"
-        );
-    }
-
     /// The guard must not cost a named pod its container ids.
     #[test]
     fn worker_index_named_pod_still_indexed_alongside_unnamed_ones() {
         let mut index = WorkerEndpointIndex::new(true);
         index.upsert(&unnamed_pod("10.0.0.1"));
+        index.upsert(&unnamed_pod("10.0.0.2"));
+        assert!(index.endpoints.is_empty() && index.by_pod.is_empty());
         index.upsert(&pod_mode_worker_pod());
         index.upsert(&unnamed_pod("10.0.0.2"));
 

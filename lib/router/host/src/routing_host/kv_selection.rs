@@ -567,6 +567,10 @@ mod tests {
         let eligible = constrain_runtime_lora_workers(true, None, &live, &workers, &constraints);
 
         assert_eq!(eligible, Some(HashSet::from([2])));
+        assert_eq!(
+            constrain_runtime_lora_workers(true, None, &HashSet::from([1]), &workers, &constraints),
+            Some(HashSet::new())
+        );
     }
 
     #[test]
@@ -639,22 +643,6 @@ mod tests {
                 Some(HashSet::from([2]))
             );
         }
-    }
-
-    #[test]
-    fn runtime_lora_excludes_sglang_like_workers_without_capability() {
-        let capability = "dynamo.runtime-lora/v2".to_string();
-        let workers = HashMap::from([(1, ModelRuntimeConfig::default())]);
-        let live = HashSet::from([1]);
-        let constraints = RoutingConstraints {
-            required_taints: HashSet::from([capability]),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            constrain_runtime_lora_workers(true, None, &live, &workers, &constraints),
-            Some(HashSet::new())
-        );
     }
 
     #[test]

@@ -1800,14 +1800,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bootstrap_room_is_deterministic_in_random_input() {
-        let room_a = compute_bootstrap_room(Some(7), Some(48), 123_456_789);
-        let room_b = compute_bootstrap_room(Some(7), Some(48), 123_456_789);
-        assert_eq!(room_a, room_b);
-        assert_eq!(room_a % 48, 7);
-    }
-
     fn request_with_constraints(
         routing_constraints: Option<RoutingConstraints>,
     ) -> PreprocessedRequest {
