@@ -416,12 +416,14 @@ impl EmbeddedSelection {
         operation: SelectionOperation<'_>,
         allow_cache_credit: bool,
         refresh: Option<dynamo_scheduler::host::RequestEligibilityRefresh>,
+        normalized: Option<Box<dynamo_scheduler::host::NormalizedPrompt>>,
     ) -> SelectionRun {
         // Keep the selection state out of the frontend's nested request future.
-        let run = Box::pin(self.service.core().run_selection_with_refresh(
+        let run = Box::pin(self.service.core().run_selection_with_normalized_prompt(
             operation,
             allow_cache_credit,
             refresh,
+            normalized,
         ))
         .await;
         self.observe_queue(match &run.result {
