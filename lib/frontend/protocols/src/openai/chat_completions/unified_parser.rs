@@ -1623,6 +1623,8 @@ struct GlmUnfinishedCall {
     start: usize,
     /// Events the held input produces before the call.
     events: Vec<UnifiedParserEvent>,
+    /// Whether the parser is inside an open reasoning span when `start` begins.
+    in_reasoning: bool,
 }
 
 /// Whether `text` opens a tool call that GLM's grammar owns: a tool name before
@@ -1689,9 +1691,10 @@ fn resolve_glm_pending(
             start += end;
             continue;
         }
+        let rest_init = prose.resume_state(initial);
         parser.reset();
         parser.initialize_request(UnifiedParserInit {
-            starting_state: prose.resume_state(initial),
+            starting_state: rest_init,
             ..UnifiedParserInit::default()
         })?;
         let mut output = UnifiedParserOutput::default();
@@ -1726,7 +1729,13 @@ fn resolve_glm_pending(
         }
         start = pending.len() - held.len();
         if open {
-            return Ok(Some(GlmUnfinishedCall { start, events }));
+            let consumed = &rest[..rest.len().saturating_sub(held.len())];
+            let in_reasoning = glm_in_reasoning_at(rest_init, None, consumed)?;
+            return Ok(Some(GlmUnfinishedCall {
+                start,
+                events,
+                in_reasoning,
+            }));
         }
     }
     Ok(None)
@@ -1755,12 +1764,96 @@ pub(super) fn glm_unfinished_call(
     Ok(call.map(|call| held + call.start))
 }
 
+/// Recover unclosed GLM tail bytes when the engine ended normally (`FinishReason::Stop`).
+/// Preserves content inside an open `<think>` span as `Reasoning`, and parses any
+/// suffix after `</think>` from `UnifiedParserStartingState::None`.
+fn glm_in_reasoning_at(
+    starting_state: UnifiedParserStartingState,
+    prefix: Option<&str>,
+    committed: &str,
+) -> anyhow::Result<bool> {
+    if starting_state == UnifiedParserStartingState::Response {
+        return Ok(false);
+    }
+    let mut parser = create_unified_parser_for_family(GLM47_UNIFIED_FAMILY, &[])?;
+    let init_state = if prefix.is_some() {
+        UnifiedParserStartingState::None
+    } else {
+        starting_state
+    };
+    parser.initialize_request(UnifiedParserInit {
+        starting_state: init_state,
+        ..UnifiedParserInit::default()
+    })?;
+    let mut output = UnifiedParserOutput::default();
+    if let Some(prefix) = prefix {
+        parser.parse_into(prefix, &mut output)?;
+    }
+    parser.parse_into(committed, &mut output)?;
+    output.events.clear();
+    parser.parse_into("X", &mut output)?;
+    output.append(&mut parser.finish()?);
+    Ok(matches!(
+        output.events.last(),
+        Some(UnifiedParserEvent::Reasoning(_))
+    ))
+}
+
+fn recover_glm_stop_pending(
+    parser: &mut dyn UnifiedParser,
+    pending: &str,
+    in_reasoning: bool,
+    prior_calls: usize,
+    events: &mut Vec<UnifiedParserEvent>,
+) -> anyhow::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    if !in_reasoning {
+        events.push(UnifiedParserEvent::Text(pending.to_string()));
+        return Ok(());
+    }
+    match pending.find("</think>") {
+        None => {
+            events.push(UnifiedParserEvent::Reasoning(pending.to_string()));
+        }
+        Some(close_at) => {
+            if close_at > 0 {
+                events.push(UnifiedParserEvent::Reasoning(
+                    pending[..close_at].to_string(),
+                ));
+            }
+            let after = &pending[close_at + "</think>".len()..];
+            if !after.is_empty() {
+                parser.reset();
+                let init = UnifiedParserInit {
+                    starting_state: UnifiedParserStartingState::None,
+                    ..UnifiedParserInit::default()
+                };
+                parser.initialize_request(init.clone())?;
+                let mut tail = UnifiedParserOutput::default();
+                parser.parse_into(after, &mut tail)?;
+                let _ =
+                    finish_glm_batch(parser, after, &init, &mut tail, Some(FinishReason::Stop))?;
+                for mut event in tail.events {
+                    if let UnifiedParserEvent::ToolCall(call) = &mut event {
+                        call.tool_index += prior_calls;
+                    }
+                    events.push(event);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Finish a batch GLM parse. Returns whether the output ends inside a tool call.
 fn finish_glm_batch(
     parser: &mut dyn UnifiedParser,
     input: &str,
     init: &UnifiedParserInit,
     output: &mut UnifiedParserOutput,
+    terminal: Option<FinishReason>,
 ) -> anyhow::Result<bool> {
     let open = parser.has_pending_native_tool_call();
     let held_call = open || (quote_aware_parsing() && input.contains(GLM_CALL_START));
@@ -1769,7 +1862,15 @@ fn finish_glm_batch(
         return Ok(false);
     }
     let pending = parser.reset();
+    let recover_stop = terminal == Some(FinishReason::Stop);
     if open && pending.starts_with(GLM_CALL_START) {
+        if recover_stop {
+            let committed = &input[..input.len().saturating_sub(pending.len())];
+            let in_reasoning = glm_in_reasoning_at(init.starting_state, None, committed)?;
+            let calls = GlmEmitted::of(&output.events).calls;
+            recover_glm_stop_pending(parser, &pending, in_reasoning, calls, &mut output.events)?;
+            return Ok(false);
+        }
         return Ok(true);
     }
     if !open {
@@ -1782,6 +1883,18 @@ fn finish_glm_batch(
             resolve_glm_pending(parser, &pending, prose, init.starting_state, calls)?
         {
             output.events.extend(call.events);
+            if recover_stop {
+                let tail = &pending[call.start.min(pending.len())..];
+                let calls = GlmEmitted::of(&output.events).calls;
+                recover_glm_stop_pending(
+                    parser,
+                    tail,
+                    call.in_reasoning,
+                    calls,
+                    &mut output.events,
+                )?;
+                return Ok(false);
+            }
             return Ok(true);
         }
     }
@@ -1963,6 +2076,8 @@ struct GlmNativeStreamState {
     starting_state: UnifiedParserStartingState,
     prose: GlmProse,
     emitted: GlmEmitted,
+    /// Tool indices with partial deltas emitted before `choices_for` runs.
+    pending_call_indices: HashSet<usize>,
 }
 
 /// Output a GLM parse already produced, so later events continue after it.
@@ -2029,6 +2144,18 @@ impl GlmNativeStreamState {
         for event in events {
             self.prose.observe(event);
             self.emitted.observe(event);
+            self.observe_call_completion(event);
+        }
+    }
+
+    fn observe_call_completion(&mut self, event: &UnifiedParserEvent) {
+        if let UnifiedParserEvent::ToolCall(call) = event {
+            self.emitted.calls = self.emitted.calls.max(call.tool_index + 1);
+            if call.complete {
+                self.pending_call_indices.remove(&call.tool_index);
+            } else {
+                self.pending_call_indices.insert(call.tool_index);
+            }
         }
     }
 
@@ -2747,10 +2874,14 @@ impl ChoiceState {
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(text, &mut output) {
             Ok(()) => {
-                if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state
-                    && quote_aware_parsing()
-                {
-                    glm.observe(&output.events);
+                if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state {
+                    if quote_aware_parsing() {
+                        glm.observe(&output.events);
+                    } else {
+                        for event in &output.events {
+                            glm.observe_call_completion(event);
+                        }
+                    }
                 }
                 output.events
             }
@@ -2860,7 +2991,7 @@ impl ChoiceState {
 
     /// Flush buffered partial state at end of stream.
     pub fn finish(&mut self) -> Vec<UnifiedParserEvent> {
-        self.finish_with_eos(false)
+        self.finish_with_eos_and_terminal(None, false)
     }
 
     fn finish_for_terminal(
@@ -2868,7 +2999,7 @@ impl ChoiceState {
         terminal: Option<FinishReason>,
         confirmed_eos: bool,
     ) -> Vec<UnifiedParserEvent> {
-        let mut flushed = self.finish_with_eos(confirmed_eos);
+        let mut flushed = self.finish_with_eos_and_terminal(terminal, confirmed_eos);
         if self.family == MISTRAL_UNIFIED_FAMILY
             && matches!(&self.tool_output_mode, UnifiedToolOutputMode::Native)
             && matches!(
@@ -2883,19 +3014,23 @@ impl ChoiceState {
         flushed
     }
 
-    fn finish_with_eos(&mut self, confirmed_eos: bool) -> Vec<UnifiedParserEvent> {
+    fn finish_with_eos_and_terminal(
+        &mut self,
+        terminal: Option<FinishReason>,
+        confirmed_eos: bool,
+    ) -> Vec<UnifiedParserEvent> {
         // Input that never confirmed a JSON root is parsed normally.
         if let Some(document) = self.structured_json.take()
             && !document.held.is_empty()
         {
             let mut events = self.push(&document.held);
-            events.extend(self.finish_with_eos(confirmed_eos));
+            events.extend(self.finish_with_eos_and_terminal(terminal, confirmed_eos));
             return events;
         }
         if self.failed {
             return Vec::new();
         }
-        if let Some(events) = self.finish_glm() {
+        if let Some(events) = self.finish_glm(terminal) {
             return events;
         }
         let pending_qwen_opener = match &mut self.native_grammar_state {
@@ -2934,13 +3069,16 @@ impl ChoiceState {
         events
     }
 
-    /// GLM's grammar accepts a last call without its closer at EOF. Report that
-    /// call as truncated and keep what the held input yields before it.
-    fn finish_glm(&mut self) -> Option<Vec<UnifiedParserEvent>> {
+    /// GLM's grammar accepts a last call without its closer at EOF. On length
+    /// truncation or abrupt EOF, suppress that unfinished call; on a normal
+    /// `Stop` with no streamed call deltas, recover the held bytes as reasoning/text.
+    fn finish_glm(&mut self, terminal: Option<FinishReason>) -> Option<Vec<UnifiedParserEvent>> {
         let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state else {
             return None;
         };
         let mut glm = std::mem::take(glm);
+        let recover_stop =
+            terminal == Some(FinishReason::Stop) && glm.pending_call_indices.is_empty();
         if self.parser.has_pending_native_tool_call() {
             match glm.open_call_has_opener() {
                 Ok(true) => {}
@@ -2955,6 +3093,31 @@ impl ChoiceState {
                 }
             }
             let pending = self.parser.reset();
+            if recover_stop {
+                let committed = &glm.source[..glm.source.len().saturating_sub(pending.len())];
+                let mut events = Vec::new();
+                match glm_in_reasoning_at(glm.starting_state, glm.prefix.as_deref(), committed)
+                    .and_then(|in_reasoning| {
+                        recover_glm_stop_pending(
+                            self.parser.as_mut(),
+                            &pending,
+                            in_reasoning,
+                            glm.emitted.calls,
+                            &mut events,
+                        )
+                    }) {
+                    Ok(()) => return Some(events),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            family = self.family,
+                            "GLM end-of-stream recovery failed; recovering buffered text"
+                        );
+                        self.failed = true;
+                        return Some(text_delta(pending));
+                    }
+                }
+            }
             self.suppress_unfinished_call(pending.len());
             return Some(Vec::new());
         }
@@ -2975,8 +3138,29 @@ impl ChoiceState {
             calls,
         ) {
             Ok(Some(call)) => {
-                self.suppress_unfinished_call(pending.len() - call.start);
-                Ok(call.events)
+                if recover_stop {
+                    let tail = &pending[call.start.min(pending.len())..];
+                    let mut events = call.events;
+                    let tail_calls = events
+                        .iter()
+                        .filter_map(|e| match e {
+                            UnifiedParserEvent::ToolCall(c) => Some(c.tool_index + 1),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(calls);
+                    recover_glm_stop_pending(
+                        self.parser.as_mut(),
+                        tail,
+                        call.in_reasoning,
+                        tail_calls,
+                        &mut events,
+                    )
+                    .map(|()| events)
+                } else {
+                    self.suppress_unfinished_call(pending.len() - call.start);
+                    Ok(call.events)
+                }
             }
             Ok(None) => glm.replay(self.parser.as_mut()),
             Err(error) => Err(error),
@@ -3618,23 +3802,31 @@ pub fn parse_complete_with_policy(
     tool_definitions: &[ToolDefinition],
     policy: UnifiedRequestPolicy,
 ) -> anyhow::Result<CompleteOutput> {
-    parse_complete_with_eos(
+    parse_complete_for_terminal(
         family,
         content,
         guided_tool_constraint,
         tool_definitions,
         policy,
         false,
+        None,
     )
 }
 
-pub(crate) fn parse_complete_with_eos(
+#[derive(Clone, Copy)]
+struct BatchTerminal {
+    confirmed_eos: bool,
+    finish_reason: Option<FinishReason>,
+}
+
+pub(crate) fn parse_complete_for_terminal(
     family: &str,
     content: &str,
     guided_tool_constraint: &GuidedToolConstraint,
     tool_definitions: &[ToolDefinition],
     policy: UnifiedRequestPolicy,
     model_eos: bool,
+    terminal: Option<FinishReason>,
 ) -> anyhow::Result<CompleteOutput> {
     let confirmed_eos = model_eos
         && family == BEAM_UNIFIED_FAMILY
@@ -3642,6 +3834,10 @@ pub(crate) fn parse_complete_with_eos(
             guided_tool_constraint,
             GuidedToolConstraint::BeamTurnGrammar { .. }
         );
+    let batch_terminal = BatchTerminal {
+        confirmed_eos,
+        finish_reason: terminal,
+    };
     let policy = policy.under(guided_tool_constraint);
     // A remote frontend may reconstruct guided JSON even when the backend returned
     // native reasoning/content without a tool call. Keep that recovery under the
@@ -3654,7 +3850,7 @@ pub(crate) fn parse_complete_with_eos(
         tool_definitions,
         mode.clone(),
         policy,
-        confirmed_eos,
+        batch_terminal,
     ) {
         Err(guided_error) if !matches!(mode, UnifiedToolOutputMode::Native) => {
             match parse_complete_in_mode(
@@ -3664,7 +3860,7 @@ pub(crate) fn parse_complete_with_eos(
                 tool_definitions,
                 UnifiedToolOutputMode::Native,
                 policy,
-                confirmed_eos,
+                batch_terminal,
             ) {
                 Ok(parsed)
                     if !parsed.tool_calls.is_empty()
@@ -3695,7 +3891,7 @@ fn parse_complete_in_mode(
     tool_definitions: &[ToolDefinition],
     effective_mode: UnifiedToolOutputMode,
     policy: UnifiedRequestPolicy,
-    confirmed_eos: bool,
+    terminal: BatchTerminal,
 ) -> anyhow::Result<CompleteOutput> {
     let tools = to_v2_tools(Some(tool_definitions));
     let mut parser = create_unified_parser_for_family(family, &tools)?;
@@ -3757,9 +3953,15 @@ fn parse_complete_in_mode(
     let mut parsed = UnifiedParserOutput::default();
     parser.parse_into(parser_input, &mut parsed)?;
     let incomplete_native_call = if glm_native {
-        finish_glm_batch(parser.as_mut(), parser_input, &init, &mut parsed)?
+        finish_glm_batch(
+            parser.as_mut(),
+            parser_input,
+            &init,
+            &mut parsed,
+            terminal.finish_reason,
+        )?
     } else {
-        parsed.append(&mut if confirmed_eos {
+        parsed.append(&mut if terminal.confirmed_eos {
             parser.finish_at_eos()?
         } else {
             parser.finish()?
@@ -15090,8 +15292,11 @@ pub(crate) mod tests {
             assert_eq!(batch.tool_calls.len(), 1);
             assert_eq!(batch.text, "kept ");
             for split in input.char_indices().map(|(at, _)| at) {
+                let mut tail = chunk(&input[split..], false);
+                tail.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                    Some(FinishReason::Length);
                 let output = apply_stream(
-                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    stream::iter([chunk(&input[..split], false), tail]),
                     Some(tools.clone()),
                     None,
                     false,
@@ -15130,10 +15335,11 @@ pub(crate) mod tests {
         for terminal_detour in [false, true] {
             let mut input = vec![chunk("<tool_call>", false)];
             if terminal_detour {
-                let mut terminal = chunk("", true);
-                let delta = &mut terminal.data.as_mut().unwrap().inner.choices[0].delta;
-                delta.content = None;
-                delta.reasoning_content = Some("done".into());
+                let mut terminal = chunk("", false);
+                let choice = &mut terminal.data.as_mut().unwrap().inner.choices[0];
+                choice.finish_reason = Some(FinishReason::Length);
+                choice.delta.content = None;
+                choice.delta.reasoning_content = Some("done".into());
                 input.push(terminal);
             }
             let responses = apply_stream(
@@ -17489,8 +17695,11 @@ pub(crate) mod tests {
                 .map(|(at, _)| at)
                 .chain(std::iter::once(input.len()))
             {
+                let mut end = chunk(&input[split..], true);
+                end.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                    Some(FinishReason::Length);
                 let output = apply_stream(
-                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    stream::iter([chunk(&input[..split], false), end]),
                     Some(tools.clone()),
                     None,
                     false,
@@ -17605,8 +17814,12 @@ pub(crate) mod tests {
                 .map(|(at, _)| at)
                 .chain(std::iter::once(input.len()))
             {
+                let context = format!("split={split} input={input}");
+                let mut end = chunk(&input[split..], true);
+                end.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                    Some(FinishReason::Length);
                 let output = apply_stream(
-                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    stream::iter([chunk(&input[..split], false), end]),
                     Some(tools.clone()),
                     None,
                     false,
@@ -17615,7 +17828,6 @@ pub(crate) mod tests {
                 )
                 .collect::<Vec<_>>()
                 .await;
-                let context = format!("split={split} input={input}");
                 let choices = collect_choices(&output);
                 assert_eq!(streamed_calls(&choices), streamed, "{context}");
                 assert_eq!(
@@ -17663,9 +17875,12 @@ pub(crate) mod tests {
         let example =
             r#"The syntax is "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston""#;
         // Without quote-aware parsing the quoted opener starts an unfinished call.
-        for (input, quote_aware, plain, call_count) in [
+        // On FinishReason::Stop with no streamed tool-call deltas, literal prose is
+        // recovered instead of being reported as Length.
+        for (input, quote_aware, plain, stream_plain, call_count) in [
             (
                 format!("<think>plan</think>{call}Done in Paris"),
+                ("Done in Paris", FinishReason::ToolCalls),
                 ("Done in Paris", FinishReason::ToolCalls),
                 ("Done in Paris", FinishReason::ToolCalls),
                 1,
@@ -17674,11 +17889,13 @@ pub(crate) mod tests {
                 format!("{call}{literal}"),
                 (literal, FinishReason::ToolCalls),
                 (r#"The literal ""#, FinishReason::Length),
+                (literal, FinishReason::ToolCalls),
                 1,
             ),
             (
                 example.to_string(),
                 (example, FinishReason::Stop),
+                (r#"The syntax is ""#, FinishReason::Length),
                 (r#"The syntax is ""#, FinishReason::Length),
                 0,
             ),
@@ -17687,6 +17904,11 @@ pub(crate) mod tests {
                 quote_aware
             } else {
                 plain
+            };
+            let (expected_stream_text, stream_finish) = if quote_aware_parsing() {
+                quote_aware
+            } else {
+                stream_plain
             };
             let batch = parse_complete(
                 GLM47_UNIFIED_FAMILY,
@@ -17733,11 +17955,11 @@ pub(crate) mod tests {
                 .unwrap();
                 let choice = &aggregated.inner.choices[0];
                 let context = format!("split={split} input={input}");
-                assert_eq!(choice.finish_reason, Some(finish), "{context}");
+                assert_eq!(choice.finish_reason, Some(stream_finish), "{context}");
                 assert_eq!(
                     choice.message.content,
                     Some(ChatCompletionMessageContent::Text(
-                        expected_text.to_string()
+                        expected_stream_text.to_string()
                     )),
                     "{context}"
                 );
@@ -17937,6 +18159,190 @@ pub(crate) mod tests {
             Some(FinishReason::Length)
         );
     }
+
+    #[tokio::test]
+    async fn glm_eos_stop_after_unclosed_tool_call_preserves_output_and_stop() {
+        let tools = weather_tools();
+        for (input, prefill, expected_reasoning, expected_text) in [
+            (
+                "The tag is <tool_call>shell",
+                UnifiedParserStartingState::None,
+                "",
+                "The tag is <tool_call>shell",
+            ),
+            (
+                r#"<think>The text is "The tag is " followed by "<tool_call>shell"#,
+                UnifiedParserStartingState::None,
+                r#"The text is "The tag is " followed by "<tool_call>shell"#,
+                "",
+            ),
+            (
+                r#"<think>They asked for "<tool_call>shell"</think>The tag is <tool_call>shell"#,
+                UnifiedParserStartingState::None,
+                r#"They asked for "<tool_call>shell""#,
+                "The tag is <tool_call>shell",
+            ),
+        ] {
+            for split in input
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(input.len()))
+            {
+                let output = apply_stream(
+                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    Some(tools.clone()),
+                    None,
+                    false,
+                    prefill,
+                    GLM47_UNIFIED_FAMILY,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&output);
+                let text: String = choices
+                    .iter()
+                    .filter_map(|c| match c.delta.content.as_ref() {
+                        Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let reasoning: String = choices
+                    .iter()
+                    .filter_map(|c| c.delta.reasoning_content.as_deref())
+                    .collect();
+                assert_eq!(reasoning, expected_reasoning, "split={split} input={input}");
+                assert_eq!(text, expected_text, "split={split} input={input}");
+                assert!(
+                    streamed_calls(&choices).is_empty(),
+                    "split={split} input={input}"
+                );
+                assert_eq!(
+                    choices.last().and_then(|c| c.finish_reason),
+                    Some(FinishReason::Stop),
+                    "split={split} input={input}"
+                );
+            }
+        }
+
+        // Genuine length truncation must still suppress the unfinished call and report Length.
+        let mut truncated = chunk("The tag is <tool_call>shell", false);
+        truncated.data.as_mut().unwrap().inner.choices[0].finish_reason =
+            Some(FinishReason::Length);
+        let output = apply_stream(
+            stream::iter([truncated]),
+            Some(tools),
+            None,
+            false,
+            UnifiedParserStartingState::None,
+            GLM47_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let choices = collect_choices(&output);
+        let text: String = choices
+            .iter()
+            .filter_map(|c| match c.delta.content.as_ref() {
+                Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "The tag is ");
+        assert_eq!(
+            choices.last().and_then(|c| c.finish_reason),
+            Some(FinishReason::Length)
+        );
+
+        // Held </think> followed by a completed call and an unclosed sibling must recover the
+        // sibling as visible text (never reasoning), in both batch and streaming paths.
+        let held_boundary_tools = vec![
+            ToolDefinition {
+                name: "get_time".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"tz": {"type": "string"}},
+                })),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "get_weather".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                })),
+                strict: None,
+            },
+        ];
+        for (input, tail_text, expected_tz) in [
+            (
+                r#"<think>Check "quote</think><tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value></tool_call><tool_call>get_weather"#,
+                "<tool_call>get_weather",
+                r#"{"tz":"UTC"}"#,
+            ),
+            (
+                r#"<think>Check "quote</think><tool_call>get_time<arg_key>tz</arg_key><arg_value>"UTC"</arg_value></tool_call><tool_call>shell"#,
+                "<tool_call>shell",
+                r#"{"tz":"\"UTC\""}"#,
+            ),
+        ] {
+            let batch = parse_complete_for_terminal(
+                GLM47_UNIFIED_FAMILY,
+                input,
+                &GuidedToolConstraint::None,
+                &held_boundary_tools,
+                UnifiedRequestPolicy::default(),
+                true,
+                Some(FinishReason::Stop),
+            )
+            .unwrap();
+            assert!(!batch.incomplete_native_call, "batch: {input}");
+            assert_eq!(batch.reasoning, r#"Check "quote"#, "batch: {input}");
+            assert_eq!(batch.text, tail_text, "batch: {input}");
+            assert_eq!(batch.tool_calls.len(), 1, "batch: {input}");
+            assert_eq!(batch.tool_calls[0].function.name, "get_time");
+            assert_eq!(batch.tool_calls[0].function.arguments, expected_tz);
+
+            for split in input
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(input.len()))
+            {
+                let output = apply_stream(
+                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    Some(held_boundary_tools.clone()),
+                    None,
+                    false,
+                    UnifiedParserStartingState::None,
+                    GLM47_UNIFIED_FAMILY,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&output);
+                let reasoning: String = choices
+                    .iter()
+                    .filter_map(|c| c.delta.reasoning_content.as_deref())
+                    .collect();
+                let text: String = choices
+                    .iter()
+                    .filter_map(|c| match c.delta.content.as_ref() {
+                        Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reasoning, r#"Check "quote"#, "split={split} input={input}");
+                assert_eq!(text, tail_text, "split={split} input={input}");
+                assert_eq!(
+                    streamed_calls(&choices),
+                    vec![("get_time".to_string(), expected_tz.to_string())],
+                    "split={split} input={input}"
+                );
+                assert_eq!(
+                    choices.last().and_then(|c| c.finish_reason),
+                    Some(FinishReason::ToolCalls),
+                    "split={split} input={input}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -18026,13 +18432,14 @@ mod beam_routing_tests {
             }
             // Length and EOF without a suffix duplicate Stop without EOS in unary parsing.
             if finish == Some(FinishReason::Stop) || !suffix.is_empty() {
-                let batch = parse_complete_with_eos(
+                let batch = parse_complete_for_terminal(
                     BEAM_UNIFIED_FAMILY,
                     &input,
                     &constraint,
                     &tools,
                     UnifiedRequestPolicy::default(),
                     eos && finish == Some(FinishReason::Stop),
+                    None,
                 );
                 assert_eq!(batch.is_ok(), succeeds);
             }

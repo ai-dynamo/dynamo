@@ -4407,4 +4407,69 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn glm_eos_stop_with_unclosed_tool_call_completes_responses_stream() {
+        use crate::openai::chat_completions::unified_parser;
+        use dynamo_error::annotated::Annotated;
+        use futures::StreamExt;
+
+        for (finish, expected_status, expected_incomplete, expected_text) in [
+            (
+                FinishReason::Stop,
+                Status::Completed,
+                None,
+                "The tag is <tool_call>shell",
+            ),
+            (
+                FinishReason::Length,
+                Status::Incomplete,
+                Some("max_output_tokens"),
+                "The tag is ",
+            ),
+        ] {
+            let params = ResponseParams {
+                max_output_tokens: Some(4096),
+                ..default_params()
+            };
+            let mut conv = ResponseStreamConverter::new("glm-test".into(), params);
+            let mut raw = text_chunk("The tag is <tool_call>shell");
+            raw.inner.choices[0].finish_reason = Some(finish);
+            let parsed = unified_parser::apply_stream(
+                futures::stream::iter([Annotated::from_data(raw)]),
+                None,
+                None,
+                false,
+                dynamo_parsers_v2::UnifiedParserStartingState::None,
+                dynamo_model_card_types::parser_family::GLM47_UNIFIED_FAMILY,
+            );
+            futures::pin_mut!(parsed);
+            let mut events = Vec::new();
+            while let Some(chunk) = parsed.next().await {
+                assert!(!chunk.is_error());
+                if let Some(data) = chunk.data {
+                    events.extend(conv.process_chunk(&data));
+                }
+            }
+            events.extend(conv.emit_end_events());
+
+            let response = conv.make_response(conv.terminal_status(), conv.completed_output());
+            assert_eq!(response.status, expected_status, "{finish:?}");
+            assert_eq!(
+                response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|details| details.reason.as_str()),
+                expected_incomplete,
+                "{finish:?}"
+            );
+            let OutputItem::Message(message) = &response.output[0] else {
+                panic!("expected message output");
+            };
+            let OutputMessageContent::OutputText(content) = &message.content[0] else {
+                panic!("expected text content");
+            };
+            assert_eq!(content.text, expected_text, "{finish:?}");
+        }
+    }
 }

@@ -5580,4 +5580,94 @@ mod tests {
             Some(16)
         );
     }
+
+    #[tokio::test]
+    async fn glm_eos_stop_with_unclosed_tool_call_completes_unary_response() {
+        use crate::openai::ParsingOptions;
+        use crate::openai::chat_completions::aggregator::DeltaAggregator;
+        use dynamo_error::annotated::Annotated;
+        use dynamo_protocols::types::{
+            ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionStreamResponseDelta,
+            CreateChatCompletionStreamResponse, Role,
+        };
+        use futures::stream;
+
+        for (finish, expected_status, expected_incomplete, expected_text) in [
+            (
+                dynamo_protocols::types::FinishReason::Stop,
+                Status::Completed,
+                None,
+                "The tag is <tool_call>shell",
+            ),
+            (
+                dynamo_protocols::types::FinishReason::Length,
+                Status::Incomplete,
+                Some("max_output_tokens"),
+                "The tag is ",
+            ),
+        ] {
+            #[allow(deprecated)]
+            let delta = Annotated::from_data(
+                crate::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+                    message_boundary: None,
+                    inner: CreateChatCompletionStreamResponse {
+                        id: "test".to_string(),
+                        choices: vec![ChatChoiceStream {
+                            index: 0,
+                            delta: ChatCompletionStreamResponseDelta {
+                                role: Some(Role::Assistant),
+                                content: Some(ChatCompletionMessageContent::Text(
+                                    "The tag is <tool_call>shell".to_string(),
+                                )),
+                                tool_calls: None,
+                                function_call: None,
+                                refusal: None,
+                                reasoning_content: None,
+                            },
+                            finish_reason: Some(finish),
+                            logprobs: None,
+                        }],
+                        created: 0,
+                        model: "glm-test".to_string(),
+                        system_fingerprint: None,
+                        service_tier: None,
+                        object: "chat.completion.chunk".to_string(),
+                        usage: None,
+                    },
+                    nvext: None,
+                    llm_metrics: None,
+                    prompt_logprobs: None,
+                    tool_call_completion: Vec::new(),
+                    model_eos: Vec::new(),
+                },
+            );
+            let chat_resp = DeltaAggregator::apply(
+                Box::pin(stream::iter(vec![delta])),
+                ParsingOptions::new(Some("glm47".to_string()), Some("glm45".to_string())),
+            )
+            .await
+            .unwrap();
+            let params = ResponseParams {
+                max_output_tokens: Some(4096),
+                ..Default::default()
+            };
+            let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
+            assert_eq!(resp.inner.status, expected_status, "{finish:?}");
+            assert_eq!(
+                resp.inner
+                    .incomplete_details
+                    .as_ref()
+                    .map(|details| details.reason.as_str()),
+                expected_incomplete,
+                "{finish:?}"
+            );
+            let OutputItem::Message(message) = &resp.inner.output[0] else {
+                panic!("expected message output");
+            };
+            let OutputMessageContent::OutputText(content) = &message.content[0] else {
+                panic!("expected text content");
+            };
+            assert_eq!(content.text, expected_text, "{finish:?}");
+        }
+    }
 }

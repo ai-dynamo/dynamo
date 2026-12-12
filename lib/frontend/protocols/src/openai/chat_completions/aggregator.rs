@@ -789,7 +789,7 @@ impl DeltaAggregator {
                 {
                     continue;
                 }
-                match super::unified_parser::parse_complete_with_eos(
+                match super::unified_parser::parse_complete_for_terminal(
                     family,
                     &choice.text,
                     &parsing_options.guided_tool_constraint,
@@ -802,6 +802,7 @@ impl DeltaAggregator {
                     choice.model_eos
                         && choice.finish_reason
                             == Some(dynamo_protocols::types::FinishReason::Stop),
+                    choice.finish_reason,
                 ) {
                     Ok(parsed) => {
                         if choice.index == 0
@@ -1543,16 +1544,32 @@ mod tests {
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[1].function.name, "get_time");
 
-        // Unterminated / Stop / Length truncated sibling must always report Length.
-        let truncated = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston</arg_value></tool_call>kept <tool_call>get_time<arg_key>tz</arg_key><arg_value>US/E";
-        for finish in [
-            None,
-            Some(dynamo_protocols::types::FinishReason::Stop),
-            Some(dynamo_protocols::types::FinishReason::Length),
+        // Unterminated / Length truncated sibling must always report Length; an
+        // explicit Stop preserves the completed sibling and unclosed tail text.
+        let unfinished_tail = "<tool_call>get_time<arg_key>tz</arg_key><arg_value>US/E";
+        let truncated = format!(
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston</arg_value></tool_call>kept {unfinished_tail}"
+        );
+        for (finish, expected_finish, expected_text) in [
+            (
+                None,
+                dynamo_protocols::types::FinishReason::Length,
+                "kept ".to_string(),
+            ),
+            (
+                Some(dynamo_protocols::types::FinishReason::Length),
+                dynamo_protocols::types::FinishReason::Length,
+                "kept ".to_string(),
+            ),
+            (
+                Some(dynamo_protocols::types::FinishReason::Stop),
+                dynamo_protocols::types::FinishReason::ToolCalls,
+                format!("kept {unfinished_tail}"),
+            ),
         ] {
             let delta = create_test_delta(
                 0,
-                truncated,
+                &truncated,
                 Some(dynamo_protocols::types::Role::Assistant),
                 finish,
                 None,
@@ -1567,12 +1584,12 @@ mod tests {
             let choice = &result.inner.choices[0];
             assert_eq!(
                 choice.finish_reason,
-                Some(dynamo_protocols::types::FinishReason::Length),
+                Some(expected_finish),
                 "finish={finish:?}"
             );
             assert_eq!(
                 choice.message.content,
-                Some(ChatCompletionMessageContent::Text("kept ".to_string())),
+                Some(ChatCompletionMessageContent::Text(expected_text)),
                 "finish={finish:?}"
             );
             let calls = choice.message.tool_calls.as_ref().unwrap();
@@ -4590,7 +4607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_glm47_quoted_marker_prose_on_stop_reports_unfinished_call() {
+    async fn test_glm47_quoted_marker_prose_on_stop_preserves_text_and_stop() {
         let text = r#"The literal "<tool_call>" marker is part of the explanation."#;
         let delta = create_test_delta(
             0,
@@ -4607,26 +4624,16 @@ mod tests {
         .await
         .unwrap();
 
-        // By default the quoted marker opens a call the output never finishes, so the
-        // truncated content must not be reported as a clean stop.
-        let (expected_text, expected_finish) =
-            if super::super::unified_parser::quote_aware_parsing() {
-                (text, dynamo_protocols::types::FinishReason::Stop)
-            } else {
-                (
-                    r#"The literal ""#,
-                    dynamo_protocols::types::FinishReason::Length,
-                )
-            };
         let choice = &result.inner.choices[0];
         assert_eq!(
             choice.message.content,
-            Some(ChatCompletionMessageContent::Text(
-                expected_text.to_string()
-            ))
+            Some(ChatCompletionMessageContent::Text(text.to_string()))
         );
         assert!(choice.message.tool_calls.is_none());
-        assert_eq!(choice.finish_reason, Some(expected_finish));
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::Stop)
+        );
     }
 
     #[tokio::test]
