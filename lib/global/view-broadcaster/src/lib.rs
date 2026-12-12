@@ -212,7 +212,7 @@ where
                     sink.into()
                 }
                 Err(error) => {
-                    tracing::warn!(?router, error = %error, "Global view attach failed");
+                    tracing::warn!(?router, error = %format!("{error:#}"), "Global view attach failed");
                     tokio::time::sleep(retry_delay).await;
                     retry_delay = (retry_delay * 2).min(MAX_RECONNECT_DELAY);
                     continue;
