@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use dynamo_kv_hashing::routing::TokensWithHashes;
 use dynamo_model_card::{
     local_model::runtime_config::ModelRuntimeConfig, model_card::ModelDeploymentCard,
 };
@@ -332,6 +333,23 @@ impl PrefillRouter {
                 return (None, None);
             }
         };
+        // The booking sends no request through the routing step that writes a choice to the
+        // predicted cache state. Write the choice here: the subsequent turn of a conversation
+        // then goes to the server that has its prefix.
+        if let Some(chooser) = self
+            .binding()
+            .and_then(|binding| binding.router.kv_router_if_enabled().cloned())
+            && chooser.indexer().records_routing_decisions()
+        {
+            let tokens = TokensWithHashes::new(token_ids.to_vec(), chooser.block_size())
+                .with_is_eagle(chooser.is_eagle());
+            if let Err(error) = chooser
+                .record_query_only_routing_decision(tokens, reservation.worker())
+                .await
+            {
+                tracing::warn!(request_id, %error, "Session order did not record the draft prefill choice");
+            }
+        }
         let producer_index = self
             .binding()
             .and_then(|binding| {
