@@ -1401,7 +1401,6 @@ class HandlerBase(BaseGenerativeHandler):
             # attention-DP dummy requests match against.
             cache_salt = HEALTH_CHECK_CACHE_SALT
 
-        # Decode leg whose KV cache comes from a remote prefill worker.
         receives_remote_kv = (
             self.disaggregation_mode == DisaggregationMode.DECODE
             and disaggregated_params is not None
