@@ -66,6 +66,7 @@ from .structural_tag_policy import (
 from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
+    join_reasoning_segments,
 )
 from .utils import legacy_guided_decoding
 
@@ -836,6 +837,11 @@ def _response_format_after_reasoning(
     }
 
 
+def _renders_natively(tokenizer: TokenizerLike) -> bool:
+    """Whether the tokenizer renders messages itself (Mistral, Ergo), not Jinja."""
+    return not hasattr(tokenizer, "chat_template")
+
+
 def _resolve_vllm_chat_template(
     tokenizer: TokenizerLike,
     chat_template: str | None,
@@ -849,7 +855,7 @@ def _resolve_vllm_chat_template(
     messages themselves and have no Jinja template; ``resolve_chat_template``
     expects a Hugging Face tokenizer.
     """
-    if not hasattr(tokenizer, "chat_template"):
+    if _renders_natively(tokenizer):
         return None
     if model_config is None and chat_template is None:
         try:
@@ -1018,6 +1024,8 @@ def _prepare_request(
         if is_mistral_tokenizer
         else request_for_sampling.messages
     )
+    if _renders_natively(tokenizer):
+        messages_for_render = join_reasoning_segments(messages_for_render)
 
     if tool_dicts and isinstance(request, dict):
         if catalog := request.get("chat_template_tools"):
