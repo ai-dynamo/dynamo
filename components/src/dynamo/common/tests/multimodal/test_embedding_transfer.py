@@ -170,6 +170,7 @@ class TestNixlWriteReceiverBufferLifetime:
             ).model_dump_json(),
         )
 
+    @pytest.mark.timeout(10)  # <5ms measured; bounds the polling loops on CI
     @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
     async def test_reclaims_buffer_after_write_completion(
         self, receiver, request_to_receive, cancel
