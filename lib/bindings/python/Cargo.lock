@@ -3222,12 +3222,14 @@ name = "dynamo-router-policies"
 version = "1.9.0"
 dependencies = [
  "async-trait",
+ "dynamo-error",
  "dynamo-kv-router",
  "fastrand",
  "libc",
  "parking_lot",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

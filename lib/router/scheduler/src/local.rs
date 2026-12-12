@@ -537,6 +537,41 @@ where
             .transpose()
     }
 
+    pub fn supports_request_control(&self) -> bool {
+        self.request_classifier
+            .get()
+            .is_some_and(|classifier| classifier.supports_request_control())
+    }
+
+    /// Register session ownership before a host waits for affinity or admission.
+    pub fn begin_session_request_lifecycle(
+        &self,
+        request_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Option<RequestLifecycle>, KvSchedulerError> {
+        self.request_classifier
+            .get()
+            .map(|classifier| {
+                classifier
+                    .begin_session_request(request_id, session_id)
+                    .map_err(KvSchedulerError::from)
+            })
+            .transpose()
+    }
+
+    pub async fn control_session(
+        &self,
+        session: &dynamo_router_protocol::session::SessionContext,
+    ) -> Result<bool, KvSchedulerError> {
+        match self.request_classifier.get() {
+            Some(classifier) => classifier
+                .control_session(session)
+                .await
+                .map_err(KvSchedulerError::from),
+            None => Ok(false),
+        }
+    }
+
     /// Select a worker from current scheduler state without queue admission or booking.
     pub async fn select_without_admission(
         &self,
