@@ -360,6 +360,16 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   Environment variable: `DYN_SERVE_INDEXER`
 </ParamField>
 
+<ParamField path="--wait-for-recovery / --no-wait-for-recovery" type="boolean" default="false">
+  Delay local KV router readiness until each recoverable worker rank has finished an initial
+  recovery attempt. Failed attempts count. Ranks that join while the router waits are included,
+  and ranks that leave are dropped. The router waits up to 570 seconds for attempts and then
+  allows up to 30 seconds to apply queued events to its local index. Remaining recovery continues
+  in the background. Use `--router-min-initial-workers` to wait for initial worker discovery.
+
+  Environment variable: `DYN_ROUTER_WAIT_FOR_RECOVERY`
+</ParamField>
+
 <ParamField path="--router-replica-sync / --no-router-replica-sync" type="boolean" default="false">
   Enable best-effort active-sequence synchronization through the Runtime event plane.
 

@@ -13,12 +13,14 @@ use dynamo_kv_events::cursor::CursorState;
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_events::residency::ResetScope;
 use dynamo_kv_indexer::host::WorkerKvQueryResponse;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::component::{Component, Instance};
 use rand::Rng;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::recovery_lane::{RECOVERY_CONCURRENCY_LIMIT, RecoveryLane};
+use super::startup::{Attempt, Expected, Source, StartupRecovery};
 #[cfg(test)]
 use super::target::IndexerRecoveryTarget;
 use super::target::{RecoveryResetReason, RecoveryTarget};
@@ -46,6 +48,7 @@ struct SourceBinding {
     source: KvEventSource,
     source_id: KvSourceId,
     lifetime: CancellationToken,
+    startup_attempt: Option<Attempt>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +66,7 @@ impl SourceBinding {
 #[derive(Debug, Default)]
 struct SourceSlot {
     active: Option<Arc<SourceBinding>>,
+    startup_expected: Option<Expected>,
     rank: RankState,
     /// The exact source whose acknowledged reset must complete before activation.
     pending_reset: Option<KvSourceId>,
@@ -135,6 +139,7 @@ pub struct WorkerQueryClient<T> {
     gap_semaphore: Arc<Semaphore>,
     recovery_attempt_timeout: Duration,
     cancellation_token: CancellationToken,
+    startup_recovery: Option<StartupRecovery>,
     /// Batches dropped per publisher with no active binding; throttles that publisher's warning.
     unbound_batches_dropped: DashMap<PublisherId, u64>,
 }
@@ -145,6 +150,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         target: T,
         membership_watch: KvSourceMembershipWatch,
         cancellation_token: CancellationToken,
+        startup_recovery: Option<StartupRecovery>,
     ) -> Result<Arc<Self>> {
         Self::spawn_with_recovery_limits(
             component,
@@ -154,10 +160,12 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
             DEFAULT_RECOVERY_ATTEMPT_TIMEOUT,
             cancellation_token,
+            startup_recovery,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_with_recovery_limits(
         component: Component,
         target: T,
@@ -166,6 +174,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         gap_semaphore: Arc<Semaphore>,
         recovery_attempt_timeout: Duration,
         cancellation_token: CancellationToken,
+        startup_recovery: Option<StartupRecovery>,
     ) -> Result<Arc<Self>> {
         let transport = Arc::new(RuntimeWorkerQueryTransport::new(&component).await?);
         let membership_rx = watch::Receiver::clone(&membership_watch);
@@ -181,6 +190,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             gap_semaphore,
             recovery_attempt_timeout,
             cancellation_token,
+            startup_recovery,
             unbound_batches_dropped: DashMap::new(),
         });
 
@@ -224,6 +234,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             gap_semaphore,
             recovery_attempt_timeout,
             cancellation_token: CancellationToken::new(),
+            startup_recovery: None,
             unbound_batches_dropped: DashMap::new(),
         })
     }
@@ -232,10 +243,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
     /// corresponding scope. Re-reading after acquiring the lock prevents a delayed reconciler
     /// from applying an older watch value after a newer one.
     pub async fn sync_membership(self: &Arc<Self>) -> KvSourceMembershipView {
-        let _sync = self.membership_sync.lock().await;
-        let view = self.membership_rx.borrow().clone();
-        self.reconcile_view(view.clone()).await;
-        view
+        self.sync_sources(None).await
     }
 
     /// Apply membership only for source incarnations whose direct transport is preconnected.
@@ -246,23 +254,33 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         self: &Arc<Self>,
         ready_sources: &HashSet<KvSourceId>,
     ) -> KvSourceMembershipView {
+        self.sync_sources(Some(ready_sources)).await
+    }
+
+    async fn sync_sources(
+        self: &Arc<Self>,
+        ready: Option<&HashSet<KvSourceId>>,
+    ) -> KvSourceMembershipView {
         let _sync = self.membership_sync.lock().await;
-        let view = self.membership_rx.borrow().clone();
-        let mut effective = view.clone();
-        for status in effective.sources.values_mut() {
-            let Some(source) = status.active_source() else {
-                continue;
-            };
-            let ready = source.source_id();
-            if !ready_sources.contains(&ready) {
-                *status = KvSourceStatus::Missing;
-            }
+        let mut cursor = self.membership_rx.clone();
+        let view = cursor.borrow_and_update().clone();
+        self.reconcile_sources(view.clone(), ready).await;
+        if let Some(gate) = &self.startup_recovery {
+            gate.reconciled(cursor);
         }
-        self.reconcile_view(effective).await;
         view
     }
 
+    #[cfg(test)]
     async fn reconcile_view(self: &Arc<Self>, view: KvSourceMembershipView) {
+        self.reconcile_sources(view, None).await;
+    }
+
+    async fn reconcile_sources(
+        self: &Arc<Self>,
+        view: KvSourceMembershipView,
+        ready: Option<&HashSet<KvSourceId>>,
+    ) {
         let mut expected: HashMap<RecoveryKey, KvSourceStatus> = view
             .sources
             .into_iter()
@@ -276,11 +294,16 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         }
 
         for (key, status) in expected.drain() {
-            self.reconcile_key(key, status).await;
+            self.reconcile_key(key, status, ready).await;
         }
     }
 
-    async fn reconcile_key(self: &Arc<Self>, key: RecoveryKey, status: KvSourceStatus) {
+    async fn reconcile_key(
+        self: &Arc<Self>,
+        key: RecoveryKey,
+        mut status: KvSourceStatus,
+        ready: Option<&HashSet<KvSourceId>>,
+    ) {
         let slot_handle = self
             .slots
             .entry(key)
@@ -288,6 +311,20 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             .clone();
         let mut slot = slot_handle.lock().await;
 
+        if let Some(gate) = &self.startup_recovery {
+            let expected = Expected::from_status(&status);
+            if slot.startup_expected != expected {
+                gate.expect(WorkerWithDpRank::new(key.0, key.1), expected);
+                slot.startup_expected = expected;
+            }
+        }
+        if let Some(ready) = ready
+            && status
+                .active_source()
+                .is_some_and(|source| !ready.contains(&source.source_id()))
+        {
+            status = KvSourceStatus::Missing;
+        }
         if matches!(status, KvSourceStatus::Suppressed) {
             let deactivated = self.deactivate_locked(key, &mut slot).await;
             let reset_source = slot.pending_reset.take().or(deactivated);
@@ -327,7 +364,19 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             return;
         }
         slot.rejected_source = None;
+        let startup_attempt = self.startup_recovery.as_ref().and_then(|gate| {
+            source.recovery_target.as_ref()?;
+            gate.register(
+                source.worker,
+                Source {
+                    publisher_id: source.publisher_id,
+                    attachment_generation: None,
+                    versioned: false,
+                },
+            )
+        });
         let binding = Arc::new(SourceBinding {
+            startup_attempt,
             lifetime: self.cancellation_token.child_token(),
             source,
             source_id,
@@ -398,6 +447,11 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             return;
         };
         let mut slot = slot_handle.lock().await;
+        if slot.startup_expected.take().is_some()
+            && let Some(gate) = &self.startup_recovery
+        {
+            gate.expect(WorkerWithDpRank::new(key.0, key.1), None);
+        }
         let deactivated = self.deactivate_locked(key, &mut slot).await;
         let reset_source = slot.pending_reset.take().or(deactivated);
         if let Some(source_id) = reset_source
@@ -727,6 +781,9 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                         return;
                     }
                     slot.rank.commit_live_admission(event_id);
+                    if let Some(attempt) = &binding.startup_attempt {
+                        attempt.finish();
+                    }
                 }
                 LiveEventAction::Recover {
                     start_event_id,
@@ -754,6 +811,9 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                         return;
                     }
                     slot.rank.commit_live_admission(event_id);
+                    if let Some(attempt) = &binding.startup_attempt {
+                        attempt.finish();
+                    }
                 }
             }
         }
@@ -852,6 +912,12 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             if initial_recovery && complete {
                 client.target.complete_initial_recovery(key.0, key.1).await;
             }
+            if initial_recovery
+                && !task_cancel.is_cancelled()
+                && let Some(attempt) = &binding.startup_attempt
+            {
+                attempt.finish();
+            }
         });
         self.recovery_lane.insert(key, cancel, handle);
     }
@@ -879,6 +945,10 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             start_event_id,
             end_event_id,
             max_attempts,
+            binding
+                .startup_attempt
+                .as_ref()
+                .filter(|_| start_event_id.is_none()),
         );
         let result = tokio::select! {
             biased;
@@ -1151,6 +1221,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         start_event_id: Option<u64>,
         end_event_id: Option<u64>,
         max_attempts: u32,
+        startup_attempt: Option<&Attempt>,
     ) -> Result<WorkerKvQueryResponse> {
         let started = Instant::now();
         let mut last_error = None;
@@ -1218,6 +1289,12 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                 Err(error) => {
                     last_error = Some(error);
                 }
+            }
+            // A failed RPC satisfies best-effort startup. Keep retrying in the background.
+            if attempt == 0
+                && let Some(startup_attempt) = startup_attempt
+            {
+                startup_attempt.finish();
             }
             if let Some(error) = &last_error {
                 tracing::warn!(
@@ -1741,6 +1818,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_wait_releases_after_recovery_and_indexer_visibility() {
+        let endpoint = EndpointId::from("test.router.kv");
+        let source = source(&endpoint, 100);
+        let view = membership_view(
+            &endpoint,
+            &endpoint,
+            [(source.worker, KvSourceStatus::ActiveRecoverable(source))],
+        );
+        let (_tx, rx) = watch::channel(view);
+        let gate = StartupRecovery::default();
+        let release = Arc::new(Notify::new());
+        let transport = Arc::new(MockTransport {
+            responses: Mutex::new(vec![WorkerKvQueryResponse::TreeDump {
+                events: vec![store(90)],
+                last_event_id: 90,
+                reset_scope: ResetScope::All,
+            }]),
+            release: Mutex::new(Some(release.clone())),
+        });
+        let (primary, indexer) = indexer();
+        let mut client = WorkerQueryClient::new_target_for_test(
+            IndexerRecoveryTarget::new(indexer.clone()),
+            rx.clone(),
+            transport,
+        );
+        Arc::get_mut(&mut client).unwrap().startup_recovery = Some(gate.clone());
+        client.sync_membership().await;
+        let cancel = CancellationToken::new();
+        let wait = gate.wait(rx, &cancel);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), &mut wait)
+            .await
+            .unwrap()
+            .unwrap();
+        indexer.flush_recovery_events().await.unwrap();
+        let events = primary.dump_events().await.unwrap();
+        assert!(contains_rank_block(
+            &events,
+            WorkerWithDpRank::new(42, 4),
+            90
+        ));
+        client.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_clear_settles_startup_while_first_rpc_is_in_flight() {
+        let endpoint = EndpointId::from("test.router.kv");
+        let source = source(&endpoint, 100);
+        let worker = source.worker;
+        let view = membership_view(
+            &endpoint,
+            &endpoint,
+            [(worker, KvSourceStatus::ActiveRecoverable(source))],
+        );
+        let (_tx, rx) = watch::channel(view);
+        let gate = StartupRecovery::default();
+        let transport = Arc::new(OrderedCancellationTransport::default());
+        let mut client = WorkerQueryClient::new_target_for_test(
+            RecordingTarget::default(),
+            rx.clone(),
+            transport.clone(),
+        );
+        Arc::get_mut(&mut client).unwrap().startup_recovery = Some(gate.clone());
+        client.sync_membership().await;
+        transport.query_started.notified().await;
+        let mut clear = clear_for(worker, 1);
+        // A legacy clear without a residency domain resets the entire rank.
+        clear.residency_domain = dynamo_kv_events::residency::WireResidencyDomain::Missing;
+        client.handle_live_batch(100, vec![clear]).await;
+        assert!(transport.query_dropped.load(Ordering::SeqCst));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.wait(rx, &CancellationToken::new()),
+        )
+        .await
+        .expect("clear left the rank waiting on the cancelled RPC")
+        .unwrap();
+        client.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_failed_rpc_releases_startup_before_retry_backoff() {
+        let endpoint = EndpointId::from("test.router.kv");
+        let source = source(&endpoint, 100);
+        let view = membership_view(
+            &endpoint,
+            &endpoint,
+            [(source.worker, KvSourceStatus::ActiveRecoverable(source))],
+        );
+        let (_tx, rx) = watch::channel(view);
+        let gate = StartupRecovery::default();
+        let mut client = WorkerQueryClient::new_target_for_test(
+            RecordingTarget::default(),
+            rx.clone(),
+            Arc::new(MockTransport::default()),
+        );
+        Arc::get_mut(&mut client).unwrap().startup_recovery = Some(gate.clone());
+        let started = tokio::time::Instant::now();
+        client.sync_membership().await;
+        gate.wait(rx, &CancellationToken::new()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(RECOVERY_INITIAL_BACKOFF_MS));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn direct_transport_gate_requires_the_exact_source_id() {
         let serving = EndpointId::from("test.router.generate");
         let kv_endpoint = EndpointId::from("test.router.kv");
@@ -2197,7 +2381,14 @@ mod tests {
         let slow_client = client.clone();
         let slow = tokio::spawn(async move {
             slow_client
-                .fetch_recovery_response((1, 0), slow_target, None, None, RECOVERY_MAX_RETRIES)
+                .fetch_recovery_response(
+                    (1, 0),
+                    slow_target,
+                    None,
+                    None,
+                    RECOVERY_MAX_RETRIES,
+                    None,
+                )
                 .await
         });
         transport.slow_started.notified().await;
@@ -2205,11 +2396,12 @@ mod tests {
         // The slow gap reaches the worker while the snapshot is still in flight.
         let gap_target = source(&kv_endpoint, 1).recovery_target.unwrap();
         let mut slow_gap =
-            Box::pin(client.fetch_recovery_response((1, 1), gap_target, Some(7), None, 1));
+            Box::pin(client.fetch_recovery_response((1, 1), gap_target, Some(7), None, 1, None));
         assert!(futures::poll!(&mut slow_gap).is_pending());
         assert!(futures::poll!(Box::pin(transport.slow_started.notified())).is_ready());
 
-        let gap = client.fetch_recovery_response((2, 0), healthy_target.clone(), Some(7), None, 1);
+        let gap =
+            client.fetch_recovery_response((2, 0), healthy_target.clone(), Some(7), None, 1, None);
         tokio::pin!(gap);
         assert!(futures::poll!(&mut gap).is_pending());
         drop(slow_gap);
@@ -2223,6 +2415,7 @@ mod tests {
                 None,
                 None,
                 RECOVERY_MAX_RETRIES,
+                None,
             ),
         )
         .await
@@ -2254,7 +2447,7 @@ mod tests {
         let target = source(&kv_endpoint, 1).recovery_target.unwrap();
 
         let response = client
-            .fetch_recovery_response((1, 0), target, None, None, RECOVERY_MAX_RETRIES)
+            .fetch_recovery_response((1, 0), target, None, None, RECOVERY_MAX_RETRIES, None)
             .await
             .unwrap();
 
@@ -2289,7 +2482,7 @@ mod tests {
         let target = source(&kv_endpoint, 1).recovery_target.unwrap();
 
         let error = client
-            .fetch_recovery_response((1, 0), target, None, None, RECOVERY_MAX_RETRIES)
+            .fetch_recovery_response((1, 0), target, None, None, RECOVERY_MAX_RETRIES, None)
             .await
             .unwrap_err();
 

@@ -53,6 +53,7 @@ use crate::{
     membership::{KvSourceMembershipView, KvSourceMembershipWatch, KvSourceStatus},
 };
 
+use super::startup::{Attempt, Source, StartupRecovery};
 use super::{
     RuntimeWorkerQueryTransport, recovery_lane::RecoveryLane, worker_query_state::RankState,
 };
@@ -155,6 +156,7 @@ impl LiveIngest {
 
 #[derive(Clone)]
 struct OwnerRecoveryPlan {
+    startup_attempt: Option<Attempt>,
     owner: CacheOwnerId,
     source: KvStateSourceAdvertisement,
     attachment: Option<KvStateAttachmentAdvertisement>,
@@ -329,6 +331,7 @@ struct PublishedOwner {
 /// at its current revision, so a stale plan can never republish it.
 #[derive(Default)]
 struct ProjectionFence {
+    startup_recovery: Option<StartupRecovery>,
     epoch: u64,
     owners: HashMap<CacheOwnerId, u64>,
     published: HashMap<CacheOwnerId, PublishedOwner>,
@@ -346,6 +349,12 @@ impl ProjectionFence {
 
     /// Advances the affected owners' revisions and withdraws them from routing.
     fn invalidate(&mut self, indexer: &Indexer, affected: &Affected) {
+        if let Some(gate) = &self.startup_recovery {
+            gate.invalidate_owners(match affected {
+                Affected::All => None,
+                Affected::Owners(owners) => Some(owners),
+            });
+        }
         let withdrawn = match affected {
             Affected::All => {
                 self.epoch = self.epoch.wrapping_add(1);
@@ -578,6 +587,7 @@ pub(crate) async fn start_state_agent_router(
     membership: KvSourceMembershipWatch,
     expected_block_size: u32,
     cancellation_token: CancellationToken,
+    startup_recovery: Option<StartupRecovery>,
 ) -> Result<KvStateRouterHandle> {
     let endpoint = membership
         .borrow()
@@ -605,7 +615,10 @@ pub(crate) async fn start_state_agent_router(
         cancellation_token.child_token(),
     );
     let (completion_tx, completion_rx) = oneshot::channel();
-    let fence = SharedFence::default();
+    let fence = Arc::new(Mutex::new(ProjectionFence {
+        startup_recovery,
+        ..Default::default()
+    }));
     let (fenced_tx, fenced_rx) = mpsc::unbounded_channel();
     start_observation_fence(
         component.clone(),
@@ -910,7 +923,11 @@ async fn run_state_agent_router(
                 let publisher_id = result.publisher_id();
                 let retry_fence = result.retry_fence();
                 recovery_lane.finish((owner, result.schedule_generation()));
-                if let Err(error) = finish_owner_recovery(
+                let startup_attempt = match result.as_ref() {
+                    OwnerRecoveryResult::Initial { plan, .. }
+                    | OwnerRecoveryResult::PostStatus { plan, .. } => plan.startup_attempt.clone(),
+                };
+                let completion = finish_owner_recovery(
                     *result,
                     &indexer,
                     transport.as_ref(),
@@ -923,8 +940,13 @@ async fn run_state_agent_router(
                     &recovery_tx,
                     &fence,
                 )
-                .await
+                .await;
+                if !matches!(&completion, Ok(false))
+                    && let Some(attempt) = startup_attempt
                 {
+                    attempt.finish();
+                }
+                if let Err(error) = completion {
                     fail_owner_recovery(owner, publisher_id, &mut runtime).await;
                     tracing::warn!(%owner, %error, "KV state-source recovery completion failed closed");
                 }
@@ -1644,6 +1666,25 @@ async fn schedule_state_sources(
             .map(|value| value.worker)
             .or_else(|| previous.as_ref().and_then(|value| value.last_worker));
         let recognized_worker = last_worker.filter(|worker| live_workers.contains(worker));
+        // Register against the observed revision before any acknowledged clear.
+        // The independent discovery fence can retire this attempt while we await it.
+        let startup_attempt = {
+            let fence = fence.lock().await;
+            fence.startup_recovery.as_ref().and_then(|gate| {
+                if fence.revision(&owner) != revision {
+                    return None;
+                }
+                gate.register_source(
+                    recognized_worker?,
+                    Source {
+                        publisher_id: source.publisher_id,
+                        attachment_generation: expected_generation,
+                        versioned: true,
+                    },
+                    Some(owner),
+                )
+            })
+        };
         let attachment_changed = previous.as_ref().is_none_or(|value| {
             value.publisher_id != Some(source.publisher_id)
                 || value.attachment_generation != expected_generation
@@ -1744,6 +1785,7 @@ async fn schedule_state_sources(
             transport.clone(),
             status_permits.clone(),
             OwnerRecoveryPlan {
+                startup_attempt,
                 owner,
                 source: source.clone(),
                 attachment: attachment.cloned(),
@@ -1938,21 +1980,21 @@ async fn finish_owner_recovery(
     lane: &Arc<RecoveryLane<(CacheOwnerId, u64)>>,
     tx: &mpsc::UnboundedSender<OwnerRecoveryResult>,
     fence: &SharedFence,
-) -> Result<()> {
+) -> Result<bool> {
     let plan = match &result {
         OwnerRecoveryResult::Initial { plan, .. }
         | OwnerRecoveryResult::PostStatus { plan, .. } => plan,
     };
     let revision = fence.lock().await.revision(&plan.owner);
     if !owner_recovery_is_current(plan, membership, sources, attachments, revision) {
-        return Ok(());
+        return Ok(false);
     }
     let Some(ingest) = runtime
         .get(&plan.owner)
         .filter(|state| state.publisher_id == Some(plan.source.publisher_id))
         .and_then(|state| state.ingest.clone())
     else {
-        return Ok(());
+        return Ok(false);
     };
     if ingest
         .lock()
@@ -1961,7 +2003,7 @@ async fn finish_owner_recovery(
         .as_ref()
         .is_none_or(|tail| tail.schedule_generation != plan.schedule_generation)
     {
-        return Ok(());
+        return Ok(false);
     }
     match result {
         OwnerRecoveryResult::Initial {
@@ -1974,7 +2016,7 @@ async fn finish_owner_recovery(
                 Err(error) => {
                     fail_owner_recovery(plan.owner, plan.source.publisher_id, runtime).await;
                     tracing::warn!(owner = %plan.owner, %error, "KV state-agent status handshake failed");
-                    return Ok(());
+                    return Ok(true);
                 }
             };
             let recovered_cursor = if let Some(recovery) = recovery {
@@ -1983,7 +2025,7 @@ async fn finish_owner_recovery(
                     Err(error) => {
                         fail_owner_recovery(plan.owner, plan.source.publisher_id, runtime).await;
                         tracing::warn!(owner = %plan.owner, %error, "KV state-agent recovery query failed");
-                        return Ok(());
+                        return Ok(true);
                     }
                 };
                 if plan.recovery_required
@@ -2018,7 +2060,7 @@ async fn finish_owner_recovery(
                     plan,
                     recovered_cursor,
                 );
-                return Ok(());
+                return Ok(false);
             } else {
                 apply_recovery_tail(indexer, &plan, plan.previous_cursor, &ingest, true).await?
             };
@@ -2034,7 +2076,7 @@ async fn finish_owner_recovery(
                 Err(error) => {
                     fail_owner_recovery(plan.owner, plan.source.publisher_id, runtime).await;
                     tracing::warn!(owner = %plan.owner, %error, "KV state-agent post-recovery status check failed");
-                    return Ok(());
+                    return Ok(true);
                 }
             };
             let recovered_cursor =
@@ -2043,7 +2085,7 @@ async fn finish_owner_recovery(
         }
     }
     fence.lock().await.commit(indexer, runtime);
-    Ok(())
+    Ok(true)
 }
 
 fn owner_recovery_is_current(
@@ -2694,6 +2736,7 @@ mod tests {
             protocol_version: source.protocol_version,
         };
         let plan = OwnerRecoveryPlan {
+            startup_attempt: None,
             owner,
             source,
             attachment: Some(attachment),
@@ -2904,6 +2947,54 @@ mod tests {
                 .kv_transfer_candidates
                 .is_none()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_fence_retires_completed_startup_attempt_before_replanning() {
+        let worker = WorkerWithDpRank::new(17, 3);
+        let endpoint = EndpointId::from("ns.backend.generate");
+        let (_tx, rx) = watch::channel(KvSourceMembershipView {
+            serving_endpoint: endpoint.clone(),
+            endpoint_resolution: KvStateEndpointResolution::Resolved(endpoint),
+            sources: HashMap::from([(worker, KvSourceStatus::Suppressed)]),
+            kv_event_publishing_enabled: HashMap::new(),
+            kv_event_source_mode: HashMap::new(),
+            recovery_expected: HashMap::new(),
+        });
+        let gate = StartupRecovery::default();
+        gate.expect(worker, Some(super::super::startup::Expected::Versioned));
+        gate.reconciled(rx.clone());
+        let owner = owner(1);
+        let source = Source {
+            versioned: true,
+            publisher_id: 7,
+            attachment_generation: Some(1),
+        };
+        let old = gate.register_source(worker, source, Some(owner)).unwrap();
+        old.finish();
+        let cancel = CancellationToken::new();
+        let wait = gate.wait(rx, &cancel);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        let mut fence = ProjectionFence {
+            startup_recovery: Some(gate.clone()),
+            ..Default::default()
+        };
+        fence.invalidate(&Indexer::None, &Affected::Owners(HashSet::from([owner])));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut wait).is_pending());
+        let replacement = gate.register_source(worker, source, Some(owner)).unwrap();
+        old.finish();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err()
+        );
+        replacement.finish();
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -3303,6 +3394,7 @@ mod tests {
         assert!(primary.dump_events().await.unwrap().is_empty());
 
         let plan = OwnerRecoveryPlan {
+            startup_attempt: None,
             owner,
             source: source_advertisement(owner),
             attachment: Some(attachment_advertisement(owner, 7)),
