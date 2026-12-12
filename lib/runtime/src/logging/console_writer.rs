@@ -23,6 +23,7 @@ use std::sync::mpsc::{
 use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use crossbeam_queue::ArrayQueue;
 use tracing_subscriber::fmt::MakeWriter;
 
 /// Lines held while the stderr reader is behind; tens of MiB at typical line sizes.
@@ -33,6 +34,11 @@ const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// it costs the logging thread a syscall, so a steady stream of lines pays that
 /// once per batch instead of once per line.
 const BATCH_DELAY: Duration = Duration::from_millis(1);
+/// Line buffers the writer thread hands back for reuse, so a queued line costs no
+/// allocation on the logging thread and no cross-thread free on the writer thread.
+const POOLED_LINES: usize = 4096;
+/// A buffer that grew past this for one long line is freed, not kept in the pool.
+const MAX_POOLED_LINE_BYTES: usize = 4096;
 
 /// Incremented in the child of every fork(), so a writer can tell that its
 /// thread stayed in the parent without a getpid() syscall per line.
@@ -82,6 +88,7 @@ enum Message {
 
 struct Inner {
     tx: SyncSender<Message>,
+    pool: Arc<ArrayQueue<Vec<u8>>>,
     dropped: Arc<AtomicU64>,
     // The writer thread does not survive fork(); a forked child writes directly.
     fork_generation: u64,
@@ -104,16 +111,28 @@ impl NonBlockingWriter {
         N: Fn(u64) -> Vec<u8> + Send + 'static,
     {
         let (tx, rx) = sync_channel(capacity);
+        let pool = Arc::new(ArrayQueue::new(POOLED_LINES));
         let dropped = Arc::new(AtomicU64::new(0));
+        let thread_pool = pool.clone();
         let thread_dropped = dropped.clone();
         // If the thread cannot start, `rx` is dropped and every write falls back
         // to a direct write.
         let _ = std::thread::Builder::new()
             .name("dynamo-console-log".to_string())
-            .spawn(move || drain(&mut sink, rx, &thread_dropped, report_interval, notice));
+            .spawn(move || {
+                drain(
+                    &mut sink,
+                    rx,
+                    &thread_pool,
+                    &thread_dropped,
+                    report_interval,
+                    notice,
+                )
+            });
         Self {
             inner: Arc::new(Inner {
                 tx,
+                pool,
                 dropped,
                 fork_generation: fork_generation(),
             }),
@@ -128,8 +147,12 @@ impl NonBlockingWriter {
         if self.forked() {
             return write_stderr_unlocked(buf);
         }
-        match self.inner.tx.try_send(Message::Line(buf.to_vec())) {
+        let mut line = self.inner.pool.pop().unwrap_or_default();
+        line.extend_from_slice(buf);
+        match self.inner.tx.try_send(Message::Line(line)) {
             Ok(()) => Ok(()),
+            // The dropped line's buffer is freed, not pooled: with the queue full,
+            // every logging thread would otherwise contend on the pool for each line.
             Err(TrySendError::Full(_)) => {
                 self.inner.dropped.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -168,9 +191,18 @@ impl NonBlockingWriter {
     }
 }
 
+fn recycle(pool: &ArrayQueue<Vec<u8>>, mut line: Vec<u8>) {
+    if line.capacity() <= MAX_POOLED_LINE_BYTES {
+        line.clear();
+        // A full pool frees the buffer instead.
+        let _ = pool.push(line);
+    }
+}
+
 fn drain<W: Write, N: Fn(u64) -> Vec<u8>>(
     sink: &mut W,
     rx: Receiver<Message>,
+    pool: &ArrayQueue<Vec<u8>>,
     dropped: &AtomicU64,
     report_interval: Duration,
     notice: N,
@@ -194,6 +226,7 @@ fn drain<W: Write, N: Fn(u64) -> Vec<u8>>(
             // Nothing useful can be done if stderr itself fails.
             Some(Message::Line(line)) => {
                 let _ = sink.write_all(&line);
+                recycle(pool, line);
             }
             Some(Message::Flush(ack)) => {
                 let _ = sink.flush();
@@ -351,6 +384,29 @@ mod tests {
     }
 
     #[test]
+    fn line_buffers_are_reused_and_long_ones_freed() {
+        let sink = SharedSink::default();
+        let writer =
+            NonBlockingWriter::spawn(sink.clone(), 1024, Duration::from_secs(60), |_| Vec::new());
+        write_line(&writer, "short\n");
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(writer.inner.pool.len(), 1);
+        // The next line takes the pooled buffer, so the pool does not grow.
+        write_line(&writer, "again\n");
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(writer.inner.pool.len(), 1);
+        // A buffer grown past the cap for one long line is freed, not kept.
+        let long = format!("{}\n", "x".repeat(MAX_POOLED_LINE_BYTES));
+        write_line(&writer, &long);
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(writer.inner.pool.len(), 0);
+        assert_eq!(
+            String::from_utf8(sink.0.lock().unwrap().clone()).unwrap(),
+            format!("short\nagain\n{long}")
+        );
+    }
+
+    #[test]
     fn stalled_reader_does_not_block_writers_and_drops_are_counted() {
         let (release_tx, release_rx) = sync_channel::<()>(0);
         let out = SharedSink::default();
@@ -420,6 +476,7 @@ mod tests {
             let orphan = NonBlockingWriter {
                 inner: Arc::new(Inner {
                     tx,
+                    pool: Arc::new(ArrayQueue::new(1)),
                     dropped: writer.inner.dropped.clone(),
                     fork_generation: fork_generation(),
                 }),
