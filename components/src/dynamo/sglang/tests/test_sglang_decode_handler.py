@@ -1837,6 +1837,49 @@ def test_build_sampling_params_forwards_explicit_zero_min_tokens():
     assert sampling_params["min_new_tokens"] == 0
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (
+            {
+                "presence_penalty": 0.25,
+                "frequency_penalty": -0.5,
+                "repetition_penalty": 1.2,
+                "min_p": 0.05,
+                "seed": 123,
+            },
+            {
+                "presence_penalty": 0.25,
+                "frequency_penalty": -0.5,
+                "repetition_penalty": 1.2,
+                "min_p": 0.05,
+                "sampling_seed": 123,
+            },
+        ),
+        ({"min_p": 0.0, "seed": 0}, {"min_p": 0.0, "sampling_seed": 0}),
+        (
+            {"temperature": 0.0, "top_p": 0.9, "top_k": 12, "n": 2},
+            {"temperature": 0.0, "top_p": 0.9, "top_k": 12, "n": 2},
+        ),
+        ({}, {}),
+    ],
+)
+def test_multimodal_sampling_controls_survive_handoff(options, expected):
+    request = SglangMultimodalRequest(
+        request=PreprocessedRequest(
+            token_ids=[1, 2, 3],
+            stop_conditions=StopConditions(max_tokens=8),
+            sampling_options=SamplingOptions(**options),
+        )
+    )
+    received = SglangMultimodalRequest.model_validate_json(request.model_dump_json())
+
+    assert SglangUtils.build_sampling_params(received) == {
+        "max_new_tokens": 8,
+        **expected,
+    }
+
+
 def test_multimodal_build_sampling_params_maps_min_tokens():
     request = SglangMultimodalRequest(
         request=PreprocessedRequest(
