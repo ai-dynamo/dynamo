@@ -10,12 +10,12 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 230 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">75 types</Card>
 <Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
-<Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
+<Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">45 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">32 types</Card>
 </CardGroup>
 
@@ -4905,6 +4905,43 @@ Package v1beta2 contains API Schema definitions for the nvidia.com v1beta2 API g
 <Card title="DynamoGraphDeploymentRun" href="#dynamographdeploymentrun" />
 </CardGroup>
 
+<Accordion id="aisimdatacachepvcsource" title="AISimDataCachePVCSource">
+AISimDataCachePVCSource names a PersistentVolumeClaim, in the Request namespace, that holds the
+AISimulate data cache. The Run Job mounts the whole claim into the AISimulate container only, at
+/var/cache/aisim, and sets AISIM_DATA_CACHE to that path. The container runs as UID 1000 and the
+pod sets no fsGroup, so UID 1000 must be able to read the claim, and to write it unless ReadOnly
+is set. When the claim does not exist or cannot be mounted, the Run's pod stays Pending and the
+Run does not finish; the pod's events say why.
+
+
+**Kind:** `type`
+**Appears in:** [AISimDataCacheSpec](#aisimdatacachespec)
+
+<ParamField path="claimName" type="string" required={true}>
+ClaimName is the PersistentVolumeClaim that holds the cache.
+**Validation:** MaxLength: 253  MinLength: 1  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="readOnly" type="boolean">
+ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate downloads no operation data and fails when the cache lacks operation data it needs. A model whose configuration is not bundled with AISimulate still needs Hugging Face Hub access to fetch that configuration. The claim must already hold the operation data that the operator's configured planner image composes; seed it with that same image. When false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and writes the result back for later Runs.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="aisimdatacachespec" title="AISimDataCacheSpec">
+AISimDataCacheSpec names where the AISimulate data cache lives.
+
+
+**Kind:** `type`
+**Appears in:** [AISimSpec](#aisimspec)
+
+<ParamField path="persistentVolumeClaim" type="AISimDataCachePVCSource" required={true}>
+PersistentVolumeClaim holds the cache.
+See [AISimDataCachePVCSource](#aisimdatacachepvcsource).
+**Validation:** Required: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
 <Accordion id="aisimrunstatus" title="AISimRunStatus">
 AISimRunStatus reports the exact public recommendation input used for this execution.
 
@@ -4931,6 +4968,18 @@ planner image.
 InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from the typed fields. It uses the upstream AISimulate JSON contract, including snake_case names. Values here take precedence, and null deletes a lowered field. The exact `{"$null":true}` alias is valid only as an object-field value outside arrays; all other uses of $null are rejected on every write. Use the alias with client-side kubectl apply, which removes native nulls; kubectl create and server-side apply preserve them. A null document supplies no overrides. The dgdr_run member must remain an object, and its operator-owned transport, identity, and runtime fields name, max_candidates, snapshot_dir, runtime_image, runtime_version_override, derive_runtime_images, num_gpus_per_node, and namespace are operator-owned. Request and Run admission rejects them, and the Run controller enforces its values while lowering the immutable snapshot. A typed spec.workload.trace is an underlay like the other typed fields: it supplies the default traffic.source (type trace, format dynamo and the mounted trace file in paths) and the recorded-arrival traffic.load. Overrides can replace those values, including traffic.source.type, format, and paths, and null deletes the named field or parent object; the Run controller does not restore it. The typed PersistentVolumeClaim source alone decides the Run Job's trace mount and its claim dependency, so overriding a native path adds no volume mount. The operator runs the AISimulate version from its configured planner image; Requests and Runs cannot select a different image or version. Request and Run creation validate the merged input against the bundled AISimulate input schema. Request spec changes require the same validation; Run specs are immutable. Unchanged specs remain metadata-updatable after a bundled schema change.
 See [RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#rawextension-runtime-pkg).
 **Validation:** Type: object  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="huggingFaceToken" type="SecretKeyReference">
+HuggingFaceToken names a Secret key, in the Request namespace, that holds a Hugging Face token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends it when it downloads the operation data and the model configuration from Hugging Face, which raises the Hub rate limits and allows gated models. The Secret and key must exist: until they do, the AISimulate container does not start, and the Run stays in phase Running with condition reason ContainerWaiting and CreateContainerConfigError in its message. It is not part of the AISimulate input.
+See [SecretKeyReference](#secretkeyreference).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="dataCache" type="AISimDataCacheSpec">
+DataCache names a persistent AISimulate data cache. When omitted, every Run downloads the operation data into the container's own file system. It is not part of the AISimulate input.
+See [AISimDataCacheSpec](#aisimdatacachespec).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -5850,6 +5899,24 @@ Completed is the number of finished rounds.
 <ParamField path="total" type="integer" required={true}>
 Total is the number of planned rounds.
 **Validation:** Required: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="secretkeyreference" title="SecretKeyReference">
+SecretKeyReference names one key of a Secret in the Request namespace.
+
+
+**Kind:** `type`
+**Appears in:** [AISimSpec](#aisimspec)
+
+<ParamField path="name" type="string" required={true}>
+Name is the Secret name.
+**Validation:** MaxLength: 253  MinLength: 1  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="key" type="string" required={true}>
+Key is the key within the Secret. It must not be "." or start with "..".
+**Validation:** MaxLength: 253  MinLength: 1  Pattern: `^[-._a-zA-Z0-9]+$`  Required: \&#123;\&#125;
 </ParamField>
 </Accordion>
 

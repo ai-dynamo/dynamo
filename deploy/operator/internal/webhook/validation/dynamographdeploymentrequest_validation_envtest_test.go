@@ -1141,6 +1141,55 @@ func TestDynamoGraphDeploymentRequestValidator_Validate(t *testing.T) {
 			wantSchemaErr: `spec.workload.trace.source.persistentVolumeClaim.claimName: Invalid value: "Bad_Claim": spec.workload.trace.source.persistentVolumeClaim.claimName in body should match '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'`,
 		},
 		{
+			name: "v1beta2 Hugging Face token and data cache are stored as written",
+			request: v1beta2DGDRForAdmission(func(spec map[string]any) {
+				spec["aisim"] = map[string]any{
+					"huggingFaceToken": map[string]any{"name": "hf-search-token", "key": "HF_TOKEN"},
+					"dataCache":        map[string]any{"persistentVolumeClaim": map[string]any{"claimName": "aisim-cache", "readOnly": true}},
+				}
+			}),
+			gpuDiscovery: true,
+			discovered:   discoveredH200,
+			check: func(t *testing.T, result *unstructured.Unstructured) {
+				if got := v1beta2String(t, result, "spec", "aisim", "huggingFaceToken", "key"); got != "HF_TOKEN" {
+					t.Fatalf("aisim.huggingFaceToken.key = %q, want HF_TOKEN", got)
+				}
+				if got := v1beta2String(t, result, "spec", "aisim", "dataCache", "persistentVolumeClaim", "claimName"); got != "aisim-cache" {
+					t.Fatalf("aisim.dataCache.persistentVolumeClaim.claimName = %q, want aisim-cache", got)
+				}
+				if got, found := v1beta2Field(t, result, "spec", "aisim", "dataCache", "persistentVolumeClaim", "readOnly"); !found || got != true {
+					t.Fatalf("aisim.dataCache.persistentVolumeClaim.readOnly = %v (found %v), want true", got, found)
+				}
+			},
+		},
+		{
+			name: "v1beta2 data cache claim name must be a DNS subdomain",
+			request: v1beta2DGDRForAdmission(func(spec map[string]any) {
+				spec["aisim"] = map[string]any{"dataCache": map[string]any{"persistentVolumeClaim": map[string]any{"claimName": "Bad_Claim"}}}
+			}),
+			gpuDiscovery:  true,
+			discovered:    discoveredH200,
+			wantSchemaErr: `spec.aisim.dataCache.persistentVolumeClaim.claimName: Invalid value: "Bad_Claim": spec.aisim.dataCache.persistentVolumeClaim.claimName in body should match '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'`,
+		},
+		{
+			name: "v1beta2 Hugging Face token requires a Secret key",
+			request: v1beta2DGDRForAdmission(func(spec map[string]any) {
+				spec["aisim"] = map[string]any{"huggingFaceToken": map[string]any{"name": "hf-search-token", "key": ""}}
+			}),
+			gpuDiscovery:  true,
+			discovered:    discoveredH200,
+			wantSchemaErr: `spec.aisim.huggingFaceToken.key: Invalid value: "": spec.aisim.huggingFaceToken.key in body should be at least 1 chars long`,
+		},
+		{
+			name: "v1beta2 Hugging Face token key must not start with ..",
+			request: v1beta2DGDRForAdmission(func(spec map[string]any) {
+				spec["aisim"] = map[string]any{"huggingFaceToken": map[string]any{"name": "hf-search-token", "key": "..token"}}
+			}),
+			gpuDiscovery:  true,
+			discovered:    discoveredH200,
+			wantSchemaErr: `spec.aisim.huggingFaceToken.key: Invalid value: "string": key must not be '.' or start with '..'`,
+		},
+		{
 			name: "v1beta2 omitted trace format defaults to Dynamo",
 			request: v1beta2DGDRForAdmission(func(spec map[string]any) {
 				trace := v1beta2TraceForAdmission("w.jsonl")

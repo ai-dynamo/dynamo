@@ -68,6 +68,8 @@ const (
 	dgdrRunInputVolume             = "input"
 	dgdrRunSnapshotVolume          = "snapshot"
 	dgdrRunTraceVolume             = "trace"
+	dgdrRunDataCacheVolume         = "aisim-data-cache"
+	dgdrRunDataCacheMountPath      = "/var/cache/aisim"
 	dgdrRunServiceAccountVolume    = "publisher-kube-api"
 	dgdrRunSnapshotPathAnnotation  = "nvidia.com/dgdr-snapshot-path"
 	dgdrRunResourceComponent       = "aisimulate"
@@ -1261,7 +1263,7 @@ func validateDGDRRunPlannerContainer(
 		!apiequality.Semantic.DeepEqual(planner.Args, dgdrRunSweeperArgs(execution.SnapshotPath)) {
 		return errors.New("planner command or arguments differ")
 	}
-	if len(planner.Env) != 0 || len(planner.EnvFrom) != 0 {
+	if !apiequality.Semantic.DeepEqual(planner.Env, dgdrRunSweeperEnv(run)) || len(planner.EnvFrom) != 0 {
 		return errors.New("planner environment differs")
 	}
 	if planner.Lifecycle != nil {
@@ -1333,9 +1335,10 @@ func validateDGDRRunPodSecurityContext(security *corev1.PodSecurityContext, run 
 	}
 
 	// The pod requests no fsGroup. Earlier operators set fsGroup 65532 on every Run Job; such a Job
-	// mounts no trace claim, so a Run without a trace keeps accepting it and an operator upgrade does
-	// not fail its in-flight sweep.
-	if security.FSGroup != nil && (dgdrRunTraceClaim(run) != nil || *security.FSGroup != dgdrRunLegacyFSGroup) {
+	// mounts no trace or data cache claim, so a Run without either keeps accepting it and an operator
+	// upgrade does not fail its in-flight sweep.
+	if security.FSGroup != nil && (dgdrRunTraceClaim(run) != nil || dgdrRunDataCache(run) != nil ||
+		*security.FSGroup != dgdrRunLegacyFSGroup) {
 		return errors.New("pod fsGroup differs")
 	}
 	if !apiequality.Semantic.DeepEqual(security.SupplementalGroups, dgdrRunPodSecurityContext(run).SupplementalGroups) {
@@ -1430,6 +1433,13 @@ func validateDGDRRunVolumes(
 			return errors.New("trace volume differs")
 		}
 	}
+
+	if source := dgdrRunDataCache(run); source != nil {
+		cache, found := dgdrRunVolume(volumes, dgdrRunDataCacheVolume)
+		if !found || !apiequality.Semantic.DeepEqual(cache, dgdrRunDataCacheClaimVolume(source)) {
+			return errors.New("data cache volume differs")
+		}
+	}
 	return nil
 }
 
@@ -1509,6 +1519,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) buildJob(
 							ImagePullPolicy: execution.PlannerPullPolicy,
 							Command:         dgdrRunSweeperCommand(),
 							Args:            dgdrRunSweeperArgs(execution.SnapshotPath),
+							Env:             dgdrRunSweeperEnv(run),
 							SecurityContext: sweeperSecurityContext,
 							VolumeMounts:    dgdrRunSweeperVolumeMounts(run, execution.SnapshotPath),
 						},
@@ -1558,6 +1569,37 @@ func dgdrRunPublisherArgs(run *nvidiacomv1beta2.DynamoGraphDeploymentRun, snapsh
 	}
 }
 
+// dgdrRunSweeperEnv returns the Hugging Face token and data cache environment that run names;
+// a read-only cache forbids downloads. run must not be nil.
+func dgdrRunSweeperEnv(run *nvidiacomv1beta2.DynamoGraphDeploymentRun) []corev1.EnvVar {
+	if run.Spec.AISim == nil {
+		return nil
+	}
+	var env []corev1.EnvVar
+	if token := run.Spec.AISim.HuggingFaceToken; token != nil {
+		env = append(env, corev1.EnvVar{Name: "HF_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			Name: token.Name,
+			Key:  token.Key,
+		}}})
+	}
+	if source := dgdrRunDataCache(run); source != nil {
+		env = append(env, corev1.EnvVar{Name: "AISIM_DATA_CACHE", Value: dgdrRunDataCacheMountPath})
+		if source.ReadOnly {
+			env = append(env, corev1.EnvVar{Name: "AISIM_DATA_OFFLINE", Value: "1"})
+		}
+	}
+	return env
+}
+
+// dgdrRunDataCache returns the claim that holds run's AISimulate data cache, or nil when run names
+// none. run must not be nil.
+func dgdrRunDataCache(run *nvidiacomv1beta2.DynamoGraphDeploymentRun) *nvidiacomv1beta2.AISimDataCachePVCSource {
+	if run.Spec.AISim == nil || run.Spec.AISim.DataCache == nil {
+		return nil
+	}
+	return &run.Spec.AISim.DataCache.PersistentVolumeClaim
+}
+
 func dgdrRunPublisherEnv() []corev1.EnvVar {
 	return []corev1.EnvVar{
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
@@ -1595,6 +1637,11 @@ func dgdrRunSweeperVolumeMounts(run *nvidiacomv1beta2.DynamoGraphDeploymentRun, 
 			Name: dgdrRunTraceVolume, MountPath: aisimulate.TracePath(source.SubPath), SubPath: source.SubPath, ReadOnly: true,
 		})
 	}
+	if source := dgdrRunDataCache(run); source != nil {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name: dgdrRunDataCacheVolume, MountPath: dgdrRunDataCacheMountPath, ReadOnly: source.ReadOnly,
+		})
+	}
 	return mounts
 }
 
@@ -1606,7 +1653,7 @@ func dgdrRunPublisherVolumeMounts(snapshotPath string) []corev1.VolumeMount {
 }
 
 // dgdrRunVolumes returns the volumes of run's Job, with the trace claim mounted read-only when run
-// replays a trace. run must not be nil.
+// replays a trace and the data cache claim when run names one. run must not be nil.
 func dgdrRunVolumes(run *nvidiacomv1beta2.DynamoGraphDeploymentRun, inputConfigMapName string) []corev1.Volume {
 	volumes := []corev1.Volume{
 		{Name: dgdrRunInputVolume, ConfigMap: &corev1.ConfigMapVolumeSource{Name: inputConfigMapName}},
@@ -1616,7 +1663,22 @@ func dgdrRunVolumes(run *nvidiacomv1beta2.DynamoGraphDeploymentRun, inputConfigM
 	if source := dgdrRunTraceClaim(run); source != nil {
 		volumes = append(volumes, dgdrRunTraceClaimVolume(source))
 	}
+	if source := dgdrRunDataCache(run); source != nil {
+		volumes = append(volumes, dgdrRunDataCacheClaimVolume(source))
+	}
 	return volumes
+}
+
+// dgdrRunDataCacheClaimVolume returns the volume of the data cache claim source names. source must not
+// be nil.
+func dgdrRunDataCacheClaimVolume(source *nvidiacomv1beta2.AISimDataCachePVCSource) corev1.Volume {
+	return corev1.Volume{
+		Name: dgdrRunDataCacheVolume,
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+			ClaimName: source.ClaimName,
+			ReadOnly:  source.ReadOnly,
+		},
+	}
 }
 
 // dgdrRunTraceClaimVolume returns the read-only volume of the claim source names. source must not
