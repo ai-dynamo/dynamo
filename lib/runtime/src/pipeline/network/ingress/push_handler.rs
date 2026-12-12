@@ -831,14 +831,15 @@ where
                 .engine
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Ingress has no engine"))?;
-            async {
-                // Held until the engine returns its stream, so the engine never
-                // sees a second call with this id at once.
-                let _claim = self.in_flight_ids.claim(request_context.id())?;
-                engine.generate(request).await
-            }
-            .instrument(lifecycle.start(LifecycleStage::RequestDispatch))
-            .await
+            // Held without entering it, like worker.admission: an engine's
+            // stream task can capture the current span and outlive generate().
+            let request_dispatch = lifecycle.start(LifecycleStage::RequestDispatch);
+            // Held until the engine returns its stream, so the engine never
+            // sees a second call with this id at once.
+            let _claim = self.in_flight_ids.claim(request_context.id())?;
+            let stream = engine.generate(request).await;
+            drop(request_dispatch);
+            stream
         }
         .instrument(worker_operation.clone())
         .await
@@ -1319,6 +1320,9 @@ mod tests {
     struct AdmissionCapture {
         started: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
+        dispatch_closed: Arc<AtomicBool>,
+        // Stands in for a response stream task that outlives generate().
+        stream_span: Arc<std::sync::Mutex<Option<tracing::Span>>>,
     }
 
     impl<S> tracing_subscriber::Layer<S> for AdmissionCapture
@@ -1337,8 +1341,10 @@ mod tests {
         }
 
         fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
-            if ctx.span(&id).unwrap().metadata().name() == "worker.admission" {
-                self.closed.store(true, Ordering::SeqCst);
+            match ctx.span(&id).unwrap().metadata().name() {
+                "worker.admission" => self.closed.store(true, Ordering::SeqCst),
+                "request.dispatch" => self.dispatch_closed.store(true, Ordering::SeqCst),
+                _ => {}
             }
         }
     }
@@ -1359,6 +1365,7 @@ mod tests {
                 self.1,
                 "admission must close before generation, while the TCP reader is still alive"
             );
+            *self.0.stream_span.lock().unwrap() = Some(tracing::Span::current());
             anyhow::bail!("admission probe finished")
         }
     }
@@ -1405,7 +1412,7 @@ mod tests {
                             let (mut socket, _) = listener.accept().await.unwrap();
                             let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
                         });
-                        let engine = Arc::new(AdmissionProbe(capture, inference && rooted));
+                        let engine = Arc::new(AdmissionProbe(capture.clone(), inference && rooted));
                         let ingress = if inference {
                             TestIngress::for_engine_with_lifecycle_role(
                                 engine,
@@ -1454,6 +1461,13 @@ mod tests {
                         .expect("local admission probe timed out")
                         .unwrap_err();
                         assert!(error.to_string().contains("admission probe finished"));
+                        assert!(capture.stream_span.lock().unwrap().is_some());
+                        assert_eq!(
+                            capture.dispatch_closed.load(Ordering::SeqCst),
+                            inference && rooted,
+                            "dispatch must close when generate() returns, while a stream task \
+                             still holds the span current inside it"
+                        );
                         peer.abort();
                         let _ = peer.await;
                     }
