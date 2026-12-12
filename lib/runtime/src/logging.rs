@@ -1540,40 +1540,45 @@ where
         .with_filter(filter_layer)
 }
 
+/// Formats the console writer's drop notice as a `WARN` line in the console's
+/// format, matching what the console layer writes for an event. The writer
+/// thread writes it straight to stderr: sent through the full queue, it would
+/// be dropped too. It is formatted by hand because emitting it through a second
+/// tracing dispatcher would reset the interest that callsites cached for the
+/// global one, and tracing-core does not restore it when that dispatcher is
+/// dropped: disabled DEBUG and TRACE calls would then evaluate filters on every
+/// call for the rest of the process.
+fn console_drop_notice(format: ConsoleLogFormat, ansi: bool, dropped_lines: u64) -> Vec<u8> {
+    const MESSAGE: &str = "Dropped console log lines because stderr was not being read fast enough";
+    let time = TimeFormatter::new().format_now();
+    let target = module_path!();
+    let mut line = match format {
+        ConsoleLogFormat::Jsonl => serde_json::to_string(&JsonLog {
+            time,
+            level: tracing::Level::WARN.to_string(),
+            file: Some(file!()),
+            line: Some(line!()),
+            target: target.to_string(),
+            message: MESSAGE.into(),
+            fields: BTreeMap::from([("dropped_lines".to_string(), dropped_lines.into())]),
+        })
+        .expect("drop notice serializes"),
+        // The escape codes are the ones the compact formatter uses for a WARN event.
+        ConsoleLogFormat::Readable if ansi => format!(
+            "\x1b[2m{time}\x1b[0m \x1b[33m WARN\x1b[0m \x1b[2m{target}\x1b[0m\x1b[2m:\x1b[0m \
+             {MESSAGE} \x1b[3mdropped_lines\x1b[0m\x1b[2m=\x1b[0m{dropped_lines}"
+        ),
+        ConsoleLogFormat::Readable => {
+            format!("{time}  WARN {target}: {MESSAGE} dropped_lines={dropped_lines}")
+        }
+    };
+    line.push('\n');
+    line.into_bytes()
+}
+
 /// Formats the console writer's drop notice with the console's event format.
 /// The writer thread writes it straight to stderr: sent through the full queue,
 /// it would be dropped too.
-fn console_drop_notice(format: ConsoleLogFormat, ansi: bool, dropped_lines: u64) -> Vec<u8> {
-    #[derive(Clone, Default)]
-    struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let buffer = Buffer::default();
-    let sink = buffer.clone();
-    let subscriber = tracing_subscriber::registry().with(
-        fmt::layer()
-            .with_ansi(ansi)
-            .event_format(ConsoleEventFormatter::new(format))
-            .with_writer(move || sink.clone()),
-    );
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::warn!(
-            dropped_lines,
-            "Dropped console log lines because stderr was not being read fast enough"
-        );
-    });
-    std::mem::take(&mut *buffer.0.lock().unwrap())
-}
-
 type ReadableEventFormatter = tracing_subscriber::fmt::format::Format<
     tracing_subscriber::fmt::format::Compact,
     TimeFormatter,
@@ -2804,6 +2809,69 @@ pub mod tests {
                 .as_ref()
                 .map(|ctx| ctx.trace_flags.as_str()),
             Some("01")
+        );
+    }
+
+    #[test]
+    fn console_drop_notice_keeps_disabled_callsites_skipped() {
+        // Callsite interest is process-global, so the check runs in a child
+        // process with only its own subscriber installed.
+        const CHILD_ENV: &str = "DYN_TEST_DROP_NOTICE_INTEREST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicUsize;
+            use tracing::subscriber::Interest;
+
+            /// Disables every callsite and counts the calls that were not
+            /// skipped by the callsite's cached interest.
+            struct DisableAll(Arc<AtomicUsize>);
+
+            impl Subscriber for DisableAll {
+                fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+                    Interest::never()
+                }
+                fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+                fn new_span(&self, _: &span::Attributes<'_>) -> Id {
+                    Id::from_u64(1)
+                }
+                fn record(&self, _: &Id, _: &span::Record<'_>) {}
+                fn record_follows_from(&self, _: &Id, _: &Id) {}
+                fn event(&self, _: &Event<'_>) {}
+                fn enter(&self, _: &Id) {}
+                fn exit(&self, _: &Id) {}
+            }
+
+            fn disabled_debug_call() {
+                tracing::debug!("disabled");
+            }
+
+            let checked = Arc::new(AtomicUsize::new(0));
+            tracing::subscriber::set_global_default(DisableAll(checked.clone())).unwrap();
+            disabled_debug_call();
+            for format in [ConsoleLogFormat::Readable, ConsoleLogFormat::Jsonl] {
+                console_drop_notice(format, false, 1);
+            }
+            disabled_debug_call();
+            assert_eq!(checked.load(Ordering::Relaxed), 0);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::tests::console_drop_notice_keeps_disabled_callsites_skipped",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
