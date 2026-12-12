@@ -26,6 +26,10 @@ _WATCHDOG_MAX_POLL_SECONDS = 0.5
 # A zero health-check interval is valid, but Event.wait(0) returns at once and
 # would spin the watchdog thread.
 _WATCHDOG_MIN_POLL_SECONDS = 0.05
+# How far past the health-check interval a check must be before the watchdog
+# runs it itself: long enough that a busy event loop does not trigger it, short
+# enough to exit within two default intervals of an engine death.
+_OVERDUE_MARGIN_SECONDS = 1.0
 
 # Held by the first fatal-exit caller and never released, so later callers
 # return at once instead of starting a second teardown.
@@ -152,6 +156,11 @@ class TrtllmEngineMonitor:
         self.shutdown_timeout = health_config.shutdown_timeout
         self._monitor_task: Optional[asyncio.Task[None]] = None
         self._stop_watchdog = threading.Event()
+        # Monotonic time of the last health check started or finished by either
+        # the async monitor or the watchdog; the watchdog reads it to find an
+        # overdue check.
+        self._last_health_check = time.monotonic()
+        self._overdue_check: Optional[threading.Thread] = None
 
         if not engine.supports_health_check():
             logger.info(
@@ -161,8 +170,9 @@ class TrtllmEngineMonitor:
             return
 
         self._monitor_task = asyncio.create_task(self._check_engine_health())
-        # An IPC send to a dead rank can block the event loop and this monitor;
-        # the thread only reads the recorded fatal error, so it can still exit.
+        # An IPC send to a dead rank can block the event loop and this monitor.
+        # The watchdog thread then runs the overdue health check itself, and
+        # exits on the fatal error that check records.
         threading.Thread(
             target=self._watch_fatal_error,
             name="trtllm-fatal-watchdog",
@@ -193,11 +203,13 @@ class TrtllmEngineMonitor:
                     )
                     break
 
+                self._last_health_check = time.monotonic()
                 try:
                     healthy = await self._run_health_check()
                 except Exception as exc:
                     logger.error("TRT-LLM health check raised: %r", exc, exc_info=True)
                     healthy = False
+                self._last_health_check = time.monotonic()
 
                 if not healthy:
                     fatal_error = self.engine.get_health_check_fatal_error()
@@ -223,8 +235,21 @@ class TrtllmEngineMonitor:
 
     def _watch_fatal_error(self) -> None:
         poll = _watchdog_poll_seconds(self.interval)
+        # The async monitor checks every `interval` seconds; a check that is
+        # overdue means the monitor is stuck, usually on a blocked event loop.
+        overdue_after = self.interval + _OVERDUE_MARGIN_SECONDS
         while True:
-            self._stop_watchdog.wait(poll)
+            # Wake when a check becomes overdue if that is before the next poll.
+            until_overdue = self._last_health_check + overdue_after - time.monotonic()
+            self._stop_watchdog.wait(
+                until_overdue if 0 < until_overdue < poll else poll
+            )
+            if (
+                self.engine.get_health_check_fatal_error() is None
+                and not self._stopping()
+                and time.monotonic() - self._last_health_check > overdue_after
+            ):
+                self._run_overdue_health_check(poll)
             fatal_error = self.engine.get_health_check_fatal_error()
             if fatal_error is not None:
                 logger.error("TRT-LLM engine recorded a fatal error: %r", fatal_error)
@@ -232,10 +257,52 @@ class TrtllmEngineMonitor:
                     self.engine, self.runtime, self.shutdown_timeout
                 )
                 return
-            if self._stop_watchdog.is_set() or (
-                self.shutdown_event is not None and self.shutdown_event.is_set()
-            ):
+            if self._stopping():
                 return
+
+    def _stopping(self) -> bool:
+        return self._stop_watchdog.is_set() or (
+            self.shutdown_event is not None and self.shutdown_event.is_set()
+        )
+
+    def _run_overdue_health_check(self, wait: float) -> None:
+        """Run the health check the blocked async monitor cannot run.
+
+        TRT-LLM's check records a dead rank as the executor's fatal error, then
+        aborts pending requests and signals the remaining ranks, which can
+        block. So the check runs on its own thread, and the watchdog waits
+        until the check returns or records a fatal error, at most ``wait``
+        seconds.
+        """
+        if self._overdue_check is not None and self._overdue_check.is_alive():
+            return
+        logger.warning(
+            "No TRT-LLM health check has run for %.1f s; running one from the "
+            "watchdog thread.",
+            time.monotonic() - self._last_health_check,
+        )
+        self._last_health_check = time.monotonic()
+        self._overdue_check = threading.Thread(
+            target=self._check_health_off_loop,
+            name="trtllm-overdue-health-check",
+            daemon=True,
+        )
+        self._overdue_check.start()
+        deadline = time.monotonic() + wait
+        while (
+            self._overdue_check.is_alive()
+            and self.engine.get_health_check_fatal_error() is None
+            and time.monotonic() < deadline
+        ):
+            self._overdue_check.join(_WATCHDOG_MIN_POLL_SECONDS)
+
+    def _check_health_off_loop(self) -> None:
+        try:
+            self.engine.check_health()
+        except Exception:
+            # Re-raising would only reach threading.excepthook. The watchdog
+            # acts on the fatal error the check records, not on its result.
+            logger.exception("TRT-LLM health check from the watchdog thread raised.")
 
     async def _run_health_check(self) -> bool:
         health_check = asyncio.to_thread(self.engine.check_health)
