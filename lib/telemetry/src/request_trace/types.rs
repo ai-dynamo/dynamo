@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use dynamo_frontend_protocols::openai::chat_completions::{
-    NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
+    NvCreateChatCompletionRequest, NvCreateChatCompletionResponse, allowed_tools,
 };
 use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
 
@@ -63,9 +63,13 @@ pub struct RequestTracePayload {
     pub request_id: String,
     pub endpoint: String,
     pub model: String,
+    /// The client request. An `allowed_tools` request serializes with the
+    /// client's full `tools` catalog and `allowed_tools` choice.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
-        serialize_with = "super::payload::serialize_trace_request"
+        serialize_with = "serialize_client_request",
+        deserialize_with = "deserialize_client_request"
     )]
     pub request: Option<Arc<NvCreateChatCompletionRequest>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,6 +80,46 @@ pub struct RequestTracePayload {
     pub payload_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_drop_reason: Option<String>,
+}
+
+// Runs in the sinks, off the request path. Puts back the client's `tools`
+// catalog and `allowed_tools` choice that normalization replaced.
+fn serialize_client_request<S: Serializer>(
+    request: &Option<Arc<NvCreateChatCompletionRequest>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let Some((catalog, tool_choice)) = request.as_deref().and_then(allowed_tools::client_tools)
+    else {
+        return super::payload::serialize_trace_request(request, serializer);
+    };
+    let mut value = super::payload::serialize_trace_request(request, serde_json::value::Serializer)
+        .map_err(serde::ser::Error::custom)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert(
+            "tools".to_string(),
+            serde_json::to_value(catalog).map_err(serde::ser::Error::custom)?,
+        );
+        fields.insert("tool_choice".to_string(), tool_choice);
+    }
+    value.serialize(serializer)
+}
+
+fn deserialize_client_request<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Arc<NvCreateChatCompletionRequest>>, D::Error> {
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let request = if value["tool_choice"]["type"] == "allowed_tools" {
+        serde_json::from_value::<allowed_tools::AllowedToolsRequest>(value)
+            .map_err(serde::de::Error::custom)?
+            .normalize()
+            .map_err(serde::de::Error::custom)?
+            .0
+    } else {
+        serde_json::from_value(value).map_err(serde::de::Error::custom)?
+    };
+    Ok(Some(Arc::new(request)))
 }
 
 /// Per-candidate costs for one router worker selection, emitted when the
@@ -389,9 +433,12 @@ mod tests {
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+            "tool_choice": "auto",
             "store": true
         }))
         .unwrap();
+        let expected_request = serde_json::to_value(&request).unwrap();
         let response: NvCreateChatCompletionResponse = serde_json::from_value(serde_json::json!({
             "id": "chatcmpl-test",
             "object": "chat.completion",
@@ -433,12 +480,16 @@ mod tests {
         assert!(value["payload"].get("requested_streaming").is_none());
         assert_eq!(value["payload"]["payload_complete"], true);
         assert_eq!(value["payload"]["request"]["model"], "test-model");
+        // Only an `allowed_tools` request is rewritten on serialization.
+        assert_eq!(value["payload"]["request"], expected_request);
         assert_eq!(
             value["payload"]["response"]["choices"][0]["message"]["content"],
             "hi"
         );
         assert!(value.get("schema_version").is_none());
         assert!(value.get("audit_complete").is_none());
+        let roundtrip: RequestTraceRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(roundtrip).unwrap(), value);
     }
 
     #[test]
