@@ -151,6 +151,10 @@ impl InputLifecycle {
 }
 
 impl LifecycleController {
+    pub(crate) fn start_propagating(&self) {
+        self.observer.start_propagating();
+    }
+
     pub(crate) fn start_draining(&self) {
         self.observer.start_draining();
         self.drain_token.cancel();

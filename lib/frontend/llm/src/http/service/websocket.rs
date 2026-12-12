@@ -37,7 +37,7 @@ pub(super) fn upgrade(
 ) -> Response {
     // Count admission before checking readiness so shutdown waits for this socket.
     let permit = state.acquire_inflight();
-    if !state.is_ready() {
+    if !state.accepts_inference() {
         return ErrorMessage::_service_unavailable().into_response();
     }
 
