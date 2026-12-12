@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum::http::HeaderMap;
 use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
 use dynamo_global_common::{PoolId, PoolKey};
-use dynamo_global_frontend::{Failover, Metrics, PoolSnapshot};
+use dynamo_global_frontend::{Failover, Metrics, PoolSnapshot, UpstreamConfig};
 use dynamo_global_router::{
     InFlightTracker, Pool, PoolSelector, PoolTarget, RoundRobinSelector, RoutingRequest,
     SelectionCorePolicy, SelectionCoreSelector,
@@ -206,21 +206,21 @@ async fn global_frontend_with(
     selector: Arc<dyn PoolSelector>,
     in_flight: Arc<InFlightTracker>,
 ) -> GlobalFrontend {
-    global_frontend_failing_over(pools, selector, in_flight, Failover::default()).await
+    global_frontend_with_upstream(pools, selector, in_flight, Failover::default()).await
 }
 
-/// [`global_frontend_with`], sending a request its pool cannot take to other
-/// pools as `failover` says.
-async fn global_frontend_failing_over(
+/// [`global_frontend_with`] with custom upstream request settings.
+async fn global_frontend_with_upstream(
     pools: Vec<Pool>,
     selector: Arc<dyn PoolSelector>,
     in_flight: Arc<InFlightTracker>,
-    failover: Failover,
+    upstream: impl Into<UpstreamConfig>,
 ) -> GlobalFrontend {
     let (sender, receiver) = watch::channel(Arc::new(PoolSnapshot::new(pools)));
     let metrics = Metrics::new(Some(REGION.to_owned()), in_flight.clone());
-    let app =
-        dynamo_global_frontend::app(receiver, selector, in_flight, client(), metrics, failover);
+    let app = upstream
+        .into()
+        .app(receiver, selector, in_flight, client(), metrics);
     serve_app(app, sender).await
 }
 
@@ -1161,7 +1161,7 @@ async fn failover_tries_each_pool_once_up_to_the_limit() {
             max: max_failovers,
             ..Failover::default()
         };
-        let global = global_frontend_failing_over(pools, selector, in_flight, failover).await;
+        let global = global_frontend_with_upstream(pools, selector, in_flight, failover).await;
 
         let response = post(
             &global.server.url,
@@ -1204,7 +1204,7 @@ async fn the_configured_overload_status_fails_over() {
         };
         let selector = Arc::new(RoundRobinSelector::new());
         let in_flight = Arc::new(InFlightTracker::new());
-        let global = global_frontend_failing_over(pools, selector, in_flight, failover).await;
+        let global = global_frontend_with_upstream(pools, selector, in_flight, failover).await;
 
         let response = post(
             &global.server.url,
@@ -1279,6 +1279,106 @@ impl PoolSelector for InFlightRecorder {
         self.seen.lock().unwrap().push((session, in_flight));
         self.inner.select(request, candidates).await
     }
+}
+
+#[tokio::test]
+async fn response_header_timeout_ends_the_request_without_failover() {
+    let (requests, mut received) = watch::channel(0);
+    let stalled = pool_frontend(axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |_: axum::body::Bytes| {
+            let requests = requests.clone();
+            async move {
+                requests.send_modify(|count| *count += 1);
+                std::future::pending::<StatusCode>().await
+            }
+        }),
+    ))
+    .await;
+    let (backup, backup_requests) = answering_pool_frontend(StatusCode::OK, "backup").await;
+    let blue = pool("blue", MODEL, &stalled.url);
+    let id = blue.id.clone();
+    let in_flight = Arc::new(InFlightTracker::new());
+    let header_timeout = Duration::from_secs(4);
+    let global = global_frontend_with_upstream(
+        vec![blue, pool("green", MODEL, &backup.url)],
+        Arc::new(RoundRobinSelector::new()),
+        in_flight.clone(),
+        UpstreamConfig {
+            response_header_timeout: Some(header_timeout),
+            ..UpstreamConfig::default()
+        },
+    )
+    .await;
+
+    let url = global.server.url.clone();
+    let request =
+        tokio::spawn(
+            async move { post(&url, "v1/chat/completions", &chat(MODEL, "hi", false)).await },
+        );
+    tokio::time::timeout(header_timeout, received.wait_for(|count| *count > 0))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(header_timeout + Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], 504);
+    assert_eq!(*received.borrow(), 1);
+    assert_eq!(backup_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(in_flight.get(&id), 0);
+}
+
+#[tokio::test]
+async fn response_header_timeout_leaves_the_stream_open() {
+    let (release, released) = watch::channel(false);
+    let slow_stream = pool_frontend(axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let mut released = released.clone();
+            async move {
+                let first = futures::stream::once(async { Ok::<_, Infallible>("data: {}\n\n") });
+                let last = futures::stream::once(async move {
+                    released.wait_for(|ready| *ready).await.unwrap();
+                    Ok("data: [DONE]\n\n")
+                });
+                let body = axum::body::Body::from_stream(first.chain(last));
+                ([("content-type", "text/event-stream")], body)
+            }
+        }),
+    ))
+    .await;
+    let header_timeout = Duration::from_secs(2);
+    let global = global_frontend_with_upstream(
+        vec![pool("blue", MODEL, &slow_stream.url)],
+        Arc::new(RoundRobinSelector::new()),
+        Arc::new(InFlightTracker::new()),
+        UpstreamConfig {
+            response_header_timeout: Some(header_timeout),
+            ..UpstreamConfig::default()
+        },
+    )
+    .await;
+
+    let response = post(
+        &global.server.url,
+        "v1/chat/completions",
+        &chat(MODEL, "hi", true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::pause();
+    tokio::time::advance(header_timeout * 2).await;
+    tokio::time::resume();
+    release.send_replace(true);
+    assert_eq!(
+        response.text().await.unwrap(),
+        "data: {}\n\ndata: [DONE]\n\n"
+    );
 }
 
 #[tokio::test]
