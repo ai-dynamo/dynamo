@@ -182,10 +182,9 @@ back to no KV hit-rate discount and accept length `1.0`.
 planner perf model for prefill/decode capacity under the configured SLA
 targets. The perf model is bootstrapped from the first available source:
 
-1. worker `get_perf_metrics` self-benchmark data
-2. AI Configurator interpolation when `aic_interpolation` is present
-3. `profile_results_dir` NPZ/JSON fallback data
-4. live FPM regression warmup when no pre-deployment data is available
+1. AI Configurator interpolation when `aic_interpolation` is present
+2. `profile_results_dir` NPZ/JSON fallback data
+3. live FPM regression warmup when no pre-deployment data is available
 
 The Planner constructs all estimators through
 `aisim_core.sdk.RustForwardPassPerfModel.best_available(config)` using the
@@ -316,7 +315,7 @@ bootstraps builtin and configured plugins, and enters the tick loop.
 ## Performance Considerations
 
 - **Adjustment interval sizing**: The plugin execution interval must be long enough for scaling operations to complete. If `load_adjustment_interval_seconds` or `throughput_adjustment_interval_seconds` is shorter than the time to add/remove a worker (which includes pod scheduling, model loading, and registration), scaling decisions may observe an in-progress replica transition and hold until it completes.
-- **Perf-model bootstrap quality**: Throughput-based scaling can start from worker self-benchmark data, AI Configurator interpolation, `profile_results_dir` files, or live FPM regression. Missing bootstrap data is allowed, but early decisions may hold until enough live FPM observations arrive.
+- **Perf-model bootstrap quality**: Throughput-based scaling can start from AI Configurator interpolation, `profile_results_dir` files, or live FPM regression. Missing bootstrap data is allowed, but early decisions may hold until enough live FPM observations arrive.
 - **Interpolation accuracy vs profiling cost**: Higher `prefillInterpolationGranularity` and `decodeInterpolationGranularity` in the profiler sweep produce more accurate bootstrap data but increase profiling time linearly. Default granularity (16 prefill, 6 decode) balances accuracy with profiling duration.
 - **Predictor warm-up period**: All predictors need observation history before making reliable forecasts. ARIMA and Prophet need multiple adjustment intervals of data. Kalman starts forecasting after `kalman_min_points` observations. During warm-up, the planner uses the constant predictor as fallback.
 

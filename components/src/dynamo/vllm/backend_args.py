@@ -3,12 +3,9 @@
 
 """Dynamo vLLM wrapper configuration ArgGroup."""
 
-import argparse
 import json
 import logging
-import math
 import os
-import warnings
 from typing import List, Optional, Union
 
 from dynamo.common.configuration.arg_group import ArgGroup
@@ -25,13 +22,6 @@ from dynamo.common.configuration.utils import (
 from dynamo.common.utils.nixl_telemetry import nixl_prometheus_base_port
 
 from . import __version__
-from .benchmark_points import (
-    BENCHMARK_MODES,
-    FPM_POWER_MIN_WINDOW_S,
-    BenchmarkMode,
-    BenchmarkPoints,
-    load_benchmark_points_file,
-)
 from .constants import DisaggregationMode, EmbeddingTransferMode
 
 logger = logging.getLogger(__name__)
@@ -74,11 +64,6 @@ def _is_intra_pod_failover_engine() -> bool:
     return os.environ.get("CONTAINER_NAME") == f"engine-{engine_id}"
 
 
-def _warn_deprecated(message: str) -> None:
-    logger.warning(message)
-    warnings.warn(message, DeprecationWarning, stacklevel=3)
-
-
 # Env vars of the removed multimodal role flags. The flags fail at argparse,
 # but a leftover env var would otherwise be silently ignored and start the
 # worker in the wrong role — reject it with the migration path instead.
@@ -99,14 +84,6 @@ def _reject_removed_multimodal_env_vars() -> None:
                 f"{replacement} (env: DYN_VLLM_ENABLE_MULTIMODAL, "
                 "DYN_VLLM_DISAGGREGATION_MODE)."
             )
-
-
-class _StoreExplicitBenchmarkOption(argparse.Action):
-    """Store a value and remember that its new sampling option was explicit."""
-
-    def __call__(self, parser, namespace, values, option_string=None) -> None:
-        setattr(namespace, self.dest, values)
-        setattr(namespace, f"{self.dest}_explicit", True)
 
 
 class DynamoVllmArgGroup(ArgGroup):
@@ -369,276 +346,6 @@ class DynamoVllmArgGroup(ArgGroup):
             ),
         )
 
-        # Benchmark / self-profiling
-        add_argument(
-            g,
-            flag_name="--benchmark-mode",
-            env_var="DYN_BENCHMARK_MODE",
-            default=None,
-            choices=BENCHMARK_MODES,
-            help=(
-                "Run self-benchmark on startup before accepting requests. "
-                "Sweeps iteration-total prefill tokens/KV reads/batch size and/or "
-                "decode total-KV/batch-size points. CUDA graph axes include every "
-                "{capture size, capture size + 1} boundary and continue "
-                "geometrically to the engine limit. KV-read axes use complete "
-                "power-of-two block ladders plus their exact feasible maxima, "
-                "then apply the configured per-axis sample limits."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--benchmark-points-file",
-            env_var="DYN_BENCHMARK_POINTS_FILE",
-            default=None,
-            help=(
-                "JSON file containing explicit pure prefill/decode benchmark points "
-                "applied uniformly to every data-parallel rank. The file completely "
-                "replaces generated grid sampling for the phases selected by "
-                "--benchmark-mode; generated-grid sampling options, including legacy "
-                "granularity options, are ignored. It is read and normalized once "
-                "before vLLM workers start, then the same contents are forwarded to "
-                "every rank."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--prefill-max-new-token-samples",
-            env_var="DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES",
-            default=64,
-            arg_type=int,
-            action=_StoreExplicitBenchmarkOption,
-            help=(
-                "Maximum number of iteration-total prefill new-token samples. "
-                "If the CUDA-graph-aware axis has more points, points are selected "
-                "uniformly across the sorted axis while always retaining its "
-                "minimum and maximum (default: 64; must be at least 2)."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--prefill-max-kv-read-token-samples",
-            env_var="DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES",
-            default=16,
-            arg_type=int,
-            action=_StoreExplicitBenchmarkOption,
-            help=(
-                "Maximum number of iteration-total prefill KV-read-token samples "
-                "for each (new tokens, batch size) pair. If the block-aligned "
-                "KV ladder has more points, points are selected uniformly while "
-                "always retaining zero and the feasible maximum "
-                "(default: 16; must be at least 2)."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--decode-max-kv-read-token-samples",
-            env_var="DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES",
-            default=128,
-            arg_type=int,
-            action=_StoreExplicitBenchmarkOption,
-            help=(
-                "Maximum number of iteration-total decode KV-read-token samples "
-                "for each batch size. If the KV ladder has more points, points "
-                "are selected uniformly while always retaining its minimum and "
-                "feasible maximum (default: 128; must be at least 2)."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--decode-max-batch-size-samples",
-            env_var="DYN_DECODE_MAX_BATCH_SIZE_SAMPLES",
-            default=128,
-            arg_type=int,
-            action=_StoreExplicitBenchmarkOption,
-            help=(
-                "Maximum number of decode batch-size samples. If the "
-                "CUDA-graph-aware axis has more points, points are selected "
-                "uniformly while always retaining the minimum and feasible "
-                "maximum (default: 128; must be at least 2)."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--prefix-max-batch-size-samples",
-            env_var="DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES",
-            default=3,
-            arg_type=int,
-            action=_StoreExplicitBenchmarkOption,
-            help=(
-                "Maximum number of prefill request-batch-size samples for each "
-                "new-token point. Keeps the first N values from the sorted "
-                "power-of-two-plus-legal-maximum axis, so the default 3 selects "
-                "[1, 2, 4] when all three are legal (default: 3; must be positive)."
-            ),
-        )
-        explicit_sampling_envs = {
-            "prefill_max_new_token_samples_explicit": (
-                "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES"
-            ),
-            "prefill_max_kv_read_token_samples_explicit": (
-                "DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES"
-            ),
-            "decode_max_kv_read_token_samples_explicit": (
-                "DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES"
-            ),
-            "decode_max_batch_size_samples_explicit": (
-                "DYN_DECODE_MAX_BATCH_SIZE_SAMPLES"
-            ),
-            "prefix_max_batch_size_samples_explicit": (
-                "DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES"
-            ),
-        }
-        g.set_defaults(
-            **{
-                marker: True
-                for marker, env_var in explicit_sampling_envs.items()
-                if env_var in os.environ
-            }
-        )
-        legacy_sampling_flags = (
-            (
-                "--benchmark-prefill-granularity",
-                "DYN_BENCHMARK_PREFILL_GRANULARITY",
-                "--prefill-max-new-token-samples",
-            ),
-            (
-                "--benchmark-prefill-kv-read-granularity",
-                "DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY",
-                "--prefill-max-kv-read-token-samples",
-            ),
-            (
-                "--benchmark-prefill-batch-granularity",
-                "DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY",
-                "--prefix-max-batch-size-samples",
-            ),
-            (
-                "--benchmark-decode-length-granularity",
-                "DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY",
-                "--decode-max-kv-read-token-samples",
-            ),
-            (
-                "--benchmark-decode-batch-granularity",
-                "DYN_BENCHMARK_DECODE_BATCH_GRANULARITY",
-                "--decode-max-batch-size-samples",
-            ),
-        )
-        for legacy_flag, legacy_env, replacement in legacy_sampling_flags:
-            add_argument(
-                g,
-                flag_name=legacy_flag,
-                env_var=legacy_env,
-                default=None,
-                arg_type=int,
-                help=(
-                    f"Deprecated compatibility option; use {replacement}. "
-                    "Legacy values are translated to the new sampling limit."
-                ),
-            )
-        add_negatable_bool_argument(
-            g,
-            flag_name="--benchmark-randomize-kda-state",
-            env_var="DYN_BENCHMARK_RANDOMIZE_KDA_STATE",
-            default=False,
-            help=(
-                "Initialize private KDA/Mamba decode benchmark states with bounded "
-                "random values. Requires decode or agg benchmark mode and the standard "
-                "vLLM GPU worker. These are synthetic states, not real context history."
-            ),
-        )
-        add_negatable_bool_argument(
-            g,
-            flag_name="--benchmark-hybrid-live-state",
-            env_var="DYN_BENCHMARK_HYBRID_LIVE_STATE",
-            default=False,
-            help=(
-                "Hybrid (KDA/Mamba) models: let the real-KV decode warm-up run with "
-                "recurrent-state groups forked from the parked chain's live state block "
-                "instead of skipping the warm-up. Attention KV is the chain's real prefix; "
-                "the recurrent state is a valid but deeper-context state (shallow points "
-                "read a few percent fast). Applies only to layouts that do not qualify "
-                "for native exact-context warm-up, which takes precedence. Mutually "
-                "exclusive with --benchmark-randomize-kda-state."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--benchmark-warmup-iterations",
-            env_var="DYN_BENCHMARK_WARMUP_ITERATIONS",
-            default=5,
-            arg_type=int,
-            help="Warmup iterations before benchmark (default: 5).",
-        )
-        add_argument(
-            g,
-            flag_name="--benchmark-output-path",
-            env_var="DYN_BENCHMARK_OUTPUT_PATH",
-            default="/tmp/benchmark_results.json",
-            help=(
-                "Path to write benchmark results JSON "
-                "(default: /tmp/benchmark_results.json)."
-            ),
-        )
-        add_negatable_bool_argument(
-            g,
-            flag_name="--benchmark-collect-imbalanced",
-            env_var="DYN_BENCHMARK_COLLECT_IMBALANCED",
-            default=False,
-            help=(
-                "Also measure batches whose requests differ in length. Those "
-                "points come from an explicit --benchmark-points-file carrying "
-                "per-request rows, and are skipped unless this is set. Off by "
-                "default -- they exist to calibrate an intra-batch work-delta "
-                "correction and cost several forward passes per coordinate."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--benchmark-timeout",
-            env_var="DYN_BENCHMARK_TIMEOUT",
-            default=900,
-            arg_type=int,
-            help=(
-                "Soft limit in seconds for self-benchmarking (default: 900). "
-                "After the limit, the current measured iteration finishes, "
-                "partial results are returned, and engine startup continues. "
-                "A bounded cleanup grace still fails closed if no result is written."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--benchmark-max-batch-size",
-            env_var="DYN_BENCHMARK_MAX_BATCH_SIZE",
-            default=None,
-            arg_type=int,
-            help=(
-                "Cap the decode benchmark batch-size axis without changing the "
-                "engine's own limits. Points above the cap are never generated "
-                "(not measured, not skipped). Decoupled from --max-num-seqs: keep "
-                "the engine at its deployment concurrency while sweeping only the "
-                "batch range the performance model needs; setting --max-num-seqs "
-                "to at least twice this cap keeps every swept rung warmable."
-            ),
-        )
-        add_argument(
-            g,
-            flag_name="--benchmark-power-window-s",
-            env_var="DYN_BENCHMARK_POWER_WINDOW_S",
-            default=0.0,
-            arg_type=float,
-            help=(
-                "Minimum power window per benchmark point, in seconds (default: "
-                "0, disabled). After a point's latency sample, the point repeats "
-                "in synchronized iterations until this much time has elapsed, and "
-                "the NVML energy counter of every GPU of the rank is read at the "
-                "window's edges. The latency sample is collected as without the "
-                "window. Every measured point then takes at least this long, so "
-                "scale --benchmark-timeout with it: at 2 s, the default 900 s "
-                "fits about 450 points. "
-                f"Must be 0 or at least {FPM_POWER_MIN_WINDOW_S}."
-            ),
-        )
-
 
 # @dataclass()
 class DynamoVllmConfig(ConfigBase):
@@ -686,42 +393,6 @@ class DynamoVllmConfig(ConfigBase):
     # None (not []) since ConfigBase copies class defaults by reference.
     served_model_aliases: Optional[List[str]] = None
 
-    # Benchmark / self-profiling
-    benchmark_mode: Optional[BenchmarkMode] = None
-    benchmark_points_file: Optional[str] = None
-    benchmark_randomize_kda_state: bool = False
-    benchmark_hybrid_live_state: bool = False
-    benchmark_warmup_iterations: int = 5
-    benchmark_output_path: str = "/tmp/benchmark_results.json"
-    benchmark_timeout: int = 900
-    benchmark_max_batch_size: Optional[int] = None
-    benchmark_power_window_s: float = 0.0
-    prefill_max_new_token_samples: int = 64
-    prefill_max_kv_read_token_samples: int = 16
-    decode_max_kv_read_token_samples: int = 128
-    decode_max_batch_size_samples: int = 128
-    prefix_max_batch_size_samples: int = 3
-    prefill_max_new_token_samples_explicit: bool = False
-    prefill_max_kv_read_token_samples_explicit: bool = False
-    decode_max_kv_read_token_samples_explicit: bool = False
-    decode_max_batch_size_samples_explicit: bool = False
-    prefix_max_batch_size_samples_explicit: bool = False
-    # Whether to measure the manifest's imbalanced prefill points (those
-    # carrying explicit rows or a partition). Off by default: an imbalanced
-    # point costs a forward pass but only pays off for work-delta calibration,
-    # and a manifest written for that purpose is still useful without them --
-    # its uniform points are an ordinary sweep. Leaving them out therefore
-    # means "collect less", never "collect something different".
-    benchmark_collect_imbalanced: bool = False
-    # None -> probe the model config for a sparse-attention index budget.
-    # None -> a sibling of --benchmark-output-path.
-    benchmark_prefill_granularity: Optional[int] = None
-    benchmark_prefill_kv_read_granularity: Optional[int] = None
-    benchmark_prefill_batch_granularity: Optional[int] = None
-    benchmark_decode_length_granularity: Optional[int] = None
-    benchmark_decode_batch_granularity: Optional[int] = None
-    _benchmark_points: Optional[BenchmarkPoints] = None
-
     def validate(self) -> None:
         """Validate vLLM wrapper configuration."""
         _configured_artifact_router_profile(self.artifact_router_profile)
@@ -737,9 +408,6 @@ class DynamoVllmConfig(ConfigBase):
         self._validate_classify_worker_exclusivity()
         self._validate_custom_encoder()
         self._validate_freeze_gc_after_init()
-        self._load_explicit_benchmark_points()
-        self._resolve_legacy_benchmark_sampling()
-        self._validate_benchmark_sampling()
 
     def _validate_systemone_serial(self) -> None:
         if not self.systemone_serial:
@@ -757,141 +425,12 @@ class DynamoVllmConfig(ConfigBase):
             "classify_worker",
             "realtime",
             "headless",
-            "benchmark_mode",
         )
         for name in incompatible:
             if getattr(self, name):
                 raise ValueError(
                     f"--systemone-serial is incompatible with --{name.replace('_', '-')}"
                 )
-
-    def _load_explicit_benchmark_points(self) -> None:
-        self._benchmark_points = None
-        if self.benchmark_points_file is None:
-            return
-        if self.benchmark_mode is None:
-            raise ValueError("--benchmark-points-file requires --benchmark-mode")
-
-        self._benchmark_points = load_benchmark_points_file(self.benchmark_points_file)
-
-    def _resolve_legacy_benchmark_sampling(self) -> None:
-        if self.benchmark_mode is None or self._benchmark_points is not None:
-            return
-
-        mappings = (
-            (
-                "benchmark_prefill_granularity",
-                "prefill_max_new_token_samples",
-                64,
-                True,
-            ),
-            (
-                "benchmark_prefill_kv_read_granularity",
-                "prefill_max_kv_read_token_samples",
-                16,
-                True,
-            ),
-            (
-                "benchmark_prefill_batch_granularity",
-                "prefix_max_batch_size_samples",
-                3,
-                False,
-            ),
-            (
-                "benchmark_decode_length_granularity",
-                "decode_max_kv_read_token_samples",
-                128,
-                True,
-            ),
-            (
-                "benchmark_decode_batch_granularity",
-                "decode_max_batch_size_samples",
-                128,
-                True,
-            ),
-        )
-        for (
-            legacy_name,
-            replacement_name,
-            replacement_default,
-            needs_endpoints,
-        ) in mappings:
-            legacy_value = getattr(self, legacy_name)
-            if legacy_value is None:
-                continue
-            if not 1 <= legacy_value <= 1024:
-                raise ValueError(
-                    f"--{legacy_name.replace('_', '-')} must be between 1 and 1024"
-                )
-            replacement_value = getattr(self, replacement_name)
-            replacement_explicit = getattr(self, f"{replacement_name}_explicit", False)
-            if replacement_explicit or replacement_value != replacement_default:
-                raise ValueError(
-                    f"cannot combine --{legacy_name.replace('_', '-')} with "
-                    f"--{replacement_name.replace('_', '-')}"
-                )
-            mapped_value = max(2, legacy_value) if needs_endpoints else legacy_value
-            detail = (
-                " Legacy value 1 maps to 2 so both axis endpoints are retained."
-                if needs_endpoints and legacy_value == 1
-                else ""
-            )
-            _warn_deprecated(
-                f"--{legacy_name.replace('_', '-')} is deprecated; use "
-                f"--{replacement_name.replace('_', '-')} instead.{detail}"
-            )
-            setattr(self, replacement_name, mapped_value)
-
-    def _validate_benchmark_sampling(self) -> None:
-        if self.benchmark_hybrid_live_state and self.benchmark_randomize_kda_state:
-            raise ValueError(
-                "--benchmark-hybrid-live-state and --benchmark-randomize-kda-state "
-                "are mutually exclusive"
-            )
-        if self.benchmark_hybrid_live_state and self.benchmark_mode not in (
-            "decode",
-            "agg",
-        ):
-            raise ValueError(
-                "--benchmark-hybrid-live-state requires --benchmark-mode decode or agg"
-            )
-        if self.benchmark_randomize_kda_state and self.benchmark_mode not in (
-            "decode",
-            "agg",
-        ):
-            raise ValueError(
-                "--benchmark-randomize-kda-state requires --benchmark-mode decode or agg"
-            )
-        if self.benchmark_mode is None:
-            return
-        if self._benchmark_points is None:
-            uniform_limits = (
-                "prefill_max_new_token_samples",
-                "prefill_max_kv_read_token_samples",
-                "decode_max_kv_read_token_samples",
-                "decode_max_batch_size_samples",
-            )
-            for name in uniform_limits:
-                if getattr(self, name) < 2:
-                    raise ValueError(f"--{name.replace('_', '-')} must be at least 2")
-            if self.prefix_max_batch_size_samples < 1:
-                raise ValueError("--prefix-max-batch-size-samples must be positive")
-        if self.benchmark_warmup_iterations < 0:
-            raise ValueError("--benchmark-warmup-iterations must be non-negative")
-        if self.benchmark_timeout <= 0:
-            raise ValueError("--benchmark-timeout must be positive")
-        power_window_s = self.benchmark_power_window_s
-        if power_window_s != 0 and not (
-            math.isfinite(power_window_s) and power_window_s >= FPM_POWER_MIN_WINDOW_S
-        ):
-            # A shorter window could never be reported as a measurement.
-            raise ValueError(
-                "--benchmark-power-window-s must be 0 (disabled) or at least "
-                f"{FPM_POWER_MIN_WINDOW_S}"
-            )
-        # Fail at startup rather than at manifest-writing time: a repeat count
-        # of zero produces a manifest with no prefill rows, and the run that
-        # reads it back looks like one that simply had nothing to measure.
 
     def _resolve_embedding_transfer_mode(self) -> None:
         """Resolve embedding_transfer_mode from string to enum."""
@@ -967,14 +506,6 @@ class DynamoVllmConfig(ConfigBase):
         if self.enable_multimodal:
             raise ValueError(
                 "--embedding-worker cannot be combined with multimodal flags."
-            )
-        if self.benchmark_mode is not None:
-            raise ValueError(
-                "--embedding-worker cannot be combined with --benchmark-mode. "
-                "Benchmark mode injects InstrumentedScheduler, which is a "
-                "generation scheduler and not compatible with pooling engines. "
-                "Embedding workers do not run generation, so prefill/decode "
-                "benchmark sweeps are not meaningful."
             )
 
     def _validate_embedding_frontend_tokenization(self) -> None:
@@ -1147,10 +678,6 @@ class DynamoVllmConfig(ConfigBase):
             raise ValueError(
                 "--endpoint-types realtime cannot be combined with multimodal worker flags."
             )
-        if self.benchmark_mode is not None:
-            raise ValueError(
-                "--endpoint-types realtime cannot be combined with --benchmark-mode."
-            )
         if getattr(getattr(self, "engine_args", None), "enable_lora", False):
             raise ValueError(
                 "--endpoint-types realtime cannot be combined with --enable-lora."
@@ -1187,10 +714,6 @@ class DynamoVllmConfig(ConfigBase):
             raise ValueError(
                 "--transcription-worker cannot be combined with multimodal worker flags."
             )
-        if self.benchmark_mode is not None:
-            raise ValueError(
-                "--transcription-worker cannot be combined with --benchmark-mode."
-            )
         if getattr(getattr(self, "engine_args", None), "enable_lora", False):
             raise ValueError(
                 "--transcription-worker cannot be combined with --enable-lora."
@@ -1216,12 +739,6 @@ class DynamoVllmConfig(ConfigBase):
         if self.enable_multimodal:
             raise ValueError(
                 "--classify-worker cannot be combined with multimodal flags."
-            )
-        if self.benchmark_mode is not None:
-            raise ValueError(
-                "--classify-worker cannot be combined with --benchmark-mode. "
-                "Benchmark mode injects InstrumentedScheduler, which is a "
-                "generation scheduler and not compatible with pooling engines."
             )
         if self.headless:
             raise ValueError(

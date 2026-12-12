@@ -539,7 +539,6 @@ areas:
   - recipes/qwen3-vl-30b/
   - recipes/qwen3.6-35b/
   - tests/benchmarks/
-  - tests/vllm_self_benchmark/
 - label: xpu
   github_team: '@ai-dynamo/dynamo-xpu-codeowners'
   path_globs:

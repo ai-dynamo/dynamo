@@ -503,7 +503,6 @@ requirements.txt                                                                
 /lib/mocker/servers/triton/                                                                             @ai-dynamo/dynamo-backend-triton-codeowners
 /lib/mocker/servers/trtllm/                                                                             @ai-dynamo/dynamo-backend-trtllm-codeowners
 /lib/telemetry/src/jsonl.rs                                                                             @ai-dynamo/dynamo-observability-codeowners
-/tests/vllm_self_benchmark/                                                                             @ai-dynamo/dynamo-performance-codeowners
 /deploy/pre-deployment/nixl/                                                                            @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/lora/src/huggingface.rs                                                                            @ai-dynamo/dynamo-runtime-codeowners
 /lib/router/state-sync-core/                                                                            @ai-dynamo/dynamo-runtime-codeowners
