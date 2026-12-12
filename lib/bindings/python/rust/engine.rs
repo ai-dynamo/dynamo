@@ -108,7 +108,7 @@ where
         // request object and calls the handler's `generate`. Not token
         // generation: the generator has not been advanced when this range ends.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.invoke_generator", nvtx_key);
-        Python::attach(|py| -> Result<PyItemStream> {
+        Python::attach(|py| -> PyResult<PyItemStream> {
             let python_input = to_python_input(py)?;
 
             // The closure returns the FULL kwarg list rather than just the
@@ -126,18 +126,12 @@ where
                 }
                 // Legacy: no keyword arguments at all.
                 None => generator.call1(py, (python_input,)),
-            }
-            // A handler that raises when called gets the class it would get
-            // raising on the first `__anext__`.
-            .map_err(map_python_exception)?;
+            }?;
 
             let locals = TaskLocals::new(event_loop.bind(py).clone());
-            Ok(demand_driven_python_stream(
-                locals,
-                gen_result.into_bound(py),
-                nvtx_key,
-            )?)
+            demand_driven_python_stream(locals, gen_result.into_bound(py), nvtx_key)
         })
+        .map_err(map_python_exception)
     })
     .await
     .map_err(|e| anyhow::anyhow!("failed to offload python call to blocking task: {e}"))??;
@@ -153,7 +147,7 @@ fn blocking_task_failed(step: &str, error: tokio::task::JoinError) -> PyErr {
 
 /// Each `__anext__` call and the end-of-stream check that follows the last one run on a
 /// blocking task, for the reason given on [`invoke_generator`].
-fn demand_driven_python_stream(
+pub(crate) fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
     nvtx_key: Option<u64>,
@@ -623,10 +617,10 @@ where
         // once per streamed chunk.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.decode_response", nvtx_key);
         Python::attach(|py| decode(&item.into_bound(py)))
+            .map_err(|e| ResponseProcessingError::Deserialize(e.to_string()))
     })
     .await
-    .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?
-    .map_err(|e| ResponseProcessingError::Deserialize(e.to_string()))?;
+    .map_err(|e| ResponseProcessingError::Offload(e.to_string()))??;
 
     Ok(response)
 }
@@ -835,6 +829,9 @@ where
             }
         }
 
+        // Drop under the GIL so PyO3 does not defer the generator's cleanup.
+        tokio::task::spawn_blocking(move || Python::attach(|_| drop(stream)));
+
         tracing::debug!(
             request_id,
             "finished processing python async generator stream"
@@ -982,7 +979,8 @@ impl Drop for DirectPythonResponseStream {
         runtime.spawn(async move {
             // Cooperative Python generators inspect their Context when polled.
             // Discard the result: the client has already dropped its stream.
-            let _ = stream.next().await;
+            let item = stream.next().await;
+            tokio::task::spawn_blocking(move || Python::attach(|_| drop((stream, item))));
             tracing::trace!(
                 request_id,
                 "polled direct Python response generator after cancellation"
