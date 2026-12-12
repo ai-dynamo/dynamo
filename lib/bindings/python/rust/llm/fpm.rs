@@ -336,6 +336,23 @@ impl FpmEventRelay {
         Ok(Self { inner })
     }
 
+    /// Subscribe to the ZMQ PUB endpoints of one worker-local group. Frames carry
+    /// DP ranks in `first_rank..first_rank + len(zmq_endpoints)`. Endpoint order is arbitrary.
+    #[staticmethod]
+    fn for_ranks(
+        py: Python<'_>,
+        endpoint: Endpoint,
+        first_rank: u32,
+        zmq_endpoints: Vec<String>,
+    ) -> PyResult<Self> {
+        let inner = py
+            .detach(move || {
+                dynamo_fpm::FpmEventRelay::for_ranks(endpoint.inner, first_rank, zmq_endpoints)
+            })
+            .map_err(to_pyerr)?;
+        Ok(Self { inner })
+    }
+
     /// Shut down the relay task.
     fn shutdown(&self) {
         self.inner.shutdown();

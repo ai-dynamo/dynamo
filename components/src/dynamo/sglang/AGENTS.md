@@ -37,9 +37,10 @@ more reliable since SGLang's internal layout doesn't always match the version st
 **When you bump SGLang**: the frontend joins native `/generate` responses (streamed
 chunks into one unary response, prefill's prompt-side outputs into decode's) with rules
 in `lib/backends/sglang/src/generate_format/merge_rules.json`. Those rules copy SGLang code listed
-in the header of `lib/backends/sglang/src/generate_format/merge.rs`. Re-check that code, and run
-`tests/test_sglang_generate_merge_contract.py`, which fails on any unclassified response
-field or request flag.
+in the header of `lib/backends/sglang/src/generate_format/merge.rs`. The same file's `migration`
+section lists the request fields that keep a request on one worker. Re-check that code,
+and run `tests/test_sglang_generate_merge_contract.py`, which fails on any unclassified
+response field or request flag, and on a migration field SGLang no longer has.
 
 ## Multi-process gateway (`--gateway-workers N`)
 

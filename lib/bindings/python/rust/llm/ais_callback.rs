@@ -137,11 +137,15 @@ impl PrefillLoadEstimator for RustAisCallback {
 }
 
 #[cfg(feature = "ais-forward-pass")]
-fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
-    let config: ForwardPassPerfModelConfig =
-        serde_json::from_value(config.clone()).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
-        })?;
+fn build_model(py: Python<'_>, config: &serde_json::Value) -> PyResult<RustAisCallback> {
+    let config = py.import("dynamo._internal.ais")?.call_method1(
+        "resolve_config_systems_paths",
+        (pythonize::pythonize(py, config)?,),
+    )?;
+    let config: serde_json::Value = pythonize::depythonize(&config)?;
+    let config: ForwardPassPerfModelConfig = serde_json::from_value(config).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
+    })?;
     let nextn = match config.speculation.as_ref() {
         None => config.nextn,
         Some(spec) if spec.kind == "ngram" => spec
@@ -190,7 +194,7 @@ pub(super) fn create_ais_callback(
 ) -> PyResult<Arc<dyn AisCallback>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(config)?))
+        Ok(Arc::new(build_model(_py, config)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -205,7 +209,7 @@ pub(super) fn create_ais_prefill_load_estimator(
 ) -> PyResult<Arc<dyn PrefillLoadEstimator>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(config)?))
+        Ok(Arc::new(build_model(_py, config)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
