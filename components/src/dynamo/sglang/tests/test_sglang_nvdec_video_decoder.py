@@ -11,6 +11,9 @@ against ``VideoDecoderWrapper``, then ``len()``, ``avg_fps`` and
 
 from __future__ import annotations
 
+import builtins
+import errno
+import importlib.util
 import os
 import sys
 from types import SimpleNamespace
@@ -34,6 +37,34 @@ pytestmark = [
 ]
 
 _WIDTH, _HEIGHT, _TOTAL, _FPS = 8, 6, 50, 10.0
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+def test_decoder_import_preserves_resource_fault(monkeypatch, error):
+    spec = importlib.util.spec_from_file_location("_nvdec_import_probe", mod.__file__)
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    real_import = builtins.__import__
+
+    def import_with_fault(name, *args, **kwargs):
+        if name == "sglang.srt.utils.video_decoder":
+            raise error
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_with_fault)
+    with pytest.raises(type(error)) as raised:
+        spec.loader.exec_module(probe)
+    assert raised.value is error
+    assert not hasattr(probe, "SGLANG_VIDEO_DECODER_AVAILABLE")
 
 
 class _FakeSimpleDecoder:

@@ -60,6 +60,62 @@ def _is_host_resource_error(e: OSError) -> bool:
     return e.errno is None and _PILLOW_CODEC_OOM_MESSAGE in str(e)
 
 
+def is_image_decode_server_error(exc: BaseException) -> bool:
+    """Detect resource faults and decoder failures that may be allocation faults."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, MemoryError) or (
+            isinstance(current, OSError)
+            and (
+                _is_host_resource_error(current)
+                or str(current) == "could not create decoder object"
+            )
+        ):
+            return True
+        current = current.__cause__
+    return False
+
+
+def is_image_decode_error(exc: BaseException) -> bool:
+    """True when ``exc``, or an exception it was raised from, is Pillow
+    rejecting the image bytes.
+
+    Engines that decode images themselves either let Pillow's error escape or
+    re-raise it with ``from``, so the ``__cause__`` chain is followed. As in
+    ``ImageLoader``, Pillow's ``SyntaxError`` (a broken PNG chunk) is bad data.
+    """
+    if is_image_decode_server_error(exc):
+        return False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    wrapped_by_decoder = False
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (Image.UnidentifiedImageError, SyntaxError)):
+            return True
+        if (
+            isinstance(current, OSError)
+            and current.errno is None
+            and not _is_host_resource_error(current)
+        ):
+            # Under a "Could not decode image" wrap any Pillow OSError is bad
+            # data; a raw one may be an I/O fault, so it needs codec wording.
+            message = str(current)
+            if (
+                wrapped_by_decoder
+                or "when reading image file" in message
+                or message.startswith("image file is truncated")
+            ):
+                return True
+        wrapped_by_decoder = isinstance(current, ValueError) and str(
+            current
+        ).startswith("Could not decode image")
+        current = current.__cause__
+    return False
+
+
 def image_cache_scope_from_request(request: Mapping[str, Any]) -> str | None:
     """Return a non-empty frontend-derived image-cache scope, if present."""
     scope = request.get(IMAGE_CACHE_SCOPE_KEY)
@@ -363,6 +419,8 @@ class ImageLoader:
                             to_rgb or self._to_rgb,
                         )
                     except (OSError, ValueError) as exc:
+                        if is_image_decode_server_error(exc):
+                            raise
                         logger.warning(
                             "Discarding invalid shared image cache entry for '%s': %s",
                             describe_media_source(image_url),
@@ -394,7 +452,7 @@ class ImageLoader:
             except (OSError, SyntaxError) as e:
                 # Pillow: OSError for truncated or corrupt data, SyntaxError for a
                 # broken PNG chunk. Host resource exhaustion is a server fault.
-                if isinstance(e, OSError) and _is_host_resource_error(e):
+                if is_image_decode_server_error(e):
                     raise
                 raise HttpStatusError(
                     400, "Invalid or truncated image data", image_url
@@ -619,6 +677,8 @@ class ImageLoader:
                 logger.error("%s decoding image: '%s': %s", type(e).__name__, source, e)
                 raise ValueError(f"Failed to decoding image: '{source}': {e}") from e
             except (OSError, SyntaxError) as e:
+                if is_image_decode_server_error(e):
+                    raise
                 logger.error(
                     "Invalid or truncated image data: '%s'",
                     describe_media_source(image_url),

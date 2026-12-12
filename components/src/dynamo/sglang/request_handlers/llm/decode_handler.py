@@ -19,6 +19,8 @@ from dynamo.common.metadata_upload import MetadataUploader
 from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
+    is_image_decode_error,
+    is_image_decode_server_error,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
@@ -79,6 +81,26 @@ _SAMPLING_OPTION_FIELDS = (
 )
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
 _MAX_ABORT_MESSAGE_LENGTH = 8192
+
+
+# Same wording as ImageLoader's 400. Pillow's own text can include object reprs.
+_IMAGE_DECODE_ERROR_MESSAGE = (
+    "Invalid or truncated image data: the image could not be decoded"
+)
+
+
+def _raise_if_image_decode_error(exc: BaseException, image_data: Any) -> None:
+    """Raise InvalidArgument when SGLang could not decode a client image.
+
+    SGLang decodes image_data itself. Its Pillow error arrives raw (500) or
+    wrapped in ValueError (400 with a generic body).
+    """
+    if not image_data:
+        return
+    if is_image_decode_server_error(exc):
+        raise RuntimeError("The image decoder failed") from exc
+    if is_image_decode_error(exc):
+        raise InvalidArgument(_IMAGE_DECODE_ERROR_MESSAGE) from exc
 
 
 def _sglang_abort_error_message(finish_reason: Mapping[str, Any]) -> str | None:
@@ -870,18 +892,22 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 if self.serving_mode == DisaggregationMode.DECODE:
                     request.pop("token_ids", None)
                     input_param.clear()
-                async for output in self._process_native_generate_stream(
-                    stream,
-                    context,
-                    submitted_request_id=submitted_request_id,
-                    internal_request_id=sglang_request_id,
-                    response_request_id=native_payload.get("rid") or context.id(),
-                    report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                        native_sampling_params
-                    ),
-                    nvtx_stages=nvtx_stages,
-                ):
-                    yield output
+                try:
+                    async for output in self._process_native_generate_stream(
+                        stream,
+                        context,
+                        submitted_request_id=submitted_request_id,
+                        internal_request_id=sglang_request_id,
+                        response_request_id=native_payload.get("rid") or context.id(),
+                        report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                            native_sampling_params
+                        ),
+                        nvtx_stages=nvtx_stages,
+                    ):
+                        yield output
+                except Exception as e:
+                    _raise_if_image_decode_error(e, native_payload.get("image_data"))
+                    raise
                 return
 
             priority_kwargs = self._priority_kwargs(priority)
@@ -978,34 +1004,38 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 )
                 request.pop("token_ids", None)
                 input_param.clear()
-                if not self.use_sglang_tokenizer:
-                    async for out in self._process_token_stream(
-                        decode,
-                        context,
-                        return_tokens_as_token_ids,
-                        user_stop_token_ids=user_stop_token_ids,
-                        metadata_uploader=metadata_uploader,
-                        submitted_request_id=submitted_request_id,
-                        prompt_logprobs_count=prompt_logprobs_count,
-                        completion_logprobs_count=completion_logprobs_count,
-                        report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                            sampling_params
-                        ),
-                        nvtx_stages=nvtx_stages,
-                        num_choices=sampling_params.get("n") or 1,
-                    ):
-                        yield out
-                else:
-                    async for out in self._process_text_stream(
-                        decode,
-                        context,
-                        request=request,
-                        user_stop_token_ids=user_stop_token_ids,
-                        metadata_uploader=metadata_uploader,
-                        submitted_request_id=submitted_request_id,
-                        nvtx_stages=nvtx_stages,
-                    ):
-                        yield out
+                try:
+                    if not self.use_sglang_tokenizer:
+                        async for out in self._process_token_stream(
+                            decode,
+                            context,
+                            return_tokens_as_token_ids,
+                            user_stop_token_ids=user_stop_token_ids,
+                            metadata_uploader=metadata_uploader,
+                            submitted_request_id=submitted_request_id,
+                            prompt_logprobs_count=prompt_logprobs_count,
+                            completion_logprobs_count=completion_logprobs_count,
+                            report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                                sampling_params
+                            ),
+                            nvtx_stages=nvtx_stages,
+                            num_choices=sampling_params.get("n") or 1,
+                        ):
+                            yield out
+                    else:
+                        async for out in self._process_text_stream(
+                            decode,
+                            context,
+                            request=request,
+                            user_stop_token_ids=user_stop_token_ids,
+                            metadata_uploader=metadata_uploader,
+                            submitted_request_id=submitted_request_id,
+                            nvtx_stages=nvtx_stages,
+                        ):
+                            yield out
+                except Exception as e:
+                    _raise_if_image_decode_error(e, decode_mm_kwargs["image_data"])
+                    raise
             else:
                 raise_if_unextracted_multimodal(request)
                 reject_unconsumed_media(
@@ -1091,34 +1121,38 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     **agent_session_kwargs(self.engine, request),
                     **kv_hint_kwargs(self.engine, request),
                 )
-                if not self.use_sglang_tokenizer:
-                    async for out in self._process_token_stream(
-                        agg,
-                        context,
-                        return_tokens_as_token_ids,
-                        user_stop_token_ids=user_stop_token_ids,
-                        metadata_uploader=metadata_uploader,
-                        submitted_request_id=submitted_request_id,
-                        prompt_logprobs_count=prompt_logprobs_count,
-                        completion_logprobs_count=completion_logprobs_count,
-                        report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                            sampling_params
-                        ),
-                        nvtx_stages=nvtx_stages,
-                        num_choices=sampling_params.get("n") or 1,
-                    ):
-                        yield out
-                else:
-                    async for out in self._process_text_stream(
-                        agg,
-                        context,
-                        request=request,
-                        user_stop_token_ids=user_stop_token_ids,
-                        metadata_uploader=metadata_uploader,
-                        submitted_request_id=submitted_request_id,
-                        nvtx_stages=nvtx_stages,
-                    ):
-                        yield out
+                try:
+                    if not self.use_sglang_tokenizer:
+                        async for out in self._process_token_stream(
+                            agg,
+                            context,
+                            return_tokens_as_token_ids,
+                            user_stop_token_ids=user_stop_token_ids,
+                            metadata_uploader=metadata_uploader,
+                            submitted_request_id=submitted_request_id,
+                            prompt_logprobs_count=prompt_logprobs_count,
+                            completion_logprobs_count=completion_logprobs_count,
+                            report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                                sampling_params
+                            ),
+                            nvtx_stages=nvtx_stages,
+                            num_choices=sampling_params.get("n") or 1,
+                        ):
+                            yield out
+                    else:
+                        async for out in self._process_text_stream(
+                            agg,
+                            context,
+                            request=request,
+                            user_stop_token_ids=user_stop_token_ids,
+                            metadata_uploader=metadata_uploader,
+                            submitted_request_id=submitted_request_id,
+                            nvtx_stages=nvtx_stages,
+                        ):
+                            yield out
+                except Exception as e:
+                    _raise_if_image_decode_error(e, image_data)
+                    raise
         finally:
             nvtx_stages.close()
 

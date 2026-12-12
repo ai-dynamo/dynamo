@@ -25,6 +25,7 @@ import torch
 from PIL import Image
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
+from dynamo.common.multimodal.image_loader import is_image_decode_server_error
 from dynamo.vllm.multimodal_utils.custom_encoder import (
     Preprocessed,
     Qwen3VLImageEncoding,
@@ -69,7 +70,9 @@ def _open_bounded_image(image_bytes: bytes) -> Image.Image:
                     f"Inline image exceeds {_MAX_IMAGE_PIXELS} decoded pixels"
                 )
             return source.convert("RGB")
-    except (Image.DecompressionBombError, OSError) as exc:
+    except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
+        if is_image_decode_server_error(exc):
+            raise
         raise ValueError("Inline image could not be decoded") from exc
 
 

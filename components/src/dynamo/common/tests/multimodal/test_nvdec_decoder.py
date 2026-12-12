@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import sys
 import types
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -76,6 +78,50 @@ def test_probe_video_codec(data, expected):
     assert nd.probe_video_codec(data) == expected
 
 
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+def test_decode_video_preserves_frame_conversion_resource_fault(monkeypatch, error):
+    import torch
+
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
+    fallback = Mock()
+    monkeypatch.setattr(torch, "from_dlpack", Mock(side_effect=error))
+    monkeypatch.setattr(torch, "as_tensor", fallback)
+
+    with pytest.raises(type(error)) as raised:
+        nd.decode_video_nvdec(b"h264-bytes", num_frames=2)
+    assert raised.value is error
+    fallback.assert_not_called()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("method", ["get_stream_metadata", "get_fps"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+def test_source_fps_preserves_resource_fault(method, error):
+    decoder = types.SimpleNamespace(**{method: Mock(side_effect=error)})
+    with pytest.raises(type(error)) as raised:
+        nd._source_fps(decoder)
+    assert raised.value is error
+
+
 def test_nvdec_available_false_when_disabled(monkeypatch):
     monkeypatch.setenv(nd.DISABLE_ENV, "1")
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
@@ -125,6 +171,28 @@ def _force_import_failure(monkeypatch, exc):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+def test_nvdec_import_resource_fault_does_not_disable_decoder(monkeypatch, error):
+    with monkeypatch.context() as failing_import:
+        _force_import_failure(failing_import, error)
+        with pytest.raises(type(error)) as raised:
+            nd.nvdec_available()
+        assert raised.value is error
+        assert nd.nvdec_available.cache_info().currsize == 0
+
+    monkeypatch.delenv(nd.DISABLE_ENV, raising=False)
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
+    assert nd.nvdec_available() is True
 
 
 def test_installed_but_unimportable_warns_about_video_capability(monkeypatch, caplog):

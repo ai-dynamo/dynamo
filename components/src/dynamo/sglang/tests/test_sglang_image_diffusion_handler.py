@@ -4,6 +4,7 @@
 """Unit tests for ImageDiffusionWorkerHandler."""
 
 import base64
+import errno
 import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -541,7 +542,7 @@ class TestImageDiffusionWorkerHandler:
         monkeypatch.setenv("DYN_MM_LOCAL_PATH", str(tmp_path))
         (tmp_path / "sub").mkdir()
         input_ref = tmp_path / "test_input.png"
-        input_ref.write_bytes(b"x")
+        test_image.save(input_ref, format="PNG")
         # A "sub/.." segment so the resolved form differs from what was sent;
         # on Linux an already-normalized tmp_path resolves to itself, and the
         # assertion below would hold even with no resolution at all.
@@ -657,6 +658,96 @@ class TestImageDiffusionWorkerHandler:
             or f"input_reference could not be fetched (HTTP {status})"
         )
         handler.generator.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("source", ["local", "http"])
+    @pytest.mark.parametrize("corrupt_pixels", [False, True])
+    async def test_generate_i2i_rejects_bad_image_bytes(
+        self, handler, mock_context, tmp_path, monkeypatch, source, corrupt_pixels
+    ):
+        data = b"not an image"
+        if corrupt_pixels:
+            image = Image.frombytes("RGB", (32, 32), bytes(range(256)) * 12)
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            data = bytearray(buffer.getvalue())
+            start = data.index(b"IDAT") + 4
+            data[start : start + 2] = b"\xff\xff"
+            data = bytes(data)
+        monkeypatch.setenv("DYN_MM_LOCAL_PATH", str(tmp_path))
+        monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+        if source == "local":
+            path = tmp_path / "reference.png"
+            path.write_bytes(data)
+            reference = str(path)
+        else:
+
+            async def fake_fetch(url, timeout, *, policy=None, max_bytes=None):
+                return data
+
+            monkeypatch.setattr("dynamo.common.http.fetch_bytes", fake_fetch)
+            reference = "http://127.0.0.1/reference.png"
+        request = {"prompt": "Edit this image", "input_reference": reference}
+
+        with pytest.raises(InvalidArgument, match="the image could not be decoded"):
+            await anext(handler.generate(request, mock_context))
+
+        handler.generator.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize(
+        "error",
+        [
+            OSError(errno.ENOMEM, "Cannot allocate memory"),
+            OSError(errno.EIO, "I/O error"),
+        ],
+    )
+    async def test_generate_i2i_preserves_reference_host_faults(
+        self, handler, mock_context, tmp_path, monkeypatch, error
+    ):
+        monkeypatch.setenv("DYN_MM_LOCAL_PATH", str(tmp_path))
+        path = tmp_path / "reference.png"
+        Image.new("RGB", (8, 8)).save(path, format="PNG")
+        monkeypatch.setattr(Image, "open", Mock(side_effect=error))
+        expected = RuntimeError if error.errno == errno.ENOMEM else OSError
+
+        with pytest.raises(expected) as caught:
+            await anext(
+                handler.generate(
+                    {"prompt": "Edit this image", "input_reference": str(path)},
+                    mock_context,
+                )
+            )
+
+        if expected is RuntimeError:
+            assert caught.value.__cause__ is error
+        else:
+            assert caught.value is error
+        handler.generator.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_generate_i2i_preserves_engine_fault(
+        self, handler, mock_context, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("DYN_MM_LOCAL_PATH", str(tmp_path))
+        path = tmp_path / "reference.png"
+        Image.new("RGB", (8, 8)).save(path, format="PNG")
+        error = RuntimeError("Generation failed")
+        handler.generator.generate.side_effect = error
+
+        with pytest.raises(RuntimeError) as caught:
+            await anext(
+                handler.generate(
+                    {"prompt": "Edit this image", "input_reference": str(path)},
+                    mock_context,
+                )
+            )
+
+        assert caught.value is error
+        handler.generator.generate.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_generate_t2i_no_image_path(self, handler, mock_context):

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import errno
 import functools
 import logging
 import os
@@ -88,7 +89,12 @@ def _cv2_lacks_video_backend() -> bool:
         import cv2
     except ImportError:
         return False
-    except Exception:  # noqa: BLE001 - a broken import has no usable video backend
+    except Exception as exc:  # noqa: BLE001 - broken decoder installs
+        if isinstance(exc, MemoryError) or (
+            isinstance(exc, OSError)
+            and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+        ):
+            raise
         return True
     build_info = cv2.getBuildInformation()
     return not any(
@@ -240,6 +246,11 @@ class VideoLoader:
                     **self._extract_nvdec_args(media_io),
                 )
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
+                if isinstance(exc, MemoryError) or (
+                    isinstance(exc, OSError)
+                    and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+                ):
+                    raise
                 logger.warning(
                     "NVDEC decode failed for a %s clip (%s); using software decode",
                     codec,
@@ -256,6 +267,12 @@ class VideoLoader:
                 "vllm", "opencv-python-headless", "cv2", codec, cause=str(exc)
             ) from exc
         except (OSError, SystemError, ValueError) as exc:
+            if isinstance(exc, OSError) and exc.errno in (
+                errno.EMFILE,
+                errno.ENFILE,
+                errno.ENOMEM,
+            ):
+                raise
             if not _attributable_to_cv2(exc, media_io):
                 raise
             # A failed open is "this is not a video" even when a backend exists.
@@ -331,6 +348,11 @@ class VideoLoader:
             )
             raise
         except Exception as exc:
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             # Bound the URL like the branches above: a signed URL (GCS, S3,
             # Azure SAS) is a bearer credential, and its signature must reach
             # neither the log nor the client's error body.

@@ -397,6 +397,81 @@ async def test_prefill_propagates_backend_abort(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(
+    ("error", "with_image", "classified"),
+    [
+        pytest.param(
+            OSError("broken data stream when reading image file"),
+            True,
+            True,
+            id="raw-pillow-error",
+        ),
+        pytest.param(RuntimeError("CUDA error"), True, False, id="engine-fault"),
+        pytest.param(
+            OSError("broken data stream when reading image file"),
+            False,
+            False,
+            id="text-only-request",
+        ),
+    ],
+)
+async def test_prefill_classifies_engine_image_decode_errors(
+    monkeypatch, native, error, with_image, classified
+):
+    """An image SGLang cannot decode is a client error; other faults stay 5xx."""
+
+    async def failing_stream():
+        raise error
+        yield
+
+    handler = _kv_hit_prefill_handler(monkeypatch, [], cancelled=False)
+    generate_kwargs = {}
+
+    async def async_generate(**kwargs):
+        generate_kwargs.update(kwargs)
+        return failing_stream()
+
+    def native_stream(engine, native_request):
+        generate_kwargs["image_data"] = native_request.image_data
+        return failing_stream()
+
+    handler.engine.async_generate = async_generate
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.llm.prefill_handler.native_generate_stream",
+        native_stream,
+    )
+    image_url = "data:image/png;base64,iVBORw0KGgo="
+    inner_request = {"token_ids": [1, 2, 3], "routing": {}}
+    if native:
+        native_payload = {"image_data": [image_url]} if with_image else {}
+        inner_request["extra_args"] = {"sglang_tito": native_payload}
+    elif with_image:
+        inner_request["multi_modal_data"] = {"image_url": [{"Url": image_url}]}
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+    stream = handler.generate(
+        {"request": inner_request, "sampling_params": {}}, context
+    )
+
+    assert "disaggregated_params" in await anext(stream)
+    expected = InvalidArgument if classified else type(error)
+    with pytest.raises(expected) as caught:
+        await anext(stream)
+
+    assert bool(generate_kwargs["image_data"]) is with_image
+    if classified:
+        assert str(caught.value) == (
+            "Invalid or truncated image data: the image could not be decoded"
+        )
+        assert caught.value.__cause__ is error
+    else:
+        assert caught.value is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
 @pytest.mark.parametrize("native_metadata", [False, True])
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_prefill_bootstrap_abort_after_router_cancellation(

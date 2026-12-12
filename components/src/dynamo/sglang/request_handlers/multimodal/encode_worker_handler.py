@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import errno
 import importlib
 import json
 import logging
@@ -71,6 +72,9 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
 )
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers.llm.decode_handler import (
+    _raise_if_image_decode_error,
+)
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     IMAGE_URL_KEY,
     VIDEO_URL_KEY,
@@ -116,7 +120,12 @@ def _software_video_decoder_imports() -> bool:
         try:
             importlib.import_module(module)
             return True
-        except Exception:  # noqa: BLE001 - broken installs count as absent
+        except Exception as exc:  # noqa: BLE001 - broken installs count as absent
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             continue
     return False
 
@@ -163,7 +172,13 @@ def _install_load_video_passthrough() -> None:
         return
     try:
         from sglang.srt.utils.video_decoder import VideoDecoderWrapper
-    except (ImportError, OSError):
+    except (ImportError, OSError) as exc:
+        if isinstance(exc, OSError) and exc.errno in (
+            errno.EMFILE,
+            errno.ENFILE,
+            errno.ENOMEM,
+        ):
+            raise
         return
 
     def _wrap(module, orig):
@@ -183,7 +198,13 @@ def _install_load_video_passthrough() -> None:
     ):
         try:
             modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError):
+        except (ImportError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno in (
+                errno.EMFILE,
+                errno.ENFILE,
+                errno.ENOMEM,
+            ):
+                raise
             continue
 
     patched: list[str] = []
@@ -669,6 +690,11 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             # replaces.
             raise
         except Exception as exc:  # noqa: BLE001 - decoder fallback is intentional
+            if isinstance(exc, MemoryError) or (
+                isinstance(exc, OSError)
+                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            ):
+                raise
             # The decoder failed but the validated bytes are here, so hand
             # those over instead of making SGLang fetch again. This leg reaches
             # SGLang's software path like the non-hardware-codec leg above, so
@@ -891,7 +917,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
     async def _encode_media(
         self, media_inputs: list[Any], modality: Any
     ) -> tuple[Any, torch.Tensor, dict[str, Any]]:
-        return await mm_encode(self.encoder, media_inputs, modality)
+        try:
+            return await mm_encode(self.encoder, media_inputs, modality)
+        except Exception as e:
+            if modality == Modality.IMAGE:
+                # MMEncoder re-raises preprocessing errors without ``from``.
+                _raise_if_image_decode_error(e.__context__ or e, media_inputs)
+            raise
 
     def _extract_media_inputs(
         self, request: Dict[str, Any]

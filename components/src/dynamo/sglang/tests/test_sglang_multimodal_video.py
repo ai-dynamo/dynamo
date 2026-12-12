@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import builtins
+import errno
 import importlib
 import json
 import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -24,6 +26,7 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
     StopConditions,
 )
+from dynamo.sglang.request_handlers.multimodal import encode_worker_handler as ewh
 from dynamo.sglang.request_handlers.multimodal import worker_handler
 from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     _NVDEC_SHIM_FPS,
@@ -47,6 +50,52 @@ pytestmark = [
     pytest.mark.pre_merge,
     pytest.mark.skipif(Modality is None, reason="SGLang Modality is required"),
 ]
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "module_path",
+    [
+        "sglang.srt.utils.video_decoder",
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        "sglang.srt.disaggregation.encode_server",
+        "sglang.srt.multimodal.processors.base_processor",
+        "sglang.srt.utils",
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+def test_video_passthrough_install_preserves_import_resource_fault(
+    monkeypatch, module_path, error
+):
+    real_import = builtins.__import__
+    wrapper_module = SimpleNamespace(VideoDecoderWrapper=type("VideoWrapper", (), {}))
+
+    def import_wrapper(name, *args, **kwargs):
+        if name == "sglang.srt.utils.video_decoder":
+            if name == module_path:
+                raise error
+            return wrapper_module
+        return real_import(name, *args, **kwargs)
+
+    def import_module(name):
+        if name == module_path:
+            raise error
+        return SimpleNamespace(__name__=name)
+
+    monkeypatch.setattr(ewh, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    monkeypatch.setattr(builtins, "__import__", import_wrapper)
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    with pytest.raises(type(error)) as raised:
+        ewh._install_load_video_passthrough()
+    assert raised.value is error
 
 
 class _FakeContext:
@@ -148,6 +197,61 @@ async def test_encode_media_uses_sglang_0_5_19_pipeline():
     assert requests[0]["mm_items"] == ["https://example.com/image.png"]
     assert modality == Modality.IMAGE
     assert use_global_cache is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_error", "image", "classified"),
+    [
+        pytest.param(
+            lambda: OSError("broken data stream when reading image file"),
+            True,
+            True,
+            id="raw-pillow-error",
+        ),
+        pytest.param(lambda: RuntimeError("CUDA error"), True, False, id="fault"),
+        pytest.param(
+            lambda: OSError("broken data stream when reading image file"),
+            False,
+            False,
+            id="video",
+        ),
+    ],
+)
+async def test_encode_media_classifies_image_decode_errors(
+    make_error, image, classified
+):
+    """MMEncoder hides the Pillow error in ``__context__``; it is still a 400."""
+    error = make_error()
+
+    class _Encoder:
+        async def _prepare_encode_context(
+            self, requests, modality, *, use_global_cache
+        ):
+            try:
+                raise error
+            except Exception as e:
+                raise RuntimeError(f"Failed to process mm items: {e}")
+
+        async def _compute_embedding(self, context, *, keep_on_gpu):
+            raise AssertionError("encoding should fail before compute")
+
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    handler.encoder = _Encoder()
+    modality = Modality.IMAGE if image else Modality.VIDEO
+
+    with pytest.raises((InvalidArgument, RuntimeError)) as caught:
+        await handler._encode_media(["data:image/png;base64,iVBORw0KGgo="], modality)
+
+    if classified:
+        assert type(caught.value) is InvalidArgument
+        assert str(caught.value) == (
+            "Invalid or truncated image data: the image could not be decoded"
+        )
+        assert caught.value.__cause__ is error
+    else:
+        assert type(caught.value) is RuntimeError
+        assert caught.value.__context__ is error
 
 
 @pytest.mark.multimodal
@@ -970,6 +1074,72 @@ async def test_vp9_with_software_decoder_passes_bytes_through(monkeypatch):
     result = await handler._maybe_nvdec_decoder("https://example.com/clip.webm")
 
     assert result == b"vp9-bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("module", ["torchcodec", "decord"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+async def test_video_preflight_preserves_decoder_import_resource_fault(
+    monkeypatch, module, error
+):
+    url = "https://example.com/clip.webm"
+    monkeypatch.setattr(ewh, "validate_media_url", AsyncMock(return_value=url))
+    monkeypatch.setattr(ewh, "fetch_bytes", AsyncMock(return_value=b"vp9-bytes"))
+    monkeypatch.setattr(ewh, "probe_video_codec", lambda _content: "vp9")
+    monkeypatch.setattr(ewh, "should_use_nvdec", lambda _codec: False)
+    errors = [error] if module == "torchcodec" else [ImportError("absent"), error]
+    import_decoder = Mock(side_effect=errors)
+    monkeypatch.setattr(ewh.importlib, "import_module", import_decoder)
+
+    with pytest.raises(type(error)) as raised:
+        await _bare_handler()._maybe_nvdec_decoder(url)
+
+    assert raised.value is error
+    expected_modules = (
+        ["torchcodec"] if module == "torchcodec" else ["torchcodec", "decord"]
+    )
+    assert [args.args[0] for args in import_decoder.call_args_list] == expected_modules
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError("Cannot allocate memory"),
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        OSError(errno.EMFILE, "Too many open files"),
+        OSError(errno.ENFILE, "Too many open files in system"),
+    ],
+)
+async def test_nvdec_resource_fault_skips_software_fallback(monkeypatch, error):
+    url = "https://example.com/clip.mp4"
+    monkeypatch.setattr(ewh, "validate_media_url", AsyncMock(return_value=url))
+    monkeypatch.setattr(ewh, "fetch_bytes", AsyncMock(return_value=b"h264-bytes"))
+    monkeypatch.setattr(ewh, "probe_video_codec", lambda _content: "h264")
+    monkeypatch.setattr(ewh, "should_use_nvdec", lambda _codec: True)
+
+    def fail_decoder(_content):
+        raise error
+
+    monkeypatch.setattr(ewh, "NvdecVideoDecoder", fail_decoder)
+    software_available = Mock(return_value=False)
+    monkeypatch.setattr(ewh, "_software_video_decoder_imports", software_available)
+
+    with pytest.raises(type(error)) as caught:
+        await _bare_handler()._maybe_nvdec_decoder(url)
+
+    assert caught.value is error
+    software_available.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -42,6 +42,7 @@ from dynamo.common.multimodal.image_loader import (
     INKLING2_MODEL_TYPES,
     ImageLoader,
     inkling2_rgb,
+    is_image_decode_server_error,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri_head
 
@@ -161,6 +162,8 @@ try:
                 # another loader should retry the same rejected URL.
                 raise
             except (ValueError, FileNotFoundError, OSError) as exc:
+                if is_image_decode_server_error(exc):
+                    raise
                 # Fall back to parent for unsupported URL schemes or local
                 # file paths that ImageLoader doesn't handle.
                 logger.debug(
