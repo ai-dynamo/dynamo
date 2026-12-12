@@ -38,24 +38,41 @@ HTML report that works offline.
 **Open it:** [`leaderboards/60traces/index.html`](leaderboards/60traces/index.html)
 from a local checkout, in any browser. [More ways to open it](#open-the-leaderboard).
 
-![Overview tab: the leader and the mean rank of every planner, for aggregated and for disaggregated serving](docs/images/leaderboard/overview.png)
+![Overview tab under the Dynamo Hub header: the leader of each serving topology and, for every planner, its places on the 30 traces and its mean rank](docs/images/leaderboard/overview.png)
 
 The Overview tab:
 
-1. **Six tabs.** Each is a standalone page of the same report.
-2. **Validated results.** Only results that pass validation are scored: 360 of 360.
-3. **Leader** of each serving topology.
-4. **Mean rank** of every planner; lower is better.
-5. **Opens the full leaderboard** of that topology.
+1. **Back to the Dynamo Hub.** Every page opens with the hub's header. "All
+   dashboards" under it, and the Dashboards tab of the header, lead to the
+   dashboards of the [Dynamo Hub](https://ai-dynamo.org/#dashboards).
+2. **Six tabs.** Each is a standalone page of the same report.
+3. **Theme.** Light or dark; the browser keeps the choice.
+4. **How to read.** Opens the notes folded at the end of the page: the terms,
+   the ranking rules and the planner notes.
+5. **Leader** of each serving topology, with its mean rank. The tiles beside
+   them count the traces and the results. Only results that pass validation
+   are scored: 360 of 360.
+6. **Place on a trace.** One bar per planner: the number of traces on which it
+   placed first to sixth by goodput per GPU, the darkest part for first. A tie
+   counts at its average place, rounded half down. Hover a part for the counts.
+7. **Mean rank** of every planner; lower is better. It orders the rows.
+8. **Opens the full leaderboard** of that topology.
+9. **All numbers.** The table behind a chart, folded under it. Here: place,
+   mean rank, wins, mean good rate, completed runs and the number of traces at
+   each place.
 
 Below the two cards the Overview plots
-[goodput per GPU against goodput](#goodput-per-gpu-against-goodput) for each
-topology.
+[goodput per GPU against good rate](#goodput-per-gpu-against-good-rate) for
+each topology.
 
-The marks †, ‡, §, ¶ and ‖ by a planner's name point to its footnote below the
-tables of a page: what the planner is, as in the table below. †, ‡, ¶ and ‖
-also say that the settings of Dynamo-planner, Dynamo-MPC, KEDA and Reactive
-were selected per trace, on that trace (in-sample); see
+The content of a page is a centered column, at most 1,240 px wide. A narrower
+window stacks what stands side by side, and a heatmap wider than its card
+scrolls inside it.
+
+The marks †, ‡, §, ¶ and ‖ by a planner's name point to its note in the
+Planners block of a page: what the planner is, as in the table below. †, ‡, ¶
+and ‖ also say that the settings of Dynamo-planner, Dynamo-MPC, KEDA and
+Reactive were selected per trace, on that trace (in-sample); see
 [Current standings](#current-standings).
 
 | Planner | What it is |
@@ -78,10 +95,10 @@ result import, analysis and the page builder.
 
 | Tab | Question it answers | What you can do there |
 | --- | --- | --- |
-| Overview (above) | Who leads each serving topology? | Compare mean ranks; see [goodput per GPU against goodput](#goodput-per-gpu-against-goodput) for both topologies; read the scoring rules |
-| [Aggregated, Disaggregated](#aggregated-and-disaggregated) | How do the planners rank on one topology, and on each trace? | Switch between all, throughput and latency traces; see [goodput per GPU against goodput](#goodput-per-gpu-against-goodput) for the view or for one trace; search traces; open any trace's details |
-| [Latency & SLO](#latency--slo) | Did a planner serve within the latency objectives? | Scan 360 color-flagged cells; open the diagnosis of a failed result |
-| [Datasets](#datasets) | What is each trace, and what serves it? | See every trace's load over time, target SLA, engine configuration and GPU limits; filter by topology, regime or name; read the GPU policy |
+| Overview (above) | Who leads each serving topology? | Compare mean ranks and the places behind them; see [goodput per GPU against good rate](#goodput-per-gpu-against-good-rate) for both topologies; read the scoring rules under "How to read" |
+| [Aggregated, Disaggregated](#aggregated-and-disaggregated) | How do the planners rank on one topology, and on each trace? | Switch between all, throughput and latency traces; see [goodput per GPU against good rate](#goodput-per-gpu-against-good-rate) for the view or for one trace; compare the planners on every trace in a heatmap; search traces; open any trace's details |
+| [Latency & SLO](#latency--slo) | Did a planner serve within the latency objectives? | Scan 360 color-flagged cells, by the worst of three signals or by one of them; open the diagnosis of a red result |
+| [Datasets](#datasets) | What is each trace, and what serves it? | See every trace's load over time, SLO, engine configuration and GPU limits; filter by topology, regime or name; read the GPU policy |
 | [Traces](#traces) | What happened on one trace, and when? | Read every metric of the six planners; zoom into their queue, latency, workers and GPUs over time |
 
 ### The ranking rules
@@ -94,9 +111,8 @@ result import, analysis and the page builder.
 - **Mean rank** over the traces of a topology orders the leaderboard. Lower is
   better and every trace has equal weight. Only traces that all six planners
   completed count; today that is all 30 per topology.
-- **Good rate**, shown as **SLO success**, is the share of attempted requests
-  that met both objectives. It is reported next to the rank and is not part of
-  it.
+- **Good rate** is the share of attempted requests that met both objectives.
+  It is reported next to the rank and is not part of it.
 - **Same GPU ceiling for everyone.** Each trace allows the original Static GPU
   allocation plus 3 × the largest per-worker GPU cost. Every planner starts
   with the original fleet and Static keeps it. Active, starting and draining
@@ -123,49 +139,66 @@ limits.
 ### Reading each tab
 
 The figures below follow one trace, `A-HT-S03`, through the tabs. The two
-figures of the Latency & SLO tab show `D-HT-S03`, a trace of the same dataset
-on disaggregated serving.
+figures of the Latency & SLO tab show disaggregated serving and `D-HT-S03`,
+the trace of the same dataset there. All figures show the light theme in a
+window 1,280 px wide.
 
 #### Aggregated and Disaggregated
 
 One tab per serving topology, with the same layout. Aggregated workers do both
 prefill and decode; disaggregated serving has a prefill pool and a decode pool.
 
-![Aggregated tab: the regime switch, the counts of the view and the core leaderboard](docs/images/leaderboard/topology-ranking.png)
+![Aggregated tab: the regime switch, the tiles of the view and the leaderboard, a bar per planner of its places on the 30 traces](docs/images/leaderboard/topology-ranking.png)
 
 1. **Regime switch.** All 30 traces, the 15 throughput-focused ones or the 15
-   latency-focused ones. Everything below follows it.
-2. **Shared cases.** The traces every planner completed. Only these are ranked.
-3. **Mean rank** orders the table. The marker shows it between 1 (best) and 6.
-4. **Wins.** Traces on which the planner had the best score; a tie splits the win.
-5. **SLO success.** Mean good rate on the same traces. Read it with the rank:
-   here Dynamo-Agent meets the objectives more often than Reactive and is
-   fifth, a place below it, as it uses more GPU hours.
+   latency-focused ones. The tiles, the leaderboard and the two charts below
+   it follow the switch.
+2. **Traces compared.** The traces every planner completed. Only these are ranked.
+3. **Place on a trace.** The bars of the Overview: the traces on which the
+   planner placed first to sixth.
+4. **Mean rank** orders the rows.
+5. **Wins.** Traces on which the planner had the best score; a tie splits the win.
+6. **Mean good rate** on the same traces. Read it with the rank: here
+   Dynamo-Agent meets the objectives more often than Reactive and is fifth, a
+   place below it, as it uses more GPU hours.
+7. **All numbers.** The leaderboard as a table.
 
-Below the core leaderboard the tab plots
-[goodput per GPU against goodput](#goodput-per-gpu-against-goodput). The table
-of every trace follows it.
+Below the leaderboard the tab plots
+[goodput per GPU against good rate](#goodput-per-gpu-against-good-rate). A
+heatmap of every planner on every trace follows it.
 
-![Aggregated tab: goodput per GPU of every planner on every trace](docs/images/leaderboard/topology-cases.png)
+![Aggregated tab: a heatmap of the goodput per GPU of every planner on every trace, as a percentage of the best planner on the trace](docs/images/leaderboard/topology-cases.png)
 
 1. **Search** by trace ID or dataset, or show only traces with pending or failed runs.
-2. **Fleet of the trace.** The starting fleet, the GPU ceiling and the worker bounds.
-3. **Trace ID.** Opens the trace's details: objectives, each planner's score,
-   goodput, SLO success, GPU hours and P99 TTFT, Dynamo-Agent's model
+2. **Color.** Goodput per GPU as a percentage of the best planner on the
+   trace, in six steps. The best planner is the darkest and reads 100.
+3. **Trace.** One column per trace, grouped by regime and initial deployment.
+   Hover its ID for the requests, the length, the objectives, the starting
+   fleet, the GPU ceiling and the worker bounds. A click opens the trace's
+   details: the same facts, each planner's score, goodput, good rate, mean
+   TTFT and ITL, P99 TTFT, GPU hours and SLO status, Dynamo-Agent's model
    decisions and decision latency, the simulation's wall time and memory, the
    fingerprints of the source results, and a link to the trace in the Traces tab.
-4. **Score.** Goodput per GPU; the best of the row is highlighted. Hover a cell
-   for that run's SLO success.
+4. **Planner.** One row per planner, in the order of the leaderboard. Hover a
+   cell for that run's goodput per GPU, rank, good rate and GPU hours. A click
+   opens the trace's details with the planner's row marked.
+5. **All numbers.** Goodput per GPU of every run, in requests per second per
+   GPU; the best of a trace is highlighted.
 
-#### Goodput per GPU against goodput
+The tab ends with the planner notes, the GPU policy and the folded reading
+notes. The GPU policy is a chart: one bar per group of fleets, from Static's
+GPUs to the ceiling.
+
+#### Goodput per GPU against good rate
 
 The rank compares goodput per GPU only, and a planner can raise that score by
 serving fewer requests within the objectives. This chart sets one against the
-other. It is on the Aggregated and Disaggregated tabs, below the core
+other. It is on the Aggregated and Disaggregated tabs, below the
 leaderboard, and follows the regime switch. The Overview has it for each
-topology over all 30 traces, without the trace selector.
+topology over all 30 traces, with the means alone and without the trace
+selector.
 
-![Aggregated tab: goodput per GPU against goodput of the six planners on 30 traces, with the Pareto front of their means and the means in a table](docs/images/leaderboard/pareto.png)
+![Aggregated tab: goodput per GPU against good rate of the six planners on 30 traces, with the Pareto front of their means and the means in a table](docs/images/leaderboard/pareto.png)
 
 1. **Trace selector.** All traces of the view, or one of them.
 2. **Planners.** One color per planner, as in the Traces tab. A button takes
@@ -173,21 +206,24 @@ topology over all 30 traces, without the trace selector.
 3. **Vertical axis.** Goodput per GPU as a percentage of the best planner on
    the same trace: the planner that is first on a trace is at 100% on it.
 4. **Horizontal axis.** Goodput as the share of the trace's requests that were
-   served within both objectives, which is the good rate.
+   served within both objectives, which is the good rate. Both axes end at
+   100% and start under the lowest value shown.
 5. **Planner mean.** A small dot is one planner on one trace. A large, named
    dot is a planner's mean over the traces shown. Up and right is better. Of two
    means closer than a dot, the one on top is drawn smaller.
-6. **Pareto front.** The line runs through the ringed means: no other planner
-   shown is at least as good on both axes and better on one. A mean below and
-   to the left of the line is matched or beaten on both axes by one on it.
-7. **Table.** The means in numbers, and whether each is on the front. It is
-   beside the chart in a wide window and below it in a narrow one.
+6. **Pareto front.** The ringed means: no other planner shown is at least as
+   good on both axes and better on one. A line joins them; a front of one
+   planner is its ring alone. Every other mean is matched or beaten on both
+   axes by a ringed one.
+7. **Table.** The means in numbers, each with a bar, and whether each is on
+   the front. It is beside the chart in a wide window and below it in a narrow
+   one.
 
 With one trace selected, the large dots are the planners on that trace, the
 front is taken over them, and the table adds goodput in requests per second and
 goodput per GPU. Hover a dot for its planner, its trace and its values. The
 means cover the traces that all six planners completed, as the ranks do, so a
-planner's mean on the horizontal axis is its SLO success in the core
+planner's mean on the horizontal axis is its mean good rate in the
 leaderboard.
 
 On aggregated serving two means are on the front: Dynamo-MPC's with 67.5% of
@@ -200,20 +236,29 @@ GPU, and Dynamo-Agent's with 77.3% at 84.6%.
 
 A planner can score well and still miss its objectives. This tab shows, for all
 360 results, how many requests met the objectives and how far the mean latency
-is from them. It opens with the counts per color, the objectives and the color
-rules, followed by one matrix per topology. The figure shows three rows of
-the disaggregated matrix.
+is from them. It opens with the counts per color and the objectives, followed
+by the filters, the color key and one heatmap per topology. The figure shows
+the tab down to the heatmap of disaggregated serving.
 
-![Latency & SLO tab, disaggregated serving: one cell per planner and trace with good rate, mean TTFT and mean ITL, for KEDA, Reactive and Static on four traces](docs/images/leaderboard/latency.png)
+![Latency & SLO tab: the results by color for each topology, the SLO limits, the choice of what colors the cells, and the heatmap of disaggregated serving with one cell per planner and trace](docs/images/leaderboard/latency.png)
 
-1. **Column: one trace**, with its fleet, ceiling and objectives. The trace ID
-   opens the trace's details.
-2. **Flag.** The worst of the three checks in the cell, by the rules below.
-3. **Cell.** Good rate, mean TTFT and mean ITL. The badge is the mean divided by
-   the objective: `24.68×` is a mean TTFT of 49,350.4 ms against an objective
-   of 2,000 ms.
-4. **Diagnose.** Every red cell explains itself from the saved queue and fleet
-   history of that run.
+1. **Results at a glance.** One bar per topology: its results by flag.
+2. **SLO limits.** The TTFT and ITL objectives of each regime and group of traces.
+3. **Color by.** The flag of a result ("Alert"), or one of its three checks:
+   good rate, mean TTFT or mean ITL against the objective, with the value in
+   the cell. Beside it are the regime switch and a search by trace ID or
+   dataset.
+4. **Color key** of the view. The flag is the worst of the three checks, by
+   the rules below; colored by flag, a red cell carries a "!".
+5. **Planner.** One row per planner; a cell is that planner on one trace.
+   Hover a cell for good rate, mean TTFT and mean ITL. A click opens the
+   trace's details, as does the trace ID above its column.
+6. **Diagnose.** A red result with a saved diagnosis has a folded corner and
+   is named under its chart. Its cell or its name opens the diagnosis: the
+   result explained from the saved queue and fleet history of that run.
+7. **All numbers.** The table of the heatmap: good rate, mean TTFT and mean
+   ITL of every result. The badge is the mean divided by the objective:
+   `24.68×` is a mean TTFT of 49,350.4 ms against an objective of 2,000 ms.
 
 | Flag | Rule |
 | --- | --- |
@@ -225,29 +270,34 @@ the disaggregated matrix.
 
 <img src="docs/images/leaderboard/diagnosis.png" width="620" alt="Diagnosis of Static on D-HT-S03: good rate, queue peaks and the fleet it kept">
 
+The button at the end of a diagnosis opens the trace's details.
+
 #### Datasets
 
 What every planner is given. The 60 traces are grouped by their 11 datasets,
-with one card per trace: its load over time, its target SLA, the engines that
-serve it and the GPUs a planner may use. The tab opens with a guide to the
-trace IDs, the load chart and the GPU policy, and states once what all 60
-traces share: the model, the router, the system, the backend, the engine
-arguments and the runtime settings.
+with one card per trace: its load over time, its SLO and, folded under
+"Engine and GPUs", the engines that serve it and the GPUs a planner may use.
+The tab opens with a line that spells out a trace ID. After the datasets it
+states once what all 60 traces share: the model, the router, the system, the
+backend, the engine arguments and the runtime settings. "How to read a trace"
+at the end of the page explains the trace IDs, the load chart and the GPU
+policy.
 
-![Datasets tab: the filters and two traces of Azure 2024 Conversation, each with its load over time, target SLA, engine and GPUs](docs/images/leaderboard/datasets.png)
+![Datasets tab: the filters and two traces of Azure 2024 Conversation, each with its load over time, SLO, engine and GPUs](docs/images/leaderboard/datasets.png)
 
 1. **Filters.** Topology, regime, and a search by trace ID or dataset; here
-   `S03` leaves four traces of one dataset. The line below counts the traces
+   `HT-S03` leaves two traces of one dataset. The line below counts the traces
    and datasets shown.
 2. **Trace.** The trace ID opens the trace in the Traces tab. The badges name
    its topology, regime and initial deployment.
 3. **Load over time.** Arriving requests per second, the series of the first
    chart in the Traces tab, with a dot at the peak. Below it: requests, length,
    mean rate and peak rate.
-4. **Target SLA.** The TTFT and request-mean ITL objectives of the trace.
+4. **SLO.** The TTFT and request-mean ITL objectives of the trace.
 5. **Engine.** For each worker pool, the settings that differ between traces
    or pools: GPUs per worker, TP, Attention DP and MoE TP / EP. A disaggregated
-   trace has one line for prefill and one for decode.
+   trace has one line for prefill and one for decode. The figure shows
+   "Engine and GPUs" unfolded.
 6. **GPUs.** Static's fleet, the ceiling worked out from it (`40 = 16 + 3 × 8`),
    the minimum, and the worker bounds of each pool.
 
@@ -263,16 +313,24 @@ One trace at a time: every metric of the six planners, then their behavior
 while the trace replayed. A trace's details in the other tabs link here, and the
 address names the trace (`traces.html#A-HT-S03`), so a view can be shared.
 
-![Traces tab: the trace picker, the trace's facts and its leaderboard with every metric](docs/images/leaderboard/trace-table.png)
+![Traces tab: the trace picker, the trace's facts and its leaderboard as bars, with the table of every metric unfolded](docs/images/leaderboard/trace-table.png)
 
 1. **Trace picker.** The 60 traces by topology and regime; the arrows step through them.
-2. **Trace facts.** Dataset, regime, length, requests, objectives, fleet and ceiling.
-3. **Goodput per GPU** ranks the planners on this trace.
-4. **Latency.** Mean, P95 and P99 TTFT, mean ITL and P95 end-to-end latency. The
-   badges are multiples of the objective.
-5. **Scaling activity.** Scale events are changes of a pool's worker count;
-   oscillations are reversals, a pool scaled one way and then back.
-6. **SLO status.** The flag of the Latency & SLO tab.
+2. **Trace facts.** Serving, length, requests, objectives and GPU allowance.
+   Hover the allowance for the fleet and the worker bounds.
+3. **Goodput per GPU** ranks the planners on this trace. Its bar is the share
+   of the best planner.
+4. **Good rate** of the trace's requests. A value next to a limit of the SLO
+   flag is written with enough digits to tell it from the limit: the 49.97%
+   of the figure is 50.0% at one decimal.
+5. **Average GPUs** against the GPU ceiling, with a line at Static's GPUs.
+6. **Latency.** Mean TTFT and mean ITL as multiples of the objective, with a
+   line at the objective.
+7. **All numbers**, unfolded in the figure, adds goodput, GPU hours, P95 and
+   P99 TTFT, P95 end-to-end latency, scaling activity and SLO status. The
+   badges are multiples of the objective. Scale events are changes of a pool's
+   worker count; oscillations are reversals, a pool scaled one way and then
+   back. The SLO status is the flag of the Latency & SLO tab.
 
 On this trace Dynamo-MPC serves 80.1% of the requests within the objectives
 with 21.0 GPUs on average and is first. KEDA serves 77.4% with 20.6 GPUs and
@@ -282,7 +340,8 @@ with 23.5 GPUs and is fourth. Dynamo-planner keeps the starting fleet of
 
 ![Traces tab: arrivals, queue, latency, cache use, workers and GPUs of every planner over the time of the trace](docs/images/leaderboard/trace-behavior.png)
 
-1. **One line per planner.** The checkboxes hide and show planners.
+1. **One line per planner.** The checkboxes hide and show planners. Pointing
+   at a planner here or in the leaderboard brings its lines out.
 2. **Zoom and move.** Scroll over a chart to zoom around the pointer. Drag to
    pick a period, or choose "Drag to move" to slide along the trace; Shift swaps
    the two. The buttons and the arrow, `+`, `-` and `0` keys do the same, and a
@@ -379,7 +438,9 @@ The same data without a browser:
 ### Open the leaderboard
 
 Open `leaderboards/60traces/index.html` from a local checkout in a browser. The
-six pages need no server, no network and no benchmark run.
+six pages need no server, no network and no benchmark run. Only the links at
+the top of a page leave the report: to the Dynamo Hub, the docs, GitHub and
+Slack.
 
 GitHub's file viewer shows HTML as source and does not run it. Without a
 checkout, open a page on GitHub, select **Download raw file** and open the
@@ -422,19 +483,23 @@ CHROME_ENDPOINT=http://127.0.0.1:9222 node leaderboards/60traces/capture_figures
 ```
 
 Start Chrome for it with the flags given in the last section of the
-[report details](leaderboards/60traces/README.md#inputs-and-validation):
-software GL, and no `--disable-gpu`.
+[report details](leaderboards/60traces/README.md#tests-and-browser-check):
+software GL, and no `--disable-gpu`. The script prints the red result that
+the two figures of the Latency & SLO tab show.
 
 Then update the sentences of this page that state results:
 
-- under [Aggregated and Disaggregated](#aggregated-and-disaggregated), item 5
+- under [Autoscaling Gym](#autoscaling-gym), item 5 of the Overview figure
+  (the validated results);
+- under [Aggregated and Disaggregated](#aggregated-and-disaggregated), item 6
   of the first figure (the two planners it compares, their places and GPU
   hours);
 - the last paragraph of
-  [Goodput per GPU against goodput](#goodput-per-gpu-against-goodput): the
+  [Goodput per GPU against good rate](#goodput-per-gpu-against-good-rate): the
   planners on each front and their percentages;
-- under [Latency & SLO](#latency--slo), the rows and traces the figure shows,
-  item 3 of the figure (the `24.68×` example) and the alternative text of the
+- under [Reading each tab](#reading-each-tab) and
+  [Latency & SLO](#latency--slo), the result the two figures show, item 7 of
+  the first figure (the `24.68×` example) and the alternative text of the
   diagnosis figure;
 - under [Traces](#traces), the paragraph after the first figure (the good
   rates, GPUs and places on `A-HT-S03`) and the last two sentences of the

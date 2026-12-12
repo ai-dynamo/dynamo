@@ -23,9 +23,14 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import (
+    MEDIA_SIGNATURE_BYTES,
+    SOUNDFILE_ERRORS,
+    SOUNDFILE_HOST_ERROR_CODES,
     MissingMediaDecoderError,
     audio_decoder_missing,
+    raise_if_not_media,
 )
+from dynamo.common.multimodal.media_source import decode_data_uri_head
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -147,12 +152,26 @@ class AudioLoader:
                 policy=self._url_policy,
                 max_bytes=max_media_bytes(),
             )
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            try:
+                return await asyncio.to_thread(media_io.load_bytes, content)
+            except ImportError as exc:
+                # No decoder: a client error only if the bytes are not media;
+                # load_audio turns other ImportErrors into MissingMediaDecoderError.
+                raise_if_not_media(exc, content)
+                raise
 
         connector = self._get_vllm_media_connector()
-        return await connector.load_from_url_async(
-            normalized_url, media_io, fetch_timeout=self._http_timeout
-        )
+        try:
+            return await connector.load_from_url_async(
+                normalized_url, media_io, fetch_timeout=self._http_timeout
+            )
+        except ImportError as exc:
+            # Local files are operator-controlled and keep the server error.
+            if normalized_url[:5].lower() == "data:":
+                raise_if_not_media(
+                    exc, decode_data_uri_head(normalized_url, MEDIA_SIGNATURE_BYTES)
+                )
+            raise
 
     @_nvtx.annotate("mm:audio:load_audio", color="cyan")
     async def load_audio(self, audio_url: str) -> tuple[np.ndarray, float]:
@@ -206,9 +225,16 @@ class AudioLoader:
             raise audio_decoder_missing("vllm", cause=str(exc)) from exc
         except Exception as exc:
             # Host resource exhaustion is a server fault, not invalid audio.
-            if isinstance(exc, MemoryError) or (
-                isinstance(exc, OSError)
-                and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+            if (
+                (
+                    isinstance(exc, SOUNDFILE_ERRORS)
+                    and exc.code in SOUNDFILE_HOST_ERROR_CODES
+                )
+                or isinstance(exc, MemoryError)
+                or (
+                    isinstance(exc, OSError)
+                    and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+                )
             ):
                 raise
             # Bound the URL like the branches above: a signed URL (GCS, S3,

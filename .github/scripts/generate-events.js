@@ -22,11 +22,13 @@
 const ical = require('node-ical');
 const fs = require('fs');
 const path = require('path');
+const { expandEvents } = require('./events/expand-events');
 
 const ICS_URL = 'https://calendar.google.com/calendar/ical/c_c2448d2efb09eac2ddee1f34524124135bd3f4554868769059105e18e1b97e8f%40group.calendar.google.com/public/full.ics';
 
 const ALLOWED_ONLINE_HOSTS = ['meet.google.com', 'zoom.us', 'teams.microsoft.com', 'webex.com'];
 
+const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_UPCOMING = 8;
 const MAX_PAST = 6;
 
@@ -132,8 +134,13 @@ async function main() {
   );
   const generatedOn = `${parts.year}-${parts.month}-${parts.day}`;
 
-  const all = Object.values(events)
-    .filter((e) => e.type === 'VEVENT' && e.start && e.summary && String(e.status || '').toUpperCase() !== 'CANCELLED')
+  // Expand recurring series into dated instances. The window only has to cover
+  // the MAX_PAST / MAX_UPCOMING events kept below, with room for slow series.
+  const all = expandEvents(events, {
+    from: new Date(now.getTime() - 180 * DAY_MS),
+    to: new Date(now.getTime() + 365 * DAY_MS),
+  })
+    .filter((e) => String(e.status || '').toUpperCase() !== 'CANCELLED')
     .sort((a, b) => a.start - b.start);
 
   const upcoming = all

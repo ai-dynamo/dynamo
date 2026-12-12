@@ -75,6 +75,7 @@ pub(super) async fn start_zmq_listener(
     mm_request_cache_scope: bool,
     idempotent_stores: bool,
     recurrent_groups: Option<Vec<u32>>,
+    hash_lookahead_tokens: Option<u32>,
     recovery: Option<ZmqRecoveryConfig>,
 ) {
     tracing::debug!(
@@ -89,7 +90,8 @@ pub(super) async fn start_zmq_listener(
         .with_engine_owned_mm_identity(engine_owned_mm_identity)
         .with_mm_request_cache_scope(mm_request_cache_scope)
         .with_idempotent_stores(idempotent_stores)
-        .with_recurrent_groups(recurrent_groups);
+        .with_recurrent_groups(recurrent_groups)
+        .with_hash_lookahead_tokens(hash_lookahead_tokens);
     if let Some(recovery) = recovery {
         let ingest = super::zmq_recovery::RecoveryIngest::new(
             &mut normalizer,

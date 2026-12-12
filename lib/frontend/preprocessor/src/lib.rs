@@ -20,6 +20,7 @@ pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
+pub mod responses_truncation;
 #[cfg(all(test, feature = "mm-routing"))]
 mod sglang_mm_prefix_tests;
 mod speculative_prefill;
@@ -50,7 +51,7 @@ use either::Either;
 use futures::Stream;
 use futures::stream::{self, StreamExt};
 use std::borrow::Cow;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::metrics::frontend_perf::{
@@ -2409,11 +2410,36 @@ impl<R: NvExtProvider> NvExtProvider for NormalizedArgsRequest<'_, R> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 struct PreprocessRequestOptions {
     preserve_omitted_max_tokens: bool,
     /// Request key for the `preprocess.*` NVTX ranges, from [`dynamo_runtime::nvtx::request_key`].
     nvtx_key: Option<u64>,
+    timings: PreprocessTimings,
+}
+
+/// Observe completed phases once per request, including work from rejected renders.
+#[derive(Debug, Default)]
+struct PreprocessTimings {
+    template: Option<Duration>,
+    tokenize: Option<Duration>,
+    preprocess: Option<Duration>,
+}
+
+impl Drop for PreprocessTimings {
+    fn drop(&mut self) {
+        if let Some(elapsed) = self.template {
+            TEMPLATE_SECONDS.observe(elapsed.as_secs_f64());
+        }
+        if let Some(elapsed) = self.tokenize {
+            TOKENIZE_SECONDS.observe(elapsed.as_secs_f64());
+        }
+        if let Some(elapsed) = self.preprocess {
+            STAGE_DURATION_SECONDS
+                .with_label_values(&[STAGE_PREPROCESS])
+                .observe(elapsed.as_secs_f64());
+        }
+    }
 }
 
 struct ResponseGrammarContext {
@@ -2625,7 +2651,7 @@ impl OpenAIPreprocessor {
     fn omitted_max_tokens_default(
         prompt_len: usize,
         token_limit: Option<u32>,
-        options: PreprocessRequestOptions,
+        options: &PreprocessRequestOptions,
     ) -> Option<u32> {
         if options.preserve_omitted_max_tokens {
             return None;
@@ -3979,17 +4005,19 @@ impl OpenAIPreprocessor {
         HashMap<String, String>,
         PromptReasoningPrefill,
     )> {
-        let (request, annotations, prompt_injected_reasoning, _image_tokens) = self
+        let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
+        let (preprocessed, annotations, prompt_injected_reasoning, _image_tokens) = self
             .preprocess_request_with_options(
                 request,
                 tracker,
-                PreprocessRequestOptions::default(),
+                &mut PreprocessRequestOptions::default(),
                 None,
                 None,
                 None,
             )
             .await?;
-        Ok((request, annotations, prompt_injected_reasoning))
+        Self::capture_prompt_token_ids(request, tracker, &preprocessed.token_ids);
+        Ok((preprocessed, annotations, prompt_injected_reasoning))
     }
 
     async fn preprocess_request_with_options<
@@ -4005,7 +4033,7 @@ impl OpenAIPreprocessor {
         &self,
         request: &R,
         tracker: Option<&RequestTracker>,
-        options: PreprocessRequestOptions,
+        options: &mut PreprocessRequestOptions,
         lora_name: Option<String>,
         tool_result_indices: Option<&ToolResultIndices>,
         runtime_lora: Option<&RuntimeLoraSelection>,
@@ -4015,7 +4043,6 @@ impl OpenAIPreprocessor {
         PromptReasoningPrefill,
         Option<usize>,
     )> {
-        let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
         let preprocess_start = Instant::now();
         let mut builder = self.builder_with_lora(request, lora_name, runtime_lora)?;
 
@@ -4032,7 +4059,7 @@ impl OpenAIPreprocessor {
             })
             .with_context(|| "Failed to apply prompt template")?
         };
-        TEMPLATE_SECONDS.observe(template_start.elapsed().as_secs_f64());
+        *options.timings.template.get_or_insert_default() += template_start.elapsed();
 
         let tokenize_start = Instant::now();
         let (token_ids, annotations) = {
@@ -4041,7 +4068,7 @@ impl OpenAIPreprocessor {
                 .await
                 .with_context(|| "Failed to gather tokens")?
         };
-        TOKENIZE_SECONDS.observe(tokenize_start.elapsed().as_secs_f64());
+        *options.timings.tokenize.get_or_insert_default() += tokenize_start.elapsed();
 
         let (_mm_routing_entries, image_tokens) = self
             .gather_multi_modal_data_with_image_tokens(
@@ -4058,9 +4085,7 @@ impl OpenAIPreprocessor {
         // moves once.
         builder.token_ids(token_ids);
 
-        STAGE_DURATION_SECONDS
-            .with_label_values(&[STAGE_PREPROCESS])
-            .observe(preprocess_start.elapsed().as_secs_f64());
+        *options.timings.preprocess.get_or_insert_default() += preprocess_start.elapsed();
 
         if let Some(nvext) = request.nvext()
             && let Some(router_params) = &nvext.router
@@ -6016,8 +6041,6 @@ impl OpenAIPreprocessor {
                 }
             }
         }
-
-        Self::capture_prompt_token_ids(request, tracker, &tokens_out);
 
         Ok((tokens_out, annotations))
     }
@@ -9371,26 +9394,97 @@ impl
         let scope = RequestScope::from_context(&context);
         let tracker = Some(response_generator.tracker());
         scope.apply_upstream_elapsed(tracker.as_deref());
-        let preprocess_options = PreprocessRequestOptions {
+        let preprocess_stage = StageGuard::new(STAGE_PREPROCESS, "");
+        let mut preprocess_options = PreprocessRequestOptions {
             preserve_omitted_max_tokens: context
                 .get::<bool>(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY)
                 .ok()
                 .is_some_and(|flag| *flag),
             nvtx_key: dynamo_runtime::nvtx::request_key(context.id()),
+            ..Default::default()
         };
 
-        // convert the chat completion request to a common completion request
-        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = self
-            .preprocess_request_with_options(
-                &request,
-                tracker.as_deref(),
-                preprocess_options,
-                scope.lora_name(),
-                Some(&tool_result_indices),
-                runtime_lora.as_deref(),
-            )
-            .instrument(preprocessing.clone())
-            .await?;
+        let auto_truncate = context
+            .get_optional::<bool>(responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|enabled| *enabled)
+            && !tool_result_indices.has_rewritten_tool_results();
+        let auto_budget = self
+            .envelope
+            .token_budget
+            .filter(|budget| auto_truncate && budget.reject_prompt_overflow);
+        let requested_output = request.inner.max_completion_tokens;
+        let can_retry = auto_budget
+            .is_some_and(|budget| budget.combined_limit > requested_output.unwrap_or(1).max(1));
+        // Responses auto truncation reserves the explicit output allowance even
+        // when the engine normally owns combined overflow.
+        let output_reservation = auto_budget
+            .filter(|budget| requested_output.is_some() && !budget.reject_total_overflow)
+            .map(|budget| TokenBudget {
+                reject_total_overflow: true,
+                ..budget
+            });
+        let check_cancelled = || {
+            if context.controller().is_killed() {
+                Err(DynamoError::builder()
+                    .error_type(ErrorType::Cancelled)
+                    .message("Request cancelled during preprocessing")
+                    .build())
+            } else {
+                Ok(())
+            }
+        };
+        let mut older_turns = None;
+        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
+            check_cancelled()?;
+            let result = self
+                .preprocess_request_with_options(
+                    &request,
+                    tracker.as_deref(),
+                    &mut preprocess_options,
+                    scope.lora_name(),
+                    Some(&tool_result_indices),
+                    runtime_lora.as_deref(),
+                )
+                .instrument(preprocessing.clone())
+                .await;
+            check_cancelled()?;
+            let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
+            let result = result.and_then(|render| {
+                if let Some(budget) = output_reservation.as_ref()
+                    && let Err(error) =
+                        Self::validate_preprocessed_token_budget(&render.0, Some(budget))
+                    && older_turns.get_or_insert_with(cutoffs).is_some()
+                {
+                    return Err(error);
+                }
+                Ok(render)
+            });
+            match result {
+                Err(error)
+                    if can_retry
+                        && error.chain().any(|source| {
+                            source.downcast_ref::<DynamoError>().is_some_and(|error| {
+                                matches!(
+                                    error.public_details(),
+                                    Some(PublicDetails::ContextLength { .. })
+                                )
+                            })
+                        }) =>
+                {
+                    let remaining = older_turns.get_or_insert_with(cutoffs);
+                    let Some(range) = remaining.as_mut().and_then(Iterator::next) else {
+                        return Err(error);
+                    };
+                    request.inner.messages.drain(range);
+                }
+                result => break result?,
+            }
+        };
+        Self::capture_prompt_token_ids(&request, tracker.as_deref(), &common_request.token_ids);
+        drop(preprocess_options);
+        drop(preprocess_stage);
         if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
         }
@@ -9468,9 +9562,6 @@ impl
             response_generator.update_isl(isl);
         }
 
-        // repack the common completion request
-        let common_request = context.map(|_| common_request);
-
         // create a stream of annotations this will be prepend to the response stream
         let annotations: Vec<Annotated<NvCreateChatCompletionStreamResponse>> = annotations
             .into_iter()
@@ -9480,6 +9571,8 @@ impl
         drop(preprocessing);
 
         // forward the common completion request to the next operator
+        check_cancelled()?;
+        let common_request = context.map(|_| common_request);
         let response_stream = next.generate(common_request).await?;
         // Extract context once
         let context = response_stream.context();
@@ -9635,6 +9728,7 @@ impl
             let (token_ids, ann) = self
                 .gather_tokens(&request, None, tracker.as_deref())
                 .await?;
+            Self::capture_prompt_token_ids(&request, tracker.as_deref(), &token_ids);
             builder.token_ids(token_ids);
             ann
         };
@@ -9856,7 +9950,7 @@ mod token_data_tests {
     }
 
     /// [`tinyllama_card`] with the given `tokenizer.json` and chat template.
-    fn tinyllama_card_with_template(
+    pub(super) fn tinyllama_card_with_template(
         tokenizer: &str,
         template: &str,
     ) -> (ModelDeploymentCard, tempfile::TempDir) {
@@ -17634,7 +17728,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 Some(100),
-                PreprocessRequestOptions::default()
+                &PreprocessRequestOptions::default()
             ),
             Some(90)
         );
@@ -17642,7 +17736,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 Some(100),
-                PreprocessRequestOptions {
+                &PreprocessRequestOptions {
                     preserve_omitted_max_tokens: true,
                     ..Default::default()
                 },
@@ -17653,7 +17747,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 None,
-                PreprocessRequestOptions::default()
+                &PreprocessRequestOptions::default()
             ),
             None
         );
@@ -17661,7 +17755,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 Some(0),
-                PreprocessRequestOptions::default()
+                &PreprocessRequestOptions::default()
             ),
             Some(0)
         );
@@ -17978,6 +18072,232 @@ mod tests {
                 );
                 assert!(message.contains("Remove"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_auto_truncation_dispatches_only_the_retained_text_turn() {
+        use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+
+        // Isolate the process-global histograms from other tests.
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::responses_auto_truncation_dispatches_only_the_retained_text_turn"
+            ),
+            &[],
+        ) {
+            return;
+        }
+
+        let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
+            r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
+                "model":{"type":"WordLevel","unk_token":"[UNK]",
+                         "vocab":{"[UNK]":0,"instructions":1,"latest":2,"old":3,"answer":4,"tail":5,"hello":6}}}"#,
+            "{% for m in messages %}{{ m.content }} {% endfor %}",
+        );
+        let response_request = |input| {
+            let request: NvCreateResponse = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "instructions": "instructions",
+                "max_output_tokens": 8,
+                "input": input
+            }))
+            .unwrap();
+            NvCreateChatCompletionRequest::try_from(request).unwrap()
+        };
+        let input = serde_json::json!([
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "latest"}
+        ]);
+        let request = response_request(input.clone());
+        let mut phased_input = input.clone();
+        phased_input[1]["phase"] = serde_json::json!("commentary");
+        let phased_request = response_request(phased_input);
+        let mut assistant_greeting_input = input.clone();
+        assistant_greeting_input.as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"role": "assistant", "content": "hello"}),
+        );
+        let assistant_greeting_request = response_request(assistant_greeting_input);
+        let mut assistant_tail_input = input;
+        assistant_tail_input
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"role": "assistant", "content": "tail"}));
+        let assistant_tail_request = response_request(assistant_tail_input);
+        let full_prompt: &[u32] = &[1, 3, 4, 3, 4, 2];
+        let retained_prompt: &[u32] = &[1, 2];
+        let retained_with_greeting: &[u32] = &[1, 6, 2];
+        let retained_with_assistant: &[u32] = &[1, 2, 5];
+        for (request, prompt_overflow, total_overflow, auto, max_output, expected_prompt) in [
+            (&request, true, true, false, 8, None),
+            (&request, true, true, true, 8, Some(retained_prompt)),
+            (&request, true, false, false, 8, Some(full_prompt)),
+            (&request, true, false, true, 8, Some(retained_prompt)),
+            (&request, true, false, true, 9, None),
+            (&request, false, false, true, 8, Some(full_prompt)),
+            (&phased_request, true, true, true, 8, None),
+            (
+                &assistant_greeting_request,
+                true,
+                true,
+                true,
+                7,
+                Some(retained_with_greeting),
+            ),
+            (
+                &assistant_tail_request,
+                true,
+                true,
+                true,
+                7,
+                Some(retained_with_assistant),
+            ),
+        ] {
+            let mut mdc = mdc.clone();
+            mdc.runtime_config
+                .set_engine_specific(
+                    TOKEN_BUDGET_RUNTIME_KEY,
+                    token_budget(10, prompt_overflow, total_overflow),
+                )
+                .unwrap();
+            let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+            let mut request = request.clone();
+            request.inner.max_completion_tokens = Some(max_output);
+            let mut context = PipelineContext::new(request);
+            if auto {
+                context.insert(
+                    responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+                    true,
+                );
+            }
+            let capture = Arc::new(PromptRecordingBackend::default());
+            let preprocess = STAGE_DURATION_SECONDS.with_label_values(&[STAGE_PREPROCESS]);
+            let counts = || {
+                [
+                    TEMPLATE_SECONDS.get_sample_count(),
+                    TOKENIZE_SECONDS.get_sample_count(),
+                    preprocess.get_sample_count(),
+                ]
+            };
+            let before = counts();
+            let result = Operator::generate(preprocessor.as_ref(), context, capture.clone()).await;
+            let case = (prompt_overflow, total_overflow, auto, max_output);
+            assert_eq!(counts(), before.map(|count| count + 1), "{case:?}");
+            let requests = capture.requests.lock().unwrap();
+            if let Some(expected_prompt) = expected_prompt {
+                let [dispatched] = requests.as_slice() else {
+                    panic!(
+                        "{case:?}: expected one dispatched prompt, got {}",
+                        requests.len()
+                    );
+                };
+                assert_eq!(dispatched.token_ids.as_slice(), expected_prompt, "{case:?}");
+                assert_eq!(
+                    dispatched.stop_conditions.max_tokens,
+                    Some(max_output),
+                    "{case:?}"
+                );
+            } else {
+                let Err(error) = result else {
+                    panic!("{case:?}: over-budget input must fail");
+                };
+                assert!(
+                    matches!(
+                        error
+                            .downcast_ref::<DynamoError>()
+                            .and_then(DynamoError::public_details),
+                        Some(PublicDetails::ContextLength { .. })
+                    ),
+                    "{error:#}"
+                );
+                assert!(requests.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_auto_truncation_stops_after_cancelled_encode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancellingTokenizer {
+            context: Arc<dyn AsyncEngineContext>,
+            encodes: AtomicUsize,
+        }
+
+        impl dynamo_tokenizers::traits::Encoder for CancellingTokenizer {
+            fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+                self.encodes.fetch_add(1, Ordering::Relaxed);
+                self.context.kill();
+                Ok(Encoding::Sp(vec![0; input.split_whitespace().count()]))
+            }
+
+            fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+                inputs.iter().map(|input| self.encode(input)).collect()
+            }
+        }
+
+        impl dynamo_tokenizers::traits::Decoder for CancellingTokenizer {
+            fn decode(
+                &self,
+                _: &[TokenIdType],
+                _: bool,
+            ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+                panic!("cancelled preprocessing must not decode")
+            }
+        }
+
+        impl Tokenizer for CancellingTokenizer {}
+
+        let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
+            r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
+                "model":{"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0}}}"#,
+            "{% for m in messages %}{{ m.content }} {% endfor %}",
+        );
+        // The full prompt needs three tokens. Cover both a would-be retry and a
+        // would-be dispatch when the first render fits.
+        for max_completion_tokens in [8, 7] {
+            let mut mdc = mdc.clone();
+            mdc.runtime_config
+                .set_engine_specific(TOKEN_BUDGET_RUNTIME_KEY, token_budget(10, true, true))
+                .unwrap();
+            let Ok(mut preprocessor) = Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap())
+            else {
+                panic!("test preprocessor unexpectedly shared");
+            };
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "old question"},
+                        {"role": "user", "content": "latest"}
+                    ],
+                    "max_completion_tokens": max_completion_tokens
+                }))
+                .unwrap();
+            let mut context = PipelineContext::new(request);
+            context.insert(
+                responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+                true,
+            );
+            let tokenizer = Arc::new(CancellingTokenizer {
+                context: context.context(),
+                encodes: AtomicUsize::new(0),
+            });
+            preprocessor.tokenizer = tokenizer.clone();
+
+            let backend = Arc::new(PromptRecordingBackend::default());
+            let result = Operator::generate(&preprocessor, context, backend.clone()).await;
+            let Err(error) = result else {
+                panic!("request cancelled during encode must return an error");
+            };
+            assert!(dynamo_runtime::error::request_was_cancelled(error.as_ref()));
+            assert_eq!(tokenizer.encodes.load(Ordering::Relaxed), 1);
+            assert!(backend.requests.lock().unwrap().is_empty());
         }
     }
 
