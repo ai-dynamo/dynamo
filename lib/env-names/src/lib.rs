@@ -971,6 +971,12 @@ pub mod event_plane {
     /// If unset, the runtime auto-detects a local IP address.
     pub const DYN_EVENT_PLANE_HOST: &str = "DYN_EVENT_PLANE_HOST";
 
+    /// File holding exactly 32 raw bytes, such as `openssl rand -out FILE 32` writes.
+    /// When set, ZMQ event frames are encrypted and authenticated with it, and subscribers
+    /// drop frames that are not. Every component on the event plane needs the same key.
+    /// An empty value is treated as unset.
+    pub const DYN_EVENT_PLANE_KEY_PATH: &str = "DYN_EVENT_PLANE_KEY_PATH";
+
     /// Bounded capacity of the direct ZMQ event-subscriber's merged event channel.
     ///
     /// Many peer publishers (e.g. every other frontend under replica-sync) feed
@@ -1256,6 +1262,7 @@ mod tests {
             event_plane::DYN_EVENT_PLANE,
             event_plane::DYN_EVENT_PLANE_CODEC,
             event_plane::DYN_EVENT_PLANE_HOST,
+            event_plane::DYN_EVENT_PLANE_KEY_PATH,
             event_plane::DYN_ZMQ_EVENT_SUBSCRIBER_CHANNEL_CAPACITY,
             // ZMQ Broker
             zmq_broker::DYN_ZMQ_BROKER_URL,

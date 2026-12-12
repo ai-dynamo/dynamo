@@ -7,6 +7,7 @@ mod codec;
 mod dynamic_subscriber;
 mod frame;
 mod nats_transport;
+mod seal;
 mod traits;
 mod transport;
 pub mod zmq_transport;
@@ -14,6 +15,7 @@ pub mod zmq_transport;
 pub use codec::{Codec, MsgpackCodec};
 pub use dynamic_subscriber::DynamicSubscriber;
 pub use frame::{FRAME_HEADER_SIZE, FRAME_VERSION, Frame, FrameError, FrameHeader};
+pub(crate) use seal::init_event_plane_key;
 pub use traits::{EventEnvelope, EventStream, TypedEventStream};
 pub use transport::{EventTransportRx, EventTransportTx, WireStream};
 pub use zmq_transport::{
