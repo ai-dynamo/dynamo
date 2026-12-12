@@ -30,8 +30,9 @@ refused by default. See [Media URL Policy](#media-url-policy).
 
 If a request with images reaches a deployment that doesn't accept images, Dynamo
 replaces each image with `[image omitted]` instead of failing, and the client isn't
-told. Currently this applies only to TensorRT-LLM workers served through the Dynamo
-sidecar. The decision is made per request, so if a model name is served by both a
+told. This applies to TensorRT-LLM workers served through the Dynamo sidecar, vLLM
+workers (native and Python), and Python SGLang workers, when the worker knows its
+model doesn't accept images. The decision is made per request, so if a model name is served by both a
 text-only and an image-capable deployment, only requests routed to the text-only
 one lose their images.
 
