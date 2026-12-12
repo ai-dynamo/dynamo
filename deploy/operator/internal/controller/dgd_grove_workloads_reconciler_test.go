@@ -1205,6 +1205,123 @@ func TestGroveProgram_ScalingDuringUpdatesPreservesStatus(t *testing.T) {
 	}
 }
 
+func TestGroveProgram_RollbackRejectedTopologyEdit(t *testing.T) {
+	const topologyCondition = nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable
+	for _, test := range []struct {
+		name            string
+		appliedTopology bool
+	}{
+		{name: "rejected removal preserves the applied warning", appliedTopology: true},
+		{name: "rollback of rejected addition clears the stale condition"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Reconcile the last applied DGD and simulate the Grove admission check on PCS updates")
+			dgd := &nvidiacomv1beta1.DynamoGraphDeployment{
+				Name: "graph", Namespace: "default", UID: "dgd-uid", Generation: 1,
+				Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
+					BackendFramework: "vllm",
+					Components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{{
+						ComponentName: "frontend", ComponentType: consts.ComponentTypeFrontend,
+					}},
+				},
+			}
+			topologyOverride := rootTopologyOverride(`{"topologyName":"gpu-topology","pack":{"required":"rack"}}`)
+			if test.appliedTopology {
+				dgd.Spec.ProviderOverride = topologyOverride
+			}
+
+			rejected := apierrors.NewInvalid(
+				schema.GroupKind{Group: "grove.io", Kind: "PodCliqueSet"},
+				dgd.Name,
+				field.ErrorList{field.Forbidden(field.NewPath("spec", "template", "topologyConstraint"), "topology is immutable")},
+			)
+			funcs := groveScaleInterceptor(interceptor.Funcs{
+				Update: func(ctx context.Context, writer client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+					if pcs, ok := object.(*unstructured.Unstructured); ok && pcs.GetKind() == groveconstants.KindPodCliqueSet {
+						_, hasTopology, err := unstructured.NestedFieldNoCopy(pcs.Object, "spec", "template", "topologyConstraint")
+						require.NoError(t, err)
+						if hasTopology != test.appliedTopology {
+							return rejected
+						}
+					}
+					return writer.Update(ctx, object, opts...)
+				},
+			}, nil)
+			providerClient := fake.NewClientBuilder().
+				WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).
+				WithRESTMapper(groveScaleRESTMapper()).
+				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+				WithObjects(dgd).WithStatusSubresource(&grovev1alpha1.PodCliqueSet{}).Build()
+			kubeClient := interceptor.NewClient(providerClient, funcs)
+			reconciler := &DynamoGraphDeploymentReconciler{
+				Client:                kubeClient,
+				Config:                &configv1alpha1.OperatorConfiguration{Namespace: configv1alpha1.NamespaceConfiguration{Restricted: "default"}},
+				RuntimeConfig:         &commoncontroller.RuntimeConfig{Gate: features.Gates{Grove: true}},
+				Recorder:              events.NewFakeRecorder(10),
+				DockerSecretRetriever: &mockDockerSecretRetriever{GetSecretsFunc: func(string, string) ([]string, error) { return nil, nil }},
+			}
+			ctx := t.Context()
+			program := reconciler.newGroveProgram()
+			req := workloadProgramRequest{DGD: dgd}
+			_, err := program.Reconcile(ctx, req)
+			require.NoError(t, err)
+
+			t.Log("Report Grove's warning for the applied topology before the edit")
+			pcs := &grovev1alpha1.PodCliqueSet{}
+			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dgd), pcs))
+			applied := pcs.DeepCopy()
+			if test.appliedTopology {
+				meta.SetStatusCondition(&pcs.Status.Conditions, metav1.Condition{
+					Type: groveconstants.ConditionTopologyLevelsUnavailable, Status: metav1.ConditionTrue,
+					Reason: groveconstants.ConditionReasonTopologyLevelsUnavailable, Message: "rack unavailable",
+				})
+				require.NoError(t, providerClient.Status().Update(ctx, pcs))
+				result, err := program.Reconcile(ctx, req)
+				require.NoError(t, err)
+				dgd.Status = result.Status
+			}
+
+			t.Log("Reconcile a DGD edit whose topology the existing PCS rejects")
+			oldOverride := dgd.Spec.ProviderOverride
+			dgd.Generation++
+			dgd.Spec.ProviderOverride = topologyOverride
+			if test.appliedTopology {
+				dgd.Spec.ProviderOverride = nil
+			}
+			failed, err := program.Reconcile(ctx, req)
+			require.ErrorIs(t, err, rejected)
+			require.True(t, meta.IsStatusConditionFalse(failed.Status.Conditions, "Ready"))
+			projected := meta.FindStatusCondition(failed.Status.Conditions, topologyCondition)
+			require.NotNil(t, projected)
+			if test.appliedTopology {
+				require.Equal(t, metav1.ConditionFalse, projected.Status)
+				require.Equal(t, "rack unavailable", projected.Message)
+			} else {
+				require.Equal(t, metav1.ConditionUnknown, projected.Status)
+			}
+			dgd.Status = failed.Status
+
+			t.Log("Restore the applied topology on the same DGD and verify the observed PCS")
+			dgd.Generation++
+			dgd.Spec.ProviderOverride = oldOverride
+			recovered, err := program.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, dgd.Generation, recovered.Status.ObservedGeneration)
+			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dgd), pcs))
+			require.Equal(t, applied.Spec.Template.TopologyConstraint, pcs.Spec.Template.TopologyConstraint)
+			ready := meta.FindStatusCondition(recovered.Status.Conditions, "Ready")
+			require.NotNil(t, ready)
+			require.Equal(t, dgd.Generation, ready.ObservedGeneration)
+			require.NotEqual(t, string(reasonFailedToReconcileResources), ready.Reason)
+			if test.appliedTopology {
+				require.True(t, meta.IsStatusConditionFalse(recovered.Status.Conditions, topologyCondition))
+			} else {
+				require.Nil(t, meta.FindStatusCondition(recovered.Status.Conditions, topologyCondition))
+			}
+		})
+	}
+}
+
 func TestGroveProgram_CoherentAPIRejectionIsReported(t *testing.T) {
 	for _, origin := range []string{"1.1.0", "1.6.0"} {
 		t.Run("origin="+origin, func(t *testing.T) {

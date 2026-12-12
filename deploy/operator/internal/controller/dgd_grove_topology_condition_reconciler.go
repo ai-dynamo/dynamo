@@ -52,13 +52,20 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 	req groveReconcileRequest,
 	result *workloadProgramResult,
 ) {
-	// Project status only when typed or provider-native topology is configured.
-	if result == nil || (!req.DGD.HasAnyTopologyConstraint() && !provideroverride.HasGroveTopologyOverrides(req.DGD)) {
+	if result == nil {
 		return
 	}
-	status := &result.Status
-	logger := log.FromContext(ctx)
 
+	// Skip graphs that neither request topology nor have a condition to refresh.
+	status := &result.Status
+	requestsTopology := req.DGD.HasAnyTopologyConstraint() || provideroverride.HasGroveTopologyOverrides(req.DGD)
+	previous := meta.FindStatusCondition(status.Conditions, nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable)
+	if !requestsTopology && previous == nil {
+		return
+	}
+
+	// A rejected update can leave topology on the PCS after the DGD stops requesting it.
+	logger := log.FromContext(ctx)
 	pcs := &grovev1alpha1.PodCliqueSet{}
 	if err := r.reader.Get(ctx, types.NamespacedName{
 		Name:      dynamo.PCSNameForDGD(req.DGD, req.IsDelegated),
@@ -70,16 +77,20 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 		return
 	}
 
-	var groveTopologyCondition *metav1.Condition
-	for i := range pcs.Status.Conditions {
-		if pcs.Status.Conditions[i].Type == groveconstants.ConditionTopologyLevelsUnavailable {
-			groveTopologyCondition = &pcs.Status.Conditions[i]
-			break
-		}
+	// A missing or unrelated PCS does not confirm that the constraints are gone.
+	if !metav1.IsControlledBy(pcs, req.DGD) {
+		return
+	}
+	hasAppliedTopology := grovePCSTemplateHasTopology(&pcs.Spec.Template)
+	if !requestsTopology && !hasAppliedTopology {
+		meta.RemoveStatusCondition(&status.Conditions, nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable)
+		return
 	}
 
+	// Wait for Grove's observation of an applied constraint before reporting availability.
+	groveTopologyCondition := meta.FindStatusCondition(pcs.Status.Conditions, groveconstants.ConditionTopologyLevelsUnavailable)
 	var condition metav1.Condition
-	if groveTopologyCondition == nil {
+	if !hasAppliedTopology || groveTopologyCondition == nil {
 		condition = metav1.Condition{
 			Type:    nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable,
 			Status:  metav1.ConditionUnknown,
@@ -97,7 +108,6 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 			Reason:  reason,
 			Message: groveTopologyCondition.Message,
 		}
-		previous := meta.FindStatusCondition(status.Conditions, nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable)
 		if previous == nil ||
 			previous.Status != metav1.ConditionFalse ||
 			previous.Reason != reason ||
@@ -124,4 +134,24 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 	}
 
 	meta.SetStatusCondition(&status.Conditions, condition)
+}
+
+// grovePCSTemplateHasTopology reports whether the observed, non-nil template has any constraints.
+func grovePCSTemplateHasTopology(template *grovev1alpha1.PodCliqueSetTemplateSpec) bool {
+	if template.TopologyConstraint != nil {
+		return true
+	}
+
+	// A component or role can carry a constraint without one at the graph root.
+	for _, clique := range template.Cliques {
+		if clique != nil && clique.TopologyConstraint != nil {
+			return true
+		}
+	}
+	for _, group := range template.PodCliqueScalingGroupConfigs {
+		if group.TopologyConstraint != nil {
+			return true
+		}
+	}
+	return false
 }
