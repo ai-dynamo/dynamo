@@ -9,7 +9,7 @@ use crate::{
 
 impl RoutingHost {
     #[allow(clippy::too_many_arguments)]
-    async fn select_request_outcome(
+    pub(super) async fn select_request_outcome(
         &self,
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
@@ -497,11 +497,15 @@ impl RoutingHost {
                 let isl_blocks = routing_parts.token_ids.len().div_ceil(block_size);
                 tracker.record_kv_hit(selection.effective_overlap_blocks, isl_blocks);
                 tracker.record_isl(routing_parts.token_ids.len(), Some(selection.cached_tokens));
-                tracker.record_worker(
-                    selection.worker.worker_id,
-                    Some(selection.worker.dp_rank),
-                    chooser.worker_type(),
-                );
+                // Peer-cache dispatch can retry its owner before exposing a
+                // token. That path records whichever worker generates first.
+                if request.uuid_peer_cache.is_none() {
+                    tracker.record_worker(
+                        selection.worker.worker_id,
+                        Some(selection.worker.dp_rank),
+                        chooser.worker_type(),
+                    );
+                }
                 tracker.record_router_queue_depth(chooser.pending_count());
                 if let Some(hit_rate) = tracker.kv_hit_rate() {
                     guard.request_metrics().kv_hit_rate.observe(hit_rate);

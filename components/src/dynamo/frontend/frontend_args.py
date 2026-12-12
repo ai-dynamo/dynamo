@@ -341,6 +341,13 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             raise ValueError(
                 f"--migration-limit must be between 0 and {_U32_MAX} (0=disabled)"
             )
+        if (
+            self.migration_limit > 0
+            and self.router_mode == "kv"
+            and os.getenv("DYN_UUID_PEER_CACHE") == "1"
+        ):
+            # A replacement stream would wait for the same session lock as the old stream.
+            raise ValueError("--migration-limit must be 0 with DYN_UUID_PEER_CACHE=1")
         if self.direct:
             if not self.engine_urls:
                 raise ValueError("--direct requires at least one --engine-url")

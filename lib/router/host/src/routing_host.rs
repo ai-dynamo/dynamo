@@ -57,8 +57,14 @@ mod kv;
 mod kv_selection;
 mod occupancy;
 mod request_guard;
+mod uuid_peer_cache;
 
 pub(crate) use builder::hosted_picker;
+
+/// Whether the UUID peer cache (`DYN_UUID_PEER_CACHE=1`) owns session leases in this process.
+pub(crate) fn uuid_peer_cache_enabled() -> bool {
+    std::env::var(uuid_peer_cache::ENABLE_ENV).as_deref() == Ok("1")
+}
 pub use builder::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 pub(super) use cancellation::cancelled_error;
@@ -306,6 +312,7 @@ pub struct RoutingHost {
     session_affinity_mode: SessionAffinityMode,
     hosted_occupancy: Option<HostedOccupancy>,
     lora: Option<Arc<LoraHostedPolicy>>,
+    uuid_peer_cache: Option<uuid_peer_cache::UuidPeerCache>,
     /// Retains the shared client, overload state, and cancellation subtree for this host.
     ///
     /// Required for every mode except KV, where the [`KvRouter`] owns the client.
@@ -797,6 +804,19 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             return Ok(ResponseStream::new(Box::pin(stream), stream_context));
         }
 
+        if phase == RequestPhase::Aggregated
+            && let Some(cache) = &self.uuid_peer_cache
+            && let Some(session) = affinity_id(&request)?
+        {
+            let slots = uuid_peer_cache::image_slots(&request).ok_or_else(|| {
+                invalid_argument(
+                    "UUID peer routing requires at most three image slots with matching UUIDs",
+                )
+            })?;
+            return self
+                .generate_with_peer_cache(request, budget, cache, session.as_str(), slots)
+                .await;
+        }
         let plan = self.plan_kv_route(&request, phase, None, budget).await?;
         self.dispatch_kv_plan(request, plan).await
     }
