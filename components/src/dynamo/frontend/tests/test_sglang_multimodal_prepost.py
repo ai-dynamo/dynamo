@@ -8,15 +8,22 @@ OpenAI messages: VLM templates branch on ``type == 'image'`` while OpenAI
 sends ``image_url``, so placeholders never rendered.
 """
 
+import json
+
 import pytest
 
 from dynamo.frontend.sglang_prepost import preprocess_chat_request
-from dynamo.frontend.sglang_prompt_renderer import _normalize_messages_for_template
+from dynamo.frontend.sglang_prompt_renderer import (
+    _normalize_messages_for_template,
+    build_prompt_renderer,
+)
+from dynamo.frontend.utils import PreprocessError
 
 # Needs sglang packages (gpu_1 container) but allocates no GPU VRAM.
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
+    pytest.mark.multimodal,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
     pytest.mark.profiled_vram_gib(0),
@@ -94,3 +101,83 @@ def test_preprocess_feeds_normalized_chunks_to_template():
 
     assert 42 in result.prompt_token_ids
     assert [c["type"] for c in tok.seen] == ["text", "image"]
+
+
+# Qwen/Qwen2-Audio-7B-Instruct's template: it joins ``message['content']`` with
+# ``+``, so sglang's detector reports the "string" content format.
+_QWEN2_AUDIO_TEMPLATE = (
+    "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}"
+    "{{ '<|im_start|>system\\nYou are a helpful assistant.<|im_end|>\\n' }}{% endif %}"
+    "{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n'}}"
+    "{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
+)
+_AUDIO_SPAN = "<|audio_bos|><|AUDIO|><|audio_eos|>"
+_TRANSCRIBE = "Transcribe the speech. Output only the spoken words."
+
+
+class _Qwen2AudioTokenizer:
+    chat_template = _QWEN2_AUDIO_TEMPLATE
+
+    def apply_chat_template(self, messages, **_):
+        self.seen = messages
+        return [1]
+
+
+def _render_qwen2_audio(tmp_path, clips, text):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2_audio"}))
+    tok = _Qwen2AudioTokenizer()
+    messages = [
+        {
+            "role": "user",
+            "content": [_url_chunk("audio")] * clips + [{"type": "text", "text": text}],
+        }
+    ]
+    renderer = build_prompt_renderer(tok, model_path=str(tmp_path))
+    renderer.render(
+        {}, messages=messages, template_tools=None, resolved_responses_template=None
+    )
+    return tok.seen
+
+
+def _spans(*clips):
+    return "".join(f"Audio {n}: {_AUDIO_SPAN}\n" for n in clips)
+
+
+@pytest.mark.parametrize(
+    "clips, text",
+    [
+        (1, _TRANSCRIBE),
+        (2, _TRANSCRIBE),
+        # The text already holds the clip's span, so none is added.
+        (1, f"{_spans(1)}{_TRANSCRIBE}"),
+        # Missing spans go next to the present ones, in clip order.
+        (2, f"{_spans(1)}{_TRANSCRIBE}"),
+        (3, f"{_spans(2)}{_TRANSCRIBE}"),
+    ],
+    ids=[
+        "one-clip",
+        "two-clips",
+        "span-in-text",
+        "first-span-in-text",
+        "middle-span-in-text",
+    ],
+)
+def test_qwen2_audio_renders_one_placeholder_per_clip(tmp_path, clips, text):
+    seen = _render_qwen2_audio(tmp_path, clips, text)
+
+    expected = _spans(*range(1, clips + 1)) + _TRANSCRIBE
+    assert seen == [{"role": "user", "content": expected}]
+
+
+@pytest.mark.parametrize(
+    "clips, text",
+    [
+        (1, f"{_spans(2, 2)}{_TRANSCRIBE}"),
+        (1, f"{_spans(1, 1)}{_TRANSCRIBE}"),
+        (2, f"{_spans(2, 1)}{_TRANSCRIBE}"),
+    ],
+    ids=["unknown-clip", "repeated-span", "out-of-order"],
+)
+def test_qwen2_audio_rejects_mismatched_spans(tmp_path, clips, text):
+    with pytest.raises(PreprocessError):
+        _render_qwen2_audio(tmp_path, clips, text)

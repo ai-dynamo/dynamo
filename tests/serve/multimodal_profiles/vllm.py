@@ -483,8 +483,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             ),
         },
     ),
-    # Audio: uses agg topology with DYN_CHAT_PROCESSOR=vllm because the Rust
-    # Jinja engine cannot render multimodal content arrays (audio_url).
     MultimodalModelProfile(
         name="Qwen/Qwen2-Audio-7B-Instruct",
         short_name="qwen2-audio-7b",
@@ -498,7 +496,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                     pytest.mark.post_merge,
                 ],
                 timeout_s=600,
-                env={"DYN_CHAT_PROCESSOR": "vllm"},
                 tests=[MmCase(payload=make_audio_payload(["Hester", "Pynne"]))],
             ),
         },
