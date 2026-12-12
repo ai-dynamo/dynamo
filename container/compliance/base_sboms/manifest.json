@@ -66,23 +66,23 @@
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:ac671abf62b809027a55338d70f93306c270f08840595165dcaf1a4255cda150",
+      "baseline_digest": "sha256:f3b845a60f1ccccffb8e13b05b89e8c9a7dd0d785a6295a7654f56106da0fce8",
       "baseline_image": "nvcr.io/nvidia/distroless/go",
-      "baseline_sbom": "go@ac671abf-amd64.cdx.json",
-      "baseline_tag": "v4.2.5",
-      "from_digest": "sha256:ac671abf62b809027a55338d70f93306c270f08840595165dcaf1a4255cda150",
+      "baseline_sbom": "go@f3b845a6-amd64.cdx.json",
+      "baseline_tag": "v4.2.6",
+      "from_digest": "sha256:f3b845a60f1ccccffb8e13b05b89e8c9a7dd0d785a6295a7654f56106da0fce8",
       "from_image": "nvcr.io/nvidia/distroless/go",
-      "from_tag": "v4.2.5",
+      "from_tag": "v4.2.6",
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:ac671abf62b809027a55338d70f93306c270f08840595165dcaf1a4255cda150",
+      "baseline_digest": "sha256:f3b845a60f1ccccffb8e13b05b89e8c9a7dd0d785a6295a7654f56106da0fce8",
       "baseline_image": "nvcr.io/nvidia/distroless/go",
-      "baseline_sbom": "go@ac671abf-arm64.cdx.json",
-      "baseline_tag": "v4.2.5",
-      "from_digest": "sha256:ac671abf62b809027a55338d70f93306c270f08840595165dcaf1a4255cda150",
+      "baseline_sbom": "go@f3b845a6-arm64.cdx.json",
+      "baseline_tag": "v4.2.6",
+      "from_digest": "sha256:f3b845a60f1ccccffb8e13b05b89e8c9a7dd0d785a6295a7654f56106da0fce8",
       "from_image": "nvcr.io/nvidia/distroless/go",
-      "from_tag": "v4.2.5",
+      "from_tag": "v4.2.6",
       "platform": "linux/arm64"
     },
     {
@@ -128,23 +128,23 @@
       "platform": "linux/arm64"
     },
     {
-      "baseline_digest": "sha256:97ab2afad18264019b9f9eafb448520aba7f4f15cbaf531a5dcf5571f03fbbcf",
+      "baseline_digest": "sha256:3d0533a2f1dc9c985e6b4edad9d01a45e0b35fa54f8f6f2ffb624976616a280d",
       "baseline_image": "nvcr.io/nvidia/distroless/python",
-      "baseline_sbom": "python@97ab2afa-amd64.cdx.json",
-      "baseline_tag": "3.13-v4.2.5",
-      "from_digest": "sha256:97ab2afad18264019b9f9eafb448520aba7f4f15cbaf531a5dcf5571f03fbbcf",
+      "baseline_sbom": "python@3d0533a2-amd64.cdx.json",
+      "baseline_tag": "3.13-v4.2.6",
+      "from_digest": "sha256:3d0533a2f1dc9c985e6b4edad9d01a45e0b35fa54f8f6f2ffb624976616a280d",
       "from_image": "nvcr.io/nvidia/distroless/python",
-      "from_tag": "3.13-v4.2.5",
+      "from_tag": "3.13-v4.2.6",
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:97ab2afad18264019b9f9eafb448520aba7f4f15cbaf531a5dcf5571f03fbbcf",
+      "baseline_digest": "sha256:3d0533a2f1dc9c985e6b4edad9d01a45e0b35fa54f8f6f2ffb624976616a280d",
       "baseline_image": "nvcr.io/nvidia/distroless/python",
-      "baseline_sbom": "python@97ab2afa-arm64.cdx.json",
-      "baseline_tag": "3.13-v4.2.5",
-      "from_digest": "sha256:97ab2afad18264019b9f9eafb448520aba7f4f15cbaf531a5dcf5571f03fbbcf",
+      "baseline_sbom": "python@3d0533a2-arm64.cdx.json",
+      "baseline_tag": "3.13-v4.2.6",
+      "from_digest": "sha256:3d0533a2f1dc9c985e6b4edad9d01a45e0b35fa54f8f6f2ffb624976616a280d",
       "from_image": "nvcr.io/nvidia/distroless/python",
-      "from_tag": "3.13-v4.2.5",
+      "from_tag": "3.13-v4.2.6",
       "platform": "linux/arm64"
     },
     {
@@ -210,6 +210,6 @@
     "platform": "platform pinned for layer-prefix verification, e.g. linux/amd64"
   },
   "format": "CycloneDX 1.6 JSON, slim filter (drop properties/hashes/dependencies; keep evidence). Hard cap 5 MB per file.",
-  "generated_at": "2026-12-08T16:50:24+00:00",
+  "generated_at": "2026-12-11T19:15:25+00:00",
   "schema_version": 2
 }
