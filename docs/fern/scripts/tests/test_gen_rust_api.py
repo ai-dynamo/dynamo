@@ -44,21 +44,14 @@ EXPECTED_CRATES = {
     "dynamo-tokens",
     "dynamo-truthy",
     "fastokens",
-    "kvbm-common",
-    "kvbm-config",
-    "kvbm-engine",
-    "kvbm-kernels",
-    "kvbm-logical",
-    "kvbm-physical",
 }
 CORE_CRATES = {
     "dynamo-kv-router",
     "dynamo-llm",
     "dynamo-memory",
     "dynamo-runtime",
-    "kvbm-logical",
 }
-# dynamo-rl and kvbm-engine moved into the advertised set with the 1.4.0
+# dynamo-rl moved into the advertised set with the 1.4.0
 # publish list; only the unpublished backend shim stays internal.
 INTERNAL_CRATES = {"dynamo-vllm-rs-backend"}
 
@@ -189,10 +182,7 @@ def test_core_and_external_crates_are_classified(
 def test_bindings_link_to_repository_source(
     reference: rust_api_discovery.RustReference,
 ) -> None:
-    assert {binding.name for binding in reference.bindings} == {
-        "dynamo-codegen",
-        "libdynamo_llm",
-    }
+    assert {binding.name for binding in reference.bindings} == {"dynamo-codegen"}
     assert all(
         binding.source_href.startswith(rust_api_discovery.SOURCE_BASE)
         for binding in reference.bindings

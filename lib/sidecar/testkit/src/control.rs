@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use futures::{StreamExt, stream::BoxStream};
@@ -155,12 +155,15 @@ impl<P: Protocol> RequestHandle<P> {
 
 pub struct Controller<P: Protocol> {
     requests: Arc<Mutex<HashMap<String, RequestHandle<P>>>>,
+    /// Plans for requests whose worker id is not known in advance, claimed in arrival order.
+    unbound: Arc<Mutex<VecDeque<RequestHandle<P>>>>,
 }
 
 impl<P: Protocol> Default for Controller<P> {
     fn default() -> Self {
         Self {
             requests: Arc::default(),
+            unbound: Arc::default(),
         }
     }
 }
@@ -169,6 +172,7 @@ impl<P: Protocol> Clone for Controller<P> {
     fn clone(&self) -> Self {
         Self {
             requests: Arc::clone(&self.requests),
+            unbound: Arc::clone(&self.unbound),
         }
     }
 }
@@ -185,13 +189,43 @@ impl<P: Protocol> Controller<P> {
         handle
     }
 
+    /// How many requests this engine has opened.
+    pub fn opened(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    /// Bind `plan` to the next request whose id was not registered with [`Self::request`].
+    ///
+    /// HTTP ingress mints the worker request id on the server, so a test driving the frontend
+    /// cannot choose it; it queues the plan here before sending the request instead.
+    pub fn next_request(&self, plan: RequestPlan) -> RequestHandle<P> {
+        let handle = RequestHandle::new(plan);
+        self.unbound.lock().unwrap().push_back(handle.clone());
+        handle
+    }
+
+    pub fn received_count(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|handle| handle.reached(Event::Received))
+            .count()
+    }
+
     pub async fn open(&self, request: &P::Request) -> Result<OpenedRequest<P>, P::Error> {
         let handle = self
             .requests
             .lock()
             .unwrap()
             .entry(P::request_id(request).to_owned())
-            .or_insert_with(|| RequestHandle::new(RequestPlan::default()))
+            .or_insert_with(|| {
+                self.unbound
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| RequestHandle::new(RequestPlan::default()))
+            })
             .clone();
         {
             let mut observed = handle.0.observed.lock().unwrap();
@@ -237,6 +271,14 @@ pub struct OpenedRequest<P: Protocol> {
 }
 
 impl<P: Protocol> OpenedRequest<P> {
+    /// Record a unary response and finish its request guard.
+    pub fn finish(self, response: P::Response) -> P::Response {
+        let mut observed = self.handle.0.observed.lock().unwrap();
+        observed.responses.push(response.clone());
+        P::record_tokens(&response, &mut observed.tokens);
+        response
+    }
+
     pub fn wrap(
         self,
         mut source: BoxStream<'static, Result<P::Response, P::Error>>,

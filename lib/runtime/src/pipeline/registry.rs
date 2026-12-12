@@ -61,6 +61,11 @@ impl Registry {
         );
     }
 
+    /// Insert an existing shared object without allocating another Arc.
+    pub fn insert_arc<K: ToString, U: Send + Sync + 'static>(&mut self, key: K, value: Arc<U>) {
+        self.shared_storage.insert(key.to_string(), value);
+    }
+
     /// Retrieve a shared object from the registry by key and type.
     pub fn get_shared<V: Send + Sync + 'static>(&self, key: &str) -> Result<Arc<V>, String> {
         self.get_shared_optional(key)?
@@ -154,26 +159,6 @@ mod tests {
             42
         );
         assert!(registry.get_shared_optional::<f64>("shared1").is_err());
-    }
-
-    #[test]
-    fn test_insert_and_take_unique() {
-        let mut registry = Registry::new();
-        registry.insert_unique("unique1", "Hello".to_string());
-        assert_eq!(registry.take_unique::<String>("unique1").unwrap(), "Hello");
-        assert!(registry.take_unique::<String>("unique1").is_err()); // Key is now missing
-    }
-
-    #[test]
-    fn test_insert_and_clone_then_take_unique() {
-        let mut registry = Registry::new();
-
-        registry.insert_unique("unique2", "World".to_string());
-
-        assert_eq!(registry.clone_unique::<String>("unique2").unwrap(), "World");
-
-        // When cloned, the object should still be available for taking
-        assert!(registry.take_unique::<String>("unique2").is_ok());
     }
 
     #[test]

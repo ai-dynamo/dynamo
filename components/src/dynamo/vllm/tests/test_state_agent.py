@@ -10,12 +10,15 @@ import pytest
 
 pytest.importorskip("vllm.config")
 
+from dynamo.common import kv_state_agent  # noqa: E402
+from dynamo.common.kv_state_agent import worker_raw_topic  # noqa: E402
 from dynamo.vllm import state_agent  # noqa: E402
 from dynamo.vllm.cache_info import DYNAMO_KV_EVENT_BLOCK_SIZE_KEY  # noqa: E402
 
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.vllm,
+    pytest.mark.router,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
     pytest.mark.usefixtures("vllm_cpu_platform_when_no_accelerator"),
@@ -42,7 +45,9 @@ def _config(mapping: dict[str, str], host: str = "worker-a.example"):
                 }
             ),
             kv_events_config=SimpleNamespace(
-                endpoint="tcp://*:5557", enable_kv_cache_events=True
+                endpoint="tcp://*:5557",
+                enable_kv_cache_events=True,
+                topic=worker_raw_topic(mapping.values()),
             ),
             enable_prefix_caching=True,
         ),
@@ -82,6 +87,28 @@ def test_state_agent_config_rejects_ambiguous_identity_and_host_before_start():
     )
 
 
+def test_state_agent_worker_rejects_recurrent_kv_events(monkeypatch):
+    """Recurrent checkpoint events need a direct publisher, so a state-agent
+    worker refuses the option at startup."""
+    config = _config({"4": _owner("a")})
+    config.headless = False
+    config.realtime = False
+    config.embedding_worker = False
+    config.classify_worker = False
+    config.disaggregation_mode = state_agent.DisaggregationMode.AGGREGATED
+
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS", raising=False)
+    state_agent.validate_state_agent_worker(config)
+
+    monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    with pytest.raises(ValueError, match="require a direct publisher"):
+        state_agent.validate_state_agent_worker(config)
+
+    # A worker without a state agent is not this check's concern.
+    config.engine_args.kv_transfer_config.kv_connector_extra_config = {}
+    state_agent.validate_state_agent_worker(config)
+
+
 @pytest.mark.asyncio
 async def test_closed_lifecycle_rejects_and_closes_late_owner():
     lifecycle = state_agent.StateAgentLifecycle()
@@ -99,7 +126,7 @@ async def test_closed_lifecycle_bounds_late_owner_cleanup(monkeypatch):
     never_finishes = asyncio.Event()
     lifecycle = state_agent.StateAgentLifecycle()
     owner = SimpleNamespace(close=AsyncMock(side_effect=never_finishes.wait))
-    monkeypatch.setattr(state_agent, "_STATE_AGENT_CLOSE_TIMEOUT_SECS", 0.01)
+    monkeypatch.setattr(kv_state_agent, "_STATE_AGENT_CLOSE_TIMEOUT_SECS", 0.01)
 
     await lifecycle.close()
     with pytest.raises(RuntimeError, match="closed"):
@@ -109,16 +136,17 @@ async def test_closed_lifecycle_bounds_late_owner_cleanup(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_lifecycle_close_has_a_bounded_wait(monkeypatch):
+async def test_lifecycle_close_has_a_bounded_wait(monkeypatch, caplog):
     never_finishes = asyncio.Event()
     lifecycle = state_agent.StateAgentLifecycle()
     owner = SimpleNamespace(close=AsyncMock(side_effect=never_finishes.wait))
-    monkeypatch.setattr(state_agent, "_STATE_AGENT_CLOSE_TIMEOUT_SECS", 0.01)
+    monkeypatch.setattr(kv_state_agent, "_STATE_AGENT_CLOSE_TIMEOUT_SECS", 0.01)
     await lifecycle.install(owner)
 
     await lifecycle.close()
 
     owner.close.assert_awaited_once()
+    assert "cleanup timed out" in caplog.text
 
 
 def test_cli_validates_state_agent_after_vllm_engine_config():
@@ -152,6 +180,8 @@ def test_cli_validates_state_agent_after_vllm_engine_config():
     )
 
     assert state_agent.state_agent_settings(config) is not None
+    # The worker publishes on its state-agent topic, not the configured one.
+    assert config.engine_args.kv_events_config.topic == worker_raw_topic([_owner("a")])
 
 
 @pytest.mark.asyncio
@@ -211,8 +241,12 @@ async def test_attachment_owner_preserves_global_rank_and_resolved_endpoint(
         "tcp://worker-a.example:5563",
         "tcp://worker-a.example:5564",
     ]
+    topic = worker_raw_topic([_owner(slot) for slot in "abcd"])
+    assert [item["raw_topic"] for item in captured["descriptors"]] == [topic] * 4
     assert [item["image_token_id"] for item in captured["descriptors"]] == [99] * 4
     assert [item["video_token_id"] for item in captured["descriptors"]] == [100] * 4
+    # No kvcr tier: the descriptor keeps the durable default.
+    assert not any(item["process_local_inventory"] for item in captured["descriptors"])
     assert [item["router_hint_source"] for item in captured["descriptors"]] == [
         {
             "source_control_endpoint": "tcp://cache-owner.example:23284",
@@ -256,6 +290,7 @@ async def test_attachment_owner_publishes_the_worker_island(monkeypatch):
         "secondary_tiers"
     ] = [
         {
+            "type": "kvcr",
             "router_capabilities": ["router_hint"],
             "control_advertise_host": "cache-owner.example",
             "control_ports": ["23280"],
@@ -273,6 +308,10 @@ async def test_attachment_owner_publishes_the_worker_island(monkeypatch):
         item["router_hint_source"]["topology_domains"]
         for item in captured["descriptors"]
     ] == [{"rdma-island": "island-1"}]
+    # An in-process kvcr tier (no service socket) owns process-local inventory.
+    assert [item["process_local_inventory"] for item in captured["descriptors"]] == [
+        True
+    ]
 
 
 @pytest.mark.asyncio
@@ -293,3 +332,17 @@ async def test_partial_rank_mapping_is_rejected_before_owner_construction(monkey
             image_token_id=None,
         )
     assert constructed is False
+
+
+@pytest.mark.asyncio
+async def test_topic_mismatch_is_rejected_before_owner_construction(monkeypatch):
+    monkeypatch.setattr(state_agent, "KvStateAttachmentOwner", None)
+    config = _config({"4": _owner("a")})
+    config.engine_args.kv_events_config.topic = "kv-events"
+    with pytest.raises(ValueError, match="state-agent worker topic"):
+        await state_agent.start_attachment_owner(
+            config,
+            SimpleNamespace(connection_id=lambda: 17),
+            _vllm_config(4, 1),
+            image_token_id=None,
+        )

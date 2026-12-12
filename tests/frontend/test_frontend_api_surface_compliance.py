@@ -539,9 +539,6 @@ def test_frontend_api_surface_compliance(
     merged_env = {
         "DYN_HTTP_PORT": str(frontend_port),
         "DYN_SYSTEM_PORT": str(system_port),
-        # agg.sh doesn't forward frontend args, but the frontend reads this
-        # env var directly. Enables /v1/messages for the claude smoke step.
-        "DYN_ENABLE_ANTHROPIC_API": "1",
         # nvext is enabled by default; no env needed. (Set
         # DYN_DISABLE_FRONTEND_NVEXT=1 to turn it off.)
         "DYN_REQUEST_TRACE": "1",
@@ -772,6 +769,7 @@ def test_request_trace_cursor_excludes_a_partial_prior_line(tmp_path: Path) -> N
 @pytest.mark.gpu_0
 @pytest.mark.pre_merge
 def test_parent_context_requires_observed_parent_session() -> None:
+    """Require a child's parent session to appear in the same trace."""
     records = [
         {
             "agent_context": {
@@ -796,6 +794,7 @@ def _assert_agent_context_in_trace(
     start_index: int,
     timeout_s: float = 30.0,
 ) -> None:
+    """Wait for agent context in trace records added after the cursor."""
     deadline = time.monotonic() + timeout_s
     last_records: list[dict] = []
     while time.monotonic() < deadline:

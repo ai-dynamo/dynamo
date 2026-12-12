@@ -36,10 +36,11 @@ more reliable since SGLang's internal layout doesn't always match the version st
 
 **When you bump SGLang**: the frontend joins native `/generate` responses (streamed
 chunks into one unary response, prefill's prompt-side outputs into decode's) with rules
-in `lib/llm/src/protocols/sglang/merge_rules.json`. Those rules copy SGLang code listed
-in the header of `lib/llm/src/protocols/sglang/merge.rs`. Re-check that code, and run
-`tests/test_sglang_generate_merge_contract.py`, which fails on any unclassified response
-field or request flag.
+in `lib/backends/sglang/src/generate_format/merge_rules.json`. Those rules copy SGLang code listed
+in the header of `lib/backends/sglang/src/generate_format/merge.rs`. The same file's `migration`
+section lists the request fields that keep a request on one worker. Re-check that code,
+and run `tests/test_sglang_generate_merge_contract.py`, which fails on any unclassified
+response field or request flag, and on a migration field SGLang no longer has.
 
 ## Multi-process gateway (`--gateway-workers N`)
 
@@ -280,7 +281,7 @@ capture SGLang's internal signal registrations and defer them. On SIGTERM/SIGINT
 ## Request Flow
 
 ```text
-Frontend (Rust, lib/llm/)
+Frontend (Rust, lib/frontend/llm/)
   -> Preprocessor (tokenizes, builds PreprocessedRequest with token_ids + sampling + stop + output_options)
   -> Dynamo RPC to endpoint (dyn://{namespace}.{component}.{endpoint})
   -> Python handler.generate(request_dict, context)
@@ -305,7 +306,7 @@ tokenization.
 
 `DecodeWorkerHandler` supports logprob passthrough, matching the vLLM and TRT-LLM backends.
 Controlled by `output_options` in the preprocessed request (from Rust `OutputOptions` struct
-in `lib/llm/src/protocols/common.rs`).
+in `lib/frontend/protocols/src/worker.rs`).
 
 **Mapping from OutputOptions to SGLang kwargs** (`_build_logprob_kwargs`):
 
@@ -320,11 +321,11 @@ absolute sequence position where logprob computation starts: `-1` (default) = ou
 only (`len(prompt) - 1`), `0` = from prompt start. We set it to 0 when `prompt_logprobs`
 is requested.
 
-**Top-logprobs gate**: `logprobs >= 1` (or `prompt_logprobs >= 1`) raises `ValueError`
-by default. SGLang's tokenizer manager detokenizes top-k tokens per-position serially,
-causing severe latency degradation (O(N) per generated token). Callers must use
-`logprobs=0` for chosen-token-only logprobs. Set `DYN_SGL_ALLOW_TOP_LOGPROBS=1` to
-override once upstream batches `detokenize_top_logprobs_tokens`.
+**Top-k logprobs**: `logprobs >= 1` and `prompt_logprobs >= 1` are supported. Dynamo
+does not set `return_text_in_logprobs` on its own requests, so SGLang returns top-k
+token ids without text and skips its per-position top-k detokenization; the frontend
+fills candidate text. Clients of the engine-native `/generate` passthrough can set
+`return_text_in_logprobs: true` explicitly and invoke that detokenization path.
 
 **Streaming behavior** (`_extract_logprobs`):
 

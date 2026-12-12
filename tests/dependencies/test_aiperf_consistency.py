@@ -4,6 +4,7 @@
 """Keep AIPerf install requirements compatible across the source tree."""
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,7 @@ def test_epd_aiperf_version_gate_matches_release() -> None:
             for target in node.targets
         )
     ]
-    assert versions == ["0.13.0"]
+    assert versions == ["0.14.0"]
 
 
 def test_aiperf_install_pins_match() -> None:
@@ -56,7 +57,7 @@ def test_aiperf_install_pins_match() -> None:
         if line.startswith("aiperf==")
     )
     assert (
-        benchmark_pin.specifier == container_pin.specifier == SpecifierSet("==0.13.0")
+        benchmark_pin.specifier == container_pin.specifier == SpecifierSet("==0.14.0")
     )
 
 
@@ -90,9 +91,55 @@ def test_pillow_floor_accepts_aiperf_requirement() -> None:
     )
     floors = [spec.version for spec in pin.specifier if spec.operator == ">="]
     assert len(floors) == 1, "Expected one inclusive Pillow minimum version"
-    # AIPerf 0.13.0 still limits Pillow to the 12.3 patch series. Revisit its
-    # constraint before raising the shared floor now that overrides are gone.
-    assert floors[0] in SpecifierSet("~=12.3.0"), (
-        f"Pillow floor {floors[0]} is outside AIPerf 0.13.0's ~=12.3.0 range; "
-        "update AIPerf or restore an explicit override before raising the floor"
+    assert floors[0] in SpecifierSet(
+        "~=13.0.0"
+    ), f"Pillow floor {floors[0]} is outside AIPerf 0.14.0's ~=13.0.0 range"
+
+
+def _pillow_requirements() -> dict[str, SpecifierSet]:
+    specs = {}
+    deps = ROOT / "container/deps"
+    for path in sorted(
+        [*deps.glob("requirements.*.txt"), *deps.glob("overrides.*.txt")]
+    ):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line.lower().startswith("pillow") and Requirement(line).name == "pillow":
+                specs[path.name] = Requirement(line).specifier
+    return specs
+
+
+def _template(name: str) -> str:
+    path = ROOT / "container/templates" / name
+    if not path.is_file():
+        pytest.skip(f"{name} is not staged in this component image (.dockerignore)")
+    return path.read_text(encoding="utf-8")
+
+
+def test_pillow_specifiers_match_everywhere() -> None:
+    """Require every Pillow pin and override to agree."""
+    specs = _pillow_requirements()
+    assert "requirements.common.txt" in specs
+    expected = specs["requirements.common.txt"]
+    mismatched = {name: str(spec) for name, spec in specs.items() if spec != expected}
+    assert not mismatched, f"Pillow specifiers differ from {expected}: {mismatched}"
+
+
+def test_trtllm_system_pillow_matches_requirements() -> None:
+    """Require the TRT-LLM system-site upgrade and its checks to match the pins."""
+    expected = _pillow_requirements()["requirements.common.txt"]
+    dockerfile = _template("trtllm_runtime.Dockerfile")
+    installs = re.findall(r'--upgrade "(pillow[^"]*)"', dockerfile)
+    assert [Requirement(item).specifier for item in installs] == [expected]
+    bounds = {
+        match
+        for line in dockerfile.splitlines()
+        if "pillow dist-info" in line
+        for match in re.findall(r"\(([\d, ]+)\) <= tv\(vs\[0\]\) < \(([\d, ]+)\)", line)
+    }
+    assert bounds, "No TRT-LLM Pillow version checks found"
+    assert len(bounds) == 1, f"TRT-LLM Pillow version checks disagree: {bounds}"
+    floor, ceiling = (
+        ".".join(part.strip() for part in b.split(",")) for b in bounds.pop()
     )
+    assert SpecifierSet(f">={floor},<{ceiling}") == expected

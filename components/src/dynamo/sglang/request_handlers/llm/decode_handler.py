@@ -21,6 +21,8 @@ from dynamo.common.multimodal.image_loader import (
     image_cache_scope_from_request,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.output_token_limit import cap_sglang_output_tokens
+from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
 from dynamo.llm import HttpError
 from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
@@ -29,6 +31,7 @@ from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
     prefill_dp_rank_kwargs,
     require_reasoning_kwargs,
+    routed_dp_rank_kwargs,
     supports_external_mm_hashes,
 )
 from dynamo.sglang._disagg import validate_disagg_parallel_sampling
@@ -40,7 +43,12 @@ from dynamo.sglang.engine_generate import (
     native_generate_stream,
     new_sglang_request_id,
 )
+from dynamo.sglang.kv_hints import kv_hint_kwargs
 from dynamo.sglang.publisher import DynamoSglangPublisher
+from dynamo.sglang.request_handlers.completion_usage import (
+    TerminalReasoningUsage,
+    sglang_completion_usage,
+)
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     AUDIO_URL_KEY,
@@ -67,6 +75,7 @@ _SAMPLING_OPTION_FIELDS = (
     "top_p",
     "top_k",
     "min_p",
+    "logit_bias",
 )
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
 _MAX_ABORT_MESSAGE_LENGTH = 8192
@@ -191,6 +200,21 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
     return False
 
 
+def _is_token_in_request(request: Dict[str, Any]) -> bool:
+    """An RL token-in request (``nvext.token_data`` or ``nvext.token_in``), as
+    Dynamo's vLLM worker detects it."""
+    extra_args = request.get("extra_args")
+    for source in (
+        request.get("nvext"),
+        extra_args.get("nvext") if isinstance(extra_args, dict) else None,
+    ):
+        if isinstance(source, dict) and (
+            source.get("token_data") or source.get("token_in")
+        ):
+            return True
+    return False
+
+
 def _kv_cache_hit_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
     """Build the final-chunk cache-hit report read by the KV router.
 
@@ -204,23 +228,6 @@ def _kv_cache_hit_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
         "prompt_tokens": prompt_tokens,
         "reused_tokens": meta_info.get("cached_tokens") or 0,
     }
-
-
-def _sglang_completion_usage(meta_info: Mapping[str, Any]) -> Dict[str, Any] | None:
-    """Build Dynamo's completion_usage from SGLang metadata."""
-    prompt_tokens = meta_info.get("prompt_tokens")
-    completion_tokens = meta_info.get("completion_tokens")
-    if prompt_tokens is None or completion_tokens is None:
-        return None
-    usage: Dict[str, Any] = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-    }
-    cached_tokens = meta_info.get("cached_tokens")
-    if cached_tokens is not None:
-        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
-    return usage
 
 
 def _native_terminal_fields(
@@ -242,7 +249,7 @@ def _native_terminal_fields(
         }
     else:
         fields = {"finish_reason": "stop"}
-    completion_usage = _sglang_completion_usage(meta_info)
+    completion_usage = sglang_completion_usage(meta_info)
     if completion_usage is not None:
         fields["completion_usage"] = completion_usage
     return fields
@@ -261,9 +268,45 @@ def _has_parallel_prefix_warmup(sampling_params: Any) -> bool:
     return (sampling_params.get("n") or 1) > 1
 
 
+def _model_default_sampling_params(engine: Any) -> Dict[str, Any]:
+    """The model's generation_config.json sampling defaults, as SGLang's OpenAI
+    server applies them (empty unless ``--sampling-defaults model``, the default)."""
+    model_config = getattr(
+        getattr(engine, "tokenizer_manager", None), "model_config", None
+    )
+    get_defaults = getattr(model_config, "get_default_sampling_params", None)
+    if not callable(get_defaults):
+        return {}
+    return {
+        key: value
+        for key, value in (get_defaults() or {}).items()
+        if key in _SAMPLING_OPTION_FIELDS and value is not None
+    }
+
+
+def _apply_model_default_sampling_params(
+    sampling_params: Dict[str, Any],
+    request: Dict[str, Any],
+    defaults: Dict[str, Any],
+    enable_rl: bool,
+) -> None:
+    """Fill fields the request left unset from the model's defaults. RL token-in
+    requests keep SGLang's plain defaults, as in the vLLM worker."""
+    if enable_rl and _is_token_in_request(request):
+        return
+    for key, value in defaults.items():
+        sampling_params.setdefault(key, value)
+
+
 def _sampling_option_params(values: Dict[str, Any]) -> Dict[str, Any]:
     """Extract sampling options that SGLang accepts as sampling params."""
     params = {field: values.get(field) for field in _SAMPLING_OPTION_FIELDS}
+    # The msgpack request plane delivers logit_bias with int keys, and SGLang's
+    # msgpack IPC (SGLANG_USE_PICKLE_IPC=false) rejects anything but str keys.
+    if params["logit_bias"]:
+        params["logit_bias"] = {
+            str(token_id): bias for token_id, bias in params["logit_bias"].items()
+        }
     if values.get("seed") is not None:
         params["sampling_seed"] = values.get("seed")
     return params
@@ -402,6 +445,57 @@ def _openai_stop_sampling_params(request: Dict[str, Any]) -> Dict[str, Any]:
     return {}
 
 
+def _validate_stop_token_ids(
+    handler: BaseWorkerHandler, request: Dict[str, Any]
+) -> None:
+    """Reject client stop token IDs outside the model vocabulary.
+
+    SGLang does not range-check stop_token_ids, and its min_new_tokens
+    penalizer scatters them into a vocab-sized CUDA tensor on every extend
+    batch, prefill included, so one out-of-vocabulary ID kills the scheduler
+    (sgl-project/sglang#44535). Decode, diffusion and prefill workers all call
+    this before their engine call. Hidden stop IDs come from the model card,
+    not the client, and are not checked.
+    """
+    native_payload = native_generate_payload(request)
+    if native_payload is not None:
+        sampling_params = native_payload.get("sampling_params")
+        if isinstance(sampling_params, list):
+            batch = [
+                (f"sampling_params[{index}].stop_token_ids", params)
+                for index, params in enumerate(sampling_params)
+            ]
+        else:
+            batch = [("sampling_params.stop_token_ids", sampling_params)]
+        for label, params in batch:
+            if isinstance(params, dict) and params.get("stop_token_ids"):
+                # Match SamplingParams.__post_init__ before checking the range.
+                try:
+                    native_stop_token_ids = [
+                        int(token_id)
+                        for token_id in params["stop_token_ids"]
+                        if token_id is not None
+                    ]
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise HttpError(
+                        400, f"{label} must contain token IDs convertible to integers"
+                    ) from error
+                handler._validate_token_ids(native_stop_token_ids, label=label)
+        return
+
+    if handler.use_sglang_tokenizer:
+        # Check what _openai_stop_sampling_params forwards: an integer
+        # `stop` list, or the integer entries of `stop_token_ids`.
+        stop_token_ids = _openai_stop_sampling_params(request).get("stop_token_ids")
+        label = "stop" if stop_token_ids is request.get("stop") else "stop_token_ids"
+    else:
+        stop_conditions = request.get("stop_conditions") or {}
+        stop_token_ids = stop_conditions.get("stop_token_ids")
+        label = "stop_token_ids"
+    if stop_token_ids:
+        handler._validate_token_ids(stop_token_ids, label=label)
+
+
 def _extract_sglang_stop_reason(
     finish_reason: Dict[str, Any] | None,
     user_stop_token_ids: set[int] | None = None,
@@ -483,6 +577,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             self._image_loader = ImageLoader(enable_frontend_decoding=True)
             self._video_loader = VideoLoader(enable_frontend_decoding=True)
         self._mm_hashes_supported: bool = self._resolve_mm_hashes_supported(self.engine)
+        # Without these, requests that leave top_k/top_p unset sample the full
+        # vocabulary, unlike sglang.launch_server, and decode more slowly.
+        self._default_sampling_params = _model_default_sampling_params(self.engine)
+        if self._default_sampling_params:
+            logging.info(
+                "Using default sampling params from model generation config: %s",
+                self._default_sampling_params,
+            )
         if self.serving_mode == DisaggregationMode.DECODE:
             logging.info(
                 "Decode worker handler initialized (disaggregated decode mode)"
@@ -591,18 +693,31 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         sampling_params = {
             k: v for k, v in param_mapping.items() if v is not None or k in keep_if_none
         }
-        return apply_thinking_budget(
+        self._validate_structural_tag_backend(sampling_params)
+        _apply_model_default_sampling_params(
+            sampling_params,
+            request,
+            self._default_sampling_params,
+            self.config.dynamo_args.enable_rl,
+        )
+        sampling_params = apply_thinking_budget(
             request,
             sampling_params,
             self.config.server_args,
             engine=getattr(self, "engine", None),
+        )
+        return cap_sglang_output_tokens(
+            sampling_params,
+            self.max_output_tokens,
+            min_tokens=(request.get("stop_conditions") or {}).get("min_tokens")
+            if not self.use_sglang_tokenizer
+            else request.get("min_tokens"),
         )
 
     @staticmethod
     def _build_logprob_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
         return _shared_logprobs.build_sglang_logprob_kwargs(
             request.get("output_options", {}) or {},
-            allow_top_logprobs=_shared_logprobs.sglang_top_logprobs_allowed(),
         )
 
     @staticmethod
@@ -657,6 +772,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             prefill_dp_rank=routing.get("prefill_dp_rank"),
             lora_path=self._resolve_lora(request),
             cache_salt=request_cache_salt(request),
+            kv_hint=request.get("kv_hint"),
+        )
+        native_request.sampling_params = cap_sglang_output_tokens(
+            native_request.sampling_params,
+            self.max_output_tokens,
         )
         return native_generate_stream(self.engine, native_request)
 
@@ -681,275 +801,317 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         Raises:
             RuntimeError: If no bootstrap info received from prefill worker.
         """
-        if self.serving_mode == DisaggregationMode.DECODE:
-            validate_disagg_parallel_sampling(request)
-        logging.debug(f"New Request ID: {context.id()}")
-        routing = request.get("routing") or {}
-        if self._first_token_source is not None:
-            self._first_token_source.bind(context, routing.get("dp_rank"))
-        _raise_if_conditional_disagg_bypass(request)
-        sglang_request_id = new_sglang_request_id()
-        input_param = self._get_input_param(request)
-        priority = (request.get("routing") or {}).get("priority")
-        native_payload = native_generate_payload(request)
-        native_session_request_id = None
-        if native_payload is not None:
-            native_session_request_id = _native_session_request_id(
-                native_payload, context.id()
-            )
-            if native_session_request_id is not None:
-                sglang_request_id = native_session_request_id
-        logging.info(
-            "Submitted SGLang Request ID: %s, Context: %s",
-            sglang_request_id,
+        nvtx_stages = _nvtx.handler_stages(
+            "decode"
+            if self.serving_mode == DisaggregationMode.DECODE
+            else "aggregated",
             context.id(),
         )
-        if native_payload is not None:
-            native_sampling_params = native_payload.get("sampling_params")
+        try:
+            if self.serving_mode == DisaggregationMode.DECODE:
+                validate_disagg_parallel_sampling(request)
+            logging.debug(f"New Request ID: {context.id()}")
+            routing = request.get("routing") or {}
+            if self._first_token_source is not None:
+                self._first_token_source.bind(context, routing.get("dp_rank"))
+            _raise_if_conditional_disagg_bypass(request)
+            sglang_request_id = new_sglang_request_id()
+            input_param = self._get_input_param(request)
+            _validate_stop_token_ids(self, request)
+            priority = (request.get("routing") or {}).get("priority")
+            native_payload = native_generate_payload(request)
+            native_session_request_id = None
+            if native_payload is not None:
+                native_session_request_id = _native_session_request_id(
+                    native_payload, context.id()
+                )
+                if native_session_request_id is not None:
+                    sglang_request_id = native_session_request_id
+            logging.info(
+                "Submitted SGLang Request ID: %s, Context: %s",
+                sglang_request_id,
+                context.id(),
+            )
+            if native_payload is not None:
+                native_sampling_params = native_payload.get("sampling_params")
+                submitted_request_id = _ordered_cancellation_request_id(
+                    sglang_request_id,
+                    native_sampling_params,
+                    supported=(
+                        getattr(self, "_supports_ordered_cancellation", False)
+                        # Session node IDs are caller-visible. Waiting for SGLang's
+                        # response avoids aborting an unrelated request if a caller
+                        # reuses an active node ID.
+                        and native_session_request_id is None
+                    ),
+                    batched=_native_payload_is_batched(native_payload),
+                )
+                stream = self._native_generate_stream(
+                    request,
+                    native_payload,
+                    input_param,
+                    context,
+                    sglang_request_id,
+                    priority,
+                )
+                # After validation: the returned generator dispatches to the
+                # engine on first iteration, so a rejected request opens no
+                # engine range.
+                nvtx_stages.engine_start(sglang_request_id)
+                if self.serving_mode == DisaggregationMode.DECODE:
+                    request.pop("token_ids", None)
+                    input_param.clear()
+                async for output in self._process_native_generate_stream(
+                    stream,
+                    context,
+                    submitted_request_id=submitted_request_id,
+                    internal_request_id=sglang_request_id,
+                    response_request_id=native_payload.get("rid") or context.id(),
+                    report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                        native_sampling_params
+                    ),
+                    nvtx_stages=nvtx_stages,
+                ):
+                    yield output
+                return
+
+            priority_kwargs = self._priority_kwargs(priority)
+            sampling_params = self._build_sampling_params(request)
+            thinking_budget = sampling_params.get("custom_params", {}).get(
+                "thinking_budget"
+            )
+            if thinking_budget is not None:
+                logging.debug("SGLang thinking budget configured: %s", thinking_budget)
             submitted_request_id = _ordered_cancellation_request_id(
                 sglang_request_id,
-                native_sampling_params,
-                supported=(
-                    getattr(self, "_supports_ordered_cancellation", False)
-                    # Session node IDs are caller-visible. Waiting for SGLang's
-                    # response avoids aborting an unrelated request if a caller
-                    # reuses an active node ID.
-                    and native_session_request_id is None
-                ),
-                batched=_native_payload_is_batched(native_payload),
+                sampling_params,
+                supported=getattr(self, "_supports_ordered_cancellation", False),
             )
-            stream = self._native_generate_stream(
-                request,
-                native_payload,
-                input_param,
-                context,
-                sglang_request_id,
-                priority,
+            logprob_kwargs = self._build_logprob_kwargs(request)
+            metadata_uploader = self._metadata_uploader_from_request(request)
+
+            output_options = request.get("output_options", {})
+            (
+                completion_logprobs_count,
+                prompt_logprobs_count,
+            ) = _shared_logprobs.parse_logprob_options(output_options)
+            return_tokens_as_token_ids = bool(
+                output_options.get("return_tokens_as_token_ids")
             )
-            async for output in self._process_native_generate_stream(
-                stream,
-                context,
-                submitted_request_id=submitted_request_id,
-                internal_request_id=sglang_request_id,
-                response_request_id=native_payload.get("rid") or context.id(),
-                report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                    native_sampling_params
-                ),
-            ):
-                yield output
-            return
+            user_stop_token_ids = _user_stop_token_ids(request)
 
-        priority_kwargs = self._priority_kwargs(priority)
-        sampling_params = self._build_sampling_params(request)
-        thinking_budget = sampling_params.get("custom_params", {}).get(
-            "thinking_budget"
-        )
-        if thinking_budget is not None:
-            logging.debug("SGLang thinking budget configured: %s", thinking_budget)
-        submitted_request_id = _ordered_cancellation_request_id(
-            sglang_request_id,
-            sampling_params,
-            supported=getattr(self, "_supports_ordered_cancellation", False),
-        )
-        logprob_kwargs = self._build_logprob_kwargs(request)
-        metadata_uploader = self._metadata_uploader_from_request(request)
-
-        output_options = request.get("output_options", {})
-        (
-            completion_logprobs_count,
-            prompt_logprobs_count,
-        ) = _shared_logprobs.parse_logprob_options(output_options)
-        return_tokens_as_token_ids = bool(
-            output_options.get("return_tokens_as_token_ids")
-        )
-        user_stop_token_ids = _user_stop_token_ids(request)
-
-        lora_path = self._resolve_lora(request)
-        if lora_path:
-            logging.debug(f"Request {context.id()} will use LoRA adapter: {lora_path}")
-
-        if self.serving_mode == DisaggregationMode.DECODE:
-            raise_if_unextracted_multimodal(request)
-            reject_unconsumed_media(
-                request, consumes_media=engine_consumes_media(self.engine)
-            )
-
-            # Check if bootstrap_info is pre-computed in the request (from frontend)
-            bootstrap_info = request.get("bootstrap_info")
-
-            if not bootstrap_info:
-                raise RuntimeError(
-                    "bootstrap_info is required for disaggregated decode but was not provided"
+            lora_path = self._resolve_lora(request)
+            if lora_path:
+                logging.debug(
+                    f"Request {context.id()} will use LoRA adapter: {lora_path}"
                 )
 
-            logging.debug(
-                f"Using bootstrap_info: "
-                f"host={bootstrap_info['bootstrap_host']}, "
-                f"port={bootstrap_info['bootstrap_port']}, "
-                f"room={bootstrap_info['bootstrap_room']}"
-            )
+            if self.serving_mode == DisaggregationMode.DECODE:
+                raise_if_unextracted_multimodal(request)
+                reject_unconsumed_media(
+                    request, consumes_media=engine_consumes_media(self.engine)
+                )
 
-            trace_header = context.trace_headers() if self.enable_trace else None
+                # Check if bootstrap_info is pre-computed in the request (from frontend)
+                bootstrap_info = request.get("bootstrap_info")
 
-            # Extract dp_rank from routing info (set by KV router)
-            routing = request.get("routing") or {}
-            dp_rank = routing.get("dp_rank")
-
-            # Decode re-extracts the media so its token layout matches prefill's
-            # and the transferred KV lines up.
-            decode_mm_kwargs = build_disagg_mm_kwargs(request)
-
-            decode = await self.engine.async_generate(
-                **input_param,
-                **decode_mm_kwargs,
-                **cache_salt_kwargs(self.engine, request_cache_salt(request)),
-                sampling_params=sampling_params,
-                stream=True,
-                **require_reasoning_kwargs(
-                    self.engine,
-                    request,
-                    thinking_budget_requested=thinking_budget_requested(request),
-                ),
-                **self._routed_experts_kwargs,
-                bootstrap_host=bootstrap_info["bootstrap_host"],
-                bootstrap_port=bootstrap_info["bootstrap_port"],
-                bootstrap_room=bootstrap_info["bootstrap_room"],
-                **prefill_dp_rank_kwargs(self.engine, routing.get("prefill_dp_rank")),
-                external_trace_header=trace_header,
-                rid=sglang_request_id,
-                data_parallel_rank=dp_rank,
-                lora_path=lora_path,
-                **logprob_kwargs,
-                **priority_kwargs,
-                **agent_session_kwargs(self.engine, request),
-            )
-            if not self.use_sglang_tokenizer:
-                async for out in self._process_token_stream(
-                    decode,
-                    context,
-                    return_tokens_as_token_ids,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                    prompt_logprobs_count=prompt_logprobs_count,
-                    completion_logprobs_count=completion_logprobs_count,
-                    report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                        sampling_params
-                    ),
-                ):
-                    yield out
-            else:
-                async for out in self._process_text_stream(
-                    decode,
-                    context,
-                    request=request,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                ):
-                    yield out
-        else:
-            raise_if_unextracted_multimodal(request)
-            reject_unconsumed_media(
-                request, consumes_media=engine_consumes_media(self.engine)
-            )
-
-            # Extract media URLs for multimodal requests. SGLang's mm_data_processor
-            # handles loading/preprocessing, and the scheduler does vision encoding.
-            mm_data = request.get("multi_modal_data", {})
-            audio_data = extract_media_urls(mm_data, AUDIO_URL_KEY)
-            image_data: list[str] | list[PILImage] | None
-            video_data: list[str] | list[FrontendDecodedVideo] | None
-            if self._enable_frontend_decoding:
-                # Invariant from __init__: _image_loader is non-None iff
-                # _enable_frontend_decoding is True. Assert narrows the
-                # Optional for the type checker without runtime branching.
-                assert self._image_loader is not None
-                image_items = mm_data.get(IMAGE_URL_KEY) or []
-                if image_items:
-                    image_data = await self._image_loader.load_image_batch(
-                        image_items,
-                        cache_scope=image_cache_scope_from_request(request),
+                if not bootstrap_info:
+                    raise RuntimeError(
+                        "bootstrap_info is required for disaggregated decode but was not provided"
                     )
-                else:
-                    image_data = None
 
-                video_items = mm_data.get(VIDEO_URL_KEY) or []
-                if video_items:
-                    assert self._video_loader is not None
-                    decoded_videos = await self._video_loader.load_video_batch(
-                        video_items
-                    )
-                    video_data = [
-                        _as_sglang_video(frames, metadata)
-                        for frames, metadata in decoded_videos
-                    ]
-                else:
-                    video_data = None
-            else:
-                image_data = extract_media_urls(mm_data, IMAGE_URL_KEY)
-                video_data = extract_media_urls(mm_data, VIDEO_URL_KEY)
+                logging.debug(
+                    f"Using bootstrap_info: "
+                    f"host={bootstrap_info['bootstrap_host']}, "
+                    f"port={bootstrap_info['bootstrap_port']}, "
+                    f"room={bootstrap_info['bootstrap_room']}"
+                )
 
-            trace_header = context.trace_headers() if self.enable_trace else None
+                trace_header = context.trace_headers() if self.enable_trace else None
 
-            # Extract dp_rank from routing info (set by KV router)
-            routing = request.get("routing") or {}
-            dp_rank = routing.get("dp_rank")
+                # Extract dp_rank from routing info (set by KV router)
+                routing = request.get("routing") or {}
+                dp_rank = routing.get("dp_rank")
 
-            mm_hashes_kwargs: Dict[str, Any] = {}
-            if self._mm_hashes_supported:
-                forwarded = extract_mm_hashes(request)
-                if forwarded is not None:
-                    mm_hashes_kwargs["mm_hashes"] = forwarded
+                # Decode re-extracts the media so its token layout matches prefill's
+                # and the transferred KV lines up.
+                decode_mm_kwargs = build_disagg_mm_kwargs(
+                    request, routing_labels=self._mm_routing_labels_supported
+                )
 
-            agg = await self.engine.async_generate(
-                **input_param,
-                **cache_salt_kwargs(self.engine, request_cache_salt(request)),
-                image_data=image_data,
-                audio_data=audio_data,
-                video_data=video_data,
-                sampling_params=sampling_params,
-                stream=True,
-                **require_reasoning_kwargs(
-                    self.engine,
-                    request,
-                    thinking_budget_requested=thinking_budget_requested(request),
-                ),
-                **self._routed_experts_kwargs,
-                **mm_hashes_kwargs,
-                external_trace_header=trace_header,
-                rid=sglang_request_id,
-                data_parallel_rank=dp_rank,
-                lora_path=lora_path,
-                **logprob_kwargs,
-                **priority_kwargs,
-                **agent_session_kwargs(self.engine, request),
-            )
-            if not self.use_sglang_tokenizer:
-                async for out in self._process_token_stream(
-                    agg,
-                    context,
-                    return_tokens_as_token_ids,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                    prompt_logprobs_count=prompt_logprobs_count,
-                    completion_logprobs_count=completion_logprobs_count,
-                    report_kv_cache_hit=not _has_parallel_prefix_warmup(
-                        sampling_params
+                nvtx_stages.engine_start(sglang_request_id)
+                decode = await self.engine.async_generate(
+                    **input_param,
+                    **decode_mm_kwargs,
+                    **cache_salt_kwargs(self.engine, request_cache_salt(request)),
+                    sampling_params=sampling_params,
+                    stream=True,
+                    **require_reasoning_kwargs(
+                        self.engine,
+                        request,
+                        thinking_budget_requested=thinking_budget_requested(request),
                     ),
-                ):
-                    yield out
+                    **self._routed_experts_kwargs,
+                    bootstrap_host=bootstrap_info["bootstrap_host"],
+                    bootstrap_port=bootstrap_info["bootstrap_port"],
+                    bootstrap_room=bootstrap_info["bootstrap_room"],
+                    **prefill_dp_rank_kwargs(
+                        self.engine, routing.get("prefill_dp_rank")
+                    ),
+                    external_trace_header=trace_header,
+                    rid=sglang_request_id,
+                    **routed_dp_rank_kwargs(self.engine, dp_rank),
+                    lora_path=lora_path,
+                    **logprob_kwargs,
+                    **priority_kwargs,
+                    **agent_session_kwargs(self.engine, request),
+                    **kv_hint_kwargs(self.engine, request),
+                )
+                request.pop("token_ids", None)
+                input_param.clear()
+                if not self.use_sglang_tokenizer:
+                    async for out in self._process_token_stream(
+                        decode,
+                        context,
+                        return_tokens_as_token_ids,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                        prompt_logprobs_count=prompt_logprobs_count,
+                        completion_logprobs_count=completion_logprobs_count,
+                        report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                            sampling_params
+                        ),
+                        nvtx_stages=nvtx_stages,
+                        num_choices=sampling_params.get("n") or 1,
+                    ):
+                        yield out
+                else:
+                    async for out in self._process_text_stream(
+                        decode,
+                        context,
+                        request=request,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                        nvtx_stages=nvtx_stages,
+                    ):
+                        yield out
             else:
-                async for out in self._process_text_stream(
-                    agg,
-                    context,
-                    request=request,
-                    user_stop_token_ids=user_stop_token_ids,
-                    metadata_uploader=metadata_uploader,
-                    submitted_request_id=submitted_request_id,
-                ):
-                    yield out
+                raise_if_unextracted_multimodal(request)
+                reject_unconsumed_media(
+                    request, consumes_media=engine_consumes_media(self.engine)
+                )
+
+                # Extract media URLs for multimodal requests. SGLang's mm_data_processor
+                # handles loading/preprocessing, and the scheduler does vision encoding.
+                mm_data = request.get("multi_modal_data", {})
+                audio_data = extract_media_urls(mm_data, AUDIO_URL_KEY)
+                image_data: list[str] | list[PILImage] | None
+                video_data: list[str] | list[FrontendDecodedVideo] | None
+                if self._enable_frontend_decoding:
+                    # Invariant from __init__: _image_loader is non-None iff
+                    # _enable_frontend_decoding is True. Assert narrows the
+                    # Optional for the type checker without runtime branching.
+                    assert self._image_loader is not None
+                    image_items = mm_data.get(IMAGE_URL_KEY) or []
+                    if image_items:
+                        image_data = await self._image_loader.load_image_batch(
+                            image_items,
+                            cache_scope=image_cache_scope_from_request(request),
+                        )
+                    else:
+                        image_data = None
+
+                    video_items = mm_data.get(VIDEO_URL_KEY) or []
+                    if video_items:
+                        assert self._video_loader is not None
+                        decoded_videos = await self._video_loader.load_video_batch(
+                            video_items
+                        )
+                        video_data = [
+                            _as_sglang_video(frames, metadata)
+                            for frames, metadata in decoded_videos
+                        ]
+                    else:
+                        video_data = None
+                else:
+                    image_data = extract_media_urls(mm_data, IMAGE_URL_KEY)
+                    video_data = extract_media_urls(mm_data, VIDEO_URL_KEY)
+
+                trace_header = context.trace_headers() if self.enable_trace else None
+
+                # Extract dp_rank from routing info (set by KV router)
+                routing = request.get("routing") or {}
+                dp_rank = routing.get("dp_rank")
+
+                # Use request labels when supported. Older processors can use caller hashes.
+                mm_hashes_kwargs: Dict[str, Any] = {}
+                if self._mm_routing_labels_supported or self._mm_hashes_supported:
+                    forwarded = extract_mm_hashes(request)
+                    if forwarded is not None:
+                        key = (
+                            "mm_routing_labels"
+                            if self._mm_routing_labels_supported
+                            else "mm_hashes"
+                        )
+                        mm_hashes_kwargs[key] = forwarded
+
+                nvtx_stages.engine_start(sglang_request_id)
+                agg = await self.engine.async_generate(
+                    **input_param,
+                    **cache_salt_kwargs(self.engine, request_cache_salt(request)),
+                    image_data=image_data,
+                    audio_data=audio_data,
+                    video_data=video_data,
+                    sampling_params=sampling_params,
+                    stream=True,
+                    **require_reasoning_kwargs(
+                        self.engine,
+                        request,
+                        thinking_budget_requested=thinking_budget_requested(request),
+                    ),
+                    **self._routed_experts_kwargs,
+                    **mm_hashes_kwargs,
+                    external_trace_header=trace_header,
+                    rid=sglang_request_id,
+                    **routed_dp_rank_kwargs(self.engine, dp_rank),
+                    lora_path=lora_path,
+                    **logprob_kwargs,
+                    **priority_kwargs,
+                    **agent_session_kwargs(self.engine, request),
+                    **kv_hint_kwargs(self.engine, request),
+                )
+                if not self.use_sglang_tokenizer:
+                    async for out in self._process_token_stream(
+                        agg,
+                        context,
+                        return_tokens_as_token_ids,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                        prompt_logprobs_count=prompt_logprobs_count,
+                        completion_logprobs_count=completion_logprobs_count,
+                        report_kv_cache_hit=not _has_parallel_prefix_warmup(
+                            sampling_params
+                        ),
+                        nvtx_stages=nvtx_stages,
+                        num_choices=sampling_params.get("n") or 1,
+                    ):
+                        yield out
+                else:
+                    async for out in self._process_text_stream(
+                        agg,
+                        context,
+                        request=request,
+                        user_stop_token_ids=user_stop_token_ids,
+                        metadata_uploader=metadata_uploader,
+                        submitted_request_id=submitted_request_id,
+                        nvtx_stages=nvtx_stages,
+                    ):
+                        yield out
+        finally:
+            nvtx_stages.close()
 
     async def _process_native_generate_stream(
         self,
@@ -959,6 +1121,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         internal_request_id: str | None = None,
         response_request_id: str | list[str] | None = None,
         report_kv_cache_hit: bool = True,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Forward opaque SGLang chunks while retaining engine cancellation."""
         request_id_future: asyncio.Future[str] = asyncio.Future()
@@ -992,6 +1155,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     native_response.get("output_ids") or native_response.get("text")
                 ):
                     first_output_seen = True
+                    nvtx_stages.first_output()
                     context.notify_first_token()
                 if response_request_id is not None and isinstance(meta_info, dict):
                     engine_response_id = meta_info.get("id")
@@ -1049,6 +1213,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         report_kv_cache_hit: bool = True,
         prompt_logprobs_count: int | None = None,
         completion_logprobs_count: int | None = None,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
+        num_choices: int = 1,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process token-based stream output.
 
@@ -1067,6 +1233,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         request_ids: set[str] = set()
         first_output_seen = False
         usage_metadata_by_index: dict[int, tuple[int, int | None]] = {}
+        reasoning_usage = TerminalReasoningUsage(num_choices)
         async with self._cancellation_monitor(
             request_id_future,
             context,
@@ -1126,6 +1293,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
                 if output_ids and not first_output_seen:
                     first_output_seen = True
+                    nvtx_stages.first_output()
                     context.notify_first_token()
 
                 # Pass through disjoint token segments directly
@@ -1158,9 +1326,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     finish_reason
                     or usage_metadata_by_index.get(output_idx) != usage_metadata
                 )
-                if changed and (usage := _sglang_completion_usage(meta_info)):
-                    out["completion_usage"] = usage
-                    usage_metadata_by_index[output_idx] = usage_metadata
+                if changed:
+                    totals = (
+                        reasoning_usage.record(output_idx, meta_info)
+                        if out.get("finish_reason") in ("stop", "length")
+                        else None
+                    )
+                    if usage := sglang_completion_usage(meta_info, totals):
+                        out["completion_usage"] = usage
+                        usage_metadata_by_index[output_idx] = usage_metadata
 
                 if finish_reason:
                     prompt_payload = (
@@ -1206,6 +1380,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         user_stop_token_ids: set[int] | None = None,
         metadata_uploader: MetadataUploader | None = None,
         submitted_request_id: str | None = None,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process text-based stream output in OpenAI format.
 
@@ -1276,6 +1451,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     finish_reason_type = None
                 if res.get("output_ids") and not first_output_seen:
                     first_output_seen = True
+                    nvtx_stages.first_output()
                     context.notify_first_token()
 
                 choice_data = {
