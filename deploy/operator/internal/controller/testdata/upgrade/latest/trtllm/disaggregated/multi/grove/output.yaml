@@ -262,7 +262,7 @@ spec:
           - name: upgrade-mpi-ssh
             secret:
               defaultMode: 420
-              secretName: upgrade-mpi-ssh
+              secretName: $var:mpi-ssh-secret
           - emptyDir:
               medium: Memory
               sizeLimit: 8Gi
@@ -388,7 +388,7 @@ spec:
           - name: upgrade-mpi-ssh
             secret:
               defaultMode: 420
-              secretName: upgrade-mpi-ssh
+              secretName: $var:mpi-ssh-secret
           - emptyDir:
               medium: Memory
               sizeLimit: 8Gi
@@ -534,7 +534,7 @@ spec:
           - name: upgrade-mpi-ssh
             secret:
               defaultMode: 420
-              secretName: upgrade-mpi-ssh
+              secretName: $var:mpi-ssh-secret
           - emptyDir:
               medium: Memory
               sizeLimit: 8Gi
@@ -660,7 +660,7 @@ spec:
           - name: upgrade-mpi-ssh
             secret:
               defaultMode: 420
-              secretName: upgrade-mpi-ssh
+              secretName: $var:mpi-ssh-secret
           - emptyDir:
               medium: Memory
               sizeLimit: 8Gi

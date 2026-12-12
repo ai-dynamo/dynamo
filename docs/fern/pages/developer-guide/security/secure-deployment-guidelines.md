@@ -302,6 +302,31 @@ key and certificate. Node-side software should accept the certificate only for t
 hardware the DGD currently holds, so a leaked key stops working when the DGD ends,
 whatever the certificate's validity period.
 
+## TensorRT-LLM Multinode MPI SSH Key
+
+For DGDs recorded as created by operator `1.8.0` or newer, operator-generated
+TensorRT-LLM leader and worker volumes use `mpi-ssh-<DGD UID>` in the DGD's
+namespace. Each eligible DGD owns an immutable Secret with its own
+`private.key` and `private.key.pub`. The volume name, `/ssh-pk` mount path, and
+`0644` mode stay unchanged; launch scripts copy the keys into `$HOME/.ssh`
+and set their permissions before use.
+
+Authored native sidecar volumes, selected keys, modes, and mounts remain as
+written. Pods that mount the configured shared MPI SSH Secret share its key
+pair with every other workload that mounts it; they do not get per-DGD key
+isolation. To give each DGD its own key, use operator-generated TensorRT-LLM
+multinode volumes. SnapshotJob Pods also retain their authored references.
+
+The recorded version comes from the operator chart's `appVersion`. DGDs
+recorded before `1.8.0` and standalone DCDs retain existing shared-key
+behavior. Legacy multinode graphs still receive the namespace copy,
+including when their containers reference it through environment variables.
+
+To rotate or recover a deleted key, delete and recreate the DGD. Its new UID
+gives it a new Secret name and key, and garbage collection removes the old
+owned Secret. The operator records initial key creation before rendering
+workloads and refuses to replace a lost key under the same name.
+
 ## Reporting a Vulnerability
 
 To report a potential security vulnerability in Dynamo, follow the process in

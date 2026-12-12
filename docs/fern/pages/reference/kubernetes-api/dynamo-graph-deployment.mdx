@@ -48,6 +48,29 @@ spec:
               image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.4.0
 ```
 
+## MPI SSH Key Selection
+
+DGDs recorded as created by operator `1.8.0` or newer use an immutable
+`mpi-ssh-<DGD UID>` Secret in their namespace for operator-generated
+TensorRT-LLM multinode volumes. The volume name, mount path, and `0644` mode
+stay unchanged. Authored native sidecar volumes and SnapshotJob references
+remain as written. Pods that mount the shared Secret still share its key
+pair with other workloads. Use operator-generated TensorRT-LLM multinode
+volumes to give each DGD its own key.
+
+Older DGDs retain the shared Secret and namespace replication, including
+references from environment variables. The recorded origin comes from the
+chart's `appVersion`.
+
+The key is created once during the DGD's lifetime. If it is deleted, recreate
+the DGD to recover. The new DGD gets a new UID, Secret name, and key; garbage
+collection removes the old owned Secret. The operator records initial key
+creation before rendering workloads and does not replace a lost key under
+its old name. Admission permits only the operator to set
+`nvidia.com/mpi-ssh-key-created` to the DGD UID and rejects changes or removal
+once set. Keep this annotation out of authored manifests. The controller
+confirms a missing key on the API server before requiring DGD recreation.
+
 ## Grove multinode restart cascade (opt-in)
 
 Set `metadata.annotations["nvidia.com/grove-recreate-group-on-pod-restart"]: "true"` on a Grove-backed DGD to delete all Pods of an eligible multi-node replica when any of its containers restarts, instead of restarting the container in place; Grove then creates replacement Pods that must be scheduled again. Use it for multi-node backends, such as vLLM, whose peers do not exit when the leader or a worker restarts. The operator waits until the triggering Pod is at least 60 seconds old before cascading, and an operator restart can lose an in-flight update or pending delay. Inter-pod GMS, failover (intra-pod and inter-pod), and LPX components are rejected at admission and excluded. Each recreation records a `Warning` event with reason `MultinodeRestartCascade` on the DGD (with the restarted Pod as the related object), so you can confirm it with `kubectl describe dgd` or `kubectl get events --field-selector reason=MultinodeRestartCascade`.

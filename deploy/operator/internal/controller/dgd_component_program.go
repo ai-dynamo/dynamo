@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -44,6 +45,7 @@ func (r *DynamoGraphDeploymentReconciler) newComponentProgram() *componentProgra
 	return &componentProgram{
 		sharedResources: newDGDSharedResourcesReconciler(
 			r.Client,
+			r.APIReader,
 			r.Recorder,
 			r.Config,
 			r.RuntimeConfig,
@@ -112,6 +114,12 @@ func (p *componentProgram) Reconcile(
 	checkpoints, err := p.sharedResources.Reconcile(ctx, req.DGD)
 	if checkpoints.Statuses != nil {
 		programResult.Status.Checkpoints = checkpoints.Statuses
+	}
+
+	// Persist the key marker in a separate pass before rendering workloads.
+	if errors.Is(err, errMPISSHKeyPending) {
+		programResult.Requeue = true
+		return programResult, nil
 	}
 	if err != nil {
 		return programResult, err

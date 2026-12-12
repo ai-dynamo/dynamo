@@ -35,6 +35,16 @@ spec:
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.4.0
 ```
 
+## MPI SSH Key Selection
+
+Graph-owned DCDs select their parent graph from the controller owner UID. For
+inherited PodTemplate origins `1.8.0` and newer, operator-generated TensorRT-LLM
+multinode volumes use the graph's `mpi-ssh-<DGD UID>` Secret. The volume name,
+mount path, and `0644` mode stay unchanged. Authored native sidecar volumes,
+older graph-owned DCDs, and standalone DCDs keep their existing references.
+
+See the [DGD MPI SSH key contract](dynamo-graph-deployment.mdx#mpi-ssh-key-selection).
+
 ## Spec reference
 
 The DCD spec contains `backendFramework`, general environment defaults in `env`, and the [shared component spec](#shared-component-spec) inlined at the same level.

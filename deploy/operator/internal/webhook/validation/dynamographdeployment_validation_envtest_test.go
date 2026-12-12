@@ -53,18 +53,20 @@ type dgdAdmissionTestCase struct {
 	deployment         runtime.Object
 	oldDeployment      runtime.Object
 	oldBeforeUpdate    runtime.Object
-	mutateRequest      func(*testing.T, map[string]any) // mutates the source-version request map
-	groveDisabled      bool                             // disables the configured Grove pathway
-	lpxDisabled        bool                             // disables the LPX integration
-	checkpointOff      bool                             // disables checkpoint creation and restore
-	seedWithoutWebhook bool                             // seeds oldDeployment without validating it
-	terminating        bool                             // deletes the seeded object so the update runs while it terminates
-	username           string                           // supplies the admission request identity
+	mutateRequest      func(*testing.T, map[string]any)             // mutates the source-version request map
+	mutateUpdate       func(*testing.T, *unstructured.Unstructured) // mutates the update after the stored UID is available
+	groveDisabled      bool                                         // disables the configured Grove pathway
+	lpxDisabled        bool                                         // disables the LPX integration
+	checkpointOff      bool                                         // disables checkpoint creation and restore
+	seedWithoutWebhook bool                                         // seeds oldDeployment without validating it
+	terminating        bool                                         // deletes the seeded object so the update runs while it terminates
+	username           string                                       // supplies the admission request identity
 
 	wantSchemaErr          string
 	wantCELErr             string
 	wantAdmissionErrs      []string
 	wantWebhookErrs        []string
+	wantFieldErrors        field.ErrorList
 	wantWarnings           []string
 	notWantErr             string
 	wantPodAnnotations     map[string]string
@@ -4995,6 +4997,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	t.Log("Validate explicit Retune ownership and type-selected frontend wiring in both APIs")
 	tests = append(tests, retuneDGDAdmissionCases(t)...)
 
+	t.Log("Check MPI SSH key provisioning metadata through both served APIs")
+	tests = append(tests, mpiSSHKeyDGDAdmissionCases(t)...)
+
 	t.Log("Own one topology fixture for all DGD admission scenarios")
 	createTestClusterTopology(t, admissionEnv.ForTest(t))
 
@@ -5007,6 +5012,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				oldObject:          tt.oldDeployment,
 				oldBeforeUpdate:    tt.oldBeforeUpdate,
 				mutateObject:       tt.mutateRequest,
+				mutateUpdateObject: tt.mutateUpdate,
 				gates:              gates,
 				seedWithoutWebhook: tt.seedWithoutWebhook,
 				terminating:        tt.terminating,
@@ -5015,6 +5021,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				wantCELError:       tt.wantCELErr,
 				wantAdmissionErrs:  tt.wantAdmissionErrs,
 				wantWebhookErrors:  tt.wantWebhookErrs,
+				wantFieldErrors:    tt.wantFieldErrors,
 				wantWarnings:       tt.wantWarnings,
 				notWantError:       tt.notWantErr,
 			}
@@ -5034,6 +5041,126 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			assertDGDAdmissionDefaults(t, actual, tt)
 		})
 	}
+}
+
+// mpiSSHKeyDGDAdmissionCases adds provisioning transitions to the shared admission table.
+func mpiSSHKeyDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
+	t.Helper()
+	markerPath := field.NewPath("metadata", "annotations").Key(consts.KubeAnnotationMPISSHKeyCreated)
+	var tests []dgdAdmissionTestCase
+	for _, alpha := range []bool{false, true} {
+		// Creation must not carry a provisioning record, even from the operator.
+		for _, username := range []string{"system:serviceaccount:default:regular-user", admissionOperatorPrincipal} {
+			for _, value := range []string{"", "previous-uid"} {
+				created := betaDGDForAdmission(nil)
+				created.Annotations = map[string]string{consts.KubeAnnotationMPISSHKeyCreated: value}
+				entry := dgdAdmissionTestCase{
+					name:            fmt.Sprintf("MPI key create alpha=%t caller=%s value=%q", alpha, username, value),
+					deployment:      created,
+					username:        username,
+					wantFieldErrors: field.ErrorList{field.Forbidden(markerPath, "may only be set by the Dynamo operator after creation")},
+				}
+				if alpha {
+					converted := alphaDGDForAdmission(nil)
+					if err := converted.ConvertFrom(created); err != nil {
+						t.Fatal(err)
+					}
+					entry.deployment = converted
+				}
+				tests = append(tests, entry)
+			}
+		}
+
+		// Metadata ownership remains enforced while finalizers hold a DGD terminating.
+		for _, terminating := range []bool{false, true} {
+			for _, username := range []string{"system:serviceaccount:default:regular-user", admissionOperatorPrincipal, ""} {
+				for _, transition := range []string{"set current UID", "set other UID", "set empty UID", "unchanged", "replace", "remove"} {
+					old := betaDGDForAdmission(nil)
+					if terminating {
+						old = betaTerminatingDGDForAdmission(nil)
+					}
+					if old.Annotations == nil {
+						old.Annotations = map[string]string{}
+					}
+					old.Annotations["example.com/owner"] = "test"
+					if transition == "unchanged" || transition == "replace" || transition == "remove" {
+						old.Annotations[consts.KubeAnnotationMPISSHKeyCreated] = "recorded-uid"
+					}
+					updated := old.DeepCopy()
+					updated.Labels = map[string]string{"example.com/unrelated": "edit"}
+					entry := dgdAdmissionTestCase{
+						name:               fmt.Sprintf("MPI key update alpha=%t terminating=%t caller=%s %s", alpha, terminating, username, transition),
+						deployment:         updated,
+						oldDeployment:      old,
+						seedWithoutWebhook: true,
+						terminating:        terminating,
+						username:           username,
+					}
+
+					// An initial record must come from the operator and name the live UID.
+					switch transition {
+					case "set current UID", "set other UID", "set empty UID":
+						if username != admissionOperatorPrincipal {
+							entry.wantFieldErrors = append(entry.wantFieldErrors, field.Forbidden(markerPath, "may only be set by the Dynamo operator"))
+						}
+						if transition == "set current UID" {
+							entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+								t.Helper()
+								annotations := current.GetAnnotations()
+								if annotations == nil {
+									annotations = map[string]string{}
+								}
+								annotations[consts.KubeAnnotationMPISSHKeyCreated] = string(current.GetUID())
+								current.SetAnnotations(annotations)
+							}
+						} else {
+							value := "other-uid"
+							if transition == "set empty UID" {
+								value = ""
+							}
+							entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+								t.Helper()
+								annotations := current.GetAnnotations()
+								annotations[consts.KubeAnnotationMPISSHKeyCreated] = value
+								current.SetAnnotations(annotations)
+							}
+							entry.wantFieldErrors = append(entry.wantFieldErrors, field.Invalid(markerPath, value, "must match the DGD UID"))
+						}
+					case "replace":
+						entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+							t.Helper()
+							annotations := current.GetAnnotations()
+							annotations[consts.KubeAnnotationMPISSHKeyCreated] = "other-uid"
+							current.SetAnnotations(annotations)
+						}
+						entry.wantFieldErrors = field.ErrorList{field.Invalid(markerPath, "other-uid", apivalidation.FieldImmutableErrorMsg)}
+					case "remove":
+						entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+							t.Helper()
+							annotations := current.GetAnnotations()
+							delete(annotations, consts.KubeAnnotationMPISSHKeyCreated)
+							current.SetAnnotations(annotations)
+						}
+						entry.wantFieldErrors = field.ErrorList{field.Invalid(markerPath, nil, apivalidation.FieldImmutableErrorMsg)}
+					}
+
+					// Conversion preserves metadata, so both versions reach the same rules.
+					if alpha {
+						previous, converted := alphaDGDForAdmission(nil), alphaDGDForAdmission(nil)
+						if err := previous.ConvertFrom(old); err != nil {
+							t.Fatal(err)
+						}
+						if err := converted.ConvertFrom(updated); err != nil {
+							t.Fatal(err)
+						}
+						entry.oldDeployment, entry.deployment = previous, converted
+					}
+					tests = append(tests, entry)
+				}
+			}
+		}
+	}
+	return tests
 }
 
 // probeDGDAdmissionCases builds probe rows for the shared DGD admission table.
