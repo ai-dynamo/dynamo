@@ -157,11 +157,14 @@ pub fn create_handle_with_model_override(
     // `capture_enabled()` is `policy.enabled && CAPTURE_ACTIVE`: it additionally
     // requires request trace initialization, so a stale payload handle cannot be
     // created before/after the request trace lifecycle.
+    // Sampling runs before the request is cloned, so a dropped request costs one hash.
+    let emit_request_payload = policy.emit_request_payload_records()
+        && super::config::payload_sampled(request_id, policy.payload_sample_ratio);
     create_handle_with_config(
         req,
         request_id,
         super::config::capture_enabled(),
-        policy.emit_request_payload_records(),
+        emit_request_payload,
         http_request_headers,
         model_override,
     )
