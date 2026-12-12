@@ -6,6 +6,7 @@ use crate::{
     FindBestMatchAdmission,
     routing_host::{kv_selection::SelectionOutcome, request_guard::RouteObservation},
 };
+use dynamo_model_card::local_model::runtime_config::TOPOLOGY_TAINT_PREFIX;
 
 impl RoutingHost {
     #[allow(clippy::too_many_arguments)]
@@ -148,6 +149,7 @@ impl RoutingHost {
         let (mut selection, affinity) = match select().await {
             Ok(selection) => selection,
             Err(error) => {
+                let error = self.decode_domain_unreachable(request, error);
                 if let Some(mut lifecycle) = lifecycle.take() {
                     if let Some(classifier_error) = classification_failure(&error) {
                         lifecycle.abort(Some(classifier_abort_error(classifier_error)));
@@ -704,5 +706,108 @@ impl RoutingHost {
             stream,
             booking,
         })
+    }
+
+    /// A decode leg that carries staged KV, when its prefill worker's required KV-transfer domain
+    /// has no available decode worker, fails as `WorkerUnavailable` rather than an internal,
+    /// overload or retries-exhausted error. Only the domain's `dynamo.topology/` taints are
+    /// judged: a leg whose domain has decode workers but none with the request's other required
+    /// taints keeps its error. The prefill worker is excluded from a migration retry, which would
+    /// otherwise pick it again, and the prefill hop cancels a still-running bootstrap prefill,
+    /// whose KV no decode worker will pull.
+    pub(super) fn decode_domain_unreachable(
+        &self,
+        request: &PreprocessedRequest,
+        error: Error,
+    ) -> Error {
+        // Checked first: it is one field, and it returns for every aggregated and unstaged leg.
+        if !request.staged_kv_cleanup {
+            return error;
+        }
+        // Only "no worker to choose" outcomes: none matched, or a retry's exclusions left none,
+        // which migration reports as unavailable, or as exhausted after an overloaded attempt.
+        // Without an exclusion, an unavailable or exhausted error is a policy-filter rejection or
+        // a pool overload, whose domain has a decode worker, so it skips the scan below.
+        // Cancellation, deadlines and invalid requests keep their own class.
+        let no_candidate = error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<KvSchedulerError>(),
+                Some(KvSchedulerError::NoEndpoints)
+            )
+        }) || (request
+            .migration_state
+            .as_ref()
+            .is_some_and(|state| !state.excluded_worker_ids().is_empty())
+            && match_error_chain(
+                error.as_ref(),
+                &[ErrorType::Unavailable, ErrorType::ResourceExhausted],
+                &[
+                    ErrorType::Cancelled,
+                    ErrorType::DeadlineExceeded,
+                    ErrorType::InvalidArgument,
+                ],
+            ));
+        // Classifier failures are other scheduler errors, so they keep their own response.
+        if !no_candidate {
+            return error;
+        }
+        let routing = request.routing.as_ref();
+        let domain_taints: Vec<&String> = routing
+            .and_then(|routing| routing.routing_constraints.as_ref())
+            .map(|constraints| {
+                constraints
+                    .required_taints
+                    .iter()
+                    .filter(|taint| taint.starts_with(TOPOLOGY_TAINT_PREFIX))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if domain_taints.is_empty() {
+            return error;
+        }
+        // Judge the domain itself, ignoring migration exclusions: a retry whose own exclusions
+        // empty the candidate set must still be reported here.
+        let available = self.inner.client.available_instance_ids();
+        let domain_has_decode =
+            self.kv_router()
+                .workers_with_configs
+                .borrow()
+                .iter()
+                .any(|(worker_id, config)| {
+                    available.as_ref().is_none_or(|ids| ids.contains(worker_id))
+                        && domain_taints
+                            .iter()
+                            .all(|taint| config.taints.contains(*taint))
+                });
+        if domain_has_decode {
+            return error;
+        }
+        let prefill_worker_id = routing.and_then(|routing| routing.prefill_worker_id);
+        // Debug, not warn: migration already logs each retry with this error's message.
+        tracing::debug!(
+            ?prefill_worker_id,
+            ?domain_taints,
+            %error,
+            "No available decode worker in the prefill worker's KV-transfer domain"
+        );
+        let domain = domain_taints
+            .iter()
+            .map(|taint| taint.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let prefill = prefill_worker_id.map_or_else(|| "unknown".to_string(), |id| id.to_string());
+        let unavailable = DynamoError::builder()
+            .error_type(ErrorType::WorkerUnavailable)
+            .message(format!(
+                "no available decode worker in KV-transfer domain {domain} of prefill worker \
+                 {prefill}: {error}"
+            ))
+            .build();
+        if let (Some(state), Some(prefill_worker_id)) =
+            (request.migration_state.as_ref(), prefill_worker_id)
+        {
+            state.record_failure(prefill_worker_id, Some(unavailable.clone()));
+        }
+        unavailable.into()
     }
 }
