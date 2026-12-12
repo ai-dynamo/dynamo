@@ -159,7 +159,7 @@ Review the assigned DGD and any support manifests explicitly included in the han
 - model download or validation jobs
 - secrets referenced by `secretKeyRef`, `envFromSecret`, or `imagePullSecrets`
 - GPU requests, node selectors, tolerations, and GPU SKU expectations
-- ModelExpress server, when a worker selects the ModelExpress loader (`--load-format modelexpress` for vLLM,
+- ModelExpress server, when a worker selects the ModelExpress loader (`--load-format modelexpress` or `mx` for vLLM,
   `--remote-instance-weight-loader-backend modelexpress` for SGLang) without `MX_METADATA_BACKEND=k8s-service`:
   confirm read-only that the Service named by the worker's `MODEL_EXPRESS_URL` or `MX_SERVER_ADDRESS` exists
   (`MODEL_EXPRESS_URL` takes precedence, and the operator can inject it). Setup belongs to the ModelExpress
@@ -347,8 +347,8 @@ the candidate's changed knob is live (applied YAML plus a passing smoke request 
 response before validation and write it unchanged to `api_response`; on failure, preserve the full API error body.
 
 When the changed knob enables ModelExpress P2P, the evidence is an `RDMA transfer complete` line in the main-container
-log of a worker replica that started after the first was ready. The first replica loads from storage, so with one
-replica per worker component, record that P2P is configured but was not exercised.
+log of a worker replica. The first worker to load reads from storage, so if no worker logs that line, record that P2P
+is configured but was not exercised.
 
 ## Examples
 
