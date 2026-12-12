@@ -5,8 +5,7 @@
 
 Asserts the canary HEALTH_CHECK_KEY marker is layered onto each Vllm probe
 payload via the to_dict() override and survives DYN_HEALTH_CHECK_PAYLOAD env
-overrides. No vllm handler branches on the marker today; this is wire-format
-parity with trtllm/sglang for any future marker-gated behavior.
+overrides. Covers the Duru handler bypass for marked probes.
 """
 
 import base64
@@ -18,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from dynamo.health_check import HEALTH_CHECK_KEY
+from dynamo.vllm import handlers
 from dynamo.vllm.handlers import build_sampling_params, build_sampling_params_openai
 from dynamo.vllm.health_check import (
     VllmEmbeddingHealthCheckPayload,
@@ -161,3 +161,37 @@ def test_mask_mode_canary_passes_vllm_sampling_checks(cls):
     params = build_sampling_params_openai(text_payload, {})
     assert params.temperature > 0
     assert params.top_k > 0
+
+
+def test_duru_worker_canary_has_no_router_identity(monkeypatch):
+    monkeypatch.setattr(handlers, "_DURU_ACCOUNTING_ENABLED", True)
+    extras = {"duru_request_id": "old", "other": 1}
+    params = SimpleNamespace(n=1, extra_args=extras)
+    handlers._bind_duru_request_id(params, "probe", {HEALTH_CHECK_KEY: True})
+    assert params.extra_args == {"other": 1}
+    assert extras["duru_request_id"] == "old"
+    handlers._bind_duru_request_id(params, "ordinary", {})
+    assert params.extra_args == {"other": 1, "duru_request_id": "ordinary"}
+
+
+def test_duru_pre_execution_rejection(monkeypatch):
+    monkeypatch.setattr(handlers, "_DURU_ACCOUNTING_ENABLED", True)
+    with pytest.raises(
+        handlers.RequestRejectedBeforeExecution, match="worker limit of 2"
+    ):
+        with handlers._duru_input_validation({"token_ids": [1, 2, 3]}, 2):
+            pytest.fail("an oversized request reached submission")
+
+    with pytest.raises(
+        handlers.RequestRejectedBeforeExecution, match="Invalid generation request"
+    ):
+        with handlers._duru_input_validation({"token_ids": [1, 2]}, 2):
+            raise ValueError("private input details")
+
+    with pytest.raises(RuntimeError, match="unrelated"):
+        with handlers._duru_input_validation({}, 2):
+            raise RuntimeError("unrelated")
+
+    monkeypatch.setattr(handlers, "_DURU_ACCOUNTING_ENABLED", False)
+    with handlers._duru_input_validation({"token_ids": [1, 2, 3]}, 2):
+        pass

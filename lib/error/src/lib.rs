@@ -424,6 +424,8 @@ impl ErrorReason {
         Ok(Self(value))
     }
 
+    pub const REJECTED_BEFORE_EXECUTION: &'static str = "backend.rejected_before_execution";
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -433,9 +435,10 @@ impl ErrorReason {
             "runtime.unclassified" | "runtime.invalid_error" | "runtime.internal" => {
                 Some(ErrorClass::Internal)
             }
-            "request.invalid_argument" | "backend.invalid_argument" | "request.invalid" => {
-                Some(ErrorClass::InvalidRequest)
-            }
+            Self::REJECTED_BEFORE_EXECUTION
+            | "request.invalid_argument"
+            | "backend.invalid_argument"
+            | "request.invalid" => Some(ErrorClass::InvalidRequest),
             "transport.cannot_connect"
             | "transport.disconnected"
             | "backend.unavailable"
