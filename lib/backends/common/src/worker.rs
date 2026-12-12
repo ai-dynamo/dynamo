@@ -8,7 +8,7 @@
 //! over the engine type so a PyO3-wrapped engine can feed in through the
 //! same `Arc<dyn LLMEngine>` path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,6 +231,9 @@ pub struct WorkerConfig {
     pub media_fetcher: Option<MediaFetcher>,
     /// Deployment-level default thinking mode written to runtime metadata.
     pub default_thinking_mode: Option<String>,
+    /// Operator entries for `runtime_data` of the model card. An entry replaces the entry
+    /// that the engine gives for the same key.
+    pub runtime_data: HashMap<String, serde_json::Value>,
 }
 
 impl WorkerConfig {
@@ -270,6 +273,7 @@ impl Default for WorkerConfig {
             media_decoder: None,
             media_fetcher: None,
             default_thinking_mode: None,
+            runtime_data: HashMap::new(),
         }
     }
 }
@@ -2268,6 +2272,7 @@ pub(crate) async fn build_local_model(
     };
 
     let mut runtime_data = engine_config.runtime_data.clone();
+    runtime_data.extend(config.runtime_data.clone());
     if config.route_to_encoder {
         runtime_data.insert(
             "encoder_result_handoff".to_string(),

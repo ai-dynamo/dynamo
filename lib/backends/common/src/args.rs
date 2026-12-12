@@ -147,6 +147,30 @@ impl CommonArgs {
     }
 }
 
+/// One `KEY=JSON` entry for `runtime_data` of the model card. A binary reads these entries
+/// from a repeatable argument and puts them into [`WorkerConfig::runtime_data`].
+#[derive(Clone, Debug)]
+pub struct RuntimeDataEntry {
+    pub key: String,
+    pub value: serde_json::Value,
+}
+
+impl std::str::FromStr for RuntimeDataEntry {
+    type Err = String;
+
+    fn from_str(entry: &str) -> Result<Self, Self::Err> {
+        let (key, value) = entry
+            .split_once('=')
+            .ok_or_else(|| "the entry must be KEY=JSON".to_string())?;
+        let value = serde_json::from_str(value)
+            .map_err(|error| format!("the value of {key} is not JSON: {error}"))?;
+        Ok(Self {
+            key: key.to_string(),
+            value,
+        })
+    }
+}
+
 fn parse_worker_namespace(namespace: &str) -> Result<String, std::convert::Infallible> {
     let Ok(suffix) = std::env::var("DYN_NAMESPACE_WORKER_SUFFIX") else {
         return Ok(namespace.to_owned());
