@@ -275,11 +275,6 @@ struct DisaggFixture {
 struct PrefillWiring {
     /// Installed on the prefill binding's `KvRouter`, as an activated binding has it.
     classifier: Option<Box<dyn RequestClassifier>>,
-    /// The frontend's plugin bundle, as `ModelWatcher` hands it to the prefill router.
-    plugins: Option<crate::plugins::RouterPluginBuilder>,
-    /// The prefill router's own config; `Some` also connects the decode host, as
-    /// conditional disaggregation needs.
-    router_config: Option<KvRouterConfig>,
     /// The prefill binding's router mode; `None` is KV. Only a KV-routed binding can have
     /// the classifier.
     prefill_mode: Option<RouterMode>,
@@ -489,48 +484,23 @@ impl DisaggFixture {
         };
 
         let (_activation_tx, activation_rx) = oneshot::channel();
-        let connects_decode_host = wiring.router_config.is_some();
-        let prefill_router = match wiring.plugins {
-            Some(plugins) => PrefillRouter::new_with_plugins(
-                Some(activation_rx),
-                Arc::new(TestEndpointProvider::default()),
-                decode_mode,
-                false,
-                16,
-                wiring.router_config,
-                plugins,
-                None,
-                None,
-                SessionAffinityMode::Hard,
-                "model".to_string(),
-                namespace.to_string(),
-                LoadThresholdHandle::new(Default::default()),
-                CancellationToken::new(),
-                None,
-            ),
-            None => PrefillRouter::new_with_selection_policy(
-                Some(activation_rx),
-                Arc::new(TestEndpointProvider::default()),
-                decode_mode,
-                false,
-                16,
-                wiring.router_config,
-                SelectionPolicySource::Registry,
-                None,
-                None,
-                SessionAffinityMode::Hard,
-                "model".to_string(),
-                namespace.to_string(),
-                LoadThresholdHandle::new(Default::default()),
-                CancellationToken::new(),
-                None,
-            ),
-        };
-        if connects_decode_host {
-            prefill_router
-                .set_decode_routing_host(decode_host.clone())
-                .unwrap();
-        }
+        let prefill_router = PrefillRouter::new_with_selection_policy(
+            Some(activation_rx),
+            Arc::new(TestEndpointProvider::default()),
+            decode_mode,
+            false,
+            16,
+            None,
+            SelectionPolicySource::Registry,
+            None,
+            None,
+            SessionAffinityMode::Hard,
+            "model".to_string(),
+            namespace.to_string(),
+            LoadThresholdHandle::new(Default::default()),
+            CancellationToken::new(),
+            None,
+        );
         // An activated binding shares the runtime it installs with its router.
         if let Some(runtime) = classifier_runtime {
             assert!(
@@ -1317,9 +1287,9 @@ async fn retry_without_a_prefill_target_completes_the_parked_lifecycle() {
 #[tokio::test]
 async fn retry_on_a_binding_without_the_classifier_keeps_the_classified_attempts_worker() {
     // A prefill target that is not KV-routed replaced the one that classified the request.
-    for (namespace, router_config, prefill_fails) in [
-        ("test-prefill-cls-retry-unowned", None, false),
-        ("test-prefill-cls-retry-unowned-fails", None, true),
+    for (namespace, prefill_fails) in [
+        ("test-prefill-cls-retry-unowned", false),
+        ("test-prefill-cls-retry-unowned-fails", true),
     ] {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let prefill_dispatch = ScriptedDispatch::new(vec![if prefill_fails {
@@ -1337,7 +1307,6 @@ async fn retry_on_a_binding_without_the_classifier_keeps_the_classified_attempts
             namespace,
             RouterMode::KV,
             PrefillWiring {
-                router_config,
                 prefill_mode: Some(RouterMode::RoundRobin),
                 ..Default::default()
             },
