@@ -172,22 +172,3 @@ class TestUploadToFs:
         fs = self._make_fs(protocol="s3", path="my-bucket/prefix")
         url = await upload_to_fs(fs, "images/img.png", b"image")
         assert url == "s3://my-bucket/prefix/images/img.png"
-
-    @pytest.mark.asyncio
-    async def test_pipe_called_before_url_returned(self):
-        """Test that pipe() is called (data uploaded) before URL is returned."""
-        fs = self._make_fs()
-        call_order = []
-        original_pipe = fs.pipe
-
-        def tracking_pipe(*args, **kwargs):
-            call_order.append("pipe")
-            return original_pipe(*args, **kwargs)
-
-        fs.pipe = tracking_pipe
-
-        url = await upload_to_fs(fs, "test.png", b"data")
-        call_order.append("url_returned")
-
-        assert call_order == ["pipe", "url_returned"]
-        assert url

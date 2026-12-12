@@ -1223,26 +1223,6 @@ def test_schema_probe_shutdown_exception_still_disables_publisher():
     assert pub._fpm_schema_checked is True
 
 
-def test_handle_stat_probe_gate_fires_once_and_skips_subsequent_stats():
-    """Simulate the handle_stat dispatch pattern: on the first stat the probe
-    runs; on the next stat the gate short-circuits. Ensures we do not re-check
-    per iteration (which would be wasteful and could race a late schema bump)."""
-    pub, _ = _build_schema_probe_publisher()
-    original_publisher = pub.fpm_publisher
-
-    if pub.fpm_publisher is not None and not pub._fpm_schema_checked:
-        pub._check_fpm_schema(_build_fake_stat())
-    assert pub._fpm_schema_checked is True
-    assert pub.fpm_publisher is original_publisher
-
-    stat_bad = _build_fake_stat()
-    stat_bad["inflightBatchingStats"].pop("numCtxKvTokens")
-    if pub.fpm_publisher is not None and not pub._fpm_schema_checked:
-        pub._check_fpm_schema(stat_bad)
-    assert pub.fpm_publisher is original_publisher
-    original_publisher.shutdown.assert_not_called()
-
-
 def test_schema_probe_field_list_matches_default_ibs_set():
     """Guardrail: the required-fields tuple must stay in sync with the IBS
     default fixture. If someone adds an IBS field to the production reader

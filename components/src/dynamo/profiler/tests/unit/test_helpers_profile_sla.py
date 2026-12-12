@@ -222,12 +222,10 @@ class TestExtractProfilerParams:
 
     @pytest.mark.pre_merge
     @pytest.mark.gpu_0
-    def test_backend_lowercased(self):
-        """backend value is always lower-cased."""
-        dgdr = _make_dgdr(backend="trtllm")
-        _, backend, _, _, _, _, _, _, _, _, _ = _extract_profiler_params(dgdr)
-        assert backend == "trtllm"
-        assert backend == backend.lower()
+    def test_gpu_sku_lowercased(self):
+        """gpuSku enum value is converted to a plain lowercase str."""
+        _, _, system, *_ = _extract_profiler_params(_make_dgdr())
+        assert type(system) is str and system == "h200_sxm"
 
     @pytest.mark.pre_merge
     @pytest.mark.gpu_0

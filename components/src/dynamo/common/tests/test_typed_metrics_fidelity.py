@@ -165,3 +165,31 @@ def test_extra_metric_prefixes_pass_expfmt_filter(monkeypatch: pytest.MonkeyPatc
     assert "myconnector_hits_total" in output
     assert "# HELP myconnector_hits_total" in output
     assert "unrelated_total" not in output
+
+
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
+def test_get_prometheus_expfmt_all_excluded_returns_empty():
+    registry = CollectorRegistry()
+    Counter("python_gc", "GC", registry=registry).inc()
+    Histogram("trtllm_lat", "Lat", buckets=[0.1], registry=registry).observe(0.05)
+    Counter("sglang:req", "Req", registry=registry).inc(2)
+
+    assert (
+        get_prometheus_expfmt(
+            registry, exclude_prefixes=["python_", "trtllm_", "sglang:"]
+        )
+        == ""
+    )
+
+
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
+def test_get_prometheus_expfmt_error_handling():
+    class BrokenRegistry:
+        def collect(self):
+            raise RuntimeError("Registry error")
+
+    assert get_prometheus_expfmt(BrokenRegistry()) == ""

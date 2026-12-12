@@ -29,44 +29,24 @@ pytestmark = [
 # --- endpoint_slug ---------------------------------------------------------
 
 
-def test_endpoint_slug_only_uses_dynamo_safe_chars():
-    """Slug must be restricted to [a-z0-9_-]; anything else breaks NATS/discovery keys."""
-    slug = endpoint_slug("My.Model/With Spaces,commas")
+@pytest.mark.parametrize(
+    ("raw", "expected_prefix"),
+    [
+        ("My.Model/With Spaces,commas", "my_model_with_spaces_commas"),
+        ("MyModel", "mymodel"),
+        ("nop_TYPE_BOOL_-1,-1", "nop_type_bool_-1_-1"),
+        ("abc-123_XYZ", "abc-123_xyz"),
+        ("identity", "identity"),
+    ],
+)
+def test_endpoint_slug_format_and_determinism(raw: str, expected_prefix: str):
+    slug = endpoint_slug(raw)
     assert re.fullmatch(r"[a-z0-9_-]+", slug), slug
-
-
-def test_endpoint_slug_lowercases_uppercase():
-    """Triton model names may be uppercase; slugs must not be, so they fit the
-    Dynamo endpoint character set."""
-    slug = endpoint_slug("MyModel")
-    assert slug.startswith("mymodel_")
-
-
-def test_endpoint_slug_replaces_disallowed_chars_with_underscore():
-    """Every char outside [a-z0-9_-] is folded to '_' (per util.endpoint_slug regex)."""
-    slug = endpoint_slug("nop_TYPE_BOOL_-1,-1")
-    # commas -> underscore; the '-' is allowed and preserved
-    prefix, _, _hash = slug.rpartition("_")
-    assert prefix == "nop_type_bool_-1_-1"
-
-
-def test_endpoint_slug_preserves_allowed_chars():
-    """[a-z0-9_-] pass through untouched."""
-    slug = endpoint_slug("abc-123_XYZ")
-    prefix, _, _hash = slug.rpartition("_")
-    assert prefix == "abc-123_xyz"
-
-
-def test_endpoint_slug_is_deterministic():
-    """Same input yields the same slug — required for stable registration keys."""
-    assert endpoint_slug("identity") == endpoint_slug("identity")
-
-
-def test_endpoint_slug_appends_8_char_hex_hash():
-    """The suffix is a lowercase-hex sha256 prefix of length 8."""
-    slug = endpoint_slug("identity")
-    _, _, suffix = slug.rpartition("_")
+    prefix, _, suffix = slug.rpartition("_")
+    assert prefix == expected_prefix
     assert re.fullmatch(r"[0-9a-f]{8}", suffix), suffix
+    if raw == "identity":
+        assert slug == "identity_689f6a62"
 
 
 def test_endpoint_slug_differentiates_prefix_collisions():

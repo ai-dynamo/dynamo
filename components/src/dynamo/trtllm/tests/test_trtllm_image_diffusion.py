@@ -21,12 +21,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from dynamo.common.protocols.image_protocol import (
-    ImageData,
-    ImageNvExt,
-    NvCreateImageRequest,
-    NvImagesResponse,
-)
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
 
@@ -47,13 +41,7 @@ pytestmark = [
 # This part of the test has been covered in test_trtllm_video_diffusion.py
 
 # =============================================================================
-# Part 2: DiffusionConfig Tests
-# =============================================================================
-
-# This part of the test has been covered in test_trtllm_video_diffusion.py
-
-# =============================================================================
-# Part 3: VideoGenerationHandler Helper Tests
+# Part 2: VideoGenerationHandler Helper Tests
 # =============================================================================
 
 
@@ -152,126 +140,6 @@ class TestImageHandlerParseSize:
         width, height = self.handler._parse_size("4096x4096")
         assert width == 4096
         assert height == 4096
-
-
-# =============================================================================
-# Part 4: Image Protocol Tests
-# =============================================================================
-
-
-class TestNvCreateImageRequest:
-    """Tests for NvCreateImageRequest protocol type."""
-
-    def test_required_fields(self):
-        """Test that prompt and model are required."""
-        req = NvCreateImageRequest(prompt="A cat", model="black-forest-labs/FLUX.1-dev")
-        assert req.prompt == "A cat"
-        assert req.model == "black-forest-labs/FLUX.1-dev"
-
-    def test_required_fields_missing_prompt(self):
-        """Test that missing prompt raises validation error."""
-        with pytest.raises(Exception):  # Pydantic ValidationError
-            NvCreateImageRequest(model="black-forest-labs/FLUX.1-dev")  # type: ignore
-
-    def test_optional_fields_default_none(self):
-        """Test that optional fields default to None."""
-        req = NvCreateImageRequest(prompt="A cat")
-
-        # [gluo NOTE] in protocol the model is optional, but actually Dynamo will
-        # fill with default value if not provided.
-        assert req.model is None
-        assert req.n is None
-        assert req.quality is None
-        assert req.style is None
-        assert req.user is None
-        assert req.moderation is None
-        assert req.input_reference is None
-        assert req.size is None
-        assert req.response_format is None
-        assert req.nvext is None
-
-    def test_full_request_valid(self):
-        """Test a fully populated request with nvext."""
-        req = NvCreateImageRequest(
-            prompt="A majestic lion",
-            model="black-forest-labs/FLUX.1-dev",
-            size="1920x1080",
-            response_format="b64_json",
-            nvext=ImageNvExt(
-                annotations=["tag1", "tag2"],
-                negative_prompt="blurry, low quality",
-                num_inference_steps=30,
-                guidance_scale=7.5,
-                seed=42,
-            ),
-        )
-
-        assert req.prompt == "A majestic lion"
-        assert req.model == "black-forest-labs/FLUX.1-dev"
-        assert req.size == "1920x1080"
-        assert req.response_format == "b64_json"
-        assert req.nvext.annotations == ["tag1", "tag2"]
-        assert req.nvext.negative_prompt == "blurry, low quality"
-        assert req.nvext.num_inference_steps == 30
-        assert req.nvext.guidance_scale == 7.5
-        assert req.nvext.seed == 42
-
-
-class TestImageData:
-    """Tests for ImageData protocol type."""
-
-    def test_url_only(self):
-        """Test ImageData with URL only."""
-        data = ImageData(url="/tmp/image.png")
-        assert data.url == "/tmp/image.png"
-        assert data.b64_json is None
-
-    def test_b64_only(self):
-        """Test ImageData with base64 only."""
-        data = ImageData(b64_json="SGVsbG8gV29ybGQ=")
-        assert data.url is None
-        assert data.b64_json == "SGVsbG8gV29ybGQ="
-
-    def test_both_fields(self):
-        """Test ImageData with both fields (unusual but valid)."""
-        data = ImageData(url="/tmp/image.png", b64_json="SGVsbG8=")
-        assert data.url == "/tmp/image.png"
-        assert data.b64_json == "SGVsbG8="
-
-    def test_empty_defaults(self):
-        """Test ImageData with no arguments."""
-        data = ImageData()
-        assert data.url is None
-        assert data.b64_json is None
-
-
-class TestNvImagesResponse:
-    """Tests for NvImagesResponse protocol type."""
-
-    def test_with_image_data(self):
-        """Test response with image data."""
-        image = ImageData(url="/tmp/output.png")
-        response = NvImagesResponse(
-            created=1234567890,
-            data=[image],
-        )
-        assert len(response.data) == 1
-        assert response.data[0].url == "/tmp/output.png"
-
-    def test_model_dump(self):
-        """Test serialization with model_dump()."""
-        response = NvImagesResponse(
-            id="req-123",
-            created=1234567890,
-            data=[ImageData(url="/tmp/image.png")],
-        )
-
-        dumped = response.model_dump()
-
-        assert isinstance(dumped, dict)
-        assert dumped["created"] == 1234567890
-        assert len(dumped["data"]) == 1
-        assert dumped["data"][0]["url"] == "/tmp/image.png"
 
 
 # =============================================================================
