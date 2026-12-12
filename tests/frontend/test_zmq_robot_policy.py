@@ -11,11 +11,8 @@ over gRPC. The HTTP system routes stay on ``--http-port``.
 
 from __future__ import annotations
 
-import importlib
-import sys
 import time
 from concurrent import futures
-from pathlib import Path
 
 import pytest
 import requests
@@ -32,55 +29,98 @@ pytestmark = [
     pytest.mark.gpu_0,
 ]
 
-PROTO = (
-    Path(__file__).resolve().parents[2] / "lib/backends/robot-policy/proto/policy.proto"
-)
 POLICY = "mock-policy"
 METADATA = msgpack.packb({"policy": POLICY})
 
 
-def _scheduler_stubs(out_dir: Path):
-    """Generate the scheduler's protobuf and gRPC modules into ``out_dir``."""
-    from grpc_tools import protoc
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
 
-    status = protoc.main(
-        [
-            "grpc_tools.protoc",
-            f"-I{PROTO.parent}",
-            f"--python_out={out_dir}",
-            f"--grpc_python_out={out_dir}",
-            str(PROTO),
-        ]
-    )
-    assert status == 0, "protoc failed to compile policy.proto"
-    sys.path.insert(0, str(out_dir))
-    try:
-        return importlib.import_module("policy_pb2"), importlib.import_module(
-            "policy_pb2_grpc"
-        )
-    finally:
-        sys.path.remove(str(out_dir))
+
+def _encode(fields: list[tuple[int, int | bytes]]) -> bytes:
+    """Encode protobuf fields: ints as varints, bytes as length-delimited."""
+    out = bytearray()
+    for number, value in fields:
+        if isinstance(value, int):
+            out += _varint(number << 3) + _varint(value)
+        else:
+            out += _varint(number << 3 | 2) + _varint(len(value)) + value
+    return bytes(out)
+
+
+def _decode(data: bytes) -> dict[int, int | bytes]:
+    """Decode the varint and length-delimited fields of a protobuf message."""
+    fields: dict[int, int | bytes] = {}
+    pos = 0
+
+    def varint() -> int:
+        nonlocal pos
+        value = shift = 0
+        while True:
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                return value
+
+    while pos < len(data):
+        key = varint()
+        if key & 7 == 0:
+            fields[key >> 3] = varint()
+        elif key & 7 == 2:
+            length = varint()
+            fields[key >> 3] = data[pos : pos + length]
+            pos += length
+        else:
+            raise AssertionError(f"unexpected wire type {key & 7}")
+    return fields
 
 
 @pytest.fixture
-def mock_scheduler(tmp_path):
-    """A gRPC policy scheduler that answers each observation with its own tick."""
+def mock_scheduler():
+    """A ``robotics.scheduler.v1.PolicyScheduler`` that answers each tick.
+
+    Messages are hand-encoded against ``lib/backends/robot-policy/proto/policy.proto``
+    so the test needs no generated stubs.
+    """
     import grpc
 
-    pb2, pb2_grpc = _scheduler_stubs(tmp_path)
-    observations: list = []
+    observations: list[dict[int, int | bytes]] = []
 
-    class Scheduler(pb2_grpc.PolicySchedulerServicer):
-        def Describe(self, request, context):
-            return pb2.PolicyInfo(model=POLICY, metadata=METADATA, max_batch=1)
+    def describe(_request: bytes, _context) -> bytes:
+        # PolicyInfo: model = 1, metadata = 2, max_batch = 4.
+        return _encode([(1, POLICY.encode()), (2, METADATA), (4, 1)])
 
-        def Predict(self, request, context):
-            observations.append(request)
-            action = msgpack.packb({"tick": request.tick, "actions": [0.1, 0.2]})
-            return pb2.Prediction(request_id=request.request_id, action=action)
+    def predict(request: bytes, _context) -> bytes:
+        # Observation: request_id = 1, tick = 4, observation = 6.
+        observation = _decode(request)
+        observations.append(observation)
+        action = msgpack.packb({"tick": observation.get(4, 0), "actions": [0.1, 0.2]})
+        # Prediction: request_id = 1, action = 2.
+        return _encode([(1, observation.get(1, b"")), (2, action)])
 
+    def unary(handler):
+        return grpc.unary_unary_rpc_method_handler(
+            handler,
+            request_deserializer=lambda data: data,
+            response_serializer=lambda data: data,
+        )
+
+    service = grpc.method_handlers_generic_handler(
+        "robotics.scheduler.v1.PolicyScheduler",
+        {"Describe": unary(describe), "Predict": unary(predict)},
+    )
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-    pb2_grpc.add_PolicySchedulerServicer_to_server(Scheduler(), server)
+    server.add_generic_rpc_handlers((service,))
     port = server.add_insecure_port("127.0.0.1:0")
     server.start()
     try:
@@ -150,8 +190,8 @@ def test_zmq_session_reaches_grpc_scheduler_through_router(
                     "tick": tick,
                     "actions": [0.1, 0.2],
                 }
-            assert [o.tick for o in observations] == [0, 1, 2]
-            assert msgpack.unpackb(observations[0].observation) == {"state": [0, 1]}
+            assert [o.get(4, 0) for o in observations] == [0, 1, 2]
+            assert msgpack.unpackb(observations[0][6]) == {"state": [0, 1]}
 
             socket.send_multipart([b"close", (1000).to_bytes(2, "big") + b"done"])
         finally:
