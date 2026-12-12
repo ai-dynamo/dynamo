@@ -48,6 +48,7 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     slots: &'a ActorSlots<P>,
     eligibility: &'a QueueEligibility,
     workers: &'a watch::Receiver<HashMap<WorkerId, C>>,
+    engine_index: &'a EngineIndex,
     gate: Option<&'a dyn DispatchGate>,
     /// The earliest recheck a held head asked for.
     gate_recheck_at: &'a Cell<Option<Instant>>,
@@ -106,6 +107,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                 if !all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
                     configs,
+                    (!configs.has_changed()).then_some(self.engine_index),
                     class.busy_thresholds,
                     routing,
                 ) {
@@ -175,6 +177,7 @@ impl<
             Option<&HeadRefresher>,
         ) -> R,
     ) -> R {
+        self.refresh_workers_generation();
         let gate_recheck_at = Cell::new(self.gate_recheck_at);
         self.class_room.clear();
         self.class_room.resize(self.pending.class_count(), None);
@@ -182,6 +185,7 @@ impl<
             slots: &self.slots,
             eligibility: &self.eligibility,
             workers: &self.workers_with_configs,
+            engine_index: &self.engine_index,
             gate,
             gate_recheck_at: &gate_recheck_at,
             reject: self.reject_thresholds.as_ref(),
@@ -217,7 +221,8 @@ impl<
             return drained.refresh_ended;
         }
         let mut capacity_all = drained.full_recheck;
-        if !capacity_all && scope.is_none() {
+        if !capacity_all && scope.is_none() && !self.capacity_workers.is_empty() {
+            self.refresh_workers_generation();
             // A changed worker without a config is gone: its lanes must look elsewhere.
             let configs = self.workers_with_configs.borrow();
             capacity_all = self
@@ -233,10 +238,15 @@ impl<
         match scope {
             Some(scope) => self.pending.recheck_blocked_lanes(scope),
             // Named workers freed: re-ask the lanes pinned or bound to them, and the session
-            // lanes, which may run on any of them.
+            // lanes, which may run on any of them. When a freed instance shares a backend
+            // engine with sibling instances (e.g. SGLang gateway children), wake lanes
+            // blocked on those siblings at the same DP rank as well.
             None => {
                 for &worker in &self.capacity_workers {
                     self.pending.recheck_worker(worker);
+                    for sibling in self.engine_index.siblings_for_rank(worker) {
+                        self.pending.recheck_worker(sibling);
+                    }
                 }
             }
         }

@@ -6,6 +6,13 @@
 
 use super::*;
 
+/// Whether any per-worker queue limit is configured on `class`.
+fn has_per_worker_queue_limit(class: &PolicyClassConfig) -> bool {
+    class.request_queue_limit_per_worker.is_some()
+        || class.raw_isl_token_queue_limit_per_worker.is_some()
+        || class.cached_token_queue_limit_per_worker.is_some()
+}
+
 /// How an arrival's attempt to enter its class queue ended.
 enum Insertion {
     /// The arrival entered the queue.
@@ -53,6 +60,9 @@ impl<
             eligibility_refresh,
         };
         let class = self.profile.class(class_index);
+        let never_queues = class.never_queues();
+        let queueing_enabled = class.queueing_enabled();
+        let busy_thresholds = class.busy_thresholds;
         let mut limits_now = decay_now;
         // With zero discovered workers every per-worker limit scales to zero and
         // `queue_rejection` would reject with `limit: 0`. Admit directly instead
@@ -64,9 +74,10 @@ impl<
         // admission semantics by admitting while a worker has prefill capacity,
         // and otherwise fall through so `queue_rejection` produces the same
         // limit-zero rejection the queued path always has.
-        if class.never_queues() {
-            let should_queue = class.queueing_enabled()
+        if never_queues {
+            let should_queue = queueing_enabled
                 && (self.pending.has_backlog(class_index) || {
+                    self.refresh_workers_generation();
                     let reject = (self.eligibility.exclusive && request.affinity_target.is_some())
                         .then_some(self.reject_thresholds.as_ref())
                         .flatten();
@@ -87,7 +98,8 @@ impl<
                             all_eligible_workers_full(
                                 &self.slots.worker_load_reader(decay_now),
                                 configs,
-                                class.busy_thresholds,
+                                (!configs.has_changed()).then_some(&self.engine_index),
+                                busy_thresholds,
                                 eligibility,
                             )
                         },
@@ -162,7 +174,12 @@ impl<
         let mut exposed = self.expire_due_classes(now);
         let priority_jump = queued.request.caller_hints.priority_jump;
         let strict_priority = queued.request.caller_hints.strict_priority;
-        let worker_count = self.workers_with_configs.borrow().len();
+        let worker_count = if has_per_worker_queue_limit(self.profile.class(class_index)) {
+            self.refresh_workers_generation();
+            self.engine_index.effective_engine_count()
+        } else {
+            0
+        };
         loop {
             if due_at.is_some_and(|due_at| due_at <= Instant::now()) {
                 self.reject_due_time_passed(class_index, &mut queued.request);

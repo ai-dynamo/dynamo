@@ -54,6 +54,10 @@ pub const MAX_LOGPROBS_RUNTIME_KEY: &str = "max_logprobs";
 /// instead of receiving events over the Dynamo event plane.
 pub const DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY: &str = "direct_kv_events_endpoints";
 
+/// `runtime_data` key identifying the shared SGLang engine fronted by
+/// multiple gateway child instances (`GATEWAY_ENGINE_ID_KEY` in Python).
+pub const SGLANG_GATEWAY_ENGINE_ID_RUNTIME_KEY: &str = "dynamo.sglang.gateway_engine";
+
 /// `runtime_data` key set to `true` when those publishers send one remove per
 /// block however many times they stored it (see `idempotent_stores` on
 /// `KvEventSourceConfig::Zmq`). Absent, the frontend counts a remove per store.
@@ -672,6 +676,13 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
 
     fn kv_transfer_enforcement(&self) -> Option<KvTransferEnforcement> {
         self.kv_transfer_enforcement
+    }
+
+    fn engine_id(&self) -> Option<&str> {
+        self.runtime_data
+            .get(SGLANG_GATEWAY_ENGINE_ID_RUNTIME_KEY)?
+            .as_str()
+            .filter(|id| !id.is_empty())
     }
 }
 
@@ -1688,5 +1699,28 @@ mod tests {
         let error = validate("not_registered").unwrap_err();
         assert!(error.contains("not_registered"));
         assert!(error.contains("muse_glimmer"));
+    }
+
+    #[test]
+    fn engine_id_reads_sglang_gateway_engine_from_runtime_data() {
+        use dynamo_scheduler::host::WorkerConfigLike;
+
+        let mut config = ModelRuntimeConfig::default();
+        assert_eq!(config.engine_id(), None);
+
+        config
+            .set_engine_specific(SGLANG_GATEWAY_ENGINE_ID_RUNTIME_KEY, "")
+            .unwrap();
+        assert_eq!(config.engine_id(), None);
+
+        config
+            .set_engine_specific(SGLANG_GATEWAY_ENGINE_ID_RUNTIME_KEY, 42)
+            .unwrap();
+        assert_eq!(config.engine_id(), None);
+
+        config
+            .set_engine_specific(SGLANG_GATEWAY_ENGINE_ID_RUNTIME_KEY, "sglang-eng-0")
+            .unwrap();
+        assert_eq!(config.engine_id(), Some("sglang-eng-0"));
     }
 }

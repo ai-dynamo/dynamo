@@ -357,31 +357,185 @@ fn reset_full_ranks(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EngineMember {
+    worker_id: WorkerId,
+    dp_start: u32,
+    dp_end: u32,
+}
+
+impl EngineMember {
+    #[inline]
+    fn covers(self, dp_rank: u32) -> bool {
+        (self.dp_start..self.dp_end).contains(&dp_rank)
+    }
+}
+
+/// Cached backend-engine membership derived from `workers_with_configs`.
+///
+/// Rebuilt when the worker configuration watch changes so admission fullness checks,
+/// per-worker queue limits, and sibling capacity wakeups avoid rescanning the fleet or
+/// allocating per call. Remains empty with zero heap allocations when no worker sets
+/// [`WorkerConfigLike::engine_id`].
+#[derive(Debug, Default)]
+pub(super) struct EngineIndex {
+    effective_engine_count: usize,
+    worker_to_engine: FxHashMap<WorkerId, usize>,
+    engines: Vec<Vec<EngineMember>>,
+}
+
+impl EngineIndex {
+    pub(super) fn from_configs<C: WorkerConfigLike>(configs: &HashMap<WorkerId, C>) -> Self {
+        let mut index = Self::default();
+        index.rebuild(configs);
+        index
+    }
+
+    pub(super) fn rebuild<C: WorkerConfigLike>(&mut self, configs: &HashMap<WorkerId, C>) {
+        self.worker_to_engine.clear();
+        self.engines.clear();
+        let mut standalone = 0usize;
+        let mut engine_ids: Option<FxHashMap<&str, usize>> = None;
+        for (&worker_id, config) in configs {
+            let Some(engine_id) = config.engine_id() else {
+                standalone += 1;
+                continue;
+            };
+            let ids = engine_ids.get_or_insert_with(FxHashMap::default);
+            let engine_idx = *ids.entry(engine_id).or_insert_with(|| {
+                let idx = self.engines.len();
+                self.engines.push(Vec::new());
+                idx
+            });
+            let dp_start = config.data_parallel_start_rank();
+            let dp_end = dp_start.saturating_add(config.data_parallel_size());
+            self.engines[engine_idx].push(EngineMember {
+                worker_id,
+                dp_start,
+                dp_end,
+            });
+            self.worker_to_engine.insert(worker_id, engine_idx);
+        }
+        self.effective_engine_count = standalone + self.engines.len();
+    }
+
+    /// Number of distinct backend engines represented by the indexed configs.
+    ///
+    /// Discovered instances sharing the same [`WorkerConfigLike::engine_id`] (e.g. SGLang
+    /// gateway children fronting one engine) count once; instances without an engine id
+    /// each count individually.
+    #[inline]
+    pub(super) fn effective_engine_count(&self) -> usize {
+        self.effective_engine_count
+    }
+
+    #[inline]
+    fn members_for_worker(&self, worker_id: WorkerId) -> Option<&[EngineMember]> {
+        if self.worker_to_engine.is_empty() {
+            return None;
+        }
+        let &engine_idx = self.worker_to_engine.get(&worker_id)?;
+        Some(&self.engines[engine_idx])
+    }
+
+    /// Sibling instances sharing `worker`'s backend engine and covering `worker.dp_rank`,
+    /// excluding `worker` itself.
+    #[inline]
+    pub(super) fn siblings_for_rank(
+        &self,
+        worker: WorkerWithDpRank,
+    ) -> impl Iterator<Item = WorkerWithDpRank> + '_ {
+        self.members_for_worker(worker.worker_id)
+            .into_iter()
+            .flatten()
+            .filter(move |member| {
+                member.worker_id != worker.worker_id && member.covers(worker.dp_rank)
+            })
+            .map(move |member| WorkerWithDpRank::new(member.worker_id, worker.dp_rank))
+    }
+}
+
+/// Sums booked load across all discovered instances that front the same `(engine_id, dp_rank)`.
+///
+/// Aggregates only the cached engine siblings when `engine_index` matches `configs`
+/// (`Some`), falling back to scanning `configs` only when a concurrent config update
+/// landed after the actor's last index refresh (`None`).
+fn engine_rank_load<C: WorkerConfigLike>(
+    worker_loads: &WorkerLoadReader<'_>,
+    configs: &HashMap<WorkerId, C>,
+    engine_index: Option<&EngineIndex>,
+    worker: WorkerWithDpRank,
+    engine_id: &str,
+) -> WorkerLoadProjection {
+    let mut total = WorkerLoadProjection::default();
+    let accumulate = |total: &mut WorkerLoadProjection, worker_id: WorkerId| {
+        if let Some(load) = worker_loads.get(WorkerWithDpRank::new(worker_id, worker.dp_rank)) {
+            total.active_prefill_tokens = total
+                .active_prefill_tokens
+                .saturating_add(load.active_prefill_tokens);
+            total.active_decode_blocks = total
+                .active_decode_blocks
+                .saturating_add(load.active_decode_blocks);
+            total.active_requests = total.active_requests.saturating_add(load.active_requests);
+            total.additional_active_blocks = total
+                .additional_active_blocks
+                .saturating_add(load.additional_active_blocks);
+        }
+    };
+
+    if let Some(members) = engine_index.and_then(|index| index.members_for_worker(worker.worker_id))
+    {
+        for &member in members {
+            if member.covers(worker.dp_rank) {
+                accumulate(&mut total, member.worker_id);
+            }
+        }
+        return total;
+    }
+
+    for (&worker_id, config) in configs {
+        if config.engine_id() != Some(engine_id) {
+            continue;
+        }
+        let dp_start = config.data_parallel_start_rank();
+        let dp_end = dp_start.saturating_add(config.data_parallel_size());
+        if (dp_start..dp_end).contains(&worker.dp_rank) {
+            accumulate(&mut total, worker_id);
+        }
+    }
+    total
+}
+
 /// Whether every eligible rank is past `limits`, judged on the same `LOAD` row worker
 /// selection reads.
+///
+/// For instances sharing a [`WorkerConfigLike::engine_id`], booked load is summed across
+/// every discovered instance of that `(engine_id, dp_rank)` and compared against one
+/// engine's capacity.
 fn all_eligible_workers_full<C: WorkerConfigLike>(
     worker_loads: &WorkerLoadReader<'_>,
     configs: &HashMap<WorkerId, C>,
+    engine_index: Option<&EngineIndex>,
     limits: BusyThresholds,
     eligibility: RoutingEligibility<'_>,
 ) -> bool {
-    let has_room = |worker: WorkerWithDpRank, config: &C| {
-        let load =
-            WorkerLoadInput::from_observed(worker_loads.get(worker), WorkerLoadProjection::default);
-        limits.has_room(&load, WorkerCapacity::of(config))
-    };
-
-    if let Some(worker) = eligibility.pinned_worker() {
-        let Ok(config) = eligibility.validate_worker_rank(configs, worker) else {
-            return false;
-        };
-        return !has_room(worker, config);
-    }
-
     let mut checked_any = false;
     let has_available = eligibility.any_eligible_worker_rank(configs, |worker, config| {
         checked_any = true;
-        has_room(worker, config)
+        let capacity = WorkerCapacity::of(config);
+        match config.engine_id() {
+            Some(engine_id) => {
+                let load = engine_rank_load(worker_loads, configs, engine_index, worker, engine_id);
+                limits.has_room(&load, capacity)
+            }
+            None => {
+                let load = WorkerLoadInput::from_observed(
+                    worker_loads.get(worker),
+                    WorkerLoadProjection::default,
+                );
+                limits.has_room(&load, capacity)
+            }
+        }
     });
 
     checked_any && !has_available
@@ -504,6 +658,9 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     class_counters: Arc<Vec<ClassQueueCounters>>,
     slots: ActorSlots<P>,
     workers_with_configs: watch::Receiver<HashMap<WorkerId, C>>,
+    /// Cached backend-engine membership derived from `workers_with_configs`; rebuilt
+    /// alongside `workers_generation` whenever the configuration watch updates.
+    engine_index: EngineIndex,
     /// Advanced when the actor observes a configuration change; see `PreparedAdmission`.
     workers_generation: Arc<AtomicU64>,
     /// Current preparer, republished after a runtime policy update.
@@ -752,6 +909,8 @@ impl<
         let actor_writes = Arc::new(AtomicU64::new(0));
         let load_maps = Arc::new(LoadMapPool::new(LOAD_MAPS));
         let caller_slots = Arc::clone(&slots);
+        let actor_workers = workers_with_configs.clone();
+        let engine_index = EngineIndex::from_configs(&actor_workers.borrow());
         let actor = SchedulerQueueActor {
             commands: CommandInbox::new(admission_rx),
             pending,
@@ -761,7 +920,8 @@ impl<
             profile: Arc::clone(&profile),
             class_counters: Arc::clone(&class_counters),
             slots: ActorSlots::new(slots, Arc::clone(&actor_writes)),
-            workers_with_configs: workers_with_configs.clone(),
+            workers_with_configs: actor_workers,
+            engine_index,
             workers_generation: Arc::clone(&workers_generation),
             candidate_preparer: Arc::clone(&candidate_preparer),
             turn_prepared: TurnPrepared::default(),
@@ -3510,6 +3670,7 @@ mod tests {
             class_counters: Arc::clone(&queue.class_counters),
             slots: ActorSlots::new(Arc::clone(slots), Arc::clone(&queue.actor_writes)),
             workers_with_configs: queue.workers_with_configs.clone(),
+            engine_index: EngineIndex::from_configs(&queue.workers_with_configs.borrow()),
             workers_generation: Arc::clone(&queue.workers_generation),
             candidate_preparer: Arc::clone(&queue.candidate_preparer),
             turn_prepared: TurnPrepared::default(),
@@ -9784,6 +9945,484 @@ mod tests {
         assert_eq!(queue.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (2, 0, 0));
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    #[derive(Debug, Clone)]
+    struct GatewayWorkerConfig {
+        data_parallel_start_rank: u32,
+        data_parallel_size: u32,
+        max_num_batched_tokens: Option<u64>,
+        total_kv_blocks: Option<u64>,
+        engine_id: Option<String>,
+    }
+
+    impl GatewayWorkerConfig {
+        fn new(engine_id: Option<&str>, max_num_batched_tokens: u64, dp_size: u32) -> Self {
+            Self {
+                data_parallel_start_rank: 0,
+                data_parallel_size: dp_size,
+                max_num_batched_tokens: Some(max_num_batched_tokens),
+                total_kv_blocks: Some(100),
+                engine_id: engine_id.map(str::to_string),
+            }
+        }
+    }
+
+    impl WorkerConfigLike for GatewayWorkerConfig {
+        fn data_parallel_start_rank(&self) -> u32 {
+            self.data_parallel_start_rank
+        }
+
+        fn data_parallel_size(&self) -> u32 {
+            self.data_parallel_size
+        }
+
+        fn max_num_batched_tokens(&self) -> Option<u64> {
+            self.max_num_batched_tokens
+        }
+
+        fn total_kv_blocks(&self) -> Option<u64> {
+            self.total_kv_blocks
+        }
+
+        fn engine_id(&self) -> Option<&str> {
+            self.engine_id.as_deref()
+        }
+    }
+
+    #[test]
+    fn effective_engine_count_deduplicates_gateway_instances() {
+        let empty: HashMap<WorkerId, GatewayWorkerConfig> = HashMap::new();
+        assert_eq!(
+            EngineIndex::from_configs(&empty).effective_engine_count(),
+            0
+        );
+
+        let one_gateway_engine: HashMap<WorkerId, GatewayWorkerConfig> = (0..8)
+            .map(|id| (id, GatewayWorkerConfig::new(Some("eng-a"), 1000, 1)))
+            .collect();
+        assert_eq!(
+            EngineIndex::from_configs(&one_gateway_engine).effective_engine_count(),
+            1
+        );
+
+        let mixed = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 1000, 1)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 1000, 1)),
+            (2, GatewayWorkerConfig::new(Some("eng-b"), 1000, 1)),
+            (3, GatewayWorkerConfig::new(Some("eng-b"), 1000, 1)),
+            (4, GatewayWorkerConfig::new(None, 1000, 1)),
+        ]);
+        assert_eq!(
+            EngineIndex::from_configs(&mixed).effective_engine_count(),
+            3
+        );
+    }
+
+    #[test]
+    fn engine_index_rebuild_updates_counts_and_dp_filtered_siblings() {
+        let mut index = EngineIndex::default();
+        assert_eq!(index.effective_engine_count(), 0);
+        assert_eq!(
+            index.siblings_for_rank(WorkerWithDpRank::new(0, 0)).count(),
+            0
+        );
+
+        let mut rank1_only = GatewayWorkerConfig::new(Some("eng-a"), 1000, 1);
+        rank1_only.data_parallel_start_rank = 1;
+        let initial = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 1000, 2)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 1000, 1)),
+            (2, rank1_only),
+            (3, GatewayWorkerConfig::new(None, 1000, 2)),
+        ]);
+        index.rebuild(&initial);
+        assert_eq!(index.effective_engine_count(), 2);
+
+        let mut rank0_siblings: Vec<_> = index
+            .siblings_for_rank(WorkerWithDpRank::new(0, 0))
+            .collect();
+        rank0_siblings.sort_unstable();
+        assert_eq!(rank0_siblings, vec![WorkerWithDpRank::new(1, 0)]);
+
+        let mut rank1_siblings: Vec<_> = index
+            .siblings_for_rank(WorkerWithDpRank::new(0, 1))
+            .collect();
+        rank1_siblings.sort_unstable();
+        assert_eq!(rank1_siblings, vec![WorkerWithDpRank::new(2, 1)]);
+
+        assert_eq!(
+            index.siblings_for_rank(WorkerWithDpRank::new(3, 0)).count(),
+            0
+        );
+
+        // Rebuilding to standalone workers clears gateway membership cleanly.
+        let standalone = HashMap::from([
+            (10, GatewayWorkerConfig::new(None, 1000, 1)),
+            (11, GatewayWorkerConfig::new(None, 1000, 1)),
+        ]);
+        index.rebuild(&standalone);
+        assert_eq!(index.effective_engine_count(), 2);
+        assert_eq!(
+            index.siblings_for_rank(WorkerWithDpRank::new(0, 0)).count(),
+            0
+        );
+        assert_eq!(
+            index
+                .siblings_for_rank(WorkerWithDpRank::new(10, 0))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn gateway_instances_share_engine_busy_threshold_and_dp_isolation() {
+        let configs = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 100, 2)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 100, 2)),
+        ]);
+        let engine_index = EngineIndex::from_configs(&configs);
+        let dp_range: HashMap<u64, (u32, u32)> = configs
+            .iter()
+            .map(|(&id, cfg)| (id, (cfg.data_parallel_start_rank, cfg.data_parallel_size)))
+            .collect();
+        let slots =
+            ActiveSequencesMultiWorker::new(NoopSequencePublisher, 16, dp_range, false, 0, "test");
+        let now = decay_now();
+        let limits = BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5));
+        let constraints = crate::RoutingConstraints::default();
+        let eligibility = RoutingEligibility::new(None, None, None, &constraints);
+
+        let book_tokens = |req_id: &str, worker: WorkerWithDpRank, tokens: usize| {
+            slots
+                .add_request(
+                    SequenceRequest {
+                        request_id: req_id.to_string(),
+                        token_sequence: None,
+                        track_prefill_tokens: true,
+                        expected_output_tokens: None,
+                        prefill_load_hint: Some(dynamo_slot_tracker::PrefillLoadHint {
+                            initial_effective_prefill_tokens: tokens,
+                            expected_prefill_duration: None,
+                        }),
+                        worker,
+                    },
+                    now,
+                )
+                .unwrap();
+        };
+
+        // Book 30 tokens on each sibling instance at dp_rank 0: neither alone crosses 50,
+        // but together ("eng-a", 0) has 60 > 50.
+        book_tokens("r0", WorkerWithDpRank::new(0, 0), 30);
+        book_tokens("r1", WorkerWithDpRank::new(1, 0), 30);
+
+        let reader = slots.worker_load_reader(now);
+        // dp_rank 1 still has room, so the engine is not completely full yet.
+        assert!(!all_eligible_workers_full(
+            &reader,
+            &configs,
+            Some(&engine_index),
+            limits,
+            eligibility
+        ));
+        // A request pinned to sibling 0 at dp_rank 0 sees the aggregated load (60 > 50).
+        let pinned_rank0 =
+            RoutingEligibility::new(None, None, Some(WorkerWithDpRank::new(0, 0)), &constraints);
+        assert!(all_eligible_workers_full(
+            &reader,
+            &configs,
+            Some(&engine_index),
+            limits,
+            pinned_rank0
+        ));
+        // Uncached fallback (`None` when a concurrent config change outdates the index)
+        // produces the same result.
+        assert!(all_eligible_workers_full(
+            &reader,
+            &configs,
+            None,
+            limits,
+            pinned_rank0
+        ));
+
+        // Now fill dp_rank 1 across the two sibling instances (30 + 30 = 60 > 50).
+        book_tokens("r2", WorkerWithDpRank::new(0, 1), 30);
+        book_tokens("r3", WorkerWithDpRank::new(1, 1), 30);
+        let reader = slots.worker_load_reader(now);
+        assert!(all_eligible_workers_full(
+            &reader,
+            &configs,
+            Some(&engine_index),
+            limits,
+            eligibility
+        ));
+        assert!(all_eligible_workers_full(
+            &reader,
+            &configs,
+            None,
+            limits,
+            eligibility
+        ));
+
+        // A second engine with room prevents the whole pool from being marked full.
+        let mut two_engines = configs.clone();
+        two_engines.insert(2, GatewayWorkerConfig::new(Some("eng-b"), 100, 1));
+        two_engines.insert(3, GatewayWorkerConfig::new(Some("eng-b"), 100, 1));
+        let two_engine_index = EngineIndex::from_configs(&two_engines);
+        assert!(!all_eligible_workers_full(
+            &reader,
+            &two_engines,
+            Some(&two_engine_index),
+            limits,
+            eligibility
+        ));
+        assert!(!all_eligible_workers_full(
+            &reader,
+            &two_engines,
+            None,
+            limits,
+            eligibility
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_queue_limit_counts_engine_once_and_wakes_pinned_sibling() {
+        let profile = policy_profile(
+            None,
+            vec![PolicyClassConfig {
+                busy_thresholds: BusyThresholds::default()
+                    .with_prefill_busy_threshold_frac(Some(0.5)),
+                request_queue_limit_per_worker: Some(1),
+                ..class("capped", 1)
+            }],
+        );
+        let configs = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (2, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (3, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+        ]);
+        let dp_range: HashMap<u64, (u32, u32)> = configs.keys().map(|&id| (id, (0, 1))).collect();
+        let slots = Arc::new(ActiveSequencesMultiWorker::new(
+            NoopSequencePublisher,
+            16,
+            dp_range,
+            false,
+            0,
+            "test",
+        ));
+        slots.set_worker_capacities(configs.iter().map(|(&id, cfg)| {
+            (
+                dynamo_slot_tracker::WorkerDpRange::new(id, 0, 1),
+                WorkerCapacity::of(cfg),
+            )
+        }));
+        let (_cfg_tx, cfg_rx) = watch::channel(configs);
+        let queue = Arc::new(SchedulerQueue::<_, _, _, NoopOverlapScoresRefresh>::new(
+            Arc::clone(&slots),
+            cfg_rx,
+            profile,
+            16,
+            DefaultWorkerSelector::new(None, "test"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        // Book 30 tokens on worker 0 and 30 tokens on worker 1 -> engine total 60 > 50.
+        let (r0, rx0) = make_request("r0", 30);
+        let mut r0 = r0;
+        r0.pinned_worker = Some(WorkerWithDpRank::new(0, 0));
+        queue.enqueue(r0).await;
+        rx0.await.unwrap().unwrap();
+
+        let (r1, rx1) = make_request("r1", 30);
+        let mut r1 = r1;
+        r1.pinned_worker = Some(WorkerWithDpRank::new(1, 0));
+        queue.enqueue(r1).await;
+        rx1.await.unwrap().unwrap();
+
+        // Worker 2 has 0 local load, but its shared engine is full (60 > 50), so a
+        // request pinned to worker 2 must queue rather than dispatch immediately.
+        let (r2, mut rx2) = make_request("r2", 30);
+        let mut r2 = r2;
+        r2.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
+        queue.enqueue(r2).await;
+        assert_eq!(queue.pending_count(), 1);
+        assert!(rx2.try_recv().is_err());
+
+        // With 4 gateway instances fronting 1 engine and limit_per_worker = 1, the
+        // effective queue limit is 1 (not 4), so the next arrival is rejected.
+        let (r3, rx3) = make_request("r3", 30);
+        queue.enqueue(r3).await;
+        match rx3.await.unwrap() {
+            Err(KvSchedulerError::QueueRejected(rej)) => {
+                assert_eq!(rej.limit, 1);
+                assert_eq!(rej.current, 1);
+            }
+            other => panic!("expected QueueRejected with limit=1, got {other:?}"),
+        }
+
+        // Freeing r0 on sibling worker 0 drops engine load to 30 <= 50 and must wake
+        // the queued request pinned to sibling worker 2.
+        slots
+            .mark_prefill_completed(&"r0".to_string(), decay_now())
+            .unwrap();
+        slots.free(&"r0".to_string(), decay_now()).unwrap();
+        queue.capacity_changed(Some(WorkerWithDpRank::new(0, 0)));
+        tokio::task::yield_now().await;
+        let selected = rx2.await.unwrap().unwrap();
+        assert_eq!(selected.best_worker.worker_id, 2);
+
+        for req_id in ["r1", "r2"] {
+            slots
+                .mark_prefill_completed(&req_id.to_string(), decay_now())
+                .unwrap();
+            slots.free(&req_id.to_string(), decay_now()).unwrap();
+        }
+        slots.assert_completely_drained(decay_now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_config_updates_refresh_engine_index_limits_and_sibling_wake() {
+        let profile = policy_profile(
+            Some("capped"),
+            vec![
+                PolicyClassConfig {
+                    busy_thresholds: BusyThresholds::default()
+                        .with_prefill_busy_threshold_frac(Some(0.5)),
+                    request_queue_limit_per_worker: Some(1),
+                    ..class("capped", 1)
+                },
+                PolicyClassConfig {
+                    busy_thresholds: BusyThresholds::default()
+                        .with_prefill_busy_threshold_frac(Some(0.5)),
+                    ..class("unlimited", 1)
+                },
+            ],
+        );
+        let initial_configs = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+        ]);
+        let dp_range: HashMap<u64, (u32, u32)> = (0..5).map(|id| (id, (0, 1))).collect();
+        let slots = Arc::new(ActiveSequencesMultiWorker::new(
+            NoopSequencePublisher,
+            16,
+            dp_range,
+            false,
+            0,
+            "test",
+        ));
+        let set_caps = |configs: &HashMap<WorkerId, GatewayWorkerConfig>| {
+            slots.set_worker_capacities(configs.iter().map(|(&id, cfg)| {
+                (
+                    dynamo_slot_tracker::WorkerDpRange::new(id, 0, 1),
+                    WorkerCapacity::of(cfg),
+                )
+            }));
+        };
+        set_caps(&initial_configs);
+        let (cfg_tx, cfg_rx) = watch::channel(initial_configs);
+        let queue = Arc::new(SchedulerQueue::<_, _, _, NoopOverlapScoresRefresh>::new(
+            Arc::clone(&slots),
+            cfg_rx,
+            profile,
+            16,
+            DefaultWorkerSelector::new(None, "test"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        let make_pinned = |req_id: &str, worker_id: WorkerId, class_name: &str, tokens: usize| {
+            let (mut req, rx) = make_request(req_id, tokens);
+            req.pinned_worker = Some(WorkerWithDpRank::new(worker_id, 0));
+            req.policy_class = Some(class_name.to_string());
+            (req, rx)
+        };
+
+        // Fill eng-a across workers 0 and 1 (30 + 30 = 60 > 50).
+        let (a0, a0_rx) = make_pinned("a0", 0, "capped", 30);
+        queue.enqueue(a0).await;
+        a0_rx.await.unwrap().unwrap();
+        let (a1, a1_rx) = make_pinned("a1", 1, "capped", 30);
+        queue.enqueue(a1).await;
+        a1_rx.await.unwrap().unwrap();
+
+        // Update configs live: add sibling 2 to eng-a and add second engine eng-b (3, 4).
+        let updated_configs = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (2, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (3, GatewayWorkerConfig::new(Some("eng-b"), 100, 1)),
+            (4, GatewayWorkerConfig::new(Some("eng-b"), 100, 1)),
+        ]);
+        set_caps(&updated_configs);
+        cfg_tx.send(updated_configs).unwrap();
+
+        // Fill eng-b across workers 3 and 4 (30 + 30 = 60 > 50).
+        let (b0, b0_rx) = make_pinned("b0", 3, "capped", 30);
+        queue.enqueue(b0).await;
+        b0_rx.await.unwrap().unwrap();
+        let (b1, b1_rx) = make_pinned("b1", 4, "capped", 30);
+        queue.enqueue(b1).await;
+        b1_rx.await.unwrap().unwrap();
+
+        // Both engines are full; effective engine count is now 2 (not 1 and not 5), so
+        // capped accepts 2 queued entries (including one pinned to newly-added sibling 2)
+        // and rejects the 3rd with limit=2.
+        let (q0, mut pinned_sib2_rx) = make_pinned("q0", 2, "capped", 30);
+        queue.enqueue(q0).await;
+        let (q1, q1_rx) = make_pinned("q1", 3, "capped", 30);
+        queue.enqueue(q1).await;
+        assert_eq!(queue.pending_count(), 2);
+        assert!(pinned_sib2_rx.try_recv().is_err());
+
+        let (q2, q2_rx) = make_pinned("q2", 0, "capped", 30);
+        queue.enqueue(q2).await;
+        match q2_rx.await.unwrap() {
+            Err(KvSchedulerError::QueueRejected(rej)) => {
+                assert_eq!(rej.limit, 2);
+                assert_eq!(rej.current, 2);
+            }
+            other => panic!("expected QueueRejected with limit=2, got {other:?}"),
+        }
+
+        // The unlimited class has no per-worker limits and queues beyond engine count.
+        // Pin to eng-b (worker 3) so they do not compete with q0 when eng-a frees.
+        let (u0, u0_rx) = make_pinned("u0", 3, "unlimited", 30);
+        queue.enqueue(u0).await;
+        let (u1, u1_rx) = make_pinned("u1", 3, "unlimited", 30);
+        queue.enqueue(u1).await;
+        let (u2, u2_rx) = make_pinned("u2", 3, "unlimited", 30);
+        queue.enqueue(u2).await;
+        assert_eq!(queue.pending_count(), 5);
+
+        // Freeing a0 on worker 0 must wake newly-added sibling worker 2 via the refreshed
+        // EngineIndex.
+        slots
+            .mark_prefill_completed(&"a0".to_string(), decay_now())
+            .unwrap();
+        slots.free(&"a0".to_string(), decay_now()).unwrap();
+        queue.capacity_changed(Some(WorkerWithDpRank::new(0, 0)));
+        tokio::task::yield_now().await;
+        let selected = pinned_sib2_rx.await.unwrap().unwrap();
+        assert_eq!(selected.best_worker, WorkerWithDpRank::new(2, 0));
+
+        drop((q1_rx, u0_rx, u1_rx, u2_rx));
+        for req_id in ["a1", "b0", "b1", "q0"] {
+            slots
+                .mark_prefill_completed(&req_id.to_string(), decay_now())
+                .unwrap();
+            slots.free(&req_id.to_string(), decay_now()).unwrap();
+        }
         slots.assert_completely_drained(decay_now());
     }
 }
