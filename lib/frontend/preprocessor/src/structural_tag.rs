@@ -7,6 +7,7 @@ mod v1;
 mod v2;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::OpenAIPreprocessor;
 use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
@@ -775,6 +776,31 @@ impl OpenAIPreprocessor {
         {
             preprocessed_request.require_reasoning =
                 reasoning_boundary == ResolvedReasoningBoundary::Backend;
+        } else if applied
+            && prompt_injected_reasoning
+            && reasoning_boundary == ResolvedReasoningBoundary::StructuralTag
+            && preprocessed_request.require_reasoning
+        {
+            // Under `auto` the tag owns the reasoning block whenever the gate is not
+            // advertised by every worker (mixed or stale fleet). A backend that also
+            // honors `require_reasoning` would hold the grammar until `</think>` and
+            // then ask for a second reasoning block, so the gate must be off.
+            // SGLang drops `max_thinking_tokens` without the gate, so a budgeted
+            // request is rejected instead, as on the structured-output path.
+            if preprocessed_request
+                .stop_conditions
+                .max_thinking_tokens
+                .is_some()
+                && self.uses_sglang_reasoning_gate()
+            {
+                return Err(DynamoError::builder()
+                    .error_type(ErrorType::InvalidArgument)
+                    .message(
+                        "thinking_token_budget is not supported with structural-tag tool calls on SGLang unless every worker advertises the reasoning gate",
+                    )
+                    .build());
+            }
+            preprocessed_request.require_reasoning = false;
         }
         Ok(applied)
     }
@@ -817,7 +843,21 @@ impl OpenAIPreprocessor {
             )
     }
 
+    /// Read a structural-tag capability.
+    ///
+    /// The tag is chosen before the request is routed, so the answer has to
+    /// hold for whichever worker ends up serving it. When a live per-worker
+    /// view exists, the capability counts only if every worker advertises it:
+    /// an upgraded worker alone must not strip the reasoning section from a
+    /// request a not-yet-upgraded worker will serve, which is the mixed-version
+    /// direction, and a stale worker must not keep the old shape once the
+    /// rollout finishes, which is the other one. Absent that view (local and
+    /// static engines) the model has exactly one worker and its card is the
+    /// fleet.
     fn structural_tag_reasoning_metadata(&self, key: &str) -> bool {
+        if let Some(worker_configs) = self.runtime_configs.as_ref() {
+            return all_workers_advertise(&worker_configs.borrow(), key);
+        }
         match self.runtime_config.get_engine_specific::<bool>(key) {
             Ok(Some(excludes_reasoning)) => excludes_reasoning,
             Ok(None) => false,
@@ -1007,6 +1047,36 @@ pub(super) fn validate_runtime_config(
     );
 
     Ok(reasoning_boundary)
+}
+
+/// True when every worker currently serving the model advertises boolean
+/// capability `key` in its `runtime_data`.
+///
+/// The structural tag is chosen before the request is routed, so it applies to
+/// whichever worker the router later picks. During an N/N-1 rollout an
+/// upgraded worker's `true` must not shape a request that a not-yet-upgraded
+/// worker will serve, and a retired worker's absent key must not keep the
+/// capability off once every live worker has it.
+///
+/// An empty fleet answers `false`, which is the compatibility behavior: absent
+/// metadata means "assume the old shape".
+fn all_workers_advertise(configs: &HashMap<u64, ModelRuntimeConfig>, key: &str) -> bool {
+    !configs.is_empty()
+        && configs.iter().all(
+            |(worker_id, config)| match config.get_engine_specific::<bool>(key) {
+                Ok(Some(advertised)) => advertised,
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        key,
+                        worker_id,
+                        "Ignoring invalid worker capability metadata; treating it as unsupported"
+                    );
+                    false
+                }
+            },
+        )
 }
 
 #[cfg(test)]
@@ -1385,6 +1455,244 @@ mod tests {
             error
                 .to_string()
                 .contains("cannot constrain native Muse Spark tools")
+        );
+    }
+
+    /// Build a kimi_k2 preprocessor whose capability answer comes from a live
+    /// per-worker view rather than from its own card.
+    ///
+    /// `card_says` is written onto the representative card so a test can prove
+    /// which of the two the request path actually reads.
+    fn kimi_k2_preprocessor_with_fleet(
+        key: &str,
+        card_says: Option<bool>,
+        fleet: &[Option<bool>],
+    ) -> (
+        Arc<OpenAIPreprocessor>,
+        tokio::sync::watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+    ) {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        mdc.runtime_config.structural_tag = Some(StructuralTagConfig::default());
+        mdc.runtime_config.tool_call_parser = Some("kimi_k2".to_string());
+        if let Some(card_says) = card_says {
+            mdc.runtime_config
+                .set_engine_specific(key, card_says)
+                .unwrap();
+        }
+
+        let (tx, rx) = tokio::sync::watch::channel(worker_configs(key, fleet));
+        let crate::PromptFormatter::OAI(formatter) =
+            crate::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+        let tokenizer = mdc.tokenizer().unwrap();
+        let preprocessor = OpenAIPreprocessor::new_with_parts_and_runtime_configs(
+            mdc, formatter, tokenizer, None, rx,
+        )
+        .unwrap();
+        (preprocessor, tx)
+    }
+
+    /// One entry per worker: `Some(v)` publishes `key = v`, `None` is a worker
+    /// that predates the capability and publishes nothing.
+    fn worker_configs(key: &str, fleet: &[Option<bool>]) -> HashMap<u64, ModelRuntimeConfig> {
+        fleet
+            .iter()
+            .enumerate()
+            .map(|(index, advertises)| {
+                let mut config = ModelRuntimeConfig::default();
+                if let Some(advertises) = advertises {
+                    config.set_engine_specific(key, *advertises).unwrap();
+                }
+                (index as u64, config)
+            })
+            .collect()
+    }
+
+    /// Apply a required tool choice to a reasoning request and return the
+    /// tag format plus the `require_reasoning` the worker would receive.
+    fn required_format(preprocessor: &Arc<OpenAIPreprocessor>) -> (serde_json::Value, bool) {
+        let mut request = preprocessed_request();
+        request.require_reasoning = true;
+
+        assert!(apply_required(preprocessor, &mut request).unwrap());
+
+        let format = request
+            .sampling_options
+            .guided_decoding
+            .unwrap()
+            .structural_tag
+            .unwrap()["format"]
+            .clone();
+        (format, request.require_reasoning)
+    }
+
+    fn apply_required(
+        preprocessor: &Arc<OpenAIPreprocessor>,
+        request: &mut PreprocessedRequest,
+    ) -> Result<bool, DynamoError> {
+        let tools = [ToolDefinition {
+            name: "get_weather".to_string(),
+            parameters: None,
+            strict: None,
+        }];
+        preprocessor.apply_tool_choice_structural_tag(
+            &ToolChoice::Required,
+            &tools,
+            None,
+            true,
+            None,
+            request,
+        )
+    }
+
+    /// The tag owns the reasoning block, so the backend gate must be off:
+    /// with `require_reasoning` still set, the grammar would start after
+    /// `</think>` and ask for a second reasoning block (#13240).
+    fn assert_models_reasoning((format, require_reasoning): &(serde_json::Value, bool), why: &str) {
+        assert_eq!(format["elements"][0]["type"], "tag", "{why}");
+        assert_eq!(format["elements"][0]["end"], "</think>", "{why}");
+        assert!(
+            !require_reasoning,
+            "{why}: require_reasoning must be cleared"
+        );
+    }
+
+    /// The backend gate owns the reasoning block and the tag starts after it.
+    fn assert_omits_reasoning((format, require_reasoning): &(serde_json::Value, bool), why: &str) {
+        assert_ne!(format["elements"][0]["type"], "tag", "{why}");
+        assert_eq!(
+            kimi_k2_call_section(format)["type"],
+            "tags_with_separator",
+            "{why}"
+        );
+        assert!(require_reasoning, "{why}: require_reasoning must stay set");
+    }
+
+    /// Regression for the N/N-1 rollout hazard: the structural tag is chosen
+    /// before the request is routed, and `runtime_config` is excluded from
+    /// `mdcsum`, so workers publishing different `runtime_data` still share one
+    /// WorkerSet and one representative card. Shaping requests off that card
+    /// sends a reasoning-stripped tag to a worker that never got the
+    /// `require_reasoning` gate, which is unfollowable for it.
+    #[test]
+    fn mixed_version_fleet_keeps_the_compatibility_tag() {
+        let key = TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY;
+
+        // One upgraded worker, one that predates the capability.
+        let (preprocessor, tx) = kimi_k2_preprocessor_with_fleet(key, None, &[Some(true), None]);
+        assert_models_reasoning(
+            &required_format(&preprocessor),
+            "a worker without the capability must still be able to follow the tag",
+        );
+
+        // Rollout finishes: the last old worker is replaced.
+        tx.send(worker_configs(key, &[Some(true), Some(true)]))
+            .unwrap();
+        assert_omits_reasoning(
+            &required_format(&preprocessor),
+            "a fully upgraded fleet should get the fix",
+        );
+
+        // An old worker rejoins (rollback, or a straggler restarting).
+        tx.send(worker_configs(key, &[Some(true), None])).unwrap();
+        assert_models_reasoning(
+            &required_format(&preprocessor),
+            "the capability must switch back off when a worker without it returns",
+        );
+
+        // A worker that publishes the key as false is not support either.
+        tx.send(worker_configs(key, &[Some(true), Some(false)]))
+            .unwrap();
+        assert_models_reasoning(
+            &required_format(&preprocessor),
+            "an explicit false must count against the fleet",
+        );
+    }
+
+    /// No workers means nothing is known, which is the compatibility answer,
+    /// not an all-of-empty-set `true`.
+    #[test]
+    fn empty_fleet_keeps_the_compatibility_tag() {
+        let key = TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY;
+        let (preprocessor, _tx) = kimi_k2_preprocessor_with_fleet(key, None, &[]);
+        assert_models_reasoning(
+            &required_format(&preprocessor),
+            "an empty fleet advertises nothing",
+        );
+    }
+
+    /// The fallback clears `require_reasoning`, and SGLang drops
+    /// `max_thinking_tokens` without it, so a budgeted request on a mixed
+    /// SGLang fleet is rejected rather than silently losing its budget.
+    #[test]
+    fn mixed_version_fleet_rejects_sglang_thinking_budget() {
+        use dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY;
+
+        let key = TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY;
+        let (preprocessor, _tx) = kimi_k2_preprocessor_with_fleet(key, None, &[Some(true), None]);
+
+        // Not an SGLang card: nothing drops the budget, so the gate is just cleared.
+        let mut request = preprocessed_request();
+        request.require_reasoning = true;
+        request.stop_conditions.max_thinking_tokens = Some(32);
+        assert!(apply_required(&preprocessor, &mut request).unwrap());
+        assert!(!request.require_reasoning);
+
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        mdc.runtime_config.structural_tag = Some(StructuralTagConfig::default());
+        mdc.runtime_config.tool_call_parser = Some("kimi_k2".to_string());
+        mdc.runtime_config
+            .set_engine_specific(SGLANG_GENERATE_CAPABILITY, true)
+            .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(worker_configs(key, &[Some(true), None]));
+        let crate::PromptFormatter::OAI(formatter) =
+            crate::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+        let tokenizer = mdc.tokenizer().unwrap();
+        let preprocessor = OpenAIPreprocessor::new_with_parts_and_runtime_configs(
+            mdc, formatter, tokenizer, None, rx,
+        )
+        .unwrap();
+
+        let mut budgeted = preprocessed_request();
+        budgeted.require_reasoning = true;
+        budgeted.stop_conditions.max_thinking_tokens = Some(32);
+        let error = apply_required(&preprocessor, &mut budgeted).unwrap_err();
+        assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+        assert!(
+            error.to_string().contains("thinking_token_budget"),
+            "{error}"
+        );
+
+        // Without a budget the same SGLang fleet takes the fallback.
+        let mut unbudgeted = preprocessed_request();
+        unbudgeted.require_reasoning = true;
+        assert!(apply_required(&preprocessor, &mut unbudgeted).unwrap());
+        assert!(!unbudgeted.require_reasoning);
+    }
+
+    /// The representative card is one worker's view. When a fleet view exists
+    /// it is the authority, in both directions.
+    #[test]
+    fn fleet_view_overrides_the_representative_card() {
+        let key = TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY;
+
+        // Representative advertises, fleet does not agree.
+        let (preprocessor, _tx) =
+            kimi_k2_preprocessor_with_fleet(key, Some(true), &[Some(true), None]);
+        assert_models_reasoning(
+            &required_format(&preprocessor),
+            "the representative card must not speak for a worker that lacks the capability",
+        );
+
+        // Representative is the stale one; every live worker has the capability.
+        let (preprocessor, _tx) =
+            kimi_k2_preprocessor_with_fleet(key, None, &[Some(true), Some(true)]);
+        assert_omits_reasoning(
+            &required_format(&preprocessor),
+            "a fully upgraded fleet should get the fix even if the card is stale",
         );
     }
 
