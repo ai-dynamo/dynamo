@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use rustls::pki_types::ServerName;
 use tokio::io::AsyncReadExt;
 use tokio::{
@@ -21,6 +21,7 @@ use tracing::Instrument;
 
 use super::{CallHomeHandshake, ControlMessage, TcpStreamConnectionInfo};
 use crate::engine::AsyncEngineContext;
+use crate::pipeline::error::TwoPartCodecError;
 use crate::pipeline::network::{
     ConnectionInfo, ResponseStreamPrologue, StreamReceiver, StreamSender,
     codec::{TwoPartCodec, TwoPartMessage, TwoPartMessageType},
@@ -729,7 +730,12 @@ async fn handle_writer(
             }
         };
 
-        if let Err(e) = framed_writer.send(msg).await {
+        let result = if !bytes_rx.is_empty() && msg.header.is_empty() && !msg.data.is_empty() {
+            send_response_batch(&mut framed_writer, &mut bytes_rx, msg, context.as_ref()).await
+        } else {
+            framed_writer.send(msg).await
+        };
+        if let Err(e) = result {
             tracing::trace!(
                 "failed to send message to network; possible disconnect: {:?}",
                 e
@@ -749,6 +755,45 @@ async fn handle_writer(
     }
 
     Ok(framed_writer)
+}
+
+/// Send only data already queued. Bound the burst so normal cancellation polling resumes promptly.
+async fn send_response_batch(
+    writer: &mut FramedWrite<BoxWrite, TwoPartCodec>,
+    receiver: &mut tokio::sync::mpsc::Receiver<TwoPartMessage>,
+    mut frame: TwoPartMessage,
+    context: &dyn AsyncEngineContext,
+) -> Result<(), TwoPartCodecError> {
+    const MAX_FRAMES: usize = 8;
+    const FRAME_HEADER_LEN: usize = 3 * size_of::<u64>();
+    for index in 1..=MAX_FRAMES {
+        let fits = frame
+            .data
+            .len()
+            .saturating_add(FRAME_HEADER_LEN)
+            .saturating_add(writer.write_buffer().len())
+            <= writer.backpressure_boundary();
+        if !fits || !frame.header.is_empty() || frame.data.is_empty() {
+            if !writer.write_buffer().is_empty() {
+                writer.flush().await?;
+            }
+            break;
+        }
+        if index == MAX_FRAMES {
+            break;
+        }
+
+        writer.feed(frame).await?;
+        if context.is_killed() || context.is_stopped() {
+            return writer.flush().await;
+        }
+        // Poll once: Tokio's try_recv can park the thread behind an in-flight send.
+        match receiver.recv().now_or_never() {
+            Some(Some(next)) => frame = next,
+            _ => return writer.flush().await,
+        }
+    }
+    writer.send(frame).await
 }
 
 #[cfg(test)]
@@ -1270,6 +1315,10 @@ mod tests {
             .await
             .unwrap();
         bytes_tx
+            .send(TwoPartMessage::from_data(Bytes::from("data2")))
+            .await
+            .unwrap();
+        bytes_tx
             .send(TwoPartMessage::from_parts(
                 Bytes::from("header2"),
                 Bytes::from("data2"),
@@ -1293,7 +1342,10 @@ mod tests {
         assert_data_only_message(second, b"data1");
 
         let third = recv_msg(&mut reader).await;
-        assert_header_and_data_message(third, b"header2", b"data2");
+        assert_data_only_message(third, b"data2");
+
+        let fourth = recv_msg(&mut reader).await;
+        assert_header_and_data_message(fourth, b"header2", b"data2");
 
         let sentinel = recv_msg(&mut reader).await;
         assert_sentinel_message(sentinel);
