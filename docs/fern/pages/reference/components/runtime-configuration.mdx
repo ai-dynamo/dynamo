@@ -207,6 +207,29 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   `65535`.
 </ParamField>
 
+<ParamField path="DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS" type="integer" default="30">
+  Idle seconds before the TCP response-stream server sends the first TCP keepalive probe on an
+  accepted connection. Keepalive closes a stream whose worker host left the network without
+  closing the connection, so the request fails or migrates instead of waiting forever. The peer
+  kernel answers the probes, so a healthy worker that sends no data for a long time keeps its
+  stream. On Linux, Dynamo also sets `TCP_USER_TIMEOUT` to idle + interval × retries (60 seconds
+  with the defaults) on response streams, so a `Stop` or `Kill` frame sent to a dead worker fails
+  in that time. Request streams (streaming input) do not get this timeout, because a busy worker
+  can stop reading its input for longer. Set `0` to disable keepalive and `TCP_USER_TIMEOUT`. An
+  invalid value falls back to the default with a warning.
+</ParamField>
+
+<ParamField path="DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS" type="integer" default="10">
+  Seconds between unanswered TCP keepalive probes on a response stream. Values below `1` are
+  raised to `1`. An invalid value falls back to the default with a warning.
+</ParamField>
+
+<ParamField path="DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES" type="integer" default="3">
+  Unanswered TCP keepalive probes before the response-stream server closes the connection. Values
+  below `1` are raised to `1`. Linux and macOS apply this value; other platforms use the operating
+  system default. An invalid value falls back to the default with a warning.
+</ParamField>
+
 <ParamField path="--event-plane" type="string" default="zmq">
   Event publishing transport. ZMQ is the default for every discovery backend; select `nats`
   explicitly to use NATS Core. See [Event Plane](../../developer-guide/knowledge-base/concepts/system-architecture/architecture.md#event-plane) for design details.

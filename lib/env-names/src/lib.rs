@@ -900,6 +900,21 @@ pub mod tcp_response_stream {
     /// enumeration error fails server startup.
     pub const DYN_TCP_RESPONSE_STREAM_HOST: &str = "DYN_TCP_RESPONSE_STREAM_HOST";
 
+    /// Idle seconds before the TCP response stream server sends the first
+    /// keepalive probe on an accepted call-home connection (default: 30).
+    /// Set to `0` to disable keepalive and the derived `TCP_USER_TIMEOUT`.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS";
+
+    /// Seconds between unanswered keepalive probes (default: 10).
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS";
+
+    /// Unanswered keepalive probes before the connection is closed (default: 3).
+    /// On Linux, response streams also get `TCP_USER_TIMEOUT` = idle + interval * retries.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES";
+
     /// TCP request-plane TLS configuration
     pub mod tls {
         /// Path to the PEM certificate used by the TCP server.
@@ -1241,6 +1256,9 @@ mod tests {
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_PORT,
             tcp_response_stream::DYN_TCP_LISTEN_BACKLOG,
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_HOST,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES,
             tcp_response_stream::tls::DYN_TCP_TLS_CERT_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_KEY_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_CA_CERT_PATH,
