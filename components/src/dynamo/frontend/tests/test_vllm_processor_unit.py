@@ -6387,7 +6387,7 @@ def test_choice_logprobs_decode_selected_tokens_without_top_rows(
     assert len(token_ids) == 2
     pending: list = []
     emitted: list = []
-    post = SimpleNamespace(tokenizer=tokenizer, _suppress_reasoning_output=False)
+    post = SimpleNamespace(tokenizer=tokenizer, suppress_reasoning_output=False)
     vllm_processor_module._append_worker_logprobs(
         pending, token_ids, [-0.25, -0.5], None
     )
@@ -6417,7 +6417,7 @@ def test_choice_logprobs_cover_one_multi_token_delta(vllm_processor_module, toke
     append = vllm_processor_module._append_worker_logprobs
     apply = vllm_processor_module._apply_choice_logprobs
     post = SimpleNamespace(
-        tokenizer=tokenizer, _fast_plain_text=True, _suppress_reasoning_output=False
+        tokenizer=tokenizer, _fast_plain_text=True, suppress_reasoning_output=False
     )
     for token_id, logprob in ((1, -0.1), (2, -0.2), (3, -0.3)):
         append(
@@ -6444,7 +6444,7 @@ def test_choice_logprobs_wait_for_buffered_tool_parse(vllm_processor_module, tok
     append = vllm_processor_module._append_worker_logprobs
     apply = vllm_processor_module._apply_choice_logprobs
     post = SimpleNamespace(
-        tokenizer=tokenizer, _fast_plain_text=False, _suppress_reasoning_output=False
+        tokenizer=tokenizer, _fast_plain_text=False, suppress_reasoning_output=False
     )
     for token_id, logprob in ((1, -0.1), (2, -0.2)):
         append(
@@ -6471,7 +6471,7 @@ def test_choice_logprobs_use_token_id_text(vllm_processor_module, tokenizer):
     pending: list = []
     emitted: list = []
     post = SimpleNamespace(
-        tokenizer=tokenizer, _fast_plain_text=True, _suppress_reasoning_output=False
+        tokenizer=tokenizer, _fast_plain_text=True, suppress_reasoning_output=False
     )
     vllm_processor_module._append_worker_logprobs(
         pending,
@@ -6506,7 +6506,7 @@ def test_trimmed_stop_token_is_not_attached(vllm_processor_module, tokenizer):
     emitted: list = []
     append = vllm_processor_module._append_worker_logprobs
     post = SimpleNamespace(
-        tokenizer=tokenizer, _fast_plain_text=True, _suppress_reasoning_output=False
+        tokenizer=tokenizer, _fast_plain_text=True, suppress_reasoning_output=False
     )
     append(pending, [42], [-0.4], [_top_entry(42, -0.4, token="A", raw_bytes=[65])])
     append(pending, [99], [-1.0], [_top_entry(99, -1.0, token="<stop>")])
@@ -6532,7 +6532,7 @@ def test_misaligned_logprobs_do_not_poison_the_next_choice(
     append = vllm_processor_module._append_worker_logprobs
     apply = vllm_processor_module._apply_choice_logprobs
     post = SimpleNamespace(
-        tokenizer=tokenizer, _fast_plain_text=True, _suppress_reasoning_output=False
+        tokenizer=tokenizer, _fast_plain_text=True, suppress_reasoning_output=False
     )
     append(pending, [3], [-0.3], [_top_entry(3, -0.3, raw_bytes=[116])])
     missed: dict = {"index": 0, "logprobs": object()}
@@ -6548,7 +6548,7 @@ def test_misaligned_logprobs_do_not_poison_the_next_choice(
 
 
 def test_empty_terminal_choice_clears_raw_logprobs(vllm_processor_module):
-    post = SimpleNamespace(_fast_plain_text=True, _suppress_reasoning_output=False)
+    post = SimpleNamespace(_fast_plain_text=True, suppress_reasoning_output=False)
     choice = {"index": 0, "logprobs": object()}
     vllm_processor_module._apply_choice_logprobs(
         choice, post, _logprob_output([], "stop"), [], [], 0
@@ -6561,7 +6561,7 @@ def test_hidden_reasoning_logprobs_stay_suppressed(vllm_processor_module):
     emitted = [7]
     post = SimpleNamespace(
         _fast_plain_text=False,
-        _suppress_reasoning_output=True,
+        suppress_reasoning_output=True,
         previous_token_ids=[7, 8],
     )
     choice = {"index": 0, "logprobs": object()}
@@ -6576,7 +6576,7 @@ def test_hidden_reasoning_logprobs_stay_suppressed(vllm_processor_module):
 def test_unrequested_logprobs_stay_null(vllm_processor_module):
     pending = [{"token_id": 7, "logprob": -0.4, "top": []}]
     emitted = [7]
-    post = SimpleNamespace(_fast_plain_text=True, _suppress_reasoning_output=False)
+    post = SimpleNamespace(_fast_plain_text=True, suppress_reasoning_output=False)
     choice = {"index": 0, "logprobs": object()}
     vllm_processor_module._apply_choice_logprobs(
         choice, post, _logprob_output([8]), pending, emitted, None
