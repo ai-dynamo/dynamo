@@ -10,7 +10,13 @@ from unittest.mock import Mock
 
 import pytest
 from transformers import Qwen3Config
-from vllm.config import ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig
+from vllm.config import (
+    DeviceConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.engine.arg_utils import AsyncEngineArgs
 
 from dynamo.llm import ModelInput, ModelRuntimeConfig, WorkerType
@@ -30,6 +36,9 @@ pytestmark = [
 
 @pytest.fixture
 def profile(monkeypatch):
+    monkeypatch.setattr(
+        decisions, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
     return {
         "runtime_config": ModelRuntimeConfig(),
         "model_input": ModelInput.Tokens,
@@ -51,7 +60,15 @@ def profile(monkeypatch):
             scheduler_config=SimpleNamespace(
                 max_num_seqs=1, scheduler_cls=None, async_scheduling=False
             ),
-            parallel_config=SimpleNamespace(data_parallel_size=1),
+            device_config=SimpleNamespace(device_type="cuda"),
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                nnodes=1,
+            ),
             lora_config=None,
             speculative_config=None,
             kv_transfer_config=None,
@@ -236,6 +253,14 @@ def test_explicit_opt_in_names_unsupported_architecture(profile, architecture):
         ("scheduler_config", "scheduler_cls", "custom.Scheduler"),
         ("parallel_config", "data_parallel_size", 2),
         ("parallel_config", "data_parallel_size", True),
+        ("parallel_config", "tensor_parallel_size", 2),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "pipeline_parallel_size", True),
+        ("parallel_config", "prefill_context_parallel_size", 2),
+        ("parallel_config", "decode_context_parallel_size", 2),
+        ("parallel_config", "nnodes", 2),
+        ("device_config", "device_type", "cpu"),
+        ("device_config", "device_type", "xpu"),
         (None, "lora_config", object()),
         (None, "speculative_config", object()),
         (None, "kv_transfer_config", object()),
@@ -255,6 +280,16 @@ def test_explicit_opt_in_names_unqualified_runtime_setting(
             profile["vllm_config"], profile["config"]
         )
     assert profile["runtime_config"].runtime_data == original
+
+
+def test_explicit_opt_in_rejects_rocm_using_cuda_device_name(profile, monkeypatch):
+    monkeypatch.setattr(
+        decisions, "current_platform", SimpleNamespace(is_cuda=lambda: False)
+    )
+    with pytest.raises(ValueError, match="requires.*CUDA"):
+        decisions.qualify_vllm_decision_runtime(
+            profile["vllm_config"], profile["config"]
+        )
 
 
 def test_explicit_opt_in_rejects_missing_runtime_metadata(profile):
@@ -306,6 +341,11 @@ def test_installed_configuration_qualifies_without_model_load(
     config.engine_args = AsyncEngineArgs.from_cli_args(engine_args)
     config.validate()
     assert type(runtime.scheduler_config.async_scheduling) is bool
+    # Exercise the installed config format without allocating accelerator memory.
+    runtime.device_config = DeviceConfig(device="cuda")
+    monkeypatch.setattr(
+        decisions, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
     decisions.qualify_vllm_decision_runtime(runtime, config)
     assert decisions.publish_vllm_decision_capability(
         ModelRuntimeConfig(),

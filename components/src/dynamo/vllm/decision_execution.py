@@ -6,6 +6,8 @@
 import logging
 from typing import TYPE_CHECKING
 
+from vllm.platforms import current_platform
+
 from dynamo.llm import ModelInput, ModelRuntimeConfig, WorkerType
 
 if TYPE_CHECKING:
@@ -57,16 +59,29 @@ def _unqualified_runtime_condition(runtime: "VllmConfig") -> str | None:
             scheduler.scheduler_cls in (None, expected_scheduler),
         ),
         (
-            "requires data_parallel_size integer = 1",
-            type(runtime.parallel_config.data_parallel_size) is int
-            and runtime.parallel_config.data_parallel_size == 1,
+            "requires device_type=cuda on an NVIDIA CUDA platform",
+            runtime.device_config.device_type == "cuda" and current_platform.is_cuda(),
         ),
         ("requires lora_config=None", runtime.lora_config is None),
         ("requires speculative_config=None", runtime.speculative_config is None),
         ("requires kv_transfer_config=None", runtime.kv_transfer_config is None),
         ("requires ec_transfer_config=None", runtime.ec_transfer_config is None),
     )
-    return next((name for name, qualified in checks if not qualified), None)
+    for condition, qualified in checks:
+        if not qualified:
+            return condition
+    for field in (
+        "data_parallel_size",
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+        "nnodes",
+    ):
+        size = getattr(runtime.parallel_config, field)
+        if type(size) is not int or size != 1:
+            return f"requires {field} integer = 1"
+    return None
 
 
 def qualify_vllm_decision_runtime(vllm_config: "VllmConfig", config: "Config") -> None:
