@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 The Multi-Cluster Services (KEP-1645) layer of the Dynamo Global Router:
 `mcs-registry`, `mcs-controller` and `mcs-admin`. The Global Discovery
-Service (`lib/global-discovery-service`) consumes the EndpointSlices the
+Service (`lib/global/discovery-service`) consumes the EndpointSlices the
 controller imports. Read `README.md` for the layout, flags and operations,
 `docs/api.md` for the API, `docs/consistency.md` for the view,
 write-through and lease model, and `docs/mcs-controller.md` for the
@@ -147,7 +147,7 @@ code.
 
 - Names: binaries, metrics, flags and help text say registry, MCS or
   mcs-controller. "Global Discovery Service" means only the Rust service in
-  `lib/global-discovery-service`.
+  `lib/global/discovery-service`.
 - Metrics: `dynamo_mcs_registry_*` (`internal/metrics`),
   `dynamo_mcs_controller_*` (`internal/mcs/metrics`) and
   `dynamo_mcs_client_*` (`pkg/client`), with pre-initialised counters. Add
