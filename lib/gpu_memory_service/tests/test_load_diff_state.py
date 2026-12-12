@@ -131,6 +131,35 @@ def test_listed_load_records_and_memos_are_not_state():
     assert state.diff(construct, state.snapshot(model)) == {}
 
 
+class _Kernel:
+    def __init__(self, order):
+        for key in order:
+            setattr(self, key, {"a": 1, "b": torch.zeros(2)}[key])
+
+
+def test_signatures_ignore_attribute_order_and_see_changes_inside_objects():
+    shared = {"layers": [1, 2]}
+    one = _Kernel("ab")
+    two = _Kernel("ba")
+    one.config = two.config = shared
+    one.me = one  # a cycle
+    two.me = two
+    signer = state.Signer()
+    assert signer.digest(one) == state.Signer().digest(two)
+
+    two.config = {"layers": [1, 3]}
+    assert state.Signer().digest(one) != state.Signer().digest(two)
+    two.config = shared
+    two.b = torch.zeros(3)
+    assert state.Signer().digest(one) != state.Signer().digest(two)
+
+
+def test_signatures_name_modules_by_class():
+    one, two = _Kernel("a"), _Kernel("a")
+    one.layer, two.layer = torch.nn.Linear(2, 2), torch.nn.Linear(4, 4)
+    assert state.Signer().digest(one) == state.Signer().digest(two)
+
+
 def test_apply_sets_load_time_values_and_deletions():
     published = _published(Model(), _load)
     reader = Model()

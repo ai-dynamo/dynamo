@@ -31,7 +31,7 @@ import math
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from types import ModuleType
+from types import BuiltinFunctionType, FunctionType, MethodType, ModuleType
 from typing import Iterator
 
 import torch
@@ -150,6 +150,91 @@ def _signature(value, depth: int = 0, active: frozenset = frozenset()):
             module = getattr(func, "__module__", "")
             return {"o": _cls(value), "fn": f"{module}.{name}"}
     return {"o": _cls(value)}
+
+
+# Configs are the same on both sides by identity, or deliberately differ (a
+# reader may run with other memory settings): not part of a method's state.
+_SIGNATURE_SKIP = ("vllm.config", "transformers.", "torch.")
+_FUNCTIONS = (FunctionType, MethodType, BuiltinFunctionType, functools.partial)
+
+
+class Signer:
+    """Digests of objects' state at any depth (up to ``_SIGNATURE_DEPTH``).
+
+    Unlike ``describe``, it enters the instance dicts of the objects a value
+    holds, so a change that loading made inside an object that construction
+    already created shows. Modules are named by class (each is snapshotted on
+    its own); configs, by class. Attributes and items are visited in sorted
+    order, so the order in which loading or the diff set them does not
+    matter, and an object held by many owners (a quant config shared by every
+    layer) is digested once per depth.
+    """
+
+    def __init__(self):
+        self._memo: dict[tuple[int, int], tuple[object, dict]] = {}
+        self._active: set[int] = set()
+
+    def digest(self, value) -> str:
+        return _digest(json.dumps(self._state(value, 0), sort_keys=True).encode())
+
+    def _state(self, value, depth: int):
+        if _is_simple(value):
+            return value
+        token = _token(value)
+        if token is not None:
+            return {"token": token}
+        if torch.is_tensor(value):
+            return _describe_tensor(value)
+        cls = _cls(value)
+        if isinstance(value, _FUNCTIONS):
+            func = getattr(value, "func", None) or getattr(value, "__func__", value)
+            name = getattr(func, "__qualname__", None) or _cls(func)
+            return {"fn": f"{getattr(func, '__module__', '')}.{name}"}
+        if (
+            depth >= _SIGNATURE_DEPTH
+            or isinstance(value, (torch.nn.Module, type, ModuleType))
+            or cls.startswith(_SIGNATURE_SKIP)
+        ):
+            return {"o": cls}
+        if id(value) in self._active:
+            return {"o": cls, "cycle": True}
+        held = self._memo.get((id(value), depth))
+        if held is not None and held[0] is value:
+            return held[1]
+        self._active.add(id(value))
+        try:
+            state = {"o": cls, "state": _digest(self._body(value, depth).encode())}
+        finally:
+            self._active.discard(id(value))
+        self._memo[(id(value), depth)] = (value, state)
+        return state
+
+    def _body(self, value, depth: int) -> str:
+        child = depth + 1
+        if isinstance(value, dict):
+            items = sorted(
+                json.dumps(
+                    [self._state(k, child), self._state(v, child)], sort_keys=True
+                )
+                for k, v in sorted(value.items(), key=lambda kv: repr(kv[0]))
+            )
+            return json.dumps(items)
+        if isinstance(value, (set, frozenset)):
+            items = [self._state(x, child) for x in sorted(value, key=repr)]
+            return json.dumps(sorted(json.dumps(x, sort_keys=True) for x in items))
+        if isinstance(value, (list, tuple)):
+            return json.dumps([self._state(x, child) for x in value], sort_keys=True)
+        attrs = (
+            vars(value) if isinstance(getattr(value, "__dict__", None), dict) else {}
+        )
+        return json.dumps(
+            {
+                k: self._state(attrs[k], child)
+                for k in sorted(attrs)
+                if not k.startswith("__") and not _is_cache(value, k)
+            },
+            sort_keys=True,
+        )
 
 
 def describe(value) -> dict:
