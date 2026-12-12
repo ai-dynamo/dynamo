@@ -754,6 +754,41 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
 }
 
 #[test]
+fn decode_passes_session_descriptor_to_vllm_as_compact_json_string() {
+    let descriptor = json!({
+        "request_id": 9007199254740993_u64,
+        "prompt_sha256": "00ff",
+        "prefilled_relay": "adapter:9000",
+    });
+    let mut request = decode_request();
+    request.extra_args =
+        Some(json!({"disagg_spec_decode": {"version": 1, "descriptor": descriptor}}));
+    let wire = build_generate_request(request.clone(), "decode".into(), DisaggregationMode::Decode)
+        .unwrap();
+    let params = struct_to_json_v14(
+        wire.kv.unwrap().kv_transfer_params.unwrap(),
+        PEER,
+        KV_TRANSFER_PARAMS,
+    )
+    .unwrap();
+    let text = params[DISAGG_SPEC_DECODE].as_str().unwrap();
+    // Compact: no white space. The string keeps the integer `request_id`.
+    assert!(!text.contains(char::is_whitespace));
+    assert!(text.contains(r#""request_id":9007199254740993"#));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        descriptor
+    );
+
+    // Only decode mode accepts the block.
+    request.prefill_result = None;
+    let error =
+        build_generate_request(request, "prefill".into(), DisaggregationMode::Prefill).unwrap_err();
+    assert!(error.to_string().contains("extra_args.disagg_spec_decode"));
+    assert_invalid(error);
+}
+
+#[test]
 fn canonical_sampling_and_stopping_fields_are_preserved() {
     let mut request = minimal_request();
     request.sampling_options = SamplingOptions {
