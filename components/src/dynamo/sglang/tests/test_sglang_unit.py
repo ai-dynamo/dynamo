@@ -3264,7 +3264,10 @@ def _decode_warmup_server_args(**overrides):
 
 @pytest.fixture
 def warmup_startup(monkeypatch):
+    import dynamo.sglang.init_diffusion as init_diffusion
+    import dynamo.sglang.init_embedding as init_pooling
     import dynamo.sglang.init_multimodal as init_mm
+    from dynamo.sglang.init_rerank import init_rerank
 
     events = []
 
@@ -3302,6 +3305,21 @@ def warmup_startup(monkeypatch):
     )
     monkeypatch.setattr(disagg_mod, "warmup_prefill_engine", prefill)
     monkeypatch.setattr(init_mm, "register_model_taint_route", Mock())
+    for module in (init_pooling, init_diffusion):
+        monkeypatch.setattr(module, "setup_sgl_metrics", metrics)
+        monkeypatch.setattr(module, "finish_worker_teardown", AsyncMock())
+        monkeypatch.setattr(module, "set_forward_pass_metrics_worker_id", Mock())
+        monkeypatch.setattr(module, "register_model_with_readiness_gate", register)
+    monkeypatch.setattr(init_diffusion, "handle_non_leader_node", AsyncMock())
+    monkeypatch.setattr(init_diffusion, "DiffusionWorkerHandler", Mock())
+    monkeypatch.setattr(init_diffusion, "SglangHealthCheckPayload", Mock())
+    monkeypatch.setattr(init_pooling, "register_model_taint_route", Mock())
+    monkeypatch.setattr(init_pooling, "register_engine_metrics_callback", Mock())
+    monkeypatch.setattr(init_pooling, "init_embedding_metrics", Mock())
+    monkeypatch.setattr(init_pooling, "EmbeddingWorkerHandler", Mock())
+    monkeypatch.setattr(init_pooling, "RerankWorkerHandler", Mock())
+    monkeypatch.setattr(init_pooling, "SglangEmbeddingHealthCheckPayload", Mock())
+    monkeypatch.setattr(init_pooling, "SglangRerankHealthCheckPayload", Mock())
     for module, handlers in (
         (init_llm_mod, ("DecodeWorkerHandler", "PrefillWorkerHandler")),
         (init_mm, ("MultimodalWorkerHandler", "MultimodalPrefillWorkerHandler")),
@@ -3319,7 +3337,7 @@ def warmup_startup(monkeypatch):
             monkeypatch.setattr(module, name, Mock())
 
     async def start(
-        mode, *, multimodal=False, attached=False, node_rank=0, joiner=None
+        mode, *, multimodal=False, attached=False, node_rank=0, joiner=None, worker=None
     ):
         server_args = _decode_warmup_server_args(
             warmups="a,b",
@@ -3329,6 +3347,8 @@ def warmup_startup(monkeypatch):
             enable_trace=False,
             served_model_name="test",
             disaggregation_bootstrap_port=1234,
+            dllm_algorithm="test",
+            dllm_algorithm_config=None,
         )
         engine = _decode_warmup_engine(events)
         engine.server_args = server_args
@@ -3357,7 +3377,16 @@ def warmup_startup(monkeypatch):
         )
         runtime = SimpleNamespace(endpoint=lambda name: endpoint)
         monkeypatch.setattr(init_llm_mod.sgl, "Engine", lambda **kwargs: engine)
-        if multimodal:
+        if worker is not None:
+            init = {
+                "embedding": init_pooling.init_embedding,
+                "rerank": init_rerank,
+                "dllm": init_diffusion.init_llm_diffusion,
+            }[worker]
+            if worker == "dllm" and node_rank != 0:
+                monkeypatch.setenv("SGLANG_BLOCK_NONZERO_RANK_CHILDREN", "0")
+            await init(runtime, config, asyncio.Event(), [])
+        elif multimodal:
             init = (
                 init_mm.init_multimodal_prefill_worker
                 if mode == "prefill"
@@ -3419,6 +3448,41 @@ async def test_multimodal_custom_warmups_before_registration(
         assert stages.index("custom") < stages.index("register")
     else:
         assert "custom" not in stages
+
+
+@pytest.mark.parametrize("worker", ["embedding", "rerank", "dllm"])
+@pytest.mark.parametrize("node_rank, joiner", [(0, None), (0, "scale"), (1, None)])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_direct_engine_custom_warmups_before_registration(
+    warmup_startup, worker, node_rank, joiner
+):
+    events, start = warmup_startup
+    engine = await start("null", worker=worker, node_rank=node_rank, joiner=joiner)
+    stages = [event[0] for event in events]
+    if node_rank == 0 and joiner is None:
+        assert events[0] == ("custom", "null", ["a", "b"], engine.tokenizer_manager)
+        assert stages.index("custom") < stages.index("metrics") < stages.index("serve")
+        assert stages.index("metrics") < stages.index("register")
+    else:
+        assert "custom" not in stages
+
+
+@pytest.mark.parametrize("worker", ["embedding", "rerank", "dllm"])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_direct_engine_custom_warmup_failure_prevents_registration(
+    monkeypatch, warmup_startup, worker
+):
+    events, start = warmup_startup
+    monkeypatch.setattr(
+        init_llm_mod,
+        "execute_warmups",
+        AsyncMock(side_effect=ValueError("warmup failed")),
+    )
+    with pytest.raises(ValueError, match="warmup failed"):
+        await start("null", worker=worker)
+    assert events == []
 
 
 @pytest.mark.parametrize(
