@@ -98,6 +98,7 @@ def test_an_unknown_direct_backend_fails_when_the_entrypoint_args_are_built() ->
     ):
         EntrypointArgs(EngineType.Dynamic, direct_backend="toy", engine_urls=urls)
     EntrypointArgs(EngineType.Dynamic, direct_backend="sglang", engine_urls=urls)
+    EntrypointArgs(EngineType.Dynamic, direct_backend="vllm", engine_urls=urls)
     EntrypointArgs(
         EngineType.Dynamic,
         direct_backend="policy-scheduler",

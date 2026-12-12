@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! vLLM as an engine plugin: the `vllm` engine type, for the sidecar host. The vLLM sidecar calls
-//! [`engine_factory`] with its command line as [`VllmParameters`]. Direct mode is not built for
-//! vLLM, so a frontend refuses `--direct-backend vllm`.
+//! vLLM as an engine plugin: the `vllm` engine type, for direct and sidecar hosts. The direct host
+//! discovers the fixed routing role from vLLM; the sidecar preserves its configured worker role.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -84,15 +83,11 @@ impl VllmParameters {
     }
 }
 
-/// Register the `vllm` engine type for the sidecar host.
-///
-/// Nothing calls this yet. The vLLM sidecar calls [`engine_factory`] itself, and the shipped
-/// registry (`dynamo-engine-plugins`) lists only the engine types a host resolves by name. Add
-/// this to it once vLLM lists [`EngineHost::Direct`].
+/// Register the `vllm` engine type for direct and sidecar hosts.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     registry.register(
         ENGINE_TYPE,
-        &[EngineHost::Sidecar],
+        &[EngineHost::Direct, EngineHost::Sidecar],
         Arc::new(|parameters: &EngineParameters| {
             let parameters: VllmParameters = parameters.deserialize()?;
             parameters.validate()?;
@@ -101,18 +96,26 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
     )
 }
 
-/// Build each target with [`VllmEngine::connect`], from what vLLM reports: its model and
-/// parsers. vLLM does not report its disaggregation role, so the target's worker settings carry
-/// it.
+/// Build each target from vLLM's model metadata. A direct host also discovers its fixed
+/// disaggregation role; a sidecar keeps the role in the target's worker settings.
 pub fn engine_factory(parameters: VllmParameters) -> EngineFactory {
     Arc::new(move |target: EngineTarget| {
         let parameters = parameters.clone();
         async move {
+            let host = target.host;
             let mut options =
                 VllmEngineOptions::new(GrpcEndpoint::parse(&target.url, "--grpc-endpoint")?);
             parameters.apply(&mut options)?;
             options.worker = target.worker;
-            let (engine, config) = VllmEngine::connect(options).await?;
+            let (engine, config) = match host {
+                EngineHost::Direct => VllmEngine::connect_direct(options).await?,
+                EngineHost::Sidecar => VllmEngine::connect(options).await?,
+                _ => {
+                    return Err(dynamo_backend_common::error::invalid_argument(format!(
+                        "vLLM does not support the {host} engine host"
+                    )));
+                }
+            };
             Ok(EngineBuild::one(EngineKind::Llm(Arc::new(engine)), config))
         }
         .boxed()
@@ -192,12 +195,12 @@ mod tests {
     }
 
     #[test]
-    fn vllm_registers_for_the_sidecar_host_only() {
+    fn vllm_registers_for_direct_and_sidecar_hosts() {
         let mut registry = EnginePluginRegistry::default();
         register(&mut registry).unwrap();
         assert_eq!(
             registry.hosts(ENGINE_TYPE),
-            Some(&[EngineHost::Sidecar][..])
+            Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
         );
     }
 }

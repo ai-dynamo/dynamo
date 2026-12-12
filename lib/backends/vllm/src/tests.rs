@@ -11,10 +11,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use dynamo_backend_common::plugins::{EngineBuild, EngineHost, EngineTarget};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
     MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl, RlWorkerMetadata,
+    WorkerConfig,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
@@ -191,10 +193,18 @@ impl pb::inference_server::Inference for FakeVllm {
         let request_kv = request
             .kv
             .as_ref()
-            .and_then(|kv| kv.kv_transfer_params.clone())
-            .map(|value| struct_to_json_v14(value, "vLLM", "kv_transfer_params"))
-            .transpose()
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .and_then(|kv| kv.kv_transfer_params_encoding.clone())
+            .map(|encoding| match encoding {
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(value) => {
+                    struct_to_json_v14(value, "vLLM", "kv_transfer_params")
+                        .map_err(|error| Status::invalid_argument(error.to_string()))
+                }
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(raw) => {
+                    serde_json::from_str(&raw)
+                        .map_err(|error| Status::invalid_argument(error.to_string()))
+                }
+            })
+            .transpose()?;
         let is_prefill = request_kv
             .as_ref()
             .and_then(|kv| kv.get("do_remote_decode"))
@@ -252,6 +262,7 @@ impl pb::inference_server::Inference for FakeVllm {
                 } else {
                     Vec::new()
                 },
+                ..Default::default()
             };
             yield pb::GenerateResponse {
                 prompt_info: Some(prompt_info),
@@ -303,6 +314,33 @@ impl pb::control_server::Control for FakeVllm {
     ) -> Result<Response<pb::ShutdownResponse>, Status> {
         Err(Status::unimplemented(
             "shutdown is not supported by the test server",
+        ))
+    }
+
+    async fn reset_prefix_cache(
+        &self,
+        _: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        Err(Status::unimplemented(
+            "reset_prefix_cache is not supported by the test server",
+        ))
+    }
+
+    async fn start_profile(
+        &self,
+        _: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        Err(Status::unimplemented(
+            "start_profile is not supported by the test server",
+        ))
+    }
+
+    async fn stop_profile(
+        &self,
+        _: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        Err(Status::unimplemented(
+            "stop_profile is not supported by the test server",
         ))
     }
 
@@ -907,6 +945,117 @@ async fn encode_startup_rejects_non_multimodal_engine() {
             .to_string()
             .contains("encode mode requires a multimodal engine")
     );
+}
+
+async fn plugin_worker(
+    endpoint: &str,
+    host: EngineHost,
+    configured_mode: DisaggregationMode,
+) -> Result<WorkerConfig, dynamo_backend_common::DynamoError> {
+    let target = EngineTarget::new(
+        endpoint,
+        host,
+        WorkerConfig {
+            disaggregation_mode: configured_mode,
+            ..WorkerConfig::default()
+        },
+    );
+    let build = crate::plugin::engine_factory(Default::default())(target).await?;
+    let EngineBuild::Engines(mut engines) = build else {
+        panic!("vLLM must build an engine")
+    };
+    assert_eq!(engines.len(), 1);
+    Ok(engines.pop().expect("one engine").1)
+}
+
+#[tokio::test]
+async fn direct_plugin_uses_reported_kv_transfer_role() {
+    let service = FakeVllm::default();
+    let server = FakeServer::start(service.clone()).await;
+    for (role, expected_mode, expected_component) in [
+        (
+            pb::KvTransferRole::None,
+            DisaggregationMode::Aggregated,
+            "backend",
+        ),
+        (
+            pb::KvTransferRole::Producer,
+            DisaggregationMode::Prefill,
+            "prefill",
+        ),
+        (
+            pb::KvTransferRole::Consumer,
+            DisaggregationMode::Decode,
+            "backend",
+        ),
+    ] {
+        let mut info = server_info();
+        info.kv_transfer_role = role.into();
+        *service.server_info_override.lock().await = Some(info);
+
+        let worker = plugin_worker(
+            &server.endpoint,
+            EngineHost::Direct,
+            DisaggregationMode::Decode,
+        )
+        .await
+        .expect("connect");
+        assert_eq!(worker.disaggregation_mode, expected_mode);
+        assert_eq!(worker.component, expected_component);
+    }
+}
+
+#[tokio::test]
+async fn direct_plugin_rejects_roles_it_cannot_represent() {
+    for (role, expected) in [
+        (
+            pb::KvTransferRole::Unspecified.into(),
+            "does not report its KV-transfer role",
+        ),
+        (
+            pb::KvTransferRole::Both.into(),
+            "does not support `kv_both`",
+        ),
+        (
+            pb::KvTransferRole::Mixed.into(),
+            "use separate URLs for mixed roles",
+        ),
+        (i32::MAX, "unknown KV-transfer role"),
+    ] {
+        let service = FakeVllm::default();
+        let mut info = server_info();
+        info.kv_transfer_role = role;
+        *service.server_info_override.lock().await = Some(info);
+        let server = FakeServer::start(service).await;
+
+        let error = plugin_worker(
+            &server.endpoint,
+            EngineHost::Direct,
+            DisaggregationMode::Aggregated,
+        )
+        .await
+        .expect_err("unsupported role must fail");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn sidecar_plugin_preserves_configured_role_without_metadata() {
+    let service = FakeVllm::default();
+    let mut info = server_info();
+    info.kv_transfer_role = pb::KvTransferRole::Unspecified.into();
+    *service.server_info_override.lock().await = Some(info);
+    let server = FakeServer::start(service).await;
+
+    let worker = plugin_worker(
+        &server.endpoint,
+        EngineHost::Sidecar,
+        DisaggregationMode::Prefill,
+    )
+    .await
+    .expect("sidecar uses its configured role");
+    assert_eq!(worker.disaggregation_mode, DisaggregationMode::Prefill);
+    assert_eq!(worker.component, "prefill");
 }
 
 #[tokio::test]
@@ -1679,7 +1828,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .kv
                 .as_ref()
                 .expect("encode cache parameters")
-                .ec_transfer_params
+                .ec_transfer_params_encoding
                 .is_none()
         );
     }
@@ -1713,16 +1862,17 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             .cloned()
             .expect("downstream request");
         assert_eq!(wire_media(&downstream_wire), expected_media, "{topology}");
-        let forwarded_ec = struct_to_json_v14(
-            downstream_wire
-                .kv
-                .as_ref()
-                .and_then(|kv| kv.ec_transfer_params.clone())
-                .expect("forwarded EC metadata"),
-            "vLLM",
-            "ec_transfer_params",
-        )
-        .expect("EC metadata JSON");
+        let Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
+            forwarded_ec_struct,
+        )) = downstream_wire
+            .kv
+            .as_ref()
+            .and_then(|kv| kv.ec_transfer_params_encoding.clone())
+        else {
+            panic!("{topology}: missing forwarded EC metadata");
+        };
+        let forwarded_ec = struct_to_json_v14(forwarded_ec_struct, "vLLM", "ec_transfer_params")
+            .expect("EC metadata JSON");
         assert_eq!(forwarded_ec, expected_ec, "{topology}");
 
         if mode.is_prefill() {
@@ -1759,13 +1909,15 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .expect("decode request");
             assert_eq!(wire_media(&decode_wire), expected_media);
             let decode_cache = decode_wire.kv.expect("decode cache parameters");
-            assert!(decode_cache.kv_transfer_params.is_some());
-            let decode_ec = struct_to_json_v14(
-                decode_cache.ec_transfer_params.expect("decode EC metadata"),
-                "vLLM",
-                "ec_transfer_params",
-            )
-            .expect("decode EC metadata JSON");
+            assert!(decode_cache.kv_transfer_params_encoding.is_some());
+            let Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
+                decode_ec_struct,
+            )) = decode_cache.ec_transfer_params_encoding
+            else {
+                panic!("missing decode EC metadata");
+            };
+            let decode_ec = struct_to_json_v14(decode_ec_struct, "vLLM", "ec_transfer_params")
+                .expect("decode EC metadata JSON");
             assert_eq!(decode_ec, expected_ec);
         }
     }
@@ -2571,12 +2723,13 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
 
         let requests = server.service.requests.lock().await;
         let decode_wire = requests.last().unwrap().kv.as_ref().unwrap();
-        let decoded = struct_to_json_v14(
-            decode_wire.kv_transfer_params.clone().unwrap(),
-            "vLLM",
-            "kv_transfer_params",
-        )
-        .unwrap();
+        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+            decode_kv_struct,
+        )) = decode_wire.kv_transfer_params_encoding.clone()
+        else {
+            panic!("missing decode kv_transfer_params");
+        };
+        let decoded = struct_to_json_v14(decode_kv_struct, "vLLM", "kv_transfer_params").unwrap();
         // Every field round-trips opaquely except remote_port, which the sidecar
         // stringifies so vLLM builds a valid NIXL side-channel URL (a protobuf
         // Struct number would reach the engine as `20097.0`).
