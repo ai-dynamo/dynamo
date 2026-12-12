@@ -227,7 +227,8 @@ def test_aisimulate_wheel_uses_canonical_import_namespaces() -> None:
 
     assert callable(RustForwardPassPerfModel.best_available)
     core_root = resources.files("aisim_core")
-    assert core_root.joinpath("model_configs/Qwen--Qwen3-32B_config.json").is_file()
+    assert not any(path.startswith("aisim_core/model_configs/") for path in release_files)
+    assert core_root.joinpath("data/hf_model_manifest.json").is_file()
     assert core_root.joinpath("systems/h200_sxm.yaml").is_file()
     # Three docs pages tell users that container/deps/requirements.aisimulate.txt
     # provides the `aiconfigurator` command. Remove this check with those pages.
