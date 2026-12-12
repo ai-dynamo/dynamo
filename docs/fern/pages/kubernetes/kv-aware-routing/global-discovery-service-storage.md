@@ -245,8 +245,8 @@ With a registered Pool Relay, the response lists the pool, even right after a re
 ```json
 {"pools": [{"key": {"cluster_id": "aws-west", "namespace": "dynamo", "dgd_name": "mocker-west-1"},
             "location": {"region": "us-west-2", "availability_zone": null, "datacenter": null},
-            "model": "Qwen/Qwen3-0.6B", "capabilities": ["aggregated"],
-            "frontends": ["http://10.43.1.2:8000/"], "capacity": [], "relay_identities": []}],
+            "model": "Qwen/Qwen3-0.6B", "frontends": ["http://10.43.1.2:8000/"],
+            "relay_identities": []}],
  "complete": true}
 ```
 
@@ -272,6 +272,14 @@ replica out of the Service at once:
   the others at their next read of the table, within `--dynamodb-poll-interval-secs`.
 - **Rolling restarts.** Nothing special is needed. A new replica lists every live pool at once, with
   `complete: false` for one lease, and Pool Relays keep heartbeating through the Service.
+- **Upgrading from Dynamo 1.8.0.** Replace all replicas at once (`strategy: Recreate`). A 1.8.0
+  replica stores each registration with empty `capabilities` and `capacity` lists, which later
+  releases leave out, so the two versions store the same registration with different hashes. While
+  both versions run, a pool whose Pool Relays reach replicas of both changes at almost every
+  heartbeat. The service then warns that the pool's Pool Relays send different registrations,
+  although they send the same one. A replica warns about a pool only once while the pool stays
+  registered, so if both versions did run together, restart the replicas afterwards. They then warn
+  again if a pool's Pool Relays do send different registrations.
 - **Moving to DynamoDB, or to another table.** During a rolling update, old and new replicas keep
   different registrations, and each Pool Relay keeps registering with the replica it is connected to. A
   new replica reports `complete: false` for only one lease, so replace all replicas at once
@@ -281,8 +289,8 @@ replica out of the Service at once:
   Pool Relay registers again on its next heartbeat. On-demand capacity absorbs the expected write rate,
   roughly `pools x relay replicas / heartbeat interval`, for example 80 writes per second for 200 pools
   with two relay replicas at a 5 second heartbeat.
-- **Several Pool Relays for one pool.** They must send the same registration: model, capabilities,
-  capacity, location, and frontends, in any order. The last write wins, so if they differ, the pool's
+- **Several Pool Relays for one pool.** They must send the same registration: model, location, and
+  frontends, in any order. The last write wins, so if they differ, the pool's
   listing switches between their versions at every heartbeat. The service logs a warning that names
   such a pool.
 - **Corrupt items.** An item that cannot be decoded is logged and skipped. The rest of the list is served.

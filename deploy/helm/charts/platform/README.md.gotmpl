@@ -186,6 +186,47 @@ whose Deployments match their spec do not restart.
 **Action:** None. To see beforehand which relays restart, compare each relay's `podTemplate` with
 its `<name>-pool-relay` Deployment.
 
+##### PoolRelay cluster IDs reach the Relay as written
+
+**Change:** The operator passes a `DynamoPoolRelay`'s `clusterId` to the Relay with each `$`
+escaped, so Kubernetes no longer turns `$$` in it into `$`, or a `$(NAME)` into the value of the
+Relay container's variable `NAME`.
+
+**Affected:** A relay whose `clusterId` contains `$`. Its Pods restart once after the upgrade. If
+Kubernetes changed its `clusterId` under the earlier operator, the Relay now runs under the
+`clusterId` as written instead. That is a different cluster ID, so its pool is renamed. If such a
+relay also sets `DYN_RELAY_ROUTING_POOL` in its `podTemplate`, the cluster in that pool name no
+longer matches the cluster ID. The new Pods then exit at startup, and the Deployment keeps its old
+Pods running.
+
+**Action:** Before upgrading, list the relays whose `clusterId` contains `$`:
+
+```bash
+kubectl get dynamopoolrelays -A \
+  -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,CLUSTER_ID:.spec.clusterId \
+  | grep -F '$'
+```
+
+Give each one a new `clusterId` in the
+[DNS-1123 format](#dynamopoolrelay-cluster-ids-are-dns-1123-subdomains). With MCS, use the name
+that the MCS implementation gives this cluster: its ID in its ClusterSet with `mcs`, or its member
+cluster name with `karmada`. Without MCS, any such name that is unique per cluster works. If the
+relay's `podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its
+cluster to the new `clusterId` in the same edit. A `clusterId` without `$` reaches the Relay
+unchanged before and after the upgrade.
+
+To keep the pool's current name, reuse the cluster ID that the relay's Pods logged at startup:
+
+```bash
+uid=$(kubectl get dynamopoolrelay -n <namespace> <name> -o jsonpath='{.metadata.uid}')
+kubectl logs -n <namespace> -l nvidia.com/relay-uid="$uid" --prefix --tail=-1 \
+  | grep 'Pool Relay started for cluster_id='
+```
+
+Reuse it only if every Pod logged the same value and that value meets the rules above. A
+`clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed whenever the Pod was
+replaced, so there is no one name to keep.
+
 ##### LPX units-only deployment contract
 
 **Change:** LPX reconciliation reads `deployment.v1.capnp.bin` with explicit `lpuUnits`.
