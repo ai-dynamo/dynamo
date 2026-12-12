@@ -704,7 +704,10 @@ impl<P: EndpointPicker> ExtProcServer<P> {
         ));
 
         ctx.trace.body_bytes_out = forwarded_body.len();
-        ctx.req_body_resp = envoy_helpers::build_request_body_responses(&forwarded_body);
+        ctx.req_body_resp = envoy_helpers::build_request_body_responses_with_eos(
+            &forwarded_body,
+            ctx.req_trailer_resp.is_none(),
+        );
         tracing::debug!(
             has_header_resp = ctx.req_header_resp.is_some(),
             body_resp_count = ctx.req_body_resp.len(),
@@ -752,9 +755,10 @@ impl<P: EndpointPicker> ExtProcServer<P> {
             );
             ctx.resp_body_resp =
                 envoy_helpers::build_response_body_responses(&rewritten, end_of_stream, None);
-        } else if end_of_stream {
+        } else {
             ctx.response_complete = true;
-            // Non-streaming: `chunk` is the fully buffered JSON body.
+            // Unary callers supply the complete buffered body. Trailers can
+            // complete it without setting EOS on the outgoing body frame.
             if let Some(usage) = parse_unary_usage(chunk) {
                 ctx.parsed_usage = Some(usage);
             }
@@ -764,7 +768,7 @@ impl<P: EndpointPicker> ExtProcServer<P> {
                 &ctx.incoming_model_name,
             );
             ctx.resp_body_resp =
-                envoy_helpers::build_response_body_responses(&rewritten, true, None);
+                envoy_helpers::build_response_body_responses(&rewritten, end_of_stream, None);
         }
     }
 }
@@ -977,16 +981,28 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 }
                             }
                         }
-                        Some(processing_request::Request::RequestBody(ref body)) => {
-                            tracing::debug!(
-                                eos = body.end_of_stream,
-                                body_len = body.body.len(),
-                                "[MSG-ORDER] Received RequestBody from Envoy"
-                            );
-                            body_buf.extend_from_slice(&body.body);
-                            ctx.trace.body_msgs += 1;
+                        Some(processing_request::Request::RequestBody(_))
+                        | Some(processing_request::Request::RequestTrailers(_)) => {
+                            // In FULL_DUPLEX_STREAMED, trailers replace EOS on the last body chunk.
+                            let complete =
+                                if let Some(processing_request::Request::RequestBody(ref body)) =
+                                    req.request
+                                {
+                                    tracing::debug!(
+                                        eos = body.end_of_stream,
+                                        body_len = body.body.len(),
+                                        "[MSG-ORDER] Received RequestBody from Envoy"
+                                    );
+                                    body_buf.extend_from_slice(&body.body);
+                                    ctx.trace.body_msgs += 1;
+                                    body.end_of_stream
+                                } else {
+                                    ctx.req_trailer_resp =
+                                        Some(envoy_helpers::build_request_trailer_response());
+                                    true
+                                };
 
-                            if body.end_of_stream {
+                            if complete && ctx.state == StreamState::RequestReceived {
                                 if let Some(received) = ctx.headers_received_at {
                                     metrics::observe_stage(Stage::ReceiveBody, received.elapsed());
                                 }
@@ -1028,7 +1044,6 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 }
                             }
                         }
-                        Some(processing_request::Request::RequestTrailers(_)) => {}
                         Some(processing_request::Request::ResponseHeaders(ref hdr)) => {
                             ExtProcServer::<P>::handle_response_headers(&mut ctx, hdr);
                             // Like the first-token stages: a unary response's
@@ -1115,7 +1130,7 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                     let full_body = std::mem::take(&mut resp_body_buf);
                                     let synthetic = ext_proc::HttpBody {
                                         body: full_body,
-                                        end_of_stream: true,
+                                        end_of_stream: false,
                                     };
                                     ExtProcServer::<P>::handle_response_body(&mut ctx, &synthetic);
                                 }
@@ -1921,6 +1936,118 @@ mod tests {
 
     async fn run(c: &mut ExternalProcessorClient<tonic::transport::Channel>) {
         run_stream(c, stream()).await;
+    }
+
+    #[tokio::test]
+    async fn test_request_trailers_complete_buffered_body() {
+        use crate::proto::envoy::service::ext_proc::v3::{
+            body_mutation::Mutation, processing_response::Response,
+        };
+
+        for trailers in [false, true] {
+            let tracker = Arc::new(Tracker::agg());
+            let mut frames = stream();
+            frames.truncate(1);
+            let payload = br#"{"model":"m","messages":[]}"#;
+            for (body, end_of_stream) in [(&payload[..8], false), (&payload[8..], !trailers)] {
+                frames.push(ProcessingRequest {
+                    request: Some(ProcReq::RequestBody(HttpBody {
+                        body: body.to_vec(),
+                        end_of_stream,
+                    })),
+                    ..Default::default()
+                });
+            }
+            if trailers {
+                frames.push(ProcessingRequest {
+                    request: Some(ProcReq::RequestTrailers(Default::default())),
+                    ..Default::default()
+                });
+            }
+
+            let mut replies = connect(tracker.clone())
+                .await
+                .process(tokio_stream::iter(frames))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut responses = Vec::new();
+            while let Some(reply) = replies.message().await.unwrap() {
+                responses.push(reply.response.unwrap());
+            }
+            assert_eq!(tracker.add.load(Ordering::SeqCst), 1);
+            assert_eq!(responses.len(), if trailers { 3 } else { 2 });
+            assert!(matches!(responses[0], Response::RequestHeaders(_)));
+            let Response::RequestBody(body) = &responses[1] else {
+                panic!("expected a request body");
+            };
+            let mutation = body
+                .response
+                .as_ref()
+                .unwrap()
+                .body_mutation
+                .as_ref()
+                .unwrap();
+            let Some(Mutation::StreamedResponse(chunk)) = &mutation.mutation else {
+                panic!("expected a streamed body");
+            };
+            assert_eq!(chunk.body, payload.as_slice());
+            assert_eq!(chunk.end_of_stream, !trailers);
+            if trailers {
+                assert!(matches!(responses[2], Response::RequestTrailers(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unary_response_trailers_keep_body_open() {
+        use crate::proto::envoy::service::ext_proc::v3::{
+            body_mutation::Mutation, processing_response::Response,
+        };
+
+        for trailers in [false, true] {
+            let mut frames = stream();
+            if trailers {
+                let Some(ProcReq::ResponseBody(last)) = &mut frames.last_mut().unwrap().request
+                else {
+                    panic!("expected a final response chunk");
+                };
+                last.end_of_stream = false;
+                frames.push(ProcessingRequest {
+                    request: Some(ProcReq::ResponseTrailers(Default::default())),
+                    ..Default::default()
+                });
+            }
+
+            let mut replies = connect(Arc::new(Tracker::agg()))
+                .await
+                .process(tokio_stream::iter(frames))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut bodies = 0;
+            let mut acknowledgments = 0;
+            while let Some(reply) = replies.message().await.unwrap() {
+                match reply.response.unwrap() {
+                    Response::ResponseBody(body) => {
+                        let mutation = body.response.unwrap().body_mutation.unwrap();
+                        let Some(Mutation::StreamedResponse(chunk)) = mutation.mutation else {
+                            panic!("expected a streamed body");
+                        };
+                        assert_eq!(chunk.body, b"{}");
+                        assert_eq!(chunk.end_of_stream, !trailers);
+                        bodies += 1;
+                    }
+                    Response::ResponseTrailers(_) => {
+                        assert_eq!(bodies, 1);
+                        acknowledgments += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(bodies, 1);
+            assert_eq!(acknowledgments, usize::from(trailers));
+        }
     }
 
     /// add_request: pick() is invoked → registers request with the slot tracker.
