@@ -81,6 +81,7 @@ func (o DynamoModelSetupOptions) modelEndpointClient() *modelendpoint.Client {
 func SetupDynamoComponentDeployment(mgr ctrl.Manager, opts DynamoComponentDeploymentSetupOptions) error {
 	if err := (&DynamoComponentDeploymentReconciler{
 		Client:                mgr.GetClient(),
+		APIReader:             mgr.GetAPIReader(),
 		Recorder:              mgr.GetEventRecorder("dynamocomponentdeployment"),
 		Config:                opts.Config,
 		RuntimeConfig:         opts.RuntimeConfig,
