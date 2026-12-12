@@ -662,6 +662,21 @@ class NixlWriteEmbeddingReceiver(AbstractEmbeddingReceiver):
 
         self.id_counter = MonolithicCounter()
         self.to_buffer_id = {}
+        self._abandoned_buffers: dict[tuple[str, bytes], int] = {}
+
+    def _poll_write_notifications(self) -> dict[str, list[bytes]]:
+        notifs = self.nixl_agent.update_notifs()
+        if self._abandoned_buffers:
+            for sender_id, signals in notifs.items():
+                remaining = []
+                for signal in signals:
+                    buffer_id = self._abandoned_buffers.pop((sender_id, signal), None)
+                    if buffer_id is None:
+                        remaining.append(signal)
+                    else:
+                        self.ring_buffer.release_buffer(buffer_id)
+                signals[:] = remaining
+        return notifs
 
     async def receive_embeddings(
         self, request: TransferRequest, receive_timeout=60
@@ -695,6 +710,8 @@ class NixlWriteEmbeddingReceiver(AbstractEmbeddingReceiver):
         # Allocate tensor to be written into.
         start_time = time.perf_counter()
         while True:
+            if self._abandoned_buffers:
+                self._poll_write_notifications()
             buffer_id, transfer_tensor = self.ring_buffer.get_buffer(
                 nixl_request.tensor_size
             )
@@ -720,60 +737,61 @@ class NixlWriteEmbeddingReceiver(AbstractEmbeddingReceiver):
             if time.perf_counter() - start_time > receive_timeout:
                 raise TimeoutError("Timeout while waiting for available buffer.")
             await asyncio.sleep(0.005)
-        # view as tensor matching the source tensor..
-        embeddings_shape = request.embeddings_shape
-        embeddings_dtype = torch_dtype_from_string(request.embedding_dtype_str)
-        embedding_tensor = transfer_tensor.view(dtype=embeddings_dtype).view(
-            embeddings_shape
-        )
-
-        # Request for transfer
-        tensor_id = self.id_counter.get_next_id()
-        notif_msg = msgspec.msgpack.encode(
-            (
-                nixl_request.tensor_id,
-                (
-                    transfer_tensor.data_ptr(),
-                    nixl_request.tensor_size,
-                    # torch returns -1 for CPU device, need to normalized there
-                    max(transfer_tensor.get_device(), 0),
-                    "cuda" if str(transfer_tensor.device).startswith("cuda") else "cpu",
-                ),
-                tensor_id,
-                # side channel handshake fallback for receiver API consistency,
-                # this will increase message size for the first few transfers before handshake
-                self.agent_metadata if nixl_request.agent_metadata else b"",
+        pending_write = None
+        try:
+            # view as tensor matching the source tensor..
+            embeddings_shape = request.embeddings_shape
+            embeddings_dtype = torch_dtype_from_string(request.embedding_dtype_str)
+            embedding_tensor = transfer_tensor.view(dtype=embeddings_dtype).view(
+                embeddings_shape
             )
-        )
-        self.nixl_agent.send_notif(nixl_request.sender_agent_id, notif_msg=notif_msg)
 
-        # await for write notification
-        start_time = time.perf_counter()
-        done_signal = str(tensor_id).encode()
-        found = False
-        while not found:
-            # parse notifications to find done signal, we can't use 'check_remote_xfer_done' API
-            # because it match requested string pattern in substring of the notifications instead
-            # of exact match, which is not what we want, i.e. for two done signal "1" and "11",
-            # 'check_remote_xfer_done("1")' will return True for both signal and "11" will be cleared
-            # as a result, leading the subsequent 'check_remote_xfer_done("1")' returns False.
-            notifs = self.nixl_agent.update_notifs()
-            if nixl_request.sender_agent_id in notifs:
-                for notif in notifs[nixl_request.sender_agent_id]:
-                    if notif == done_signal:
-                        self.nixl_agent.notifs[nixl_request.sender_agent_id].remove(
-                            notif
-                        )
-                        found = True
-                        break
-
-            await asyncio.sleep(0.001)
-            # Waited for too long without transfer completion, log for debugging
-            if (time.perf_counter() - start_time) > receive_timeout:
-                self.ring_buffer.release_buffer(buffer_id)
-                raise TimeoutError(
-                    f"Timeout while waiting for transfer completion for tensor_id {tensor_id} for more than {receive_timeout} seconds"
+            # Request for transfer
+            tensor_id = self.id_counter.get_next_id()
+            notif_msg = msgspec.msgpack.encode(
+                (
+                    nixl_request.tensor_id,
+                    (
+                        transfer_tensor.data_ptr(),
+                        nixl_request.tensor_size,
+                        # torch returns -1 for CPU device, need to normalized there
+                        max(transfer_tensor.get_device(), 0),
+                        "cuda"
+                        if str(transfer_tensor.device).startswith("cuda")
+                        else "cpu",
+                    ),
+                    tensor_id,
+                    # side channel handshake fallback for receiver API consistency,
+                    # this will increase message size for the first few transfers before handshake
+                    self.agent_metadata if nixl_request.agent_metadata else b"",
                 )
+            )
+            sender_id = nixl_request.sender_agent_id
+            done_signal = str(tensor_id).encode()
+            # Once we try to advertise the address, only the matching completion
+            # notification proves the sender has finished writing to it.
+            pending_write = (sender_id, done_signal)
+            self.nixl_agent.send_notif(sender_id, notif_msg=notif_msg)
+
+            start_time = time.perf_counter()
+            while True:
+                # Match the whole notification to distinguish IDs such as 1 and 11.
+                signals = self._poll_write_notifications().get(sender_id, [])
+                if done_signal in signals:
+                    signals.remove(done_signal)
+                    break
+                if time.perf_counter() - start_time > receive_timeout:
+                    raise TimeoutError(
+                        f"Timeout while waiting for transfer completion for tensor_id {tensor_id} for more than {receive_timeout} seconds"
+                    )
+                await asyncio.sleep(0.001)
+        except (Exception, asyncio.CancelledError):
+            if pending_write is None:
+                self.ring_buffer.release_buffer(buffer_id)
+            else:
+                self._abandoned_buffers[pending_write] = buffer_id
+            raise
+
         logger.debug(
             f"Transfer completed for tensor_id {tensor_id}, total wait time: {time.perf_counter() - start_time:.2f} seconds"
         )
