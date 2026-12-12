@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use dynamo_backend_common::{CommonArgs, WorkerConfig};
-use dynamo_lpx::{DraftSessionOptions, LpxEngineOptions};
+use dynamo_lpx::{DraftPrefillOptions, DraftSessionOptions, LpxEngineOptions};
 use dynamo_sidecar_common::SidecarArgs;
 
 /// The environment variable that holds the API key of the draft prefill
@@ -17,8 +17,9 @@ const DRAFT_PREFILL_API_KEY_ENV: &str = "LPU_RIFT_API_KEY";
 #[command(
     name = "dynamo-lpx-sidecar",
     about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server",
-    after_help = "The first argument `draft-session` selects a different mode. \
-                  See `dynamo-lpx-sidecar draft-session --help`."
+    after_help = "The first argument `draft-session` or `draft-prefill` selects a different \
+                  mode. See `dynamo-lpx-sidecar draft-session --help` and \
+                  `dynamo-lpx-sidecar draft-prefill --help`."
 )]
 pub struct Args {
     #[command(flatten)]
@@ -176,6 +177,72 @@ impl DraftSessionArgs {
     }
 }
 
+/// Arguments of the `draft-prefill` mode: the registration of one draft
+/// prefill server in disaggregated speculative decoding.
+///
+/// The mode uses no OpenEngine server. It registers a prefill worker of the
+/// draft model, thus `--disaggregation-mode` has no effect. The worker
+/// serves no request.
+#[derive(clap::Parser, Clone, Debug)]
+#[command(
+    name = "dynamo-lpx-sidecar draft-prefill",
+    bin_name = "dynamo-lpx-sidecar draft-prefill",
+    about = "Register a draft prefill server as a prefill worker of the draft model"
+)]
+pub struct DraftPrefillArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    /// The name of the draft model. The server registers as a prefill worker
+    /// of this model.
+    #[arg(long, env = "DYN_SERVED_MODEL_NAME")]
+    pub served_model_name: String,
+
+    /// Hugging Face model ID or local path for the tokenizer and the chat
+    /// template of the model card. Without it, the card has the name only.
+    #[arg(long)]
+    pub model_path: Option<String>,
+
+    /// The index of the server in the producer list of the draft decoder,
+    /// from 0. The frontend gives it to the session adapter when it selects
+    /// this server for a session.
+    #[arg(long)]
+    pub producer_index: u32,
+
+    /// The ZMQ endpoint on which the server publishes its KV events, for
+    /// example `tcp://127.0.0.1:5557`. The sidecar connects to it and
+    /// publishes the events for this worker.
+    #[arg(long)]
+    pub kv_events_endpoint: String,
+
+    /// The ZMQ topic of the KV events. An empty topic gets all events.
+    #[arg(long, default_value = "")]
+    pub kv_events_topic: String,
+
+    /// The number of tokens in one KV block of the server.
+    #[arg(
+        long,
+        default_value_t = 32,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub kv_cache_block_size: u32,
+}
+
+impl DraftPrefillArgs {
+    /// The registration options these arguments describe.
+    pub fn options(self) -> DraftPrefillOptions {
+        DraftPrefillOptions {
+            served_model_name: self.served_model_name,
+            model_path: self.model_path,
+            producer_index: self.producer_index,
+            kv_events_endpoint: self.kv_events_endpoint,
+            kv_events_topic: self.kv_events_topic,
+            kv_cache_block_size: self.kv_cache_block_size,
+            worker: self.common.worker_config(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -230,6 +297,27 @@ mod tests {
         assert_eq!(options.prefilled_relay_port, 0);
         assert_eq!(options.timeout, Duration::from_secs(30));
         assert!(options.worker.namespace.starts_with("test-namespace"));
+    }
+
+    #[test]
+    fn draft_prefill_mode_needs_no_engine_endpoint_and_no_model_path() {
+        let options = DraftPrefillArgs::try_parse_from([
+            "sidecar",
+            "--served-model-name",
+            "target-draft",
+            "--producer-index",
+            "2",
+            "--kv-events-endpoint",
+            "tcp://127.0.0.1:5557",
+        ])
+        .unwrap()
+        .options();
+        assert_eq!(options.served_model_name, "target-draft");
+        assert_eq!(options.model_path, None);
+        assert_eq!(options.producer_index, 2);
+        assert_eq!(options.kv_events_endpoint, "tcp://127.0.0.1:5557");
+        assert_eq!(options.kv_events_topic, "");
+        assert_eq!(options.kv_cache_block_size, 32);
     }
 
     #[test]

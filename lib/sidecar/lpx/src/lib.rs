@@ -12,15 +12,17 @@
 //!
 //! When the first argument is `draft-session`, the sidecar hosts
 //! [`dynamo_lpx::DraftSessionEngine`] instead: the session adapter of a draft
-//! decoder in disaggregated speculative decoding. That mode uses no OpenEngine
+//! decoder in disaggregated speculative decoding. When it is `draft-prefill`,
+//! the sidecar hosts [`dynamo_lpx::DraftPrefillEngine`], which registers a
+//! draft prefill server of that deployment. The two modes use no OpenEngine
 //! server.
 
 use std::num::NonZeroU32;
 
-use dynamo_lpx::{DraftSessionEngine, LpxEngine};
+use dynamo_lpx::{DraftPrefillEngine, DraftSessionEngine, LpxEngine};
 use dynamo_sidecar_common::SidecarStartupError;
 
-use args::{Args, DraftSessionArgs};
+use args::{Args, DraftPrefillArgs, DraftSessionArgs};
 
 pub mod args;
 mod standby;
@@ -29,6 +31,9 @@ use standby::run_standby;
 
 /// The first argument that selects the session adapter of a draft decoder.
 const DRAFT_SESSION_MODE: &str = "draft-session";
+/// The first argument that selects the registration of a draft prefill
+/// server.
+const DRAFT_PREFILL_MODE: &str = "draft-prefill";
 
 /// Parses `argv` and runs the sidecar until SIGTERM or SIGINT. A nonzero
 /// `--node-rank` stands by; only rank 0 serves the engine. When the engine's
@@ -43,6 +48,10 @@ pub fn run(mut argv: Vec<String>) -> anyhow::Result<()> {
     if argv.get(1).is_some_and(|mode| mode == DRAFT_SESSION_MODE) {
         argv.remove(1);
         return run_draft_session(argv);
+    }
+    if argv.get(1).is_some_and(|mode| mode == DRAFT_PREFILL_MODE) {
+        argv.remove(1);
+        return run_draft_prefill(argv);
     }
     let args = <Args as clap::Parser>::try_parse_from(argv).map_err(SidecarStartupError::from)?;
     // Decided before any other argument is checked, so a standby never
@@ -68,4 +77,15 @@ fn run_draft_session(argv: Vec<String>) -> anyhow::Result<()> {
         options.worker.runtime.clone(),
         DraftSessionEngine::connect(options),
     ))
+}
+
+/// Registers one draft prefill server as a prefill worker of the draft model
+/// and publishes its KV events. The worker serves no request.
+fn run_draft_prefill(argv: Vec<String>) -> anyhow::Result<()> {
+    let args = <DraftPrefillArgs as clap::Parser>::try_parse_from(argv)
+        .map_err(SidecarStartupError::from)?;
+    let options = args.options();
+    dynamo_sidecar_common::run((options.worker.runtime.clone(), async move {
+        DraftPrefillEngine::new(options)
+    }))
 }
