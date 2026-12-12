@@ -329,41 +329,44 @@ async fn length_finish_suppresses_dispatch_when_the_same_chunk_completes_the_cal
 
 #[tokio::test]
 async fn allowlisted_call_dispatches_after_delayed_identity_and_complete_arguments() {
-    let mut completing_chunk = fragment(None, None, Some(r#"/long/file"}"#));
-    completing_chunk.inner.choices[0]
-        .delta
-        .tool_calls
-        .as_mut()
-        .unwrap()
-        .push(ChatCompletionMessageToolCallChunk {
-            index: 1,
-            id: Some("call_2".to_string()),
-            r#type: Some(FunctionType::Function),
-            function: Some(FunctionCallStream {
-                name: Some("create_file".to_string()),
-                arguments: Some(r#"{"path":"/ignored"}"#.to_string()),
-            }),
-            custom: None,
-        });
-    let labels = wire_labels(
-        vec![
-            fragment(Some("call_1"), None, Some(r#"{"path""#)),
-            fragment(None, Some("create_file"), Some(r#":"/a/very"#)),
-            completing_chunk,
-            finish(FinishReason::ToolCalls),
-        ],
-        Some("create_file"),
-    )
-    .await;
+    // The ID arrives while arguments are buffered, or only after the name.
+    for (buffered_id, late_id) in [(Some("call_1"), None), (None, Some("call_1"))] {
+        let mut completing_chunk = fragment(late_id, None, Some(r#"/long/file"}"#));
+        completing_chunk.inner.choices[0]
+            .delta
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .push(ChatCompletionMessageToolCallChunk {
+                index: 1,
+                id: Some("call_2".to_string()),
+                r#type: Some(FunctionType::Function),
+                function: Some(FunctionCallStream {
+                    name: Some("create_file".to_string()),
+                    arguments: Some(r#"{"path":"/ignored"}"#.to_string()),
+                }),
+                custom: None,
+            });
+        let labels = wire_labels(
+            vec![
+                fragment(buffered_id, None, Some(r#"{"path""#)),
+                fragment(None, Some("create_file"), Some(r#":"/a/very"#)),
+                completing_chunk,
+                finish(FinishReason::ToolCalls),
+            ],
+            Some("create_file"),
+        )
+        .await;
 
-    assert_eq!(
-        labels,
-        [
-            r#"data:args={"path":"/a/very"#,
-            r#"tool_call_dispatch:{"path":"/a/very/long/file"}"#,
-            r#"data:args=/long/file"}"#,
-            "data:finish=tool_calls",
-            "done",
-        ],
-    );
+        assert_eq!(
+            labels,
+            [
+                r#"data:args={"path":"/a/very"#,
+                r#"tool_call_dispatch:{"path":"/a/very/long/file"}"#,
+                r#"data:args=/long/file"}"#,
+                "data:finish=tool_calls",
+                "done",
+            ],
+        );
+    }
 }
