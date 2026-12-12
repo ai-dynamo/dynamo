@@ -752,6 +752,14 @@ For guidance on choosing thresholds, see [Request Rejection](../../kubernetes/fa
   Environment variable: `DYN_GRPC_METRICS_PORT`
 </ParamField>
 
+## ZeroMQ action-policy input (experimental)
+
+<ParamField path="--zmq-endpoint" type="string" default="unset">
+  Serve robot action-policy sessions on a ZeroMQ ROUTER socket bound at this endpoint (for example `tcp://0.0.0.0:5600`) in place of the HTTP API. Each DEALER client is one session. A message is two frames, `[kind, payload]`: `open` names the policy (empty for the only one), `binary` and `text` carry action frames, and `close` carries a big-endian `u16` code followed by a UTF-8 reason. Replies use the same shape. `/health`, `/live`, and `/metrics` stay on `--http-port`. Requires `--direct --direct-backend policy-scheduler`.
+
+  Environment variable: `DYN_ZMQ_ENDPOINT`
+</ParamField>
+
 The gRPC server also supports optional HTTP/2 flow-control tuning via environment variables:
 
 <ParamField path="DYN_GRPC_INITIAL_CONNECTION_WINDOW_SIZE" type="integer" default="65536">

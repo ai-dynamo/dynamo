@@ -83,6 +83,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true }
+tmq = { workspace = true }
+zmq = { workspace = true }
 tracing = { workspace = true }
 validator = { workspace = true }
 url = { workspace = true }
@@ -143,7 +145,6 @@ dynamo-parsers = { workspace = true }
 async-nats = { workspace = true }
 rayon = "1"
 rmp-serde = { workspace = true }
-zmq = { workspace = true }
 hf-hub = { workspace = true, features = ["tokio", "rustls-tls", "ureq"] }
 reqwest = { workspace = true, features = ["http2"] }
 rcgen = { workspace = true }

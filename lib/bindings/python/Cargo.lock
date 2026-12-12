@@ -2637,6 +2637,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "tmq",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -2652,6 +2653,7 @@ dependencies = [
  "utoipa-swagger-ui",
  "uuid",
  "validator",
+ "zmq",
 ]
 
 [[package]]

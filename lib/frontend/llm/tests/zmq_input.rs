@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The experimental ZMQ input: a ZMQ client's session reaches a directly hosted action
+//! policy through the frontend's router, and the host still serves the system routes.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use dynamo_backend_common::direct::{
+    DirectEngineFactory, DirectEngineSpec, serve_direct_engines_with_shutdown_drain,
+};
+use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use dynamo_backend_common::plugins::EngineBuild;
+use dynamo_backend_common::{DynamoError, EngineConfig, EngineKind, WorkerConfig};
+use dynamo_llm::entrypoint::EngineConfig as FrontendEngineConfig;
+use dynamo_llm::entrypoint::input::{Input, run_input};
+use dynamo_model_card::local_model::LocalModelBuilder;
+use dynamo_runtime::distributed::DistributedConfig;
+use dynamo_runtime::pipeline::{AsyncEngineContextProvider, ManyIn, ManyOut, ResponseStream};
+use dynamo_runtime::{DistributedRuntime, Runtime};
+use futures::{FutureExt, StreamExt};
+
+const NAMESPACE: &str = "zmq-input";
+const POLICY: &str = "policy";
+
+/// Echoes every frame of a session, after a metadata frame, as a policy that
+/// sends its metadata first does.
+struct EchoPolicy;
+
+#[async_trait]
+impl ActionEngine for EchoPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: POLICY.to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(
+        &self,
+        frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        let context = frames.context();
+        let (frames, _) = frames.into_parts();
+        let frames = frames.take().expect("a session's frames are taken once");
+        let metadata = futures::stream::once(async { ActionFrame::binary(&b"metadata"[..]) });
+        Ok(ResponseStream::new(
+            Box::pin(metadata.chain(frames).map(ActionResponse::from_data)),
+            context,
+        ))
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn start_frontend(zmq_endpoint: String, http_port: u16) -> DistributedRuntime {
+    let runtime = Runtime::from_current().unwrap();
+    let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let worker = WorkerConfig {
+        namespace: NAMESPACE.to_string(),
+        ..WorkerConfig::default()
+    };
+    let factory: DirectEngineFactory = Arc::new(move |_spec: &DirectEngineSpec| {
+        let engine = EngineKind::Action(Arc::new(EchoPolicy));
+        futures::future::ready(Ok(EngineBuild::one(engine, worker.clone()))).boxed()
+    });
+    let specs = vec![DirectEngineSpec {
+        url: "http://127.0.0.1:50051".to_string(),
+    }];
+    serve_direct_engines_with_shutdown_drain(&drt, specs, factory, Duration::from_millis(200))
+        .await
+        .unwrap();
+
+    let model = LocalModelBuilder::default()
+        .namespace(Some(NAMESPACE.to_string()))
+        .http_host(Some("127.0.0.1".to_string()))
+        .http_port(http_port)
+        .build()
+        .await
+        .unwrap();
+    let config = FrontendEngineConfig::Dynamic {
+        model: Box::new(model),
+        chat_engine_factory: None,
+        prefill_load_estimator: None,
+    };
+    tokio::spawn(run_input(drt.clone(), Input::Zmq(zmq_endpoint), config));
+    drt
+}
+
+/// A blocking DEALER client speaking the input's `[kind, payload]` messages.
+struct Client {
+    socket: zmq::Socket,
+}
+
+impl Client {
+    fn connect(endpoint: &str) -> Self {
+        let socket = zmq::Context::new().socket(zmq::DEALER).unwrap();
+        socket.set_rcvtimeo(5_000).unwrap();
+        socket.set_linger(0).unwrap();
+        socket.connect(endpoint).unwrap();
+        Self { socket }
+    }
+
+    fn send(&self, kind: &str, payload: &[u8]) {
+        self.socket
+            .send_multipart([kind.as_bytes(), payload], 0)
+            .unwrap();
+    }
+
+    fn recv(&self) -> (String, Vec<u8>) {
+        let mut parts = self
+            .socket
+            .recv_multipart(0)
+            .expect("a reply before the receive timeout");
+        assert_eq!(parts.len(), 2, "a reply is [kind, payload]");
+        let payload = parts.pop().unwrap();
+        (String::from_utf8(parts.pop().unwrap()).unwrap(), payload)
+    }
+}
+
+fn close_code(payload: &[u8]) -> u16 {
+    u16::from_be_bytes([payload[0], payload[1]])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zmq_session_reaches_the_policy_through_the_router() {
+    let endpoint = format!("tcp://127.0.0.1:{}", free_tcp_port());
+    let http_port = free_tcp_port();
+    let drt = start_frontend(endpoint.clone(), http_port).await;
+
+    let client_endpoint = endpoint.clone();
+    tokio::task::spawn_blocking(move || {
+        let client = Client::connect(&client_endpoint);
+        // Until discovery lists the policy, an open is refused with a close.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            client.send("open", POLICY.as_bytes());
+            match client.recv() {
+                (kind, payload) if kind == "binary" => {
+                    assert_eq!(payload, b"metadata");
+                    break;
+                }
+                (kind, payload) if kind == "close" => {
+                    assert!(Instant::now() < deadline, "the policy was never listed");
+                    assert_eq!(close_code(&payload), 1008, "{payload:?}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                other => panic!("unexpected reply {other:?}"),
+            }
+        }
+
+        client.send("binary", &[0xc1, 0xff]);
+        assert_eq!(client.recv(), ("binary".to_string(), vec![0xc1, 0xff]));
+        client.send("text", b"observation");
+        assert_eq!(client.recv(), ("text".to_string(), b"observation".to_vec()));
+
+        let mut close = 1000u16.to_be_bytes().to_vec();
+        close.extend_from_slice(b"done");
+        client.send("close", &close);
+        // The echo policy answers the client's close with that close.
+        assert_eq!(client.recv(), ("close".to_string(), close));
+
+        // An unknown policy name is refused.
+        client.send("open", b"no-such-policy");
+        let (kind, payload) = client.recv();
+        assert_eq!(kind, "close");
+        assert_eq!(close_code(&payload), 1008);
+
+        // A first data frame opens a session with the sole policy.
+        let other = Client::connect(&client_endpoint);
+        other.send("binary", b"obs");
+        assert_eq!(other.recv(), ("binary".to_string(), b"metadata".to_vec()));
+        assert_eq!(other.recv(), ("binary".to_string(), b"obs".to_vec()));
+    })
+    .await
+    .unwrap();
+
+    let health = reqwest::get(format!("http://127.0.0.1:{http_port}/health"))
+        .await
+        .expect("the host serves the system routes beside the ZMQ socket");
+    assert!(health.status().is_success(), "{}", health.status());
+
+    drt.shutdown();
+}
