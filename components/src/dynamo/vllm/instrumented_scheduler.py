@@ -2741,6 +2741,7 @@ class InstrumentedScheduler(AsyncScheduler):
         self._last_update_time: float = 0.0
         self._bench_last_output_arrival: float = 0.0
         self._prompt_len_per_req: dict[str, int] = {}
+        self._remote_prefill_req_ids: set[str] = set()
         self._bench_active: bool = False
         self._bench_phase: _BenchPhase = _BenchPhase.IDLE
         self._bench_synchronizer: _BenchmarkSynchronizer | None = None
@@ -2891,9 +2892,22 @@ class InstrumentedScheduler(AsyncScheduler):
         self._refresh_heartbeat_state()
         return output
 
+    def _is_remote_prefill_request(self, request: Request) -> bool:
+        """Return whether ``request`` will load its prompt KV remotely."""
+        if hasattr(self, "connector"):
+            connector = self.connector
+            if connector is None:
+                return False
+            if hasattr(connector, "may_load_async"):
+                return bool(connector.may_load_async(request))
+        params = request.kv_transfer_params
+        return bool(isinstance(params, dict) and params.get("do_remote_prefill"))
+
     def add_request(self, request: Request) -> None:
         """Mark arrivals busy before vLLM changes its scheduling queues."""
         self._mark_heartbeat_busy()
+        if self._is_remote_prefill_request(request):
+            self._remote_prefill_req_ids.add(request.request_id)
         super().add_request(request)
         self._refresh_heartbeat_state(allow_snapshot=False)
 
@@ -2905,8 +2919,16 @@ class InstrumentedScheduler(AsyncScheduler):
         """Finish requests without forgetting batches still awaiting output."""
         self._mark_heartbeat_busy()
         aborted = super().finish_requests(request_ids, finished_status)
+        for req in aborted:
+            self._remote_prefill_req_ids.discard(req.request_id)
         self._refresh_heartbeat_state()
         return aborted
+
+    def _update_waiting_for_remote_kv(self, request: Request) -> None:
+        """Discard remote-prefill identity when a remote KV load fails."""
+        if request.request_id in self.failed_recving_kv_req_ids:
+            self._remote_prefill_req_ids.discard(request.request_id)
+        super()._update_waiting_for_remote_kv(request)
 
     def _mark_heartbeat_busy(self) -> None:
         """Suppress idle heartbeats while a scheduler mutation is in progress."""
@@ -3235,12 +3257,27 @@ class InstrumentedScheduler(AsyncScheduler):
         # queue; remove the check once they ship 0.34.
         if hasattr(self, "async_kv_waiting"):
             waiting_queues += (self.async_kv_waiting,)
+        remote_prefill_ids = (
+            self._remote_prefill_req_ids
+            if hasattr(self, "_remote_prefill_req_ids")
+            else None
+        )
         for request in chain.from_iterable(waiting_queues):
-            if request.status in (
-                RequestStatus.PREEMPTED,
-                RequestStatus.WAITING_FOR_REMOTE_KVS,
-            ):
+            if request.status == RequestStatus.PREEMPTED:
                 decode_kv.add(request.num_computed_tokens)
+            elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                decode_kv.add(request.num_computed_tokens)
+            elif request.status == RequestStatus.WAITING:
+                if (
+                    remote_prefill_ids is not None
+                    and request.request_id in remote_prefill_ids
+                    and request.num_computed_tokens > 0
+                ):
+                    decode_kv.add(request.num_computed_tokens)
+                elif self._is_remote_prefill_request(request):
+                    decode_kv.add(request.num_computed_tokens or request.num_tokens)
+                else:
+                    prefill.add(request.num_tokens)
             else:
                 prefill.add(request.num_tokens)
 
@@ -3260,6 +3297,7 @@ class InstrumentedScheduler(AsyncScheduler):
     def _cleanup_finished(self, output: SchedulerOutput) -> None:
         for req_id in output.finished_req_ids:
             self._prompt_len_per_req.pop(req_id, None)
+            self._remote_prefill_req_ids.discard(req_id)
 
     # ------------------------------------------------------------------
     # Benchmark mode
