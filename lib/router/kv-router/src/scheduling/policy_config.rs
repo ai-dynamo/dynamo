@@ -15,8 +15,8 @@ use crate::plugins::request_classifier::config::{
 };
 use crate::plugins::worker_selection::config::{RawWorkerSelectionConfig, WorkerSelectionConfig};
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
-use dynamo_scheduler::WorkerCapacityExt;
 use dynamo_scheduler::WorkerConfigLike;
+use dynamo_scheduler::{PrefillBuckets, WorkerCapacityExt};
 use dynamo_slot_tracker::WorkerLoadProjection;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
 use dynamo_worker_selection::WorkerCapacity;
@@ -139,6 +139,7 @@ pub struct RouterPolicyConfig {
     models: HashMap<String, PolicyProfile>,
     worker_selection: Option<WorkerSelectionConfig>,
     request_classifier: Option<RequestClassifierConfig>,
+    pub(super) prefill_buckets: Option<PrefillBuckets>,
 }
 
 impl RouterPolicyConfig {
@@ -216,6 +217,7 @@ struct RawRouterPolicyConfig {
     models: HashMap<String, RawPolicyProfile>,
     worker_selection: Option<RawWorkerSelectionConfig>,
     request_classifier: Option<RawRequestClassifierConfig>,
+    prefill_buckets: Option<PrefillBuckets>,
 }
 
 impl RawRouterPolicyConfig {
@@ -264,14 +266,20 @@ impl RawRouterPolicyConfig {
             .request_classifier
             .map(|config| config.resolve())
             .transpose()?;
+        if let Some(prefill) = &self.prefill_buckets {
+            prefill
+                .validate()
+                .map_err(RouterPolicyConfigError::Validation)?;
+        }
         if self.router.is_none()
             && root.is_none()
             && models.is_empty()
             && worker_selection.is_none()
             && request_classifier.is_none()
+            && self.prefill_buckets.is_none()
         {
             return Err(RouterPolicyConfigError::Validation(
-                "router policy config must define router settings, a root profile, at least one model profile, worker_selection, or request_classifier".to_string(),
+                "router policy config must define router settings, a root profile, at least one model profile, worker_selection, request_classifier, or prefill_buckets".to_string(),
             ));
         }
 
@@ -281,6 +289,7 @@ impl RawRouterPolicyConfig {
             models,
             worker_selection,
             request_classifier,
+            prefill_buckets: self.prefill_buckets,
         })
     }
 }
@@ -441,6 +450,35 @@ mod tests {
             active_prefill_tokens,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn parses_prefill_buckets_without_a_queue_profile() {
+        let yaml = r#"
+prefill_buckets:
+  default:
+    group: normal
+  buckets:
+    - name: long-cold
+      group: long
+      match:
+        min_input_tokens: 32768
+        cache_hit_ratio_below: 0.25
+      allow_default_borrow: true
+      default_busy_threshold: 0.8
+"#;
+        assert!(
+            RouterPolicyConfig::from_yaml(yaml)
+                .unwrap()
+                .prefill_buckets
+                .unwrap()
+                .needs_cache()
+        );
+        assert!(
+            RouterPolicyConfig::from_yaml(&yaml.replace("      default_busy_threshold: 0.8\n", ""))
+                .is_err()
+        );
+        assert!(RouterPolicyConfig::from_yaml(&yaml.replace("0.25", "1.25")).is_err());
     }
 
     #[test]

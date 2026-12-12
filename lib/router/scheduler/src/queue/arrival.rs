@@ -32,9 +32,13 @@ impl<
         lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
         block_hashes: Option<Vec<LocalBlockHash>>,
         prepared: Option<Box<PreparedAdmission>>,
-        queue_metadata: QueueMetadata,
+        queue_arrival: impl Into<QueueArrival>,
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> bool {
+        let QueueArrival {
+            metadata: queue_metadata,
+            bucket: bucket_home,
+        } = queue_arrival.into();
         let class_index = queue_metadata.class_index;
         self.class_counters[class_index]
             .received_total
@@ -45,12 +49,13 @@ impl<
             self.reject_due_time_passed(class_index, &mut request);
             return false;
         }
-        let context = AdmissionContext {
+        let mut context = AdmissionContext {
             class_index,
             due_at,
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh,
+            bucket_dispatch: None,
         };
         let class = self.profile.class(class_index);
         let mut limits_now = decay_now;
@@ -65,34 +70,60 @@ impl<
         // and otherwise fall through so `queue_rejection` produces the same
         // limit-zero rejection the queued path always has.
         if class.never_queues() {
-            let should_queue = class.queueing_enabled()
-                && (self.pending.has_backlog(class_index) || {
-                    let reject = (self.eligibility.exclusive && request.affinity_target.is_some())
+            let should_queue = if let (Some(buckets), Some(home)) = (&self.buckets, &bucket_home) {
+                context.bucket_dispatch = self.eligibility.with_refresh(
+                    &request,
+                    request.affinity_target,
+                    &self.workers_with_configs,
+                    &self.gate_full_ranks,
+                    true,
+                    context.eligibility_refresh.as_ref(),
+                    |workers, eligibility, base, _, _| {
+                        buckets.plan(
+                            home,
+                            &request,
+                            &request.overlap,
+                            workers,
+                            base,
+                            eligibility,
+                            &self.slots,
+                            class,
+                            decay_now,
+                        )
+                    },
+                );
+                context.bucket_dispatch.is_none() || self.pending.has_backlog(class_index)
+            } else {
+                class.queueing_enabled()
+                    && (self.pending.has_backlog(class_index) || {
+                        let reject = (self.eligibility.exclusive
+                            && request.affinity_target.is_some())
                         .then_some(self.reject_thresholds.as_ref())
                         .flatten();
-                    let full_ranks =
-                        reset_full_ranks(&mut self.gate_full_ranks, reject_limits(reject));
-                    if let Some(full_ranks) = full_ranks {
-                        self.slots
-                            .record_full_worker_ranks_at(decay_now, full_ranks);
-                    }
-                    self.eligibility.with_refresh(
-                        &request,
-                        request.affinity_target,
-                        &self.workers_with_configs,
-                        &self.gate_full_ranks,
-                        false,
-                        context.eligibility_refresh.as_ref(),
-                        |configs, eligibility, _, _, _| {
-                            all_eligible_workers_full(
-                                &self.slots.worker_load_reader(decay_now),
-                                configs,
-                                class.busy_thresholds,
-                                eligibility,
-                            )
-                        },
-                    )
-                });
+                        let full_ranks =
+                            reset_full_ranks(&mut self.gate_full_ranks, reject_limits(reject));
+                        if let Some(full_ranks) = full_ranks {
+                            self.slots
+                                .record_full_worker_ranks_at(decay_now, full_ranks);
+                        }
+                        self.eligibility.with_refresh(
+                            &request,
+                            request.affinity_target,
+                            &self.workers_with_configs,
+                            &self.gate_full_ranks,
+                            false,
+                            context.eligibility_refresh.as_ref(),
+                            |configs, eligibility, _, _, _| {
+                                all_eligible_workers_full(
+                                    &self.slots.worker_load_reader(decay_now),
+                                    configs,
+                                    class.busy_thresholds,
+                                    eligibility,
+                                )
+                            },
+                        )
+                    })
+            };
             if !should_queue {
                 return self.admit_one(context, request, decay_now, prepared) == Admission::Booked;
             }
@@ -114,7 +145,18 @@ impl<
             eligibility_refresh,
             ..
         } = context;
-        let placement = self.eligibility.lane(&request, queue_metadata.lane_key);
+        let mut placement = self.eligibility.lane(&request, queue_metadata.lane_key);
+        let bucket = bucket_home.map(|home| {
+            if placement == QueueLane::Shared {
+                placement = QueueLane::Keyed(LaneKey::new(&home.group));
+            }
+            Box::new(
+                self.buckets
+                    .as_mut()
+                    .expect("classified with a bucket policy")
+                    .wait(home, Arc::clone(&self.capacity_updates)),
+            )
+        });
         let queued = QueuedRequest {
             request,
             eligibility_refresh,
@@ -125,6 +167,7 @@ impl<
             refresh: RefCell::new(HeadRefresh::new(block_hashes)),
             enqueue_turn: self.turn_prepared.turn(),
             gate_target: Cell::new(None),
+            bucket,
         };
         self.turn_prepared.stash(prepared);
         if let Insertion::Refused { exposed } =

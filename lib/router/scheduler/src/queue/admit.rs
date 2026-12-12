@@ -106,6 +106,7 @@ impl<
         admitted: bool,
         prepared: Option<Box<PreparedAdmission>>,
         eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
+        bucket_dispatch: Option<&BucketDispatch>,
     ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
         self.eligibility.with_refresh(
             request,
@@ -115,6 +116,18 @@ impl<
             true,
             eligibility_refresh,
             |workers, eligibility, _, available_worker_ids, overloaded_worker_ids| {
+                let eligibility = if let Some(bucket) = bucket_dispatch {
+                    if bucket.ranks.is_empty() {
+                        return Err(if bucket.has_compatible_rank {
+                            KvSchedulerError::AllEligibleWorkersOverloaded
+                        } else {
+                            KvSchedulerError::NoEndpoints
+                        });
+                    }
+                    eligibility.with_allowed_ranks(&bucket.ranks)
+                } else {
+                    eligibility
+                };
                 let prepared = self.adopt_prepared_rows(
                     prepared,
                     request,
@@ -240,7 +253,7 @@ impl<
     ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
         self.with_projected_loads(request, decay_now, None, |actor, request, _| {
             let selected =
-                actor.select_worker_for_request(request, false, None, eligibility_refresh)?;
+                actor.select_worker_for_request(request, false, None, eligibility_refresh, None)?;
             Ok(AdvisorySchedulingResponse {
                 selected_worker_load: selected.selected_worker_load,
                 response: selected.into_response(request),
@@ -287,6 +300,7 @@ impl<
             true,
             prepared,
             context.eligibility_refresh.as_ref(),
+            context.bucket_dispatch.as_ref(),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -363,6 +377,7 @@ impl<
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh: _,
+            bucket_dispatch,
         } = context;
         if request.response_is_closed() {
             tracing::debug!(
@@ -401,6 +416,15 @@ impl<
             let _ = attempt_tx.send(attempt_id);
         }
         if request.respond(Ok(response)) {
+            if bucket_dispatch.is_some_and(|plan| plan.borrowed)
+                && let Some(buckets) = &self.buckets
+            {
+                buckets.book(SchedulerBookingDescriptor {
+                    request_id: request_id.clone(),
+                    worker,
+                    attempt_id,
+                });
+            }
             if let Some(selection) = non_max_overlap_selection
                 && let Some(observer) = self.non_max_overlap_selection_observer.get()
             {

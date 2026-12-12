@@ -965,7 +965,14 @@ impl KvRouter {
         // A configured hint policy that reads KV copy sources starts the KV index even when the
         // worker-selection policy does not read it.
         let required_worker_inputs = prepared.inputs();
-        let index_inputs = prepared.prepare_inputs();
+        let mut index_inputs = prepared.prepare_inputs();
+        if worker_type == WorkerType::Prefill
+            && kv_router_config
+                .prefill_buckets()?
+                .is_some_and(|policy| policy.needs_cache())
+        {
+            index_inputs = index_inputs | WorkerInputs::CACHE;
+        }
         let hint_policies = prepared.hint_policies().clone();
         let policy_factory = prepared.factory;
         // The model manager gates client construction as well, but preserve the capability boundary for

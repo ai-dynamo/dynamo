@@ -281,6 +281,7 @@ pub struct SelectionCore {
     worker_selection_policy_factory: WorkerSelectionPolicyFactory,
     host: SelectionHost,
     worker_type: WorkerType,
+    prefill_buckets: Option<Arc<crate::PrefillBuckets>>,
     cancel_token: CancellationToken,
     replica_config: Option<ReplicaSyncConfig>,
     /// Booking inputs captured by `select`, keyed by `selection_id`, so a later
@@ -376,6 +377,7 @@ impl SelectionCore {
             worker_selection_policy_factory,
             host,
             worker_type,
+            prefill_buckets: None,
             cancel_token,
             replica_config,
             selection_cache: SelectionCache::new(&cache_config),
@@ -389,6 +391,14 @@ impl SelectionCore {
             #[cfg(test)]
             after_affinity_invalidation: None,
         }
+    }
+
+    /// Install the host's Prefill grouping policy before creating partitions.
+    pub fn with_prefill_buckets(mut self, policy: Option<Arc<crate::PrefillBuckets>>) -> Self {
+        if self.worker_type == WorkerType::Prefill {
+            self.prefill_buckets = policy;
+        }
+        self
     }
 
     /// Export session bindings through a bounded channel for the host to carry.

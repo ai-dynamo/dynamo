@@ -48,6 +48,7 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     slots: &'a ActorSlots<P>,
     eligibility: &'a QueueEligibility,
     workers: &'a watch::Receiver<HashMap<WorkerId, C>>,
+    buckets: Option<&'a BucketQueue>,
     gate: Option<&'a dyn DispatchGate>,
     /// The earliest recheck a held head asked for.
     gate_recheck_at: &'a Cell<Option<Instant>>,
@@ -71,6 +72,40 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             && !gate_allows(gate, &class.name, queued, self.gate_recheck_at)
         {
             return LaneCheck::Blocked(BlockReason::Gate);
+        }
+        if let (Some(buckets), Some(bucket)) = (self.buckets, queued.bucket.as_ref()) {
+            let refreshed = queued.refresh.borrow();
+            let overlap = refreshed
+                .scores()
+                .map_or(&queued.request.overlap, |scores| &scores.overlap);
+            let plan = self.eligibility.with_refresh(
+                &queued.request,
+                queued.affinity_target(),
+                self.workers,
+                self.full_ranks,
+                true,
+                queued.eligibility_refresh.as_ref(),
+                |workers, eligibility, base, _, _| {
+                    buckets.plan(
+                        &bucket.home,
+                        &queued.request,
+                        overlap,
+                        workers,
+                        base,
+                        eligibility,
+                        self.slots,
+                        class,
+                        self.decay_now,
+                    )
+                },
+            );
+            let ready = plan.is_some();
+            *bucket.dispatch.borrow_mut() = plan;
+            return if ready {
+                LaneCheck::Dispatch
+            } else {
+                LaneCheck::Blocked(BlockReason::Capacity)
+            };
         }
         if !class.queueing_enabled() {
             return LaneCheck::Dispatch;
@@ -182,6 +217,7 @@ impl<
             slots: &self.slots,
             eligibility: &self.eligibility,
             workers: &self.workers_with_configs,
+            buckets: self.buckets.as_ref(),
             gate,
             gate_recheck_at: &gate_recheck_at,
             reject: self.reject_thresholds.as_ref(),
@@ -212,11 +248,15 @@ impl<
         if drained.gate_recheck {
             scope = Some(RecheckScope::All);
         }
+        let mut capacity_all = drained.full_recheck;
+        if let Some(buckets) = &self.buckets {
+            buckets.reap(&self.slots);
+            capacity_all |= !self.capacity_workers.is_empty() || drained.refresh_ended;
+        }
         // Consume hints even when there is no pending work.
         if self.pending.pending_count() == 0 {
             return drained.refresh_ended;
         }
-        let mut capacity_all = drained.full_recheck;
         if !capacity_all && scope.is_none() {
             // A changed worker without a config is gone: its lanes must look elsewhere.
             let configs = self.workers_with_configs.borrow();
@@ -329,6 +369,10 @@ impl<
                 attempt_tx: queued.attempt_tx,
                 lifecycle_transfer: queued.lifecycle_transfer,
                 eligibility_refresh: queued.eligibility_refresh,
+                bucket_dispatch: queued
+                    .bucket
+                    .as_mut()
+                    .and_then(|bucket| bucket.dispatch.get_mut().take()),
             };
             // Admission checks the due time again before selection and before booking or
             // delivery.

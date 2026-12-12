@@ -882,6 +882,16 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             })
     }
 
+    /// Whether this exact booking is still in its prefill phase.
+    pub fn has_prefill_booking(&self, booking: &SchedulerBookingDescriptor) -> bool {
+        let table = self.workers.read();
+        let Some(&index) = table.index.get(&booking.worker) else {
+            return false;
+        };
+        let sequences = table.slots[index].sequences.read();
+        self.has_booking(booking) && !sequences.is_prefill_completed(&booking.request_id)
+    }
+
     /// Republish the ordered completion event for `booking` while it is still
     /// the live booking; serialized with free/rebook through the worker's
     /// sequence lock.

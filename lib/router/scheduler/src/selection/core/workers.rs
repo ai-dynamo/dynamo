@@ -373,7 +373,7 @@ impl SelectionCore {
                     ))
                 });
                 let resident_blocks = track_resident_blocks(&key, inputs, &indexer);
-                let scheduler = LocalScheduler::new(
+                let scheduler = LocalScheduler::new_with_prefill_buckets(
                     slots,
                     workers_rx,
                     profile,
@@ -391,6 +391,7 @@ impl SelectionCore {
                     self.cancel_token.child_token(),
                     worker_label,
                     true,
+                    self.prefill_buckets.clone(),
                 );
                 if let Some(counts) = resident_blocks {
                     scheduler.set_resident_block_counts(counts);

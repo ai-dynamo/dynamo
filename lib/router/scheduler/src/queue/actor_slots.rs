@@ -30,6 +30,10 @@ pub(super) struct ActorSlots<P: SequencePublisher> {
 }
 
 impl<P: SequencePublisher + 'static> ActorSlots<P> {
+    pub(super) fn has_prefill_booking(&self, booking: &super::SchedulerBookingDescriptor) -> bool {
+        self.tracker.has_prefill_booking(booking)
+    }
+
     pub(super) fn new(
         tracker: Arc<ActiveSequencesMultiWorker<P>>,
         actor_writes: Arc<AtomicU64>,

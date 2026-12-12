@@ -881,6 +881,17 @@ impl KvRouterConfig {
         Ok(())
     }
 
+    pub fn prefill_buckets(
+        &self,
+    ) -> Result<
+        Option<&dynamo_scheduler::PrefillBuckets>,
+        super::policy_config::RouterPolicyConfigError,
+    > {
+        Ok(self
+            .loaded_policy_config()?
+            .and_then(|policy| policy.prefill_buckets.as_ref()))
+    }
+
     fn loaded_policy_config(
         &self,
     ) -> Result<

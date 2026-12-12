@@ -51,6 +51,14 @@ impl HeadRefresh {
             _ => None,
         }
     }
+
+    pub(super) fn scores(&self) -> Option<&RefreshedOverlap> {
+        match self {
+            Self::Scored(outcome) => outcome.scores.as_ref(),
+            Self::Kept(scores) => Some(scores),
+            _ => None,
+        }
+    }
 }
 
 /// Refreshes the overlap scores of a head that waited past the threshold, before it leaves

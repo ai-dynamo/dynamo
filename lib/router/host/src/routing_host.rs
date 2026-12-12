@@ -616,6 +616,17 @@ impl RoutingHost {
         Select: FnMut(Option<AffinityTarget>) -> SelectionFuture,
         SelectionFuture: Future<Output = Result<T, Error>>,
     {
+        if phase == RequestPhase::Prefill
+            && self.kv_router_if_enabled().is_some_and(|router| {
+                router
+                    .kv_router_config
+                    .prefill_buckets()
+                    .is_ok_and(|policy| policy.is_some())
+            })
+        {
+            // A borrowed worker is only a target for this prefill, not a session home.
+            return Ok((select(None).await?, None));
+        }
         let staged_kv = StagedKv::for_request(request.content());
         let Some(affinity) = self.affinity.as_ref() else {
             return Ok((select(None).await?, None));

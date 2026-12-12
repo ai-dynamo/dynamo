@@ -145,7 +145,7 @@ impl<
         request: &SchedulingRequest,
         eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Option<Box<PreparedAdmission>> {
-        if request.pinned_worker.is_some() {
+        if request.pinned_worker.is_some() || self.uses_prefill_buckets() {
             return None;
         }
         let preparer = self.candidate_preparer.load();
