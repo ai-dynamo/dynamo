@@ -165,7 +165,17 @@ def compute_kv_bytes_per_token(
     num_kv_heads = _config_get(config, "num_key_value_heads", "num_kv_heads")
     if num_kv_heads is None:
         num_kv_heads = num_attention_heads
-    head_dim = hidden_size // num_attention_heads
+    head_dim = _config_get(config, "head_dim")
+    if head_dim is None:
+        head_dim = hidden_size // num_attention_heads
+    elif isinstance(head_dim, bool) or not isinstance(head_dim, int) or head_dim <= 0:
+        logger.warning(
+            "Could not compute kv_bytes_per_token: model config for %s has "
+            "invalid head_dim (%r)",
+            model_path,
+            head_dim,
+        )
+        return None
     dtype_bytes = get_kv_cache_dtype_bytes(config, kv_cache_dtype)
     kv_bytes = num_layers * 2 * num_kv_heads * head_dim * dtype_bytes
     logger.debug(
