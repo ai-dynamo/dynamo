@@ -486,6 +486,129 @@ fn adapt_unsupported_auto_schemas<'a>(
     )
 }
 
+/// Narrow a builder error to the tools whose schemas the builder refuses, so one
+/// such tool does not leave every other tool in the request unconstrained.
+/// Each refused tool is built as if the client sent `strict: false`, like
+/// [`adapt_unsupported_auto_schemas`] does. Returns `None`, keeping the
+/// request-wide fallback, when the error is not tied to individual tools, when
+/// no tool would stay constrained, when a named choice names the refused tool
+/// (the only tool its tag holds), under schema mode `strict`, where
+/// `strict: false` does not opt a tool out, or when a schema `pattern` reaches
+/// the rebuilt tag. The request-wide fallback never sent the backend those
+/// regexes, and the frontend cannot check that the grammar backend compiles
+/// them. Callers pass a request with no structured-output schema.
+fn build_without_refused_tools(
+    parser_name: &str,
+    builder: SelectedStructuralTagBuilder,
+    request: &StructuralTagBuildRequest<'_>,
+) -> Option<serde_json::Value> {
+    if !matches!(request.tool_choice, ToolChoice::Auto | ToolChoice::Required)
+        || !matches!(request.schema_mode, StructuralTagSchemaMode::Auto)
+    {
+        return None;
+    }
+    let mut refused = Vec::new();
+    for tool in request.tools {
+        if tool.strict == Some(false) {
+            continue;
+        }
+        if let Err(error) = builder.build(&StructuralTagBuildRequest {
+            tools: std::slice::from_ref(tool),
+            ..*request
+        }) {
+            refused.push((tool.name.as_str(), error));
+        }
+    }
+    if refused.is_empty()
+        || request.tools.iter().all(|tool| {
+            tool.strict == Some(false) || refused.iter().any(|(name, _)| *name == tool.name)
+        })
+    {
+        return None;
+    }
+    let tools = request
+        .tools
+        .iter()
+        .map(|tool| ToolDefinition {
+            name: tool.name.clone(),
+            parameters: tool.parameters.clone(),
+            strict: if refused.iter().any(|(name, _)| *name == tool.name) {
+                Some(false)
+            } else {
+                tool.strict
+            },
+        })
+        .collect::<Vec<_>>();
+    match builder.build(&StructuralTagBuildRequest {
+        tools: &tools,
+        ..*request
+    }) {
+        Ok(Some(tag)) if !tag_carries_schema_regex(builder, request, &tools, &tag) => {
+            for (tool, error) in refused {
+                tracing::warn!(
+                    parser = parser_name,
+                    tool,
+                    %error,
+                    "Failed to build structural tag for the tool's arguments; \
+                     not enforcing them"
+                );
+            }
+            Some(tag)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `tag`, built from `tools`, differs from the tag built with every
+/// schema `pattern` and `patternProperties` removed, i.e. whether it sends the
+/// backend a regex from the tools' schemas. Formats embed these regexes
+/// differently (JSON Schema, or the builder's own regex elements), so the tags
+/// are compared rather than searched.
+fn tag_carries_schema_regex(
+    builder: SelectedStructuralTagBuilder,
+    request: &StructuralTagBuildRequest<'_>,
+    tools: &[ToolDefinition],
+    tag: &serde_json::Value,
+) -> bool {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("pattern").is_some_and(serde_json::Value::is_string) {
+                    map.remove("pattern");
+                }
+                if map
+                    .get("patternProperties")
+                    .is_some_and(serde_json::Value::is_object)
+                {
+                    map.remove("patternProperties");
+                }
+                map.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let stripped = tools
+        .iter()
+        .map(|tool| {
+            let mut parameters = tool.parameters.clone();
+            parameters.as_mut().map(strip);
+            ToolDefinition {
+                name: tool.name.clone(),
+                parameters,
+                strict: tool.strict,
+            }
+        })
+        .collect::<Vec<_>>();
+    !matches!(
+        builder.build(&StructuralTagBuildRequest {
+            tools: &stripped,
+            ..*request
+        }),
+        Ok(Some(ref plain)) if plain == tag
+    )
+}
+
 pub(super) fn uses_gpt_oss_required_array(
     (parser_name, reasoning_parser): (Option<&str>, Option<&str>),
     tool_choice: &ToolChoice,
@@ -748,12 +871,17 @@ impl OpenAIPreprocessor {
                         && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))))
                     && structured_output_schema.is_none() =>
             {
-                tracing::warn!(
-                    parser = parser_name,
-                    %error,
-                    "Failed to build structural tag; using compatibility fallback"
-                );
-                return Ok(false);
+                match build_without_refused_tools(parser_name, builder, &request) {
+                    Some(tag) => Ok(Some(tag)),
+                    None => {
+                        tracing::warn!(
+                            parser = parser_name,
+                            %error,
+                            "Failed to build structural tag; using compatibility fallback"
+                        );
+                        return Ok(false);
+                    }
+                }
             }
             result => result,
         };
