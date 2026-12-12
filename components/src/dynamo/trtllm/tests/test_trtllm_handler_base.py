@@ -31,7 +31,7 @@ from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 
 from dynamo.common.backend.logprobs import extract_from_completion_output
-from dynamo.llm.exceptions import EngineShutdown
+from dynamo.llm.exceptions import Disconnected, EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT, TrtllmHealthCheckPayload
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
@@ -1978,6 +1978,9 @@ class TestGenerateLocally:
                 "Guided decoding error: [12:00:00] regex_converter.cc:1: "
                 "Internal matcher failure"
             ),
+            # Only a decode leg with a remote prefill makes this migratable.
+            RequestError("Error in kv cache transfer for generation requests"),
+            RequestError("Request timed out (KV transfer)"),
         ],
         ids=[
             "fatal-error",
@@ -1986,6 +1989,8 @@ class TestGenerateLocally:
             "guided-token-error",
             "schema-internal-error",
             "regex-internal-error",
+            "aggregated-kv-transfer",
+            "aggregated-kv-transfer-timeout",
         ],
     )
     async def test_error_during_iteration_keeps_existing_handling(self, error):
@@ -2110,6 +2115,74 @@ class TestGenerateLocally:
         handler._initiate_shutdown.assert_awaited_once_with(
             fatal_error if shutdown_started else error
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
+        "error_msg, expected",
+        [
+            ("Error in kv cache transfer for generation requests", Disconnected),
+            ("Disagg KV cache transfer error", Disconnected),
+            ("Request timed out (KV transfer)", Disconnected),
+            ("Request 123 timed out", None),
+            ("request failed", None),
+        ],
+        ids=[
+            "decode-kv-transfer",
+            "decode-adp-kv-transfer",
+            "decode-adp-kv-transfer-timeout",
+            "decode-generic-timeout",
+            "decode-other-error",
+        ],
+    )
+    async def test_kv_transfer_error_during_decode_is_migratable(
+        self, error_msg, expected
+    ):
+        """A decode leg whose KV cache transfer failed ends with Disconnected, which
+        the frontend migrates to a new prefill, without shutting the worker down.
+        Other errors keep their handling."""
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(
+                SimpleNamespace(request_type="generation_only", disagg_request_id=None),
+                None,
+                {},
+            )
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        error = RequestError(error_msg)
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def raise_during_iteration(self_mock):
+            raise error
+            yield
+
+        generation_result.__aiter__ = raise_during_iteration
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = []
+        if expected is None:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+            assert chunks == [{"finish_reason": {"error": error_msg}, "token_ids": []}]
+            handler._initiate_shutdown.assert_not_awaited()
+            return
+
+        with pytest.raises(expected) as exc_info:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+        assert chunks == []
+        assert exc_info.value.__cause__ is error
+        assert error_msg in str(exc_info.value)
+        handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.core

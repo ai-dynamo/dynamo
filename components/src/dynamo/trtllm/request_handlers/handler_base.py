@@ -53,7 +53,7 @@ from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.structural_tag import serialize_structural_tag
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.health_check import HEALTH_CHECK_KEY
-from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
+from dynamo.llm.exceptions import Disconnected, EngineShutdown, InvalidArgument
 from dynamo.logits_processing.examples import HelloWorldLogitsProcessor
 from dynamo.nixl_connect import Connector
 from dynamo.runtime import DistributedRuntime
@@ -69,6 +69,7 @@ from dynamo.trtllm.engine_monitor import exit_worker_on_fatal_error
 from dynamo.trtllm.errors import (
     guided_decoding_error_to_invalid_argument,
     reports_engine_death,
+    reports_kv_transfer_failure,
 )
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT
 from dynamo.trtllm.logits_processing.adapter import create_trtllm_adapters
@@ -1400,6 +1401,12 @@ class HandlerBase(BaseGenerativeHandler):
             # attention-DP dummy requests match against.
             cache_salt = HEALTH_CHECK_CACHE_SALT
 
+        receives_remote_kv = (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and disaggregated_params is not None
+            and not bypass_remote_prefill
+        )
+
         try:
             # NEW: Updated engine call to include multimodal data
             # Only pass conversation_params in affinity mode — older TRT-LLM builds'
@@ -1495,11 +1502,7 @@ class HandlerBase(BaseGenerativeHandler):
             # In disagg decode mode with remote prefill, wrap abort() to defer
             # until the first token is received (KV transfer complete).
             abort_guard = (
-                _DeferredAbort(generation_result)
-                if self.disaggregation_mode == DisaggregationMode.DECODE
-                and disaggregated_params is not None
-                and not bypass_remote_prefill
-                else None
+                _DeferredAbort(generation_result) if receives_remote_kv else None
             )
 
             # Monitor for cancellation triggers and cancel by calling abort()
@@ -1789,6 +1792,15 @@ class HandlerBase(BaseGenerativeHandler):
                 raise self._end_request_on_engine_death(context.id(), e) from e
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
+            if receives_remote_kv and reports_kv_transfer_failure(e):
+                # The engine is healthy and already freed the request; Disconnected
+                # migrates it to a new prefill without quarantining this worker.
+                logging.warning(
+                    "Request %s: KV cache transfer from prefill failed; "
+                    "ending it as migratable",
+                    context.id(),
+                )
+                raise Disconnected(error_msg) from e
             if not output_tokens_per_choice:
                 client_error = guided_decoding_error_to_invalid_argument(error_msg)
                 if client_error is not None:

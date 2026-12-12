@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::test_fixtures::*;
-use dynamo_backend_common::ErrorType;
+use dynamo_backend_common::{BackendError, ErrorType};
 
 #[test]
 fn token_then_finished_produces_delta_then_terminal_usage() {
@@ -218,21 +218,27 @@ fn cached_prompt_tokens_reach_the_client_on_both_paths() {
 /// worker that stalls the same way.
 #[test]
 fn engine_error_codes_the_router_acts_on_are_preserved() {
-    let overloaded = engine_error(pb::EngineError {
-        code: pb::ErrorCode::Overloaded as i32,
-        message: "at capacity".to_string(),
-        retryable: true,
-    });
+    let overloaded = engine_error(
+        pb::EngineError {
+            code: pb::ErrorCode::Overloaded as i32,
+            message: "at capacity".to_string(),
+            retryable: true,
+        },
+        false,
+    );
     assert!(!matches!(
         overloaded.error_type(),
         ErrorType::WorkerOverloaded
     ));
 
-    let cancelled = engine_error(pb::EngineError {
-        code: pb::ErrorCode::Cancelled as i32,
-        message: "aborted".to_string(),
-        retryable: false,
-    });
+    let cancelled = engine_error(
+        pb::EngineError {
+            code: pb::ErrorCode::Cancelled as i32,
+            message: "aborted".to_string(),
+            retryable: false,
+        },
+        false,
+    );
     assert!(matches!(cancelled.error_type(), ErrorType::Cancelled));
 }
 
@@ -242,11 +248,14 @@ fn engine_error_codes_the_router_acts_on_are_preserved() {
 /// stay client-side: retrying elsewhere cannot fix a misconfigured deployment.
 #[test]
 fn a_role_mismatch_names_the_misconfiguration() {
-    let error = engine_error(pb::EngineError {
-        code: pb::ErrorCode::RoleMismatch as i32,
-        message: "generation_only request on a context engine".to_string(),
-        retryable: false,
-    });
+    let error = engine_error(
+        pb::EngineError {
+            code: pb::ErrorCode::RoleMismatch as i32,
+            message: "generation_only request on a context engine".to_string(),
+            retryable: false,
+        },
+        false,
+    );
     assert!(
         matches!(
             error.error_type(),
@@ -260,29 +269,128 @@ fn a_role_mismatch_names_the_misconfiguration() {
     );
 }
 
-/// A handoff the decode engine cannot resolve is not migratable: the retry
-/// would replay the same dead session and fail the same way on the next
-/// worker. It still has to say what to look at, which is why these two codes
-/// no longer fall into the catch-all.
 #[test]
-fn an_unresolvable_handoff_is_named_but_not_migratable() {
+fn a_handoff_error_without_remote_decode_is_named_but_not_migratable() {
     for code in [
         pb::ErrorCode::KvSessionNotFound,
         pb::ErrorCode::KvTransferFailed,
     ] {
-        let error = engine_error(pb::EngineError {
-            code: code as i32,
-            message: "session 12345 is gone".to_string(),
-            retryable: false,
-        });
+        let error = engine_error(
+            pb::EngineError {
+                code: code as i32,
+                message: "session 12345 is gone".to_string(),
+                retryable: false,
+            },
+            false,
+        );
         assert!(
-            !matches!(error.error_type(), ErrorType::WorkerOverloaded),
+            matches!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::Unknown)
+            ),
             "{code:?} must not be migratable"
         );
         assert!(
             error.to_string().contains("cache transceiver"),
             "{code:?} must point at the transceiver: {error}"
         );
+    }
+}
+
+#[test]
+fn remote_kv_transfer_errors_are_migratable() {
+    let transfer_message = "Error in kv cache transfer for generation requests";
+    for (mode, has_handoff, code, message, expected) in [
+        (
+            DisaggregationMode::Decode,
+            true,
+            pb::ErrorCode::KvTransferFailed,
+            "KV transfer failed",
+            BackendError::Disconnected,
+        ),
+        (
+            DisaggregationMode::Decode,
+            true,
+            pb::ErrorCode::Internal,
+            transfer_message,
+            BackendError::Disconnected,
+        ),
+        (
+            DisaggregationMode::Decode,
+            true,
+            pb::ErrorCode::Internal,
+            "Disagg KV cache transfer error",
+            BackendError::Disconnected,
+        ),
+        (
+            DisaggregationMode::Decode,
+            true,
+            pb::ErrorCode::Internal,
+            "Request timed out (KV transfer)",
+            BackendError::Disconnected,
+        ),
+        (
+            AGG,
+            false,
+            pb::ErrorCode::Internal,
+            transfer_message,
+            BackendError::Unknown,
+        ),
+        (
+            DisaggregationMode::Decode,
+            false,
+            pb::ErrorCode::Internal,
+            transfer_message,
+            BackendError::Unknown,
+        ),
+        (
+            DisaggregationMode::Decode,
+            true,
+            pb::ErrorCode::Internal,
+            "request failed",
+            BackendError::Unknown,
+        ),
+        (
+            DisaggregationMode::Decode,
+            true,
+            pb::ErrorCode::KvSessionNotFound,
+            "session 12345 is gone",
+            BackendError::Unknown,
+        ),
+        (
+            DisaggregationMode::Decode,
+            true,
+            pb::ErrorCode::InvalidArgument,
+            transfer_message,
+            BackendError::InvalidArgument,
+        ),
+    ] {
+        let mut req = request();
+        if has_handoff {
+            req.prefill_result = Some(dynamo_backend_common::PrefillResult {
+                disaggregated_params: crate::disagg::session_to_json(fake_session())
+                    .expect("handoff"),
+                prompt_tokens_details: None,
+            });
+        }
+        let mut state = ResponseState::new(&req, mode);
+        let error = state
+            .convert(pb::GenerateResponse {
+                request_id: "r".to_string(),
+                event: Some(pb::generate_response::Event::Error(pb::EngineError {
+                    code: code as i32,
+                    message: message.to_string(),
+                    retryable: false,
+                })),
+                usage: None,
+            })
+            .expect_err("engine error must surface");
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(expected),
+            "{mode:?}, {code:?}: {error}"
+        );
+        assert!(error.to_string().contains(message), "{error}");
     }
 }
 

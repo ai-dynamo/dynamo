@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Classify TRT-LLM request errors: grammar rejections and engine death."""
+"""Classify TRT-LLM request errors: grammar rejections, engine death and KV transfer."""
 
 import re
 
@@ -47,3 +47,16 @@ def reports_engine_death(error: BaseException) -> bool:
     return isinstance(error, RequestError) and str(error).startswith(
         _EVENT_LOOP_FAILURE_PREFIX
     )
+
+
+# Match specific KV transfer diagnostics until the engine exposes a typed code.
+_KV_TRANSFER_FAILURE_PREFIXES = (
+    "Error in kv cache transfer for generation requests",
+    "Disagg KV cache transfer error",
+    "Request timed out (KV transfer)",
+)
+
+
+def reports_kv_transfer_failure(error: RequestError) -> bool:
+    """Whether the engine failed this decode request because its KV transfer failed."""
+    return str(error).startswith(_KV_TRANSFER_FAILURE_PREFIXES)

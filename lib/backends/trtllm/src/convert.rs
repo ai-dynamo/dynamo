@@ -17,8 +17,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    CompletionUsage, DisaggregationMode, DynamoError, FinishReason, LLMEngineOutput,
-    MultimodalData, PreprocessedRequest, PromptTokensDetails, StopReason, TopLogprob, usage,
+    BackendError, CompletionUsage, DisaggregationMode, DynamoError, ErrorType, FinishReason,
+    LLMEngineOutput, MultimodalData, PreprocessedRequest, PromptTokensDetails, StopReason,
+    TopLogprob, usage,
 };
 
 use dynamo_kv_events::zmq_wire::IMAGE_ROUTING_UUID_PREFIX;
@@ -982,7 +983,10 @@ impl ResponseState {
             pb::generate_response::Event::PrefillReady(prefill) => {
                 self.convert_prefill_ready(prefill, usage).map(Some)
             }
-            pb::generate_response::Event::Error(error) => Err(engine_error(error)),
+            pb::generate_response::Event::Error(error) => Err(engine_error(
+                error,
+                matches!(self.phase, Phase::Stream { handoff: Some(_) }),
+            )),
             // Prompt logprobs are never requested, so a prompt event is drift.
             pb::generate_response::Event::Prompt(_) => Err(client::protocol_error(
                 "received an unexpected prompt event; prompt logprobs are not requested",
@@ -1275,13 +1279,36 @@ fn cached_prompt_tokens(cached: Option<u32>, prompt_tokens: u32) -> Option<Promp
     })
 }
 
-pub(crate) fn engine_error(error: pb::EngineError) -> DynamoError {
+pub(crate) fn engine_error(error: pb::EngineError, receives_remote_kv: bool) -> DynamoError {
     let code = pb::ErrorCode::try_from(error.code).unwrap_or(pb::ErrorCode::Unspecified);
     let message = if error.message.trim().is_empty() {
         format!("TensorRT-LLM reported engine error {code:?}")
     } else {
         format!("TensorRT-LLM engine error: {}", error.message)
     };
+    let message = match code {
+        pb::ErrorCode::KvSessionNotFound | pb::ErrorCode::KvTransferFailed => format!(
+            "{message} (the prefill handoff could not be resolved: check that both engines \
+             were started with a cache transceiver and can reach each other)"
+        ),
+        _ => message,
+    };
+    if receives_remote_kv
+        && (code == pb::ErrorCode::KvTransferFailed
+            || code == pb::ErrorCode::Internal
+                && [
+                    "Error in kv cache transfer for generation requests",
+                    "Disagg KV cache transfer error",
+                    "Request timed out (KV transfer)",
+                ]
+                .iter()
+                .any(|prefix| error.message.starts_with(*prefix)))
+    {
+        return DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message(message)
+            .build();
+    }
     match code {
         pb::ErrorCode::InvalidArgument | pb::ErrorCode::UnsupportedFeature => {
             client::invalid_argument(message)
@@ -1304,19 +1331,6 @@ pub(crate) fn engine_error(error: pb::EngineError) -> DynamoError {
             "{message} (the engine rejected this request's disaggregation role: check that the \
              sidecar's --disaggregation-mode matches how its engine was started)"
         )),
-        // The handoff named a context worker this engine could not reach or
-        // whose session is gone. Migration is linked above the prefill router
-        // (`lib/frontend/discovery/src/pipeline.rs:306-310`), so a retry would re-run
-        // prefill and get a fresh handoff rather than replay this one -- this
-        // is recoverable in principle. Kept non-migratable for now because the
-        // common cause is a transceiver both engines lack, where retrying
-        // across every worker buries the one error that names the fix.
-        pb::ErrorCode::KvSessionNotFound | pb::ErrorCode::KvTransferFailed => {
-            client::engine_error(format!(
-                "{message} (the prefill handoff could not be resolved: check that both engines \
-                 were started with a cache transceiver and can reach each other)"
-            ))
-        }
         _ => client::engine_error(message),
     }
 }
