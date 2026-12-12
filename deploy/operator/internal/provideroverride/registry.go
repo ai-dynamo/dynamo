@@ -197,57 +197,30 @@ func validateKnownGroveShape(target string, raw []byte) *ValueError {
 // topologyConstraint subtree. Invalid values return false and are reported by
 // ValidateValue separately.
 func WritesGroveTopology(target string, raw []byte) bool {
-	value, err := groveTopologyJSON(target, raw)
-	return err == nil && value != nil
-}
-
-// GroveTopology is the effective constraint compared by Grove admission.
-type GroveTopology struct {
-	present   bool
-	name      string
-	required  grovev1alpha1.TopologyDomain
-	preferred grovev1alpha1.TopologyDomain
-}
-
-// EffectiveGroveTopology compares v1alpha1 inputs using Grove's effective pack domains.
-func EffectiveGroveTopology(target string, raw []byte) (GroveTopology, error) {
-	value, err := groveTopologyJSON(target, raw)
-	if err != nil {
-		return GroveTopology{}, err
-	}
-	if value == nil {
-		return GroveTopology{}, nil
-	}
-
-	var constraint grovev1alpha1.TopologyConstraint
-	if err := json.Unmarshal(value, &constraint); err != nil {
-		return GroveTopology{}, err
-	}
-	return GroveTopology{present: true, name: constraint.TopologyName,
-		required: constraint.RequiredDomain(), preferred: constraint.PreferredDomain()}, nil
-}
-
-func groveTopologyJSON(target string, raw []byte) (json.RawMessage, error) {
+	// Invalid values are reported by ValidateValue, not by composition detection.
 	root, err := decodeObject(raw, "")
 	if err != nil {
-		return nil, err
+		return false
 	}
 
+	// Locate topology at the path owned by the registered target.
 	switch target {
 	case TargetPodCliqueSet:
 		spec, ok := childObject(root, "spec")
 		if !ok {
-			return nil, nil
+			return false
 		}
 		template, ok := childObject(spec, "template")
 		if !ok {
-			return nil, nil
+			return false
 		}
-		return template["topologyConstraint"], nil
+		_, exists := template["topologyConstraint"]
+		return exists
 	case TargetPodCliqueTemplateSpec, TargetPodCliqueScalingGroupConfig:
-		return root["topologyConstraint"], nil
+		_, exists := root["topologyConstraint"]
+		return exists
 	default:
-		return nil, nil
+		return false
 	}
 }
 

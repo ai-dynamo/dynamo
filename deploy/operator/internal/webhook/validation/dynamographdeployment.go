@@ -20,7 +20,6 @@ package validation
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -897,7 +896,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentUpdate(
 		field.NewPath("metadata"),
 	)...)
 	allErrs = append(allErrs, v.validateDynamoGraphDeploymentSpecUpdate(
-		newDGD,
+		&newDGD.Spec,
 		&oldDGD.Spec,
 		field.NewPath("spec"),
 		strings.ToLower(newDGD.Annotations[consts.KubeAnnotationEnableBackendFrameworkChange]) == consts.KubeLabelValueTrue,
@@ -970,19 +969,17 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 	return allErrs
 }
 
-// validateDynamoGraphDeploymentSpecUpdate validates a spec update. newDGD, oldSpec, and fldPath must not be nil.
+// validateDynamoGraphDeploymentSpecUpdate validates a spec update. newSpec, oldSpec, and fldPath must not be nil.
 // backendFrameworkChangeEnabled reports whether the graph opted in to changing spec.backendFramework.
 // workerHashMigrationPending reports whether the stored graph carries only the v1 worker hash.
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdate(
-	newDGD *nvidiacomv1beta1.DynamoGraphDeployment,
+	newSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	oldSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	fldPath *field.Path,
 	backendFrameworkChangeEnabled bool,
 	workerHashMigrationPending bool,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
-	newSpec := &newDGD.Spec
-	groveOverrides := newDGD.Annotations[consts.KubeAnnotationWorkloadProvider] == consts.WorkloadProviderGrove
 
 	// Keep an existing root provider identity stable across updates.
 	if newSpec.ProviderOverride != nil && oldSpec.ProviderOverride != nil {
@@ -990,13 +987,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 			newSpec.ProviderOverride,
 			oldSpec.ProviderOverride,
 			fldPath.Child("providerOverride"),
-		)...)
-	}
-
-	if groveOverrides && !newDGD.HasLPXComponent() {
-		allErrs = append(allErrs, validateGroveTopologyOverrideUpdate(
-			newSpec.ProviderOverride, oldSpec.ProviderOverride, provideroverride.ScopeRoot,
-			nil, nil, fldPath.Child("providerOverride"),
 		)...)
 	}
 
@@ -1044,9 +1034,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 			canModifyReplicas,
 			nvidiacomv1beta1.DynamoGraphDeploymentGVK.GroupKind(),
 		)...)
-		if groveOverrides && !newComponent.IsLPX() {
-			allErrs = append(allErrs, validateGroveComponentTopologyOverrideUpdates(newComponent, oldComponent, sourcePath)...)
-		}
 		allErrs = append(allErrs, v.validateDynamoGraphDeploymentSharedSpecUpdate(
 			newComponent,
 			oldComponent,
@@ -1108,67 +1095,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 	}
 
 	return allErrs
-}
-
-// validateGroveComponentTopologyOverrideUpdates checks each existing Grove topology owner.
-func validateGroveComponentTopologyOverrideUpdates(
-	newComponent, oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
-	fldPath *field.Path,
-) field.ErrorList {
-	allErrs := validateGroveTopologyOverrideUpdate(
-		newComponent.ProviderOverride, oldComponent.ProviderOverride, provideroverride.ScopeComponent,
-		newComponent, oldComponent, fldPath.Child("providerOverride"),
-	)
-
-	rolesPath := fldPath.Child("roles")
-	for _, name := range []string{nvidiacomv1beta1.ComponentRoleLeader, nvidiacomv1beta1.ComponentRoleWorker} {
-		scope, _ := provideroverride.ScopeForComponentRole(name)
-		matchRole := func(role nvidiacomv1beta1.ComponentRoleSpec) bool { return role.Name == name }
-		oldIndex := slices.IndexFunc(oldComponent.Roles, matchRole)
-		newIndex := slices.IndexFunc(newComponent.Roles, matchRole)
-		var oldOverride, newOverride *nvidiacomv1beta1.ProviderOverride
-		if oldIndex >= 0 {
-			oldOverride = oldComponent.Roles[oldIndex].ProviderOverride
-		}
-		overridePath := rolesPath
-		if newIndex >= 0 {
-			newOverride = newComponent.Roles[newIndex].ProviderOverride
-			overridePath = rolesPath.Index(newIndex).Child("providerOverride")
-		}
-		allErrs = append(allErrs, validateGroveTopologyOverrideUpdate(
-			newOverride, oldOverride, scope, newComponent, oldComponent, overridePath,
-		)...)
-	}
-	return allErrs
-}
-
-func validateGroveTopologyOverrideUpdate(
-	newOverride, oldOverride *nvidiacomv1beta1.ProviderOverride,
-	scope provideroverride.Scope,
-	newComponent, oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
-	fldPath *field.Path,
-) field.ErrorList {
-	effective := func(override *nvidiacomv1beta1.ProviderOverride, component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) (provideroverride.GroveTopology, error) {
-		if override == nil {
-			return provideroverride.GroveTopology{}, nil
-		}
-		target, err := provideroverride.ExpectedTarget(consts.WorkloadProviderGrove, override.APIVersion, scope, component)
-		if err != nil {
-			return provideroverride.GroveTopology{}, err
-		}
-		if override.Target != "" && override.Target != target {
-			return provideroverride.GroveTopology{}, fmt.Errorf("unexpected Grove override target %q", override.Target)
-		}
-		return provideroverride.EffectiveGroveTopology(target, override.Value.Raw)
-	}
-	oldTopology, oldErr := effective(oldOverride, oldComponent)
-	newTopology, newErr := effective(newOverride, newComponent)
-	// New-state validation reports malformed values. An unreadable legacy value may be repaired.
-	if oldErr == nil && newErr == nil && oldTopology != newTopology {
-		return field.ErrorList{field.Forbidden(fldPath,
-			"native Grove topology constraints cannot be added, removed, or changed after creation. Delete and recreate the DynamoGraphDeployment to change them")}
-	}
-	return nil
 }
 
 // validateDynamoGraphDeploymentSharedSpecUpdate validates DGD-specific component fields on update.

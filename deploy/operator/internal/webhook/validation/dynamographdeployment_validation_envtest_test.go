@@ -82,7 +82,6 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	const customSidecarImage = "runtime:custom"
 	const trtllmBackendFramework = "trtllm"
 	const roleTemplateSecret = "role-template-secret-canary"
-	const nativeGroveTopologyImmutable = "Forbidden: native Grove topology constraints cannot be added, removed, or changed after creation. Delete and recreate the DynamoGraphDeployment to change them"
 
 	longDGDName := "test-graph-" + strings.Repeat("x", 50)
 	boundaryComponentName := "w" + strings.Repeat("x", 36)
@@ -3547,7 +3546,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 		},
 		{
-			name:          "cannot add native Grove root topology to an existing DGD",
+			name:          "first provider override can be added without lifecycle history",
 			oldDeployment: betaDGDForAdmission(nil),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Spec.ProviderOverride = groveProviderOverride(
@@ -3555,82 +3554,16 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 					`{"spec":{"template":{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}}}}}`,
 				)
 			}),
-			wantWebhookErrs: []string{"spec.providerOverride: " + nativeGroveTopologyImmutable},
 		},
 		{
-			name: "cannot remove a native Grove packing preference while retaining the required domain",
-			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.ProviderOverride = groveProviderOverride("", `{"spec":{"template":{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack","preferred":"host"}}}}}`)
-			}),
-			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.ProviderOverride = groveProviderOverride("", `{"spec":{"template":{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}}}}}`)
-			}),
-			wantWebhookErrs: []string{"spec.providerOverride: " + nativeGroveTopologyImmutable},
-		},
-		{
-			name: "cannot remove the native Grove root topology override",
+			name: "provider override can be removed without lifecycle status",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Spec.ProviderOverride = groveProviderOverride(
 					provideroverride.TargetPodCliqueSet,
 					`{"spec":{"template":{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}}}}}`,
 				)
 			}),
-			deployment:      betaDGDForAdmission(nil),
-			wantWebhookErrs: []string{"spec.providerOverride: " + nativeGroveTopologyImmutable},
-		},
-		{
-			name: "cannot remove native Grove component topology while retaining its rolling update budget",
-			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				worker := betaWorkerComponent(dgd)
-				worker.Replicas = new(int32(4))
-				worker.ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}},"rollingUpdate":{"maxUnavailable":1}}`)
-			}),
-			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				worker := betaWorkerComponent(dgd)
-				worker.Replicas = new(int32(4))
-				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":1}}`)
-			}),
-			wantWebhookErrs: []string{"spec.components[1].providerOverride: " + nativeGroveTopologyImmutable},
-		},
-		{
-			name: "can update the rolling update budget while retaining native Grove component topology",
-			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				worker := betaWorkerComponent(dgd)
-				worker.Replicas = new(int32(4))
-				worker.ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"packDomain":"rack","topologyName":"grove-topology"},"rollingUpdate":{"maxUnavailable":1}}`)
-			}),
-			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				worker := betaWorkerComponent(dgd)
-				worker.Replicas = new(int32(4))
-				worker.ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}},"rollingUpdate":{"maxUnavailable":2}}`)
-			}),
-		},
-		{
-			name: "cannot remove native Grove role topology while another role retains it",
-			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				worker := betaWorkerComponent(dgd)
-				setBetaExplicitMultinodeRoles(worker, 2)
-				worker.Roles[0].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"host"}}}`)
-				worker.Roles[1].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"host"}}}`)
-			}),
-			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				worker := betaWorkerComponent(dgd)
-				setBetaExplicitMultinodeRoles(worker, 2)
-				worker.Roles[1].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"host"}}}`)
-			}),
-			wantWebhookErrs: []string{"spec.components[1].roles[0].providerOverride: " + nativeGroveTopologyImmutable},
-		},
-		{
-			name: "cannot add native Grove topology to an existing role",
-			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				setBetaExplicitMultinodeRoles(betaWorkerComponent(dgd), 2)
-			}),
-			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				worker := betaWorkerComponent(dgd)
-				setBetaExplicitMultinodeRoles(worker, 2)
-				worker.Roles[0].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"host"}}}`)
-			}),
-			wantWebhookErrs: []string{"spec.components[1].roles[0].providerOverride: " + nativeGroveTopologyImmutable},
+			deployment: betaDGDForAdmission(nil),
 		},
 		{
 			name: "valid Grove component and multinode role overrides are admitted and defaulted",

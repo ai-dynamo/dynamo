@@ -365,7 +365,7 @@ The operator maintains observed state under `status`.
 </ParamField>
 
 <ParamField path="status.conditions" type="[]metav1.Condition">
-  Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`.
+  Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`. For Grove deployments, `TopologyLevelsAvailable` reflects the applied PodCliqueSet topology. Dynamo clears the condition when the DGD requests no topology and its observed PodCliqueSet has no topology constraints.
 
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>
@@ -465,7 +465,7 @@ A sparse provider-native fragment, supported only for Grove-backed DGD resources
   Sparse fragment of the target schema. `PodCliqueSet` accepts only `spec.template.topologyConstraint`; embedded targets accept `topologyConstraint`. At component scope, `PodCliqueTemplateSpec` also accepts `spec.minAvailable`, and `PodCliqueScalingGroupConfig` accepts `minAvailable`. Component contexts also accept `rollingUpdate.maxUnavailable`, alone or alongside the other fields. Root and role availability overrides and other fields are rejected. See [Configure native minimum availability](#configure-native-minimum-availability).
 </ParamField>
 
-Set native Grove topology constraints when you create the DGD. Adding, changing, or removing a constraint at graph, component, or role scope requires recreating the DGD. This includes deleting the graph or role override and deleting only `topologyConstraint` from a component override that retains its rollout budget. You can update `rollingUpdate.maxUnavailable` on its own while keeping the same topology name and effective packing domains.
+Set native Grove topology constraints when you create the DGD. Grove enforces topology immutability on the existing PodCliqueSet. If Grove rejects a topology edit, the DGD reports the reconciliation error in its `Ready` condition and continues to report topology availability for the applied constraints. Restore the last applied topology in the DGD to recover. To apply a different topology, recreate the DGD. You can update `rollingUpdate.maxUnavailable` independently of topology.
 
 ### Grove rollout budget overrides
 
