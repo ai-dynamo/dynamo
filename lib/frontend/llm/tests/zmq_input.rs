@@ -45,6 +45,11 @@ impl ActionEngine for EchoPolicy {
         let context = frames.context();
         let (frames, _) = frames.into_parts();
         let frames = frames.take().expect("a session's frames are taken once");
+        let frames = frames.map(|frame| match frame.data.as_ref() {
+            b"test-text-error" => ActionFrame::text("policy scheduler: busy"),
+            b"test-close" => ActionFrame::close(Some(1011), Some("worker failed".into())),
+            _ => frame,
+        });
         let metadata = futures::stream::once(async { ActionFrame::binary(&b"metadata"[..]) });
         Ok(ResponseStream::new(
             Box::pin(metadata.chain(frames).map(ActionResponse::from_data)),
@@ -163,6 +168,19 @@ async fn a_zmq_session_reaches_the_policy_through_the_router() {
             }
         }
 
+        // Interleave a real REQ socket with the open DEALER session. A banner
+        // or a multipart reply would break the first or subsequent exchanges.
+        let req = zmq::Context::new().socket(zmq::REQ).unwrap();
+        req.set_rcvtimeo(5_000).unwrap();
+        req.set_linger(0).unwrap();
+        req.connect(&client_endpoint).unwrap();
+        for endpoint in ["ping", "get_modality_config", "get_action"] {
+            let payload =
+                rmp_serde::to_vec_named(&serde_json::json!({"endpoint": endpoint})).unwrap();
+            req.send(&payload, 0).unwrap();
+            assert_eq!(req.recv_multipart(0).unwrap(), [payload]);
+        }
+
         client.send("binary", &[0xc1, 0xff]);
         assert_eq!(client.recv(), ("binary".to_string(), vec![0xc1, 0xff]));
         client.send("text", b"observation");
@@ -194,5 +212,49 @@ async fn a_zmq_session_reaches_the_policy_through_the_router() {
         .expect("the host serves the system routes beside the ZMQ socket");
     assert!(health.status().is_success(), "{}", health.status());
 
+    drt.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn req_receives_msgpack_errors_and_reopens_after_close() {
+    let endpoint = format!("tcp://127.0.0.1:{}", free_tcp_port());
+    let drt = start_frontend(endpoint.clone(), free_tcp_port()).await;
+    tokio::task::spawn_blocking(move || {
+        let req = zmq::Context::new().socket(zmq::REQ).unwrap();
+        req.set_rcvtimeo(5_000).unwrap();
+        req.set_linger(0).unwrap();
+        req.connect(&endpoint).unwrap();
+        let exchange = |payload: &[u8]| {
+            req.send(payload, 0).unwrap();
+            let mut frames = req.recv_multipart(0).unwrap();
+            assert_eq!(frames.len(), 1);
+            frames.pop().unwrap()
+        };
+        let ping = rmp_serde::to_vec_named(&serde_json::json!({"endpoint": "ping"})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let response = exchange(&ping);
+            if response == ping {
+                break;
+            }
+            // Discovery may still be pending. Even a failed implicit open
+            // must reply with a single MessagePack error.
+            let error: serde_json::Value = rmp_serde::from_slice(&response).unwrap();
+            assert!(error["error"].is_string());
+            assert!(Instant::now() < deadline, "the policy was never listed");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for (request, reason) in [
+            ("test-text-error", "policy scheduler: busy"),
+            ("test-close", "worker failed"),
+        ] {
+            let error: serde_json::Value =
+                rmp_serde::from_slice(&exchange(request.as_bytes())).unwrap();
+            assert_eq!(error["error"], reason);
+            assert_eq!(exchange(&ping), ping);
+        }
+    })
+    .await
+    .unwrap();
     drt.shutdown();
 }

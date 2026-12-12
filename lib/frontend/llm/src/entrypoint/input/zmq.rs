@@ -3,9 +3,9 @@
 
 //! Experimental ZeroMQ input for robot action policies.
 //!
-//! Binds a ROUTER socket. Each client socket (a DEALER) is one session: one
+//! Binds a ROUTER socket. Each client socket is one session: one
 //! bidirectional action stream opened through the catalog's action router, as
-//! the OpenPI WebSocket route opens one per connection. Every message is two
+//! the OpenPI WebSocket route opens one per connection. Each DEALER message is two
 //! frames, `[kind, payload]`:
 //!
 //! - `open`: the payload names the policy, or is empty for the sole policy.
@@ -14,6 +14,10 @@
 //! - `binary` / `text`: one action frame, relayed unchanged in both directions.
 //! - `close`: a big-endian `u16` close code and a UTF-8 reason, as a WebSocket
 //!   Close carries. Ends the session, from either side.
+//!
+//! A REQ client sends one MessagePack payload with an implicit empty delimiter.
+//! It uses the sole policy and receives one reply per request, without the
+//! policy scheduler's initial metadata banner.
 //!
 //! ZeroMQ reports no disconnects, so a session that receives nothing for
 //! [`SESSION_IDLE_TIMEOUT`] is stopped and closed. The host serves the system
@@ -115,10 +119,14 @@ impl FrontendInput for ZmqInput {
     }
 }
 
-type Peer = Bytes;
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Peer {
+    id: Bytes,
+    req: bool,
+}
 
 enum Event {
-    Send(Peer, ActionFrame),
+    Send(Peer, u64, ActionFrame),
     Ended(Peer, u64),
 }
 
@@ -127,6 +135,8 @@ struct Session {
     requests: mpsc::Sender<ActionFrame>,
     context: Arc<dyn AsyncEngineContext>,
     last_seen: Instant,
+    // A REQ socket cannot receive a second reply, even a session close.
+    pending: bool,
 }
 
 struct Relay {
@@ -159,7 +169,15 @@ impl Relay {
                 biased;
                 _ = shutdown.cancelled() => break,
                 Some(event) = self.events.recv() => match event {
-                    Event::Send(peer, frame) => send(&mut socket, &peer, frame).await,
+                    Event::Send(peer, generation, frame) => {
+                        if peer.req {
+                            let Some(session) = self.sessions.get_mut(&peer) else { continue };
+                            if session.generation != generation || !std::mem::take(&mut session.pending) {
+                                continue;
+                            }
+                        }
+                        send(&mut socket, &peer, frame).await;
+                    }
                     Event::Ended(peer, generation) => {
                         if self.sessions.get(&peer).is_some_and(|s| s.generation == generation) {
                             self.sessions.remove(&peer);
@@ -180,7 +198,9 @@ impl Relay {
                         if let Some(session) = self.sessions.remove(&peer) {
                             tracing::debug!(peer = ?peer, "ZMQ session idle; stopping it");
                             session.context.stop_generating();
-                            send(&mut socket, &peer, close(CLOSE_GOING_AWAY, "session idle")).await;
+                            if !peer.req || session.pending {
+                                send(&mut socket, &peer, close(CLOSE_GOING_AWAY, "session idle")).await;
+                            }
                         }
                     }
                 }
@@ -188,6 +208,9 @@ impl Relay {
         }
         for (peer, session) in self.sessions.drain() {
             session.context.stop_generating();
+            if peer.req && !session.pending {
+                continue;
+            }
             send(
                 &mut socket,
                 &peer,
@@ -207,14 +230,17 @@ impl Relay {
             tracing::debug!("ZMQ message is not [kind, payload]; dropped");
             return None;
         };
-        let peer = Bytes::copy_from_slice(&peer);
+        let peer = Peer {
+            id: Bytes::copy_from_slice(&peer),
+            req: kind.is_empty(),
+        };
         let payload = Bytes::copy_from_slice(&payload);
         let frame = match &kind[..] {
             b"open" => {
                 let model = std::str::from_utf8(&payload).ok().filter(|m| !m.is_empty());
                 return self.open(&peer, model).err().map(|close| (peer, close));
             }
-            b"binary" => ActionFrame::binary(payload),
+            b"" | b"binary" => ActionFrame::binary(payload),
             b"text" => ActionFrame::text(payload),
             b"close" => {
                 let session = self.sessions.remove(&peer)?;
@@ -237,11 +263,18 @@ impl Relay {
         let session = self.sessions.get_mut(&peer)?;
         session.last_seen = Instant::now();
         match session.requests.try_send(frame) {
-            Ok(()) => None,
+            Ok(()) => {
+                session.pending = peer.req;
+                None
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 let session = self.sessions.remove(&peer)?;
                 session.context.stop_generating();
                 Some((peer, close(CLOSE_ERROR, "worker input stalled")))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) if peer.req => {
+                self.sessions.remove(&peer)?.context.stop_generating();
+                Some((peer, close(CLOSE_ERROR, "worker input closed")))
             }
             // The policy closed its input; its responses still flow until the session ends.
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -284,6 +317,7 @@ impl Relay {
                 requests,
                 context,
                 last_seen: Instant::now(),
+                pending: false,
             },
         );
         Ok(())
@@ -308,7 +342,7 @@ async fn run_session(
     events: mpsc::Sender<Event>,
     _permit: InflightPermit,
 ) {
-    let reply = |frame| events.send(Event::Send(peer.clone(), frame));
+    let reply = |frame| events.send(Event::Send(peer.clone(), generation, frame));
     match engine.generate(input).await {
         Err(error) => {
             tracing::warn!(%error, "ZMQ session: worker connection failed");
@@ -316,6 +350,7 @@ async fn run_session(
         }
         Ok(mut responses) => {
             let mut closed = false;
+            let mut expect_metadata = peer.req;
             while let Some(ActionResponse(annotated)) = responses.next().await {
                 let is_close = annotated
                     .data
@@ -330,6 +365,11 @@ async fn run_session(
                 let Some(frame) = annotated.data else {
                     continue;
                 };
+                // PolicyReplica always opens with binary metadata. Never swallow
+                // an error or close if the session fails before that banner.
+                if std::mem::take(&mut expect_metadata) && frame.kind == ActionFrameKind::Binary {
+                    continue;
+                }
                 if reply(frame).await.is_err() || is_close {
                     closed = true;
                     break;
@@ -343,13 +383,25 @@ async fn run_session(
     let _ = events.send(Event::Ended(peer, generation)).await;
 }
 
-async fn send(socket: &mut tmq::router::Router, peer: &[u8], frame: ActionFrame) {
+async fn send(socket: &mut tmq::router::Router, peer: &Peer, frame: ActionFrame) {
     let (kind, payload): (&[u8], Bytes) = match frame.kind {
+        ActionFrameKind::Binary if peer.req => (b"", frame.data),
+        ActionFrameKind::Text if peer.req => {
+            (b"", req_error(&String::from_utf8_lossy(&frame.data)))
+        }
+        ActionFrameKind::Close if peer.req => {
+            let reason = frame
+                .reason
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("policy session closed");
+            (b"", req_error(reason))
+        }
         ActionFrameKind::Binary => (b"binary", frame.data),
         ActionFrameKind::Text => (b"text", frame.data),
         ActionFrameKind::Close => (b"close", encode_close(frame.code, frame.reason.as_deref())),
     };
-    let message: Multipart = [peer, kind, &payload[..]]
+    let message: Multipart = [&peer.id[..], kind, &payload[..]]
         .into_iter()
         .map(tmq::Message::from)
         .collect();
@@ -357,6 +409,12 @@ async fn send(socket: &mut tmq::router::Router, peer: &[u8], frame: ActionFrame)
     if let Err(error) = socket.send(message).await {
         tracing::debug!(%error, "ZMQ send failed");
     }
+}
+
+fn req_error(reason: &str) -> Bytes {
+    rmp_serde::to_vec_named(&serde_json::json!({"error": reason, "error_type": "RuntimeError"}))
+        .expect("serializing a string map")
+        .into()
 }
 
 fn close(code: u16, reason: &str) -> ActionFrame {

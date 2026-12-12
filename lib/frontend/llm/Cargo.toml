@@ -77,6 +77,7 @@ oneshot = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
+rmp-serde = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
@@ -144,7 +145,6 @@ criterion = { version = "0.5", features = ["html_reports"] }
 dynamo-parsers = { workspace = true }
 async-nats = { workspace = true }
 rayon = "1"
-rmp-serde = { workspace = true }
 hf-hub = { workspace = true, features = ["tokio", "rustls-tls", "ureq"] }
 reqwest = { workspace = true, features = ["http2"] }
 rcgen = { workspace = true }
