@@ -387,7 +387,7 @@ fn remote_kv_transfer_errors_are_migratable() {
             .expect_err("engine error must surface");
         assert_eq!(
             error.error_type(),
-            &ErrorType::Backend(expected),
+            ErrorType::Backend(expected),
             "{mode:?}, {code:?}: {error}"
         );
         assert!(error.to_string().contains(message), "{error}");
