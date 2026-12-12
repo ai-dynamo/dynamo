@@ -87,6 +87,8 @@ Use `rapid` for most cases. Reach for `thorough` when you need measured accuracy
 Reaching SLA mode through a DGDR is the fastest path because the profiler generates this bootstrap data for you. See [Auto Deploy with DGDR — Enable the Planner](auto-deploy-with-dgdr.md#enable-the-planner-for-runtime-autoscaling) for the profiling workflow.
 </Note>
 
+The `rapid` profiler and the Planner's AISim performance model need AISim performance tables. The first process in each Pod downloads about 250 MiB of them from Hugging Face, so a new Planner Pod needs Hugging Face access or a cache that already holds them. Without either, the Planner exits with `MissingDataError`. To keep one cache for the profiler and the Planner across Pod restarts, or to pre-seed it for a cluster without Hugging Face access, see [Auto Deploy with DGDR — Cache AISim performance data](auto-deploy-with-dgdr.md#cache-aisim-performance-data).
+
 </Step>
 <Step title="Set the guardrails" id="set-the-guardrails">
 Whatever target you choose, a few knobs bound what the Planner is allowed to do. Set these before you let it scale unattended:

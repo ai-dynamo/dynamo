@@ -8,16 +8,38 @@ See [docs/backends/sglang/](../../../../docs/fern/pages/developer-guide/knowledg
 ## KVCR-owned inventory
 
 > [!IMPORTANT]
-> Dynamo 1.7.0 uses [KVCR 0.1.1](https://github.com/ai-dynamo/kvcr/tree/v0.1.1)
+> **Dynamo 1.8.0.** The official Dynamo 1.8.0 SGLang CUDA runtime image is built on
+> stock SGLang 1.0.0 (`lmsysorg/sglang:v1.0.0-cu130-runtime`). It does not install
+> KVCR and does not include the KVCR HiCacheStorage or direct linker adapter.
+> Stock SGLang 1.0.0 does not accept `kvcr` as a value for
+> `--hicache-storage-backend` or `--unified-cache-external-linker-backend`.
+> Installing the KVCR package does not change that: both paths below need an
+> SGLang build that includes the KVCR adapter.
+>
+> - **HiCacheStorage** (`--hicache-storage-backend kvcr`): the adapter is on SGLang
+>   `main` ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but in no
+>   SGLang release yet. The KVCR 0.2.0 quick start builds it from SGLang commit
+>   `24a3a79ed3ed3ee5811f78ba2c4cbd5ceaac27d1` (`QS_MODE=hicache`).
+> - **Experimental direct linker** (`--unified-cache-external-linker-backend kvcr`,
+>   TP1 only): the adapter is proposed in SGLang pull request
+>   [#45650](https://github.com/sgl-project/sglang/pull/45650). The KVCR 0.2.0
+>   quick start builds it from SGLang commit
+>   `002d6d8d1df91a58695a8868ce2c2db590809f75` (`QS_MODE=linker`).
+>
+> Both are previews built from pinned source revisions. The
+> [quick start Dockerfile](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/Dockerfile.quick-start-sglang)
+> also pins its own SGLang base image and Dynamo revisions, so no Dynamo 1.8.0,
+> SGLang, and KVCR version combination is recorded as qualified. See the
+> [KVCR 0.2.0 SGLang Quick Start](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
+> Its build step clones the KVCR default branch, which pins different SGLang and
+> Dynamo revisions. Run `git checkout v0.2.0` in the clone before you build.
+>
+> **Dynamo 1.7.0.** Dynamo 1.7.0 uses [KVCR 0.1.1](https://github.com/ai-dynamo/kvcr/tree/v0.1.1)
 > as its KVCR baseline. KVCR 0.1.1 does not support the SGLang HiCacheStorage or
 > direct linker engine integration described in this section. KVCR 0.1.1 supports
 > SGLang only for the KV hint protocol, and hint protocol support does not provide
-> engine integration. SGLang engine integration is proposed in SGLang pull requests
-> [#45647](https://github.com/sgl-project/sglang/pull/45647) and
-> [#45650](https://github.com/sgl-project/sglang/pull/45650).
-> The instructions below are preview instructions. No KVCR version that Dynamo
-> pins includes SGLang engine integration, and no qualified Dynamo, SGLang, and
-> KVCR version combination is recorded for them.
+> engine integration.
+>
 > Ordinary SGLang serving without KVCR is not affected.
 
 KVCR inventory publication is opt-in for the in-process `python -m dynamo.sglang`
@@ -40,7 +62,7 @@ For the experimental direct linker, use TP1 and configure the worker with:
 Replace `192.0.2.10` with a non-loopback address reachable by peers. Set distinct
 control and NIXL ports for colocated workers. Do not use HiCacheStorage options
 such as `control_advertise_host` in the linker configuration. See the
-[experimental linker quick start](https://github.com/ai-dynamo/kvcr/pull/129) for
+[KVCR SGLang quick start](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md) for
 a complete example.
 
 For either path, enable KV events with a ZMQ publisher and `"format": "dynamo"`.

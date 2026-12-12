@@ -4,6 +4,8 @@
 //! An in-process fake of an LPX engine's OpenEngine `Inference` and
 //! `Control` services on a loopback port.
 
+use tonic_v14 as tonic;
+
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};

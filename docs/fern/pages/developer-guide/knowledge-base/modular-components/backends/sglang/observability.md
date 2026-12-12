@@ -118,7 +118,7 @@ For the complete and authoritative list of all SGLang metrics, see the [official
 
 > **Availability.** Forward Pass Metrics require SGLang's upstream `sglang.srt.observability.forward_pass_metrics` module and the `ServerArgs` fields (`enable_forward_pass_metrics`, `forward_pass_metrics_worker_id`, `forward_pass_metrics_ipc_name`). These landed in **SGLang v0.5.13** and ship in Dynamo's CUDA runtime; see the [compatibility matrix](../../../../../reference/general/compatibility.mdx) for backend versions. Setting `DYN_FORWARDPASS_METRIC_PORT` enables SGLang-side FPM emission to the NATS event plane via `FpmEventRelay`. The wire-format contract is guarded by `dynamo/sglang/tests/test_fpm_contract.py`. On runtimes older than v0.5.13 the module is absent: the Dynamo-side relay still starts and the worker serves normally, but no SGLang-side FPM payloads are emitted.
 
-Forward Pass Metrics provide **per-iteration scheduler telemetry** pushed over ZMQ, giving the [Planner](../../planner/overview.md) real-time visibility into batch composition, queue depth, and GPU forward pass duration. Unlike Prometheus metrics (which are scraped asynchronously and reflect only the latest gauge value), FPM emits a structured message after every scheduler iteration with the exact batch state.
+SGLang emits **per-iteration scheduler telemetry** over local ZMQ, including batch composition, queue depth, and GPU forward pass duration. The Dynamo relay uses `on_change` by default when publishing frames to the Planner. For per-pass event-plane capture, set `DYN_FPM_PUBLISH_MODE=full` on the worker. See [FPM publication settings](../../../../../reference/observability/environment-variables.mdx#forward-pass-metrics-publication).
 
 ### Pipeline
 

@@ -372,6 +372,18 @@ def _kv_manager_checkpoint_blocks(manager: Any) -> int:
     return getattr(params, "num_prefill_checkpoint_blocks", 0)
 
 
+def _kv_manager_mamba_cache_mode(manager: Any) -> str | None:
+    """Resolve Mamba prefix-caching mode across vLLM 0.34 (mamba_cache_mode) and 0.35+ (manager_config.params)."""
+    mode = getattr(manager, "mamba_cache_mode", None)
+    if mode is not None or getattr(manager, "kv_cache_spec", None) is not None:
+        return mode
+    params = getattr(getattr(manager, "manager_config", None), "params", None)
+    caching = getattr(params, "enable_prefix_caching", None)
+    if isinstance(caching, bool):
+        return "align" if caching else "none"
+    return None
+
+
 def _bench_engine_kv_cache_spec(spec: Any) -> dict[str, Any]:
     """One kv_cache_spec's identity, geometry and observed attention retention."""
     entry: dict[str, Any] = {
@@ -3671,7 +3683,7 @@ class InstrumentedScheduler(AsyncScheduler):
                     ),
                     "block_size": getattr(manager, "block_size", None),
                     "admission_cap": self._kvwarm_admission_cap(manager),
-                    "mamba_cache_mode": getattr(manager, "mamba_cache_mode", None),
+                    "mamba_cache_mode": _kv_manager_mamba_cache_mode(manager),
                     "num_prefill_checkpoint_blocks": _kv_manager_checkpoint_blocks(
                         manager
                     ),
@@ -4473,7 +4485,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 # same cap used by vLLM's full-sequence admission check.
                 blocks = min(blocks, admission_cap)
 
-            mamba_cache_mode = getattr(manager, "mamba_cache_mode", None)
+            mamba_cache_mode = _kv_manager_mamba_cache_mode(manager)
             speculative_blocks = getattr(manager, "num_speculative_blocks", 0)
             if not isinstance(speculative_blocks, int):
                 speculative_blocks = 0
@@ -6441,7 +6453,6 @@ class InstrumentedScheduler(AsyncScheduler):
             # Lightweight test schedulers may not carry vllm_config at all;
             # treat that as "cannot prove eligibility" rather than crashing.
             vllm_config = getattr(self, "vllm_config", None)
-            parallel = getattr(vllm_config, "parallel_config", None)
             model = getattr(vllm_config, "model_config", None)
             hf = getattr(model, "hf_config", None)
             hf_text = getattr(model, "hf_text_config", hf)
@@ -6456,7 +6467,6 @@ class InstrumentedScheduler(AsyncScheduler):
                     "moe_num_experts",
                 )
             )
-            ep_enabled = bool(getattr(parallel, "enable_expert_parallel", False))
             prefix_on = bool(
                 getattr(
                     getattr(self, "cache_config", None),
@@ -6483,8 +6493,6 @@ class InstrumentedScheduler(AsyncScheduler):
                 meta["initialization_strategy"] = "native_exact_context"
             elif not has_experts:
                 reason = "dense_model_content_insensitive"
-            elif not ep_enabled and not self._bench_random_kda:
-                reason = "moe_tp_balanced_by_construction"
             elif not prefix_on:
                 # The batch rungs rely on prefix-cache generational extension
                 # to deepen incrementally; with prefix cache off a full chain
@@ -6499,6 +6507,9 @@ class InstrumentedScheduler(AsyncScheduler):
             elif self._bench_random_kda and not self._kvwarm_random_state_resolved():
                 reason = "random_state_manager_unresolved"
             else:
+                # TP balances each expert across ranks, but activation and
+                # routing still depend on content. Pure-TP MoE needs the same
+                # real-KV preparation as EP before timing decode forwards.
                 reason = self._kvwarm_probe_content()
                 eligible = reason is None
         meta["warm_eligible"] = eligible
@@ -6634,7 +6645,8 @@ class InstrumentedScheduler(AsyncScheduler):
         if texts is not None:
             return texts
         path = self._kvwarm_resolve_dataset()
-        data = json.loads(open(path, encoding="utf-8").read())
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
         texts = []
         for item in data:
             convs = item.get("conversations") or []
@@ -7150,7 +7162,7 @@ class InstrumentedScheduler(AsyncScheduler):
             ),
         )
         align_headroom = sum(
-            getattr(manager, "mamba_cache_mode", None) == "align"
+            _kv_manager_mamba_cache_mode(manager) == "align"
             for manager in self.kv_cache_manager.coordinator.single_type_managers
         )
         return align_headroom + sum(

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_protocols::types::{
     ChatCompletionRequestMessage as Message, ChatCompletionRequestMessageContentPartText,
     ChatCompletionRequestToolMessageContent as ToolContent,
@@ -88,9 +88,15 @@ impl PromptToolHistory {
 pub struct ToolResultIndices {
     result_count: usize,
     corrections: HashMap<usize, usize>,
+    has_rewritten_tool_results: bool,
 }
 
 impl ToolResultIndices {
+    /// Whether positional history converted an unmatched tool result to user text.
+    pub fn has_rewritten_tool_results(&self) -> bool {
+        self.has_rewritten_tool_results
+    }
+
     fn append(&mut self, matched: &mut Vec<(usize, Message)>, settled: &mut Vec<Message>) {
         matched.sort_unstable_by_key(|(index, _)| *index);
         for (ordinal, (index, message)) in matched.drain(..).enumerate() {
@@ -160,12 +166,12 @@ impl NvCreateChatCompletionRequest {
     /// Alternate history for an in-process positional renderer selected by Python.
     pub fn python_positional_tool_history(
         &self,
-        runtime_config: &ModelRuntimeConfig,
+        parsers: ConfiguredParsers<'_>,
     ) -> anyhow::Result<Option<Vec<Message>>> {
         let can_select_positional_renderer = [
             Some(self.inner.model.as_str()),
-            runtime_config.tool_call_parser.as_deref(),
-            runtime_config.reasoning_parser.as_deref(),
+            parsers.tool_call_parser,
+            parsers.reasoning_parser,
         ]
         .into_iter()
         .flatten()
@@ -238,6 +244,7 @@ fn positional_tool_history(messages: Vec<Message>) -> (Vec<Message>, ToolResultI
             if let Some(&index) = calls.get(&tool.tool_call_id) {
                 matched.push((index, Message::Tool(tool)));
             } else {
+                indices.has_rewritten_tool_results = true;
                 let id = tool.tool_call_id;
                 let mut parts = vec![UserPart::Text(
                     ChatCompletionRequestMessageContentPartText {
@@ -329,7 +336,7 @@ mod tests {
             ]}))
             .unwrap();
         let normalized = request
-            .python_positional_tool_history(&Default::default())
+            .python_positional_tool_history(Default::default())
             .unwrap()
             .unwrap();
         PromptToolHistory::Positional.prepare_request(&mut request);

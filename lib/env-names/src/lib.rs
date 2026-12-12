@@ -331,47 +331,6 @@ pub mod llm {
     /// Enable LoRA adapter support (set to "true" to enable)
     pub const DYN_LORA_ENABLED: &str = "DYN_LORA_ENABLED";
 
-    /// Enable request-time LoRA resolution and worker-local loading.
-    pub const DYN_LORA_RUNTIME_LOAD_ENABLED: &str = "DYN_LORA_RUNTIME_LOAD_ENABLED";
-
-    /// Worker-side Python runtime LoRA resolver import reference.
-    pub const DYN_LORA_DOWNLOADER_PLUGIN: &str = "DYN_LORA_DOWNLOADER_PLUGIN";
-
-    /// Comma-separated runtime LoRA source URI scheme allowlist.
-    pub const DYN_LORA_ALLOWED_SCHEMES: &str = "DYN_LORA_ALLOWED_SCHEMES";
-
-    /// Worker-owned request-time resolution deadline.
-    pub const DYN_LORA_RESOLVE_TIMEOUT_SECONDS: &str = "DYN_LORA_RESOLVE_TIMEOUT_SECONDS";
-
-    /// Maximum concurrent worker resolver calls.
-    pub const DYN_LORA_MAX_CONCURRENT_RESOLUTIONS: &str = "DYN_LORA_MAX_CONCURRENT_RESOLUTIONS";
-
-    /// Maximum distinct unresolved request-time adapter identities.
-    pub const DYN_LORA_MAX_PENDING_RUNTIME_KEYS: &str = "DYN_LORA_MAX_PENDING_RUNTIME_KEYS";
-
-    /// Maximum pending request admissions for resident request-time adapters.
-    pub const DYN_LORA_MAX_PENDING_ADMISSIONS: &str = "DYN_LORA_MAX_PENDING_ADMISSIONS";
-
-    /// Pending request-time adapter lease lifetime before generation activation.
-    pub const DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS: &str =
-        "DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS";
-
-    /// Maximum resident request-time adapters per worker.
-    pub const DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS: &str = "DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS";
-
-    /// Maximum materialized bytes for one request-time adapter.
-    pub const DYN_LORA_MAX_DOWNLOAD_BYTES: &str = "DYN_LORA_MAX_DOWNLOAD_BYTES";
-
-    /// Request-time resolver cache admission bound; exceeding it does not trigger disk eviction.
-    pub const DYN_LORA_MAX_CACHE_BYTES: &str = "DYN_LORA_MAX_CACHE_BYTES";
-
-    /// LoRA cache directory path
-    pub const DYN_LORA_PATH: &str = "DYN_LORA_PATH";
-
-    /// Skip TLS certificate verification for S3 LoRA downloads (set to "true" to enable).
-    /// Intended for trusted internal networks with private-CA or self-signed S3 endpoints.
-    pub const DYN_LORA_S3_TLS_INSECURE: &str = "DYN_LORA_S3_TLS_INSECURE";
-
     /// Enable the experimental System One typed-decisions endpoint (/v1/systemone)
     pub const DYN_ENABLE_SYSTEMONE_API: &str = "DYN_ENABLE_SYSTEMONE_API";
 
@@ -485,6 +444,11 @@ pub mod llm {
     /// behavior at runtime, no redeploy required.
     pub const DYN_ENABLE_GUIDED_TOOL_STREAMING: &str = "DYN_ENABLE_GUIDED_TOOL_STREAMING";
 
+    /// Opt in to streaming native Kimi K3 tool-call fragments before the v2 parser
+    /// confirms that the tool call is complete. With the v2 parser (the default),
+    /// each call is buffered until complete unless this option is truthy.
+    pub const DYN_KIMI_K3_TOOL_CALL_STREAMING: &str = "DYN_KIMI_K3_TOOL_CALL_STREAMING";
+
     /// Backend stream inactivity timeout in seconds.
     ///
     /// When set to a positive integer, the frontend will kill the engine context
@@ -515,38 +479,6 @@ pub mod llm {
 
     /// Enable base64 Responses reasoning replay for legacy TensorRT-LLM clients.
     pub const DYN_RESPONSES_LEGACY_REASONING_REPLAY: &str = "DYN_RESPONSES_LEGACY_REASONING_REPLAY";
-
-    /// Enable the LoRA allocation controller (set to "true" to enable)
-    pub const DYN_LORA_ALLOCATION_ENABLED: &str = "DYN_LORA_ALLOCATION_ENABLED";
-
-    /// LoRA allocation algorithm ("hrw", "random", or "mcf")
-    pub const DYN_LORA_ALLOCATION_ALGORITHM: &str = "DYN_LORA_ALLOCATION_ALGORITHM";
-
-    /// JSON configuration for the MCF (min-cost flow) placement solver.
-    /// Example: '{"candidate_m":16,"gamma_load":2000,"beta_keep":500}'
-    /// Omitted fields use defaults. Only relevant when algorithm is "mcf".
-    pub const DYN_LORA_MCF_CONFIG: &str = "DYN_LORA_MCF_CONFIG";
-
-    /// LoRA allocation controller recompute interval in seconds
-    pub const DYN_LORA_ALLOCATION_TIMESTEP_SECS: &str = "DYN_LORA_ALLOCATION_TIMESTEP_SECS";
-
-    /// Ticks to wait before scaling down a LoRA's replicas
-    pub const DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS: &str =
-        "DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS";
-
-    /// Multiplier for the load estimator's rate window relative to the controller timestep.
-    pub const DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER: &str =
-        "DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER";
-
-    /// Number of counter buckets per second in the BucketedRateCounter.
-    pub const DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND: &str =
-        "DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND";
-
-    /// Load predictor type: "none" (raw counts) or "ema" (exponential moving average).
-    pub const DYN_LORA_ALLOCATION_PREDICTOR_TYPE: &str = "DYN_LORA_ALLOCATION_PREDICTOR_TYPE";
-
-    /// EMA smoothing factor (alpha) for the EMA predictor. Range [0.0, 1.0].
-    pub const DYN_LORA_ALLOCATION_EMA_ALPHA: &str = "DYN_LORA_ALLOCATION_EMA_ALPHA";
 
     /// Bounded startup wait, in seconds, for the KV state-agent host
     /// advertisement before an opted-in worker gives up on KV routing.
@@ -603,6 +535,13 @@ pub mod llm {
         #[deprecated(note = "use DEPRECATED_HISTOGRAM_PREFIX")]
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
+
+    /// Event-plane publication of forward-pass metrics: `on_change` (default) or `full`.
+    pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
+    /// Minimum time between on_change publications for one DP rank, in milliseconds.
+    pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";
+    /// Refresh stable on_change load on the next eligible frame or complete DP iteration.
+    pub const DYN_FPM_MAX_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MAX_PUBLISH_INTERVAL_MS";
 
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
@@ -847,6 +786,11 @@ pub mod router {
 
     /// Stale active-request cleanup guard in seconds; this is not a request timeout.
     pub const DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: &str = "DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS";
+
+    /// Opt-in rollout flag to route active-sequence replica sync through the v2
+    /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
+    /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
+    pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
 }
 
 /// Request plane transport environment variables
@@ -1194,20 +1138,10 @@ mod tests {
             llm::DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS,
             llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY,
             llm::DYN_LORA_ENABLED,
-            llm::DYN_LORA_RUNTIME_LOAD_ENABLED,
-            llm::DYN_LORA_DOWNLOADER_PLUGIN,
-            llm::DYN_LORA_ALLOWED_SCHEMES,
-            llm::DYN_LORA_RESOLVE_TIMEOUT_SECONDS,
-            llm::DYN_LORA_MAX_CONCURRENT_RESOLUTIONS,
-            llm::DYN_LORA_MAX_PENDING_RUNTIME_KEYS,
-            llm::DYN_LORA_MAX_PENDING_ADMISSIONS,
-            llm::DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS,
-            llm::DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS,
-            llm::DYN_LORA_MAX_DOWNLOAD_BYTES,
-            llm::DYN_LORA_MAX_CACHE_BYTES,
-            llm::DYN_LORA_PATH,
-            llm::DYN_LORA_S3_TLS_INSECURE,
             llm::DYN_SERVING_LOAD_PUBLISH,
+            llm::DYN_FPM_PUBLISH_MODE,
+            llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS,
+            llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,
@@ -1229,17 +1163,9 @@ mod tests {
             llm::DYN_PARSER_VERSION,
             llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
             llm::DYN_ENABLE_GUIDED_TOOL_STREAMING,
+            llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
             llm::DYN_KV_STATE_AGENT_HOST_DISCOVERY_TIMEOUT_SECS,
             llm::DYN_MM_NIXL_PROGRESS_DELAY_US,
-            llm::DYN_LORA_ALLOCATION_ENABLED,
-            llm::DYN_LORA_ALLOCATION_ALGORITHM,
-            llm::DYN_LORA_ALLOCATION_TIMESTEP_SECS,
-            llm::DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS,
-            llm::DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER,
-            llm::DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND,
-            llm::DYN_LORA_ALLOCATION_PREDICTOR_TYPE,
-            llm::DYN_LORA_ALLOCATION_EMA_ALPHA,
-            llm::DYN_LORA_MCF_CONFIG,
             llm::DYN_TOKEN_ECHO_DELAY_MS,
             llm::DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS,
             llm::metrics::DYN_METRICS_PREFIX,
@@ -1298,6 +1224,7 @@ mod tests {
             router::DYN_ROUTER_QUEUE_POLICY,
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
+            router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,

@@ -157,7 +157,7 @@ impl RoutingHost {
                         ));
                     }
                     if crate::migration::is_migratable(error.as_ref())
-                        && crate::routing_policy::execution_requirements(request).allows_replay
+                        && crate::lora_routing::allows_replay(request)
                         && let Some(state) = request.migration_state.as_ref()
                     {
                         lifecycle.prepare_retry();
@@ -443,7 +443,7 @@ impl RoutingHost {
                         routing_parts.token_ids.to_vec(),
                         chooser.block_size(),
                     )
-                    .with_is_eagle(chooser.is_eagle());
+                    .with_lookahead_tokens(chooser.lookahead_tokens());
                     if let Some(infos) = routing_parts.block_mm_infos {
                         tokens_with_hashes = tokens_with_hashes.with_mm_infos(infos.to_vec());
                     }
