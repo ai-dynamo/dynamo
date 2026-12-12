@@ -58,17 +58,24 @@ const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(30);
 const FULL_RETRY: Duration = Duration::from_millis(10);
 /// Text of the adapter error for a draft decoder that has no free session.
 const FULL_TEXT: &str = "no free session";
+/// Text of the adapter error for a connection that failed at the open step. A full draft
+/// decoder closes the connection before it reads the full request. The connection reset that
+/// follows can remove the refusal text before the adapter reads it.
+const OPEN_FAILED_TEXT: &str = "draft session connection failed";
 
-/// Return true when the adapter refused the request because the draft decoder is full. The
-/// adapter opens no session for such a request. The refusal is the error of the call or the
-/// error of the first frame; look at each cause.
-fn is_full(error: &(dyn std::error::Error + 'static)) -> bool {
+/// Return true when the adapter refused the request because the draft decoder is full, or
+/// when the connection to the draft decoder failed at the open step. The adapter opens no
+/// session for such a request. The refusal is the error of the call or the error of the first
+/// frame; look at each cause.
+pub(super) fn is_full(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(cause) = current {
         if cause
             .downcast_ref::<DynamoError>()
             .is_some_and(|error| error.class() == ErrorClass::CapacityExhausted)
-            || cause.to_string().contains(FULL_TEXT)
+            || [FULL_TEXT, OPEN_FAILED_TEXT]
+                .iter()
+                .any(|text| cause.to_string().contains(text))
         {
             return true;
         }

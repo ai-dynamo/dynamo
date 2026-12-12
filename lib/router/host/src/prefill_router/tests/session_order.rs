@@ -333,3 +333,22 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     assert!(response.next().await.is_none());
     assert!(adapter_context.is_stopped());
 }
+
+#[test]
+fn is_full_finds_the_refusal_of_a_full_draft_decoder() {
+    use crate::prefill_router::session_order::is_full;
+    let class = DynamoError::builder()
+        .class(ErrorClass::CapacityExhausted)
+        .message("busy")
+        .build();
+    assert!(is_full(&class));
+    for text in [
+        "the draft decoder has no free session: draft session capacity is occupied",
+        "the draft session connection failed: Connection reset by peer (os error 104)",
+    ] {
+        assert!(is_full(&DynamoError::msg(text)));
+    }
+    assert!(!is_full(&DynamoError::msg(
+        "the draft decoder refused the session: bad request"
+    )));
+}
