@@ -90,7 +90,7 @@ def test_request_memory_patch_uses_default_utilization(monkeypatch):
 
     monkeypatch.setattr(worker_utils, "request_memory", worker_utils.request_memory)
     monkeypatch.setattr(patches, "_request_memory_patched", False)
-    patches.patch_request_memory()
+    patches.patch_request_memory(ModuleType("worker_module"))
 
     total_memory = 100 << 30
     init_snapshot = SimpleNamespace(total_memory=total_memory, free_memory=0)
