@@ -932,7 +932,9 @@ fn build_engine_config(
             max_gpu_lora_count: None,
             data_parallel_size: Some(node.size),
             data_parallel_start_rank: Some(node.start_rank),
-            enable_eagle,
+            // SGLang's Eagle radix cache keys blocks by bigrams: one token of
+            // lookahead.
+            hash_lookahead_tokens: u32::from(enable_eagle),
             bootstrap_host: mode.is_prefill().then_some(bootstrap_host).flatten(),
             // With several DP ranks, register no port: the frontend then takes
             // the bootstrap address from the prefill's first response.
@@ -1684,8 +1686,8 @@ mod tests {
     }
 
     #[test]
-    fn registration_advertises_enable_eagle_for_eagle_servers() {
-        let enable_eagle = |algorithm: Option<&str>| {
+    fn registration_advertises_one_lookahead_token_for_eagle_servers() {
+        let lookahead_tokens = |algorithm: Option<&str>| {
             build_engine_config(
                 &discovery(|reported| {
                     reported.deployment.speculative_algorithm = algorithm.map(str::to_string);
@@ -1698,10 +1700,10 @@ mod tests {
             .unwrap()
             .llm
             .unwrap()
-            .enable_eagle
+            .hash_lookahead_tokens
         };
-        assert!(enable_eagle(Some("EAGLE")));
-        assert!(!enable_eagle(None));
+        assert_eq!(lookahead_tokens(Some("EAGLE")), 1);
+        assert_eq!(lookahead_tokens(None), 0);
     }
 
     #[test]
