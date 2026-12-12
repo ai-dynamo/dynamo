@@ -91,6 +91,27 @@ worker_selection:
 }
 
 #[test]
+fn legacy_additive_name_resolves_to_the_linear_policy() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let policies = ["dynamo-default-cost-fn", "dynamo-linear-cost-fn"].map(|name| {
+        let (_file, config) = config(&format!(
+            "worker_selection:\n  aggregated:\n    type: {name}\n    parameters:\n      router_temperature: 0.5\n"
+        ));
+        let factory = registry.resolve(&config).unwrap().unwrap();
+        factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&config),
+            WorkerType::Aggregated,
+            RoutingPartitionRef::new("model", "default"),
+        ))
+        .runtime_config()
+        .unwrap()
+    });
+    assert_eq!(policies[0].parameters(), policies[1].parameters());
+    assert_eq!(policies[0].parameters()["router_temperature"], 0.5);
+}
+
+#[test]
 fn programmatic_factory_is_an_explicit_custom_selection() {
     let plugins =
         RouterPlugins::default().with_worker_selection(dynamo_router_policies::default_factory());

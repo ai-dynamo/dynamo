@@ -85,7 +85,7 @@ Once a routed deployment is running, try adding another worker — the frontend 
 
 With `--router-mode kv`, the frontend defaults to `dynamo-two-tier-cost-fn` (active-request load
 first, then device plus weighted host-pinned KV overlap). Dynamo also ships other built-in
-worker-selection policies, including the additive cost model (`dynamo-default-cost-fn`), so you can
+worker-selection policies, including the additive cost model (`dynamo-linear-cost-fn`), so you can
 swap that ranking step without rebuilding.
 
 Write the policy into a YAML file:
@@ -93,7 +93,7 @@ Write the policy into a YAML file:
 ```yaml
 # worker-selection.yaml
 worker_selection:
-  aggregated: dynamo-default-cost-fn
+  aggregated: dynamo-linear-cost-fn
 ```
 
 Then point the frontend at it:

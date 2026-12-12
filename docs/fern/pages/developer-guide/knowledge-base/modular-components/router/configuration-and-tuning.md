@@ -120,19 +120,19 @@ link no catalog and reject a configured policy type at startup.
 | `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
 | `device-aware-weighted` | The least-loaded CPU worker while the CPU workers' total load stays under their weighted share, otherwise the least-loaded non-CPU worker. Select it with `--router-mode device-aware-weighted`. The KV path supplies no worker devices, so naming it under `worker_selection` fails at startup. See [Device-Aware Weighted Routing](routing-concepts.md#device-aware-weighted-routing). |
 | `dynamo-two-tier-cost-fn` | Default for `--router-mode kv`. Ranks on two tiers: active-request load first, then weighted prefix overlap (`device_blocks + host_cache_hit_weight * host_blocks`, default `0.75`). Prefers the worker holding the largest weighted overlap above `cache_threshold` unless load is badly imbalanced; ties are sampled uniformly. Plain disaggregated decode omits cache inputs and routes by active requests. Host-pinned blocks use the router-wide `host_cache_hit_weight` (`0.0` for device-only); setting `host_cache_hit_weight` in this policy's own `parameters` fails at startup. |
-| `dynamo-default-cost-fn` | The previous additive cost model with configurable scoring and sampling parameters. |
-| `kvcr` | The additive cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
+| `dynamo-linear-cost-fn` | The previous additive cost model with configurable scoring and sampling parameters (`dynamo-default-cost-fn` remains a deprecated alias). |
+| `kvcr` | The additive cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-linear-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
-To keep the previous additive cost model, select `dynamo-default-cost-fn` in the YAML file passed to
-`--router-policy-config`:
+To keep the previous additive cost model, select `dynamo-linear-cost-fn` in the YAML file passed to
+`--router-policy-config` (`dynamo-default-cost-fn` is deprecated and still selects the same policy):
 
 ```yaml
 worker_selection:
-  aggregated: dynamo-default-cost-fn
-  prefill: dynamo-default-cost-fn
-  decode: dynamo-default-cost-fn
+  aggregated: dynamo-linear-cost-fn
+  prefill: dynamo-linear-cost-fn
+  decode: dynamo-linear-cost-fn
 ```
 
 `aggregated`, `prefill`, `decode`, and `encode` each select a policy, so prefill and decode pools
@@ -815,7 +815,7 @@ off unless `DYN_ENABLE_FRONTEND_ADMIN_API=1` is set.
 
 ### Worker Selection
 
-The frontend admin API can update `dynamo-default-cost-fn` scoring parameters without replacing the
+The frontend admin API can update `dynamo-linear-cost-fn` scoring parameters without replacing the
 router's queue, KV index, or active request bookings. The two-tier default
 (`dynamo-two-tier-cost-fn`) does not support runtime scoring updates.
 The update replaces the scorer and picker between routing decisions. Requests that already
