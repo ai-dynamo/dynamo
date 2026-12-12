@@ -988,6 +988,55 @@ def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, ex
     assert publisher.call_args.kwargs["hash_lookahead_tokens"] == expected
 
 
+_SELF_DESCRIBING = {"cpu_bytes_to_use": 1, "self_describing_kv_events": True}
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "extra_config", "warns"),
+    [
+        # What --kv-offloading-backend native builds.
+        ("OffloadingConnector", {"cpu_bytes_to_use": 1}, True),
+        ("OffloadingConnector", None, True),
+        ("OffloadingConnector", _SELF_DESCRIBING, False),
+        (
+            "MultiConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector"},
+                    {"kv_connector": "OffloadingConnector"},
+                ]
+            },
+            True,
+        ),
+        (
+            "PdConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector"},
+                    {
+                        "kv_connector": "OffloadingConnector",
+                        "kv_connector_extra_config": _SELF_DESCRIBING,
+                    },
+                ]
+            },
+            False,
+        ),
+        ("NixlConnector", None, False),
+        (None, None, False),
+    ],
+)
+def test_warns_when_offloaded_kv_is_invisible_to_router(
+    caplog, kv_connector, extra_config, warns
+):
+    vllm_main = _load_vllm_main()
+    vllm_config = _make_engine_cfg(kv_connector, extra_config)
+
+    with caplog.at_level(logging.WARNING, logger=vllm_main.logger.name):
+        vllm_main._warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
+
+    assert ("self_describing_kv_events" in caplog.text) is warns
+
+
 def _hybrid_vllm_config() -> SimpleNamespace:
     """A hybrid model in the geometry ``recurrent_kv_layout`` supports."""
     unit = 576

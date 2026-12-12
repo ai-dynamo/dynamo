@@ -68,6 +68,7 @@ from dynamo.llm import (
 )
 from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
@@ -631,6 +632,39 @@ def _publishes_kv_events(config: Config) -> bool:
     return True
 
 
+def _warn_if_offloaded_kv_is_invisible_to_router(vllm_config: VllmConfig) -> None:
+    """Warn when an OffloadingConnector publishes CPU KV events the router cannot index.
+
+    Without ``self_describing_kv_events``, vLLM publishes placeholder CPU events
+    with no token payload, so KV routing sees only GPU-resident blocks.
+    ``--kv-offloading-backend native`` builds such a connector config.
+    """
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_cfg is None:
+        return
+    connectors = [
+        (kv_cfg.kv_connector, kv_cfg.kv_connector_extra_config or {}),
+    ]
+    if kv_cfg.kv_connector in MULTI_CONNECTOR_WRAPPERS:
+        connectors.extend(
+            (entry.get("kv_connector"), entry.get("kv_connector_extra_config") or {})
+            for entry in (kv_cfg.kv_connector_extra_config or {}).get("connectors", [])
+            if isinstance(entry, dict)
+        )
+    if any(
+        name == "OffloadingConnector"
+        and extra.get("self_describing_kv_events") is not True
+        for name, extra in connectors
+    ):
+        logger.warning(
+            "OffloadingConnector is publishing CPU KV events without "
+            '"self_describing_kv_events": true, so the KV router cannot see '
+            "CPU-offloaded blocks and routes on GPU-resident KV only. Set it in "
+            "kv_connector_extra_config of --kv-transfer-config "
+            "(--kv-offloading-backend native does not set it)."
+        )
+
+
 def publish_recurrent_kv_layout(
     runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
 ) -> None:
@@ -673,6 +707,7 @@ def setup_kv_event_publisher(
                 "--kv-events-config with enable_kv_cache_events=true"
             )
         return None
+    _warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
 
     # Get DP rank range managed by this worker to create publishers for corresponding dp_ranks,
     # all served workers should cover all ranks.

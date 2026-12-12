@@ -110,6 +110,10 @@ pub struct ZmqEventNormalizer {
     /// each worker warns once.
     #[serde(skip)]
     lookahead_mismatch_workers: FxHashSet<WorkerWithDpRank>,
+    /// Workers already warned about placeholder CPU offload stores, so each
+    /// worker warns once.
+    #[serde(skip)]
+    offload_placeholder_workers: FxHashSet<WorkerWithDpRank>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recurrent_groups: Option<Vec<u32>>,
     /// Which recurrent groups hold their state at a checkpoint hash: one bit
@@ -226,6 +230,7 @@ impl ZmqEventNormalizer {
             full_block_workers: FxHashSet::default(),
             hash_lookahead_tokens: None,
             lookahead_mismatch_workers: FxHashSet::default(),
+            offload_placeholder_workers: FxHashSet::default(),
             recurrent_groups: None,
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
@@ -245,6 +250,7 @@ impl ZmqEventNormalizer {
             full_block_workers: FxHashSet::default(),
             hash_lookahead_tokens: None,
             lookahead_mismatch_workers: FxHashSet::default(),
+            offload_placeholder_workers: FxHashSet::default(),
             recurrent_groups: None,
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
@@ -501,6 +507,7 @@ impl ZmqEventNormalizer {
         // different block size.
         match &raw {
             RawKvEvent::BlockStored {
+                block_hashes,
                 block_size,
                 token_ids,
                 lookahead_tokens,
@@ -509,6 +516,14 @@ impl ZmqEventNormalizer {
             } => {
                 if let Some(reason) = self.filter_partial_block(*block_size, worker) {
                     return Err(reason);
+                }
+                if *block_size == 0
+                    && token_ids.is_empty()
+                    && !block_hashes.is_empty()
+                    && medium.as_deref().and_then(StorageTier::from_kv_medium)
+                        == Some(StorageTier::HostPinned)
+                {
+                    self.warn_offload_placeholder(worker);
                 }
                 // A store without tokens names hashes only and has no
                 // lookahead to compare: lower-tier stores, and the
@@ -709,6 +724,23 @@ impl ZmqEventNormalizer {
             );
         }
         Some(ZmqEventFilterReason::LookaheadMismatch)
+    }
+
+    /// Warn once per worker about a CPU offload store with no block content.
+    /// vLLM's `OffloadingConnector` publishes these unless
+    /// `self_describing_kv_events` is set, and the router cannot index them.
+    fn warn_offload_placeholder(&mut self, worker: WorkerWithDpRank) {
+        if self.offload_placeholder_workers.insert(worker) {
+            tracing::warn!(
+                worker_id = worker.worker_id,
+                dp_rank = worker.dp_rank,
+                "Received CPU offload KV events with no token payload; the KV router \
+                 cannot see this worker's CPU-offloaded blocks and routes on GPU-resident \
+                 KV only. For vLLM's OffloadingConnector, set \
+                 \"self_describing_kv_events\": true in kv_connector_extra_config \
+                 (--kv-offloading-backend native does not set it)"
+            );
+        }
     }
 
     fn learn_metadata(&mut self, metadata: KvCacheEventMetadata, dp_rank: DpRank) {

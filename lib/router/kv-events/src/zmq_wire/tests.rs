@@ -446,6 +446,43 @@ fn store_with_a_different_lookahead_than_registered_is_filtered() {
 /// names a hash with no tokens, so it has no lookahead to compare and
 /// passes. A copy with tokens but no lookahead (LMCache, the simple CPU
 /// offload) has plain token hashes the router cannot match, so it is filtered.
+/// A CPU store with no block content is what vLLM's OffloadingConnector
+/// publishes without `self_describing_kv_events`. It still passes, and warns
+/// once per worker; a store with content does not warn.
+#[test]
+fn cpu_offload_placeholder_store_warns_once_per_worker() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let other = WorkerWithDpRank::new(8, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2);
+    let cpu_store = |token_ids: &[u32], block_size: usize| {
+        vllm_store(serde_json::json!({
+            "block_hashes": [11],
+            "token_ids": token_ids,
+            "block_size": block_size,
+            "medium": "CPU",
+        }))
+    };
+
+    assert!(
+        normalizer
+            .preprocess_with_reason(cpu_store(&[10, 11], 2), other)
+            .is_ok()
+    );
+    assert!(normalizer.offload_placeholder_workers.is_empty());
+
+    for _ in 0..2 {
+        assert!(
+            normalizer
+                .preprocess_with_reason(cpu_store(&[], 0), worker)
+                .is_ok()
+        );
+    }
+    assert_eq!(
+        normalizer.offload_placeholder_workers,
+        FxHashSet::from_iter([worker])
+    );
+}
+
 #[test]
 fn cpu_offload_store_is_checked_only_when_it_carries_tokens() {
     let worker = WorkerWithDpRank::new(7, 0);
