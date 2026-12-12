@@ -291,7 +291,9 @@ spec:
     assert documents[1]["metadata"]["name"] == "sweeper-dgd"
 
 
-def test_patch_manifest_applies_shared_legacy_finalization(monkeypatch) -> None:
+def test_patch_manifest_preserves_generator_resources_during_finalization(
+    monkeypatch,
+) -> None:
     calls = []
 
     def fake_materialize(dgd, *, purpose, runtime_backend, model_name_or_path):
@@ -315,19 +317,104 @@ spec:
         containers:
         - name: main
           args: []
+          resources:
+            limits:
+              nvidia.com/gpu: "4"
+            requests:
+              nvidia.com/gpu: "4"
 """,
-        _candidate(backend="trtllm", model_name="Qwen/Qwen3-32B"),
+        _candidate(
+            backend="trtllm",
+            model_name="Qwen/Qwen3-32B",
+            deployment_mode="agg",
+            tp=1,
+            pp=1,
+            attention_dp=2,
+            moe_tp=1,
+            moe_ep=2,
+            cp=1,
+        ),
         _options(),
         dgd_name="sweeper-dgd",
     )
 
     dgd = yaml.safe_load(patched)
-    args = dgd["spec"]["components"][0]["podTemplate"]["spec"]["containers"][0]["args"]
+    worker = dgd["spec"]["components"][0]
+    container = worker["podTemplate"]["spec"]["containers"][0]
+    args = container["args"]
     index = args.index("--trtllm.enable_chunked_prefill")
     assert args[index + 1] == "true"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
+    assert container["resources"]["requests"]["nvidia.com/gpu"] == "4"
     assert len(calls) == 1
     assert calls[0][0].value == "final output"
     assert calls[0][1:] == ("trtllm", "Qwen/Qwen3-32B")
+
+
+def test_aic_generator_uses_physical_candidate_gpu_topology(monkeypatch) -> None:
+    from_candidate, generate = aic_renderer._load_generator_api()
+    monkeypatch.setattr(
+        aic_renderer,
+        "_load_generator_api",
+        lambda: (
+            functools.partial(
+                from_candidate,
+                model_facts=ModelFacts(
+                    is_moe=True,
+                    architecture="GptOssForCausalLM",
+                ),
+            ),
+            generate,
+        ),
+    )
+    _stub_dgd_finalization(monkeypatch)
+    candidate = _SweeperCandidate(
+        config={
+            "deployment_mode": "agg",
+            "backend": "trtllm",
+            "backend_version": "1.3.0rc10",
+            "model_name": "openai/gpt-oss-120b",
+            "hardware_sku": "gb200",
+            "tp": 2,
+            "pp": 1,
+            "attention_dp": 2,
+            "moe_tp": 1,
+            "moe_ep": 2,
+            "replicas": 1,
+            "agg_max_num_batched_tokens": 16384,
+            "agg_max_num_seqs": 512,
+            "agg_block_size": 64,
+            "agg_gpu_memory_utilization": 0.9,
+            "agg_enable_prefix_caching": True,
+        },
+        used_gpus=2,
+    )
+
+    rendered = render_dgd(
+        candidate,
+        {"isl": 128, "osl": 1000},
+        _options(
+            runtime_image=("nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.5.0"),
+            num_gpus_per_node=4,
+        ),
+        dgd_name="sweeper-dgd",
+    )
+
+    worker = next(
+        component
+        for component in yaml.safe_load(rendered)["spec"]["components"]
+        if component.get("type") == "worker"
+    )
+    args = worker["podTemplate"]["spec"]["containers"][0]["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "2"
+    assert "--enable-attention-dp" in args
+    assert "multinode" not in worker
+    assert (
+        worker["podTemplate"]["spec"]["containers"][0]["resources"]["limits"][
+            "nvidia.com/gpu"
+        ]
+        == "2"
+    )
 
 
 def test_patch_manifest_router_configuration_round_trips_through_frontend(

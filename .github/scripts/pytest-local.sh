@@ -131,43 +131,40 @@ echo "📦 Running pytest from container workspace: ${CONTAINER_WORKSPACE}"
 
 case "${PARALLEL_MODE}" in
   auto)
-    pytest_args=(-n auto)
+    worker_args=(-n auto)
     echo "📊 Parallelization: auto (use all available cores)"
     ;;
   none | 0)
-    pytest_args=(-n 0)
+    worker_args=(-n 0)
     echo "📊 Parallelization: disabled (sequential execution)"
     ;;
   *)
-    pytest_args=(-n "${PARALLEL_MODE}")
+    worker_args=(-n "${PARALLEL_MODE}")
     echo "📊 Parallelization: ${PARALLEL_MODE} workers"
     ;;
 esac
 
+USE_LOADSCOPE=true
 if [[ -n "${MAX_VRAM_GIB:-}" ]]; then
   # The GPU-parallel orchestrator (tests/utils/pytest_parallel_gpu.py via
   # tests/conftest.py) consumes --max-vram-gib plus -n, disables xdist, and
   # runs tests as VRAM-aware subprocesses, so --dist=loadscope is omitted.
-  pytest_args+=("--max-vram-gib=${MAX_VRAM_GIB}")
+  worker_args+=("--max-vram-gib=${MAX_VRAM_GIB}")
+  USE_LOADSCOPE=false
   echo "🧮 GPU-parallel mode: --max-vram-gib=${MAX_VRAM_GIB} (xdist replaced by VRAM-aware orchestrator)"
-else
-  # --dist=loadscope groups tests by module/class to prevent race conditions in stateful tests
-  pytest_args+=(--dist=loadscope)
 fi
 
 JUNIT_FILE="${TEST_RESULTS_DIR}/pytest_test_report.xml"
-pytest_args+=(
+common_args=(
   --continue-on-collection-errors -v --tb=short
   "--basetemp=${WORK_DIR}/pytest_temp"
   -o "cache_dir=${WORK_DIR}/.pytest_cache"
-  "--junitxml=${JUNIT_FILE}"
   "--alluredir=${TEST_RESULTS_DIR}/allure-results"
   --durations=10
 )
 
 if [[ "${ENABLE_COVERAGE:-}" == "true" ]]; then
   echo "📊 Coverage collection enabled"
-  pytest_args+=(--cov=components/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report=)
   # Suffix the data file per stage: the job uploads test-results/ once
   # at the end, so stages must not overwrite each other. The nightly
   # merge globs `.coverage*` and combines whatever it finds.
@@ -175,7 +172,29 @@ if [[ "${ENABLE_COVERAGE:-}" == "true" ]]; then
   export PYTHONPATH="${CONTAINER_WORKSPACE}/components/src:${CONTAINER_WORKSPACE}/lib/bindings/python/src${PYTHONPATH:+:${PYTHONPATH}}"
 fi
 
-pytest_args+=(-m "${PYTEST_MARKS}")
+GOLDEN_TEST_PATH="components/src/dynamo/aisimulate/tests/dgd/e2e/test_cases.py"
+RUN_GOLDEN_SEPARATELY=false
+MAIN_MARKS="${PYTEST_MARKS}"
+if [[ "${TEST_SUITE_NAME}" == "planner" && "${GPU_TESTS:-}" != "true" && -z "${MAX_VRAM_GIB:-}" && -f "${CONTAINER_WORKSPACE}/${GOLDEN_TEST_PATH}" ]]; then
+  RUN_GOLDEN_SEPARATELY=true
+  MAIN_MARKS="(${PYTEST_MARKS}) and not aisimulate_golden"
+fi
+
+pytest_args=(
+  "${worker_args[@]}"
+)
+if [[ "${USE_LOADSCOPE}" == "true" ]]; then
+  # Group stateful tests by module/class; only the stateless suite below uses load.
+  pytest_args+=(--dist=loadscope)
+fi
+pytest_args+=(
+  "${common_args[@]}"
+  "--junitxml=${JUNIT_FILE}"
+)
+if [[ "${ENABLE_COVERAGE:-}" == "true" ]]; then
+  pytest_args+=(--cov=components/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report=)
+fi
+pytest_args+=(-m "${MAIN_MARKS}")
 
 echo "▶️ Executing (cwd=${CONTAINER_WORKSPACE}): python -m pytest ${pytest_args[*]}"
 umask 0022
@@ -186,14 +205,45 @@ TEST_EXIT_CODE=0
 python -m pytest "${pytest_args[@]}" || TEST_EXIT_CODE=$?
 echo "🧪 Tests completed with exit code: ${TEST_EXIT_CODE}"
 
-# Unique per-stage name so several stages can share one test-results/
-# directory and one upload.
-if [[ -f "${JUNIT_FILE}" ]]; then
-  JUNIT_NAME="pytest_test_report_${TEST_SUITE_NAME}_${TEST_TYPE}_${PLATFORM_ARCH}_${GITHUB_RUN_ID}_${JOB_CHECK_RUN_ID}.xml"
-  mv "${JUNIT_FILE}" "${TEST_RESULTS_DIR}/${JUNIT_NAME}"
-  echo "📝 Renamed JUnit XML to: ${JUNIT_NAME}"
-else
-  echo "⚠️  JUnit XML file not found - test results may not be available for upload"
+GOLDEN_JUNIT_FILE=""
+if [[ "${RUN_GOLDEN_SEPARATELY}" == "true" ]]; then
+  GOLDEN_JUNIT_FILE="${TEST_RESULTS_DIR}/pytest_test_report_aisimulate_golden.xml"
+  golden_args=(
+    "${worker_args[@]}"
+    --dist=load
+    "${common_args[@]}"
+    "--junitxml=${GOLDEN_JUNIT_FILE}"
+  )
+  if [[ "${ENABLE_COVERAGE:-}" == "true" ]]; then
+    golden_args+=(--cov=components/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report= --cov-append)
+  fi
+  golden_args+=(-m "${PYTEST_MARKS}" "${GOLDEN_TEST_PATH}")
+  echo "▶️ Executing independent AISimulate cases: python -m pytest ${golden_args[*]}"
+  GOLDEN_EXIT_CODE=0
+  python -m pytest "${golden_args[@]}" || GOLDEN_EXIT_CODE=$?
+  echo "🧪 AISimulate cases completed with exit code: ${GOLDEN_EXIT_CODE}"
+  if (( GOLDEN_EXIT_CODE != 0 )); then
+    TEST_EXIT_CODE="${GOLDEN_EXIT_CODE}"
+  fi
+fi
+
+rename_junit() {
+  local source="$1"
+  local suffix="$2"
+  if [[ -f "${source}" ]]; then
+    local name="pytest_test_report_${TEST_SUITE_NAME}_${TEST_TYPE}${suffix}_${PLATFORM_ARCH}_${GITHUB_RUN_ID}_${JOB_CHECK_RUN_ID}.xml"
+    mv "${source}" "${TEST_RESULTS_DIR}/${name}"
+    echo "📝 Renamed JUnit XML to: ${name}"
+  else
+    echo "⚠️  JUnit XML file not found at ${source} - test results may not be available for upload"
+  fi
+}
+
+# Unique per-stage names let several stages and the separately scheduled
+# stateless corpus share one test-results/ directory and one upload.
+rename_junit "${JUNIT_FILE}" ""
+if [[ -n "${GOLDEN_JUNIT_FILE}" ]]; then
+  rename_junit "${GOLDEN_JUNIT_FILE}" "_aisimulate_golden"
 fi
 
 # Checked by "Verify test stages completed" in shared-test.yml, which
