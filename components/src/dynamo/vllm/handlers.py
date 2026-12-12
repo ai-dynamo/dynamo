@@ -4622,52 +4622,48 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 gen = self._generate_with_lora_admission_lock(
                     lora_request, create_engine_generator
                 )
+                async for res in gen:
+                    if nvtx_stages.first_output_pending:
+                        nvtx_stages.first_output()
+                    logger.debug(f"kv transfer params: {res.kv_transfer_params}")
+
+                    token_ids = res.outputs[0].token_ids if res.outputs else []
+
+                    output: Dict[str, Any] = {
+                        "token_ids": list(token_ids),
+                        "disaggregated_params": self._prefill_disaggregated_params(
+                            kv_protocol,
+                            res,
+                            multi_modal_data,
+                            mm_processor_kwargs,
+                        ),
+                        "completion_usage": BaseWorkerHandler._build_completion_usage(
+                            request_output=res,
+                        ),
+                    }
+                    # Parallel samples make the count unreliable; see generate_tokens.
+                    kv_cache_hit = (
+                        BaseWorkerHandler._kv_cache_hit_engine_data(res)
+                        if sampling_params.n == 1
+                        else {}
+                    )
+                    if kv_cache_hit:
+                        output["engine_data"] = {"kv_cache_hit": kv_cache_hit}
+
+                    # Log prefill completion with LoRA info
+                    self._log_with_lora_context(
+                        "Prefill completed for request {request_id}{lora_info}: "
+                        "generated {token_count} token(s), has_kv_params={has_kv_params}",
+                        request_id,
+                        lora_request,
+                        level="info" if lora_request else "debug",
+                        token_count=len(token_ids),
+                        has_kv_params=res.kv_transfer_params is not None,
+                    )
+
+                    yield output
             except EngineDeadError as e:
-                logger.error(f"vLLM EngineDeadError: {e}")
-                logger.warning("Initiating Dynamo Runtime shutdown.")
-                self.runtime.shutdown()
-                os._exit(1)
-
-            async for res in gen:
-                if nvtx_stages.first_output_pending:
-                    nvtx_stages.first_output()
-                logger.debug(f"kv transfer params: {res.kv_transfer_params}")
-
-                token_ids = res.outputs[0].token_ids if res.outputs else []
-
-                output: Dict[str, Any] = {
-                    "token_ids": list(token_ids),
-                    "disaggregated_params": self._prefill_disaggregated_params(
-                        kv_protocol,
-                        res,
-                        multi_modal_data,
-                        mm_processor_kwargs,
-                    ),
-                    "completion_usage": BaseWorkerHandler._build_completion_usage(
-                        request_output=res,
-                    ),
-                }
-                # Parallel samples make the count unreliable; see generate_tokens.
-                kv_cache_hit = (
-                    BaseWorkerHandler._kv_cache_hit_engine_data(res)
-                    if sampling_params.n == 1
-                    else {}
-                )
-                if kv_cache_hit:
-                    output["engine_data"] = {"kv_cache_hit": kv_cache_hit}
-
-                # Log prefill completion with LoRA info
-                self._log_with_lora_context(
-                    "Prefill completed for request {request_id}{lora_info}: "
-                    "generated {token_count} token(s), has_kv_params={has_kv_params}",
-                    request_id,
-                    lora_request,
-                    level="info" if lora_request else "debug",
-                    token_count=len(token_ids),
-                    has_kv_params=res.kv_transfer_params is not None,
-                )
-
-                yield output
+                self._shutdown_on_engine_dead(e)
 
     def _build_disaggregated_params(
         self, kv_transfer_params, embedding_params=None, expanded_prompt_token_ids=None
