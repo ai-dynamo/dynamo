@@ -17,10 +17,12 @@ path = "src/main.rs"
 
 [features]
 # On for the sidecar image's SBOM (its shared build links vLLM's mm-routing here).
-default = ["mm-routing", "jemalloc"]
+default = ["mm-routing", "jemalloc", "nvtx"]
 mm-routing = ["dynamo-lpx/mm-routing"]
 # jemalloc as the binary's global allocator.
 jemalloc = ["dynamo-sidecar-common/jemalloc"]
+# NVTX ranges for Nsight Systems, off at run time unless DYN_NVTX is set.
+nvtx = ["dynamo-sidecar-common/nvtx"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
