@@ -42,6 +42,7 @@ from dynamo.sglang.engine_generate import (
     native_generate_payload,
     native_generate_stream,
     new_sglang_request_id,
+    unary_engine_request,
 )
 from dynamo.sglang.kv_hints import kv_hint_kwargs
 from dynamo.sglang.publisher import DynamoSglangPublisher
@@ -741,6 +742,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         context: Context,
         sglang_request_id: str,
         priority: int | None,
+        engine_stream: bool,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Build and dispatch one native SGLang request."""
         raise_if_unextracted_multimodal(request)
@@ -778,6 +780,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             native_request.sampling_params,
             self.max_output_tokens,
         )
+        native_request.stream = engine_stream
         return native_generate_stream(self.engine, native_request)
 
     @property
@@ -862,6 +865,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     context,
                     sglang_request_id,
                     priority,
+                    engine_stream=submitted_request_id is None
+                    or not unary_engine_request(native_payload),
                 )
                 # After validation: the returned generator dispatches to the
                 # engine on first iteration, so a rejected request opens no

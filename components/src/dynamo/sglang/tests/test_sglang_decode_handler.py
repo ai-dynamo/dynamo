@@ -20,6 +20,7 @@ from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
 from dynamo.sglang.engine_generate import (
     build_native_generate_request,
     native_generate_stream,
+    unary_engine_request,
 )
 from dynamo.sglang.protocol import (
     PreprocessedRequest,
@@ -796,6 +797,22 @@ def test_engine_generate_preserves_native_fields_and_overrides_worker_state(
         "sampling_seed": 17,
         "custom_params": {"future_engine_control": True},
     }
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        ({"stream": False}, False),
+        ({"stream": True, "return_flat_raw_output_top_logprobs": True}, False),
+        ({"stream": False, "return_flat_raw_output_top_logprobs": True}, True),
+        ({"stream": False, "return_flat_raw_sampling_mask": True}, True),
+        ({"return_flat_raw_output_top_logprobs": True}, False),
+    ],
+)
+def test_unary_engine_request_needs_unary_client_and_finished_only_field(
+    payload, expected
+):
+    assert unary_engine_request(payload) is expected
 
 
 def test_native_generate_rejects_salt_without_engine_support(monkeypatch):
