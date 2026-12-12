@@ -156,6 +156,10 @@ impl RuntimeConfig {
 /// Per-worker runtime configuration.
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
+    /// Require an incarnation/version-bound controller grant before joining discovery.
+    /// Requires `LLMEngine::serving_states` and `verify_serving_admission` support.
+    /// Direct hosting and the separate RL endpoint are not supported in this mode.
+    pub controller_managed: bool,
     /// Dynamo namespace for discovery routing.
     pub namespace: String,
     /// Component name within the namespace.
@@ -246,6 +250,7 @@ impl WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
+            controller_managed: false,
             namespace: "dynamo".to_string(),
             component: "backend".to_string(),
             endpoint: "generate".to_string(),
@@ -316,6 +321,25 @@ pub enum EngineKind {
 }
 
 impl EngineKind {
+    pub(crate) async fn verify_serving_admission(
+        &self,
+        expected: &crate::admission::AdmissionIdentity,
+    ) -> Result<(), DynamoError> {
+        match self {
+            Self::Llm(engine) => engine.verify_serving_admission(expected).await,
+            Self::Raw(_) | Self::Action(_) => Err(err(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                "this engine does not support controller admission",
+            )),
+        }
+    }
+    fn serving_states(&self) -> Option<crate::serving::EngineServingStates> {
+        match self {
+            Self::Llm(engine) => engine.serving_states(),
+            Self::Raw(_) | Self::Action(_) => None,
+        }
+    }
+
     pub(crate) async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.start(worker_id).await,
@@ -444,6 +468,12 @@ impl EngineKind {
             EngineKind::Llm(e) => e.on_endpoint_ready(endpoint).await,
             // Raw media and action engines publish no discovery records of their own.
             EngineKind::Raw(_) | EngineKind::Action(_) => Ok(()),
+        }
+    }
+
+    async fn begin_shutdown(&self) {
+        if let EngineKind::Llm(engine) = self {
+            engine.begin_shutdown().await;
         }
     }
 
@@ -915,6 +945,7 @@ impl Worker {
                 self.engine_route_lifecycle.clone(),
                 self.engine_route_mutation.clone(),
                 self.engine_route_shutdown.clone(),
+                self.config.controller_managed,
             );
             // Namespace control routes under `/engine/control/<name>` so they
             // share the `/engine/{*path}` route without colliding with updates.
@@ -976,6 +1007,8 @@ impl Worker {
         let _mutation = self.engine_route_mutation.lock().await;
         let mut lifecycle = self.engine_route_lifecycle.write().await;
         *lifecycle = EngineRouteLifecycle::ShuttingDown;
+        drop(lifecycle);
+        self.engine.begin_shutdown().await;
     }
 
     /// Register the Dynamo-owned model taint update on the runtime system server.
@@ -998,12 +1031,35 @@ impl Worker {
     /// pre-serve (mid-start signal) and the serve loop's signal arm.
     async fn orchestrator_steps(&mut self, endpoint: &dynamo_runtime::component::Endpoint) {
         endpoint.drt().runtime().mark_shutting_down();
-        if let Err(e) = endpoint.unregister_endpoint_instance().await {
+        let timeout = self
+            .config
+            .controller_managed
+            .then(discovery_operation_timeout);
+        self.orchestrator_steps_with_withdrawal(
+            endpoint.unregister_endpoint_instance(),
+            timeout,
+            grace_period_secs(),
+        )
+        .await;
+    }
+
+    async fn orchestrator_steps_with_withdrawal(
+        &mut self,
+        withdrawal: impl std::future::Future<Output = anyhow::Result<()>>,
+        timeout: Option<Duration>,
+        grace: f64,
+    ) {
+        let result = if let Some(timeout) = timeout {
+            crate::serving::bounded_discovery(timeout, withdrawal).await
+        } else {
+            withdrawal.await
+        };
+        if let Err(e) = result {
             tracing::warn!(error = %e, "discovery unregister failed");
         } else {
             tracing::info!("Endpoint unregistered from discovery");
         }
-        self.run_engine_shutdown_steps().await;
+        self.run_engine_shutdown_steps_with_grace(grace).await;
     }
 
     /// Start the engine exactly once. `Worker::run` consumes `self`, so all
@@ -1076,6 +1132,23 @@ impl Worker {
         endpoint: dynamo_runtime::component::Endpoint,
         shutdown: CancellationToken,
     ) -> Result<(), DynamoError> {
+        let serving_states = self
+            .config
+            .controller_managed
+            .then(|| self.engine.serving_states())
+            .flatten();
+        if self.config.controller_managed && serving_states.is_none() {
+            return Err(err(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                "controller admission requires an observation source",
+            ));
+        }
+        if serving_states.is_some() && self.config.enable_rl {
+            return Err(err(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                "engine-observed membership does not yet manage the separate RL endpoint",
+            ));
+        }
         let model_type = resolve_model_type(&self.config)?;
         let (worker_type, needs) = resolve_worker_type_and_needs(&self.config);
         let rl_config = if self.config.enable_rl {
@@ -1280,7 +1353,14 @@ impl Worker {
         // endpoint also covers the RL endpoint registered further down.
         let readiness_hold = ReadinessHold::take(endpoint.drt().system_health(), endpoint.name());
 
-        let start_fut = builder.start_with_registration();
+        let defer_registration = serving_states.is_some();
+        let start_fut = async move {
+            if defer_registration {
+                builder.start_without_registration().await
+            } else {
+                builder.start_with_registration().await
+            }
+        };
         tokio::pin!(start_fut);
         let primary_endpoint = tokio::select! {
             biased;
@@ -1365,8 +1445,36 @@ impl Worker {
         // hold taken before registration is what kept the runtime from reporting
         // ready before this point; drop it here, because the write below
         // publishes readiness through the very signal it suppresses.
-        drop(readiness_hold);
-        set_worker_health(&endpoint, HealthStatus::Ready);
+        let mut membership_task = if let Some(states) = serving_states {
+            set_worker_health(&endpoint, HealthStatus::NotReady);
+            let admission = self.config.controller_managed.then(|| {
+                let admission = crate::admission::ControllerAdmission::new(&endpoint);
+                admission.register_routes(
+                    &endpoint,
+                    self.engine.clone(),
+                    states.clone(),
+                    self.engine_route_mutation.clone(),
+                    self.engine_route_shutdown.clone(),
+                );
+                admission
+            });
+            Some(tokio::spawn(crate::serving::follow_engine_state(
+                crate::serving::EndpointMembership::new(
+                    endpoint.clone(),
+                    primary_endpoint.instance(),
+                    discovery_operation_timeout(),
+                ),
+                states,
+                self.engine_route_mutation.clone(),
+                self.engine_route_shutdown.clone(),
+                readiness_hold,
+                admission,
+            )))
+        } else {
+            drop(readiness_hold);
+            set_worker_health(&endpoint, HealthStatus::Ready);
+            None
+        };
 
         let serve_fut = primary_endpoint.wait();
         tokio::pin!(serve_fut);
@@ -1397,12 +1505,27 @@ impl Worker {
                 tracing::info!("Received shutdown signal; running graceful orchestration");
                 Ok(())
             }
+            result = async {
+                match membership_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                membership_task = None;
+                Err(err(ErrorType::Backend(BackendError::Unknown),
+                    format!("engine membership task exited unexpectedly: {result:?}")))
+            }
         };
 
         // Cancel accepted Rust route futures, wait for their shared lifecycle
         // guards and any discovery-mutation critical section, then close the
         // routes. No resume callback can re-register after the final unregister.
         self.begin_engine_route_shutdown().await;
+        if let Some(task) = membership_task
+            && let Err(error) = task.await
+        {
+            tracing::warn!(%error, "engine membership task failed during shutdown");
+        }
 
         // Symmetric with the ready write: stop advertising ready before the
         // orchestrator drains and unregisters.
@@ -1422,13 +1545,8 @@ impl Worker {
     /// `engine.is_quiescent()` → `cleanup_once()`. Each engine step swallows
     /// non-fatal failures so a misbehaving engine can't block the worker
     /// from exiting.
-    async fn run_engine_shutdown_steps(&mut self) {
-        self.run_engine_shutdown_steps_with_grace(grace_period_secs())
-            .await
-    }
-
-    /// Same as [`run_engine_shutdown_steps`] but with an explicit grace
-    /// period. Lets unit tests assert on call ordering without setting
+    ///
+    /// An explicit grace period lets unit tests assert on call ordering without setting
     /// `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` (which is process-global
     /// and would race other parallel tests).
     async fn run_engine_shutdown_steps_with_grace(&mut self, grace: f64) {
@@ -1454,14 +1572,22 @@ impl Worker {
     /// poll [`is_quiescent`](LLMEngine::is_quiescent) every
     /// `DRAIN_POLL_INTERVAL_S`, exiting on `Some(true)` or when the budget
     /// expires. Budget = `DYN_PREFILL_DRAIN_TIMEOUT_S` capped at
-    /// `graceful_shutdown_timeout - CLEANUP_RESERVE_S`.
+    /// `graceful_shutdown_timeout - CLEANUP_RESERVE_S`, less the discovery
+    /// withdrawal allowance for observed engines.
     async fn drain_until_idle_or_deadline(&self) {
         if !self.config.disaggregation_mode.is_prefill() {
             return;
         }
-        let configured = drain_timeout_secs();
-        let cap = (graceful_shutdown_timeout().as_secs_f64() - CLEANUP_RESERVE_S).max(0.0);
-        let budget = configured.min(cap);
+        let discovery_reserve = if self.config.controller_managed {
+            discovery_operation_timeout()
+        } else {
+            Duration::ZERO
+        };
+        let budget = drain_budget_secs(
+            drain_timeout_secs(),
+            graceful_shutdown_timeout(),
+            discovery_reserve,
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs_f64(budget);
         let start = std::time::Instant::now();
         let mut last_heartbeat = start;
@@ -1523,7 +1649,10 @@ impl Worker {
 /// `Ready` goes through `set_endpoint_registered`, which skips the endpoint
 /// layer whenever that endpoint owns a canary target. Writing the target
 /// `Ready` here instead would report readiness the canary has not yet verified.
-fn set_worker_health(endpoint: &dynamo_runtime::component::Endpoint, status: HealthStatus) {
+pub(crate) fn set_worker_health(
+    endpoint: &dynamo_runtime::component::Endpoint,
+    status: HealthStatus,
+) {
     let system_health = endpoint.drt().system_health();
     let mut system_health = system_health.lock();
     match status {
@@ -1591,6 +1720,16 @@ fn graceful_shutdown_timeout() -> Duration {
     let value = std::env::var(env_worker::DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT).ok();
     let secs = graceful_shutdown_timeout_secs(value.as_deref(), default);
     Duration::from_secs(secs)
+}
+
+fn discovery_operation_timeout() -> Duration {
+    // Discovery must not consume the drain/cleanup budget, even with a short
+    // configured shutdown deadline. This applies only to observed engines.
+    (graceful_shutdown_timeout() / 4).min(Duration::from_secs(5))
+}
+
+fn drain_budget_secs(configured: f64, shutdown: Duration, discovery: Duration) -> f64 {
+    configured.min((shutdown.saturating_sub(discovery).as_secs_f64() - CLEANUP_RESERVE_S).max(0.0))
 }
 
 fn graceful_shutdown_timeout_secs(value: Option<&str>, default: u64) -> u64 {
@@ -1911,6 +2050,7 @@ fn engine_update_callback(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_engine_control_callback(
     control_name: String,
     callback: EngineRouteCallback,
@@ -1919,8 +2059,15 @@ fn wrap_engine_control_callback(
     route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
     route_mutation: Arc<tokio::sync::Mutex<()>>,
     route_shutdown: CancellationToken,
+    controller_managed: bool,
 ) -> EngineRouteCallback {
-    let policy = engine_control_policy(&control_name);
+    // An observed engine owns pause/health facts. Its shared reconciler is the
+    // sole registration writer; a successful resume RPC is not an admission ack.
+    let policy = if controller_managed {
+        EngineControlPolicy::Direct
+    } else {
+        engine_control_policy(&control_name)
+    };
     Arc::new(move |body| {
         let callback = callback.clone();
         let engine = engine.clone();
@@ -4455,6 +4602,7 @@ mod handoff_and_lifecycle_tests {
             worker.engine_route_lifecycle.clone(),
             worker.engine_route_mutation.clone(),
             worker.engine_route_shutdown.clone(),
+            false,
         );
         let request = tokio::spawn(async move { callback(serde_json::json!({})).await.unwrap() });
         entered.notified().await;
@@ -4513,6 +4661,7 @@ mod handoff_and_lifecycle_tests {
             worker.engine_route_lifecycle.clone(),
             worker.engine_route_mutation.clone(),
             worker.engine_route_shutdown.clone(),
+            false,
         );
         let resume_request =
             tokio::spawn(async move { resume_callback(serde_json::json!({})).await.unwrap() });
@@ -4528,6 +4677,7 @@ mod handoff_and_lifecycle_tests {
             worker.engine_route_lifecycle.clone(),
             worker.engine_route_mutation.clone(),
             worker.engine_route_shutdown.clone(),
+            false,
         );
         let response = tokio::time::timeout(
             Duration::from_secs(1),
@@ -4540,6 +4690,223 @@ mod handoff_and_lifecycle_tests {
 
         worker.begin_engine_route_shutdown().await;
         assert!(control_response_is_error(&resume_request.await.unwrap()));
+    }
+
+    struct ObservedEngine {
+        states: crate::serving::EngineServingStates,
+        shutdown: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl LLMEngine for ObservedEngine {
+        fn serving_states(&self) -> Option<crate::serving::EngineServingStates> {
+            Some(self.states.clone())
+        }
+        async fn verify_serving_admission(
+            &self,
+            expected: &crate::admission::AdmissionIdentity,
+        ) -> Result<(), DynamoError> {
+            assert_eq!(
+                crate::admission::AdmissionIdentity::from_observation(
+                    self.states.borrow().as_ref().unwrap()
+                )
+                .as_ref(),
+                Some(expected)
+            );
+            Ok(())
+        }
+        async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(EngineConfig::default())
+        }
+        async fn generate(
+            &self,
+            _: PreprocessedRequest,
+            _: crate::GenerateContext,
+        ) -> Result<BoxStream<'static, Result<crate::LLMEngineOutput, DynamoError>>, DynamoError>
+        {
+            unreachable!()
+        }
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            Ok(())
+        }
+        async fn begin_shutdown(&self) {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
+            Ok(vec!["resume_generation".into()])
+        }
+        async fn engine_control(
+            &self,
+            _: String,
+            _: serde_json::Value,
+        ) -> Result<serde_json::Value, DynamoError> {
+            Ok(serde_json::json!({"status":"ok"}))
+        }
+    }
+
+    async fn admission_reaches(
+        client: &reqwest::Client,
+        base: &str,
+        published: bool,
+    ) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = client
+                    .post(format!("{base}/engine/admission/status"))
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() == reqwest::StatusCode::OK {
+                    let status: serde_json::Value = response.json().await.unwrap();
+                    if status["published"] == published {
+                        return status;
+                    }
+                } else {
+                    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("admission state did not converge")
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_worker_admission_controls_real_discovery_over_http() {
+        use std::sync::atomic::Ordering;
+        temp_env::async_with_vars(
+            [
+                ("DYN_SYSTEM_HOST", Some("127.0.0.1")),
+                ("DYN_SYSTEM_PORT", Some("0")),
+                ("DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS", Some("0")),
+            ],
+            async {
+                let (endpoint, _, mut worker, engine_config) = payload_free_serving_worker().await;
+                let state = crate::EngineServingState {
+                    instance_id: 42,
+                    revision: 1,
+                    ready: true,
+                    observation_epoch: 1,
+                    weight_version: Some("5".into()),
+                };
+                let (observed, states) = tokio::sync::watch::channel(Some(state.clone()));
+                let engine = Arc::new(ObservedEngine {
+                    states,
+                    shutdown: std::sync::atomic::AtomicBool::new(false),
+                });
+                worker.engine = EngineKind::Llm(engine.clone());
+                worker.config.controller_managed = true;
+                let base = format!(
+                    "http://{}",
+                    endpoint
+                        .drt()
+                        .system_status_server_info()
+                        .unwrap()
+                        .socket_addr
+                );
+                let shutdown = CancellationToken::new();
+                let serve = tokio::spawn({
+                    let endpoint = endpoint.clone();
+                    let shutdown = shutdown.clone();
+                    async move {
+                        worker
+                            .serve_with_orchestrator(&engine_config, endpoint, shutdown)
+                            .await
+                    }
+                });
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .unwrap();
+                let status = admission_reaches(&client, &base, false).await;
+                let identity =
+                    crate::admission::AdmissionIdentity::from_observation(&state).unwrap();
+                let response = client
+                    .post(format!("{base}/engine/admission/admit"))
+                    .json(&serde_json::json!({
+                        "session":"old-sidecar", "revision":1, "expected":identity,
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 409);
+                assert!(
+                    response
+                        .text()
+                        .await
+                        .unwrap()
+                        .contains("sidecar session mismatch")
+                );
+                let response = client
+                    .post(format!("{base}/engine/admission/admit"))
+                    .json(&serde_json::json!({
+                        "session":status["session"], "revision":0, "expected":identity,
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 400);
+                let response = client
+                    .post(format!("{base}/engine/admission/admit"))
+                    .json(&serde_json::json!({
+                        "session":status["session"], "revision":1, "expected":identity,
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 200);
+                admission_reaches(&client, &base, true).await;
+                observed.send_replace(Some(crate::EngineServingState {
+                    weight_version: Some("6".into()),
+                    ..state
+                }));
+                let revoked = admission_reaches(&client, &base, false).await;
+                assert_eq!(revoked["admitted"], false);
+                let response = client
+                    .post(format!("{base}/engine/control/resume_generation"))
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 200);
+                assert!(
+                    endpoint
+                        .drt()
+                        .discovery()
+                        .list(DiscoveryQuery::Endpoint {
+                            namespace: endpoint.id().namespace,
+                            component: endpoint.id().component,
+                            endpoint: endpoint.id().name,
+                        })
+                        .await
+                        .unwrap()
+                        .is_empty(),
+                    "resume must not bypass controller permission"
+                );
+                shutdown.cancel();
+                tokio::time::timeout(Duration::from_secs(5), serve)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert!(engine.shutdown.load(Ordering::Relaxed));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn managed_worker_rejects_engines_without_observations() {
+        let (endpoint, _, mut worker, engine_config) = payload_free_serving_worker().await;
+        worker.config.controller_managed = true;
+        let error = worker
+            .serve_with_orchestrator(&engine_config, endpoint, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("observation source"));
     }
 
     /// Assemble a worker whose engine supplies no health-check payload — the

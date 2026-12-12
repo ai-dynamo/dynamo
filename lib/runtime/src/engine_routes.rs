@@ -3,6 +3,7 @@
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
+use crate::error::http::{ClientErrorAction, find_canonical_error_in_chain, http_action_for_error};
 use axum::{
     Json,
     body::Bytes,
@@ -13,7 +14,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Legacy body-only callbacks preserve their JSON response and 200/500 status contract.
+/// Body-only callbacks return JSON; typed errors use the shared HTTP error policy.
 pub type EngineRouteCallback =
     Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>> + Send + Sync>;
 
@@ -138,6 +139,27 @@ fn invalid_json(error: serde_json::Error) -> Response {
         .into_response()
 }
 
+fn typed_error_response(error: &anyhow::Error) -> Option<Response> {
+    let error = find_canonical_error_in_chain(error.as_ref())?;
+    let ClientErrorAction::Respond {
+        status,
+        public_message,
+    } = http_action_for_error(error)
+    else {
+        return None;
+    };
+    Some(
+        (
+            status,
+            Json(json!({
+                "error": "Handler error",
+                "message": error.public_message().unwrap_or(public_message),
+            })),
+        )
+            .into_response(),
+    )
+}
+
 pub(crate) async fn dispatch(
     registry: &EngineRouteRegistry,
     path: String,
@@ -154,6 +176,9 @@ pub(crate) async fn dispatch(
             Ok(response) => (StatusCode::OK, response.to_string()).into_response(),
             Err(error) => {
                 tracing::error!(path, %error, "Engine route handler failed");
+                if let Some(response) = typed_error_response(&error) {
+                    return response;
+                }
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error":"Handler error", "message":error.to_string()}).to_string(),
@@ -198,7 +223,8 @@ pub(crate) async fn dispatch(
         },
         Err(error) => {
             tracing::error!(path, %error, "Engine HTTP handler failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            typed_error_response(&error)
+                .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
 }
@@ -423,5 +449,130 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn typed_handler_errors_preserve_status_and_public_reason() {
+        use crate::error::{DynamoError, ErrorClass};
+        for status_aware in [false, true] {
+            for (class, expected) in [
+                (ErrorClass::InvalidRequest, 400),
+                (ErrorClass::Conflict, 409),
+                (ErrorClass::Unavailable, 503),
+                (ErrorClass::DeadlineExceeded, 504),
+                (ErrorClass::Internal, 500),
+            ] {
+                let registry = EngineRouteRegistry::new();
+                let rejection = move || {
+                    anyhow::Error::new(
+                        DynamoError::builder()
+                            .class(class)
+                            .diagnostic("private verification diagnostic")
+                            .public_message("control command rejected")
+                            .build(),
+                    )
+                    .context("callback context")
+                };
+                if status_aware {
+                    registry
+                        .register_http(
+                            "control".into(),
+                            Arc::new(move |_| {
+                                let error = rejection();
+                                Box::pin(async move { Err(error) })
+                            }),
+                        )
+                        .unwrap();
+                } else {
+                    registry.register(
+                        "control/admit",
+                        Arc::new(move |_| {
+                            let error = rejection();
+                            Box::pin(async move { Err(error) })
+                        }),
+                    );
+                }
+                let response = router(registry)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/engine/control/admit")
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), expected);
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["message"], "control command rejected");
+                assert!(!body.to_string().contains("private"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_errors_without_public_details_use_the_shared_safe_message() {
+        use crate::error::{DynamoError, ErrorClass};
+        let registry = EngineRouteRegistry::new();
+        registry.register(
+            "control/admit",
+            Arc::new(|_| {
+                Box::pin(async {
+                    Err(DynamoError::builder()
+                        .class(ErrorClass::Conflict)
+                        .diagnostic("private sidecar identity")
+                        .build()
+                        .into())
+                })
+            }),
+        );
+        let response = dispatch(
+            &registry,
+            "control/admit".into(),
+            Method::POST,
+            Bytes::from("{}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["message"], "Request conflict");
+    }
+
+    #[tokio::test]
+    async fn untyped_errors_keep_each_callback_contract_and_are_not_classified_by_text() {
+        for status_aware in [false, true] {
+            let registry = EngineRouteRegistry::new();
+            if status_aware {
+                registry
+                    .register_http(
+                        "control".into(),
+                        Arc::new(|_| Box::pin(async { anyhow::bail!("sidecar session mismatch") })),
+                    )
+                    .unwrap();
+            } else {
+                registry.register(
+                    "control/admit",
+                    Arc::new(|_| Box::pin(async { anyhow::bail!("sidecar session mismatch") })),
+                );
+            }
+            let response = dispatch(
+                &registry,
+                "control/admit".into(),
+                Method::POST,
+                Bytes::from("{}"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            if status_aware {
+                assert!(body.is_empty());
+            } else {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "Handler error");
+                assert_eq!(body["message"], "sidecar session mismatch");
+            }
+        }
     }
 }
