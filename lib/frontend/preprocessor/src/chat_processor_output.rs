@@ -59,6 +59,8 @@ pub struct ParsedOutput {
     /// The ids to return as `nvext.completion_token_ids` with this step, when they are not
     /// `token_ids`: a processor that withholds text may release its ids with a later step.
     completion_token_ids: Option<Vec<TokenIdType>>,
+    /// The effective prompt ids to return instead of the prompt recorded when routing.
+    prompt_token_ids: Option<Vec<TokenIdType>>,
 }
 
 /// What a chat processor yields.
@@ -76,6 +78,7 @@ struct MessageParts {
     logprobs: Option<ChatChoiceLogprobs>,
     reasoning_tokens: Option<u32>,
     completion_token_ids: Option<Vec<TokenIdType>>,
+    prompt_token_ids: Option<Vec<TokenIdType>>,
     is_cancelled: bool,
 }
 
@@ -105,6 +108,7 @@ impl ParsedOutput {
             logprobs: self.logprobs,
             reasoning_tokens: self.reasoning_tokens,
             completion_token_ids: self.completion_token_ids,
+            prompt_token_ids: self.prompt_token_ids,
             is_cancelled,
         };
         (output, parts)
@@ -116,6 +120,7 @@ impl ParsedOutput {
 struct MessageWriter {
     tool_call_choices: HashSet<u32>,
     reasoning_tokens: HashMap<u32, u32>,
+    prompt_ids_sent: bool,
 }
 
 impl MessageWriter {
@@ -147,6 +152,21 @@ impl MessageWriter {
             }
             if let Some(reasoning_tokens) = parts.reasoning_tokens {
                 self.reasoning_tokens.insert(choice.index, reasoning_tokens);
+            }
+            // The generated field proves the client opted in. Only processors that
+            // supply an effective prompt override the normal tracker projection.
+            if let Some(fields) = chunk.nvext.as_mut().and_then(|nvext| nvext.as_object_mut())
+                && fields.contains_key("prompt_token_ids")
+            {
+                if self.prompt_ids_sent {
+                    fields.remove("prompt_token_ids");
+                } else if let Some(ids) = parts.prompt_token_ids {
+                    fields.insert("prompt_token_ids".to_string(), ids.into());
+                    self.prompt_ids_sent = true;
+                }
+                if fields.is_empty() {
+                    chunk.nvext = None;
+                }
             }
             if let Some(released) = parts.completion_token_ids {
                 release_completion_token_ids(&mut chunk.nvext, released);
@@ -512,6 +532,52 @@ mod tests {
         .unwrap();
         let counts = MultimodalCounts::from_messages(&request.inner.messages);
         assert_eq!((counts.image, counts.video, counts.audio), (2, 1, 1));
+    }
+
+    /// An effective prompt replaces the routed placeholder once, only on opt-in.
+    #[tokio::test]
+    async fn effective_prompt_ids_are_returned_once_when_requested() {
+        for prompt_ids in [vec![1, 99, 99, 2], vec![]] {
+            for requested in [true, false] {
+                let fields = if requested {
+                    vec!["prompt_token_ids"]
+                } else {
+                    vec![]
+                };
+                let chunks = respond(
+                    serde_json::json!({
+                        "stream": true,
+                        "n": 2,
+                        "nvext": {"extra_fields": fields},
+                    }),
+                    vec![
+                        step(serde_json::json!({
+                            "index": 0, "delta": {"content": "first"},
+                            "token_ids": [10], "finish_reason": "length",
+                            "prompt_token_ids": prompt_ids,
+                        })),
+                        step(serde_json::json!({
+                            "index": 1, "delta": {"content": "second"},
+                            "token_ids": [11], "finish_reason": "length",
+                        })),
+                    ],
+                )
+                .await;
+                let returned: Vec<_> = chunks
+                    .iter()
+                    .filter_map(|chunk| {
+                        chunk
+                            .get("nvext")
+                            .and_then(|nvext| nvext.get("prompt_token_ids"))
+                    })
+                    .collect();
+                if requested {
+                    assert_eq!(returned, vec![&serde_json::json!(prompt_ids)]);
+                } else {
+                    assert!(returned.is_empty());
+                }
+            }
+        }
     }
 
     fn finished_chunk() -> Annotated<ChatProcessorItem> {

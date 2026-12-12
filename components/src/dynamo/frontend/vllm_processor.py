@@ -1291,6 +1291,7 @@ class VllmProcessor:
         mm_routing_info: dict[str, Any] | None = None,
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
+        """Stream parsed vLLM output and requested token IDs for response assembly."""
         sp = vllm_preproc.sampling_params
         output_request_ids: dict[int, str]
         registered_request_ids: list[str]
@@ -1346,6 +1347,28 @@ class VllmProcessor:
         prompt_logprobs = PromptLogprobsAccumulator(request)
         pending_terminals: dict[int, dict[str, Any]] = {}
         locally_stopped_requests: set[str] = set()
+        include_completion_ids = nvext_extra_field_requested(
+            request, "completion_token_ids"
+        )
+        include_prompt_ids = nvext_extra_field_requested(request, "prompt_token_ids")
+        # Requested generated IDs wait here while parsing emits no chunk. Rust
+        # rejects completion_token_ids with n > 1, so one list is enough.
+        completion_ids: list[int] = []
+        prompt_ids_sent = False
+        effective_prompt_ids = (
+            vllm_preproc.prompt_token_ids if include_prompt_ids else ()
+        )
+
+        def attach_prompt_ids(step: dict[str, Any]) -> None:
+            """Return the effective prompt with the first terminal step emitted."""
+            nonlocal prompt_ids_sent
+            if (
+                include_prompt_ids
+                and step.get("finish_reason") is not None
+                and not prompt_ids_sent
+            ):
+                step["prompt_token_ids"] = list(effective_prompt_ids)
+                prompt_ids_sent = True
 
         try:
             _inject_routing_metadata(dynamo_preproc, dynamo_preproc, mm_routing_info)
@@ -1400,6 +1423,12 @@ class VllmProcessor:
                     break
 
                 prompt_logprobs.update(engine_response)
+                if include_prompt_ids:
+                    backend_prompt_ids = (engine_response.get("engine_data") or {}).get(
+                        "prompt_token_ids"
+                    )
+                    if backend_prompt_ids is not None:
+                        effective_prompt_ids = backend_prompt_ids
                 engine_report = {
                     key: engine_response[key]
                     for key in ("completion_usage", "engine_data")
@@ -1444,6 +1473,7 @@ class VllmProcessor:
                         if pending_idx == output_idx:
                             terminal.update(engine_report)
                             engine_report = {}
+                        attach_prompt_ids(terminal)
                         yield terminal
 
                 if output_request_id in locally_stopped_requests:
@@ -1525,6 +1555,10 @@ class VllmProcessor:
                             postprocess_error = True
                             break
                         choice = post.process_output(output)
+                        if include_completion_ids:
+                            # vLLM's OutputProcessor already drops IDs after a
+                            # local stop and keeps hidden EOS; no trimming here.
+                            completion_ids.extend(output.token_ids or [])
                         if output.index == output_idx:
                             if choice_top_logprobs is not None:
                                 _apply_choice_logprobs(
@@ -1570,6 +1604,9 @@ class VllmProcessor:
                     accounting = {"token_ids": token_ids, **engine_report}
 
                 for step_idx, step in steps.items():
+                    if include_completion_ids:
+                        step["completion_token_ids"] = completion_ids
+                        completion_ids = []
                     if (
                         output_request_ids.get(step_idx) in locally_stopped_requests
                         and prompt_logprobs.needs_payload
@@ -1581,14 +1618,18 @@ class VllmProcessor:
                     if step_idx == output_idx and accounting is not None:
                         step.update(accounting)
                         accounting = None
+                    attach_prompt_ids(step)
                     yield step
                 if accounting is not None:
+                    if include_completion_ids:
+                        accounting["completion_token_ids"] = []
                     yield {"_dynamo_parsed": True, "index": output_idx, **accounting}
 
                 if locally_finished and not pending_terminals:
                     break
             else:
                 for terminal in pending_terminals.values():
+                    attach_prompt_ids(terminal)
                     yield terminal
             _nvtx.end_range(rng_stream)
         except VLLMClientError:
