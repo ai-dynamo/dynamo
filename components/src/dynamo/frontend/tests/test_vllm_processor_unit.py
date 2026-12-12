@@ -1954,6 +1954,90 @@ async def test_generator_forwards_chat_logprobs_count(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("media_io_kwargs", [{"video": {"num_frames": 4}}, None])
+async def test_generator_forwards_media_io_kwargs_with_raw_media(
+    vllm_processor_module,
+    monkeypatch,
+    media_io_kwargs,
+):
+    """The worker that decodes forwarded URLs gets the request's media options."""
+
+    class RequestForSampling(SimpleNamespace):
+        model_fields = frozenset()
+
+    monkeypatch.setattr(
+        vllm_processor_module,
+        "preprocess_chat_request",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                request_for_sampling=RequestForSampling(
+                    max_completion_tokens=None,
+                    max_tokens=1,
+                    logprobs=None,
+                    top_logprobs=None,
+                    top_k=None,
+                    min_p=None,
+                    cache_salt=None,
+                    mm_processor_kwargs=None,
+                    media_io_kwargs=media_io_kwargs,
+                ),
+                tool_parser=None,
+                chat_template_kwargs={},
+                engine_prompt={"prompt": "Hello"},
+                prompt_token_ids=[1],
+                guided_decoding=None,
+                uses_dynamo_json_tool_call_fallback=False,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        vllm_processor_module.InputProcessor,
+        "assign_request_id",
+        lambda request: None,
+    )
+    input_processor = SimpleNamespace(
+        generation_config_fields={},
+        renderer=SimpleNamespace(process_for_engine_async=AsyncMock(return_value={})),
+        process_inputs=lambda request_id, engine_inputs, sampling_params, tasks: (
+            SimpleNamespace(sampling_params=sampling_params, mm_features=None)
+        ),
+        model_config=None,
+    )
+    processor = vllm_processor_module.VllmProcessor(
+        tokenizer=SimpleNamespace(eos_token_id=2, all_special_tokens=[]),
+        input_processor=input_processor,
+        output_processor=object(),
+        tool_parser_class=None,
+        reasoning_parser_class=None,
+        routed_engine=object(),
+    )
+    monkeypatch.setattr(
+        processor,
+        "_prepare_mm_routing",
+        AsyncMock(return_value=(None, [], False)),
+    )
+    captured = {}
+
+    async def capture_generate_and_stream(*args, **kwargs):
+        captured["dynamo_preproc"] = args[2]
+        yield {"captured": True}
+
+    monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
+    video = {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
+
+    results = [
+        item
+        async for item in processor._generator_inner(
+            {"model": "test", "messages": [{"role": "user", "content": [video]}]}
+        )
+    ]
+
+    assert results == [{"captured": True}]
+    assert "multi_modal_data" in captured["dynamo_preproc"]
+    assert captured["dynamo_preproc"].get("media_io_kwargs") == media_io_kwargs
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("context_id", ["ctx-123", None])
 async def test_include_reasoning_false_keeps_response_parser_active(
     vllm_processor_module,
