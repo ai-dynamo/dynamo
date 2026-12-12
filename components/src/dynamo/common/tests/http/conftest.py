@@ -34,6 +34,11 @@ _PROXY_VARS = (
 
 
 @pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_ambient_proxy(monkeypatch):
     for name in _PROXY_VARS:
         monkeypatch.delenv(name, raising=False)

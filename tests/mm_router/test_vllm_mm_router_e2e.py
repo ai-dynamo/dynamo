@@ -76,6 +76,9 @@ def _make_process_env(log_level: str = "debug", **extra) -> dict[str, str]:
     env["DYN_NAMESPACE"] = NAMESPACE
     env["DYN_REQUEST_PLANE"] = "tcp"
     env["DYN_MM_ALLOW_INTERNAL"] = "1"
+    env["DYN_MM_ALLOW_REMOTE_URLS"] = "1"
+    env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    env["no_proxy"] = "localhost,127.0.0.1,::1"
     env.update(extra)
     return env
 

@@ -2093,6 +2093,14 @@ static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .expect("dim-fetch http client construction failed")
     });
 
+/// Most `image_url` parts one request may carry on the URL-passthrough
+/// dim-fetch path. Larger requests are rejected before any fetch starts.
+#[cfg(feature = "mm-routing")]
+const MAX_URL_PASSTHROUGH_DIM_FETCH_IMAGES: usize = 256;
+
+#[cfg(feature = "mm-routing")]
+const MAX_CONCURRENT_DIM_FETCHES_PER_REQUEST: usize = 16;
+
 pub const PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY: &str = "dynamo.llm.preserve_omitted_max_tokens";
 pub const REQUEST_PARSING_OPTIONS_CONTEXT_KEY: &str = "dynamo.llm.request_parsing_options";
 
@@ -5117,12 +5125,33 @@ impl OpenAIPreprocessor {
         // `media_decoder: null` and decode images on the worker.
         #[cfg(feature = "mm-routing")]
         if !has_user_uuid && !url_passthrough_images.is_empty() {
-            let dim_results =
-                futures::future::join_all(url_passthrough_images.iter().map(|(mm_hash, url)| {
-                    Self::fetch_image_dims(*mm_hash, url, self.routing_image_dimension_policy)
-                }))
+            let count = url_passthrough_images.len();
+            if count > MAX_URL_PASSTHROUGH_DIM_FETCH_IMAGES {
+                let message = format!(
+                    "request has {count} image URLs; at most \
+                     {MAX_URL_PASSTHROUGH_DIM_FETCH_IMAGES} are allowed"
+                );
+                return Err(dynamo_frontend_protocols::worker::invalid_argument_error(
+                    message,
+                ));
+            }
+            let dim_fetches: Vec<_> = url_passthrough_images
+                .iter()
+                .enumerate()
+                .map(|(index, (mm_hash, url))| {
+                    let fetch =
+                        Self::fetch_image_dims(*mm_hash, url, self.routing_image_dimension_policy);
+                    async move { (index, fetch.await) }
+                })
+                .collect();
+            let mut dim_results: Vec<_> = futures::stream::iter(dim_fetches)
+                .buffer_unordered(MAX_CONCURRENT_DIM_FETCHES_PER_REQUEST)
+                .collect()
                 .await;
-            for ((mm_hash, url), dim_res) in url_passthrough_images.into_iter().zip(dim_results) {
+            dim_results.sort_unstable_by_key(|(index, _)| *index);
+            for ((mm_hash, url), (_, dim_res)) in
+                url_passthrough_images.into_iter().zip(dim_results)
+            {
                 match dim_res {
                     Ok((w, h)) => {
                         // `image_tokens` is `None` for request-budgeted counters and after a failed count.
@@ -9342,7 +9371,7 @@ impl
             .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
             .ok()
             .flatten();
-        let payload_handle =
+        let mut payload_handle =
             dynamo_telemetry::request_trace::payload::create_handle_with_model_override(
                 &request,
                 &request_id,
@@ -9425,53 +9454,64 @@ impl
                 Ok(())
             }
         };
-        let mut older_turns = None;
-        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
-            check_cancelled()?;
-            let result = self
-                .preprocess_request_with_options(
-                    &request,
-                    tracker.as_deref(),
-                    &mut preprocess_options,
-                    scope.lora_name(),
-                    Some(&tool_result_indices),
-                    runtime_lora.as_deref(),
-                )
-                .instrument(preprocessing.clone())
-                .await;
-            check_cancelled()?;
-            let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
-            let result = result.and_then(|render| {
-                if let Some(budget) = output_reservation.as_ref()
-                    && let Err(error) =
-                        Self::validate_preprocessed_token_budget(&render.0, Some(budget))
-                    && older_turns.get_or_insert_with(cutoffs).is_some()
-                {
-                    return Err(error);
-                }
-                Ok(render)
-            });
-            match result {
-                Err(error)
-                    if can_retry
-                        && error.chain().any(|source| {
-                            source.downcast_ref::<DynamoError>().is_some_and(|error| {
-                                matches!(
-                                    error.public_details(),
-                                    Some(PublicDetails::ContextLength { .. })
-                                )
-                            })
-                        }) =>
-                {
-                    let remaining = older_turns.get_or_insert_with(cutoffs);
-                    let Some(range) = remaining.as_mut().and_then(Iterator::next) else {
+        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = async {
+            let mut older_turns = None;
+            loop {
+                check_cancelled()?;
+                let result = self
+                    .preprocess_request_with_options(
+                        &request,
+                        tracker.as_deref(),
+                        &mut preprocess_options,
+                        scope.lora_name(),
+                        Some(&tool_result_indices),
+                        runtime_lora.as_deref(),
+                    )
+                    .instrument(preprocessing.clone())
+                    .await;
+                check_cancelled()?;
+                let cutoffs =
+                    || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
+                let result = result.and_then(|render| {
+                    if let Some(budget) = output_reservation.as_ref()
+                        && let Err(error) =
+                            Self::validate_preprocessed_token_budget(&render.0, Some(budget))
+                        && older_turns.get_or_insert_with(cutoffs).is_some()
+                    {
                         return Err(error);
-                    };
-                    request.inner.messages.drain(range);
+                    }
+                    Ok(render)
+                });
+                match result {
+                    Err(error)
+                        if can_retry
+                            && error.chain().any(|source| {
+                                source.downcast_ref::<DynamoError>().is_some_and(|error| {
+                                    matches!(
+                                        error.public_details(),
+                                        Some(PublicDetails::ContextLength { .. })
+                                    )
+                                })
+                            }) =>
+                    {
+                        let remaining = older_turns.get_or_insert_with(cutoffs);
+                        let Some(range) = remaining.as_mut().and_then(Iterator::next) else {
+                            return Err(error);
+                        };
+                        request.inner.messages.drain(range);
+                    }
+                    result => break result,
                 }
-                result => break result?,
             }
-        };
+        }
+        .await
+        .inspect_err(|_| {
+            if let Some(payload) = payload_handle.take() {
+                tokio::spawn(async move {
+                    payload.emit(None, Some("preprocessing_rejected".to_string()));
+                });
+            }
+        })?;
         Self::capture_prompt_token_ids(&request, tracker.as_deref(), &common_request.token_ids);
         drop(preprocess_options);
         drop(preprocess_stage);
