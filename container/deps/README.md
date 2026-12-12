@@ -14,6 +14,7 @@ so each image only installs what it needs.
 | `requirements.benchmark.txt` | Benchmark and profiling tools |
 | `requirements.test.txt` | Test-only deps |
 | `requirements.dev.txt` | Dev-only tools |
+| `os-upgrade-packages.txt` | Ubuntu packages every runtime image refreshes with `apt-get install --only-upgrade` (not Python) |
 
 ## Version Pinning Strategy
 
