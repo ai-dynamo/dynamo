@@ -647,10 +647,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             sampling_opts = request.get("sampling_options", {})
             stop_conditions = request.get("stop_conditions", {})
 
-            _hidden = stop_conditions.get("stop_token_ids_hidden") or []
             _plain = stop_conditions.get("stop_token_ids") or []
-            _merged = list(set(_hidden).union(_plain))
-            stop_token_ids = _merged if _merged else None
+            _hidden = stop_conditions.get("stop_token_ids_hidden") or []
+            _visible = stop_conditions.get("stop_token_ids_visible") or []
+            # SGLang retains the matched stop token in output_ids, so visible
+            # stops such as Harmony's <|call|> still reach the frontend parser.
+            stop_token_ids = list(dict.fromkeys([*_plain, *_hidden, *_visible])) or None
             # A tokenizer-free SGLang rejects positive min_new_tokens. Let
             # Dynamo's decoder enforce the floor and keep the engine running so
             # it cannot stop before Dynamo reaches it.

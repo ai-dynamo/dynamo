@@ -21,6 +21,7 @@ class StopConditions(BaseModel):
     stop: Optional[List[str]] = None
     stop_token_ids: Optional[List[TokenIdType]] = None
     stop_token_ids_hidden: Optional[List[TokenIdType]] = None
+    stop_token_ids_visible: Optional[List[TokenIdType]] = None
     min_tokens: Optional[int] = None
     ignore_eos: Optional[bool] = None
     max_thinking_tokens: Annotated[
