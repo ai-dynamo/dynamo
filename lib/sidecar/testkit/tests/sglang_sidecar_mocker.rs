@@ -180,7 +180,12 @@ async fn sidecar_streams_incremental_mocker_tokens_logprobs_and_usage() {
     assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
     let usage = terminal.completion_usage.as_ref().unwrap();
     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (4, 3));
-    assert!(terminal.engine_data.as_ref().unwrap()["prompt_logprobs"].is_array());
+    assert!(outputs[0].engine_data.as_ref().unwrap()["prompt_logprobs"].is_array());
+    assert!(
+        outputs[1..]
+            .iter()
+            .all(|output| output.engine_data.is_none())
+    );
 
     // A repeated public ID is a new dispatch with an rid of its own, so the
     // Mocker's tokens, seeded by the rid, may differ.

@@ -779,7 +779,9 @@ impl ResponseConverter {
             self.prompt_tokens = meta.prompt_tokens;
         }
         // Rust incremental streams send input logprobs once, on the first
-        // frame, and empty lists afterwards. Keep them for the terminal.
+        // frame, and empty lists afterwards. Capture them here so even a
+        // token-less skipped frame preserves them for the first emitted delta
+        // (or the terminal if no prior delta was emitted).
         self.prompt_logprobs.capture(&mut meta);
         let is_terminal = meta.finish_reason.is_some();
 
@@ -806,18 +808,21 @@ impl ResponseConverter {
             terminal.token_ids = token_ids;
             terminal.log_probs = log_probs;
             terminal.top_logprobs = top_logprobs;
-            terminal.engine_data = self.prompt_logprobs.to_value()?.map(|prompt_logprobs| {
-                Box::new(serde_json::json!({"prompt_logprobs": prompt_logprobs}))
-            });
+            terminal.engine_data = self.prompt_logprobs.take_engine_data()?;
             return Ok(FrameOutput::Terminal(terminal));
         }
         if token_ids.is_empty() {
             return Ok(FrameOutput::Skip);
         }
+        // Send prompt logprobs with the first emitted delta, not only the
+        // terminal: once the frontend matches a stop string it cancels the
+        // stream, and SGLang's terminal frame never arrives.
+        let engine_data = self.prompt_logprobs.take_engine_data()?;
         Ok(FrameOutput::Delta(LLMEngineOutput {
             token_ids,
             log_probs,
             top_logprobs,
+            engine_data,
             ..Default::default()
         }))
     }
@@ -980,14 +985,20 @@ fn matched_stop_reason(
 
 /// The first non-empty prompt logprobs of a stream. Decode nodes in PD and
 /// frames after the first report empty lists, which must not replace them.
+/// Emitted once on the first emitted delta (or on the terminal if no prior
+/// delta carried them).
 #[derive(Default)]
 struct PromptLogprobs {
     selected: Vec<pb::LogprobEntry>,
     top: Vec<pb::NullableTopLogprobs>,
+    emitted: bool,
 }
 
 impl PromptLogprobs {
     fn capture(&mut self, meta: &mut pb::GenerateMetaInfo) {
+        if self.emitted {
+            return;
+        }
         if self.selected.is_empty()
             && let Some(selected) = meta.input_token_logprobs.as_mut()
         {
@@ -998,8 +1009,19 @@ impl PromptLogprobs {
         }
     }
 
-    fn to_value(&self) -> Result<Option<Value>, DynamoError> {
-        prompt_logprobs_value(&self.selected, &self.top)
+    fn take_engine_data(&mut self) -> Result<Option<Box<Value>>, DynamoError> {
+        if self.emitted {
+            return Ok(None);
+        }
+        let Some(prompt_logprobs) = prompt_logprobs_value(&self.selected, &self.top)? else {
+            return Ok(None);
+        };
+        self.selected = Vec::new();
+        self.top = Vec::new();
+        self.emitted = true;
+        Ok(Some(Box::new(serde_json::json!({
+            "prompt_logprobs": prompt_logprobs
+        }))))
     }
 }
 

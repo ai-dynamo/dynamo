@@ -568,14 +568,14 @@ impl WireFixture for Fixture {
                 }
             }
         }
+        // SGLang's incremental stream reports prompt logprobs on its first
+        // frame; the first emitted output carries them, before any frontend stop string.
         assert!(
-            outputs[..outputs.len() - 1]
+            outputs[1..]
                 .iter()
                 .all(|output| output.engine_data.is_none())
         );
-        // SGLang's incremental stream reports prompt logprobs on its first
-        // frame; the sidecar attaches them to the terminal output only.
-        let prompts = &outputs.last().unwrap().engine_data.as_ref().unwrap()["prompt_logprobs"];
+        let prompts = &outputs[0].engine_data.as_ref().unwrap()["prompt_logprobs"];
         let first = native_frames.first().unwrap().meta_info.as_ref().unwrap();
         let selected = &first.input_token_logprobs.as_ref().unwrap().entries;
         let alternatives = &first.input_top_logprobs;
