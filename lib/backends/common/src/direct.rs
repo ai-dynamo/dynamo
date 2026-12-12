@@ -135,6 +135,9 @@ impl DirectEngineOptions {
 #[derive(Default)]
 pub struct DirectDispatch {
     adapters: parking_lot::RwLock<HashMap<u64, Arc<EngineAdapter>>>,
+    /// The URL of the listed engine that serves each engine server address
+    /// ([`crate::LLMEngine::served_addresses`]), while it is started.
+    claims: parking_lot::Mutex<HashMap<String, String>>,
     /// Action engines, which serve their sessions without an adapter.
     actions: parking_lot::RwLock<HashMap<u64, Arc<dyn ActionEngine>>>,
     /// One supervisor per engine. Nothing waits for them on shutdown: an
@@ -288,7 +291,8 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
 /// twice, or a runtime that already has a direct dispatch, which a second call
 /// on one runtime finds. An engine the factory builds but whose configuration
 /// this frontend rejects (an `InvalidArgument` error, such as KV events it
-/// cannot subscribe to) is logged as an error and not probed again.
+/// cannot subscribe to, or an engine server another listed engine already
+/// serves) is logged as an error and not probed again.
 ///
 /// Each engine's worker configuration, and with it its role, comes from the
 /// factory on every probe.
@@ -424,15 +428,25 @@ impl DirectEngineHost {
     ) -> Result<HostedEngine, ProbeError> {
         validate_direct_engine(&engine, config).map_err(ProbeError::NotRegistered)?;
         let records = match engine.start(self.instance_id).await {
-            Ok(engine_config) => self
-                .discovery_records(&engine, config, &engine_config)
-                .await
-                .map_err(ProbeError::NotRegistered),
+            Ok(engine_config) => {
+                let claim = match &engine {
+                    EngineKind::Llm(llm) => self.claim(llm.served_addresses()),
+                    EngineKind::Action(_) | EngineKind::Raw(_) => Ok(()),
+                };
+                match claim {
+                    Ok(()) => self
+                        .discovery_records(&engine, config, &engine_config)
+                        .await
+                        .map_err(ProbeError::NotRegistered),
+                    Err(overlap) => Err(ProbeError::NotRegistered(overlap)),
+                }
+            }
             Err(start_error) => Err(ProbeError::NotServing(start_error)),
         };
         let (endpoint, model) = match records {
             Ok(records) => records,
             Err(probe_error) => {
+                self.release();
                 self.cleanup(&engine).await;
                 return Err(probe_error);
             }
@@ -505,8 +519,43 @@ impl DirectEngineHost {
             }
             EngineKind::Raw(_) => {}
         }
+        self.release();
         hosted.engine_cleanup.cancel();
         self.cleanup(&hosted.engine).await;
+    }
+
+    /// Claim the engine server addresses a started engine reports, unless
+    /// another listed engine already serves one of them: two URLs of one
+    /// engine would register it twice, with separate load accounting.
+    fn claim(&self, addresses: Vec<String>) -> Result<(), DynamoError> {
+        let mut claims = self.dispatch.claims.lock();
+        let overlap = addresses.iter().find_map(|address| {
+            claims
+                .get(address)
+                .filter(|owner| **owner != self.spec.url)
+                .map(|owner| (address, owner))
+        });
+        if let Some((address, owner)) = overlap {
+            return Err(error(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                format!(
+                    "engine {} serves the same engine as engine {owner} (both serve {address}); \
+                     list one --engine-url per engine node",
+                    self.spec.url
+                ),
+            ));
+        }
+        for address in addresses {
+            claims.insert(address, self.spec.url.clone());
+        }
+        Ok(())
+    }
+
+    fn release(&self) {
+        self.dispatch
+            .claims
+            .lock()
+            .retain(|_, owner| *owner != self.spec.url);
     }
 
     async fn cleanup(&self, engine: &EngineKind) {
@@ -985,6 +1034,7 @@ mod tests {
         refuses: AtomicBool,
         /// Never open a response stream.
         stalls: AtomicBool,
+        served_addresses: Vec<String>,
     }
 
     /// One incarnation of a listed engine: answers every request with one token.
@@ -1069,6 +1119,10 @@ mod tests {
                     idempotent_stores: false,
                 })
                 .collect())
+        }
+
+        fn served_addresses(&self) -> Vec<String> {
+            self.state.served_addresses.clone()
         }
 
         async fn engine_lost(&self) -> DynamoError {
@@ -1174,6 +1228,54 @@ mod tests {
             .expect("a rejected engine must not be probed again");
         assert_eq!(state.starts.load(Ordering::SeqCst), 1);
         assert_eq!(state.cleanups.load(Ordering::SeqCst), 1);
+        drt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_second_url_of_an_engine_already_served_is_rejected() {
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        // `A` and `B` are two listeners of one engine node: each reports both.
+        const B: &str = "http://127.0.0.1:30002";
+        let state = Arc::new(EngineState {
+            up: AtomicBool::new(true),
+            served_addresses: vec![A.to_string(), B.to_string()],
+            ..EngineState::default()
+        });
+        let config = WorkerConfig::default();
+        let endpoint = DiscoveryQuery::Endpoint {
+            namespace: config.namespace.clone(),
+            component: config.component.clone(),
+            endpoint: config.endpoint.clone(),
+        };
+        let specs = [A, B].map(|url| DirectEngineSpec {
+            url: url.to_string(),
+        });
+        serve_direct_engines(&drt, specs.to_vec(), fake_factory(&state, config))
+            .await
+            .unwrap();
+        // The engine that starts second is released, not registered.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.cleanups.load(Ordering::SeqCst) == 0
+                || drt
+                    .discovery()
+                    .list(endpoint.clone())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("one URL must serve and the other must be rejected");
+        assert_eq!(state.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(state.cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(drt.discovery().list(endpoint).await.unwrap().len(), 1);
         drt.shutdown();
     }
 

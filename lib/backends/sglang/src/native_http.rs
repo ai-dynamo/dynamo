@@ -297,7 +297,7 @@ impl NativeHttp {
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => {
                     return Err(client::connection_timeout(format!(
-                        "SGLang HTTP readiness probe at {endpoint} exceeded the startup deadline"
+                        "SGLang HTTP readiness probe at {endpoint} exceeded the readiness deadline"
                     )));
                 }
             };

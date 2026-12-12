@@ -328,6 +328,14 @@ pub trait LLMEngine: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// The addresses of the engine servers a started engine sends requests
+    /// to. A direct-mode frontend serves each address through one listed
+    /// engine only, and rejects another listed engine that reports one of
+    /// them. Empty by default (no such check).
+    fn served_addresses(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Wire up Prometheus surfaces. Called once by `Worker` after
     /// [`start`](LLMEngine::start) succeeds. Default returns an empty
     /// [`MetricsBindings`] (no per-rank gauges, no foreign callbacks).
