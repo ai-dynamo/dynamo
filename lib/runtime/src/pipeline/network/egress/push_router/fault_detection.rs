@@ -220,11 +220,12 @@ where
     /// `is_inhibited` errors trigger `report_instance_down`; the timeout
     /// (driven by `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`) yields a synthetic
     /// `ResponseTimeout` and quarantines the worker.
-    pub(super) fn wrap_with_fault_detection(
+    pub(super) fn wrap_with_fault_detection_with_policy(
         &self,
         stream: anyhow::Result<ManyOut<U>>,
         instance_id: u64,
         route_span: tracing::Span,
+        defer_pre_first_output_quarantine: bool,
     ) -> anyhow::Result<ManyOut<U>> {
         let stream = match stream {
             Ok(stream) => stream,
@@ -239,6 +240,7 @@ where
         }
 
         let engine_ctx = stream.context();
+        let timeout_ctx = engine_ctx.clone();
         let client = self.client.clone();
         let client_for_timeout = self.client.clone();
         let stream = stream.map(move |res| {
@@ -256,40 +258,56 @@ where
             res
         });
 
-        let stream: Pin<Box<dyn Stream<Item = U> + Send>> =
-            if let Some(timeout) = self.response_timeout {
-                Box::pin(async_stream::stream! {
-                    let mut inner = Box::pin(stream);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            item = inner.next() => {
-                                match item {
-                                    Some(item) => yield item,
-                                    None => break,
+        let stream: Pin<Box<dyn Stream<Item = U> + Send>> = if let Some(timeout) =
+            self.response_timeout
+        {
+            Box::pin(async_stream::stream! {
+                let mut inner = Box::pin(stream);
+                let mut received_item = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        item = inner.next() => {
+                            match item {
+                                Some(item) => {
+                                    if item.err().is_none() {
+                                        received_item = true;
+                                    }
+                                    yield item;
                                 }
+                                None => break,
                             }
-                            () = tokio::time::sleep(timeout) => {
+                        }
+                        () = tokio::time::sleep(timeout) => {
+                            if defer_pre_first_output_quarantine && !received_item {
+                                tracing::warn!(
+                                    instance_id,
+                                    timeout_secs = timeout.as_secs(),
+                                    "backend response inactivity timeout before first output — deferring worker quarantine"
+                                );
+                                timeout_ctx.mark_deferred_pre_first_output_timeout();
+                            } else {
                                 tracing::warn!(
                                     instance_id,
                                     timeout_secs = timeout.as_secs(),
                                     "backend response inactivity timeout — quarantining worker"
                                 );
                                 client_for_timeout.report_instance_down(instance_id);
-                                yield U::from_err(
-                                    DynamoError::builder()
-                                        .error_type(ErrorType::ResponseTimeout)
-                                        .message("backend response inactivity timeout")
-                                        .build()
-                                );
-                                break;
                             }
+                            yield U::from_err(
+                                DynamoError::builder()
+                                    .error_type(ErrorType::ResponseTimeout)
+                                    .message("backend response inactivity timeout")
+                                    .build()
+                            );
+                            break;
                         }
                     }
-                })
-            } else {
-                Box::pin(stream)
-            };
+                }
+            })
+        } else {
+            Box::pin(stream)
+        };
 
         Ok(wrap_route_span(
             ResponseStream::new(stream, engine_ctx),
@@ -486,10 +504,11 @@ mod tests {
 
         let refuse = |router: &PushRouter<u64, TestResponse>, dp_rank: Option<u32>| {
             let error = router
-                .wrap_with_fault_detection(
+                .wrap_with_fault_detection_with_policy(
                     Err(admission_refusal(dp_rank).into()),
                     instance_id,
                     tracing::Span::none(),
+                    false,
                 )
                 .expect_err("the refusal propagates");
             assert!(
@@ -530,10 +549,11 @@ mod tests {
             .error_type(ErrorType::CannotConnect)
             .message("connection refused")
             .build();
-        let _ = router.wrap_with_fault_detection(
+        let _ = router.wrap_with_fault_detection_with_policy(
             Err(connection_failure.into()),
             instance_id,
             tracing::Span::none(),
+            false,
         );
         assert!(
             !client.instance_ids_avail().contains(&instance_id),
@@ -583,10 +603,11 @@ mod tests {
                     )
                     .build();
                 let returned = router
-                    .wrap_with_fault_detection(
+                    .wrap_with_fault_detection_with_policy(
                         Err(error.into()),
                         instance_id,
                         tracing::Span::none(),
+                        false,
                     )
                     .unwrap_err();
                 assert!(returned.to_string().contains(SECRET));
@@ -597,10 +618,11 @@ mod tests {
                 .message(SECRET)
                 .build();
             let returned = router
-                .wrap_with_fault_detection(
+                .wrap_with_fault_detection_with_policy(
                     Err(fault.clone().into()),
                     instance_id,
                     tracing::Span::none(),
+                    false,
                 )
                 .unwrap_err();
             assert!(returned.to_string().contains(SECRET));
@@ -610,7 +632,12 @@ mod tests {
                 Context::new(()).context(),
             );
             let mut stream = router
-                .wrap_with_fault_detection(Ok(input), instance_id, tracing::Span::none())
+                .wrap_with_fault_detection_with_policy(
+                    Ok(input),
+                    instance_id,
+                    tracing::Span::none(),
+                    false,
+                )
                 .unwrap();
             let returned = stream.next().await.unwrap().err().unwrap();
             assert_eq!(returned.message(), SECRET);

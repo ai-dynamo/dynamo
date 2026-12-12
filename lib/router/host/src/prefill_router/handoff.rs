@@ -3,16 +3,226 @@
 
 //! Keep consuming prefill while decode runs, and return failures to the caller.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use dynamo_runtime::{
+    component::Client,
     error::{DynamoError, ErrorClass},
     pipeline::{AsyncEngineContext, AsyncEngineContextProvider, ManyOut, ResponseStream},
     protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
 use futures::{StreamExt, stream};
+use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
+
+pub(crate) const PREFILL_HANDOFF_CONTEXT_KEY: &str = "prefill_handoff_context";
+const HANDOFF_BLAME_THRESHOLD: usize = 2;
+const MAX_TRACKED_HANDOFF_WORKERS: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandoffBlameOutcome {
+    /// Fewer than [`HANDOFF_BLAME_THRESHOLD`] decode partners timed out for this
+    /// prefill worker, or the prefill worker was quarantined (by corroboration
+    /// across multiple decode partners or singleton decode-pool fallback).
+    SuspectPrefill { prefill_quarantined: bool },
+    /// The decode worker was quarantined (after timing out across
+    /// [`HANDOFF_BLAME_THRESHOLD`] distinct prefill workers or via singleton
+    /// prefill-pool fallback).
+    QuarantinedDecode,
+}
+
+#[derive(Default)]
+pub(crate) struct HandoffBlameTracker {
+    inner: Mutex<HandoffBlameState>,
+}
+
+#[derive(Default)]
+struct HandoffBlameState {
+    prefill_to_decodes: HashMap<u64, HashSet<u64>>,
+    decode_to_prefills: HashMap<u64, HashSet<u64>>,
+}
+
+impl HandoffBlameTracker {
+    pub(crate) fn record_success(&self, prefill_worker_id: u64, decode_worker_id: u64) {
+        let mut state = self.inner.lock();
+        Self::remove_partner(
+            &mut state.prefill_to_decodes,
+            prefill_worker_id,
+            decode_worker_id,
+        );
+        Self::remove_partner(
+            &mut state.decode_to_prefills,
+            decode_worker_id,
+            prefill_worker_id,
+        );
+    }
+
+    pub(crate) fn record_timeout(
+        &self,
+        prefill_worker_id: u64,
+        decode_worker_id: u64,
+        prefill_client: &Client,
+        decode_client: &Client,
+    ) -> HandoffBlameOutcome {
+        enum Blame {
+            None,
+            Prefill { corroborated: bool },
+            Decode { corroborated: bool },
+        }
+
+        // Read pool sizes before taking `self.inner` so singleton pools never
+        // wait indefinitely for a second distinct partner to confirm a fault.
+        let prefill_pool_len = prefill_client.instance_ids_avail().len();
+        let decode_pool_len = decode_client.instance_ids_avail().len();
+
+        let blame = {
+            let mut guard = self.inner.lock();
+            let state = &mut *guard;
+            if state.prefill_to_decodes.len() >= MAX_TRACKED_HANDOFF_WORKERS
+                || state.decode_to_prefills.len() >= MAX_TRACKED_HANDOFF_WORKERS
+            {
+                state.prefill_to_decodes.clear();
+                state.decode_to_prefills.clear();
+            }
+            state
+                .prefill_to_decodes
+                .entry(prefill_worker_id)
+                .or_default()
+                .insert(decode_worker_id);
+            state
+                .decode_to_prefills
+                .entry(decode_worker_id)
+                .or_default()
+                .insert(prefill_worker_id);
+
+            let prefill_hits = state
+                .prefill_to_decodes
+                .get(&prefill_worker_id)
+                .map_or(0, HashSet::len);
+            let decode_hits = state
+                .decode_to_prefills
+                .get(&decode_worker_id)
+                .map_or(0, HashSet::len);
+
+            if prefill_hits >= HANDOFF_BLAME_THRESHOLD {
+                Self::clear_blamed_worker(
+                    &mut state.prefill_to_decodes,
+                    &mut state.decode_to_prefills,
+                    prefill_worker_id,
+                );
+                Blame::Prefill { corroborated: true }
+            } else if decode_hits >= HANDOFF_BLAME_THRESHOLD {
+                Self::clear_blamed_worker(
+                    &mut state.decode_to_prefills,
+                    &mut state.prefill_to_decodes,
+                    decode_worker_id,
+                );
+                Blame::Decode { corroborated: true }
+            } else if prefill_pool_len < HANDOFF_BLAME_THRESHOLD {
+                Self::clear_blamed_worker(
+                    &mut state.decode_to_prefills,
+                    &mut state.prefill_to_decodes,
+                    decode_worker_id,
+                );
+                Blame::Decode {
+                    corroborated: false,
+                }
+            } else if decode_pool_len < HANDOFF_BLAME_THRESHOLD {
+                Self::clear_blamed_worker(
+                    &mut state.prefill_to_decodes,
+                    &mut state.decode_to_prefills,
+                    prefill_worker_id,
+                );
+                Blame::Prefill {
+                    corroborated: false,
+                }
+            } else {
+                Blame::None
+            }
+        };
+
+        match blame {
+            Blame::Prefill { corroborated } => {
+                if corroborated {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "prefill worker timed out KV handoffs across multiple decode workers — quarantining prefill worker"
+                    );
+                } else {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        decode_pool_len,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "prefill worker timed out KV handoff with singleton decode pool — falling back to per-worker prefill quarantine"
+                    );
+                }
+                prefill_client.report_instance_down(prefill_worker_id);
+                HandoffBlameOutcome::SuspectPrefill {
+                    prefill_quarantined: true,
+                }
+            }
+            Blame::Decode { corroborated } => {
+                if corroborated {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "decode worker timed out KV handoffs from multiple prefill workers — quarantining decode worker"
+                    );
+                } else {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        prefill_pool_len,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "decode worker timed out KV handoff with singleton prefill pool — falling back to per-worker decode quarantine"
+                    );
+                }
+                decode_client.report_instance_down(decode_worker_id);
+                HandoffBlameOutcome::QuarantinedDecode
+            }
+            Blame::None => HandoffBlameOutcome::SuspectPrefill {
+                prefill_quarantined: false,
+            },
+        }
+    }
+
+    fn remove_partner(map: &mut HashMap<u64, HashSet<u64>>, worker_id: u64, partner_id: u64) {
+        if let Some(partners) = map.get_mut(&worker_id) {
+            partners.remove(&partner_id);
+            if partners.is_empty() {
+                map.remove(&worker_id);
+            }
+        }
+    }
+
+    fn clear_blamed_worker(
+        primary: &mut HashMap<u64, HashSet<u64>>,
+        secondary: &mut HashMap<u64, HashSet<u64>>,
+        worker_id: u64,
+    ) {
+        primary.remove(&worker_id);
+        secondary.retain(|_, partners| {
+            partners.remove(&worker_id);
+            !partners.is_empty()
+        });
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PrefillHandoffContext {
+    pub(crate) prefill_client: Client,
+    pub(crate) blame_tracker: Arc<HandoffBlameTracker>,
+}
 
 use super::PrefillError;
 use crate::UnknownPolicyClassRefusal;

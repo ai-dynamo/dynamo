@@ -378,6 +378,8 @@ pub struct Controller {
     id: String,
     state: AtomicU8,
     client_disconnected: AtomicBool,
+    defer_pre_first_output_quarantine: AtomicBool,
+    deferred_pre_first_output_timeout: AtomicBool,
     /// Notified after every change of `state`.
     state_changed: Notify,
     child_context: Mutex<Vec<Arc<dyn AsyncEngineContext>>>,
@@ -400,6 +402,8 @@ impl Controller {
             id,
             state: AtomicU8::new(LIVE),
             client_disconnected: AtomicBool::new(false),
+            defer_pre_first_output_quarantine: AtomicBool::new(false),
+            deferred_pre_first_output_timeout: AtomicBool::new(false),
             state_changed: Notify::new(),
             child_context: Mutex::new(Vec::new()),
             retained: Mutex::new(Vec::new()),
@@ -485,6 +489,26 @@ impl AsyncEngineContext for Controller {
 
     fn is_client_disconnected(&self) -> bool {
         self.client_disconnected.load(Ordering::Acquire)
+    }
+
+    fn set_defer_pre_first_output_quarantine(&self, defer: bool) {
+        self.defer_pre_first_output_quarantine
+            .store(defer, Ordering::Release);
+    }
+
+    fn defer_pre_first_output_quarantine(&self) -> bool {
+        self.defer_pre_first_output_quarantine
+            .load(Ordering::Acquire)
+    }
+
+    fn mark_deferred_pre_first_output_timeout(&self) {
+        self.deferred_pre_first_output_timeout
+            .store(true, Ordering::Release);
+    }
+
+    fn has_deferred_pre_first_output_timeout(&self) -> bool {
+        self.deferred_pre_first_output_timeout
+            .load(Ordering::Acquire)
     }
 
     fn is_stopped(&self) -> bool {

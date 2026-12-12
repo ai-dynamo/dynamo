@@ -139,6 +139,25 @@ pub trait AsyncEngineContext: Send + Sync + Debug {
         false
     }
 
+    /// Defer worker quarantine when the response inactivity timeout fires before
+    /// the first output item (for example on a decode request awaiting a remote
+    /// KV transfer from an upstream prefill worker).
+    fn set_defer_pre_first_output_quarantine(&self, _defer: bool) {}
+
+    /// Whether worker quarantine is deferred until the first output item arrives.
+    fn defer_pre_first_output_quarantine(&self) -> bool {
+        false
+    }
+
+    /// Record that the response inactivity timeout fired before the first output
+    /// item while worker quarantine was deferred.
+    fn mark_deferred_pre_first_output_timeout(&self) {}
+
+    /// Whether the response stream terminated on a deferred pre-first-output timeout.
+    fn has_deferred_pre_first_output_timeout(&self) -> bool {
+        false
+    }
+
     /// Calling this method when [`AsyncEngineContext::is_stopped`] is `true` will return
     /// immediately; otherwise, it will [`AsyncEngineContext::is_stopped`] will return true.
     async fn stopped(&self);
