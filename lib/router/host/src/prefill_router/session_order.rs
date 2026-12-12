@@ -60,13 +60,21 @@ const FULL_RETRY: Duration = Duration::from_millis(10);
 const FULL_TEXT: &str = "no free session";
 
 /// Return true when the adapter refused the request because the draft decoder is full. The
-/// adapter opens no session for such a request.
-fn is_full(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
+/// adapter opens no session for such a request. The refusal is the error of the call or the
+/// error of the first frame; look at each cause.
+fn is_full(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if cause
             .downcast_ref::<DynamoError>()
             .is_some_and(|error| error.class() == ErrorClass::CapacityExhausted)
-    }) || format!("{error:#}").contains(FULL_TEXT)
+            || cause.to_string().contains(FULL_TEXT)
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
 }
 
 type LlmStream = ManyOut<Annotated<LLMEngineOutput>>;
@@ -354,6 +362,7 @@ impl Session {
     /// frame does not go to the client.
     pub(super) async fn first_frame(&mut self) -> Result<Value> {
         let adapter_id = self.adapter_id;
+        let mut waited = false;
         let frame = tokio::time::timeout(FIRST_FRAME_LIMIT, async {
             loop {
                 let request = Context::with_id_and_metadata(
@@ -362,21 +371,36 @@ impl Session {
                     self.metadata.clone(),
                 );
                 self.context = Some(request.context());
-                match self.adapters.router.direct(request, adapter_id).await {
-                    Ok(stream) => {
-                        return Ok::<_, DynamoError>(self.stream.insert(stream).next().await);
-                    }
-                    // The session count becomes free when the adapter request stops. The
-                    // draft decoder releases the session a short time after that. A new
-                    // session in this interval gets a refusal. Try again: the release
-                    // completes in some milliseconds.
-                    Err(error) if is_full(&error) => tokio::time::sleep(FULL_RETRY).await,
+                // The session count becomes free when the adapter request stops. The draft
+                // decoder releases the session a short time after that. A new session in
+                // this interval gets a refusal, as the error of the call or as the error of
+                // the first frame. Try again: the release completes in some milliseconds.
+                let frame = match self.adapters.router.direct(request, adapter_id).await {
+                    Ok(stream) => self.stream.insert(stream).next().await,
+                    Err(error) if is_full(error.as_ref()) => None,
                     Err(error) => {
                         return Err(draft_error(format!(
                             "the request to adapter {adapter_id} failed: {error:#}"
                         )));
                     }
+                };
+                let refused = match &frame {
+                    Some(frame) => frame.err().is_some_and(|error| is_full(&error)),
+                    None => self.stream.is_none(),
+                };
+                if !refused {
+                    return Ok::<_, DynamoError>(frame);
                 }
+                self.stream = None;
+                if !waited {
+                    waited = true;
+                    tracing::debug!(
+                        request_id = %self.request_id,
+                        adapter_id,
+                        "Session order waits for a free session of the draft decoder"
+                    );
+                }
+                tokio::time::sleep(FULL_RETRY).await;
             }
         })
         .await
