@@ -28,10 +28,12 @@ const MAX_TRACKED_HANDOFF_WORKERS: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandoffBlameOutcome {
     /// Fewer than [`HANDOFF_BLAME_THRESHOLD`] decode partners timed out for this
-    /// prefill worker, or the prefill worker was quarantined after reaching it.
+    /// prefill worker, or the prefill worker was quarantined (by corroboration
+    /// across multiple decode partners or singleton decode-pool fallback).
     SuspectPrefill { prefill_quarantined: bool },
-    /// The decode worker timed out across [`HANDOFF_BLAME_THRESHOLD`] distinct
-    /// prefill workers and has been quarantined.
+    /// The decode worker was quarantined (after timing out across
+    /// [`HANDOFF_BLAME_THRESHOLD`] distinct prefill workers or via singleton
+    /// prefill-pool fallback).
     QuarantinedDecode,
 }
 
@@ -70,9 +72,14 @@ impl HandoffBlameTracker {
     ) -> HandoffBlameOutcome {
         enum Blame {
             None,
-            Prefill,
-            Decode,
+            Prefill { corroborated: bool },
+            Decode { corroborated: bool },
         }
+
+        // Read pool sizes before taking `self.inner` so singleton pools never
+        // wait indefinitely for a second distinct partner to confirm a fault.
+        let prefill_pool_len = prefill_client.instance_ids_avail().len();
+        let decode_pool_len = decode_client.instance_ids_avail().len();
 
         let blame = {
             let mut guard = self.inner.lock();
@@ -109,39 +116,77 @@ impl HandoffBlameTracker {
                     &mut state.decode_to_prefills,
                     prefill_worker_id,
                 );
-                Blame::Prefill
+                Blame::Prefill { corroborated: true }
             } else if decode_hits >= HANDOFF_BLAME_THRESHOLD {
                 Self::clear_blamed_worker(
                     &mut state.decode_to_prefills,
                     &mut state.prefill_to_decodes,
                     decode_worker_id,
                 );
-                Blame::Decode
+                Blame::Decode { corroborated: true }
+            } else if prefill_pool_len < HANDOFF_BLAME_THRESHOLD {
+                Self::clear_blamed_worker(
+                    &mut state.decode_to_prefills,
+                    &mut state.prefill_to_decodes,
+                    decode_worker_id,
+                );
+                Blame::Decode {
+                    corroborated: false,
+                }
+            } else if decode_pool_len < HANDOFF_BLAME_THRESHOLD {
+                Self::clear_blamed_worker(
+                    &mut state.prefill_to_decodes,
+                    &mut state.decode_to_prefills,
+                    prefill_worker_id,
+                );
+                Blame::Prefill {
+                    corroborated: false,
+                }
             } else {
                 Blame::None
             }
         };
 
         match blame {
-            Blame::Prefill => {
-                tracing::warn!(
-                    prefill_worker_id,
-                    decode_worker_id,
-                    threshold = HANDOFF_BLAME_THRESHOLD,
-                    "prefill worker timed out KV handoffs across multiple decode workers — quarantining prefill worker"
-                );
+            Blame::Prefill { corroborated } => {
+                if corroborated {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "prefill worker timed out KV handoffs across multiple decode workers — quarantining prefill worker"
+                    );
+                } else {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        decode_pool_len,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "prefill worker timed out KV handoff with singleton decode pool — falling back to per-worker prefill quarantine"
+                    );
+                }
                 prefill_client.report_instance_down(prefill_worker_id);
                 HandoffBlameOutcome::SuspectPrefill {
                     prefill_quarantined: true,
                 }
             }
-            Blame::Decode => {
-                tracing::warn!(
-                    prefill_worker_id,
-                    decode_worker_id,
-                    threshold = HANDOFF_BLAME_THRESHOLD,
-                    "decode worker timed out KV handoffs from multiple prefill workers — quarantining decode worker"
-                );
+            Blame::Decode { corroborated } => {
+                if corroborated {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "decode worker timed out KV handoffs from multiple prefill workers — quarantining decode worker"
+                    );
+                } else {
+                    tracing::warn!(
+                        prefill_worker_id,
+                        decode_worker_id,
+                        prefill_pool_len,
+                        threshold = HANDOFF_BLAME_THRESHOLD,
+                        "decode worker timed out KV handoff with singleton prefill pool — falling back to per-worker decode quarantine"
+                    );
+                }
                 decode_client.report_instance_down(decode_worker_id);
                 HandoffBlameOutcome::QuarantinedDecode
             }
