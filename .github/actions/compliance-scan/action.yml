@@ -119,7 +119,7 @@ runs:
     - name: Generate attribution CSVs
       shell: bash
       run: |
-        ARGS=(--target-dir /tmp/compliance-target --output "${{ inputs.artifact_name }}.csv")
+        ARGS=(--target-dir /tmp/compliance-target --output "${{ inputs.artifact_name }}.csv" --check-additions)
         if [ -n "${{ steps.resolve-base.outputs.base_image }}" ]; then
           ARGS+=(--base-dir /tmp/compliance-base)
         fi

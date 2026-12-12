@@ -11,6 +11,8 @@ import logging
 import re
 from pathlib import Path
 
+from ..policy.validate import choose_license
+
 logger = logging.getLogger(__name__)
 
 # SPDX-expression sentinel that means "we don't know what license this is".
@@ -427,17 +429,26 @@ def write_deps_csv(
 ) -> Path:
     """Write <ecosystem>-deps.csv for the policy validator. Stable byte-order.
 
-    Columns: ecosystem,name,version,spdx,source_url
+    Columns: ecosystem,name,version,spdx,source_url,chosen_license
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     csv_path = output_dir / f"{ecosystem.lower()}-deps.csv"
     sorted_comps = sorted(components, key=lambda c: (c.name.lower(), c.version))
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(["ecosystem", "name", "version", "spdx", "source_url"])
+        writer.writerow(
+            ["ecosystem", "name", "version", "spdx", "source_url", "chosen_license"]
+        )
         for c in sorted_comps:
             writer.writerow(
-                [c.ecosystem, c.name, c.version, c.spdx, c.source_url or ""]
+                [
+                    c.ecosystem,
+                    c.name,
+                    c.version,
+                    c.spdx,
+                    c.source_url or "",
+                    choose_license(c.spdx),
+                ]
             )
     return csv_path
 
@@ -487,7 +498,7 @@ def write_merged_csv(
 ) -> Path:
     """Write the single cross-ecosystem OSRB deps CSV. Stable byte-order.
 
-    Columns: ecosystem,name,version,spdx,source_url,notes
+    Columns: ecosystem,name,version,spdx,source_url,notes,chosen_license
 
     `notes` carries the justification for **non-permissive** packages: the
     `reason` from the matching policy `[[exceptions]]` entry, keyed by
@@ -500,11 +511,29 @@ def write_merged_csv(
     )
     with output_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(["ecosystem", "name", "version", "spdx", "source_url", "notes"])
+        writer.writerow(
+            [
+                "ecosystem",
+                "name",
+                "version",
+                "spdx",
+                "source_url",
+                "notes",
+                "chosen_license",
+            ]
+        )
         for c in sorted_comps:
             note = exception_reasons.get((c.ecosystem, c.name), "")
             writer.writerow(
-                [c.ecosystem, c.name, c.version, c.spdx, c.source_url or "", note]
+                [
+                    c.ecosystem,
+                    c.name,
+                    c.version,
+                    c.spdx,
+                    c.source_url or "",
+                    note,
+                    choose_license(c.spdx),
+                ]
             )
     return output_path
 

@@ -162,6 +162,8 @@ class _Parser:
     def _with(self):
         atom = self._atom()
         if (tok := self._peek()) and tok == ("OP", "WITH"):
+            if atom[0] != "lic":
+                raise ValueError("WITH requires a single license identifier")
             self._consume()
             exc = self._consume()
             if exc[0] != "LIC":
@@ -184,6 +186,105 @@ class _Parser:
 
 def parse_spdx(expr: str):
     return _Parser(_tokenize(expr)).parse()
+
+
+PREFERRED_LICENSES = (
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+)
+
+
+def _license_text(node) -> str:
+    kind = node[0]
+    if kind == "lic":
+        return node[1]
+    if kind == "with":
+        return f"{_license_text(node[1])} WITH {node[2]}"
+    operator = " AND " if kind == "and" else " OR "
+    return operator.join(
+        f"({_license_text(child)})"
+        if kind == "and" and child[0] == "or"
+        else _license_text(child)
+        for child in node[1:]
+    )
+
+
+def _license_atoms(node) -> set[str]:
+    if node[0] in {"lic", "with"}:
+        return {_license_text(node)}
+    return set().union(*(_license_atoms(child) for child in node[1:]))
+
+
+def _within_preference(node, preferred: tuple[str, ...]) -> bool:
+    if node[0] in {"lic", "with"}:
+        return _license_text(node) in preferred
+    decisions = [_within_preference(child, preferred) for child in node[1:]]
+    return all(decisions) if node[0] == "and" else any(decisions)
+
+
+def _choose_license_tree(node, preferred: tuple[str, ...]):
+    kind = node[0]
+    if kind == "lic":
+        canonical = {name.casefold(): name for name in preferred}
+        return (kind, canonical.get(node[1].casefold(), node[1]))
+    if kind == "with":
+        return (kind, _choose_license_tree(node[1], preferred), node[2])
+    children = []
+    for child in node[1:]:
+        selected = _choose_license_tree(child, preferred)
+        children.extend(selected[1:] if selected[0] == kind else [selected])
+    children = list(dict.fromkeys(children))
+    ranking = {name: index for index, name in enumerate(preferred)}
+
+    def rank(child):
+        return (
+            tuple(
+                sorted(
+                    ranking.get(name, len(ranking)) for name in _license_atoms(child)
+                )
+            ),
+            _license_text(child),
+        )
+
+    if kind == "or":
+        eligible = [child for child in children if _within_preference(child, preferred)]
+        if eligible:
+            return min(eligible, key=rank)
+    children.sort(key=rank)
+    return children[0] if len(children) == 1 else (kind, *children)
+
+
+def choose_license(
+    expression: str, preferred: tuple[str, ...] = PREFERRED_LICENSES
+) -> str:
+    """Choose a complete preferred OR alternative, preserving required AND terms.
+
+    Identical terms are deduplicated. OR groups without a complete preferred
+    alternative remain explicit, so unapproved licenses are never silently
+    elected. WITH modifiers are retained and need their own explicit approval.
+    Unparseable input remains visible; policy validation still rejects it.
+    """
+    expression = expression.strip()
+    if not expression:
+        return "UNKNOWN"
+    try:
+        tree = parse_spdx(expression)
+    except ValueError:
+        return expression
+    return _license_text(_choose_license_tree(tree, preferred))
+
+
+def is_self_checkout(expression: str) -> bool:
+    """Whether a complete license alternative uses only the six preferred IDs."""
+    try:
+        tree = parse_spdx(choose_license(expression))
+    except ValueError:
+        return False
+    return _within_preference(tree, PREFERRED_LICENSES)
 
 
 # ---- Evaluation against policy ---------------------------------------------------
