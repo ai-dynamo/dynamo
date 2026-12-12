@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Preview: --hicache-storage-backend kvcr requires a preview SGLang image with
-# KVCR engine integration. No KVCR version that Dynamo pins includes SGLang
-# engine integration, and no Dynamo, SGLang, and KVCR combination is qualified
-# yet. See components/src/dynamo/sglang/README.md.
+# Preview: The official Dynamo 1.8.0 SGLang CUDA runtime image lacks the
+# KVCR HiCacheStorage adapter. Use an SGLang build with this adapter, which
+# is on SGLang main but not in any SGLang release.
+# The KVCR 0.2.0 SGLang quick start builds an image with the adapter from
+# pinned SGLang source. No Dynamo 1.8.0, SGLang, and KVCR version combination
+# is recorded as qualified. See components/src/dynamo/sglang/README.md.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
