@@ -42,6 +42,7 @@ from dynamo.planner.core.perf_model.engine_query import (
     AISCoreEnginePerfModel,
     EngineCapacityRequest,
     EnginePerfLimits,
+    LoadEstimate,
     WorkerType,
 )
 from dynamo.planner.core.types import EngineCapabilities
@@ -335,15 +336,27 @@ class PlannerEnginePerfModel:
         max_kv_tokens = caps.max_kv_tokens or DEFAULT_MAX_KV_TOKENS
         return (max_num_batched_tokens, max_num_seqs, max_kv_tokens)
 
-    def _build_limits(self) -> Optional[Any]:
+    def _build_limits(self) -> Optional[EnginePerfLimits]:
         values = self._limit_values()
         if values is None:
             return None
         max_num_batched_tokens, max_num_seqs, max_kv_tokens = values
+        mixed_chunk = True
+        chunk_size = None
+        page_size = 1
+        if self._config.backend == "sglang":
+            caps = self._capabilities
+            mixed_chunk = caps.sglang_mixed_chunk if caps is not None else None
+            if caps is not None:
+                chunk_size = caps.sglang_prefill_chunk_size
+                page_size = caps.sglang_prefill_page_size or 1
         return EnginePerfLimits(
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=max_num_seqs,
             max_kv_tokens=max_kv_tokens,
+            prefill_shares_decode_budget=mixed_chunk,
+            prefill_chunk_size=chunk_size,
+            prefill_page_size=page_size,
         )
 
     def _build_options(self) -> dict[str, int]:
@@ -459,12 +472,12 @@ class PlannerEnginePerfModel:
         return config
 
     def _model_key(self) -> Optional[tuple[Any, ...]]:
-        values = self._limit_values()
-        if values is None:
+        limits = self._build_limits()
+        if limits is None:
             return None
         return (
             self._worker_type,
-            values,
+            limits,
             json.dumps(self._build_ais_config(), sort_keys=True, separators=(",", ":")),
         )
 
@@ -662,7 +675,7 @@ class PlannerEnginePerfModel:
         decode_scale: float = 1.0,
         include_queued_decode: bool = False,
         add_next_request: bool = True,
-    ) -> Optional[float]:
+    ) -> LoadEstimate:
         """Estimate next-request TTFT in seconds from queued prefill work.
 
         FPM v1 queued prefill does not know KV reuse. The planner applies the
@@ -878,7 +891,15 @@ class PlannerEnginePerfModel:
         scheduled = fpm.scheduled_requests
         queued_tokens = float(queued.sum_prefill_tokens) * queue_scale
         queued_requests = float(queued.num_prefill_requests) * queue_scale
+        variance = queued.var_prefill_length if queued_requests else 0.0
         if add_next_request and self.avg_isl > 0:
+            if queued_requests:
+                delta = self.avg_isl - queued_tokens / queued_requests
+                combined_count = queued_requests + 1.0
+                variance = (
+                    variance * queued_requests
+                    + delta**2 * queued_requests / combined_count
+                ) / combined_count
             queued_tokens += self.avg_isl
             queued_requests += 1.0
         queued_tokens *= prefill_scale
@@ -900,6 +921,7 @@ class PlannerEnginePerfModel:
             queued=QueuedRequestMetrics(
                 num_prefill_requests=self._ceil_nonnegative(queued_requests),
                 sum_prefill_tokens=self._ceil_nonnegative(queued_tokens),
+                var_prefill_length=variance * prefill_scale**2,
             ),
         )
 
