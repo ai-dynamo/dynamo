@@ -23,11 +23,9 @@ import tempfile
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from dynamo._internal.ais import config_to_dict as config_to_dict
-from dynamo._internal.ais import create_perf_model
-
 if TYPE_CHECKING:
     from aisim_core.ais_perf_model import AisPerfModelDocument
+    from aisim_core.sdk import ForwardPassPerfModelConfig
 
 AIS_PERF_MODEL_ENV = "DYN_AIS_PERF_MODEL"
 ROUTER_WORKER_TYPE_ENV = "DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE"
@@ -53,6 +51,16 @@ def _loader() -> Any:
 def _sdk() -> Any:
     # Loaded on first use, as the loader is.
     return importlib.import_module("aisim_core.sdk")
+
+
+def _runtime_ais() -> Any:
+    # Operator schema validation imports Planner config without runtime bindings.
+    return importlib.import_module("dynamo._internal.ais")
+
+
+def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
+    """Serialize the config using the runtime's systems-path validation."""
+    return cast(dict[str, Any], _runtime_ais().config_to_dict(config))
 
 
 def _remove_dataset_workspace(pid: int, folder: str) -> None:
@@ -231,7 +239,7 @@ def save_tuned_state_snapshot(
     A workload that has observations but no usable fit, and a model without
     any observation, are a ``ValueError``; nothing is saved then.
     """
-    model = create_perf_model(
+    model = _runtime_ais().create_perf_model(
         config, best_available=_sdk().RustForwardPassPerfModel.best_available
     )
     model.tune_with_fpms(iterations)
