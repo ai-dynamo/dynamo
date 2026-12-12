@@ -56,7 +56,10 @@ runs:
         chmod 600 ${{ github.workspace }}/.kubeconfig
         echo "KUBECONFIG=${{ github.workspace }}/.kubeconfig" >> $GITHUB_ENV
 
+    # A failed download must not skip Delete vCluster, which falls back to
+    # helm and kubectl when the CLI is missing.
     - name: Install vCluster CLI
+      continue-on-error: true
       uses: $/.github/actions/install-vcluster-cli
 
     - name: Delete vCluster
@@ -111,8 +114,15 @@ runs:
           --wait=true \
           --timeout=300s || true
 
-        if ! vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1; then
-          echo "::warning::vcluster delete failed; deleting vCluster resources directly"
+        if ! command -v vcluster >/dev/null 2>&1 \
+           || ! vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1; then
+          echo "::warning::vcluster delete unavailable or failed; deleting vCluster resources directly"
+          # The release also owns cluster-scoped RBAC that the label-scoped
+          # delete below cannot reach.
+          helm uninstall "${VCLUSTER_NAME}" \
+            --namespace "${NAMESPACE}" \
+            --wait \
+            --timeout 5m 2>&1 || true
           kubectl delete statefulset "${VCLUSTER_NAME}" \
             -n "${NAMESPACE}" \
             --ignore-not-found 2>&1 || true
