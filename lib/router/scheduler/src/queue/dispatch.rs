@@ -332,7 +332,14 @@ impl<
             };
             // Admission checks the due time again before selection and before booking or
             // delivery.
-            let admission = self.admit_one(context, queued.request, Instant::now(), prepared);
+            let admit_now = Instant::now();
+            if let Some(observer) = self.queue_wait_observer.get() {
+                observer(
+                    class_index,
+                    admit_now.saturating_duration_since(queued.enqueue_at),
+                );
+            }
+            let admission = self.admit_one(context, queued.request, admit_now, prepared);
             self.pending.settle(charge, admission != Admission::Refused);
         }
     }

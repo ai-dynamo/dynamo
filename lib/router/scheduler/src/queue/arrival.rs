@@ -94,6 +94,9 @@ impl<
                     )
                 });
             if !should_queue {
+                if let Some(observer) = self.queue_wait_observer.get() {
+                    observer(class_index, Duration::ZERO);
+                }
                 return self.admit_one(context, request, decay_now, prepared) == Admission::Booked;
             }
             // The availability check and load projection can take time. Judge this request's
