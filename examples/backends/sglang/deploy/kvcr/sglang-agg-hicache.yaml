@@ -1,5 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Preview: --hicache-storage-backend kvcr requires a preview SGLang image with
+# KVCR engine integration. No KVCR version that Dynamo pins includes SGLang
+# engine integration, and no Dynamo, SGLang, and KVCR combination is qualified
+# yet. See components/src/dynamo/sglang/README.md.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
@@ -70,6 +75,7 @@ spec:
           envFrom:
           - secretRef:
               name: hf-token-secret
+          # Preview SGLang image with KVCR engine integration; not yet qualified.
           image: ${DYNAMO_SGLANG_IMAGE}
           livenessProbe:
             httpGet:
