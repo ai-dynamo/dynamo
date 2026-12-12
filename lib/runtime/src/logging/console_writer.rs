@@ -92,6 +92,10 @@ enum Message {
 struct Inner {
     tx: SyncSender<Message>,
     pool: Arc<ArrayQueue<Vec<u8>>>,
+    // Queue depth is `sent - written`. Each counter is in its own allocation, so
+    // logging threads bumping `sent` do not contend with the fields they read.
+    sent: Arc<AtomicU64>,
+    written: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     // The writer thread does not survive fork(); a forked child writes directly.
     fork_generation: u64,
@@ -115,8 +119,10 @@ impl NonBlockingWriter {
     {
         let (tx, rx) = sync_channel(capacity);
         let pool = Arc::new(ArrayQueue::new(POOLED_LINES));
+        let written = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let thread_pool = pool.clone();
+        let thread_written = written.clone();
         let thread_dropped = dropped.clone();
         // If the thread cannot start, `rx` is dropped and every write falls back
         // to a direct write.
@@ -127,6 +133,7 @@ impl NonBlockingWriter {
                     &mut sink,
                     rx,
                     &thread_pool,
+                    &thread_written,
                     &thread_dropped,
                     report_interval,
                     notice,
@@ -136,6 +143,8 @@ impl NonBlockingWriter {
             inner: Arc::new(Inner {
                 tx,
                 pool,
+                sent: Arc::new(AtomicU64::new(0)),
+                written,
                 dropped,
                 fork_generation: fork_generation(),
             }),
@@ -153,7 +162,10 @@ impl NonBlockingWriter {
         let mut line = self.inner.pool.pop().unwrap_or_default();
         line.extend_from_slice(buf);
         match self.inner.tx.try_send(Message::Line(line)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.inner.sent.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             // The dropped line's buffer is freed, not pooled: with the queue full,
             // every logging thread would otherwise contend on the pool for each line.
             Err(TrySendError::Full(_)) => {
@@ -188,6 +200,16 @@ impl NonBlockingWriter {
             .is_ok()
     }
 
+    /// Lines queued and not yet written. Lines in flight while this runs may
+    /// or may not be counted.
+    fn queue_depth(&self) -> u64 {
+        let written = self.inner.written.load(Ordering::Relaxed);
+        self.inner
+            .sent
+            .load(Ordering::Relaxed)
+            .saturating_sub(written)
+    }
+
     #[cfg(test)]
     fn dropped(&self) -> u64 {
         self.inner.dropped.load(Ordering::Relaxed)
@@ -206,6 +228,7 @@ fn drain<W: Write, N: Fn(u64) -> Vec<u8>>(
     sink: &mut W,
     rx: Receiver<Message>,
     pool: &ArrayQueue<Vec<u8>>,
+    written: &AtomicU64,
     dropped: &AtomicU64,
     report_interval: Duration,
     notice: N,
@@ -229,6 +252,7 @@ fn drain<W: Write, N: Fn(u64) -> Vec<u8>>(
             // Nothing useful can be done if stderr itself fails.
             Some(Message::Line(line)) => {
                 let _ = sink.write_all(&line);
+                written.fetch_add(1, Ordering::Relaxed);
                 recycle(pool, line);
             }
             Some(Message::Flush(ack)) => {
@@ -303,6 +327,11 @@ pub fn console_dropped_lines() -> u64 {
     CONSOLE
         .get()
         .map_or(0, |writer| writer.inner.dropped.load(Ordering::Relaxed))
+}
+
+/// Console lines queued for the stderr writer thread and not yet written.
+pub fn console_queue_depth() -> u64 {
+    CONSOLE.get().map_or(0, NonBlockingWriter::queue_depth)
 }
 
 /// Waits for queued console lines to reach stderr.
@@ -453,6 +482,12 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         // At most the queue plus the line the writer thread holds survive.
         assert!(writer.dropped() >= (total - capacity - 1) as u64);
+        // Every line that was not dropped is still queued or held by the thread.
+        let depth = writer.queue_depth();
+        assert!(
+            (capacity as u64..=capacity as u64 + 1).contains(&depth),
+            "depth {depth}"
+        );
         assert!(!writer.flush(Duration::from_millis(50)));
 
         std::thread::spawn(move || while release_tx.send(()).is_ok() {});
@@ -463,6 +498,7 @@ mod tests {
         }
         assert_eq!(reports.load(Ordering::Relaxed), writer.dropped());
         assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(writer.queue_depth(), 0);
 
         // The notice reaches the sink even though the queue was full when lines
         // were being dropped.
@@ -495,6 +531,8 @@ mod tests {
                 inner: Arc::new(Inner {
                     tx,
                     pool: Arc::new(ArrayQueue::new(1)),
+                    sent: Arc::new(AtomicU64::new(0)),
+                    written: Arc::new(AtomicU64::new(0)),
                     dropped: writer.inner.dropped.clone(),
                     fork_generation: fork_generation(),
                 }),

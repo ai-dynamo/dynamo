@@ -92,7 +92,7 @@ mod console_writer;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub use console_writer::NonBlockingWriter;
-pub use console_writer::console_dropped_lines;
+pub use console_writer::{console_dropped_lines, console_queue_depth};
 
 /// Default log level
 const DEFAULT_FILTER_LEVEL: &str = "info";

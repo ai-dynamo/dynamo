@@ -743,6 +743,8 @@ pub mod frontend_perf {
     pub const EVENT_LOOP_DELAY_SECONDS: &str = "event_loop_delay_seconds";
     /// Console log lines dropped because stderr was not read fast enough
     pub const CONSOLE_LOG_DROPPED_LINES_TOTAL: &str = "console_log_dropped_lines_total";
+    /// Console log lines queued for stderr and not yet written
+    pub const CONSOLE_LOG_QUEUE_DEPTH: &str = "console_log_queue_depth";
     /// Count of event loop stalls (delay > 5ms)
     pub const EVENT_LOOP_STALL_TOTAL: &str = "event_loop_stall_total";
 }
