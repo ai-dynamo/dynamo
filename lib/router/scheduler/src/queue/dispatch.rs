@@ -20,10 +20,11 @@ fn unconstrained(request: &SchedulingRequest) -> bool {
 fn gate_allows(
     gate: &dyn DispatchGate,
     policy_class: &str,
+    class_index: usize,
     queued: &QueuedRequest,
     recheck_at: &Cell<Option<Instant>>,
 ) -> bool {
-    match gate.check(&queued.dispatch_head(policy_class)) {
+    match gate.check(&queued.dispatch_head(policy_class, class_index)) {
         DispatchDecision::Go { target } => {
             queued.gate_target.set(target);
             true
@@ -68,7 +69,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         queued: &QueuedRequest,
     ) -> LaneCheck {
         if let Some(gate) = self.gate
-            && !gate_allows(gate, &class.name, queued, self.gate_recheck_at)
+            && !gate_allows(gate, &class.name, class_index, queued, self.gate_recheck_at)
         {
             return LaneCheck::Blocked(BlockReason::Gate);
         }
@@ -312,7 +313,7 @@ impl<
                 let target = queued.gate_target.take();
                 let policy_class = &self.profile.class(class_index).name;
                 gate.dispatched(
-                    &queued.dispatch_head(policy_class),
+                    &queued.dispatch_head(policy_class, class_index),
                     queued.request.pinned_worker.or(target),
                 );
             }
