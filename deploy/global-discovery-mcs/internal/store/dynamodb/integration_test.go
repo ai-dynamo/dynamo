@@ -37,7 +37,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-var t0 = time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
+// Anchor fixture times to the test run so DynamoDB TTL cannot delete the records mid-test.
+var t0 = time.Now().UTC().Truncate(time.Second)
 
 // localTableOptions are the production table options minus what
 // dynamodb-local lacks (point-in-time recovery) or what would keep the test

@@ -2858,6 +2858,7 @@ dependencies = [
  "dynamo-llm",
  "dynamo-metrics",
  "dynamo-model-card",
+ "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-sglang",
  "dynamo-vllm",

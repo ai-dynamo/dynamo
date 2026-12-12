@@ -19,7 +19,9 @@ import asyncio
 import base64
 import errno
 import logging
+import random
 import struct
+import threading
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote
@@ -38,6 +40,8 @@ from dynamo.common.http import (
 )
 from dynamo.common.http.media_reference import DYN_MM_MAX_FILE_SIZE_MB
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+from dynamo.common.multimodal import image_loader as il_mod
+from dynamo.common.multimodal import media_source
 from dynamo.common.multimodal.image_loader import (
     URL_VARIANT_KEY,
     ImageLoader,
@@ -328,7 +332,9 @@ async def test_data_url_rejects_oversized_input_before_decode(
     encoded = base64.b64encode(payload).decode()
     reference = f"data:image/png;base64,{encoded}"
 
-    with patch("base64.b64decode", wraps=base64.b64decode) as decode:
+    with patch.object(
+        media_source, "_b64decode", wraps=media_source._b64decode
+    ) as decode:
         with pytest.raises(ValueError, match="exceeds the maximum") as exc_info:
             await loader.load_image(reference)
 
@@ -1705,3 +1711,43 @@ async def test_repeated_data_url_is_decoded_once() -> None:
 
     first = await loader.load_image(reference)
     assert await loader.load_image(reference) is first
+
+
+def _noise_png_data_url(side: int) -> str:
+    """An incompressible PNG, so the URL length tracks ``side``."""
+    pixels = random.Random(side).randbytes(side * side * 3)
+    buf = BytesIO()
+    Image.frombytes("RGB", (side, side), pixels).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+async def test_data_url_leaves_the_loop_only_when_large() -> None:
+    """Hashing and decoding a large data: URL on the event loop stalls it, so
+    both run on the data-URL threads, not on asyncio's default executor. A
+    short one is quicker to handle in place."""
+    caller_thread = threading.current_thread().name
+    seen: dict[str, list[str]] = {"hash": [], "decode": []}
+    real_hash, real_decode = il_mod.sha256_hex, il_mod.decode_data_uri
+
+    def _recording_hash(url):
+        seen["hash"].append(threading.current_thread().name)
+        return real_hash(url)
+
+    def _recording_decode(url, max_bytes=None):
+        seen["decode"].append(threading.current_thread().name)
+        return real_decode(url, max_bytes=max_bytes)
+
+    small, large = _noise_png_data_url(8), _noise_png_data_url(160)
+    assert len(small) <= media_source._INLINE_DATA_URL_CHARS < len(large)
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+
+    with (
+        patch.object(il_mod, "sha256_hex", side_effect=_recording_hash),
+        patch.object(il_mod, "decode_data_uri", side_effect=_recording_decode),
+    ):
+        assert (await loader.load_image(small)).size == (8, 8)
+        assert (await loader.load_image(large)).size == (160, 160)
+
+    for small_thread, large_thread in seen.values():
+        assert small_thread == caller_thread
+        assert large_thread.startswith("mm-data-url")
