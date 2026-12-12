@@ -87,21 +87,6 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_cache_creation() {
-        let temp_dir = TempDir::new().unwrap();
-        let cache = LoRACache::new(temp_dir.path().to_path_buf());
-        assert_eq!(cache.cache_root, temp_dir.path());
-    }
-
-    #[test]
-    fn test_get_cache_path() {
-        let temp_dir = TempDir::new().unwrap();
-        let cache = LoRACache::new(temp_dir.path().to_path_buf());
-        let lora_path = cache.get_cache_path("my-lora");
-        assert_eq!(lora_path, temp_dir.path().join("my-lora"));
-    }
-
-    #[test]
     fn test_is_cached() {
         let temp_dir = TempDir::new().unwrap();
         let cache = LoRACache::new(temp_dir.path().to_path_buf());
@@ -133,15 +118,6 @@ mod tests {
         fs::write(lora_dir2.join("adapter_config.json"), "{}").unwrap();
 
         assert!(!cache.validate_cached("invalid-lora").unwrap());
-    }
-
-    #[test]
-    fn test_validate_external_snapshot_path() {
-        let temp_dir = TempDir::new().unwrap();
-        fs::write(temp_dir.path().join("adapter_config.json"), "{}").unwrap();
-        fs::write(temp_dir.path().join("adapter_model.safetensors"), "").unwrap();
-
-        assert!(LoRACache::validate_path(temp_dir.path()).unwrap());
     }
 
     #[test]

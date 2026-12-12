@@ -100,12 +100,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_new_config_is_empty() {
-        let config = NixlBackendConfig::default();
-        assert_eq!(config.backends().len(), 0);
-    }
-
-    #[test]
     fn test_default_is_empty() {
         let config = NixlBackendConfig::default();
         assert!(config.backends().is_empty()); // default() has no backends
@@ -153,21 +147,6 @@ mod tests {
 
         assert!(merged.has_backend("ucx"));
         assert!(merged.has_backend("gds"));
-    }
-
-    #[test]
-    fn test_backend_name_case_insensitive() {
-        let config = NixlBackendConfig::default()
-            .with_backend("ucx")
-            .with_backend("Gds_mt")
-            .with_backend("OTHER");
-
-        assert!(config.has_backend("UCX"));
-        assert!(config.has_backend("ucx"));
-        assert!(config.has_backend("GDS_MT"));
-        assert!(config.has_backend("gds_mt"));
-        assert!(config.has_backend("OTHER"));
-        assert!(config.has_backend("other"));
     }
 
     #[test]

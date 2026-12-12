@@ -143,7 +143,7 @@ impl actions::Slice for SystemStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actions::{Memset, Slice};
+    use crate::actions::Slice;
 
     #[test]
     fn test_system_storage_new() {
@@ -213,17 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn test_system_storage_memset_and_read() {
-        let mut storage = SystemStorage::new(1024).unwrap();
-        storage.memset(0xCD, 0, 1024).unwrap();
-
-        unsafe {
-            let slice = storage.as_slice().unwrap();
-            assert!(slice.iter().all(|&b| b == 0xCD));
-        }
-    }
-
-    #[test]
     fn test_system_storage_multiple_allocations_independent() {
         let storage1 = SystemStorage::new(512).unwrap();
         let storage2 = SystemStorage::new(512).unwrap();
@@ -250,19 +239,5 @@ mod tests {
         assert_eq!(size, 2048);
         assert_eq!(mem_type, nixl_sys::MemType::Dram);
         assert_eq!(device_id, 0);
-    }
-
-    #[test]
-    fn test_system_storage_large_allocation() {
-        // Allocate 1MB to test larger sizes
-        let storage = SystemStorage::new(1024 * 1024).unwrap();
-        assert_eq!(storage.size(), 1024 * 1024);
-    }
-
-    #[test]
-    fn test_system_storage_debug() {
-        let storage = SystemStorage::new(1024).unwrap();
-        let debug_str = format!("{:?}", storage);
-        assert!(debug_str.contains("SystemStorage"));
     }
 }

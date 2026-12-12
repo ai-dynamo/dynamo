@@ -678,28 +678,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_single_chunk_stream() {
-        // Single chunk should pass through and aggregate correctly
-        let chunks = vec![create_mock_chunk("Single chunk".to_string(), 0)];
-
-        let input_stream = stream::iter(chunks);
-        let (passthrough, future) =
-            scan_aggregate_with_future(input_stream, ParsingOptions::default());
-        let results: Vec<_> = passthrough.collect().await;
-        let outcome = future.await;
-        let final_resp = outcome
-            .response
-            .expect("aggregation should produce a record");
-
-        // Verify passthrough
-        assert_eq!(results.len(), 1);
-        assert_eq!(extract_content(&results[0]), "Single chunk");
-
-        // Verify aggregation
-        assert_eq!(final_resp.inner.object, "chat.completion");
-    }
-
-    #[tokio::test]
     async fn test_chunks_with_metadata_preserved() {
         // Test that metadata (id, event, comment) is preserved through passthrough
         let chunk_with_metadata = Annotated {

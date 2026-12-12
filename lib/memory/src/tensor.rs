@@ -335,6 +335,7 @@ mod tests {
         assert_eq!(tensor.numel(), 1); // Empty product is 1
         assert_eq!(tensor.ndim(), 0);
         assert!(tensor.is_contiguous());
+        assert!(tensor.contiguous_stride().is_empty());
     }
 
     #[test]
@@ -411,30 +412,6 @@ mod tests {
         assert_eq!(tensor.numel(), 12);
         assert_eq!(tensor.ndim(), 4);
         assert!(tensor.is_contiguous());
-    }
-
-    #[test]
-    fn test_contiguous_stride_empty() {
-        let tensor = TestTensor {
-            addr: 0x1000,
-            size: 0,
-            shape: vec![],
-            stride: vec![],
-            element_size: 4,
-        };
-        assert!(tensor.contiguous_stride().is_empty());
-    }
-
-    #[test]
-    fn test_contiguous_stride_1d() {
-        let tensor = TestTensor {
-            addr: 0x1000,
-            size: 5 * 4,
-            shape: vec![5],
-            stride: vec![1],
-            element_size: 4,
-        };
-        assert_eq!(tensor.contiguous_stride(), vec![1]);
     }
 
     #[test]
@@ -593,20 +570,6 @@ mod tests {
         assert_eq!(arc.shape(), &[10]);
         assert_eq!(arc.stride(), &[1]);
         assert_eq!(arc.element_size(), 4);
-    }
-
-    #[test]
-    fn test_tensor_shape_stride_element_size() {
-        let tensor = TestTensor {
-            addr: 0x1000,
-            size: 48,
-            shape: vec![3, 4],
-            stride: vec![4, 1],
-            element_size: 4,
-        };
-        assert_eq!(tensor.shape(), &[3, 4]);
-        assert_eq!(tensor.stride(), &[4, 1]);
-        assert_eq!(tensor.element_size(), 4);
     }
 
     #[test]

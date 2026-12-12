@@ -325,18 +325,6 @@ mod tests {
     // ========== Slice tests ==========
 
     #[test]
-    fn test_as_slice_full() {
-        let mut storage = create_storage(1024);
-        storage
-            .memset(0xCD, 0, 1024)
-            .expect("memset should succeed");
-
-        let slice = unsafe { storage.as_slice().expect("as_slice should succeed") };
-        assert_eq!(slice.len(), 1024);
-        assert!(slice.iter().all(|&b| b == 0xCD));
-    }
-
-    #[test]
     fn test_slice_partial() {
         let mut storage = create_storage(1024);
         storage

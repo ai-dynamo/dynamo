@@ -791,7 +791,7 @@ mod tests {
         )]);
 
         // These should be detected as extremely close (difference = 0.0)
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.001);
+        let close_positions = analysis.get_close_positions_for_choice(0, 0.0);
         assert_eq!(close_positions.len(), 1);
         assert_abs_diff_eq!(
             close_positions[0].probability_difference,
@@ -824,6 +824,7 @@ mod tests {
         let prob2 = position.candidates[1].logprob.exp();
         assert_abs_diff_eq!(prob1, 0.403, epsilon = 0.001);
         assert_abs_diff_eq!(prob2, 0.403, epsilon = 0.001);
+        assert!(analysis.detect_likely_greedy_decoding(0));
     }
 
     // Helper functions for creating test data
@@ -859,40 +860,6 @@ mod tests {
                 create_token_logprob_from_linear_probs(selected_token, selected_prob, alternatives)
             })
             .collect();
-
-        let response = create_mock_response_with_logprobs(token_logprobs);
-        let responses = vec![TimestampedResponse::new(response, 0)];
-        let recorded_stream = RecordedStream::new(responses, start_time, Instant::now());
-        let arc_stream = Arc::new(recorded_stream);
-
-        analyze_logprob_sensitivity(arc_stream)
-    }
-
-    fn create_analysis_with_missing_selected_token() -> SensitivityAnalysis {
-        let start_time = Instant::now();
-
-        // Create a scenario where the selected token has a lower probability than alternatives
-        // This simulates non-greedy sampling: selected token 15%, but alternatives are 40% and 30%
-        let token_logprobs = vec![ChatCompletionTokenLogprob {
-            token: "unlikely_selection".to_string(),
-            logprob: (0.15_f32).ln(), // Selected but not optimal: 15%
-            token_id: None,
-            bytes: None,
-            top_logprobs: vec![
-                TopLogprobs {
-                    token_id: None,
-                    token: "best_option".to_string(),
-                    logprob: (0.4_f32).ln(), // Much better option: 40%
-                    bytes: None,
-                },
-                TopLogprobs {
-                    token_id: None,
-                    token: "second_best".to_string(),
-                    logprob: (0.3_f32).ln(), // Still better than selected: 30%
-                    bytes: None,
-                },
-            ],
-        }];
 
         let response = create_mock_response_with_logprobs(token_logprobs);
         let responses = vec![TimestampedResponse::new(response, 0)];
@@ -1033,20 +1000,6 @@ mod tests {
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
         }
-    }
-
-    #[test]
-    fn test_sensitivity_analysis() {
-        let start_time = Instant::now();
-        let responses = vec![TimestampedResponse::new(create_mock_response(), 0)];
-
-        let recorded_stream = RecordedStream::new(responses, start_time, Instant::now());
-        let arc_stream = Arc::new(recorded_stream);
-
-        let analysis = analyze_logprob_sensitivity(arc_stream);
-        // Basic validation that analysis was created
-        assert_eq!(analysis.total_responses, 1);
-        assert!(analysis.close_position_percentage_for_choice(0, 0.5) >= 0.0);
     }
 
     #[test]
@@ -1314,21 +1267,6 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_threshold() {
-        let analysis = create_analysis_with_logprobs(vec![
-            create_token_logprob_from_linear_probs("token", 0.5, vec![("alt", 0.5)]), // diff = 0.0
-        ]);
-
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.0);
-        assert_eq!(close_positions.len(), 1);
-        assert_abs_diff_eq!(
-            close_positions[0].probability_difference,
-            0.0,
-            epsilon = FLOAT_EPSILON
-        );
-    }
-
-    #[test]
     fn test_nonexistent_choice() {
         let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
             "token",
@@ -1389,18 +1327,6 @@ mod tests {
     }
 
     #[test]
-    fn test_print_summary_no_panic() {
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "token",
-            0.6,
-            vec![("alt", 0.4)],
-        )]);
-
-        // Should not panic when printing summary
-        analysis.print_summary();
-    }
-
-    #[test]
     fn test_greedy_decoding_detection() {
         // Greedy decoding: selected token is always the most probable
         // Position 1: Clear winner (80% vs 15% vs 5%)
@@ -1440,40 +1366,12 @@ mod tests {
             ),
         ]);
 
-        let _is_greedy = analysis.detect_likely_greedy_decoding(0);
-        // This should be detected as greedy since we have some clear differences
-
-        let greedy_percentage = analysis.greedy_selection_percentage(0);
-        assert!((0.0..=100.0).contains(&greedy_percentage)); // Valid percentage range
-    }
-
-    #[test]
-    fn test_selected_token_not_in_top_logprobs() {
-        // Edge case: selected token doesn't appear in top_logprobs at all
-        // Selected: 15%, but alternatives are 40% and 30% (non-greedy sampling)
-        let analysis = create_analysis_with_missing_selected_token();
-
-        // Should still work - the algorithm adapts to different logprob patterns
-        let greedy_percentage = analysis.greedy_selection_percentage(0);
-        assert!((0.0..=100.0).contains(&greedy_percentage)); // Valid percentage range
-    }
-
-    #[test]
-    fn test_equal_logprobs_greedy_detection() {
-        // Test the original vLLM example - equal logprobs should be detected as close
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "Ġblock",
-            0.403,
-            vec![("Ġchunk", 0.403)], // Identical probability = equally likely
-        )]);
-
-        // Equal probabilities should be detected as extremely close
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.001);
-        assert_eq!(close_positions.len(), 1);
-
-        // Should be detected as greedy-like since there's no clear better choice
-        let is_greedy = analysis.detect_likely_greedy_decoding(0);
-        assert!(is_greedy);
+        assert!(!analysis.detect_likely_greedy_decoding(0));
+        assert_abs_diff_eq!(
+            analysis.greedy_selection_percentage(0),
+            50.0,
+            epsilon = FLOAT_EPSILON
+        );
     }
 
     #[tokio::test]

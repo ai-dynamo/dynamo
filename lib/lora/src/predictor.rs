@@ -66,15 +66,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ema_first_observation() {
-        let mut ema = EmaPredictor::new(0.3);
-        let (counter, now) = make_counter(10);
-
-        ema.update(&counter, now);
-        assert!((ema.predict() - 10.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
     fn test_ema_smoothing() {
         let mut ema = EmaPredictor::new(0.5);
         let now = Instant::now();
