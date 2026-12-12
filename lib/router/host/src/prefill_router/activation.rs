@@ -48,7 +48,7 @@ struct PrefillAdvertisement {
     /// declared nothing, so the decode set's settings apply;
     /// `role_routing::prefill_routing` combines the two.
     router_config: Option<RouterConfig>,
-    is_eagle: bool,
+    lookahead_tokens: u32,
     encoder_result_requires_prefill: bool,
     /// The prefill workers' own block size, which is what their KV events are
     /// keyed on. The decode set's value would index this pool at the wrong
@@ -84,7 +84,7 @@ fn resolve_advertisement_from_cards(
 
     let advertisement = PrefillAdvertisement {
         router_config: first.router_config.clone(),
-        is_eagle: first.runtime_config.enable_eagle,
+        lookahead_tokens: first.runtime_config.hash_lookahead_tokens(),
         encoder_result_requires_prefill: cards.iter().any(requires_encoder_result),
         kv_cache_block_size: first.kv_cache_block_size,
     };
@@ -365,7 +365,7 @@ impl PrefillRouter {
             ?prefill_router_mode,
             decode_router_mode = ?context.decode_router_mode,
             advertised = routing.is_advertised,
-            is_eagle = advertisement.is_eagle,
+            lookahead_tokens = advertisement.lookahead_tokens,
             block_size = prefill_block_size,
             session_affinity_ttl = ?routing.session_affinity_ttl,
             session_affinity_mode = ?routing.session_affinity_mode,
@@ -386,7 +386,7 @@ impl PrefillRouter {
                     worker_role: Some(dynamo_router_protocol::worker_type::WorkerType::Prefill),
                     metric_worker_type: WORKER_TYPE_PREFILL,
                     model_name: Some(context.model_name.clone()),
-                    is_eagle: advertisement.is_eagle,
+                    lookahead_tokens: advertisement.lookahead_tokens,
                     scheduler_load: load_context.scheduler_load_sender(),
                     cancellation_token: load_context.cancellation_token(),
                 })
@@ -2126,7 +2126,7 @@ mod tests {
             None,
             "decode",
             Some("test-model".into()),
-            false,
+            0,
             None,
             None,
         )
