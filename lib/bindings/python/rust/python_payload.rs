@@ -307,9 +307,9 @@ pub(crate) async fn encode_python_item(
     nvtx_key: Option<u64>,
 ) -> EncodedPythonResponse {
     // The span keeps the request fields on the error an exception item may log.
-    let span = tracing::Span::current();
+    let span = item.0.is_err().then(tracing::Span::current);
     tokio::task::spawn_blocking(move || {
-        let _enter = span.enter();
+        let _enter = span.as_ref().map(tracing::Span::enter);
         // Runs inside the stream's next(), before worker.egress.chunk opens, so
         // without its own range it reads as engine time in the inter-chunk gap.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.encode_response", nvtx_key);

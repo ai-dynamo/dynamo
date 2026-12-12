@@ -131,6 +131,7 @@ def test_http_status_propagates_through_wire(services: int) -> None:
     assert BACKEND_MESSAGE not in response.text
 
 
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("path", sorted(UNCLASSIFIED_MODELS))
 def test_unclassified_worker_error_log_has_request_context(
     services_with_worker, path: str
