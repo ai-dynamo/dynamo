@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.v1.engine.exceptions import EngineDeadError
 
 import dynamo.vllm.handlers as mod
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
@@ -2119,6 +2120,121 @@ async def test_prefill_probe_preserves_engine_error(prefill_probe_handler):
             {"token_ids": [1], HEALTH_CHECK_KEY: True}, MagicMock()
         ):
             pass
+
+
+class _WorkerExited(BaseException):
+    """Stands in for the process exit in the NoReturn _shutdown_on_engine_dead."""
+
+
+def _raise_engine_dead_on_iteration(*args, **kwargs):
+    async def stream():
+        # vLLM raises EngineDeadError while the stream is read, not when
+        # generate() is called.
+        raise EngineDeadError()
+        yield  # pragma: no cover
+
+    return stream()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_lora", [False, True], ids=["base", "lora"])
+async def test_prefill_engine_dead_shuts_down_worker(
+    prefill_probe_handler, monkeypatch, use_lora
+):
+    handler = prefill_probe_handler
+    handler.engine_client.generate.side_effect = _raise_engine_dead_on_iteration
+    handler._shutdown_on_engine_dead = MagicMock(side_effect=_WorkerExited)
+    monkeypatch.setattr(
+        mod,
+        "make_kv_connector_protocol",
+        lambda _: SimpleNamespace(prefill_request_kv_transfer_params=dict),
+    )
+    request = {"token_ids": [1, 2, 3]}
+    if use_lora:
+        # A LoRA request is admitted under the adapter and pause locks.
+        lora_request = mod.LoRARequest(
+            lora_name="adapterA", lora_int_id=1, lora_path="/adapters/a"
+        )
+        handler._resolve_lora_request = MagicMock(return_value=lora_request)
+        handler._lora_state = mod.LoRAState()
+        handler._pause_lock = asyncio.Lock()
+        handler._paused = False
+        handler._engine_loaded_loras = set()
+        request["model"] = "adapterA"
+
+    with pytest.raises(_WorkerExited):
+        async for _ in handler.generate(request, MagicMock()):
+            pass
+
+    handler._shutdown_on_engine_dead.assert_called_once()
+    error = handler._shutdown_on_engine_dead.call_args.args[0]
+    assert isinstance(error, EngineDeadError)
+    if use_lora:
+        # The adapter's request count is released before the worker exits.
+        assert handler._lora_state.active_requests == {}
+        assert not handler._pause_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_prefill_engine_dead_releases_concurrent_lora_requests(
+    prefill_probe_handler, monkeypatch
+):
+    handler = prefill_probe_handler
+    handler._shutdown_on_engine_dead = MagicMock(side_effect=_WorkerExited)
+    monkeypatch.setattr(
+        mod,
+        "make_kv_connector_protocol",
+        lambda _: SimpleNamespace(prefill_request_kv_transfer_params=dict),
+    )
+    lora_requests = {
+        name: mod.LoRARequest(
+            lora_name=name, lora_int_id=i, lora_path=f"/adapters/{name}"
+        )
+        for i, name in enumerate(["adapterA", "adapterB"], start=1)
+    }
+    handler._resolve_lora_request = MagicMock(side_effect=lora_requests.get)
+    handler._lora_state = mod.LoRAState()
+    handler._pause_lock = asyncio.Lock()
+    handler._paused = False
+    handler._engine_loaded_loras = set()
+
+    both_admitted = asyncio.Event()
+    active_when_engine_died = {}
+
+    def engine_generate(*args, **kwargs):
+        async def stream():
+            # The engine dies only once both requests are in flight.
+            if len(handler._lora_state.active_requests) == len(lora_requests):
+                active_when_engine_died.update(handler._lora_state.active_requests)
+                both_admitted.set()
+            await both_admitted.wait()
+            raise EngineDeadError()
+            yield  # pragma: no cover
+
+        return stream()
+
+    handler.engine_client.generate.side_effect = engine_generate
+
+    async def send(name):
+        context = MagicMock()
+        context.id.return_value = f"request-{name}"
+        async for _ in handler.generate(
+            {"token_ids": [1, 2, 3], "model": name}, context
+        ):
+            pass
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(send(name) for name in lora_requests), return_exceptions=True),
+        timeout=5,
+    )
+
+    assert all(isinstance(result, _WorkerExited) for result in results)
+    assert active_when_engine_died == {"adapterA": 1, "adapterB": 1}
+    assert handler._shutdown_on_engine_dead.call_count == 2
+    for shutdown_call in handler._shutdown_on_engine_dead.call_args_list:
+        assert isinstance(shutdown_call.args[0], EngineDeadError)
+    assert handler._lora_state.active_requests == {}
+    assert not handler._pause_lock.locked()
 
 
 @pytest.mark.asyncio
