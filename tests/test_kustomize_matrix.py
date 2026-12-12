@@ -258,6 +258,13 @@ def test_unfold_expands_matrix_and_check_detects_stale_overlay(tmp_path):
     assert result.returncode == 1
     assert "Generated Kustomize overlays are stale" in result.stderr
 
+    assert run_matrix("unfold", str(matrix)).returncode == 0
+    lf = overlay.read_bytes()
+    overlay.write_bytes(lf.replace(b"\n", b"\r\n"))
+    assert run_matrix("unfold", "--check", str(matrix)).returncode == 1
+    assert run_matrix("unfold", str(matrix)).returncode == 0
+    assert overlay.read_bytes() == lf
+
 
 def test_unfold_materializes_template_component_with_base_and_variant_values(
     tmp_path, monkeypatch
@@ -851,6 +858,13 @@ def test_render_uses_leaf_component_and_preserves_source_comments(
     assert not (recipe / "deploy-aws-efa-p8d16.yaml").exists()
     assert (recipe / "deploy-renamed.yaml").exists()
     assert render(check=True) == []
+
+    manifest = recipe / "deploy-renamed.yaml"
+    lf = manifest.read_bytes()
+    manifest.write_bytes(lf.replace(b"\n", b"\r\n"))
+    assert render(check=True) == [manifest]
+    render()
+    assert manifest.read_bytes() == lf
 
     relocated_matrix = recipe / "relocated-matrix.yaml"
     matrix.rename(relocated_matrix)

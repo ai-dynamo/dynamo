@@ -57,6 +57,10 @@ OUT = ROOT / "components" / "publisher-logos.generated.ts"
 SIZE = 48
 UA = "Mozilla/5.0"
 
+if str(ROOT.parents[1] / "scripts") not in sys.path:
+    sys.path.append(str(ROOT.parents[1] / "scripts"))
+import generated_output  # noqa: E402
+
 # Organisation -> the site whose icon represents it.
 SOURCES: dict[str, str] = {
     "AWS": "aws.amazon.com",
@@ -247,7 +251,7 @@ def main() -> int:
     rendered = render(logos)
 
     if args.check:
-        if not OUT.exists() or OUT.read_text() != rendered:
+        if not OUT.exists() or not generated_output.is_current(OUT, rendered):
             print(
                 f"{OUT.relative_to(ROOT.parents[1])} is out of date; rerun without --check"
             )
@@ -255,7 +259,7 @@ def main() -> int:
         print(f"publisher logos up to date: {len(logos)} of {len(SOURCES)}")
         return 0
 
-    OUT.write_text(rendered)
+    generated_output.write(OUT, rendered)
     print(
         f"wrote {OUT.relative_to(ROOT.parents[1])}: {len(logos)} of {len(SOURCES)} publishers"
     )

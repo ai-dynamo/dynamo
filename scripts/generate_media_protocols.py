@@ -45,6 +45,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import generated_output
+
 REPO = Path(__file__).resolve().parent.parent
 SCHEMAS = REPO / "lib/frontend/protocols/src/openai/media_schemas"
 MODELS = REPO / "components/src/dynamo/common/protocols"
@@ -230,7 +232,11 @@ def generate(out_dir: Path) -> None:
                 ],
                 check=True,
             )
-            shutil.copy(model, out_dir / model.name)
+            # The code generator writes text in the platform's newline
+            # style; writing bytes keeps the model LF, as --check expects.
+            generated_output.write(
+                out_dir / model.name, model.read_text(encoding="utf-8")
+            )
 
 
 def main() -> int:
@@ -248,8 +254,10 @@ def main() -> int:
         stale = [
             f"{module}_protocol.py"
             for module in MODULES
-            if (Path(tmp) / f"{module}_protocol.py").read_text()
-            != (MODELS / f"{module}_protocol.py").read_text()
+            if not generated_output.is_current(
+                MODELS / f"{module}_protocol.py",
+                (Path(tmp) / f"{module}_protocol.py").read_text(encoding="utf-8"),
+            )
         ]
     if stale:
         print(
