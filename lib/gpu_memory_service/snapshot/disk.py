@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from blake3 import blake3
-from gpu_memory_service.common.protocol.messages import GetAllocationResponse
 from gpu_memory_service.common.vmm import get_vmm
 from gpu_memory_service.snapshot.backends.pinned_host import (
     PINNED_COPY_CHUNK_SIZE,
@@ -158,16 +157,6 @@ class DeviceToFileWriter:
 
     def __exit__(self, *_: Any) -> None:
         self.close()
-
-
-def plan_shard_layout(
-    allocations_info: Sequence[GetAllocationResponse],
-    shard_size_bytes: int,
-) -> list[Tuple[int, int]]:
-    return _plan_shard_layout(
-        [int(allocation.aligned_size) for allocation in allocations_info],
-        shard_size_bytes,
-    )
 
 
 def write_device_shards(

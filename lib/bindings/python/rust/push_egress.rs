@@ -770,6 +770,7 @@ impl PythonPushEngine {
         // Driver task. In push mode this exists only to run the handler to
         // completion and observe how it ended; the responses themselves never
         // pass through here.
+        let span = tracing::Span::current();
         tokio::spawn(async move {
             let mut driver = driver;
 
@@ -793,7 +794,10 @@ impl PythonPushEngine {
                             .to_string(),
                     );
                 }
-                Some(Err(error)) => sink.close_with_dynamo_error(map_python_exception(error)),
+                Some(Err(error)) => {
+                    let error = span.in_scope(|| map_python_exception(error));
+                    sink.close_with_dynamo_error(error)
+                }
             }
         });
 
