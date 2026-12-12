@@ -84,6 +84,9 @@ class TestPoint:
     prometheus: Optional[PrometheusSnapshot] = None
 
 
+AIPERF_LATENCY_KEYS = ("time_to_first_token", "ttft", "inter_token_latency", "itl")
+
+
 def parse_aiperf_json(path: Path) -> Optional[AiperfResult]:
     """Parse aiperf profile_export_aiperf.json."""
     # Look for the aiperf JSON output in the directory
@@ -100,9 +103,14 @@ def parse_aiperf_json(path: Path) -> Optional[AiperfResult]:
             try:
                 with open(candidate) as f:
                     data = json.load(f)
-                return _extract_aiperf_metrics(data)
-            except (json.JSONDecodeError, KeyError):
+            except json.JSONDecodeError:
                 continue
+            # Skip files without measurements (e.g. config.json), whose
+            # missing latencies would otherwise read as 0 ms.
+            if isinstance(data, dict) and any(
+                isinstance(data.get(k), dict) for k in AIPERF_LATENCY_KEYS
+            ):
+                return _extract_aiperf_metrics(data)
     return None
 
 
@@ -308,6 +316,10 @@ def print_tokio_health(points: list[TestPoint]) -> None:
         )
 
 
+def _ms_cell(result: Optional[AiperfResult], attr: str) -> str:
+    return f"{getattr(result, attr):>12.2f}" if result else f"{'-':>12}"
+
+
 def compare_runs(
     baseline_dir: Path, candidate_dir: Path, threshold_pct: float = 10.0
 ) -> None:
@@ -346,8 +358,17 @@ def compare_runs(
     for key in common_keys:
         bp = baseline_map[key]
         cp = candidate_map[key]
+        label = f"c{key[0]}_isl{key[1]}"
 
         if not bp.aiperf or not cp.aiperf:
+            print(
+                f"{label:>20} "
+                f"{_ms_cell(bp.aiperf, 'ttft_p50_ms')} "
+                f"{_ms_cell(cp.aiperf, 'ttft_p50_ms')} {'-':>8} "
+                f"{_ms_cell(bp.aiperf, 'itl_p50_ms')} "
+                f"{_ms_cell(cp.aiperf, 'itl_p50_ms')} {'-':>8} "
+                f"{'MISSING':>12}"
+            )
             continue
 
         ttft_delta = 0
@@ -369,12 +390,12 @@ def compare_runs(
         status = "OK"
         if ttft_delta > threshold_pct or itl_delta > threshold_pct:
             status = "REGRESSION"
-            regressions.append((f"c{key[0]}_isl{key[1]}", ttft_delta, itl_delta))
+            regressions.append((label, ttft_delta, itl_delta))
         elif ttft_delta < -threshold_pct or itl_delta < -threshold_pct:
             status = "IMPROVED"
 
         print(
-            f"{'c' + str(key[0]) + '_isl' + str(key[1]):>20} "
+            f"{label:>20} "
             f"{bp.aiperf.ttft_p50_ms:>12.2f} {cp.aiperf.ttft_p50_ms:>12.2f} "
             f"{ttft_delta:>+7.1f}% "
             f"{bp.aiperf.itl_p50_ms:>12.2f} {cp.aiperf.itl_p50_ms:>12.2f} "
