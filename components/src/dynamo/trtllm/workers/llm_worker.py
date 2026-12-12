@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+from functools import partial
 from typing import Any, Optional
 
 from huggingface_hub import try_to_load_from_cache
@@ -400,8 +401,33 @@ def _register_memory_routes(runtime, handler) -> None:
 
 
 def _register_profile_routes(runtime, handler) -> None:
-    runtime.register_engine_route("control/start_profile", handler.start_profile)
-    runtime.register_engine_route("control/stop_profile", handler.stop_profile)
+    if runtime.system_status_server_url() is None:
+        logging.debug(
+            "Skipping profiling route registration because DYN_SYSTEM_PORT is disabled"
+        )
+        return
+
+    async def profile_control(action, request: dict) -> dict:
+        if request.get("path"):
+            return {
+                "status": 404,
+                "body": {"status": "error", "message": "Route not found"},
+            }
+        if request.get("method") != "POST":
+            return {
+                "status": 405,
+                "body": {"status": "error", "message": "Method not allowed; use POST"},
+            }
+
+        status, body = await action(request.get("body"))
+        return {"status": status, "body": body}
+
+    runtime.register_engine_http_handler(
+        "control/start_profile", partial(profile_control, handler._start_profile)
+    )
+    runtime.register_engine_http_handler(
+        "control/stop_profile", partial(profile_control, handler._stop_profile)
+    )
     logging.info(
         "Registered engine routes: /engine/control/start_profile, /engine/control/stop_profile"
     )

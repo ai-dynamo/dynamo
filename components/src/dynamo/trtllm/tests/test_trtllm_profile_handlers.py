@@ -6,7 +6,7 @@
 import asyncio
 from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, call, create_autospec
+from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec
 
 import pytest
 import torch
@@ -49,13 +49,21 @@ def handler():
     return handler
 
 
+@pytest.fixture
+def profile_routes(handler):
+    runtime = Mock(spec=["register_engine_http_handler", "system_status_server_url"])
+    runtime.system_status_server_url.return_value = "http://localhost:9090"
+    llm_worker._register_profile_routes(runtime, handler)
+    return {
+        route: callback
+        for (route, callback), _ in runtime.register_engine_http_handler.call_args_list
+    }
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "message"),
-    [("start_profile", "Profiling started"), ("stop_profile", "Profiling stopped")],
-)
+@pytest.mark.parametrize("method", ["start_profile", "stop_profile"])
 @pytest.mark.parametrize("body", [{}, None])
-async def test_profile_call_runs_off_event_loop(handler, method, message, body):
+async def test_profile_call_runs_off_event_loop(handler, method, body):
     event_loop_thread = get_ident()
     engine_call = getattr(handler.engine.llm, method)
 
@@ -64,8 +72,25 @@ async def test_profile_call_runs_off_event_loop(handler, method, message, body):
 
     engine_call.side_effect = check_thread
 
-    assert await getattr(handler, method)(body) == {"status": "ok", "message": message}
+    assert (await getattr(handler, method)(body))["status"] == "ok"
     engine_call.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("confirms_completion", "message"),
+    [(False, "Profiling stop requested"), (True, "Profiling stopped")],
+)
+async def test_stop_profile_reports_backend_guarantee(
+    handler, monkeypatch, confirms_completion, message
+):
+    request_module = SimpleNamespace()
+    if confirms_completion:
+        request_module.PROFILE_STOP_TIMEOUT = "Stop timeout"
+    monkeypatch.setattr(handler_base, "trtllm_request", request_module)
+
+    assert await handler.stop_profile(None) == {"status": "ok", "message": message}
+    handler.engine.llm.stop_profile.assert_called_once_with()
 
 
 @pytest.mark.asyncio
@@ -274,13 +299,20 @@ async def test_profile_method_is_unavailable(handler, method):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["start_profile", "stop_profile"])
 @pytest.mark.parametrize("engine_present", [False, True])
-async def test_profile_engine_is_uninitialized(handler, method, engine_present):
+async def test_profile_engine_is_uninitialized(
+    handler, profile_routes, method, engine_present
+):
     handler.engine = TensorRTLLMEngine({}) if engine_present else None
 
-    assert await getattr(handler, method)({}) == {
-        "status": "error",
-        "message": "Engine not initialized",
+    response = await profile_routes[f"control/{method}"](
+        {"method": "POST", "path": "", "body": {}}
+    )
+
+    assert response == {
+        "status": 503,
+        "body": {"status": "error", "message": "Engine not initialized"},
     }
+    assert await getattr(handler, method)({}) == response["body"]
 
 
 @pytest.mark.asyncio
@@ -298,18 +330,258 @@ async def test_profile_engine_exception(handler, method, message):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start_profile", "stop_profile"])
+@pytest.mark.parametrize(
+    "method", ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "post", "PoSt"]
+)
+async def test_profile_routes_require_post(handler, profile_routes, action, method):
+    response = await profile_routes[f"control/{action}"](
+        {"method": method, "path": "", "body": {}}
+    )
+
+    assert response == {
+        "status": 405,
+        "body": {"status": "error", "message": "Method not allowed; use POST"},
+    }
+    getattr(handler.engine.llm, action).assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start_profile", "stop_profile"])
+async def test_profile_routes_reject_subpaths(handler, profile_routes, action):
+    response = await profile_routes[f"control/{action}"](
+        {"method": "POST", "path": "extra", "body": {}}
+    )
+
+    assert response == {
+        "status": 404,
+        "body": {"status": "error", "message": "Route not found"},
+    }
+    getattr(handler.engine.llm, action).assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start_profile", "stop_profile"])
+@pytest.mark.parametrize(
+    ("executor", "error_message"),
+    [
+        (
+            SimpleNamespace(
+                request_queue=object(),
+                _profile_control_executor=object(),
+                _request_sender=None,
+            ),
+            "Runtime profiling on the TensorRT-LLM IPC proxy requires a single-owner "
+            "request sender. Launch the worker with TRTLLM_PROXY_BATCH_REQUESTS=1 "
+            "or use an RPC orchestrator.",
+        ),
+        (
+            SimpleNamespace(
+                request_queue=object(),
+                _profile_control_executor=None,
+                _request_sender=object(),
+            ),
+            "Runtime profiling is unavailable on this attached TensorRT-LLM IPC proxy.",
+        ),
+        (
+            SimpleNamespace(
+                request_queue=object(),
+                _profile_control_executor=object(),
+                _request_sender=object(),
+            ),
+            None,
+        ),
+        (SimpleNamespace(_profile_control_executor=object()), None),
+    ],
+    ids=["ipc-without-sender", "attached-ipc", "ipc-with-sender", "non-ipc"],
+)
+async def test_profile_routes_require_safe_ipc_sender(
+    handler, profile_routes, action, executor, error_message
+):
+    handler.engine.llm._executor = executor
+    engine_call = getattr(handler.engine.llm, action)
+    response = await profile_routes[f"control/{action}"](
+        {"method": "POST", "path": "", "body": {}}
+    )
+
+    if error_message is not None:
+        assert response == {
+            "status": 503,
+            "body": {"status": "error", "message": error_message},
+        }
+        assert await getattr(handler, action)({}) == response["body"]
+        engine_call.assert_not_called()
+    else:
+        assert response["status"] == 200
+        assert response["body"]["status"] == "ok"
+        engine_call.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start_profile", "stop_profile"])
+@pytest.mark.parametrize("overrides_profile", [False, True])
+async def test_profile_routes_require_executor_implementation(
+    handler, profile_routes, monkeypatch, action, overrides_profile
+):
+    class GenerationExecutor:
+        def start_profile(self):
+            pass
+
+        def stop_profile(self):
+            pass
+
+    class LegacyRayExecutor(GenerationExecutor):
+        pass
+
+    class RayExecutor(GenerationExecutor):
+        def start_profile(self):
+            pass
+
+        def stop_profile(self):
+            pass
+
+    monkeypatch.setattr(handler_base, "GenerationExecutor", GenerationExecutor)
+    executor_type = RayExecutor if overrides_profile else LegacyRayExecutor
+    handler.engine.llm._executor = executor_type()
+    engine_call = getattr(handler.engine.llm, action)
+
+    response = await profile_routes[f"control/{action}"](
+        {"method": "POST", "path": "", "body": {}}
+    )
+
+    if overrides_profile:
+        assert response["status"] == 200
+        assert response["body"]["status"] == "ok"
+        engine_call.assert_called_once_with()
+    else:
+        assert response == {
+            "status": 503,
+            "body": {
+                "status": "error",
+                "message": (
+                    "Runtime profiling is not supported on LegacyRayExecutor "
+                    "in the installed TensorRT-LLM version"
+                ),
+            },
+        }
+        engine_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "body", "error", "status"),
+    [
+        ("start_profile", {"num_steps": 5}, None, 200),
+        ("start_profile", {"num_steps": 0}, None, 400),
+        ("start_profile", {"unsupported": True}, None, 400),
+        ("start_profile", [], None, 400),
+        ("stop_profile", [], None, 400),
+        ("stop_profile", {"unsupported": True}, None, 400),
+        (
+            "start_profile",
+            {},
+            RuntimeError("Profiling is already in progress (or a pending start)"),
+            409,
+        ),
+        ("stop_profile", {}, TimeoutError("Stop timed out"), 504),
+        ("stop_profile", {}, RuntimeError("Confirmed backend stop timeout"), 504),
+        ("stop_profile", {}, RuntimeError("Trace flush failed"), 500),
+        ("start_profile", {}, TimeoutError("Start timed out"), 500),
+    ],
+)
+async def test_profile_routes_map_post_status(
+    handler, profile_routes, monkeypatch, action, body, error, status
+):
+    monkeypatch.setattr(
+        handler_base,
+        "trtllm_request",
+        SimpleNamespace(PROFILE_STOP_TIMEOUT="Confirmed backend stop timeout"),
+    )
+    engine_call = getattr(handler.engine.llm, action)
+    engine_call.side_effect = error
+    response = await profile_routes[f"control/{action}"](
+        {"method": "POST", "path": "", "body": body}
+    )
+
+    assert response["status"] == status
+    assert response["body"]["status"] == ("ok" if status == 200 else "error")
+    if status == 200:
+        engine_call.assert_called_once_with(**body)
+    elif error is None:
+        engine_call.assert_not_called()
+    else:
+        assert response["body"]["message"] == str(error)
+        engine_call.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "cause", "status"),
+    [
+        ("start_profile", RuntimeError("Profiling is already in progress"), 409),
+        ("stop_profile", TimeoutError("Stop timed out"), 504),
+        ("stop_profile", ValueError("Trace export failed"), 500),
+    ],
+)
+async def test_profile_routes_map_rpc_errors(
+    handler, profile_routes, action, cause, status
+):
+    if handler_base.RPCError is None:
+        pytest.skip("TensorRT-LLM RPC error types are unavailable")
+    getattr(handler.engine.llm, action).side_effect = handler_base.RPCError(
+        "Wrapped worker error", cause=cause
+    )
+
+    response = await profile_routes[f"control/{action}"](
+        {"method": "POST", "path": "", "body": {}}
+    )
+
+    assert response == {
+        "status": status,
+        "body": {"status": "error", "message": str(cause)},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start_profile", "stop_profile"])
+@pytest.mark.parametrize("unavailable", ["engine", "api"])
+async def test_profile_routes_return_503_when_unavailable(
+    handler, profile_routes, action, unavailable
+):
+    if unavailable == "engine":
+        handler.engine = None
+    else:
+        delattr(handler.engine.llm, action)
+
+    response = await profile_routes[f"control/{action}"](
+        {"method": "POST", "path": "", "body": {}}
+    )
+    assert response == {"status": 503, "body": await getattr(handler, action)({})}
+    assert response["body"]["status"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_url", [None, "http://localhost:9090"])
 @pytest.mark.parametrize(
     "publish_metrics", [False, True], ids=["no-publisher", "publisher"]
 )
 async def test_init_llm_worker_registers_profile_routes_before_serving(
-    handler, monkeypatch, publish_metrics
+    handler, monkeypatch, publish_metrics, system_url
 ):
     config = parse_args(["--model", "fake-model", "--gpus-per-node", "1"])
     config.publish_metrics = publish_metrics
     config.publish_kv_events = False
     config.publish_forward_pass_metrics = False
 
-    runtime = Mock(spec=["endpoint", "register_engine_route"])
+    runtime = Mock(
+        spec=[
+            "endpoint",
+            "register_engine_route",
+            "register_engine_http_handler",
+            "system_status_server_url",
+        ]
+    )
+    runtime.system_status_server_url.return_value = system_url
     endpoint = runtime.endpoint.return_value
     endpoint.connection_id.return_value = 1
     endpoint.first_token_source = AsyncMock()
@@ -351,16 +623,18 @@ async def test_init_llm_worker_registers_profile_routes_before_serving(
 
     endpoint.serve_endpoint.assert_awaited_once()
     assert endpoint.serve_endpoint.call_args.args == (handler.generate,)
-    assert runtime.register_engine_route.call_args_list == [
-        call("control/start_profile", handler.start_profile),
-        call("control/stop_profile", handler.stop_profile),
-    ]
+    expected_routes = (
+        ["control/start_profile", "control/stop_profile"] if system_url else []
+    )
+    runtime.register_engine_route.assert_not_called()
+    assert [
+        route for (route, _), _ in runtime.register_engine_http_handler.call_args_list
+    ] == expected_routes
     assert [
         name
         for name, _, _ in runtime.mock_calls
-        if name in {"register_engine_route", "endpoint().serve_endpoint"}
+        if name in {"register_engine_http_handler", "endpoint().serve_endpoint"}
     ] == [
-        "register_engine_route",
-        "register_engine_route",
+        *(["register_engine_http_handler"] * len(expected_routes)),
         "endpoint().serve_endpoint",
     ]

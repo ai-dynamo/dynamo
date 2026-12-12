@@ -762,14 +762,24 @@ For TensorRT-LLM, the endpoints are available on Python LLM workers launched
 with `python3 -m dynamo.trtllm` in aggregated, prefill, decode, or multimodal
 encode mode. Diffusion workers and the experimental Rust sidecar have no
 runtime profiling endpoints. Set `DYN_SYSTEM_PORT=9090` when launching the
-worker to enable the system port used in these examples.
+worker to enable the system port used in these examples. Both TensorRT-LLM
+profiling endpoints accept only `POST`.
+
+For TensorRT-LLM `1.4.0rc5` workers using the IPC proxy, set
+`TRTLLM_PROXY_BATCH_REQUESTS=1` at launch so inference and profiling requests
+share a single socket writer.
+
+TensorRT-LLM `1.4.0rc5` creates `output_dir` only on the leader rank. For
+multi-node deployments or ranks with separate working directories, use a shared
+path writable by every rank, such as `/shared/profiler_output`, or precreate the
+directory at the path each rank resolves and grant each rank write access.
 
 All fields are optional. The installed TensorRT-LLM version supplies the
 defaults for omitted fields.
 
 | Field | Description | TensorRT-LLM support |
 |-------|-------------|----------------------|
-| `output_dir` | Non-empty trace directory path on the worker. | Releases with runtime profiling, including `1.4.0rc5`. |
+| `output_dir` | Non-empty trace directory path writable by every rank. | Releases with runtime profiling, including `1.4.0rc5`. |
 | `num_steps` | Engine iterations to capture before stopping automatically. Must be a positive integer. | Releases with runtime profiling, including `1.4.0rc5`. |
 | `start_step` | Engine iterations to skip before capturing. Must be a non-negative integer. | Releases with runtime profiling, including `1.4.0rc5`. |
 | `activities` | Non-empty list of activity names: `CPU`, `GPU`, `CUDA`, `MEM`, or `CUDA_PROFILER` (case-insensitive). `MEM` requires a build that exposes `profile_memory`. | Releases with runtime profiling, including `1.4.0rc5`. |
@@ -785,8 +795,15 @@ To capture 10 engine iterations on a TensorRT-LLM worker, start profiling with
 ```bash
 curl -X POST http://localhost:9090/engine/control/start_profile \
   -H "Content-Type: application/json" \
-  -d '{"output_dir": "./profiler_output", "num_steps": 10, "activities": ["CPU", "GPU"]}'
+  -d '{"output_dir": "/shared/profiler_output", "num_steps": 10, "activities": ["CPU", "GPU"]}'
 ```
+
+To stop profiling manually, send an empty body or `{}`. With TensorRT-LLM
+`1.4.0rc5`, the response says `Profiling stop requested`. The acknowledgment can
+time out, and peer ranks can still be writing traces when the call returns.
+Newer builds with all-rank flush confirmation return `Profiling stopped`
+after every rank has flushed its trace. They report a stop timeout or trace
+export error as a failure.
 
 For vLLM, pass the optional `profile_prefix` field when starting a profile.
 

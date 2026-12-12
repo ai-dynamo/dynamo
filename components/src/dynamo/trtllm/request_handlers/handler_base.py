@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Optional, Protocol, Union
 
 import numpy as np
 import torch
+from tensorrt_llm.executor import request as trtllm_request
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.utils import RequestError
@@ -41,6 +42,16 @@ except ImportError:  # older TRT-LLM
     PreprocessedInputs = None
 from tensorrt_llm.sampling_params import GuidedDecodingParams
 from tensorrt_llm.scheduling_params import SchedulingParams
+
+try:
+    from tensorrt_llm.executor.executor import GenerationExecutor
+except ImportError:  # TensorRT-LLM executor internals vary by version.
+    GenerationExecutor = None
+
+try:
+    from tensorrt_llm.executor.rpc.rpc_common import RPCError, RPCTimeout
+except ImportError:  # Older TensorRT-LLM builds may omit these RPC types.
+    RPCError = RPCTimeout = None
 
 from dynamo._core import Client, Context
 from dynamo.common.backend import logprobs as _shared_logprobs
@@ -114,6 +125,76 @@ _PROFILE_PARAMETERS = frozenset(
     }
 )
 _PROFILE_ACTIVITIES = frozenset({"CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"})
+
+
+class _ProfileUnavailable(RuntimeError):
+    """The worker cannot safely run the requested profiling control."""
+
+
+def _check_profile_executor_support(llm, method_name: str) -> None:
+    executor = getattr(llm, "_executor", None)
+    if executor is None:
+        return
+    if (
+        GenerationExecutor is not None
+        and isinstance(executor, GenerationExecutor)
+        and getattr(type(executor), method_name, None)
+        is getattr(GenerationExecutor, method_name, None)
+    ):
+        raise _ProfileUnavailable(
+            f"Runtime profiling is not supported on {type(executor).__name__} "
+            "in the installed TensorRT-LLM version"
+        )
+    if getattr(executor, "request_queue", None) is not None:
+        if getattr(executor, "_profile_control_executor", None) is None:
+            raise _ProfileUnavailable(
+                "Runtime profiling is unavailable on this attached TensorRT-LLM IPC proxy."
+            )
+        if getattr(executor, "_request_sender", None) is None:
+            raise _ProfileUnavailable(
+                "Runtime profiling on the TensorRT-LLM IPC proxy requires a single-owner "
+                "request sender. Launch the worker with TRTLLM_PROXY_BATCH_REQUESTS=1 "
+                "or use an RPC orchestrator."
+            )
+
+
+def _backend_confirms_stop_completion() -> bool:
+    # Older builds do not expose this marker for all-rank flush confirmation.
+    return hasattr(trtllm_request, "PROFILE_STOP_TIMEOUT")
+
+
+def _profile_error(http_status: int, message: str) -> tuple[int, dict]:
+    return http_status, {"status": "error", "message": message}
+
+
+def _unsupported_profile_parameters(names) -> tuple[int, dict]:
+    return _profile_error(
+        400, f"Unsupported profiling parameter(s): {', '.join(sorted(map(str, names)))}"
+    )
+
+
+def _profile_backend_error(exc: Exception, *, stopping: bool) -> tuple[int, dict]:
+    # The RPC proxy may wrap the worker's exception.
+    error = exc
+    if RPCError is not None and isinstance(exc, RPCError) and exc.cause is not None:
+        error = exc.cause
+    message = str(error)
+    if stopping:
+        timeout_message = getattr(trtllm_request, "PROFILE_STOP_TIMEOUT", None)
+        if (
+            isinstance(error, TimeoutError)
+            or (RPCTimeout is not None and isinstance(error, RPCTimeout))
+            or message == timeout_message
+        ):
+            return _profile_error(504, message)
+    else:
+        if isinstance(error, RuntimeError) and message.startswith(
+            ("Profiling is already in progress", "Profiling already in progress")
+        ):
+            return _profile_error(409, message)
+        if isinstance(error, ValueError):
+            return _profile_error(400, message)
+    return _profile_error(500, message)
 
 
 def _validate_profile_parameters(kwargs: dict) -> None:
@@ -574,35 +655,48 @@ class HandlerBase(BaseGenerativeHandler):
                 logger.error("resume_memory_occupation failed: %s", exc)
                 return {"status": "error", "message": str(exc)}
 
-    async def start_profile(self, body: dict) -> dict:
+    def _profile_method(self, name: str):
+        engine = self.engine
+        if engine is None:
+            raise _ProfileUnavailable("Engine not initialized")
+        try:
+            llm = engine.llm
+        except RuntimeError as exc:
+            if str(exc) == "Engine not initialized":
+                raise _ProfileUnavailable("Engine not initialized") from exc
+            raise
+        if llm is None:
+            raise _ProfileUnavailable("Engine not initialized")
+        _check_profile_executor_support(llm, name)
+        method = getattr(llm, name, None)
+        if not callable(method):
+            raise _ProfileUnavailable(
+                f"{name} is unavailable in the installed TensorRT-LLM version"
+            )
+        return method
+
+    async def start_profile(self, body: Any) -> dict:
         """Start runtime profiling with the supplied TensorRT-LLM options."""
+        _, result = await self._start_profile(body)
+        return result
+
+    async def _start_profile(self, body: Any) -> tuple[int, dict]:
         kwargs = {} if body is None else body
         if not isinstance(kwargs, dict):
-            return {"status": "error", "message": "Expected a JSON object"}
+            return _profile_error(400, "Expected a JSON object")
 
         unknown = kwargs.keys() - _PROFILE_PARAMETERS
         if unknown:
-            names = ", ".join(sorted(map(str, unknown)))
-            return {
-                "status": "error",
-                "message": f"Unsupported profiling parameter(s): {names}",
-            }
+            return _unsupported_profile_parameters(unknown)
 
         # Validation errors inside the executor can terminate the IPC worker.
         try:
             _validate_profile_parameters(kwargs)
         except ValueError as exc:
-            return {"status": "error", "message": str(exc)}
+            return _profile_error(400, str(exc))
 
         try:
-            if self.engine is None:
-                raise RuntimeError("Engine not initialized")
-            llm = self.engine.llm
-            start_fn = getattr(llm, "start_profile", None)
-            if not callable(start_fn):
-                raise RuntimeError(
-                    "start_profile is unavailable in the installed TensorRT-LLM version"
-                )
+            start_fn = self._profile_method("start_profile")
 
             try:
                 parameters = inspect.signature(start_fn).parameters
@@ -621,13 +715,11 @@ class HandlerBase(BaseGenerativeHandler):
                 activity.upper() == "MEM"
                 for activity in (kwargs.get("activities") or ())
             ):
-                return {
-                    "status": "error",
-                    "message": (
-                        "Unsupported profiling activity in the installed "
-                        "TensorRT-LLM version: MEM"
-                    ),
-                }
+                return _profile_error(
+                    400,
+                    "Unsupported profiling activity in the installed "
+                    "TensorRT-LLM version: MEM",
+                )
 
             if parameters is not None and not any(
                 param.kind is inspect.Parameter.VAR_KEYWORD
@@ -635,41 +727,47 @@ class HandlerBase(BaseGenerativeHandler):
             ):
                 unsupported = kwargs.keys() - accepted
                 if unsupported:
-                    return {
-                        "status": "error",
-                        "message": (
-                            "Unsupported profiling parameter(s) in the installed "
-                            f"TensorRT-LLM version: {', '.join(sorted(unsupported))}"
-                        ),
-                    }
+                    return _profile_error(
+                        400,
+                        "Unsupported profiling parameter(s) in the installed "
+                        f"TensorRT-LLM version: {', '.join(sorted(unsupported))}",
+                    )
 
             # The synchronous profiler can block on executor acknowledgments.
             await asyncio.to_thread(start_fn, **kwargs)
-            return {"status": "ok", "message": "Profiling started"}
+            return 200, {"status": "ok", "message": "Profiling started"}
+        except _ProfileUnavailable as exc:
+            return _profile_error(503, str(exc))
         except Exception as exc:
             logger.error("Failed to start profiling: %s", exc)
-            return {"status": "error", "message": str(exc)}
+            return _profile_backend_error(exc, stopping=False)
 
-    async def stop_profile(self, body: dict) -> dict:
-        """Stop runtime profiling and flush traces."""
+    async def stop_profile(self, body: Any) -> dict:
+        """Request a profiling stop and report the backend's flush guarantee."""
+        _, result = await self._stop_profile(body)
+        return result
+
+    async def _stop_profile(self, body: Any) -> tuple[int, dict]:
         if body is not None and not isinstance(body, dict):
-            return {"status": "error", "message": "Expected a JSON object"}
+            return _profile_error(400, "Expected a JSON object")
+        if body:
+            return _unsupported_profile_parameters(body)
 
         try:
-            if self.engine is None:
-                raise RuntimeError("Engine not initialized")
-            llm = self.engine.llm
-            stop_fn = getattr(llm, "stop_profile", None)
-            if not callable(stop_fn):
-                raise RuntimeError(
-                    "stop_profile is unavailable in the installed TensorRT-LLM version"
-                )
-
+            stop_fn = self._profile_method("stop_profile")
             await asyncio.to_thread(stop_fn)
-            return {"status": "ok", "message": "Profiling stopped"}
+        except _ProfileUnavailable as exc:
+            return _profile_error(503, str(exc))
         except Exception as exc:
             logger.error("Failed to stop profiling: %s", exc)
-            return {"status": "error", "message": str(exc)}
+            return _profile_backend_error(exc, stopping=True)
+
+        message = (
+            "Profiling stopped"
+            if _backend_confirms_stop_completion()
+            else "Profiling stop requested"
+        )
+        return 200, {"status": "ok", "message": message}
 
     @staticmethod
     def _extract_logprobs(
