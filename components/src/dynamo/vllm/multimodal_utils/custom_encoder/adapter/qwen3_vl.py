@@ -43,6 +43,13 @@ def _spatial_merge_size(model_config: Any) -> int:
     return value
 
 
+def _embedding_width(model_config: Any) -> int:
+    vision_config = model_config.hf_config.vision_config
+    # vLLM splits each row into the merger output plus one slice per deepstack level.
+    levels = getattr(vision_config, "deepstack_visual_indexes", None) or ()
+    return vision_config.out_hidden_size * (1 + len(levels))
+
+
 @dataclass(frozen=True)
 class Qwen3VLImageEncoding:
     """Packed Qwen image features and their pre-merge grid."""
@@ -56,6 +63,7 @@ class Qwen3VLNativeAdapter(CustomEncoderAdapter[Qwen3VLImageEncoding]):
 
     def __init__(self, model_config: Any) -> None:
         self._spatial_merge_size = _spatial_merge_size(model_config)
+        self._embedding_width = _embedding_width(model_config)
 
     def prepare_prompt(
         self,
@@ -102,6 +110,11 @@ class Qwen3VLNativeAdapter(CustomEncoderAdapter[Qwen3VLImageEncoding]):
             )
         if embeddings.shape[0] < 1:
             raise ValueError(f"Qwen image {index} has no embedding rows")
+        if embeddings.shape[1] != self._embedding_width:
+            raise ValueError(
+                f"Qwen image {index} embeddings have width {embeddings.shape[1]}; "
+                f"the decoder needs {self._embedding_width}"
+            )
         if embeddings.device.type != "cpu":
             raise ValueError(f"Qwen image {index} embeddings must be on CPU")
 

@@ -29,14 +29,16 @@ class _QwenBackend(VisionEncoderBackend):
         raise NotImplementedError
 
 
-def _adapter(architecture: str = "Qwen3VLForConditionalGeneration"):
+def _adapter(architecture: str = "Qwen3VLForConditionalGeneration", **vision):
     return create_custom_encoder_adapter(
         _QwenBackend(),
         SimpleNamespace(
             is_multimodal_model=True,
             architectures=[architecture],
             hf_config=SimpleNamespace(
-                vision_config=SimpleNamespace(spatial_merge_size=2)
+                vision_config=SimpleNamespace(
+                    spatial_merge_size=2, out_hidden_size=8, **vision
+                )
             ),
         ),
         SimpleNamespace(),
@@ -101,8 +103,21 @@ def test_qwen3_vl_adapter_rejects_empty_artifacts():
             Qwen3VLImageEncoding(torch.empty((2, 8)), (1, 2, 2)),
             "grid .* requires 1",
         ),
+        (
+            Qwen3VLImageEncoding(torch.empty((1, 6)), (1, 2, 2)),
+            "width 6; the decoder needs 8",
+        ),
     ],
 )
 def test_qwen3_vl_adapter_validates_artifacts(artifact, match):
     with pytest.raises((TypeError, ValueError), match=match):
         _adapter().prepare_prompt([100, 101, 102], [artifact])
+
+
+def test_qwen3_vl_adapter_requires_deepstack_width():
+    adapter = _adapter(deepstack_visual_indexes=[5, 11, 17])
+
+    with pytest.raises(ValueError, match="width 8; the decoder needs 32"):
+        adapter.prepare_prompt(
+            [100, 101, 102], [Qwen3VLImageEncoding(torch.empty((1, 8)), (1, 2, 2))]
+        )
