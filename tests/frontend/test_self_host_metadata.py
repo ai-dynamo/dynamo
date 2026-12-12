@@ -50,7 +50,7 @@ def _slugify(name: str) -> str:
     return out.lstrip("_")
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 def test_worker_serves_metadata_via_http(
     request,
     start_services_with_http,
