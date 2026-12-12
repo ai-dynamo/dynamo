@@ -1980,6 +1980,7 @@ class TestGenerateLocally:
             ),
             # Only a decode leg with a remote prefill makes this migratable.
             RequestError("Error in kv cache transfer for generation requests"),
+            RequestError("Request timed out (KV transfer)"),
         ],
         ids=[
             "fatal-error",
@@ -1989,6 +1990,7 @@ class TestGenerateLocally:
             "schema-internal-error",
             "regex-internal-error",
             "aggregated-kv-transfer",
+            "aggregated-kv-transfer-timeout",
         ],
     )
     async def test_error_during_iteration_keeps_existing_handling(self, error):
@@ -2121,9 +2123,17 @@ class TestGenerateLocally:
         [
             ("Error in kv cache transfer for generation requests", Disconnected),
             ("Disagg KV cache transfer error", Disconnected),
+            ("Request timed out (KV transfer)", Disconnected),
+            ("Request 123 timed out", None),
             ("request failed", None),
         ],
-        ids=["decode-kv-transfer", "decode-adp-kv-transfer", "decode-other-error"],
+        ids=[
+            "decode-kv-transfer",
+            "decode-adp-kv-transfer",
+            "decode-adp-kv-transfer-timeout",
+            "decode-generic-timeout",
+            "decode-other-error",
+        ],
     )
     async def test_kv_transfer_error_during_decode_is_migratable(
         self, error_msg, expected

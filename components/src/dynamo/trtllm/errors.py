@@ -49,11 +49,11 @@ def reports_engine_death(error: BaseException) -> bool:
     )
 
 
-# TRT-LLM fails a decode request with one of these when its prefill KV cache never
-# arrived (attention-DP uses the second); match the prefix until there is a typed code.
+# Match specific KV transfer diagnostics until the engine exposes a typed code.
 _KV_TRANSFER_FAILURE_PREFIXES = (
     "Error in kv cache transfer for generation requests",
     "Disagg KV cache transfer error",
+    "Request timed out (KV transfer)",
 )
 
 
