@@ -8,6 +8,7 @@ use crate::protocols::{RoutingConstraints, WorkerConfigLike};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::FullRankCounts;
+use rustc_hash::FxHashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkerEligibilityError {
@@ -46,6 +47,7 @@ struct RejectCheck<'a> {
 pub struct RoutingEligibility<'a> {
     allowed_worker_ids: Option<&'a HashSet<WorkerId>>,
     overloaded_worker_ids: Option<&'a HashSet<WorkerId>>,
+    overloaded_ranks: Option<&'a FxHashSet<WorkerWithDpRank>>,
     available_worker_ids: Option<&'a WorkerIdSet>,
     pinned_worker: Option<WorkerWithDpRank>,
     affinity_target: Option<WorkerAffinityTarget>,
@@ -64,6 +66,7 @@ impl<'a> RoutingEligibility<'a> {
         Self {
             allowed_worker_ids,
             overloaded_worker_ids,
+            overloaded_ranks: None,
             available_worker_ids: None,
             pinned_worker,
             affinity_target: None,
@@ -118,6 +121,16 @@ impl<'a> RoutingEligibility<'a> {
         self
     }
 
+    /// Attach request-path overload leases scoped to one DP rank.
+    #[inline]
+    pub fn with_overloaded_ranks(
+        mut self,
+        overloaded_ranks: Option<&'a FxHashSet<WorkerWithDpRank>>,
+    ) -> Self {
+        self.overloaded_ranks = overloaded_ranks;
+        self
+    }
+
     #[inline]
     pub fn is_worker_available(&self, worker_id: WorkerId) -> bool {
         self.available_worker_ids
@@ -150,6 +163,12 @@ impl<'a> RoutingEligibility<'a> {
     pub fn is_worker_overloaded(&self, worker_id: WorkerId) -> bool {
         self.overloaded_worker_ids
             .is_some_and(|worker_ids| worker_ids.contains(&worker_id))
+    }
+
+    #[inline]
+    pub fn is_rank_overloaded(&self, worker: WorkerWithDpRank) -> bool {
+        self.overloaded_ranks
+            .is_some_and(|ranks| ranks.contains(&worker))
     }
 
     #[inline]
@@ -192,7 +211,9 @@ impl<'a> RoutingEligibility<'a> {
                 continue;
             }
 
-            if self.allows_worker(worker_id, config) {
+            if self.allows_worker(worker_id, config)
+                && self.any_allowed_worker_rank(worker_id, config, &mut |_, _| true)
+            {
                 return true;
             }
         }
@@ -254,6 +275,7 @@ impl<'a> RoutingEligibility<'a> {
         }
 
         if self.is_worker_overloaded(worker.worker_id)
+            || self.is_rank_overloaded(worker)
             || self.is_worker_full(worker.worker_id, config.data_parallel_size())
         {
             return Err(WorkerEligibilityError::WorkerOverloaded {
@@ -291,10 +313,12 @@ impl<'a> RoutingEligibility<'a> {
             let dp_start = config.data_parallel_start_rank();
             let dp_end = dp_start + config.data_parallel_size();
             if let Some(dp_rank) = target.dp_rank {
+                let worker = WorkerWithDpRank::new(target.worker_id, dp_rank);
                 return (dp_start..dp_end).contains(&dp_rank)
-                    && predicate(WorkerWithDpRank::new(target.worker_id, dp_rank), config);
+                    && !self.is_rank_overloaded(worker)
+                    && predicate(worker, config);
             }
-            return any_worker_rank(target.worker_id, config, &mut predicate);
+            return self.any_allowed_worker_rank(target.worker_id, config, &mut predicate);
         }
 
         // Walk the smaller inclusion set when it is much smaller than the workers. Hash
@@ -327,7 +351,7 @@ impl<'a> RoutingEligibility<'a> {
                 continue;
             }
 
-            if any_worker_rank(worker_id, config, &mut predicate) {
+            if self.any_allowed_worker_rank(worker_id, config, &mut predicate) {
                 return true;
             }
         }
@@ -351,7 +375,7 @@ impl<'a> RoutingEligibility<'a> {
                 continue;
             };
             if self.allows_worker(worker_id, config)
-                && any_worker_rank(worker_id, config, predicate)
+                && self.any_allowed_worker_rank(worker_id, config, predicate)
             {
                 return true;
             }
@@ -372,17 +396,22 @@ impl<'a> RoutingEligibility<'a> {
         }
         let ranks = config.data_parallel_start_rank()
             ..config.data_parallel_start_rank() + config.data_parallel_size();
-        // A target that names a full rank stops restricting selection, even while another rank
-        // keeps the worker below the reject thresholds. Selection itself still skips only full
-        // workers (see the TODO on `is_worker_full`).
-        target.dp_rank.map_or(!ranks.is_empty(), |rank| {
-            ranks.contains(&rank)
-                && !self.reject.is_some_and(|check| {
-                    check
-                        .full_ranks
-                        .rank_counted_full(WorkerWithDpRank::new(target.worker_id, rank))
-                })
-        })
+        match target.dp_rank {
+            // A target that names an overloaded or full rank stops restricting selection, even
+            // while another rank keeps the worker below the reject thresholds. Selection itself
+            // still skips only full workers (see the TODO on `is_worker_full`).
+            Some(rank) => {
+                let worker = WorkerWithDpRank::new(target.worker_id, rank);
+                ranks.contains(&rank)
+                    && !self.is_rank_overloaded(worker)
+                    && !self
+                        .reject
+                        .is_some_and(|check| check.full_ranks.rank_counted_full(worker))
+            }
+            None => ranks
+                .map(|rank| WorkerWithDpRank::new(target.worker_id, rank))
+                .any(|worker| !self.is_rank_overloaded(worker)),
+        }
     }
 
     pub fn for_each_eligible_worker_rank<C, F>(&self, workers: &HashMap<WorkerId, C>, mut visit: F)
@@ -410,17 +439,29 @@ impl<'a> RoutingEligibility<'a> {
             worker_id: pinned_worker.worker_id,
         })
     }
-}
 
-#[inline]
-fn any_worker_rank<C, F>(worker_id: WorkerId, config: &C, predicate: &mut F) -> bool
-where
-    C: WorkerConfigLike,
-    F: FnMut(WorkerWithDpRank, &C) -> bool,
-{
-    let dp_start = config.data_parallel_start_rank();
-    let dp_end = dp_start + config.data_parallel_size();
-    (dp_start..dp_end).any(|dp_rank| predicate(WorkerWithDpRank::new(worker_id, dp_rank), config))
+    #[inline]
+    fn any_allowed_worker_rank<C, F>(
+        &self,
+        worker_id: WorkerId,
+        config: &C,
+        predicate: &mut F,
+    ) -> bool
+    where
+        C: WorkerConfigLike,
+        F: FnMut(WorkerWithDpRank, &C) -> bool,
+    {
+        let dp_start = config.data_parallel_start_rank();
+        let dp_end = dp_start + config.data_parallel_size();
+        let Some(overloaded) = self.overloaded_ranks else {
+            return (dp_start..dp_end)
+                .any(|dp_rank| predicate(WorkerWithDpRank::new(worker_id, dp_rank), config));
+        };
+        (dp_start..dp_end).any(|dp_rank| {
+            let worker = WorkerWithDpRank::new(worker_id, dp_rank);
+            !overloaded.contains(&worker) && predicate(worker, config)
+        })
+    }
 }
 
 pub(super) fn worker_config_for_rank<C: WorkerConfigLike>(
@@ -582,6 +623,42 @@ mod tests {
             result.err(),
             Some(WorkerEligibilityError::WorkerOverloaded { worker_id: 7 })
         );
+    }
+
+    #[test]
+    fn rank_overload_excludes_only_that_rank() {
+        let workers = workers();
+        let overloaded = FxHashSet::from_iter([WorkerWithDpRank::new(7, 3)]);
+        let constraints = RoutingConstraints::default();
+        let eligibility = RoutingEligibility::new(None, None, None, &constraints)
+            .with_overloaded_ranks(Some(&overloaded));
+        let mut ranks = Vec::new();
+
+        eligibility.for_each_eligible_worker_rank(&workers, |worker, _| ranks.push(worker));
+
+        assert_eq!(
+            ranks,
+            vec![WorkerWithDpRank::new(7, 2), WorkerWithDpRank::new(7, 4)]
+        );
+        assert!(eligibility.has_eligible_worker(workers.iter().map(|(&id, config)| (id, config))));
+        assert_eq!(
+            eligibility
+                .validate_worker_rank(&workers, WorkerWithDpRank::new(7, 3))
+                .err(),
+            Some(WorkerEligibilityError::WorkerOverloaded { worker_id: 7 })
+        );
+    }
+
+    #[test]
+    fn all_rank_overloads_make_worker_ineligible() {
+        let workers = workers();
+        let overloaded = FxHashSet::from_iter((2..5).map(|rank| WorkerWithDpRank::new(7, rank)));
+        let constraints = RoutingConstraints::default();
+        let eligibility = RoutingEligibility::new(None, None, None, &constraints)
+            .with_overloaded_ranks(Some(&overloaded));
+
+        assert!(!eligibility.has_eligible_worker(workers.iter().map(|(&id, config)| (id, config))));
+        assert!(!eligibility.any_eligible_worker_rank(&workers, |_, _| true));
     }
 
     #[test]

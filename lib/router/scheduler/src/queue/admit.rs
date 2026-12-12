@@ -114,13 +114,19 @@ impl<
             &self.full_ranks,
             true,
             eligibility_refresh,
-            |workers, eligibility, _, available_worker_ids, overloaded_worker_ids| {
+            |workers,
+             eligibility,
+             _,
+             available_worker_ids,
+             overloaded_worker_ids,
+             overloaded_ranks| {
                 let prepared = self.adopt_prepared_rows(
                     prepared,
                     request,
                     workers,
                     available_worker_ids,
                     overloaded_worker_ids,
+                    overloaded_ranks.map(|snapshot| &snapshot.ranks),
                 );
                 let trace = if admitted {
                     self.selection_trace.get().copied()
@@ -171,6 +177,9 @@ impl<
                                 overloaded_worker_ids.map(|ids| ids.as_ref()),
                                 None,
                                 &request.routing_constraints,
+                            )
+                            .with_overloaded_ranks(
+                                overloaded_ranks.map(|snapshot| snapshot.ranks.as_ref()),
                             )
                             .with_available_workers(available_worker_ids.map(|ids| ids.as_ref()))
                             .with_full_worker_ranks(&self.full_ranks);

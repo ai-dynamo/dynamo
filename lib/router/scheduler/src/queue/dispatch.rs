@@ -51,6 +51,8 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     gate: Option<&'a dyn DispatchGate>,
     /// The earliest recheck a held head asked for.
     gate_recheck_at: &'a Cell<Option<Instant>>,
+    /// The earliest rank lease expiry that can make a blocked head dispatchable.
+    rank_recheck_at: &'a Cell<Option<Instant>>,
     reject: Option<&'a RejectThresholdsProvider>,
     full_ranks: &'a mut FullRankCounts,
     /// Whether this pass has recorded `full_ranks` yet.
@@ -102,8 +104,8 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             self.full_ranks,
             false,
             queued.eligibility_refresh.as_ref(),
-            |configs, routing, _, _, _| {
-                if !all_eligible_workers_full(
+            |configs, routing, _, _, _, overloaded_ranks| {
+                let check = if !all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
                     configs,
                     class.busy_thresholds,
@@ -120,7 +122,18 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                     LaneCheck::Blocked(BlockReason::Fallback)
                 } else {
                     LaneCheck::Blocked(BlockReason::Capacity)
+                };
+                if check != LaneCheck::Dispatch
+                    && let Some(snapshot) = overloaded_ranks
+                    && snapshot.next_expiry > Instant::now()
+                {
+                    self.rank_recheck_at.set(Some(
+                        self.rank_recheck_at
+                            .get()
+                            .map_or(snapshot.next_expiry, |at| at.min(snapshot.next_expiry)),
+                    ));
                 }
+                check
             },
         );
         if shared_answer {
@@ -176,6 +189,7 @@ impl<
         ) -> R,
     ) -> R {
         let gate_recheck_at = Cell::new(self.gate_recheck_at);
+        let rank_recheck_at = Cell::new(self.rank_recheck_at);
         self.class_room.clear();
         self.class_room.resize(self.pending.class_count(), None);
         let mut pass = DispatchPass {
@@ -184,6 +198,7 @@ impl<
             workers: &self.workers_with_configs,
             gate,
             gate_recheck_at: &gate_recheck_at,
+            rank_recheck_at: &rank_recheck_at,
             reject: self.reject_thresholds.as_ref(),
             full_ranks: &mut self.gate_full_ranks,
             full_ranks_fresh: false,
@@ -192,6 +207,10 @@ impl<
         };
         let result = ask(&mut self.pending, &mut pass, self.head_refresher.as_ref());
         self.gate_recheck_at = gate_recheck_at.get();
+        self.rank_recheck_at = rank_recheck_at.get();
+        if self.pending.pending_count() == 0 {
+            self.rank_recheck_at = None;
+        }
         result
     }
 

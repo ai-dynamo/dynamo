@@ -20,8 +20,9 @@ use super::queue::{
 use super::selector::{WorkerSelector, log_selection};
 use super::types::{
     AdmissionAttempt, AdmittedSchedulingResponse, AdvisorySchedulingResponse, AttemptId,
-    KvSchedulerError, NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, PotentialLoad,
-    ScheduleRequest, SchedulingRequest, SchedulingResponse, WorkerAvailabilityProvider,
+    KvSchedulerError, NonMaxOverlapSelectionObserver, OverloadedRankProvider,
+    OverloadedWorkerProvider, PotentialLoad, ScheduleRequest, SchedulingRequest,
+    SchedulingResponse, WorkerAvailabilityProvider,
 };
 use crate::protocols::WorkerConfigLike;
 use crate::selector::WorkerCapacityExt;
@@ -186,6 +187,7 @@ where
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         overlap_scores_refresh: Option<Arc<RF>>,
         overloaded_worker_provider: Option<OverloadedWorkerProvider>,
+        overloaded_rank_provider: Option<OverloadedRankProvider>,
         available_worker_provider: Option<WorkerAvailabilityProvider>,
         reject_thresholds: Option<RejectThresholdsProvider>,
         recheck_interval: Duration,
@@ -203,6 +205,7 @@ where
             prefill_load_estimator,
             overlap_scores_refresh,
             overloaded_worker_provider,
+            overloaded_rank_provider,
             available_worker_provider,
             reject_thresholds,
         ));
@@ -2261,6 +2264,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Duration::from_secs(60),
             true,
             cancel_token.clone(),
@@ -2314,6 +2318,7 @@ mod tests {
             DefaultWorkerSelector::new(None, "test"),
             None,
             None::<Arc<NoopOverlapScoresRefresh>>,
+            None,
             None,
             None,
             None,
