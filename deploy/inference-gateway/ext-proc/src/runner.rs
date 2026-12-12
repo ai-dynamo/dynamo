@@ -21,7 +21,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::tokio_runtime::{self, TaskKind};
-use crate::{EppMode, EppStandaloneConfig, ExtProcServer, Router, metrics};
+use crate::{EppMode, EppStandaloneConfig, ExtProcServer, Router, metrics, server};
 
 const GRPC_PORT: u16 = 9002;
 const HEALTH_PORT: u16 = 9003;
@@ -416,7 +416,15 @@ async fn serve<P: crate::EndpointPicker>(
         })
     };
 
-    let server = ExtProcServer::new(picker);
+    let server = ExtProcServer::new(picker)
+        .with_max_request_body_bytes(parse_env(
+            "DYN_EPP_MAX_REQUEST_BODY_BYTES",
+            server::DEFAULT_MAX_BODY_BYTES,
+        ))
+        .with_max_response_body_bytes(parse_env(
+            "DYN_EPP_MAX_RESPONSE_BODY_BYTES",
+            server::DEFAULT_MAX_BODY_BYTES,
+        ));
     // Default to TLS. Verified working with kGateway (`appProtocol: http2`
     // upstreams negotiate h2 over TLS via ALPN when the cert is presented).
     // Set DYN_SECURE_SERVING=false to fall back to plaintext h2c, e.g. for
