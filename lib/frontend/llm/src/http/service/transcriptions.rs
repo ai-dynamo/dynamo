@@ -33,12 +33,13 @@ use super::{
     },
     service_v2,
 };
-use dynamo_error::request_was_rejected;
 use dynamo_frontend_protocols::openai::transcriptions::{
     NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
 };
 use dynamo_http_server::{disconnect::create_connection_monitor, request::get_body_limit};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
+use dynamo_metrics::request::{
+    CancellationLabels, Endpoint, ErrorType, request_rejection_is_counted,
+};
 
 #[derive(Default)]
 struct TranscriptionForm {
@@ -296,7 +297,7 @@ async fn dispatch_audio_transcription(
 
     let stream = engine.generate(request).await.map_err(|error| {
         let is_validation = error_is_invalid_argument(error.as_ref());
-        if request_was_rejected(error.as_ref()) {
+        if request_rejection_is_counted(error.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, Endpoint::Transcriptions);

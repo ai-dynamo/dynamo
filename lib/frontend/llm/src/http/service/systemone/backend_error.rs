@@ -22,7 +22,7 @@ pub(super) fn classify(
             public_message: "scoring worker capacity is exhausted",
             detail: "backend capacity exhausted".to_string(),
             retry_after: true,
-            is_capacity_exhausted: true,
+            is_rejected: true,
         };
     }
     if let Some(error) = find_canonical_error_in_chain(cause) {
@@ -44,7 +44,10 @@ pub(super) fn classify(
                 public_message,
                 detail: error.reason().as_str().to_string(),
                 retry_after: class == ErrorClass::CapacityExhausted,
-                is_capacity_exhausted: class == ErrorClass::CapacityExhausted,
+                is_rejected: matches!(
+                    class,
+                    ErrorClass::RateLimited | ErrorClass::CapacityExhausted
+                ),
             };
         }
     }
