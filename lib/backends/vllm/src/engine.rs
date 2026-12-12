@@ -11,11 +11,13 @@ use async_trait::async_trait;
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
-    AsyncEngineContext, DisaggregationMode, DynamoError, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl, WorkerConfig,
+    AsyncEngineContext, BackendError, DisaggregationMode, DynamoError, ErrorType, GenerateContext,
+    KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl,
+    WorkerConfig,
 };
 use dynamo_lora::{LoRADownloader, lora_serving_enabled};
 use dynamo_runtime::component::Endpoint;
+use dynamo_runtime::error::RetryHint;
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
@@ -55,6 +57,20 @@ pub struct VllmEngine {
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
     LLMEngineOutput::cancelled()
         .with_usage(state.completion_usage(state.reported_completion_tokens(), None))
+}
+
+fn generate_stream_error(status: tonic::Status, has_prefill_handoff: bool) -> DynamoError {
+    if has_prefill_handoff
+        && status.code() == tonic::Code::Internal
+        && status.message() == "engine failed during generation"
+    {
+        return DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message("GenerateStream: engine failed during generation (Internal)")
+            .retry_hint(RetryHint::KvTransferFailed)
+            .build();
+    }
+    client::stream_status_to_dynamo("GenerateStream", status)
 }
 
 /// What [`VllmEngine::connect`] needs beyond what vLLM reports about itself.
@@ -855,6 +871,7 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
+        let has_prefill_handoff = self.mode.is_decode() && request.prefill_result.is_some();
         let mut proto_request = build_generate_request(request, request_id, self.mode)?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
@@ -983,7 +1000,7 @@ impl LLMEngine for VllmEngine {
                         break;
                     }
                     Err(status) => {
-                        yield Err(client::stream_status_to_dynamo("GenerateStream", status));
+                        yield Err(generate_stream_error(status, has_prefill_handoff));
                         break;
                     }
                 }
@@ -1529,8 +1546,54 @@ mod tests {
     use super::*;
     use crate::test_fixtures::{minimal_request, model_info, server_info};
 
-    use dynamo_backend_common::{BackendError, ErrorType};
     use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+
+    #[test]
+    fn engine_failure_migrates_only_with_a_prefill_handoff() {
+        for (has_prefill_handoff, code, message, migrates) in [
+            (
+                true,
+                tonic::Code::Internal,
+                "engine failed during generation",
+                true,
+            ),
+            (
+                false,
+                tonic::Code::Internal,
+                "engine failed during generation",
+                false,
+            ),
+            (
+                true,
+                tonic::Code::InvalidArgument,
+                "engine failed during generation",
+                false,
+            ),
+            (
+                true,
+                tonic::Code::Internal,
+                "unrelated engine failure",
+                false,
+            ),
+        ] {
+            let status = tonic::Status::new(code, message);
+            let expected = client::stream_status_to_dynamo("GenerateStream", status.clone());
+            let error = generate_stream_error(status, has_prefill_handoff);
+            assert_eq!(
+                error.retry_hint(),
+                migrates.then_some(RetryHint::KvTransferFailed)
+            );
+            if migrates {
+                assert_eq!(
+                    error.error_type(),
+                    ErrorType::Backend(BackendError::Disconnected)
+                );
+            } else {
+                assert_eq!(error.error_type(), expected.error_type());
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+        }
+    }
 
     fn base_options() -> VllmEngineOptions {
         VllmEngineOptions::new(GrpcEndpoint::parse("127.0.0.1:12345", "--grpc-endpoint").unwrap())

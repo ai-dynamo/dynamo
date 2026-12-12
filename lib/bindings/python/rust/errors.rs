@@ -194,6 +194,28 @@ pub(crate) fn worker_unavailable_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
     Some(error.build())
 }
 
+// A plain `Disconnected` on the wire, so older frontends still migrate; the retry
+// hint lets a KV-routing frontend exclude the prefill worker instead of decode.
+pyo3::create_exception!(dynamo._core, KvTransferFailed, Disconnected);
+
+pub(crate) fn kv_transfer_failed_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
+    if !err.is_instance_of::<KvTransferFailed>(py) {
+        return None;
+    }
+    let message = err
+        .value(py)
+        .str()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(
+        DynamoError::builder()
+            .error_type(ErrorClass::Backend(BackendError::Disconnected))
+            .message(message)
+            .retry_hint(RetryHint::KvTransferFailed)
+            .build(),
+    )
+}
+
 // Raised by the in-process `SelectionService` bindings for selector failures
 // that are not malformed input. Instances carry `kind` (a stable,
 // machine-readable category) and `status_code` (an HTTP-style status) so
@@ -265,6 +287,7 @@ macro_rules! define_dynamo_exceptions {
             )?;
             m.add("WorkerUnavailable", m.py().get_type::<WorkerUnavailable>())?;
             m.add("WorkerDraining", m.py().get_type::<WorkerDraining>())?;
+            m.add("KvTransferFailed", m.py().get_type::<KvTransferFailed>())?;
             m.add("RoutedEngineError", m.py().get_type::<RoutedEngineError>())?;
             $(
                 m.add(stringify!($name), m.py().get_type::<$name>())?;

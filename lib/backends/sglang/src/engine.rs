@@ -497,6 +497,7 @@ impl LLMEngine for SglangEngine {
         let cancel = self.cancel.child_token();
         let mut converter = ResponseConverter::new(
             is_prefill,
+            mode.is_decode(),
             return_tokens_as_ids,
             request.stop_conditions,
             prompt_tokens,

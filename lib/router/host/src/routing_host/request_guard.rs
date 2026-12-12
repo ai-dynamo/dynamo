@@ -31,7 +31,7 @@ use dynamo_kv_indexer::host::{
 use dynamo_kv_router::plugins::experimental::decode_progress::DECODE_PROGRESS;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
-    error::DynamoError,
+    error::{DynamoError, RetryHint},
     metrics::frontend_perf::{STAGE_DISPATCH, StageGuard},
     pipeline::OccupancyReservation,
     protocols::annotated::Annotated,
@@ -651,6 +651,8 @@ pub(super) struct RequestGuard {
     record_itl_at_completion: bool,
     prefill_marked: bool,
     migration_state: Option<MigrationState>,
+    /// The prefill worker that staged this decode leg's KV cache, if any.
+    handoff_prefill_worker_id: Option<u64>,
     kv_hit: Option<KvHitTracking>,
     affinity_lease: Option<AffinityLease>,
     _attempt_lease: Option<LoraDemandLease>,
@@ -721,6 +723,10 @@ impl RequestGuard {
                 .migration_state
                 .clone()
                 .filter(|_| crate::lora_routing::allows_replay(request)),
+            handoff_prefill_worker_id: request
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.prefill_worker_id),
             kv_hit,
             affinity_lease: None,
             _attempt_lease: None,
@@ -755,6 +761,10 @@ impl RequestGuard {
                 .migration_state
                 .clone()
                 .filter(|_| crate::lora_routing::allows_replay(request)),
+            handoff_prefill_worker_id: request
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.prefill_worker_id),
             kv_hit: None,
             affinity_lease: None,
             _attempt_lease: attempt_lease,
@@ -766,9 +776,22 @@ impl RequestGuard {
     }
 
     pub(super) fn record_migration_failure(&self, error: Option<DynamoError>) {
-        if let Some(state) = self.migration_state.as_ref() {
-            state.record_failure(self.cleanup.worker_id(), error);
-        }
+        let Some(state) = self.migration_state.as_ref() else {
+            return;
+        };
+        // A failed KV load is the prefill worker's fault: exclude it so the retry
+        // is prefilled elsewhere, and keep this healthy decode worker eligible.
+        let worker_id = match self.handoff_prefill_worker_id {
+            Some(prefill_worker_id)
+                if error.as_ref().is_some_and(|error| {
+                    error.retry_hint() == Some(RetryHint::KvTransferFailed)
+                }) =>
+            {
+                prefill_worker_id
+            }
+            _ => self.cleanup.worker_id(),
+        };
+        state.record_failure(worker_id, error);
     }
 
     pub(super) fn request_metrics(&self) -> &RouterRequestMetrics {

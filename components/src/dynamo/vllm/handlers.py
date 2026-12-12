@@ -103,6 +103,7 @@ from dynamo.llm.exceptions import (
     Cancelled,
     EngineShutdown,
     InvalidArgument,
+    KvTransferFailed,
     WorkerOverloaded,
 )
 from dynamo.runtime import Client
@@ -4269,6 +4270,17 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
                     ):
+                        if (
+                            kv_params is not None
+                            and tok.get("finish_reason") == "error"
+                        ):
+                            # On the decode leg a bare "error" finish is usually a
+                            # failed prefill KV load (kv_load_failure_policy "fail").
+                            raise KvTransferFailed(
+                                f"vLLM failed disaggregated decode request {request_id} "
+                                "with finish_reason=error; loading its KV cache from "
+                                "the prefill worker likely failed"
+                            )
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {

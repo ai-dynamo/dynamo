@@ -16,12 +16,27 @@ from dynamo.common.http.url_validator import (
     UrlValidationPolicy,
     check_remote_url_allowed,
 )
+from dynamo.llm.exceptions import KvTransferFailed
 
 SGLANG_GENERATE_CAPABILITY = "sglang_generate"
 DISAGG_PREFILL_CANCEL_ANYTIME_V1 = "disagg_prefill_cancel_anytime_v1"
 _PAYLOAD_KEY = "sglang_tito"
 _GENERATE_REQUEST_ADAPTER = TypeAdapter(GenerateReqInput)
 _MEDIA_FIELDS = ("image_data", "audio_data", "video_data")
+
+
+def raise_if_sglang_kv_transfer_error(
+    finish_reason: Mapping[str, Any], *, is_disaggregated_decode: bool
+) -> None:
+    message = finish_reason.get("message")
+    if (
+        is_disaggregated_decode
+        and finish_reason.get("type") == "abort"
+        and finish_reason.get("status_code") == 500
+        and isinstance(message, str)
+        and message.startswith("Decode transfer failed for request ")
+    ):
+        raise KvTransferFailed(message[:8192])
 
 
 def new_sglang_request_id() -> str:

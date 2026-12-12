@@ -25,7 +25,7 @@ use dynamo_runtime::{
     component::{Client, Instance},
     discovery::EventTransportKind,
     distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
-    error::{BackendError, ErrorType, match_error_chain},
+    error::{BackendError, ErrorType, RetryHint, match_error_chain},
     pipeline::{
         AddressedRequest, AsyncEngineContext, Context, ManyIn, Operator, RouterMode,
         ServerStreamingEngine, StreamingDispatch, context::Controller,
@@ -40,7 +40,7 @@ use super::*;
 use crate::{migration::Migration, routing_host::request_guard::RouteObservation};
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    request_state::tracker::RequestTracker,
+    request_state::{migration::MigrationState, tracker::RequestTracker},
     worker::{
         lora::RuntimeLoraHints,
         preprocessor::{AgentContextBuilder, MmRoutingInfo, RoutingHints},
@@ -1968,6 +1968,75 @@ async fn stream_failure_releases_booking_before_error_is_observable() {
 
     drop(router);
     runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_transfer_failure_excludes_the_handoff_prefill_worker() {
+    const PREFILL_WORKER: u64 = 3;
+    const DECODE_WORKER: u64 = 7;
+    let (decode_router, decode_runtime) = router_with_workers(None, &[DECODE_WORKER]).await;
+
+    let kv_transfer_failed = DynamoError::builder()
+        .error_type(ErrorType::Backend(BackendError::Disconnected))
+        .message("decode could not load the prefill worker's KV cache")
+        .retry_hint(RetryHint::KvTransferFailed)
+        .build();
+    let disconnected = DynamoError::builder()
+        .error_type(ErrorType::Backend(BackendError::Disconnected))
+        .message("decode worker disconnected")
+        .build();
+
+    for (error, expected_excluded) in [
+        (kv_transfer_failed, PREFILL_WORKER),
+        (disconnected, DECODE_WORKER),
+    ] {
+        let mut decode_input = request();
+        decode_input.routing_mut().prefill_worker_id = Some(PREFILL_WORKER);
+        let migration_state = MigrationState::default();
+        decode_input.migration_state = Some(migration_state.clone());
+        let decode_request = Context::new(decode_input);
+        let (mut selection, _) = decode_router
+            .select_with_affinity(
+                &decode_request,
+                RequestPhase::Decode,
+                false,
+                &CleanupBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selection.worker.worker_id, DECODE_WORKER);
+        let guard = track_selection(
+            &decode_router,
+            &decode_request,
+            &mut selection,
+            RequestPhase::Decode,
+            &CleanupBudget::default(),
+        )
+        .await
+        .unwrap();
+        let failure = Annotated {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(error),
+        };
+        let source = ResponseStream::new(
+            Box::pin(stream::once(async move { failure })),
+            decode_request.context().clone(),
+        );
+        let monitored = monitor_response_stream(source, decode_request.context().clone(), guard);
+        tokio::pin!(monitored);
+        assert!(monitored.next().await.unwrap().error.is_some());
+        assert_eq!(
+            migration_state.excluded_worker_ids(),
+            vec![expected_excluded]
+        );
+    }
+
+    drop(decode_router);
+    decode_runtime.shutdown();
 }
 
 #[tokio::test]

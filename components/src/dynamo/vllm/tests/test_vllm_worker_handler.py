@@ -27,7 +27,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.health_check import HEALTH_CHECK_KEY
-from dynamo.llm.exceptions import HttpError, InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument, KvTransferFailed
 from dynamo.vllm.health_check import VllmPrefillHealthCheckPayload
 from dynamo.vllm.multimodal_utils.protocol import (
     PatchedTokensPrompt,
@@ -988,17 +988,24 @@ async def test_tito_images_take_the_multimodal_path():
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
-@pytest.mark.parametrize("case", ["grammar_rejected", "engine_error"])
+@pytest.mark.parametrize(
+    "case", ["grammar_rejected", "engine_error", "disagg_kv_load_failure"]
+)
 async def test_generate_engine_failure_status(case):
     """A structured-output grammar vLLM cannot compile is a client error (400),
     not a 500. Since vLLM 0.33, AsyncLLM.generate() raises it as
     VLLMValidationError; vLLM 0.31/0.32 dropped the reason and finished the
     request with a bare finish_reason="error". That bare "error" is now only
     vLLM's internal request failure (KV load, encoder cache, ...), which vLLM
-    itself maps to 500, so it stays the terminal error chunk."""
+    itself maps to 500, so on an aggregated worker it stays the terminal error
+    chunk. On the decode leg of a prefill handoff it is a failed KV load from
+    the prefill worker, raised as KvTransferFailed so the frontend migrates it."""
     from vllm.exceptions import VLLMValidationError
 
-    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    disagg = case == "disagg_kv_load_failure"
+    handler = _make_decode_handler(
+        disaggregation_mode="DECODE" if disagg else "AGGREGATED"
+    )
     handler.use_vllm_tokenizer = False
     handler._to_local_dp_rank = MagicMock(return_value=None)
     handler._resolve_lora_request = MagicMock(return_value=None)
@@ -1009,6 +1016,10 @@ async def test_generate_engine_failure_status(case):
         "stop_conditions": {"max_tokens": 2},
         "output_options": {},
     }
+    if disagg:
+        request["prefill_result"] = {
+            "disaggregated_params": {"kv_transfer_params": {"do_remote_prefill": True}}
+        }
     handler._multimodal_request_processor.prepare_input = AsyncMock(
         return_value=PreparedMultimodalInput(
             request=request, multi_modal_data=None, mm_processor_kwargs=None
@@ -1049,6 +1060,11 @@ async def test_generate_engine_failure_status(case):
     if case == "engine_error":
         chunks = [chunk async for chunk in generate]
         assert chunks[-1]["finish_reason"] == "error"
+        return
+    if disagg:
+        with pytest.raises(KvTransferFailed, match="prefill worker"):
+            async for chunk in generate:
+                assert chunk.get("finish_reason") != "error"
         return
 
     chunks = []
