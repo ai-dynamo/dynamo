@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: controller manager scheduling
+templates:
+  - charts/dynamo-operator/templates/deployment.yaml
+  - charts/dynamo-operator/templates/operator-config.yaml
+tests:
+  - it: omits nodeSelector by default
+    template: charts/dynamo-operator/templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.nodeSelector
+        documentSelector:
+          path: kind
+          value: Deployment
+
+  - it: renders controllerManager.nodeSelector on the operator pod
+    template: charts/dynamo-operator/templates/deployment.yaml
+    set:
+      dynamo-operator.controllerManager.nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+        example.com/pool: system
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            node-role.kubernetes.io/control-plane: ""
+            example.com/pool: system
+        documentSelector:
+          path: kind
+          value: Deployment
