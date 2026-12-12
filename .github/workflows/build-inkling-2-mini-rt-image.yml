@@ -60,35 +60,49 @@ jobs:
       - name: Set up QEMU (arm64 layers on the amd64 builder)
         run: docker run --privileged --rm tonistiigi/binfmt --install arm64
 
-      # Push runs only: authenticate to NGC. $oauthtoken + an NGC API key pushes to the
-      # private granitehollow-dev catalog. Requires the repo secret NGC_CI_API_KEY to exist.
-      - name: Registry login (push runs only)
+      # A maintainer /ok-to-test run (push to the pull-request/<N> mirror) publishes the compliant
+      # multi-arch image to the CI Azure registry, which the clusters can pull (acr-token-secret).
+      - name: Registry login (ACR, /ok-to-test)
+        if: ${{ github.event_name == 'push' }}
+        run: echo "${{ secrets.AZURE_ACR_PASSWORD }}" | docker login "${{ secrets.AZURE_ACR_HOSTNAME }}" -u "${{ secrets.AZURE_ACR_USER }}" --password-stdin
+      # A dispatched push=true run publishes to NGC (image_ref) instead.
+      - name: Registry login (NGC, dispatched push)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.push }}
-        run: echo "${{ secrets.NGC_CI_API_KEY }}" | docker login nvcr.io -u '$oauthtoken' --password-stdin
+        run: echo "${{ secrets.NGC_CI_ACCESS_TOKEN }}" | docker login nvcr.io -u '$oauthtoken' --password-stdin
 
       - name: Build both platforms and export compliance artifacts
         env:
           BUILDER: inkling-2-mini-${{ github.run_id }}-${{ github.run_attempt }}
-          PUSH: ${{ github.event_name == 'workflow_dispatch' && inputs.push || false }}
-          IMAGE_REF: ${{ inputs.image_ref }}
+          EVENT: ${{ github.event_name }}
+          DISPATCH_PUSH: ${{ inputs.push || false }}
+          DISPATCH_REF: ${{ inputs.image_ref }}
+          ACR_HOST: ${{ secrets.AZURE_ACR_HOSTNAME }}
         run: |
           set -euo pipefail
           docker buildx create --use --name "${BUILDER}" >/dev/null
           trap 'docker buildx rm "${BUILDER}" >/dev/null' EXIT
           mkdir -p artifacts/legal
-          # Build-only (PR check) exports nothing (cache only). A dispatched push=true run instead
-          # publishes the multi-arch index to IMAGE_REF. The compliance/license/codec gates run
-          # inside the build either way, so a pushed image has passed them.
-          if [ "${PUSH}" = "true" ]; then
-            [ -n "${IMAGE_REF}" ] || { echo "push=true requires image_ref"; exit 1; }
+          # /ok-to-test (push event) publishes the compliant multi-arch image to the CI Azure
+          # registry; a dispatched push=true run publishes to image_ref (NGC); otherwise cache only.
+          # The compliance/license/codec gates run inside the build in every case.
+          if [ "${EVENT}" = "push" ]; then
+            IMAGE_REF="${ACR_HOST}/ai-dynamo/dynamo:inkling-2-mini-rt-${GITHUB_SHA}"
+            BUILD_OUTPUT="type=image,name=${IMAGE_REF},push=true"
+          elif [ "${DISPATCH_PUSH}" = "true" ]; then
+            [ -n "${DISPATCH_REF}" ] || { echo "push=true requires image_ref"; exit 1; }
+            IMAGE_REF="${DISPATCH_REF}"
             BUILD_OUTPUT="type=image,name=${IMAGE_REF},push=true"
           else
+            IMAGE_REF=""
             BUILD_OUTPUT="type=cacheonly"
           fi
           docker buildx build --builder "${BUILDER}" \
             --file container/inkling-2-mini-rt/Dockerfile --target final \
             --platform linux/amd64,linux/arm64 \
             --output "${BUILD_OUTPUT}" .
+          if [ -n "${IMAGE_REF}" ]; then
+            printf 'PUBLISHED_IMAGE=%s\n' "${IMAGE_REF}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
           # Regenerated /legal tree per platform (reuses the layers cached above).
           for ARCH in amd64 arm64; do
             docker buildx build --builder "${BUILDER}" \
@@ -97,10 +111,14 @@ jobs:
               --output "type=local,dest=artifacts/legal/linux-${ARCH}" .
           done
           {
-            printf '### Inkling 2 Mini SGLang build (build only)\n\n'
+            printf '### Inkling 2 Mini SGLang build\n\n'
             printf 'Both platform builds passed their runtime checks and license/codec gates. '
-            printf 'Legal artifacts are attached for linux-amd64 and linux-arm64. No image was published, '
-            printf 'so no independent digest-labelled inventory was run; attribution coverage remains UNRESOLVED.\n'
+            printf 'Legal artifacts are attached for linux-amd64 and linux-arm64.\n'
+            if [ -n "${IMAGE_REF}" ]; then
+              printf 'Published multi-arch image: `%s`.\n' "${IMAGE_REF}"
+            else
+              printf 'No image was published (build-only); attribution coverage remains UNRESOLVED.\n'
+            fi
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload platform legal artifacts
