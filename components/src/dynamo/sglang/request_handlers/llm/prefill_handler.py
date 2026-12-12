@@ -7,11 +7,12 @@ from collections.abc import AsyncIterator
 from typing import Any, AsyncGenerator, Dict, Optional
 
 import sglang as sgl
+from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
 
 from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
+from dynamo.common.backend.health_check import is_probe
 from dynamo.common.utils import nvtx_utils as _nvtx
-from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.sglang._compat import (
     cache_salt_kwargs,
     require_reasoning_kwargs,
@@ -148,6 +149,8 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     self._default_sampling_params,
                     self.config.dynamo_args.enable_rl,
                 )
+            # Check both payload shapes so wrapped custom canaries remain probes.
+            is_local_probe = is_probe(request) or is_probe(inner_request)
             native_payload = native_generate_payload(inner_request)
             has_thinking_budget = False
             if native_payload is None:
@@ -186,6 +189,16 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     logging.debug(
                         f"Using router-provided bootstrap_room: {bootstrap_room}"
                     )
+
+            if is_local_probe and bootstrap_host != FAKE_BOOTSTRAP_HOST:
+                # No decode worker consumes a probe's KV. SGLang selects fake
+                # transfer by host, so keep the requested port and room.
+                logging.debug(
+                    "Health probe bootstrap_host %s replaced with %s",
+                    bootstrap_host,
+                    FAKE_BOOTSTRAP_HOST,
+                )
+                bootstrap_host = FAKE_BOOTSTRAP_HOST
 
             if bootstrap_room is None:
                 bootstrap_room = self._generate_bootstrap_room()
@@ -298,9 +311,10 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     **agent_session_kwargs(self.engine, inner_request),
                     **kv_hint_kwargs(self.engine, inner_request),
                 )
-            if inner_request.get(HEALTH_CHECK_KEY):
+            if is_local_probe:
                 # Canary: stream engine output so the Rust canary sees scheduler output.
-                # No _cancellation_monitor — probe is bounded (max_tokens=1, FAKE_BOOTSTRAP_HOST).
+                # No _cancellation_monitor — probe is bounded (max_tokens=1) and
+                # the host was forced to FAKE_BOOTSTRAP_HOST above.
                 nvtx_stages.start_first_output()
                 async for res in results:
                     if nvtx_stages.first_output_pending:
