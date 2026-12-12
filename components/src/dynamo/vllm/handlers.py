@@ -41,6 +41,7 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.cache import engine_receiver_cache_from_config
 from vllm.outputs import RequestOutput
 from vllm.renderers.embed_utils import safe_load_prompt_embeds
 from vllm.sampling_params import (
@@ -138,6 +139,7 @@ from .multimodal_utils.custom_encoder.handoff import external_encoder_request_co
 from .multimodal_utils.custom_encoder.handoff_consumer import (
     ExternalEncoderHandoffConsumer,
 )
+from .multimodal_utils.media_render import MediaRenderClient, placeholder_token_ids
 from .multimodal_utils.prefill_worker_utils import MultiModalEmbeddingLoader
 from .multimodal_utils.request_processor import (
     IMAGE_URL_KEY,
@@ -146,6 +148,7 @@ from .multimodal_utils.request_processor import (
     MmUuids,
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
+    get_mm_processor_kwargs,
 )
 from .state_agent import state_agent_settings
 
@@ -1130,6 +1133,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
     _ep_capacity_inflight: Optional["asyncio.Future[dict]"] = None
     _ep_capacity_executor: Optional[ThreadPoolExecutor] = None
+    media_renderer: Optional[MediaRenderClient] = None
 
     def _validate_structural_tag_backend(self, sampling_params: SamplingParams) -> None:
         structured_outputs = sampling_params.structured_outputs
@@ -1230,6 +1234,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             embedding_loader=embedding_loader,
             trust_remote_code=config.engine_args.trust_remote_code,
         )
+        if config.media_render_url:
+            self.media_renderer = MediaRenderClient(
+                config.media_render_url,
+                placeholder_token_ids(engine.vllm_config.model_config.hf_config),
+                reuse_uuid_runs=(
+                    engine_receiver_cache_from_config(engine.vllm_config) is not None
+                ),
+            )
 
         # Serialise concurrent scale_elastic_ep calls.  vLLM's elastic-EP
         # bootstrap creates a fresh TCPStore per scale operation and stores it
@@ -4010,6 +4022,21 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = None
+            custom_data = None
+            mm_uuids = None
+        elif (
+            mode == DisaggregationMode.AGGREGATED
+            and self.media_renderer is not None
+            and has_mm_data
+        ):
+            # The render server owns media processing: the engine gets the
+            # rendered input and never runs its Python processor.
+            mm_uuids = await self._multimodal_request_processor.resolve_mm_uuids(
+                request, None, get_mm_processor_kwargs(request)
+            )
+            pre_rendered = await self.media_renderer.render(request, mm_uuids)
+            multi_modal_data = None
+            mm_processor_kwargs = None
             custom_data = None
             mm_uuids = None
         else:

@@ -232,6 +232,19 @@ class DynamoVllmArgGroup(ArgGroup):
 
         add_argument(
             g,
+            flag_name="--media-render-url",
+            env_var="DYN_VLLM_MEDIA_RENDER_URL",
+            default=None,
+            help=(
+                "Base URL of a `vllm-rs render` server for this model, such as "
+                "'http://127.0.0.1:8100'. When set, the aggregated worker renders "
+                "each image and video item there and submits the rendered input, "
+                "for models whose media processing only vLLM's Rust frontend has."
+            ),
+        )
+
+        add_argument(
+            g,
             flag_name="--embedding-transfer-mode",
             env_var="DYN_VLLM_EMBEDDING_TRANSFER_MODE",
             default=EmbeddingTransferMode.NIXL_WRITE.value,
@@ -671,6 +684,9 @@ class DynamoVllmConfig(ConfigBase):
     # CustomEncoder (image-only embeddings; worker assembles mixed prompt)
     custom_encoder_class: Optional[str] = None
 
+    # vllm-rs render server for media the Python processor cannot take
+    media_render_url: Optional[str] = None
+
     # Headless mode for multi-node TP/PP
     headless: bool = False
 
@@ -736,6 +752,7 @@ class DynamoVllmConfig(ConfigBase):
         self._validate_realtime_worker_exclusivity()
         self._validate_classify_worker_exclusivity()
         self._validate_custom_encoder()
+        self._validate_media_render()
         self._validate_freeze_gc_after_init()
         self._load_explicit_benchmark_points()
         self._resolve_legacy_benchmark_sampling()
@@ -952,6 +969,36 @@ class DynamoVllmConfig(ConfigBase):
                 f"--custom-encoder-class is only supported with "
                 f"--disaggregation-mode=agg (got {mode}). The custom encoder "
                 "runs in-process in a single aggregated worker."
+            )
+
+    def _validate_media_render(self) -> None:
+        """Validate that a media render server serves an aggregated token worker."""
+        if not self.media_render_url:
+            return
+        if not self.enable_multimodal:
+            raise ValueError("--media-render-url requires --enable-multimodal.")
+        if self.use_vllm_tokenizer:
+            raise ValueError(
+                "--media-render-url is incompatible with --use-vllm-tokenizer: "
+                "it renders media for the token-in/token-out path."
+            )
+        if self.frontend_decoding:
+            raise ValueError(
+                "--media-render-url is incompatible with --frontend-decoding: "
+                "the render server takes media URLs, not decoded pixels."
+            )
+        for enabled, option in (
+            (bool(self.custom_encoder_class), "--custom-encoder-class"),
+            (self.route_to_encoder, "--route-to-encoder"),
+            (self.headless, "--headless"),
+        ):
+            if enabled:
+                raise ValueError(
+                    f"--media-render-url cannot be combined with {option}."
+                )
+        if self.disaggregation_mode != DisaggregationMode.AGGREGATED:
+            raise ValueError(
+                "--media-render-url is only supported with --disaggregation-mode=agg."
             )
 
     def _validate_embedding_worker_exclusivity(self) -> None:
