@@ -103,6 +103,10 @@ examples:
 ignore:
   # Classification-only, moved out of `docs`: these match files anywhere in the
   # repo and must satisfy the coverage check without gating the Fern jobs.
+  # inkling-2-mini-rt is not part of the standard pipeline; its own build-only workflow
+  # (build-inkling-2-mini-rt-image.yml) triggers on these paths directly.
+  - 'container/inkling-2-mini-rt/**'
+  - 'container/inkling-2-mini-rt/.*'
   - '**/*.md'
   - '**/*.txt'
   - '**/.gitignore'

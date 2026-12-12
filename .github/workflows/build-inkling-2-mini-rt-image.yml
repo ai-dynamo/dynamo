@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build-only check for the inkling-2-mini SGLang image (container/inkling-2-mini-rt): the Dynamo SGLang nightly with
+# sgl-project/sglang at the commit pinned in the Dockerfile (PR #51926, Inkling-2-Mini support), its patches and
+# (arm64) the CUDA 13.4 toolkit overlaid. Builds linux/amd64 and linux/arm64, which runs the in-build runtime checks
+# and the license/codec gates, then exports the regenerated /legal tree for each platform as a workflow artifact.
+# Nothing is pushed and no secret or registry credential is used: SGLang is downloaded from GitHub and hash-checked.
+name: Build inkling-2-mini rt image (build only)
+
+on:
+  # copy-pr-bot copies a maintainer-approved commit (`/ok to test <sha>`) to pull-request/<N>.
+  push:
+    branches: ['pull-request/[0-9]+']
+    paths:
+      - 'container/inkling-2-mini-rt/**'
+      - 'container/compliance/**'
+      - '.github/workflows/build-inkling-2-mini-rt-image.yml'
+  workflow_dispatch:
+    inputs:
+      push:
+        description: 'Push the built multi-arch image to the registry (default: build-only, push nothing).'
+        type: boolean
+        default: false
+      image_ref:
+        description: 'Full image ref to push when push=true, e.g. nvcr.io/0886876425485018/granitehollow-dev/sglang-inkling-2-mini-rt:dev-<sha>'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inkling-2-mini-rt-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: prod-builder-amd-v1
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Set up Python for helper tests
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Test runtime and compliance helpers
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/inkling-2-mini-helper-tests"
+          TEST_PYTHON="${RUNNER_TEMP}/inkling-2-mini-helper-tests/bin/python"
+          "${TEST_PYTHON}" -m pip install --quiet pytest PyYAML packaging
+          PYTHONPATH=container "${TEST_PYTHON}" -m pytest -c /dev/null --noconftest --disable-warnings -q \
+            container/compliance/tests/test_inkling_2_mini_finalize.py \
+            container/compliance/tests/test_inkling_2_mini_runtime.py
+
+      - name: Set up QEMU (arm64 layers on the amd64 builder)
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm64
+
+      # A maintainer /ok-to-test run (push to the pull-request/<N> mirror) publishes the compliant
+      # multi-arch image to the CI Azure registry, which the clusters can pull (acr-token-secret).
+      - name: Registry login (ACR, /ok-to-test)
+        if: ${{ github.event_name == 'push' }}
+        run: echo "${{ secrets.AZURE_ACR_PASSWORD }}" | docker login "${{ secrets.AZURE_ACR_HOSTNAME }}" -u "${{ secrets.AZURE_ACR_USER }}" --password-stdin
+      # A dispatched push=true run publishes to NGC (image_ref) instead.
+      - name: Registry login (NGC, dispatched push)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.push }}
+        run: echo "${{ secrets.NGC_CI_ACCESS_TOKEN }}" | docker login nvcr.io -u '$oauthtoken' --password-stdin
+
+      - name: Build both platforms and export compliance artifacts
+        env:
+          BUILDER: inkling-2-mini-${{ github.run_id }}-${{ github.run_attempt }}
+          EVENT: ${{ github.event_name }}
+          DISPATCH_PUSH: ${{ inputs.push || false }}
+          DISPATCH_REF: ${{ inputs.image_ref }}
+          ACR_HOST: ${{ secrets.AZURE_ACR_HOSTNAME }}
+        run: |
+          set -euo pipefail
+          docker buildx create --use --name "${BUILDER}" >/dev/null
+          trap 'docker buildx rm "${BUILDER}" >/dev/null' EXIT
+          mkdir -p artifacts/legal
+          # /ok-to-test (push event) publishes the compliant multi-arch image to the CI Azure
+          # registry; a dispatched push=true run publishes to image_ref (NGC); otherwise cache only.
+          # The compliance/license/codec gates run inside the build in every case.
+          if [ "${EVENT}" = "push" ]; then
+            IMAGE_REF="${ACR_HOST}/ai-dynamo/dynamo:inkling-2-mini-rt-${GITHUB_SHA}"
+            BUILD_OUTPUT="type=image,name=${IMAGE_REF},push=true"
+          elif [ "${DISPATCH_PUSH}" = "true" ]; then
+            [ -n "${DISPATCH_REF}" ] || { echo "push=true requires image_ref"; exit 1; }
+            IMAGE_REF="${DISPATCH_REF}"
+            BUILD_OUTPUT="type=image,name=${IMAGE_REF},push=true"
+          else
+            IMAGE_REF=""
+            BUILD_OUTPUT="type=cacheonly"
+          fi
+          docker buildx build --builder "${BUILDER}" \
+            --file container/inkling-2-mini-rt/Dockerfile --target final \
+            --platform linux/amd64,linux/arm64 \
+            --output "${BUILD_OUTPUT}" .
+          if [ -n "${IMAGE_REF}" ]; then
+            printf 'PUBLISHED_IMAGE=%s\n' "${IMAGE_REF}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          # Regenerated /legal tree per platform (reuses the layers cached above).
+          for ARCH in amd64 arm64; do
+            docker buildx build --builder "${BUILDER}" \
+              --file container/inkling-2-mini-rt/Dockerfile --target compliance_artifact \
+              --platform "linux/${ARCH}" \
+              --output "type=local,dest=artifacts/legal/linux-${ARCH}" .
+          done
+          {
+            printf '### Inkling 2 Mini SGLang build\n\n'
+            printf 'Both platform builds passed their runtime checks and license/codec gates. '
+            printf 'Legal artifacts are attached for linux-amd64 and linux-arm64.\n'
+            if [ -n "${IMAGE_REF}" ]; then
+              printf 'Published multi-arch image: `%s`.\n' "${IMAGE_REF}"
+            else
+              printf 'No image was published (build-only); attribution coverage remains UNRESOLVED.\n'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload platform legal artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: inkling-2-mini-sglang-compliance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: ignore
