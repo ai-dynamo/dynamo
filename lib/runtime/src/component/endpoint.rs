@@ -380,9 +380,8 @@ impl Endpoint {
         self
     }
 
-    /// Reset the health-check canary only when a live request's stream ends
-    /// cleanly, not on each response frame. For endpoints whose early frames are
-    /// sent before the engine runs, such as a disaggregated prefill bootstrap reply.
+    /// Reset the health-check canary only when a live request ends cleanly, for endpoints
+    /// that reply before their engine runs (a disaggregated prefill bootstrap reply).
     pub fn health_check_on_completion_only(mut self) -> Self {
         self.health_check_on_completion_only = true;
         self

@@ -1808,12 +1808,8 @@ mod tests {
     /// Run the pump with a health-check notifier set, after `teardown` stops or
     /// kills the request context (`TransportOnly` leaves it live). With
     /// `receiver_alive` false every `send` fails, as when the client has left.
-    /// `engine` gets the request context so it can stop it mid-stream. Set
-    /// `frozen` when the stream never ends (a frozen engine): only then may the
-    /// pump be abandoned after a short wait, and a finite stream must finish.
-    /// Callers run with `start_paused`, so the wait only elapses once the pump
-    /// is idle and cannot cut off a finite stream on a slow runner.
-    /// `completion_only` sets `health_check_on_completion_only`.
+    /// `engine` gets the request context; `completion_only` sets that endpoint option. Only a
+    /// `frozen` (never-ending) stream may time out; `start_paused` keeps finite streams finishing.
     /// Returns whether the pump left a notification permit for the canary.
     async fn pump_resets_canary<S>(
         engine: impl FnOnce(Arc<dyn AsyncEngineContext>) -> S,
@@ -1936,12 +1932,8 @@ mod tests {
         );
     }
 
-    /// DYN-5918: a disaggregated SGLang prefill worker replies with
-    /// `bootstrap_info` on every request before its scheduler runs. With
-    /// `health_check_on_completion_only`, that reply on a live request must not
-    /// reset the canary, whether the scheduler stays frozen or the client then
-    /// cancels. A prefill that ends cleanly still does, and endpoints without
-    /// the option still count the reply.
+    /// DYN-5918: with `health_check_on_completion_only`, a prefill bootstrap reply on a live
+    /// request must not reset the canary; a clean end does, as does the reply without the option.
     #[tokio::test(start_paused = true)]
     async fn prefill_bootstrap_reply_does_not_reset_canary() {
         let bootstrap = || {
