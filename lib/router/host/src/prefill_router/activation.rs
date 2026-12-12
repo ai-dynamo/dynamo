@@ -918,6 +918,9 @@ mod tests {
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                // CI's Datadog harness reruns a test in the same process, where the shared TCP
+                // listener stopped with the first run's runtime. Leave reruns to the parent.
+                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
@@ -1289,6 +1292,7 @@ mod tests {
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
@@ -1640,6 +1644,7 @@ mod tests {
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
@@ -2250,6 +2255,7 @@ mod tests {
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             // Longer than the three scenarios' timed waits (up to 25 s each), so a
             // hang in one of them fails inside the child, whose output shows where
@@ -2293,6 +2299,7 @@ mod tests {
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
