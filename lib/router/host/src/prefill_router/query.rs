@@ -32,6 +32,11 @@ impl PrefillReservation {
         self.dp_rank
     }
 
+    /// The selected worker and data-parallel rank.
+    pub(super) fn worker(&self) -> WorkerWithDpRank {
+        self.worker
+    }
+
     /// Release this booking and return the release's result.
     pub async fn release(mut self) -> Result<()> {
         if let Some(booking) = self.booking.take() {
