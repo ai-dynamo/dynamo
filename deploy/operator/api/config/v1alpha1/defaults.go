@@ -99,12 +99,4 @@ func SetDefaultsOperatorConfiguration(obj *OperatorConfiguration) {
 			obj.ServiceMesh.Istio.InsecureSkipVerify = new(true)
 		}
 	}
-
-	// Logging defaults
-	if obj.Logging.Level == "" {
-		obj.Logging.Level = "info"
-	}
-	if obj.Logging.Format == "" {
-		obj.Logging.Format = "json"
-	}
 }
