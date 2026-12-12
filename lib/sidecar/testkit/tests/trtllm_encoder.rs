@@ -292,13 +292,56 @@ async fn encoder_rejects_wrong_schema_or_role_before_dispatch() {
         assert_eq!(generate.received_count(), 0);
         fixture.shutdown().await;
     }
+    // Image EPD decode checks the release; text-only decode starts on any
+    // release, so an older D keeps serving during a rolling upgrade.
+    let decode_cases = dynamo_trtllm::TESTED_SCHEMA_RELEASES
+        .into_iter()
+        .map(|release| (release, true, true))
+        .chain([
+            ("old-generation-contract", true, false),
+            ("old-generation-contract", false, true),
+        ]);
+    for (release, epd_decode, accepted) in decode_cases {
+        let (mut fixture, generate) = fixture(DisaggregationMode::Decode).await;
+        let mut info = server_info(false);
+        info.schema_release = release.into();
+        *fixture.discovery.server_info.lock().unwrap() = Some(info);
+        let extra = if epd_decode {
+            &["--epd-decode"][..]
+        } else {
+            &[][..]
+        };
+        let result = TrtllmEngine::connect(fixture.engine_options(None, extra)).await;
+        if accepted {
+            let (decode, _) = result.unwrap_or_else(|error| {
+                panic!("decode (epd-decode {epd_decode}) on {release} must connect: {error}")
+            });
+            decode.start(0).await.unwrap();
+            decode.cleanup().await.unwrap();
+        } else {
+            let error = result.err().expect("EPD decode on an untested release");
+            assert!(
+                error.to_string().contains(
+                    "pinned OpenEngine schema release: the engine reports \"old-generation-contract\""
+                ),
+                "{error}"
+            );
+        }
+        assert_eq!(generate.received_count(), 0);
+        fixture.shutdown().await;
+    }
 }
 
 #[tokio::test]
 async fn encoder_registration_rejects_identity_changed_after_bootstrap() {
-    for changed in ["instance", "role", "schema"] {
-        let (mut fixture, _) = fixture(DisaggregationMode::Encode).await;
-        let mut initial = server_info(true);
+    for (mode, changed) in [
+        (DisaggregationMode::Encode, "instance"),
+        (DisaggregationMode::Encode, "role"),
+        (DisaggregationMode::Encode, "schema"),
+        (DisaggregationMode::Decode, "schema"),
+    ] {
+        let (mut fixture, _) = fixture(mode).await;
+        let mut initial = server_info(mode.is_encode());
         initial.instance_id = "encoder-a".into();
         let mut replacement = initial.clone();
         match changed {
@@ -313,13 +356,21 @@ async fn encoder_registration_rejects_identity_changed_after_bootstrap() {
             .lock()
             .unwrap()
             .extend([initial, replacement]);
-        let encoder = fixture.engine().await;
-        let error = encoder
+        let extra = if mode.is_decode() {
+            &["--epd-decode"][..]
+        } else {
+            &[][..]
+        };
+        let engine = fixture.engine_with_args(extra).await;
+        let error = engine
             .start(0)
             .await
             .expect_err("changed engine must not register");
-        assert!(error.to_string().contains("identity changed"), "{error}");
-        encoder.cleanup().await.unwrap();
+        assert!(
+            error.to_string().contains("identity changed"),
+            "{mode} {changed}: {error}"
+        );
+        engine.cleanup().await.unwrap();
         fixture.shutdown().await;
     }
 }
@@ -877,28 +928,44 @@ async fn encoder_follower_cannot_start_direct_inference() {
 async fn consumer_follower_validates_identity_and_cancels_initial_reconnect() {
     bounded("follower reconnect shutdown", async {
         let env = Environment::new().await;
-        for invalid in [Some("role"), Some("schema"), None] {
-            let (mut fixture, _) = fixture(DisaggregationMode::Aggregated).await;
+        let route = &["--route-to-encoder"][..];
+        let epd = &["--epd-decode"][..];
+        // `old` puts an untested release on an engine the follower accepts.
+        // `hold_after` 2 holds the first poll after the follower's own checks.
+        for (mode, args, invalid, old, hold_after) in [
+            (
+                DisaggregationMode::Aggregated,
+                route,
+                Some("role"),
+                false,
+                0,
+            ),
+            (
+                DisaggregationMode::Aggregated,
+                route,
+                Some("schema"),
+                true,
+                0,
+            ),
+            (DisaggregationMode::Aggregated, route, None, false, 1),
+            (DisaggregationMode::Decode, epd, Some("schema"), true, 0),
+            (DisaggregationMode::Decode, epd, None, false, 2),
+            (DisaggregationMode::Decode, &[][..], None, true, 2),
+        ] {
+            let (mut fixture, _) = fixture(mode).await;
             let mut info = node_info(false);
             if invalid != Some("role") {
                 info.engine_role = pb::EngineRole::Aggregated as i32;
             }
-            if invalid == Some("schema") {
+            if old {
                 info.schema_release = "old".into();
             }
             *fixture.discovery.server_info.lock().unwrap() = Some(info);
-            if invalid.is_none() {
-                fixture
-                    .discovery
-                    .server_info_hold_after
-                    .store(1, Ordering::SeqCst);
-            }
-            let mut process = env.spawn_with_args::<Fixture>(
-                &fixture.endpoint(),
-                DisaggregationMode::Aggregated,
-                60,
-                &["--route-to-encoder"],
-            );
+            fixture
+                .discovery
+                .server_info_hold_after
+                .store(hold_after, Ordering::SeqCst);
+            let mut process = env.spawn_with_args::<Fixture>(&fixture.endpoint(), mode, 60, args);
             if let Some(invalid) = invalid {
                 assert!(!process.exit().await.success(), "{}", process.logs());
                 assert!(

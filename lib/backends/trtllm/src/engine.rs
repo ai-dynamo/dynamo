@@ -88,9 +88,12 @@ pub struct TrtllmEngine {
     subagent_affinity_auth_key: Option<String>,
     allow_remote_media_urls: bool,
     route_to_encoder: bool,
+    epd_decode: bool,
     /// Connection and model information may be discovered in the cancellable sidecar bootstrap.
     connection: OnceCell<(TrtllmClient, ModelInfo)>,
-    encoder_identity: OnceCell<pb::ServerInfo>,
+    /// The native identity an image EPD role checked at discovery; `start`
+    /// refuses a different engine.
+    native_identity: OnceCell<pb::ServerInfo>,
     started: OnceCell<()>,
     routing: OnceCell<RoutingState>,
     supervision: RoutingSupervision,
@@ -125,6 +128,11 @@ pub struct TrtllmEngineOptions {
     /// sidecar sets it from `DYN_MM_ALLOW_REMOTE_URLS`, the shared media
     /// policy's variable.
     pub allow_remote_media_urls: bool,
+    /// Marks a decode worker as the D of image E+P+D. Startup then refuses an
+    /// engine whose OpenEngine schema release is not tested. Off for text-only
+    /// P/D decode, so an older decode engine keeps serving during a rolling
+    /// upgrade.
+    pub epd_decode: bool,
     /// The caller's worker settings, including its disaggregation role, which
     /// TensorRT-LLM does not report. [`TrtllmEngine::connect`] sets
     /// `model_name` to `model_path`, clears `served_model_name`, turns
@@ -146,6 +154,7 @@ impl TrtllmEngineOptions {
             subagent_affinity_auth_key: None,
             structural_tag: None,
             allow_remote_media_urls: true,
+            epd_decode: false,
             worker: WorkerConfig::default(),
         }
     }
@@ -178,6 +187,11 @@ impl TrtllmEngineOptions {
                 "TensorRT-LLM encoder routing requires an aggregated or prefill worker",
             ));
         }
+        if self.epd_decode && !self.worker.disaggregation_mode.is_decode() {
+            return Err(client::invalid_argument(
+                "TensorRT-LLM epd-decode requires a decode worker",
+            ));
+        }
         Ok(())
     }
 }
@@ -197,8 +211,9 @@ impl TrtllmEngine {
             subagent_affinity_auth_key: None,
             allow_remote_media_urls: true,
             route_to_encoder: false,
+            epd_decode: false,
             connection: OnceCell::new(),
-            encoder_identity: OnceCell::new(),
+            native_identity: OnceCell::new(),
             started: OnceCell::new(),
             routing: OnceCell::new(),
             supervision: RoutingSupervision::PRODUCTION,
@@ -256,6 +271,7 @@ impl TrtllmEngine {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            epd_decode,
             worker: base,
         } = options;
         let mode = base.disaggregation_mode;
@@ -275,6 +291,7 @@ impl TrtllmEngine {
         engine.subagent_affinity_auth_key = subagent_affinity_auth_key;
         engine.allow_remote_media_urls = allow_remote_media_urls;
         engine.route_to_encoder = base.route_to_encoder;
+        engine.epd_decode = epd_decode;
         // Off by default: TensorRT-LLM's xgrammar rejects several tag formats (NVIDIA/TensorRT-LLM#19913).
         let structural_tag = resolve_structural_tag(structural_tag.as_ref(), false);
         let config = WorkerConfig {
@@ -343,20 +360,21 @@ impl TrtllmEngine {
                 self.transport.retry_interval,
             )
             .await?;
-        if self.mode.is_encode() || self.route_to_encoder {
+        // Every image EPD role checks the native identity before it can register.
+        if self.mode.is_encode() || self.route_to_encoder || self.epd_decode {
             let server = tokio::time::timeout_at(deadline, client.server_info())
                 .await
                 .map_err(|_| {
                     connection_timeout(
-                        "Encoder identity discovery exceeded the gRPC startup deadline",
+                        "OpenEngine identity discovery exceeded the gRPC startup deadline",
                     )
                 })??
                 .ok_or_else(|| {
-                    client::invalid_argument("encoder routing requires OpenEngine server identity")
+                    client::invalid_argument("image EPD requires OpenEngine server identity")
                 })?;
             if server.instance_id.trim().is_empty() {
                 return Err(client::invalid_argument(
-                    "encoder routing requires a nonempty OpenEngine instance_id",
+                    "image EPD requires a nonempty OpenEngine instance_id",
                 ));
             }
             crate::check_schema_release(&server.schema_release)
@@ -366,7 +384,7 @@ impl TrtllmEngine {
                     "sidecar role does not match native encoder role",
                 ));
             }
-            self.encoder_identity
+            self.native_identity
                 .set(server)
                 .map_err(|_| client::engine_shutdown(ALREADY_STARTED))?;
         }
@@ -398,13 +416,13 @@ impl LLMEngine for TrtllmEngine {
                         "generation sidecars cannot use an encoder-only OpenEngine server",
                     ));
                 }
-                if self.encoder_identity.get().is_some_and(|expected| {
+                if self.native_identity.get().is_some_and(|expected| {
                     expected.instance_id != server.instance_id
                         || expected.engine_role != server.engine_role
                         || expected.schema_release != server.schema_release
                 }) {
                     return Err(client::protocol_error(
-                        "Native encoder identity changed between discovery and registration",
+                        "Native engine identity changed between discovery and registration",
                     ));
                 }
                 let node = crate::node::NodeMetadata::from_info(Some(&server))?;
