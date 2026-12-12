@@ -23,6 +23,7 @@ SNAPSHOT_RESTORE_PROXY_BINARY = "snapshot-restore-proxy"
 # github.com/ai-dynamo/snapshot/api/podcontract.
 SNAPSHOT_COMPLETE_FILE = "snapshot-complete"
 RESTORE_COMPLETE_FILE = "restore-complete"
+RESTORE_FAILED_FILE = "restore-failed"
 READY_FOR_SNAPSHOT_FILE = "ready-for-snapshot"
 
 RESTORE_RUNTIME_ENV_NAMES = {
