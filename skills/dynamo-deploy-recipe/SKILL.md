@@ -346,9 +346,11 @@ After a successful smoke test, record durable config-engagement evidence in `dep
 the candidate's changed knob is live (applied YAML plus a passing smoke request are not sufficient by themselves). Preserve the full chat
 response before validation and write it unchanged to `api_response`; on failure, preserve the full API error body.
 
-When the changed knob enables ModelExpress P2P, the evidence is an `RDMA transfer complete` line in the main-container
-log of a worker replica. The first worker to load reads from storage, so if no worker logs that line, record that P2P
-is configured but was not exercised.
+When the changed knob enables ModelExpress P2P over NIXL, the default transport, the evidence is an
+`RDMA transfer complete` line in the main-container log of a worker replica. The first worker to load reads from
+storage, so if no worker logs that line, record that P2P is configured but was not exercised. SGLang's
+`transfer_engine` transport logs no line that confirms a P2P transfer, so this evidence is unavailable for it; record
+that P2P could not be verified from logs.
 
 ## Examples
 
