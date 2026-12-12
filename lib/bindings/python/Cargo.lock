@@ -2634,6 +2634,7 @@ dependencies = [
  "prost 0.13.5",
  "rand 0.9.4",
  "reqwest 0.12.28",
+ "rmp-serde",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
