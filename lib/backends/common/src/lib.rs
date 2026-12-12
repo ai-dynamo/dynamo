@@ -27,6 +27,7 @@ pub mod disagg;
 pub mod engine;
 pub mod error;
 pub mod experimental;
+pub mod failover;
 pub mod first_token;
 pub mod kv_publisher;
 pub mod metrics;
