@@ -3,6 +3,7 @@
 
 import logging
 import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import numpy as np
@@ -337,6 +338,59 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
     assert media_io.calls == [b"hevc-bytes"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_nvdec", [True, False])
+@pytest.mark.parametrize(
+    "fixture,cut_marker,expected_codec",
+    [
+        ("240p_10_h264_frag.mp4", b"moof", "h264"),
+        ("240p_10_h265_frag.mp4", b"hvc1", None),
+    ],
+    ids=["h264-before-fragments", "hevc-cut-moov-before-codec"],
+)
+async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
+    monkeypatch,
+    fixture,
+    cut_marker,
+    expected_codec,
+    use_nvdec,
+):
+    # vLLM's software fallback can itself be PyNvVideoCodec
+    # (VLLM_VIDEO_LOADER_BACKEND=pynvvideocodec), which kills the process
+    # opening these bytes, so neither decoder may see them.
+    media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
+    data = (media / fixture).read_bytes()
+    truncated = data[: data.index(cut_marker) - 4]
+    assert video_loader_module.probe_video_codec(truncated) == expected_codec
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
+
+    nvdec_calls = []
+
+    def _nvdec(*a, **k):
+        nvdec_calls.append(a)
+        raise AssertionError("NVDEC must not open a truncated MP4")
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _nvdec)
+    media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    with pytest.raises(ValueError, match="truncated"):
+        await VideoLoader()._decode_video_bytes(truncated, media_io)
+    assert media_io.calls == []
+    assert nvdec_calls == []
+
+
+@pytest.mark.asyncio
+async def test_decode_video_bytes_keeps_avif_on_the_fallback_path(monkeypatch):
+    data = b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1"
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
+    media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    result = await VideoLoader()._decode_video_bytes(data, media_io)
+
+    assert result is media_io.result
+    assert media_io.calls == [data]
+
+
 class _RecordingMediaIO:
     """Stub for vLLM's VideoMediaIO: records load_bytes calls."""
 
@@ -448,13 +502,16 @@ async def test_undetected_codec_is_client_unsupported_media(monkeypatch, media_i
     assert exc_info.value.message == "Unsupported video media"
 
 
-# ISO-BMFF with an MPEG-4 Part 2 brand. No H.264/HEVC/AV1/VP8/VP9 marker.
-_MP4V_CONTAINER = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 8
+# A complete MP4; the tests below simulate an unidentified codec.
+_MP4_CONTAINER = (
+    Path(__file__).resolve().parents[6]
+    / "lib/frontend/llm/tests/data/media/240p_10.mp4"
+).read_bytes()
 # FLV v1 and the ASF header GUID. The probe names neither flv1 nor WMV2.
 _FLV_CONTAINER = b"FLV\x01" + b"\x00" * 8
 _ASF_CONTAINER = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c") + b"\x00" * 8
 _UNNAMED_CONTAINERS = [
-    pytest.param(_MP4V_CONTAINER, id="mp4"),
+    pytest.param(_MP4_CONTAINER, id="mp4"),
     pytest.param(_FLV_CONTAINER, id="flv"),
     pytest.param(_ASF_CONTAINER, id="asf"),
 ]

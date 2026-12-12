@@ -546,6 +546,46 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
     load_video.assert_not_awaited()  # ... and the vendor decoder was bypassed
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_nvdec", [True, False])
+async def test_truncated_mp4_is_a_client_error_before_either_decoder(
+    monkeypatch, use_nvdec
+) -> None:
+    content = b"\x00\x00\x00\x08ftyp\x00\x00\x00\x10moov\x00\x00\x00\x08mvex"
+    monkeypatch.setattr(mmp, "fetch_bytes", AsyncMock(return_value=content))
+    monkeypatch.setattr(
+        mmp, "validate_media_url", AsyncMock(side_effect=lambda u, p: u)
+    )
+    monkeypatch.setattr(mmp, "probe_video_codec", lambda b: "h264")
+    monkeypatch.setattr(mmp, "should_use_nvdec", lambda c: use_nvdec)
+    nvdec = MagicMock()
+    vendor = AsyncMock(side_effect=ImportError("No module named 'cv2'"))
+    monkeypatch.setattr(mmp, "_nvdec_video_data", nvdec)
+    monkeypatch.setattr(mmp, "async_load_video", vendor)
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=10,
+        tokenizer=MagicMock(),
+    )
+
+    with pytest.raises(HttpStatusError, match="truncated") as error:
+        await processor.process_openai_request(
+            {
+                "multi_modal_data": {
+                    "video_url": [{"Url": "https://example.com/clip.mp4"}]
+                },
+                "token_ids": [1],
+            },
+            embeddings=None,
+            ep_disaggregated_params=None,
+        )
+
+    assert error.value.status == 400
+    nvdec.assert_not_called()
+    vendor.assert_not_awaited()
+
+
 def _decoded_frames(n: int = 2, h: int = 4, w: int = 5) -> np.ndarray:
     """(N, H, W, 3) uint8 RGB frames, as a video decoder returns them."""
     # Mod in the default int dtype, then cast (NumPy 2.x / NEP 50).

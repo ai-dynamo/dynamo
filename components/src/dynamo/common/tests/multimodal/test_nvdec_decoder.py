@@ -334,6 +334,78 @@ def test_decode_raises_on_empty_stream(monkeypatch):
         nd.decode_video_nvdec(b"x", num_frames=5)
 
 
+def _box(box_type: bytes, payload: bytes = b"") -> bytes:
+    return (8 + len(payload)).to_bytes(4, "big") + box_type + payload
+
+
+_FTYP = _box(b"ftyp", b"isom")
+# A fragmented moov that indexes no sample (written with empty_moov).
+_FRAGMENTED_MOOV = _box(b"moov", _box(b"mvhd") + _box(b"mvex", _box(b"trex")))
+# A fragmented moov that holds the first fragment's samples (no empty_moov).
+_STSZ_10 = _box(b"stsz", bytes(8) + (10).to_bytes(4, "big"))
+_FRAGMENTED_MOOV_WITH_SAMPLES = _box(
+    b"moov",
+    _box(b"mvhd")
+    + _box(b"trak", _box(b"mdia", _box(b"minf", _box(b"stbl", _STSZ_10))))
+    + _box(b"mvex", _box(b"trex")),
+)
+
+
+@pytest.mark.parametrize(
+    "data,incomplete",
+    [
+        (_FTYP + _box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"x"), False),
+        (_FTYP + _box(b"mdat", b"x") + _box(b"moov", _box(b"mvhd")), False),
+        (_FTYP + _FRAGMENTED_MOOV + _box(b"moof") + _box(b"mdat", b"x"), False),
+        # frag_keyframe without empty_moov, one keyframe: no moof, still whole.
+        (_FTYP + _FRAGMENTED_MOOV_WITH_SAMPLES + _box(b"mdat", b"x"), False),
+        # Only the tail of the media data is missing; the index is whole.
+        (_FTYP + _box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"xxxx")[:-2], False),
+        (_FTYP + _box(b"mdat", b"x"), True),  # no moov at all
+        (_FTYP + _box(b"moov", _box(b"mvhd"))[:-2], True),  # moov cut short
+        (_FTYP + _FRAGMENTED_MOOV, True),  # fragmented, no moof
+        (_FTYP + _FRAGMENTED_MOOV + _box(b"moof", b"tfhd")[:-2], True),
+        (_FRAGMENTED_MOOV, True),  # MP4 without ftyp
+        (_box(b"moov", _box(b"mvhd"))[:-2], True),
+        (_box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"x"), False),
+        (_box(b"ftyp", b"avif" + bytes(4) + b"mif1") + _box(b"meta"), False),
+        (_box(b"ftyp", b"mif1" + bytes(4) + b"avif") + _box(b"meta"), False),
+        (b"\x1aE\xdf\xa3....V_MPEG4/ISO/AVC....", False),  # not ISO-BMFF
+        (b"", False),
+    ],
+)
+def test_mp4_index_incomplete(data, incomplete):
+    assert nd._mp4_index_incomplete(data) is incomplete
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        _box(b"free"),
+        _box(b"wide"),
+        _box(b"mdat"),
+        _box(b"uuid", bytes(16)),
+        (1).to_bytes(4, "big") + b"free" + (16).to_bytes(8, "big"),
+    ],
+    ids=["free", "wide", "mdat", "uuid", "extended-free"],
+)
+@pytest.mark.parametrize("ftyp", [_FTYP, b""], ids=["ftyp", "no-ftyp"])
+def test_mp4_index_incomplete_with_leading_boxes(prefix, ftyp):
+    assert nd._mp4_index_incomplete(prefix + ftyp + _FRAGMENTED_MOOV)
+    assert nd._mp4_index_incomplete(prefix + ftyp + _box(b"moov", _box(b"mvhd"))[:-2])
+    assert not nd._mp4_index_incomplete(
+        prefix + ftyp + _FRAGMENTED_MOOV + _box(b"moof") + _box(b"mdat", b"x")
+    )
+
+
+def test_decode_rejects_mp4_without_a_complete_index(monkeypatch):
+    # The fake decoder would happily "decode" these bytes; the real one crashes
+    # the process, so the rejection must happen before it is opened.
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
+    with pytest.raises(ValueError, match="truncated"):
+        nd.decode_video_nvdec(_FTYP + _FRAGMENTED_MOOV, num_frames=5)
+
+
 def test_decode_rejects_bad_num_frames(monkeypatch):
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
     with pytest.raises(ValueError):
