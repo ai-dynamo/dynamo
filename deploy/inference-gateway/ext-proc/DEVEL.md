@@ -97,6 +97,7 @@ Useful image variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `DYN_EPP_TCP_KEEPALIVE_SECS` | `60` | Seconds an ext_proc TCP connection can be idle before the first keepalive probe, for both TLS and plaintext. Set this below your network's idle timeout, or set `0` to disable probes. |
 | `DOCKER_SERVER` | `dynamo` | Registry or registry namespace used to form `IMAGE_REPO`. |
 | `IMAGE_TAG` | `$(DOCKER_SERVER)/dynamo-epp:$(git describe ...)` | Full image reference to build. |
 | `DYNAMO_DIR` | Repository root auto-detected from this directory | Named Docker build context for the Dynamo workspace. |
