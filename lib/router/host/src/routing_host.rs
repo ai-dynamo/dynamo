@@ -604,11 +604,15 @@ impl RoutingHost {
         }
     }
 
+    /// `client_wait`, when set, replaces the request's context for the affinity wait,
+    /// so a releasable Prefill hop stops waiting when the client stops.
+    #[allow(clippy::too_many_arguments)]
     async fn select_with_session_affinity<T, Select, SelectionFuture>(
         &self,
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
         is_query_only: bool,
+        client_wait: Option<&dyn AsyncEngineContext>,
         budget: &CleanupBudget,
         mut select: Select,
     ) -> Result<(T, Option<Hold>), Error>
@@ -633,12 +637,13 @@ impl RoutingHost {
         }
 
         let request_context = request.context();
+        let wait_context = client_wait.unwrap_or(request_context.as_ref());
         let reacquire = || {
             self.acquire_affinity_slot(
                 affinity,
                 &session_id,
                 None,
-                request_context.as_ref(),
+                wait_context,
                 phase,
                 staged_kv,
                 budget,
@@ -649,7 +654,7 @@ impl RoutingHost {
                 affinity,
                 &session_id,
                 explicit,
-                request_context.as_ref(),
+                wait_context,
                 phase,
                 staged_kv,
                 budget,
@@ -686,16 +691,25 @@ impl RoutingHost {
     pub(crate) async fn select_and_dispatch_prefill<M, F>(
         &self,
         request: SingleIn<PreprocessedRequest>,
+        client_wait: Option<&dyn AsyncEngineContext>,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
         match &self.policy {
-            RoutingPolicy::Kv(_) => self.select_and_dispatch_kv_prefill(request, prepare).await,
+            RoutingPolicy::Kv(_) => {
+                self.select_and_dispatch_kv_prefill(request, client_wait, prepare)
+                    .await
+            }
             RoutingPolicy::Hosted(_) | RoutingPolicy::Direct => {
                 let (metadata, stream) = self
-                    .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
+                    .select_and_dispatch_builtin(
+                        request,
+                        RequestPhase::Prefill,
+                        client_wait,
+                        prepare,
+                    )
                     .await?;
                 Ok(PrefillDispatch {
                     metadata,
@@ -743,7 +757,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         if !matches!(&self.policy, RoutingPolicy::Kv(_)) {
             let phase = request.phase();
             return self
-                .select_and_dispatch_builtin(request, phase, |_, _| Ok(()))
+                .select_and_dispatch_builtin(request, phase, None, |_, _| Ok(()))
                 .await
                 .map(|(_, stream)| stream);
         }
@@ -797,7 +811,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             return Ok(ResponseStream::new(Box::pin(stream), stream_context));
         }
 
-        let plan = self.plan_kv_route(&request, phase, None, budget).await?;
+        let plan = self
+            .plan_kv_route(&request, phase, None, None, budget)
+            .await?;
         self.dispatch_kv_plan(request, plan).await
     }
 }
