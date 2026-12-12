@@ -59,10 +59,11 @@ The routing pool names a Kubernetes DGD. Scope the Relay's discovery sources to
 that DGD; the routing key does not filter discovery. Dynamo runtime namespaces in
 readiness and load messages can differ from the Kubernetes namespace in this key.
 
-Configure Global Router discovery probes independently of pool availability.
-The frontend's `/live` endpoint is available before Relays connect; `/health`
-requires a routable pool. Using pool-dependent readiness to discover routers
-would prevent Relays from finding a new router.
+Use the Global Frontend's `/live` endpoint for liveness and Relay discovery.
+Use `/ready` to gate client traffic until each discovered model has a routable
+pool with a frontend URL. If Relays discover frontend replicas through
+Kubernetes EndpointSlices, use a separate discovery Service with
+`publishNotReadyAddresses: true` so Relays can connect while `/ready` returns 503.
 
 ## Precedence and Scope
 

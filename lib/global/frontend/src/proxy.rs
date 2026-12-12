@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -135,6 +135,7 @@ fn build_router(proxy: Proxy) -> Router {
         .route("/v1/{*route}", post(forward))
         .route("/metrics", get(scrape))
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/live", get(|| async { Json(json!({"status": "live"})) }))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such route".to_owned()) })
         .layer(DefaultBodyLimit::max(body_limit()))
@@ -243,6 +244,10 @@ async fn forward(
     let snapshot = proxy.pools.borrow().clone();
     let mut candidates = snapshot.pools_for(&model).collect::<Vec<_>>();
     if candidates.is_empty() {
+        if snapshot.is_model_unavailable(&model) {
+            metrics.rejected(error_type::UNAVAILABLE);
+            return unavailable_model(&model, true);
+        }
         metrics.rejected(error_type::NOT_FOUND);
         return error(
             StatusCode::NOT_FOUND,
@@ -294,8 +299,7 @@ async fn forward(
             match failed {
                 None => {
                     metrics.rejected(error_type::UNAVAILABLE);
-                    let message = format!("no pool can serve model {model}");
-                    return error(StatusCode::SERVICE_UNAVAILABLE, message);
+                    return unavailable_model(&model, snapshot.is_model_unavailable(&model));
                 }
                 Some(Failed::Answered(pool, upstream, _)) => {
                     break (pool, upstream, proxy.in_flight.start(&pool.id));
@@ -487,6 +491,25 @@ async fn health(State(proxy): State<Arc<Proxy>>) -> Response {
         let body = Json(json!({"status": "unhealthy", "message": "no pool has a frontend"}));
         (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
     }
+}
+
+async fn ready(State(proxy): State<Arc<Proxy>>) -> StatusCode {
+    if proxy.pools.borrow().is_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+fn unavailable_model(model: &str, retry: bool) -> Response {
+    let message = format!("no pool can serve model {model}");
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
+    if retry {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
 }
 
 /// An error in the OpenAI shape.
