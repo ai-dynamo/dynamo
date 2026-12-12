@@ -2334,6 +2334,7 @@ dependencies = [
  "async-stream",
  "axum",
  "base64 0.22.1",
+ "base64-simd",
  "bytes",
  "chrono",
  "derive_builder",
