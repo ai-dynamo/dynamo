@@ -271,6 +271,10 @@ const (
 	MaxCombinedGroveResourceNameLength = 45
 
 	KubeLabelDynamoFailoverEngineGroupMember = "nvidia.com/dynamo-failover-engine-group-member"
+	// KubeAnnotationDynamoFailoverMaxLostMembers carries failover.maxLostMembers
+	// to the failover cascade controller on every engine group member Pod.
+	// It is absent when the value is 0.
+	KubeAnnotationDynamoFailoverMaxLostMembers = "nvidia.com/dynamo-failover-max-lost-members"
 
 	DiscoveryBackendKubernetes   = "kubernetes" // label value for KubeLabelDynamoDiscoveryBackend
 	MainContainerName            = "main"

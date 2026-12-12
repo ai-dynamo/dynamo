@@ -2935,6 +2935,13 @@ func buildCliqueFromTemplate(p cliqueParams, template corev1.PodTemplateSpec) (*
 			}
 		}
 	}
+	// Tell the failover cascade controller how many lost members the engine group tolerates.
+	if p.isInterPodFailover && p.r.Role != RoleGMS && p.component.Experimental.Failover.MaxLostMembers > 0 {
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[commonconsts.KubeAnnotationDynamoFailoverMaxLostMembers] = strconv.Itoa(int(p.component.Experimental.Failover.MaxLostMembers))
+	}
 	annotations = applyRestartAnnotation(annotations, p.componentName, p.restartState, p.existingRestartAnnotations)
 	clique.Annotations = annotations
 
