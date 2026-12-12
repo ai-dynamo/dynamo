@@ -49,10 +49,8 @@ def reports_engine_death(error: BaseException) -> bool:
     )
 
 
-# TRT-LLM's disaggregation coordinator (_fail_transfer_requests) fails a decode
-# request with one of these messages when the KV cache from its prefill did not
-# arrive. Multi-rank attention-DP workers fail it in handle_errors_synced with
-# the second one. Until RequestError carries a typed code, the prefix is the signal.
+# TRT-LLM fails a decode request with one of these when its prefill KV cache never
+# arrived (attention-DP uses the second); match the prefix until there is a typed code.
 _KV_TRANSFER_FAILURE_PREFIXES = (
     "Error in kv cache transfer for generation requests",
     "Disagg KV cache transfer error",

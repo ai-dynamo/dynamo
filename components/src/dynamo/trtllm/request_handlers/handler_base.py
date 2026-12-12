@@ -1794,9 +1794,8 @@ class HandlerBase(BaseGenerativeHandler):
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
             if receives_remote_kv and reports_kv_transfer_failure(e):
-                # The engine stays healthy and has already freed this request.
-                # Disconnected is migratable without quarantining this worker;
-                # a migrated request runs a new prefill and KV handoff.
+                # The engine is healthy and already freed the request; Disconnected
+                # migrates it to a new prefill without quarantining this worker.
                 logging.warning(
                     "Request %s: KV cache transfer from prefill failed; "
                     "ending it as migratable",
