@@ -365,7 +365,7 @@ The operator maintains observed state under `status`.
 </ParamField>
 
 <ParamField path="status.conditions" type="[]metav1.Condition">
-  Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`.
+  Latest observed conditions, merged by type. The operator reports overall readiness as `Ready`, which is `True` when the graph state is `successful` and no rolling update is in progress. Depending on the graph, the operator can also set `OwnershipConflict`, `TopologyLevelsAvailable`, `ScalingDeferred`, `DisaggregatedSetEligible`, and `PowerCapPropagationReady`. The component-level `Available` and `DynamoComponentReady` conditions appear on the child [`DynamoComponentDeployment`](dynamo-component-deployment.mdx) resources, not on the DGD.
 
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>
