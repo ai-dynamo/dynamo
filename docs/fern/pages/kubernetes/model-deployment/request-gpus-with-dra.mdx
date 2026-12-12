@@ -1,0 +1,201 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Request GPUs with Dynamic Resource Allocation
+sidebar-title: Request GPUs with DRA
+subtitle: Attach Kubernetes ResourceClaims to DynamoGraphDeployment components and understand how the operator counts the GPUs they request.
+---
+
+A DynamoGraphDeployment (DGD) component can request GPUs through a Kubernetes Dynamic Resource
+Allocation (DRA) `ResourceClaimTemplate` instead of an extended resource such as `nvidia.com/gpu`.
+The template is a separate Kubernetes object that you apply alongside the DGD. The component's pod
+template references it the same way any Kubernetes pod does.
+
+This page covers claims that you write yourself. The operator creates its own claims for the GPU
+Memory Service (GMS) and inter-pod GMS failover; see [Operator-managed claims](#operator-managed-claims).
+
+## Before you begin
+
+- Set up DRA in the cluster as described in
+  [Set Up Dynamic Resource Allocation](../installation/dynamic-resource-allocation.mdx), and note the
+  `DeviceClass` your resource driver publishes, such as `gpu.nvidia.com` or `gpu.intel.com`.
+- Complete [Deploy with DGD](deploy-with-dgd.md), or be familiar with the DGD `podTemplate`
+  structure.
+- Set `NAMESPACE` to the namespace where you deploy the DGD, for example
+  `export NAMESPACE=dynamo-system`.
+
+<Steps toc={true} tocDepth={2}>
+
+<Step title="Create a ResourceClaimTemplate">
+
+Request the devices for one worker pod. This template requests two GPUs from the NVIDIA DRA
+driver's `gpu.nvidia.com` class:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: worker-gpus
+spec:
+  spec:
+    devices:
+      requests:
+      - name: gpus
+        exactly:
+          deviceClassName: gpu.nvidia.com
+          count: 2
+```
+
+Create the template in the same namespace as the DGD. Every pod that references it gets its own
+`ResourceClaim`, so each replica, and each node of a multinode worker, receives its own devices.
+
+</Step>
+
+<Step title="Attach the claim to the worker">
+
+Reference the template at two levels of the worker's `podTemplate`:
+
+- `spec.resourceClaims` attaches a claim generated from the template to the pod.
+- `containers[].resources.claims` gives a container access to that claim.
+
+```yaml
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: my-model
+spec:
+  components:
+  # Frontend component omitted.
+  - name: worker
+    type: worker
+    replicas: 1
+    podTemplate:
+      spec:
+        resourceClaims:
+        - name: gpus
+          resourceClaimTemplateName: worker-gpus
+        tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag
+          resources:
+            claims:
+            - name: gpus
+```
+
+Remove `nvidia.com/gpu` from any container that uses the claim. If a container requests both, the
+operator uses the scalar `nvidia.com/gpu` count for that container and ignores the claim.
+
+Keep the toleration if your GPU nodes carry an `nvidia.com/gpu` `NoSchedule` taint. Clusters that add
+that toleration automatically do so only for pods that request `nvidia.com/gpu`, not for pods that
+request GPUs through a claim.
+
+</Step>
+
+<Step title="Apply and verify">
+
+Apply the template and the DGD together, then confirm that each worker pod has an allocated claim:
+
+```bash
+kubectl apply --namespace ${NAMESPACE} -f my-model.yaml
+kubectl get resourceclaims --namespace ${NAMESPACE}
+```
+
+The `STATE` column shows `allocated,reserved` once the scheduler has placed the pod. The DGD status
+also reports the GPU count that the operator resolved from the claim. It appears once the operator
+reconciles the component, before the worker is ready:
+
+```bash
+kubectl get dynamographdeployment my-model --namespace ${NAMESPACE} \
+  -o jsonpath='{.status.components.worker.gpusPerEngine}'
+```
+
+For the template above, the output is `2`.
+
+</Step>
+
+</Steps>
+
+## Share devices between containers
+
+Containers that list the same claim name in `resources.claims` use the same devices. The operator
+counts those devices once for the pod, not once per container.
+
+To share devices across pods instead of within a pod, create a `ResourceClaim` and reference it with
+`resourceClaimName` instead of `resourceClaimTemplateName`. Every pod that references a named
+`ResourceClaim` uses the same allocated devices, so those pods must run where the devices are
+reachable. The operator counts a named claim once, even when several pods of a component replica
+reference it.
+
+## How the operator counts claimed GPUs
+
+The operator resolves the number of GPUs a component requests, including GPUs requested through
+claims. It uses the count to:
+
+- Report `gpusPerEngine` and `gpusPerReplica` for each component in the DGD status. The Planner
+  reads these values.
+- Set multinode launch options from the main container's GPU count, such as the vLLM parallel
+  launch flags and the TensorRT-LLM MPI process layout.
+
+To resolve a claim, the operator reads its `ResourceClaimTemplate` or `ResourceClaim` and the
+`DeviceClass` of each device request. A request counts as GPUs when its `DeviceClass` meets one of
+these conditions:
+
+- A CEL selector on the class or the request constrains `device.driver` to a GPU driver, such as
+  `device.driver == "gpu.nvidia.com"`. Selectors that combine conditions with `||` aren't used.
+- The class sets `spec.extendedResourceName` to a GPU resource name.
+- The class has no selectors and its name identifies a GPU, such as `gpu.nvidia.com` or
+  `gpu.intel.com`.
+
+Requests for other devices, such as network interfaces, count as zero GPUs. The following requests
+fail to resolve. The pods still start, but the component's reconciliation fails: its
+DynamoComponentDeployment reports the error in a `ReconcileError` event and its `Available`
+condition, `gpusPerEngine` stays empty, and the DGD doesn't become ready.
+
+| Request | Why it fails |
+| --- | --- |
+| `allocationMode: All` | The device count depends on the node, so it isn't deterministic |
+| `firstAvailable` alternatives that request different GPU counts | The operator can't pick one count |
+| `firstAvailable` alternatives that mix GPU and non-GPU classes | The operator can't tell whether the request is for GPUs |
+| A `DeviceClass` that none of the conditions above classify | The operator can't tell whether the class provides GPUs |
+| A container claim with no matching entry in `spec.resourceClaims` | The claim has no source |
+
+An `exactly` request without a `count` counts as one device.
+
+## Operator-managed claims
+
+When a component sets `experimental.gpuMemoryService`, or enables inter-pod GMS failover, the
+operator creates the `ResourceClaimTemplate` objects and wires them into the pods. Don't write
+claims for these GPUs yourself:
+
+- Keep requesting `nvidia.com/gpu` on the main container. The operator sizes the template from that
+  request, then replaces the scalar request with the shared claim and adds an `nvidia.com/gpu`
+  `NoSchedule` toleration.
+- The template uses the `DeviceClass` in `experimental.gpuMemoryService.deviceClassName`, which
+  defaults to `gpu.nvidia.com`. The operator reports an error if the class doesn't exist.
+
+For an intra-pod GMS component, the template is named `<dgd-name>-<component-name>-gpu`, such as
+`my-model-worker-gpu`. See
+[GPUMemoryServiceSpec](../../reference/kubernetes-api/full-api-reference.mdx#v1beta1-gpumemoryservicespec)
+for the full field list.
+
+## Troubleshooting
+
+Inspect a pending worker pod and its claim:
+
+```bash
+kubectl describe pod <worker-pod> --namespace ${NAMESPACE}
+kubectl describe resourceclaim <claim-name> --namespace ${NAMESPACE}
+kubectl get resourceslices
+```
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Pod `Pending` with an unallocated claim | No node offers devices that match the request | Check the class name and count against `kubectl get resourceslices` |
+| Pod `Pending` with an untolerated taint | GPU nodes are tainted and the pod has no toleration | Add a toleration for the taint to the worker's `podTemplate`, as in the example above |
+| Error that the operator can't determine whether a `DeviceClass` provides GPUs | The class doesn't constrain `device.driver` or set `spec.extendedResourceName` | Use a class from your vendor's resource driver, or add a `device.driver` selector to the request |
+| `gpusPerEngine` is missing from the status and the DGD stays `pending` | The operator couldn't resolve the claim | Run `kubectl get events --namespace ${NAMESPACE} --field-selector involvedObject.kind=DynamoComponentDeployment` and look for `ReconcileError` |
+| A missing `DeviceClass` or a driver that publishes no `ResourceSlice` objects | The cluster isn't set up for DRA | See [Set Up Dynamic Resource Allocation](../installation/dynamic-resource-allocation.mdx#troubleshooting) |

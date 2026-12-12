@@ -30,7 +30,7 @@ cluster:
 
 - A Kubernetes 1.34 or later cluster with Intel GPU nodes and the `resource.k8s.io/v1` Dynamic Resource Allocation (DRA) API.
 - `kubectl` matching the cluster's Kubernetes minor version.
-- The [Intel resource drivers for Kubernetes](https://github.com/intel/intel-resource-drivers-for-kubernetes) installed with a `DeviceClass` named `gpu.intel.com`.
+- The [Intel resource drivers for Kubernetes](https://github.com/intel/intel-resource-drivers-for-kubernetes) installed with a `DeviceClass` named `gpu.intel.com`. See [Set Up Dynamic Resource Allocation](dynamic-resource-allocation.mdx).
 
 > [!IMPORTANT]
 > The Dynamo Platform chart does not install the Intel GPU node driver or Intel resource driver.
@@ -98,19 +98,13 @@ kubectl get pods --namespace gpu-operator
 </Tab>
 <Tab title="Intel GPU">
 
-Install the [Intel resource drivers for Kubernetes](https://github.com/intel/intel-resource-drivers-for-kubernetes) by following the project's installation instructions. The driver must publish a `DeviceClass` named `gpu.intel.com` and `ResourceSlice` objects for the Intel GPU nodes.
-
-Verify the DRA API and Intel devices:
-
-```bash
-kubectl api-resources --api-group=resource.k8s.io | grep -E 'deviceclasses|resourceclaims|resourceslices'
-kubectl get deviceclass gpu.intel.com
-kubectl get resourceslices
-```
+Intel GPUs are allocated with Kubernetes Dynamic Resource Allocation (DRA). Install the
+[Intel resource drivers for Kubernetes](https://github.com/intel/intel-resource-drivers-for-kubernetes)
+and verify the `gpu.intel.com` `DeviceClass` and the Intel GPU `ResourceSlice` objects as described
+in [Set Up Dynamic Resource Allocation](dynamic-resource-allocation.mdx).
 
 The Dynamo Platform chart does not install these Intel components. After they are present, install
-Dynamo normally in the next step. The operator automatically detects `resource.k8s.io/v1`; no
-Dynamo Helm value is required to enable DRA.
+Dynamo normally in the next step.
 
 For a complete deployment, see [Deploy on Intel GPUs with DRA](../model-deployment/deploy-on-intel-gpus.mdx).
 

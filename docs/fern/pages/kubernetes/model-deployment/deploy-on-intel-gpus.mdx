@@ -41,11 +41,10 @@ driver. Install the Intel device support before deploying the DGD. The Dynamo op
 
 <Step title="Verify Intel GPU allocation support">
 
-Confirm that the cluster serves the DRA v1 API and that the Intel resource driver publishes the
-expected `DeviceClass` and device inventory:
+Complete [Set Up Dynamic Resource Allocation](../installation/dynamic-resource-allocation.mdx) with
+the Intel GPU driver. Then confirm that the Intel `DeviceClass` and devices are present:
 
 ```bash
-kubectl api-resources --api-group=resource.k8s.io | grep -E 'deviceclasses|resourceclaims|resourceslices'
 kubectl get deviceclass gpu.intel.com
 kubectl get resourceslices
 ```
@@ -123,7 +122,9 @@ spec:
 ```
 
 The `ResourceClaimTemplate` is a Kubernetes resource alongside the DGD, not a DGD field. A worker pod
-that references it receives its own generated `ResourceClaim`.
+that references it receives its own generated `ResourceClaim`. For how claims attach to DGD
+components and how the operator counts the GPUs they request, see
+[Request GPUs with DRA](request-gpus-with-dra.mdx).
 
 </Step>
 
@@ -238,7 +239,8 @@ kubectl get resourceslices
 ```
 
 A missing `gpu.intel.com` class, no matching devices, or an unallocated claim indicates a cluster
-DRA/resource-driver problem rather than a DGD reconciliation problem.
+DRA/resource-driver problem rather than a DGD reconciliation problem. See
+[Request GPUs with DRA](request-gpus-with-dra.mdx#troubleshooting) for common causes.
 
 </Step>
 
