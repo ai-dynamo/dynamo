@@ -2126,10 +2126,6 @@ class _WorkerExited(BaseException):
     """Stands in for the process exit in the NoReturn _shutdown_on_engine_dead."""
 
 
-def _raise_engine_dead_on_call(*args, **kwargs):
-    raise EngineDeadError()
-
-
 def _raise_engine_dead_on_iteration(*args, **kwargs):
     async def stream():
         # vLLM raises EngineDeadError while the stream is read, not when
@@ -2142,16 +2138,11 @@ def _raise_engine_dead_on_iteration(*args, **kwargs):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_lora", [False, True], ids=["base", "lora"])
-@pytest.mark.parametrize(
-    "engine_generate",
-    [_raise_engine_dead_on_call, _raise_engine_dead_on_iteration],
-    ids=["on_call", "on_iteration"],
-)
 async def test_prefill_engine_dead_shuts_down_worker(
-    prefill_probe_handler, monkeypatch, engine_generate, use_lora
+    prefill_probe_handler, monkeypatch, use_lora
 ):
     handler = prefill_probe_handler
-    handler.engine_client.generate.side_effect = engine_generate
+    handler.engine_client.generate.side_effect = _raise_engine_dead_on_iteration
     handler._shutdown_on_engine_dead = MagicMock(side_effect=_WorkerExited)
     monkeypatch.setattr(
         mod,
@@ -2178,10 +2169,8 @@ async def test_prefill_engine_dead_shuts_down_worker(
     handler._shutdown_on_engine_dead.assert_called_once()
     error = handler._shutdown_on_engine_dead.call_args.args[0]
     assert isinstance(error, EngineDeadError)
-    if use_lora and engine_generate is _raise_engine_dead_on_iteration:
-        # vLLM's generate() is an async generator, so a dead engine raises
-        # while the stream is read. The adapter's request count is released
-        # before the worker exits.
+    if use_lora:
+        # The adapter's request count is released before the worker exits.
         assert handler._lora_state.active_requests == {}
         assert not handler._pause_lock.locked()
 
