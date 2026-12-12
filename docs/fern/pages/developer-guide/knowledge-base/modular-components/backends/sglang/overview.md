@@ -13,9 +13,9 @@ We recommend using the [latest stable release](https://github.com/ai-dynamo/dyna
 
 Dynamo SGLang integrates [SGLang](https://github.com/sgl-project/sglang) engines into Dynamo's distributed runtime, enabling disaggregated serving, KV-aware routing, and request cancellation while maintaining full compatibility with SGLang's native engine arguments. It supports LLM inference, embedding models, multimodal vision models, and diffusion-based generation (LLM, image, video).
 
-## Experimental Sidecar
+## Sidecar
 
-The experimental sidecar path runs the Dynamo worker outside SGLang and
+The sidecar path runs the Dynamo worker outside SGLang and
 connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`) over native gRPC. It
 keeps SGLang's argument surface while separating Dynamo and engine dependencies. See
 [SGLang Sidecar](sidecar.md) for current readiness and launch examples.
