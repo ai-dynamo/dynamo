@@ -20,11 +20,13 @@ from dynamo._core import Context
 from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
 from dynamo.sglang.protocol import RerankRequest
 from dynamo.sglang.request_handlers.llm.decode_handler import _raise_if_sglang_error
-from dynamo.sglang.request_handlers.rerank.rerank_handler import RerankWorkerHandler
+from dynamo.sglang.request_handlers.rerank.rerank_handler import (
+    QWEN3_RERANKER_TEMPLATE,
+    RerankWorkerHandler,
+)
 
 logger = logging.getLogger(__name__)
 
-_QWEN3_RERANKER_TEMPLATE = "examples/backends/sglang/qwen3_reranker.jinja"
 _QWEN3_RERANKER_SUFFIX = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
@@ -50,7 +52,7 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
         ):
             raise ValueError(
                 "Decoder reranking requires a Qwen3 reranker chat template. "
-                f"Use --chat-template {_QWEN3_RERANKER_TEMPLATE}."
+                f"Use --chat-template {QWEN3_RERANKER_TEMPLATE}."
             )
         query, document = f"query-{uuid4().hex}", f"document-{uuid4().hex}"
         rendered = _render_jinja_chat_template(
@@ -59,13 +61,13 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
         if query not in rendered or document not in rendered:
             raise ValueError(
                 "Reranker template must render both query and document. "
-                f"Use --chat-template {_QWEN3_RERANKER_TEMPLATE}."
+                f"Use --chat-template {QWEN3_RERANKER_TEMPLATE}."
             )
         if not rendered.endswith(_QWEN3_RERANKER_SUFFIX):
             logger.warning(
                 "Qwen3 reranker prompt is missing the expected empty <think> suffix. "
                 "Relevance scores may differ from the model card. Use --chat-template %s.",
-                _QWEN3_RERANKER_TEMPLATE,
+                QWEN3_RERANKER_TEMPLATE,
             )
         # Do not use upstream's fallback IDs: a tokenizer mismatch must fail at startup.
         label_ids = []
@@ -132,8 +134,7 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
             async def finish_candidate() -> None:
                 try:
                     if not completed:
-                        # Abort while the native request is still registered. Cancelling
-                        # the waiter first removes that registration on older SGLang.
+                        # Submit the abort while the native request is still registered.
                         await self._abort_sglang_request(
                             manager, request_id, manager.rid_to_state, context.id()
                         )

@@ -157,10 +157,22 @@ async def test_rejects_invalid_requests_before_inference(bad_request):
     assert manager.requests == []
 
 
-def test_rejects_decoder_only_qwen3_reranker_at_startup():
-    manager = _TokenizerManager([0.5], model_path="Qwen/Qwen3-Reranker-0.6B")
-    with pytest.raises(ValueError, match="cross-encoder rerankers only"):
+@pytest.mark.parametrize(
+    ("model_path", "expected_guidance"),
+    [
+        (
+            "Qwen/Qwen3-Reranker-0.6B",
+            "For text Qwen3-Reranker models, use --rerank-worker-mode decoder "
+            "and --chat-template examples/backends/sglang/qwen3_reranker.jinja",
+        ),
+        ("Qwen/Qwen3-VL-Reranker-2B", "Qwen3-VL rerankers are not supported"),
+    ],
+)
+def test_rejects_decoder_only_qwen3_reranker_at_startup(model_path, expected_guidance):
+    manager = _TokenizerManager([0.5], model_path=model_path)
+    with pytest.raises(ValueError, match="Cross-encoder mode") as exc_info:
         RerankWorkerHandler(_Engine(manager), SimpleNamespace())
+    assert expected_guidance in str(exc_info.value)
     assert manager.requests == []
 
 

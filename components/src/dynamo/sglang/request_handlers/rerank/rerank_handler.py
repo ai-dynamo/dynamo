@@ -15,6 +15,8 @@ from dynamo.sglang.protocol import RerankRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 
+QWEN3_RERANKER_TEMPLATE = "examples/backends/sglang/qwen3_reranker.jinja"
+
 
 def _looks_like_decoder_reranker(tokenizer_manager: Any) -> bool:
     """Detect decoder-only Qwen3 rerankers that need SGLang's generation path."""
@@ -50,9 +52,10 @@ class RerankWorkerHandler(BaseWorkerHandler):
     def validate_engine(engine: sgl.Engine) -> None:
         if _looks_like_decoder_reranker(engine.tokenizer_manager):
             raise ValueError(
-                "Dynamo's SGLang /v1/rerank integration currently supports "
-                "cross-encoder rerankers only; decoder-only Qwen3 and Qwen3-VL "
-                "rerankers are not supported"
+                "Cross-encoder mode cannot serve decoder-only Qwen3 rerankers. "
+                "For text Qwen3-Reranker models, use --rerank-worker-mode decoder "
+                f"and --chat-template {QWEN3_RERANKER_TEMPLATE}. "
+                "Qwen3-VL rerankers are not supported."
             )
 
     def cleanup(self) -> None:
