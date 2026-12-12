@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Classify TRT-LLM request errors: grammar rejections and engine death."""
+"""Classify TRT-LLM request errors: grammar rejections, engine death and KV transfer."""
 
 import re
 
@@ -47,3 +47,16 @@ def reports_engine_death(error: BaseException) -> bool:
     return isinstance(error, RequestError) and str(error).startswith(
         _EVENT_LOOP_FAILURE_PREFIX
     )
+
+
+# TRT-LLM's disaggregation coordinator (_fail_transfer_requests) fails a decode
+# request with this message when the KV cache from its prefill did not arrive;
+# until RequestError carries a typed code, the prefix is the signal.
+_GENERATION_KV_TRANSFER_FAILURE_PREFIX = (
+    "Error in kv cache transfer for generation requests"
+)
+
+
+def reports_kv_transfer_failure(error: RequestError) -> bool:
+    """Whether the engine failed this decode request because its KV transfer failed."""
+    return str(error).startswith(_GENERATION_KV_TRANSFER_FAILURE_PREFIX)

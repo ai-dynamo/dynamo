@@ -31,7 +31,7 @@ from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 
 from dynamo.common.backend.logprobs import extract_from_completion_output
-from dynamo.llm.exceptions import EngineShutdown
+from dynamo.llm.exceptions import Disconnected, EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT, TrtllmHealthCheckPayload
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
@@ -2110,6 +2110,90 @@ class TestGenerateLocally:
         handler._initiate_shutdown.assert_awaited_once_with(
             fatal_error if shutdown_started else error
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
+        "mode, error_msg, expected",
+        [
+            (
+                DisaggregationMode.DECODE,
+                "Error in kv cache transfer for generation requests",
+                Disconnected,
+            ),
+            (
+                DisaggregationMode.AGGREGATED,
+                "Error in kv cache transfer for generation requests",
+                None,
+            ),
+            (DisaggregationMode.DECODE, "request failed", None),
+            (
+                DisaggregationMode.DECODE,
+                "Event loop terminated with error: NIXL transfer failed",
+                EngineShutdown,
+            ),
+        ],
+        ids=[
+            "decode-kv-transfer",
+            "aggregated-kv-transfer",
+            "decode-other-error",
+            "decode-engine-death",
+        ],
+    )
+    async def test_kv_transfer_error_during_decode_is_migratable(
+        self, mode, error_msg, expected
+    ):
+        """A decode leg whose KV cache transfer failed ends with Disconnected, which
+        the frontend migrates to a new prefill, without shutting the worker down.
+        Other errors and modes keep their handling; engine death still wins."""
+        handler = self._make_handler()
+        handler.disaggregation_mode = mode
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(
+                SimpleNamespace(request_type="generation_only", disagg_request_id=None)
+                if mode == DisaggregationMode.DECODE
+                else None,
+                None,
+                {},
+            )
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        error = RequestError(error_msg)
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def raise_during_iteration(self_mock):
+            raise error
+            yield
+
+        generation_result.__aiter__ = raise_during_iteration
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = []
+        if expected is None:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+            assert chunks == [{"finish_reason": {"error": error_msg}, "token_ids": []}]
+            handler._initiate_shutdown.assert_not_awaited()
+            return
+
+        with pytest.raises(expected) as exc_info:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+        assert chunks == []
+        assert exc_info.value.__cause__ is error
+        if expected is Disconnected:
+            assert error_msg in str(exc_info.value)
+            handler._initiate_shutdown.assert_not_awaited()
+        else:
+            await handler._engine_death_shutdown
+            handler._initiate_shutdown.assert_awaited_once_with(error)
 
     @pytest.mark.asyncio
     @pytest.mark.core
