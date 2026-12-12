@@ -317,7 +317,7 @@ def completion_payload_default(
 
 
 def multimodal_payload_default(
-    image_url: str = "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/diffusers/inpaint.png",
+    image_url: str,
     text: str = "Describe the image",
     repeat_count: int = 1,
     expected_response: Optional[List[str]] = None,
