@@ -77,7 +77,7 @@ func ResolveGroveGPUShapes(
 		if err != nil {
 			return nil, fmt.Errorf("resolve Grove GPU shape for component %q: %w", component.ComponentName, err)
 		}
-		if component.IsInterPodGMSEnabled() {
+		if component.UsesInterPodWeightServer() {
 			shape.GPUsPerReplica += shape.GPUsPerEngine
 		}
 		shapes[component.ComponentName] = shape

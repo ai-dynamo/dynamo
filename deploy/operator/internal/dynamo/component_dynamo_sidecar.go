@@ -97,8 +97,9 @@ func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDep
 		if component.Experimental.GPUMemoryService != nil {
 			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "gpuMemoryService"), unsupportedDetail))
 		}
-		if component.Experimental.Failover != nil {
-			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "failover"), unsupportedDetail))
+		// The sidecar takes the failover lock, but only the engine's own weight server shares its weights.
+		if component.Experimental.Failover != nil && component.Experimental.Failover.WeightServerContainer == "" {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "failover"), "requires failover.weightServerContainer for "+detail))
 		}
 	}
 	return allErrs

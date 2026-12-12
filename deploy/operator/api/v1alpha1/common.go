@@ -370,6 +370,13 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	NumShadows int32 `json:"numShadows,omitempty"`
+	// WeightServerContainer names a user-declared container that serves the
+	// model weights to the engines of a rank, in place of gpuMemoryService.
+	// See the v1beta1 field of the same name.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	WeightServerContainer string `json:"weightServerContainer,omitempty"`
 }
 
 // ScalingAdapter configures whether a service uses the DynamoGraphDeploymentScalingAdapter

@@ -20,6 +20,7 @@ package dynamo
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -49,6 +50,10 @@ const (
 	gmsSharedMountPath  = "/run/gms/shared"
 	gmsFailoverLockFile = "failover.lock"
 	gmsPermFixInitName  = "fix-gms-perms"
+
+	// weightServerDirEnv carries the shared directory's path to a user-declared
+	// weight server and to the engines it serves.
+	weightServerDirEnv = "DYN_WEIGHT_SERVER_DIR"
 )
 
 // gmsWrapperScript generates a bash script that launches the GMS server
@@ -142,11 +147,80 @@ func gmsWeightServerPodSpec(basePodSpec *corev1.PodSpec, rank int32, gpuCount in
 	return podSpec
 }
 
-// gmsEngineEnvVars returns the backend-agnostic environment variables injected
-// into engine pods when GMS failover is enabled. Backend-specific switches
-// (e.g. the vLLM DYN_VLLM_GMS_SHADOW_MODE flag) are injected by the backend's
-// UpdateContainer path so non-vLLM backends do not inherit stray env vars.
-func gmsEngineEnvVars() []corev1.EnvVar {
+// weightServerContainerPodSpec builds a rank's weight server pod spec from a
+// base engine pod spec. It keeps the pod-level settings and runs only the
+// user-declared weight server container: the engine and a Dynamo runtime init
+// container belong to the engine pods. The user's container keeps its own
+// command and probes. RestartPolicy follows gmsWeightServerPodSpec.
+// basePodSpec must not be nil.
+func weightServerContainerPodSpec(basePodSpec *corev1.PodSpec, weightServer string, rank int32, environment *podEnvironment) (*corev1.PodSpec, error) {
+	podSpec := basePodSpec.DeepCopy()
+	index := slices.IndexFunc(podSpec.Containers, func(c corev1.Container) bool { return c.Name == weightServer })
+	if index < 0 {
+		return nil, fmt.Errorf("failover weight server container %q is not declared in the pod template", weightServer)
+	}
+
+	// Leave the engine and its Dynamo runtime to the engine pods.
+	podSpec.Containers = []corev1.Container{podSpec.Containers[index]}
+	podSpec.InitContainers = slices.DeleteFunc(podSpec.InitContainers, func(c corev1.Container) bool {
+		return c.Name == commonconsts.RuntimeContainerName
+	})
+
+	c := &podSpec.Containers[0]
+	environment.bind(c, "operator.failover", []corev1.EnvVar{{
+		Name:  weightServerDirEnv,
+		Value: gmsSharedMountPath,
+	}})
+	applyGMSSharedResources(podSpec, c, rank)
+
+	return podSpec, nil
+}
+
+// augmentEngineForWeightServerContainer modifies an engine pod spec in-place for
+// inter-pod failover with a user-declared weight server container. It removes
+// that container, which runs in the rank's weight server pod, and gives the
+// engine the shared resources and environment that augmentEngineForGMS gives a
+// GMS engine. A declared runtime init container gets the same environment and
+// mount, because in sidecar mode the Dynamo runtime takes the failover lock.
+// RestartPolicy is Never for the reason augmentEngineForGMS documents.
+// podSpec must not be nil and must have main as its first container.
+func augmentEngineForWeightServerContainer(podSpec *corev1.PodSpec, rank int32, weightServer string, environment *podEnvironment) error {
+	index := slices.IndexFunc(podSpec.Containers, func(c corev1.Container) bool { return c.Name == weightServer })
+	if index <= 0 {
+		return fmt.Errorf("failover weight server container %q must be declared in the pod template beside the main container", weightServer)
+	}
+	podSpec.Containers = slices.Delete(podSpec.Containers, index, index+1)
+
+	// Wire the engine as a client of the rank's weight server.
+	engine := &podSpec.Containers[0]
+	environment.bind(engine, "operator.failover", interPodEngineEnvVars(weightServerDirEnv))
+	environment.omit(engine, "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS")
+	applyGMSSharedResources(podSpec, engine, rank)
+
+	// Fix the directory's permissions before a sidecar that needs it can start.
+	last := len(podSpec.InitContainers) - 1
+	permFix := podSpec.InitContainers[last]
+	podSpec.InitContainers = append([]corev1.Container{permFix}, podSpec.InitContainers[:last]...)
+
+	// Give the Dynamo sidecar the lock file and the identity it elects with.
+	if runtime := findRuntimeInitContainer(podSpec); runtime != nil {
+		_, mount := gmsSharedVolume(rank)
+		runtime.VolumeMounts = append(runtime.VolumeMounts, mount)
+		environment.bind(runtime, "operator.failover", interPodEngineEnvVars(weightServerDirEnv))
+		environment.omit(runtime, "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS")
+	}
+
+	podSpec.RestartPolicy = corev1.RestartPolicyNever
+	return nil
+}
+
+// interPodEngineEnvVars returns the backend-agnostic environment variables
+// injected into engine pods of the inter-pod layout. socketDirEnv names the
+// variable that carries the directory shared with the rank's weight server.
+// Backend-specific switches (e.g. the vLLM DYN_VLLM_GMS_SHADOW_MODE flag) are
+// injected by the backend's UpdateContainer path so non-vLLM backends do not
+// inherit stray env vars.
+func interPodEngineEnvVars(socketDirEnv string) []corev1.EnvVar {
 	return []corev1.EnvVar{
 		{
 			Name: "ENGINE_ID",
@@ -156,7 +230,7 @@ func gmsEngineEnvVars() []corev1.EnvVar {
 				},
 			},
 		},
-		{Name: gmsruntime.EnvSocketDir, Value: gmsSharedMountPath},
+		{Name: socketDirEnv, Value: gmsSharedMountPath},
 		{Name: "FAILOVER_LOCK_PATH", Value: gmsSharedMountPath + "/" + gmsFailoverLockFile},
 		{Name: "DYN_SYSTEM_STARTING_HEALTH_STATUS", Value: "notready"},
 	}
@@ -198,7 +272,7 @@ func augmentEngineForGMS(podSpec *corev1.PodSpec, rank int32, isInterPodFailover
 	}
 	c := &podSpec.Containers[0]
 
-	environment.bind(c, "operator.gpuMemoryService", gmsEngineEnvVars())
+	environment.bind(c, "operator.gpuMemoryService", interPodEngineEnvVars(gmsruntime.EnvSocketDir))
 	environment.omit(c, "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS")
 
 	applyGMSSharedResources(podSpec, c, rank)

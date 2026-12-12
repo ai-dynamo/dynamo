@@ -114,8 +114,8 @@ func ExpectedTarget(
 		if component == nil || !component.IsMultinode() {
 			return "", fmt.Errorf("scope %q requires a multinode component", scope)
 		}
-		if component.IsInterPodGMSEnabled() {
-			return "", fmt.Errorf("scope %q is not supported for inter-pod GMS components", scope)
+		if component.UsesInterPodWeightServer() {
+			return "", fmt.Errorf("scope %q is not supported for components with weight server Pods", scope)
 		}
 		return TargetPodCliqueTemplateSpec, nil
 	default:

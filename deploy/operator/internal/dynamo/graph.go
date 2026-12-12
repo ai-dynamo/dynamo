@@ -1295,18 +1295,21 @@ type ServiceRole struct {
 // component produces and what each PCLQ looks like (name, role, replicas,
 // static rank).
 //
-// The inter-pod GMS branch is selected by IsInterPodGMSEnabled() (layout)
+// The inter-pod GMS branch is selected by UsesInterPodWeightServer() (layout)
 // rather than IsInterPodFailoverEnabled() (hot-spares): both the standalone
 // inter-pod layout (1 engine pod + 1 weight-server pod per rank) and the
 // inter-pod layout with failover (primary + N shadows + 1 weight-server pod
 // per rank) use the same PCLQ topology, differing only in the per-rank engine
 // clique's Replicas (derived from GetTotalEnginePods).
 //
+// A user-declared failover weight server container selects the same branch:
+// its weight-server PCLQ is a RoleGMS role that runs that container.
+//
 // Callers that iterate "engine roles" must still gate on
-// IsInterPodGMSEnabled() — this function emits the GMS weight-server PCLQ
+// UsesInterPodWeightServer(): this function emits the GMS weight-server PCLQ
 // as a regular ServiceRole, not as a separate concept.
 func expandRolesForComponent(componentName string, componentReplicas *int32, numberOfNodes int32, component *v1beta1.DynamoComponentDeploymentSharedSpec) []ServiceRole {
-	isInterPodGMS := component.IsInterPodGMSEnabled()
+	isInterPodGMS := component.UsesInterPodWeightServer()
 	isMultinode := numberOfNodes > 1
 
 	switch {
@@ -2874,7 +2877,7 @@ func buildCliqueFromTemplate(p cliqueParams, template corev1.PodTemplateSpec) (*
 	// replica count. Plain multi-node needs every leader/worker rank ready for
 	// collective operations. multi-node inter-pod GMS without failover creates
 	// one replica per rank PCLQ, so this also evaluates to minAvailable=1.
-	if p.isMultinode && (!p.isInterPodFailover || !p.component.IsInterPodGMSEnabled()) {
+	if p.isMultinode && (!p.isInterPodFailover || !p.component.UsesInterPodWeightServer()) {
 		minAvailable = p.r.Replicas
 	}
 	replicas := p.r.Replicas
@@ -3100,7 +3103,7 @@ func GenerateGrovePodCliqueSet(
 		}
 		numberOfNodes := component.GetNumberOfNodes()
 		isMultinode := numberOfNodes > 1
-		isInterPodGMS := component.IsInterPodGMSEnabled()
+		isInterPodGMS := component.UsesInterPodWeightServer()
 		isInterPodFailover := component.IsInterPodFailoverEnabled()
 		usesPCSG := component.UsesPCSG()
 		roles := expandRolesForComponent(componentName, component.Replicas, numberOfNodes, component)
@@ -3328,7 +3331,8 @@ func generatePodSpecForRole(
 	groveClusterTopologyDomains []v1beta1.TopologyDomain,
 	containerGPUs ContainerGPUCount,
 ) (*corev1.PodSpec, error) {
-	isInterPodGMS := component.IsInterPodGMSEnabled()
+	isInterPodGMS := component.UsesInterPodWeightServer()
+	weightServerContainer := component.FailoverWeightServerContainer()
 	environment := newPodEnvironment(dynamoDeployment.Annotations, dynamoDeployment.Spec.Env)
 
 	if r.Role == RoleGMS {
@@ -3342,11 +3346,21 @@ func generatePodSpecForRole(
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate base podSpec for GMS: %w", err)
 		}
-		gpuCount, err := getGPUCount(GetMainContainerResources(component))
-		if err != nil {
-			return nil, fmt.Errorf("failed to get GPU count for GMS weight server: %w", err)
+
+		// A user-declared weight server replaces the GMS server in the same pod.
+		var gmsPodSpec *corev1.PodSpec
+		if weightServerContainer != "" {
+			gmsPodSpec, err = weightServerContainerPodSpec(basePodSpec, weightServerContainer, r.Rank, environment)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			gpuCount, err := getGPUCount(GetMainContainerResources(component))
+			if err != nil {
+				return nil, fmt.Errorf("failed to get GPU count for GMS weight server: %w", err)
+			}
+			gmsPodSpec = gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount), environment)
 		}
-		gmsPodSpec := gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount), environment)
 		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, nil, containerGPUs); err != nil {
 			return nil, err
 		}
@@ -3369,7 +3383,11 @@ func generatePodSpecForRole(
 		return nil, err
 	}
 
-	if isInterPodGMS {
+	if weightServerContainer != "" {
+		if err := augmentEngineForWeightServerContainer(podSpec, r.Rank, weightServerContainer, environment); err != nil {
+			return nil, err
+		}
+	} else if isInterPodGMS {
 		augmentEngineForGMS(podSpec, r.Rank, component.IsInterPodFailoverEnabled(), environment)
 	}
 	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
