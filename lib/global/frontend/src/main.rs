@@ -4,6 +4,7 @@
 //! Global Frontend. See `dynamo_global_frontend` and the crate's README.
 
 mod affinity;
+mod consistent_hash;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -18,8 +19,8 @@ use dynamo_global_frontend::{
     serve_relay_views,
 };
 use dynamo_global_router::{
-    AffinitySelector, InFlightTracker, LeastInFlightSelector, Pool, PoolSelector, PoolSignals,
-    RoundRobinSelector, SelectionCorePolicy, SelectionCoreSelector,
+    AffinitySelector, ConsistentHashSelector, InFlightTracker, LeastInFlightSelector, Pool,
+    PoolSelector, PoolSignals, RoundRobinSelector, SelectionCorePolicy, SelectionCoreSelector,
 };
 use dynamo_runtime::config::environment_names::logging as env_logging;
 use tokio::sync::watch;
@@ -43,6 +44,10 @@ enum RouterPolicy {
     /// for a pool with much more room (see `--headroom-factor`). Reads each
     /// pool's load from its Relay (`--pool-relay`).
     Affinity,
+    /// Highest-Random-Weight (HRW) consistent hashing with adaptive prefix
+    /// branch-point detection and bounded-load spillover. Requires no
+    /// tokenizer or external affinity store.
+    ConsistentHash,
 }
 
 #[derive(Parser)]
@@ -110,6 +115,8 @@ struct Args {
     session_idle_secs: u64,
     #[command(flatten)]
     affinity: affinity::AffinityArgs,
+    #[command(flatten)]
+    consistent_hash: consistent_hash::ConsistentHashArgs,
 }
 
 fn parse_key(key: &str) -> Result<PoolKey, String> {
@@ -317,6 +324,9 @@ async fn run() -> Result<()> {
             .context("the router core stopped before applying the first pool snapshot")?;
         app_with_selection_core(applied, selection_core, in_flight, http, metrics, failover)
     } else {
+        // Validate consistent-hash CLI bounds up front so invalid flags fail
+        // fast regardless of the selected policy.
+        let consistent_hash_config = args.consistent_hash.build(args.region.clone())?;
         // Only `affinity` has affinity metrics to export.
         let mut affinity_metrics = None;
         let selector: Arc<dyn PoolSelector> = match args.router_policy {
@@ -356,6 +366,21 @@ async fn run() -> Result<()> {
                 );
                 affinity_metrics = Some((counters, store_ms));
                 selector
+            }
+            RouterPolicy::ConsistentHash => {
+                if args.region.is_some() {
+                    tokio::spawn(measure_round_trips(
+                        pools.clone(),
+                        signals.clone(),
+                        ROUND_TRIP_INTERVAL,
+                        shutdown.child_token(),
+                    ));
+                }
+                Arc::new(ConsistentHashSelector::new(
+                    signals,
+                    in_flight.clone(),
+                    consistent_hash_config,
+                ))
             }
         };
         if let Some((counters, store_ms)) = affinity_metrics {
@@ -397,7 +422,7 @@ async fn run() -> Result<()> {
 fn selection_core_policy(policy: RouterPolicy) -> Result<SelectionCorePolicy> {
     match policy {
         RouterPolicy::RoundRobin => Ok(SelectionCorePolicy::RoundRobin),
-        RouterPolicy::LeastInFlight | RouterPolicy::Affinity => {
+        RouterPolicy::LeastInFlight | RouterPolicy::Affinity | RouterPolicy::ConsistentHash => {
             bail!("--use-selection-core supports only --router-policy round-robin for now")
         }
     }
@@ -567,5 +592,66 @@ mod tests {
         assert!(
             Args::try_parse_from([&complete[..], &["--session-idle-secs=0"]].concat()).is_err()
         );
+    }
+
+    #[test]
+    fn parses_consistent_hash_policy_and_validates_config() {
+        let pool = "--pool=ohio/dynamo/blue=qwen@http://blue:8000";
+        let args = Args::try_parse_from([
+            "global-frontend",
+            pool,
+            "--router-policy",
+            "consistent-hash",
+        ])
+        .unwrap();
+        assert_eq!(args.router_policy, RouterPolicy::ConsistentHash);
+        let cfg = args.consistent_hash.build(args.region.clone()).unwrap();
+        assert_eq!(cfg.region, None);
+        assert!(cfg.prefix.enabled);
+
+        let args = Args::try_parse_from([
+            "global-frontend",
+            pool,
+            "--router-policy",
+            "consistent-hash",
+            "--region",
+            "ohio",
+            "--consistent-hash-bounded-load",
+            "0.75",
+            "--consistent-hash-chunk-bytes",
+            "2048",
+            "--consistent-hash-max-depth",
+            "8",
+            "--consistent-hash-disable-adaptive",
+        ])
+        .unwrap();
+        let cfg = args.consistent_hash.build(args.region.clone()).unwrap();
+        assert_eq!(cfg.region.as_deref(), Some("ohio"));
+        assert!((cfg.bounded_load_threshold - 0.75).abs() < 1e-12);
+        assert_eq!(cfg.prefix.chunk_size, 2048);
+        assert_eq!(cfg.prefix.max_depth, 8);
+        assert!(!cfg.prefix.enabled);
+
+        let bad = Args::try_parse_from([
+            "global-frontend",
+            pool,
+            "--router-policy",
+            "consistent-hash",
+            "--consistent-hash-bounded-load",
+            "0.0",
+        ])
+        .unwrap();
+        assert!(bad.consistent_hash.build(None).is_err());
+
+        let too_small_chunk = Args::try_parse_from([
+            "global-frontend",
+            pool,
+            "--router-policy",
+            "consistent-hash",
+            "--consistent-hash-chunk-bytes",
+            "1",
+        ])
+        .unwrap();
+        assert!(too_small_chunk.consistent_hash.build(None).is_err());
     }
 }
