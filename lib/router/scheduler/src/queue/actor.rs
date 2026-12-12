@@ -79,6 +79,7 @@ impl<
         match command {
             AdmissionCommand::Enqueue {
                 request,
+                ingress_priority,
                 eligibility_refresh,
                 attempt_tx,
                 block_hashes,
@@ -94,6 +95,7 @@ impl<
                 let cleanup_ready = drain_cleanup && self.drain_cleanup();
                 let enqueue_ready = self.handle_enqueue(
                     request,
+                    ingress_priority,
                     attempt_tx,
                     lifecycle_transfer,
                     block_hashes,
