@@ -22,13 +22,23 @@ that VLLM_LOGGING_LEVEL controls the vllm logger level (not DYN_LOG),
 and that no config file is written (subprocesses use vLLM's built-in default).
 """
 
+import io
 import logging
 import os
+import select
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import weakref
 
 import pytest
 
 import dynamo.runtime.logging as dynamo_logging
 from dynamo.runtime.logging import (
+    NonBlockingStreamHandler,
     VllmColorFormatter,
     configure_dynamo_logging,
     configure_vllm_logging,
@@ -54,6 +64,7 @@ def _clean_env(monkeypatch, tmp_path):
         "VLLM_LOGGING_CONFIG_PATH",
         "DYN_SKIP_SGLANG_LOG_FORMATTING",
         "SGLANG_LOGGING_CONFIG_PATH",
+        "DYN_LOGGING_CONSOLE_QUEUE_LINES",
     ]:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(
@@ -68,8 +79,11 @@ def _clean_loggers():
     """Reset the root and vllm loggers before/after each test."""
 
     def _reset():
-        for name in (None, "vllm"):
+        for name in (None, "vllm", "gpu_memory_service"):
             lgr = logging.getLogger(name)
+            for handler in lgr.handlers:
+                if isinstance(handler, NonBlockingStreamHandler):
+                    handler.close()
             lgr.handlers.clear()
             lgr.setLevel(logging.WARNING if name is None else logging.NOTSET)
         logging.getLogger("vllm").propagate = True
@@ -99,8 +113,10 @@ def test_dictconfig_replaces_vllm_stream_handler():
     configure_vllm_logging(logging.INFO)
 
     assert len(vllm_logger.handlers) == 1
-    assert isinstance(vllm_logger.handlers[0], logging.StreamHandler)
+    assert isinstance(vllm_logger.handlers[0], NonBlockingStreamHandler)
+    assert vllm_logger.handlers[0].stream is sys.stderr
     assert isinstance(vllm_logger.handlers[0].formatter, VllmColorFormatter)
+    assert logging.getLogger("gpu_memory_service").handlers == vllm_logger.handlers
 
 
 def test_vllm_logging_level_controls_vllm_logger(monkeypatch):
@@ -248,3 +264,374 @@ def test_health_check_filter_not_duplicated():
 
     async_llm_logger = logging.getLogger("vllm.v1.engine.async_llm")
     assert len(async_llm_logger.filters) == 1
+
+
+class _GatedStream:
+    """Text stream whose write() blocks while ``gate`` is cleared, like a pipe
+    whose reader has stopped reading."""
+
+    def __init__(self):
+        self.writes: list[str] = []
+        self.gate = threading.Event()
+        self.gate.set()
+        self._cond = threading.Condition()
+        self._blocked = 0
+
+    def write(self, data):
+        with self._cond:
+            self._blocked += 1
+            self._cond.notify_all()
+        self.gate.wait()
+        with self._cond:
+            self._blocked -= 1
+        self.writes.append(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def lines(self) -> list[str]:
+        return "".join(self.writes).splitlines(keepends=True)
+
+    def wait_until_blocked(self):
+        with self._cond:
+            assert self._cond.wait_for(lambda: self._blocked > 0, timeout=5)
+
+
+@pytest.fixture
+def gated_stream():
+    stream = _GatedStream()
+    yield stream
+    # Let writer threads (or a stuck synchronous handler) finish.
+    stream.gate.set()
+
+
+@pytest.fixture
+def make_handler():
+    handlers = []
+
+    def _make(stream, **kwargs):
+        handler = NonBlockingStreamHandler(stream, **kwargs)
+        handler.setFormatter(VllmColorFormatter())
+        handlers.append(handler)
+        return handler
+
+    yield _make
+    for handler in handlers:
+        handler.close()
+
+
+def _record(i: int) -> logging.LogRecord:
+    record = logging.LogRecord(
+        name="vllm.engine",
+        level=logging.WARNING if i % 3 == 0 else logging.INFO,
+        pathname="/vllm/engine.py",
+        lineno=i,
+        msg="line %d",
+        args=(i,),
+        exc_info=None,
+        func="step",
+    )
+    record.created = 1_700_000_000.0 + i
+    return record
+
+
+def _log_in_thread(handler, records) -> threading.Event:
+    """Emit records from another thread so a blocking handler fails the test
+    instead of hanging it."""
+    done = threading.Event()
+
+    def run():
+        for record in records:
+            handler.handle(record)
+        done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    return done
+
+
+def _stall(handler, stream: _GatedStream, record: logging.LogRecord) -> None:
+    """Stop the reader and wait until a write of ``record`` is stuck in it."""
+    stream.gate.clear()
+    _log_in_thread(handler, [record])
+    stream.wait_until_blocked()
+
+
+def test_nonblocking_handler_output_matches_stream_handler(make_handler):
+    """Lines arrive in order, formatted exactly like the synchronous handler."""
+    records = [_record(i) for i in range(50)]
+    expected = io.StringIO()
+    sync_handler = logging.StreamHandler(expected)
+    sync_handler.setFormatter(VllmColorFormatter())
+    for record in records:
+        sync_handler.handle(record)
+
+    actual = io.StringIO()
+    handler = make_handler(actual)
+    for record in records:
+        handler.handle(record)
+    handler.flush()
+
+    assert actual.getvalue() == expected.getvalue()
+
+
+def test_logging_does_not_block_on_stalled_stream(gated_stream, make_handler):
+    """With the reader stalled, log calls return and excess lines are dropped."""
+    handler = make_handler(gated_stream, queue_lines=2)
+    _stall(handler, gated_stream, _record(0))
+
+    done = _log_in_thread(handler, [_record(i) for i in range(1, 10)])
+
+    assert done.wait(timeout=5), "logging blocked on a stalled stream"
+    # Line 0 is in write(), lines 1-2 fill the queue, lines 3-9 are dropped.
+    assert handler._dropped == 7
+
+
+def test_drop_notice_written_when_stream_unblocks(gated_stream, make_handler):
+    """The writer thread reports dropped lines once, then rate-limits."""
+    handler = make_handler(gated_stream, queue_lines=2)
+    _stall(handler, gated_stream, _record(0))
+    assert _log_in_thread(handler, [_record(i) for i in range(1, 10)]).wait(5)
+
+    gated_stream.gate.set()
+    handler.flush()
+
+    lines = gated_stream.lines()
+    assert [line for line in lines if "line " in line] == [
+        VllmColorFormatter().format(_record(i)) + "\n" for i in range(3)
+    ]
+    notices = [line for line in lines if "dropped_lines=" in line]
+    assert len(notices) == 1
+    assert "WARNING" in notices[0]
+    assert "dropped_lines=7" in notices[0]
+    assert notices[0].endswith("\n")
+
+    # More drops inside the report interval do not produce a second notice.
+    _stall(handler, gated_stream, _record(10))
+    assert _log_in_thread(handler, [_record(i) for i in range(11, 15)]).wait(5)
+    gated_stream.gate.set()
+    handler.flush()
+    lines = gated_stream.lines()
+    assert len([line for line in lines if "dropped_lines=" in line]) == 1
+    assert handler._dropped == 9
+
+
+def test_flush_waits_for_queued_lines(make_handler):
+    stream = io.StringIO()
+    handler = make_handler(stream)
+    for i in range(1000):
+        handler.handle(_record(i))
+
+    handler.flush()
+
+    assert stream.getvalue().count("\n") == 1000
+
+
+def test_exit_flush_is_bounded_on_stalled_stream(
+    gated_stream, make_handler, monkeypatch
+):
+    """logging.shutdown (the atexit hook) returns although lines stay queued."""
+    monkeypatch.setattr(dynamo_logging, "_EXIT_FLUSH_TIMEOUT_S", 0.2)
+    handler = make_handler(gated_stream)
+    _stall(handler, gated_stream, _record(0))
+    assert _log_in_thread(handler, [_record(1)]).wait(5)
+
+    done = threading.Event()
+
+    def shutdown():
+        logging.shutdown([weakref.ref(handler)])
+        done.set()
+
+    start = time.monotonic()
+    threading.Thread(target=shutdown, daemon=True).start()
+
+    assert done.wait(timeout=5), "exit flush hung on a stalled stream"
+    assert time.monotonic() - start >= 0.2
+
+
+def test_process_exit_writes_queued_lines():
+    """Lines still queued when the interpreter exits are written."""
+    script = textwrap.dedent(
+        """
+        import logging, sys, time
+        from dynamo.runtime.logging import NonBlockingStreamHandler
+
+        class SlowStream:
+            def write(self, data):
+                time.sleep(0.2)
+                sys.stdout.write(data)
+
+            def flush(self):
+                sys.stdout.flush()
+
+        logger = logging.getLogger("vllm.exit_test")
+        logger.propagate = False
+        logger.setLevel(logging.INFO)
+        logger.addHandler(NonBlockingStreamHandler(SlowStream()))
+        for i in range(100):
+            logger.info("line %d", i)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"line {i}" for i in range(100)]
+
+
+@pytest.mark.timeout(60)
+def test_process_exits_cleanly_when_stderr_is_not_read():
+    """With nobody reading stderr, the worker still exits, and exits cleanly:
+    a daemon thread stuck in a buffered stderr write makes interpreter shutdown
+    abort the process."""
+    script = textwrap.dedent(
+        """
+        import logging
+        from dynamo.runtime.logging import configure_vllm_logging
+
+        configure_vllm_logging(logging.INFO)
+        logger = logging.getLogger("vllm.exit_test")
+        for i in range(20000):
+            logger.info("line %d", i)
+        """
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        returncode = proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        stderr = proc.communicate()[1]
+
+    assert returncode == 0, stderr[-2000:]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork()")
+@pytest.mark.filterwarnings("ignore:.*use of fork\\(\\) may lead to deadlocks")
+def test_forked_child_writes_directly(make_handler):
+    """A forked child has no writer thread, so it must write synchronously."""
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(write_fd, "w")
+    handler = make_handler(stream)
+    try:
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                handler.handle(_record(42))
+                code = 0
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+
+        ready, _, _ = select.select([read_fd], [], [], 5)
+        assert ready, "forked child's log line never reached the stream"
+        assert os.read(read_fd, 65536).decode() == (
+            VllmColorFormatter().format(_record(42)) + "\n"
+        )
+    finally:
+        handler.close()
+        stream.close()
+        os.close(read_fd)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork()")
+@pytest.mark.filterwarnings("ignore:.*use of fork\\(\\) may lead to deadlocks")
+def test_forked_child_writes_while_another_thread_holds_stream(make_handler):
+    """A thread can be stuck writing to the stream at fork(), holding its buffer
+    lock, which no thread in the child would ever release. The child's line
+    must still reach the pipe once the reader drains it."""
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(write_fd, "w")
+    handler = make_handler(stream)
+    hog = threading.Thread(target=stream.write, args=("x" * (4 << 20),))
+    hog.start()
+    # Part of the 4 MiB write is in the pipe and the pipe is full, so the hog
+    # thread is blocked inside the buffered write.
+    assert select.select([read_fd], [], [], 5)[0]
+
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            handler.handle(_record(42))
+            code = 0
+        finally:
+            os._exit(code)
+
+    received = bytearray()
+
+    def drain():
+        while chunk := os.read(read_fd, 1 << 20):
+            received.extend(chunk)
+
+    drainer = threading.Thread(target=drain, daemon=True)
+    drainer.start()
+    statuses: list[int] = []
+    waiter = threading.Thread(
+        target=lambda: statuses.append(os.waitpid(pid, 0)[1]), daemon=True
+    )
+    waiter.start()
+    waiter.join(timeout=10)
+    child_hung = not statuses
+    if child_hung:
+        os.kill(pid, signal.SIGKILL)
+        waiter.join(timeout=5)
+    hog.join(timeout=10)
+    handler.close()
+    stream.close()
+    drainer.join(timeout=5)
+    os.close(read_fd)
+
+    assert not child_hung, "forked child hung writing its log line"
+    assert os.waitstatus_to_exitcode(statuses[0]) == 0
+    expected = VllmColorFormatter().format(_record(42)) + "\n"
+    assert expected.encode() in received
+
+
+def test_queue_size_zero_uses_plain_stream_handler(monkeypatch):
+    monkeypatch.setenv("DYN_LOGGING_CONSOLE_QUEUE_LINES", "0")
+
+    configure_vllm_logging(logging.INFO)
+
+    handler = logging.getLogger("vllm").handlers[0]
+    assert type(handler) is logging.StreamHandler
+    assert handler.stream is sys.stderr
+    assert isinstance(handler.formatter, VllmColorFormatter)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, 65536), ("128", 128), (" 64 ", 64), ("abc", 65536), ("-1", 65536)],
+)
+def test_console_queue_lines_env(monkeypatch, value, expected):
+    if value is not None:
+        monkeypatch.setenv("DYN_LOGGING_CONSOLE_QUEUE_LINES", value)
+
+    configure_vllm_logging(logging.INFO)
+
+    handler = logging.getLogger("vllm").handlers[0]
+    assert isinstance(handler, NonBlockingStreamHandler)
+    assert handler._queue.maxsize == expected
+
+
+def test_reconfigure_does_not_leak_writer_threads():
+    configure_vllm_logging(logging.INFO)
+    configure_vllm_logging(logging.INFO)
+    configure_vllm_logging(logging.INFO)
+
+    current = logging.getLogger("vllm").handlers[0]
+    assert isinstance(current, NonBlockingStreamHandler)
+    writers = [t for t in threading.enumerate() if t.name == "dynamo-vllm-log"]
+    deadline = time.monotonic() + 2
+    for thread in writers:
+        if thread is not current._thread:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    alive = [t for t in writers if t.is_alive()]
+    assert alive == [current._thread]
