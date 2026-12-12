@@ -71,6 +71,12 @@ pub(crate) struct PrefillRouting {
 /// That is what lets a deployment run KV-routed prefill in front of round-robin decode. The
 /// session-affinity mode is always the decode set's, which is the frontend's.
 ///
+/// One part of the decode set's configuration reaches an advertised hop: its policy file, when
+/// the advertisement names none. The request classifier runs on this hop and resolves the
+/// classes it selects there, so the file's policy classes must be this hop's too; its worker
+/// selection and classifier settings come with it. The file's `router` section does not: it is
+/// tuning, which the advertisement replaces.
+///
 /// Whichever KV configuration the hop gets, it tracks neither active nor output blocks: prefill
 /// routing is prompt-side, and crediting decode blocks here would double-count load. The policy
 /// file's `router` settings are finalized first, because the KV router applies them again and
@@ -92,9 +98,22 @@ pub(crate) fn prefill_routing(
         });
     };
 
+    let mut advertised_kv = advertised.kv_router_config;
+    if advertised_kv.router_policy_config.is_none()
+        && let Some(mut decode_kv) = decode.kv_router_config
+        && decode_kv.router_policy_config.is_some()
+    {
+        // Finalizing applies the file's `router` section to the decode set's copy and drops
+        // it from the parsed file, so it is not applied over the advertised settings below.
+        decode_kv.finalize_policy_config()?;
+        advertised_kv.router_policy_config = decode_kv.router_policy_config;
+        if let Some(cached) = decode_kv.policy_config_cache.into_inner() {
+            let _ = advertised_kv.policy_config_cache.set(cached);
+        }
+    }
     Ok(PrefillRouting {
         router_mode: advertised.router_mode,
-        kv_router_config: Some(without_block_tracking(advertised.kv_router_config)?),
+        kv_router_config: Some(without_block_tracking(advertised_kv)?),
         session_affinity_ttl: advertised
             .session_affinity_ttl_secs
             .map(Duration::from_secs),
@@ -150,6 +169,50 @@ mod tests {
             session_affinity_ttl,
             session_affinity_mode: SessionAffinityMode::Hard,
         }
+    }
+
+    #[test]
+    fn advertised_prefill_config_takes_the_policy_file_without_its_router_section() {
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            r#"
+router:
+  host_cache_hit_weight: 0.9
+default_policy_class: interactive
+policy_classes:
+  - name: interactive
+    quantum: 1
+    queue_policy: fcfs
+  - name: batch
+    quantum: 1
+    queue_policy: fcfs
+"#,
+        )
+        .unwrap();
+        let frontend = KvRouterConfig {
+            router_policy_config: Some(policy_file.path().display().to_string()),
+            ..Default::default()
+        };
+        let advertised = KvRouterConfig {
+            host_cache_hit_weight: 0.25,
+            ..Default::default()
+        };
+
+        let routing = prefill_routing(
+            Some(RouterConfig::new(RouterMode::KV, advertised)),
+            DecodeRouting {
+                kv_router_config: Some(frontend),
+                ..decode(RouterMode::KV, None)
+            },
+        )
+        .unwrap();
+        let config = routing.kv_router_config.unwrap();
+        // The classes the classifier selects resolve on the advertised hop.
+        let profile = config.policy_profile(None).unwrap();
+        assert_eq!(profile.resolve_class_index(Some("batch")), Ok(1));
+        // The file's tuning does not replace what the card advertised.
+        assert_eq!(config.host_cache_hit_weight, 0.25);
     }
 
     #[test]

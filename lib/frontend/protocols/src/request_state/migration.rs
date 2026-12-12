@@ -116,6 +116,17 @@ impl MigrationState {
             .take()
     }
 
+    /// Whether a lifecycle is parked for the next attempt to take.
+    pub fn has_request_lifecycle(&self) -> bool {
+        self.inner.get().is_some_and(|inner| {
+            inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request_lifecycle
+                .is_some()
+        })
+    }
+
     pub fn store_request_lifecycle(&self, lifecycle: Box<RequestLifecycle>) {
         let replaced = self
             .inner

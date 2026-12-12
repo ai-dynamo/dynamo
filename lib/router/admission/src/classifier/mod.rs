@@ -231,6 +231,10 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
         self
     }
 
+    fn policy_class_override(&self) -> Option<&str> {
+        self.overrides.policy_class.as_deref()
+    }
+
     fn lane_key(&self) -> Option<LaneKey> {
         self.overrides.lane_key
     }
@@ -434,6 +438,10 @@ impl DispatchRecheck {
     pub fn notify(&self) {
         (self.0)();
     }
+
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<dyn Fn() + Send + Sync> {
+        Arc::downgrade(&self.0)
+    }
 }
 
 impl std::fmt::Debug for DispatchRecheck {
@@ -465,7 +473,8 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// after the request's hard pin, if any, replaced it.
     fn dispatched(&self, _head: &DispatchHead<'_>, _target: Option<WorkerWithDpRank>) {}
 
-    /// Handed the recheck handle once, when the gate is installed. Keep it to wake the queue
-    /// when a hold's reason goes away.
+    /// Handed the recheck handle once, when the classifier is installed. Keep it to wake the
+    /// queue when a hold's reason goes away. The handle outlives a router rebuild: it wakes
+    /// every queue that still asks this gate.
     fn attach(&self, _recheck: DispatchRecheck) {}
 }

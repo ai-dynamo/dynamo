@@ -29,6 +29,7 @@ use crate::types::RejectThresholdsProvider;
 use dynamo_admission::PolicyProfile;
 #[cfg(test)]
 use dynamo_admission::RouterQueuePolicy;
+use dynamo_admission::host::ClassifyRequestHostExt;
 use dynamo_admission::{ClassifyRequest, RequestClassifier};
 use dynamo_admission::{RequestClassifierRuntime, RequestLifecycle};
 use dynamo_kv_hashing::LocalBlockHash;
@@ -406,6 +407,10 @@ where
         let backend_priority = classified_request
             .as_ref()
             .and_then(ClassifyRequest::backend_priority);
+        let policy_class = classified_request
+            .as_ref()
+            .and_then(ClassifyRequestHostExt::policy_class_override)
+            .map(str::to_owned);
         let lifecycle_lease = self
             .queue
             .new_request_lifecycle_lease(request.mode.lifecycle_request_id());
@@ -446,6 +451,7 @@ where
                 response,
                 attempt,
                 backend_priority,
+                policy_class,
             },
             booking,
         ))
@@ -510,15 +516,35 @@ where
         classifier: Box<dyn RequestClassifier>,
         shutdown: CancellationToken,
     ) -> bool {
-        let gate = classifier.dispatch_gate();
-        let installed = self
-            .request_classifier
-            .set(RequestClassifierRuntime::new(classifier, shutdown))
-            .is_ok();
-        if installed && let Some(gate) = gate {
-            self.queue.install_dispatch_gate(gate);
+        // Building a runtime attaches the classifier's dispatch gate and spawns its delivery
+        // task, so refuse a second classifier before building one.
+        if self.request_classifier.get().is_some() {
+            return false;
+        }
+        self.install_request_classifier_runtime(RequestClassifierRuntime::new(classifier, shutdown))
+    }
+
+    /// As [`Self::install_request_classifier`], with a runtime the caller built. One runtime
+    /// may be installed on several schedulers, as the prefill router does across rebuilds; its
+    /// dispatch gate then wakes the queue of each.
+    pub fn install_request_classifier_runtime(
+        &self,
+        runtime: Arc<RequestClassifierRuntime>,
+    ) -> bool {
+        let installed = self.request_classifier.set(Arc::clone(&runtime)).is_ok();
+        if installed
+            && let Some(gate) = runtime.dispatch_gate()
+            && let Some(recheck) = self.queue.install_dispatch_gate(gate)
+        {
+            runtime.wake_queue_on_gate_recheck(recheck);
         }
         installed
+    }
+
+    /// The installed classifier runtime, for a host's tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn request_classifier_runtime(&self) -> Option<Arc<RequestClassifierRuntime>> {
+        self.request_classifier.get().cloned()
     }
 
     /// Start the installed classifier's lifecycle for `request_id`; `None` when no
@@ -1559,6 +1585,72 @@ mod tests {
             "the gate's notify must recheck held lanes"
         );
         cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_classifier_is_refused_before_its_gate_is_attached() {
+        // Both classifiers return the same gate, and `TestGate` accepts one handle only.
+        let gate = TestGate::holding(&[], None);
+        let (scheduler, _slots, _configs, cancel) =
+            make_scheduler(HashMap::new(), None, false, None);
+        assert!(scheduler.install_request_classifier(
+            Box::new(GateClassifier(Arc::clone(&gate))),
+            cancel.clone(),
+        ));
+        assert!(!scheduler.install_request_classifier(
+            Box::new(GateClassifier(Arc::clone(&gate))),
+            cancel.clone(),
+        ));
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_classifier_runtime_wakes_every_queue_it_is_installed_on() {
+        // One runtime outlives a router rebuild: the retired scheduler still holds a turn when
+        // the rebuilt one installs the same runtime. `TestGate` accepts one handle only.
+        let gate = TestGate::holding(&["a"], None);
+        let roomy = SimpleWorkerConfig {
+            max_num_batched_tokens: Some(10_000),
+            ..Default::default()
+        };
+        let workers = HashMap::from([(0, roomy)]);
+        let (retired, _retired_slots, _retired_configs, cancel) =
+            make_scheduler(workers.clone(), None, false, None);
+        let (rebuilt, _rebuilt_slots, _rebuilt_configs, rebuilt_cancel) =
+            make_scheduler(workers, None, false, None);
+        let runtime = RequestClassifierRuntime::new(
+            Box::new(GateClassifier(Arc::clone(&gate))),
+            cancel.clone(),
+        );
+        assert!(retired.install_request_classifier_runtime(Arc::clone(&runtime)));
+        assert!(rebuilt.install_request_classifier_runtime(runtime));
+
+        let mut held_retired = submit(&retired, session_request("retired", "a")).await;
+        let mut held_rebuilt = submit(&rebuilt, session_request("rebuilt", "a")).await;
+        assert_eq!(admitted_worker(&mut held_retired), None);
+        assert_eq!(admitted_worker(&mut held_rebuilt), None);
+
+        // The gate's one notify releases both turns: no barrier, only yields so the actors run.
+        gate.held.lock().clear();
+        gate.recheck.get().expect("gate attached").notify();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            admitted_worker(&mut held_rebuilt).is_some(),
+            "the notify must reach the queue that installed the runtime last"
+        );
+        assert!(
+            admitted_worker(&mut held_retired).is_some(),
+            "the notify must still reach the queue that installed the runtime first"
+        );
+
+        // A scheduler that is gone is skipped.
+        drop(held_retired);
+        drop(retired);
+        gate.recheck.get().unwrap().notify();
+        cancel.cancel();
+        rebuilt_cancel.cancel();
     }
 
     #[tokio::test(start_paused = true)]

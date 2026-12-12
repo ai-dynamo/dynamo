@@ -20,6 +20,10 @@ python -m dynamo.frontend \
     --router-conditional-disagg
 ```
 
+A [request classifier](../knowledge-base/modular-components/router/custom-admission-control.md) runs on the prefill hop in disaggregated serving. While one is installed there, the router does not bypass remote prefill, because a bypassed request would skip classification, and the Frontend logs a warning when the prefill router activates.
+
+Request queueing (`--router-queue-threshold` or policy-class thresholds) does not hold a request that the router sends directly to a decode worker. Disaggregated requests are queued on the prefill hop, which that request skips, and the decode worker set's queue is a pass-through. Set `decode_busy_threshold` in `--router-conditional-disagg-config` to keep such requests off busy decode workers; router-wide reject thresholds still apply. Without that threshold, the Frontend logs a warning when the prefill router activates with conditional disaggregation and request queueing both configured.
+
 Tune the policy with `--router-conditional-disagg-config`. For example:
 
 ```bash

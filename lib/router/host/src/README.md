@@ -59,7 +59,9 @@ What a KV request does in `RoutingHost::generate` (call order):
 
 ```text
 1. validate request-supplied worker pins against discovery
-2. decode or aggregated: start, or resume after migration, the classifier lifecycle
+2. aggregated: start, or resume after migration, the classifier lifecycle (decode does so only
+   when its own `KvRouter` has the classifier; in disaggregated serving `PrefillRouter` owns
+   the lifecycle, see [Per-stage roles](#per-stage-roles))
 3. affinity: acquire the session's slot (hard mode pins the worker; soft mode prefers it)
 4. KvRouter → SelectionCore: select and book the worker (Lease admission)
 5. track: RequestGuard takes ownership of the booking and records the routing decision
@@ -117,9 +119,47 @@ Successful consumption adds no cleanup wait.
 | Stage | Router | Selection | Books | Notes |
 |---|---|---|---|---|
 | Aggregated | `RoutingHost` of the aggregated set | KV or builtin | Yes (KV) | Owns the request's classifier lifecycle. |
-| Decode | `RoutingHost` of the decode set | KV with the decode profile written by `PrefillRouter` | Yes (KV) | Owns the request's classifier lifecycle. |
-| Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | Never starts the classifier; a prefill retry must leave a parked decode lifecycle alone. |
+| Decode | `RoutingHost` of the decode set | KV with the decode profile written by `PrefillRouter`; the queue is a pass-through | Yes (KV) | Selects, books and dispatches. `ModelWatcher` builds its `KvRouter` without the classifier, so it starts no classifier lifecycle: `PrefillRouter` drives `Responding` / `Completed` / `Aborted` from this stage's response stream. |
+| Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | A KV-routed binding owns `RequestClassifier` + `DispatchGate`, and `PrefillRouter` owns the request's `RequestLifecycle`; see [Classifier ownership](#classifier-ownership-in-disaggregated-serving). A binding without the classifier starts no lifecycle; `PrefillRouter` still resumes one that a classified attempt parked. |
 | Encode | `EncoderRouter` | Round-robin `PushRouter`; no `KvRouter` | No | Optional consumers fall back inline; consumers declaring `requires_encoder_result` fail closed. |
+
+### Classifier ownership in disaggregated serving
+
+- `PrefillRouter` installs the classifier, when the frontend configures one, on each
+  KV-routed prefill binding. The bindings of one `PrefillRouter` share one classifier runtime,
+  so the classifier keeps its state when the prefill target is rebuilt. Its context reports
+  the workers and the block size of the binding that activated last; a classifier reads
+  `block_size()` where it uses it. The runtime is scoped to the router's cancellation token.
+- `PrefillRouter` starts the lifecycle, or resumes the one a failed attempt parked in
+  `migration_state`, before prefill selection. The prefill scheduler classifies, queues and
+  gates the request. `PrefillRouter` then emits `Sent(prefill_worker)` and judges the decode
+  response stream as decode's own monitor does: `Responding` on the first item, `Completed` at
+  a clean end, and `Aborted` on a client stop, a failed terminal frame, or an error item. One
+  difference: an error item does not report `Responding`, where decode's monitor reports it
+  for any first item. An error that migration can retry parks the lifecycle instead. A
+  prefill that finishes the whole request completes the lifecycle directly.
+- No event names a decode worker. `Sent`, `Responding` and `Completed` name the prefill
+  worker, also while a decode worker streams the response, and `Aborted` names it when one
+  was selected. The classifier's worker view and its gate's targets are prefill workers.
+- A retry is not classified again, and `PrefillRouter` resumes its parked lifecycle on
+  whatever path the retry takes, so decode never resumes it. Only a binding with the
+  classifier reports a worker. With no prefill target the retry passes through to decode. On
+  a binding without the classifier it runs that binding's prefill hop, which is not
+  KV-routed: every KV-routed binding of a router that parked a lifecycle has the classifier.
+  Either retry reports no `Sent` or `Responding`, and its `Completed` or `Aborted` names the
+  worker of the classified attempt. If that attempt failed before it selected a worker, there
+  is no worker to name and a completed retry reports `Aborted` with no cause.
+- Two states classify and queue nothing: no prefill target (the request passes through to
+  decode), and a prefill target that is not KV-routed. A third state loses only the
+  frontend's queue thresholds: a KV-routed prefill target whose card advertises a
+  `router_config` that enables no queueing. An advertisement replaces the frontend's router
+  settings. Only the policy file carries over, when the advertisement names none, and
+  without its `router` section; so the file's policy classes still queue there, and a
+  threshold set by a flag does not. The classifier is still installed there. `PrefillRouter`
+  logs the first two when the frontend configures a request classifier or request queueing,
+  and the third when it configures request queueing.
+- `decode_busy_threshold_frac` is enforced by neither hop: the decode queue is a pass-through
+  and the prefill router books no decode load. `ModelWatcher` warns when a policy sets it.
 
 ### Prefill hop
 
@@ -138,6 +178,10 @@ Successful consumption adds no cleanup wait.
 - If background prefill fails while decode is still being dispatched, the hop returns the
   failure at once and drops decode's request, which aborts its classifier lifecycle with no
   cause; the retry starts a new one.
+- The two cases above describe a classifier lifecycle that decode's routing host holds. A
+  lifecycle that `PrefillRouter` owns sees a background prefill failure as a failed dispatch,
+  or as a failed item of the response it observes: it is parked for a retry that migration can
+  make, and aborted with the cause otherwise.
 - A prefill that finishes the whole request (for example EOS on the one-token step) is returned
   directly; decode does not run.
 - Its KV router tracks neither active nor output blocks, whatever the prefill card, the decode
@@ -161,6 +205,16 @@ Successful consumption adds no cleanup wait.
 5. On bypass, `plan_kv_route_from_preview` admits the previewed worker (re-selected with
    admission and pinned to it), and `dispatch_kv_plan` sends the request with the bypass
    annotation. Otherwise the request takes the remote prefill path.
+
+Conditional disaggregation cannot be combined with a `request_classifier`: startup config
+validation rejects that pairing because a bypass would skip prefill-side classification and
+gating.
+
+A bypassed request is not queued. It skips the prefill hop, whose queue admits disaggregated
+requests, and the decode set's queue is a pass-through; only the policy's decode busy
+threshold (step 4) and the router-wide reject thresholds stand between it and a busy decode
+worker. `PrefillRouter` warns once per activation when conditional disaggregation and request
+queueing are both configured and the policy sets no decode busy threshold.
 
 Encoder handoffs that require Prefill, or lack producer release support, cannot bypass
 an active Prefill pool. Raw media stays on Prefill after an optional Encode failure or when

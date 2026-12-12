@@ -13,7 +13,7 @@ For the routing cost model and worker-selection behavior, see
 
 ## Configuration Scope and Precedence
 
-The Frontend configuration is the default for worker sets that do not advertise router settings. A worker set that advertises router configuration replaces that default for requests routed to the set; it does not merge individual settings with the Frontend configuration.
+The Frontend configuration is the default for worker sets that do not advertise router settings. A worker set that advertises router configuration replaces that default for requests routed to the set; it does not merge individual settings with the Frontend configuration. One exception applies to the prefill hop of disaggregated serving: when the prefill workers advertise router configuration without a policy file, the hop still uses the decode worker set's policy file for its policy classes, worker selection, and request classifier, because requests are classified and queued there. The file's `router` section is not applied over the advertised settings.
 
 Every replica admitted to a worker set must have the same model deployment card (MDC) checksum after discovery normalization and tokenizer overrides. A worker set is defined by namespace, component, endpoint, model, and worker type. The first valid card observed by a Frontend reserves the set's configuration; replicas with a different checksum receive no traffic and cannot disrupt that configuration.
 
@@ -344,7 +344,7 @@ removed in v1.7; use `prefill_busy_threshold_frac`.
 `decode_busy_threshold_frac` also marks a worker busy when the KV
 blocks its active requests hold exceed that fraction of its `total_kv_blocks`,
 so a worker filled by long-running decodes stops taking new work even after
-their prefill completes. Held blocks come from the router's active-block tracking: with `--no-router-track-active-blocks` the router tracks no held blocks and the decode threshold never fires, and the prefill KV router always runs that way. By default held blocks cover each request's prompt; `--router-track-output-blocks` (experimental, off by default) also counts the blocks generation adds, which a threshold aimed at long decodes needs. A worker that does
+their prefill completes. Held blocks come from the router's active-block tracking: with `--no-router-track-active-blocks` the router tracks no held blocks and the decode threshold never fires, and the prefill KV router always runs that way. In disaggregated serving the decode worker set's queue is a pass-through, so neither hop enforces `decode_busy_threshold_frac`; the Frontend logs a warning when a policy sets it. By default held blocks cover each request's prompt; `--router-track-output-blocks` (experimental, off by default) also counts the blocks generation adds, which a threshold aimed at long decodes needs. A worker that does
 not report `total_kv_blocks` skips the decode threshold. Some adapters advertise an aggregate or representative-rank value rather than each rank's own capacity; vLLM with data parallelism publishes the process total divided by the rank count, so on those workers the decode threshold is approximate. A class queues only
 when at least one threshold is configured and every eligible worker is busy
 for that class, or when an installed dispatch gate holds the request, but a

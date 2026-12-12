@@ -771,32 +771,47 @@ impl ModelWatcher {
             // Create the KV router whenever any routed pipeline will be built.
             // Python chat factories receive a Rust-routed engine, so they also
             // need the shared chooser in KV mode.
+            let is_decode_set = card.effective_worker_type() == WorkerType::Decode;
+            if is_decode_set
+                && needs_preprocessed_routing
+                && router_config
+                    .kv_router_config
+                    .policy_profile(Some(&card.display_name))
+                    .is_ok_and(|profile| profile.has_decode_busy_threshold())
+            {
+                tracing::warn!(
+                    model = %card.display_name,
+                    "`decode_busy_threshold_frac` is set in the router policy but \
+                     is not enforced in disaggregated serving: the decode set's \
+                     queue is a pass-through and the prefill router tracks no \
+                     decode load"
+                );
+            }
             let kv_chooser =
                 if router_config.router_mode == RouterMode::KV && needs_preprocessed_routing {
+                    let mut chooser_config = router_config.kv_router_config.clone();
+                    let chooser_plugins = if is_decode_set {
+                        decode_set_chooser(&mut chooser_config, &self.plugins)
+                    } else {
+                        self.plugins.clone()
+                    };
+                    let load_ctx = load_context
+                        .as_ref()
+                        .expect("routing load context must exist");
                     let mut chooser = self
                         .manager
                         .kv_chooser_for_with_plugins_and_client(
-                            load_context
-                                .as_ref()
-                                .expect("routing load context must exist")
-                                .client()
-                                .clone(),
+                            load_ctx.client().clone(),
                             card.kv_cache_block_size,
-                            &self.plugins,
-                            Some(router_config.kv_router_config.clone()),
+                            &chooser_plugins,
+                            Some(chooser_config),
                             self.prefill_load_estimator.clone(),
                             card.worker_type,
                             WORKER_TYPE_DECODE, // This is the decode router
                             Some(card.display_name.clone()),
                             card.runtime_config.hash_lookahead_tokens(),
-                            load_context
-                                .as_ref()
-                                .expect("routing load context must exist")
-                                .scheduler_load_sender(),
-                            load_context
-                                .as_ref()
-                                .expect("routing load context must exist")
-                                .cancellation_token(),
+                            load_ctx.scheduler_load_sender(),
+                            load_ctx.cancellation_token(),
                         )
                         .await?;
                     Arc::get_mut(&mut chooser)
@@ -811,15 +826,13 @@ impl ModelWatcher {
             // P/D rendezvous. Aggregated and Encode endpoints are independent
             // serving leaves and must not claim or perturb that pairing.
             let model_name = card.name().to_string();
-            let prefill_chooser = if needs_preprocessed_routing
-                && card.effective_worker_type() == WorkerType::Decode
-            {
+            let prefill_chooser = if needs_preprocessed_routing && is_decode_set {
                 let mut prefill_config = router_config.kv_router_config.clone();
                 prefill_config.router_track_active_blocks = false;
 
                 // Fallback only: a prefill worker that declares its own
                 // `router_config` overrides this at activation time.
-                Some(PrefillRouter::new_with_selection_policy(
+                Some(PrefillRouter::new_with_plugins(
                     None,
                     self.manager.clone(),
                     router_config.router_mode,
@@ -827,7 +840,7 @@ impl ModelWatcher {
                         .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
                     card.kv_cache_block_size,
                     Some(prefill_config),
-                    self.plugins.selection_policy(),
+                    self.plugins.clone(),
                     self.prefill_load_estimator.clone(),
                     router_config.session_affinity_ttl_secs,
                     router_config.session_affinity_mode,
@@ -1794,6 +1807,16 @@ fn load_threshold_handle(router_config: &RouterConfig) -> LoadThresholdHandle {
         );
     }
     LoadThresholdHandle::disabled()
+}
+
+/// What a decode set's KV router is built with. The prefill hop admits a disaggregated
+/// request, so the decode router's queue is a pass-through and it gets no request classifier.
+fn decode_set_chooser(
+    config: &mut dynamo_kv_router::config::KvRouterConfig,
+    plugins: &RouterPluginBuilder,
+) -> RouterPluginBuilder {
+    config.disable_queueing = true;
+    plugins.without_request_classifier()
 }
 
 /// A custom policy factory cannot infer whether an untyped legacy card is
@@ -3852,6 +3875,43 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn decode_set_chooser_gets_a_pass_through_queue_and_no_classifier() {
+        use dynamo_kv_router::plugins::request_classifier::{
+            ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError,
+        };
+        use dynamo_kv_router::plugins::worker_selection::WorkerCandidates;
+
+        struct Unchanged;
+        #[async_trait]
+        impl RequestClassifier for Unchanged {
+            fn classify(
+                &mut self,
+                request: ClassifyRequest,
+                _workers: WorkerCandidates<'_>,
+            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+                Ok(request)
+            }
+
+            async fn on_event(&mut self, _event: ClassifyEvent) {}
+        }
+
+        let plugins = RouterPluginBuilder::new(
+            dynamo_kv_router::plugins::host::RouterPlugins::default()
+                .with_request_classifier(Arc::new(|_context| Box::new(Unchanged))),
+        );
+        let mut config = dynamo_kv_router::config::KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            ..Default::default()
+        };
+        assert!(plugins.has_request_classifier());
+        assert!(config.queueing_enabled(None).unwrap());
+
+        let decode_plugins = decode_set_chooser(&mut config, &plugins);
+        assert!(!decode_plugins.has_request_classifier());
+        assert!(!config.queueing_enabled(None).unwrap());
+    }
+
     #[tokio::test]
     async fn plugin_bundle_is_installed_per_discovered_model() {
         const TEST: &str = concat!(
@@ -3991,7 +4051,11 @@ request_classifier:
             RouterPluginBuilder::new(plugins),
         );
 
-        for instance in 0..2 {
+        for (instance, worker_type) in [
+            (0, WorkerType::Aggregated),
+            (1, WorkerType::Aggregated),
+            (2, WorkerType::Decode),
+        ] {
             let namespace = format!("classifier-test-{instance}");
             let endpoint = watcher
                 .drt
@@ -4008,7 +4072,7 @@ request_classifier:
             card.model_type = ModelType::Chat;
             card.model_input = ModelInput::Tokens;
             card.kv_cache_block_size = 16;
-            card.worker_type = Some(WorkerType::Aggregated);
+            card.worker_type = Some(worker_type);
             dynamo_model_card::local_model::register_model_card(&endpoint, &card)
                 .await
                 .unwrap();
@@ -4057,6 +4121,13 @@ request_classifier:
                 .chat_engine
                 .as_ref()
                 .unwrap();
+            if worker_type == WorkerType::Decode {
+                // A decode set leaves the classifier to its prefill hop: its own KV router is
+                // built without one, and with no prefill target nothing else builds one.
+                assert_eq!(instances.load(Ordering::Relaxed), 2);
+                cancellation.cancel();
+                continue;
+            }
             let request =
                 serde_json::from_value::<NvCreateChatCompletionRequest>(serde_json::json!({
                     "model": card.display_name,

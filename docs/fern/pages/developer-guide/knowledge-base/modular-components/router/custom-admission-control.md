@@ -33,7 +33,7 @@ flowchart TD
 
 A classifier can work with either built-in or [custom worker selection](custom-worker-selection.mdx). Dynamo enforces worker eligibility, hard pins, and reservations.
 
-This guide uses the embedded KV router in `dynamo.frontend`. Classification runs on aggregated or decode routing; in disaggregated serving, remote prefill can start before this admission decision. Standalone selection, including standalone EPP, does not support a configured classifier.
+This guide uses the embedded KV router in `dynamo.frontend`. Classification runs on aggregated routing and, in disaggregated serving, on the prefill hop: Dynamo classifies, queues, and gates a request before remote prefill starts, and the decode hop does not queue it again. The prefill hop must use KV routing. When the decode worker set has no prefill worker set to pair with, or when the prefill hop uses another router mode, Dynamo serves disaggregated requests without classifying or queueing them and logs a warning. While a paired prefill worker set is still activating, requests fail with a retryable error instead. Standalone selection, including standalone EPP, does not support a configured classifier.
 
 ## Build the Classifier
 
@@ -227,7 +227,7 @@ The factory receives a `RequestClassifierContext` with router-wide information:
 
 | Accessor | Meaning |
 |---|---|
-| `block_size()` | Tokens per KV block |
+| `block_size()` | Tokens per KV block. It can change when a disaggregated prefill worker set is replaced, so read it where you use it, not once in the factory |
 | `workers()` | Registered worker ranks from cached discovery information, updated as worker registrations change |
 
 Each entry returned by `workers()` is the same `WorkerInfo` that [worker-selection plugins](custom-worker-selection.mdx) read:
@@ -373,6 +373,8 @@ Implement `on_event` when the classifier tracks active requests or session capac
 | `Responding` | Observe that the worker has started responding |
 | `Completed` | Release request state and read final context-token usage when available |
 | `Aborted` | Release request state after rejection, cancellation, or failure |
+
+In disaggregated serving, an event's `worker` is a prefill worker, including while a decode worker streams the response. The decode worker is not reported, and the `workers` view and a gate's targets are prefill workers. `Sent`, `Responding`, and `Completed` name the prefill worker that received the request. `Aborted` names the prefill worker that was selected, also when dispatch to it failed, and names none when the request failed before selection. No retry is classified again. A retry on a KV-routed prefill hop reports the prefill worker it is sent to. A retry that runs while the decode worker set has no prefill worker set to pair with, or while the prefill hop is not KV-routed, reports no worker of its own, and its final event names the prefill worker of the classified attempt.
 
 Dynamo delivers events in lifecycle order. Keep callbacks short so they do not delay new admission decisions, and release waiting-request state when a client cancels. For a working stateful implementation, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/plugins/builtin/src/thunderagent/request_classifier/mod.rs).
 

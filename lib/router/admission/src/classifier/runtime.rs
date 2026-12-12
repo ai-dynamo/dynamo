@@ -4,8 +4,8 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt;
 use parking_lot::Mutex;
@@ -18,8 +18,8 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_worker_selection::WorkerInputRows;
 
 use super::{
-    AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, RequestClassifier,
-    RequestClassifierError, RequestProgress, RequestProgressUpdater,
+    AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, DispatchRecheck,
+    RequestClassifier, RequestClassifierError, RequestProgress, RequestProgressUpdater,
 };
 
 /// Why classification did not produce a classified request. The kernel maps each variant
@@ -92,6 +92,29 @@ impl PendingTerminals {
     }
 }
 
+/// The queues that ask one dispatch gate. A gate keeps the single recheck handle it was
+/// attached with, but a runtime shared across router rebuilds is installed on each new queue
+/// while requests can still be held in an older one, so that handle wakes every queue that is
+/// still alive.
+#[derive(Default)]
+struct GateQueues(Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>);
+
+impl GateQueues {
+    fn add(&self, recheck: &DispatchRecheck) {
+        let mut queues = self.0.lock();
+        queues.retain(|queue| queue.strong_count() > 0);
+        queues.push(recheck.downgrade());
+    }
+
+    fn wake(&self) {
+        for queue in self.0.lock().iter() {
+            if let Some(wake) = queue.upgrade() {
+                wake();
+            }
+        }
+    }
+}
+
 pub struct RequestClassifierRuntime {
     // Box: the install seam is object-safe and `Mutex::new` needs `Sized`;
     // Arc: the delivery task holds its own handle to the classifier.
@@ -101,6 +124,8 @@ pub struct RequestClassifierRuntime {
     classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
     // Read once at install so classification never takes the classifier lock to ask.
     worker_inputs: WorkerInputs,
+    dispatch_gate: Option<Arc<dyn crate::DispatchGate>>,
+    gate_queues: Arc<GateQueues>,
     live_requests: Mutex<HashMap<String, LiveRequest>>,
     // Shared with the delivery task, which releases each terminal event once
     // `on_event` has returned for it.
@@ -123,6 +148,12 @@ impl RequestClassifierRuntime {
     pub fn new(classifier: Box<dyn RequestClassifier>, shutdown: CancellationToken) -> Arc<Self> {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let worker_inputs = classifier.required_worker_inputs();
+        let dispatch_gate = classifier.dispatch_gate();
+        let gate_queues = Arc::new(GateQueues::default());
+        if let Some(gate) = &dispatch_gate {
+            let queues = Arc::clone(&gate_queues);
+            gate.attach(DispatchRecheck::new(Arc::new(move || queues.wake())));
+        }
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
@@ -170,6 +201,8 @@ impl RequestClassifierRuntime {
         Arc::new(Self {
             classifier,
             worker_inputs,
+            dispatch_gate,
+            gate_queues,
             live_requests: Mutex::new(HashMap::new()),
             pending_terminals,
             events,
@@ -180,6 +213,16 @@ impl RequestClassifierRuntime {
 
     pub fn worker_inputs(&self) -> WorkerInputs {
         self.worker_inputs
+    }
+
+    pub fn dispatch_gate(&self) -> Option<Arc<dyn crate::DispatchGate>> {
+        self.dispatch_gate.clone()
+    }
+
+    /// Wake the queue behind `recheck` whenever the dispatch gate asks for a recheck. The
+    /// queue owns `recheck`: the wake stops when the queue drops it.
+    pub fn wake_queue_on_gate_recheck(&self, recheck: &DispatchRecheck) {
+        self.gate_queues.add(recheck);
     }
 
     /// `workers` holds the rows for the classifier's declared inputs. They are lent to
