@@ -13,7 +13,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
@@ -1035,6 +1035,35 @@ def test_warns_when_offloaded_kv_is_invisible_to_router(
         vllm_main._warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
 
     assert ("self_describing_kv_events" in caplog.text) is warns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("self_describing", [False, True])
+async def test_state_agent_setup_warns_when_offloaded_kv_is_invisible(
+    monkeypatch, caplog, self_describing
+):
+    vllm_main = _load_vllm_main()
+    monkeypatch.setattr(
+        vllm_main, "start_attachment_owner", AsyncMock(return_value=object())
+    )
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_main,
+        "_worker_topology_config",
+        lambda: SimpleNamespace(topology_domains={}),
+    )
+    config = SimpleNamespace()
+    endpoint = SimpleNamespace()
+    vllm_config = _make_engine_cfg(
+        "OffloadingConnector", {"self_describing_kv_events": self_describing}
+    )
+
+    with caplog.at_level(logging.WARNING, logger=vllm_main.logger.name):
+        await vllm_main.setup_kv_state_attachment_owner(
+            config, endpoint, vllm_config
+        )
+
+    assert ("self_describing_kv_events" in caplog.text) is not self_describing
 
 
 def _hybrid_vllm_config() -> SimpleNamespace:

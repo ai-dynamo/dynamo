@@ -782,13 +782,16 @@ async def setup_kv_state_attachment_owner(
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
 ):
-    return await start_attachment_owner(
+    owner = await start_attachment_owner(
         config,
         generate_endpoint,
         vllm_config,
         _resolve_image_token_id(config, vllm_config),
         topology_domains=_worker_topology_config().topology_domains,
     )
+    if owner is not None:
+        _warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
+    return owner
 
 
 def setup_fpm_relay(
