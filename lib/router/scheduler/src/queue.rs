@@ -357,31 +357,118 @@ fn reset_full_ranks(
     }
 }
 
+/// Number of distinct backend engines represented by `configs`.
+///
+/// Discovered instances sharing the same [`WorkerConfigLike::engine_id`] (e.g. SGLang
+/// gateway children fronting one engine) count once; instances without an engine id
+/// each count individually.
+pub(super) fn effective_engine_count<C: WorkerConfigLike>(configs: &HashMap<WorkerId, C>) -> usize {
+    let mut standalone = 0usize;
+    let mut engines: Option<FxHashSet<&str>> = None;
+    for config in configs.values() {
+        if let Some(engine_id) = config.engine_id() {
+            engines
+                .get_or_insert_with(FxHashSet::default)
+                .insert(engine_id);
+        } else {
+            standalone += 1;
+        }
+    }
+    standalone + engines.map_or(0, |set| set.len())
+}
+
+/// Sums booked load across all discovered instances that front `(engine_id, dp_rank)`.
+fn engine_rank_load<C: WorkerConfigLike>(
+    worker_loads: &WorkerLoadReader<'_>,
+    configs: &HashMap<WorkerId, C>,
+    engine_id: &str,
+    dp_rank: u32,
+) -> WorkerLoadProjection {
+    let mut total = WorkerLoadProjection::default();
+    for (&worker_id, config) in configs {
+        if config.engine_id() != Some(engine_id) {
+            continue;
+        }
+        let dp_start = config.data_parallel_start_rank();
+        let dp_end = dp_start.saturating_add(config.data_parallel_size());
+        if !(dp_start..dp_end).contains(&dp_rank) {
+            continue;
+        }
+        if let Some(load) = worker_loads.get(WorkerWithDpRank::new(worker_id, dp_rank)) {
+            total.active_prefill_tokens = total
+                .active_prefill_tokens
+                .saturating_add(load.active_prefill_tokens);
+            total.active_decode_blocks = total
+                .active_decode_blocks
+                .saturating_add(load.active_decode_blocks);
+            total.active_requests = total.active_requests.saturating_add(load.active_requests);
+            total.additional_active_blocks = total
+                .additional_active_blocks
+                .saturating_add(load.additional_active_blocks);
+        }
+    }
+    total
+}
+
 /// Whether every eligible rank is past `limits`, judged on the same `LOAD` row worker
 /// selection reads.
+///
+/// For instances sharing a [`WorkerConfigLike::engine_id`], booked load is summed across
+/// every discovered instance of that `(engine_id, dp_rank)` and compared against one
+/// engine's capacity.
 fn all_eligible_workers_full<C: WorkerConfigLike>(
     worker_loads: &WorkerLoadReader<'_>,
     configs: &HashMap<WorkerId, C>,
     limits: BusyThresholds,
     eligibility: RoutingEligibility<'_>,
 ) -> bool {
-    let has_room = |worker: WorkerWithDpRank, config: &C| {
-        let load =
-            WorkerLoadInput::from_observed(worker_loads.get(worker), WorkerLoadProjection::default);
-        limits.has_room(&load, WorkerCapacity::of(config))
-    };
-
     if let Some(worker) = eligibility.pinned_worker() {
         let Ok(config) = eligibility.validate_worker_rank(configs, worker) else {
             return false;
         };
-        return !has_room(worker, config);
+        let capacity = WorkerCapacity::of(config);
+        let has_room = match config.engine_id() {
+            Some(engine_id) => {
+                let load = engine_rank_load(worker_loads, configs, engine_id, worker.dp_rank);
+                limits.has_room(&load, capacity)
+            }
+            None => {
+                let load = WorkerLoadInput::from_observed(
+                    worker_loads.get(worker),
+                    WorkerLoadProjection::default,
+                );
+                limits.has_room(&load, capacity)
+            }
+        };
+        return !has_room;
     }
 
+    let mut engine_loads: Option<FxHashMap<(&str, u32), WorkerLoadProjection>> = None;
     let mut checked_any = false;
     let has_available = eligibility.any_eligible_worker_rank(configs, |worker, config| {
         checked_any = true;
-        has_room(worker, config)
+        let capacity = WorkerCapacity::of(config);
+        match configs
+            .get(&worker.worker_id)
+            .and_then(WorkerConfigLike::engine_id)
+        {
+            Some(engine_id) => {
+                let load = *engine_loads
+                    .get_or_insert_with(FxHashMap::default)
+                    .entry((engine_id, worker.dp_rank))
+                    .or_insert_with(|| {
+                        engine_rank_load(worker_loads, configs, engine_id, worker.dp_rank)
+                    });
+                limits.has_room(&load, capacity)
+            }
+            None => {
+                let load = WorkerLoadInput::from_observed(
+                    worker_loads.get(worker),
+                    WorkerLoadProjection::default,
+                );
+                limits.has_room(&load, capacity)
+            }
+        }
     });
 
     checked_any && !has_available
@@ -9784,6 +9871,253 @@ mod tests {
         assert_eq!(queue.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (2, 0, 0));
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    #[derive(Debug, Clone)]
+    struct GatewayWorkerConfig {
+        data_parallel_start_rank: u32,
+        data_parallel_size: u32,
+        max_num_batched_tokens: Option<u64>,
+        total_kv_blocks: Option<u64>,
+        engine_id: Option<String>,
+    }
+
+    impl GatewayWorkerConfig {
+        fn new(engine_id: Option<&str>, max_num_batched_tokens: u64, dp_size: u32) -> Self {
+            Self {
+                data_parallel_start_rank: 0,
+                data_parallel_size: dp_size,
+                max_num_batched_tokens: Some(max_num_batched_tokens),
+                total_kv_blocks: Some(100),
+                engine_id: engine_id.map(str::to_string),
+            }
+        }
+    }
+
+    impl WorkerConfigLike for GatewayWorkerConfig {
+        fn data_parallel_start_rank(&self) -> u32 {
+            self.data_parallel_start_rank
+        }
+
+        fn data_parallel_size(&self) -> u32 {
+            self.data_parallel_size
+        }
+
+        fn max_num_batched_tokens(&self) -> Option<u64> {
+            self.max_num_batched_tokens
+        }
+
+        fn total_kv_blocks(&self) -> Option<u64> {
+            self.total_kv_blocks
+        }
+
+        fn engine_id(&self) -> Option<&str> {
+            self.engine_id.as_deref()
+        }
+    }
+
+    #[test]
+    fn effective_engine_count_deduplicates_gateway_instances() {
+        let empty: HashMap<WorkerId, GatewayWorkerConfig> = HashMap::new();
+        assert_eq!(effective_engine_count(&empty), 0);
+
+        // Eight gateway children of one engine count as one engine.
+        let one_gateway_engine: HashMap<WorkerId, GatewayWorkerConfig> = (0..8)
+            .map(|id| (id, GatewayWorkerConfig::new(Some("eng-a"), 1000, 1)))
+            .collect();
+        assert_eq!(effective_engine_count(&one_gateway_engine), 1);
+
+        // Two gateway engines (2 children each) plus 1 standalone worker = 3 engines.
+        let mixed = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 1000, 1)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 1000, 1)),
+            (2, GatewayWorkerConfig::new(Some("eng-b"), 1000, 1)),
+            (3, GatewayWorkerConfig::new(Some("eng-b"), 1000, 1)),
+            (4, GatewayWorkerConfig::new(None, 1000, 1)),
+        ]);
+        assert_eq!(effective_engine_count(&mixed), 3);
+    }
+
+    #[test]
+    fn gateway_instances_share_engine_busy_threshold_and_dp_isolation() {
+        let configs = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 100, 2)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 100, 2)),
+        ]);
+        let dp_range: HashMap<u64, (u32, u32)> = configs
+            .iter()
+            .map(|(&id, cfg)| (id, (cfg.data_parallel_start_rank, cfg.data_parallel_size)))
+            .collect();
+        let slots =
+            ActiveSequencesMultiWorker::new(NoopSequencePublisher, 16, dp_range, false, 0, "test");
+        let now = decay_now();
+        let limits = BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5));
+        let constraints = crate::RoutingConstraints::default();
+        let eligibility = RoutingEligibility::new(None, None, None, &constraints);
+
+        let book_tokens = |req_id: &str, worker: WorkerWithDpRank, tokens: usize| {
+            slots
+                .add_request(
+                    SequenceRequest {
+                        request_id: req_id.to_string(),
+                        token_sequence: None,
+                        track_prefill_tokens: true,
+                        expected_output_tokens: None,
+                        prefill_load_hint: Some(dynamo_slot_tracker::PrefillLoadHint {
+                            initial_effective_prefill_tokens: tokens,
+                            expected_prefill_duration: None,
+                        }),
+                        worker,
+                    },
+                    now,
+                )
+                .unwrap();
+        };
+
+        // Book 30 tokens on each sibling instance at dp_rank 0: neither alone crosses 50,
+        // but together ("eng-a", 0) has 60 > 50.
+        book_tokens("r0", WorkerWithDpRank::new(0, 0), 30);
+        book_tokens("r1", WorkerWithDpRank::new(1, 0), 30);
+
+        let reader = slots.worker_load_reader(now);
+        // dp_rank 1 still has room, so the engine is not completely full yet.
+        assert!(!all_eligible_workers_full(
+            &reader,
+            &configs,
+            limits,
+            eligibility
+        ));
+        // A request pinned to sibling 0 at dp_rank 0 sees the aggregated load (60 > 50).
+        let pinned_rank0 =
+            RoutingEligibility::new(None, None, Some(WorkerWithDpRank::new(0, 0)), &constraints);
+        assert!(all_eligible_workers_full(
+            &reader,
+            &configs,
+            limits,
+            pinned_rank0
+        ));
+
+        // Now fill dp_rank 1 across the two sibling instances (30 + 30 = 60 > 50).
+        book_tokens("r2", WorkerWithDpRank::new(0, 1), 30);
+        book_tokens("r3", WorkerWithDpRank::new(1, 1), 30);
+        let reader = slots.worker_load_reader(now);
+        assert!(all_eligible_workers_full(
+            &reader,
+            &configs,
+            limits,
+            eligibility
+        ));
+
+        // A second engine with room prevents the whole pool from being marked full.
+        let mut two_engines = configs.clone();
+        two_engines.insert(2, GatewayWorkerConfig::new(Some("eng-b"), 100, 1));
+        two_engines.insert(3, GatewayWorkerConfig::new(Some("eng-b"), 100, 1));
+        assert!(!all_eligible_workers_full(
+            &reader,
+            &two_engines,
+            limits,
+            eligibility
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_queue_limit_counts_engine_once_and_wakes_pinned_sibling() {
+        let profile = policy_profile(
+            None,
+            vec![PolicyClassConfig {
+                busy_thresholds: BusyThresholds::default()
+                    .with_prefill_busy_threshold_frac(Some(0.5)),
+                request_queue_limit_per_worker: Some(1),
+                ..class("capped", 1)
+            }],
+        );
+        let configs = HashMap::from([
+            (0, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (1, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (2, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+            (3, GatewayWorkerConfig::new(Some("eng-a"), 100, 1)),
+        ]);
+        let dp_range: HashMap<u64, (u32, u32)> = configs.keys().map(|&id| (id, (0, 1))).collect();
+        let slots = Arc::new(ActiveSequencesMultiWorker::new(
+            NoopSequencePublisher,
+            16,
+            dp_range,
+            false,
+            0,
+            "test",
+        ));
+        slots.set_worker_capacities(configs.iter().map(|(&id, cfg)| {
+            (
+                dynamo_slot_tracker::WorkerDpRange::new(id, 0, 1),
+                WorkerCapacity::of(cfg),
+            )
+        }));
+        let (_cfg_tx, cfg_rx) = watch::channel(configs);
+        let queue = Arc::new(SchedulerQueue::<_, _, _, NoopOverlapScoresRefresh>::new(
+            Arc::clone(&slots),
+            cfg_rx,
+            profile,
+            16,
+            DefaultWorkerSelector::new(None, "test"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        // Book 30 tokens on worker 0 and 30 tokens on worker 1 -> engine total 60 > 50.
+        let (r0, rx0) = make_request("r0", 30);
+        let mut r0 = r0;
+        r0.pinned_worker = Some(WorkerWithDpRank::new(0, 0));
+        queue.enqueue(r0).await;
+        rx0.await.unwrap().unwrap();
+
+        let (r1, rx1) = make_request("r1", 30);
+        let mut r1 = r1;
+        r1.pinned_worker = Some(WorkerWithDpRank::new(1, 0));
+        queue.enqueue(r1).await;
+        rx1.await.unwrap().unwrap();
+
+        // Worker 2 has 0 local load, but its shared engine is full (60 > 50), so a
+        // request pinned to worker 2 must queue rather than dispatch immediately.
+        let (r2, mut rx2) = make_request("r2", 30);
+        let mut r2 = r2;
+        r2.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
+        queue.enqueue(r2).await;
+        assert_eq!(queue.pending_count(), 1);
+        assert!(rx2.try_recv().is_err());
+
+        // With 4 gateway instances fronting 1 engine and limit_per_worker = 1, the
+        // effective queue limit is 1 (not 4), so the next arrival is rejected.
+        let (r3, rx3) = make_request("r3", 30);
+        queue.enqueue(r3).await;
+        match rx3.await.unwrap() {
+            Err(KvSchedulerError::QueueRejected(rej)) => {
+                assert_eq!(rej.limit, 1);
+                assert_eq!(rej.current, 1);
+            }
+            other => panic!("expected QueueRejected with limit=1, got {other:?}"),
+        }
+
+        // Freeing r0 on sibling worker 0 drops engine load to 30 <= 50 and must wake
+        // the queued request pinned to sibling worker 2.
+        slots
+            .mark_prefill_completed(&"r0".to_string(), decay_now())
+            .unwrap();
+        slots.free(&"r0".to_string(), decay_now()).unwrap();
+        queue.capacity_changed(Some(WorkerWithDpRank::new(0, 0)));
+        tokio::task::yield_now().await;
+        let selected = rx2.await.unwrap().unwrap();
+        assert_eq!(selected.best_worker.worker_id, 2);
+
+        for req_id in ["r1", "r2"] {
+            slots
+                .mark_prefill_completed(&req_id.to_string(), decay_now())
+                .unwrap();
+            slots.free(&req_id.to_string(), decay_now()).unwrap();
+        }
         slots.assert_completely_drained(decay_now());
     }
 }

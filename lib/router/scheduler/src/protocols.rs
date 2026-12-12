@@ -73,6 +73,13 @@ pub trait WorkerConfigLike {
     fn kv_transfer_keys(&self) -> Cow<'_, WorkerKvTransferKeys> {
         Cow::Owned(WorkerKvTransferKeys::of(self))
     }
+
+    /// Shared backend engine identifier when multiple discovered endpoint instances
+    /// front the same physical engine (for example SGLang gateway child workers).
+    /// Returns `None` when each discovered instance is an independent engine.
+    fn engine_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Request-level taint constraints evaluated against each worker's published taints.

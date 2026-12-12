@@ -162,7 +162,7 @@ impl<
         let mut exposed = self.expire_due_classes(now);
         let priority_jump = queued.request.caller_hints.priority_jump;
         let strict_priority = queued.request.caller_hints.strict_priority;
-        let worker_count = self.workers_with_configs.borrow().len();
+        let worker_count = super::effective_engine_count(&self.workers_with_configs.borrow());
         loop {
             if due_at.is_some_and(|due_at| due_at <= Instant::now()) {
                 self.reject_due_time_passed(class_index, &mut queued.request);

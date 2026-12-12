@@ -233,10 +233,30 @@ impl<
         match scope {
             Some(scope) => self.pending.recheck_blocked_lanes(scope),
             // Named workers freed: re-ask the lanes pinned or bound to them, and the session
-            // lanes, which may run on any of them.
+            // lanes, which may run on any of them. When a freed instance shares a backend
+            // engine with sibling instances (e.g. SGLang gateway children), wake lanes
+            // blocked on those siblings at the same DP rank as well.
             None => {
+                let configs = self.workers_with_configs.borrow();
                 for &worker in &self.capacity_workers {
                     self.pending.recheck_worker(worker);
+                    let Some(engine_id) = configs
+                        .get(&worker.worker_id)
+                        .and_then(WorkerConfigLike::engine_id)
+                    else {
+                        continue;
+                    };
+                    for (&sib_id, sib_cfg) in configs.iter() {
+                        if sib_id == worker.worker_id || sib_cfg.engine_id() != Some(engine_id) {
+                            continue;
+                        }
+                        let dp_start = sib_cfg.data_parallel_start_rank();
+                        let dp_end = dp_start.saturating_add(sib_cfg.data_parallel_size());
+                        if (dp_start..dp_end).contains(&worker.dp_rank) {
+                            self.pending
+                                .recheck_worker(WorkerWithDpRank::new(sib_id, worker.dp_rank));
+                        }
+                    }
                 }
             }
         }
