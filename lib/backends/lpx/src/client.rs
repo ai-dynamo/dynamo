@@ -200,7 +200,8 @@ impl OpenEngineClient {
                 Err(_) => break,
             }
             let now = Instant::now();
-            let next_attempt = now + retry_interval;
+            // A retry the clock cannot represent is past any deadline.
+            let next_attempt = now.checked_add(retry_interval).unwrap_or(deadline);
             if next_attempt >= deadline {
                 break;
             }
