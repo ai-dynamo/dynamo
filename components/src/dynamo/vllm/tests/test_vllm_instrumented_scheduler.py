@@ -235,12 +235,14 @@ def _make_request(
     num_tokens: int,
     num_computed_tokens: int = 0,
     kv_transfer_params: dict | None = None,
+    request_id: str = "req",
 ):
     """Build a minimal stand-in for ``vllm.v1.request.Request``.
 
     Populates the attributes read by ``_compute_queued``.
     """
     return SimpleNamespace(
+        request_id=request_id,
         status=status,
         num_tokens=num_tokens,
         num_computed_tokens=num_computed_tokens,
@@ -254,6 +256,7 @@ def _run_compute_queued(
     *,
     async_kv_waiting=_UNSET,
     connector=_UNSET,
+    remote_prefill_req_ids=_UNSET,
 ):
     """Invoke the real ``InstrumentedScheduler._compute_queued`` on a stub.
 
@@ -267,6 +270,8 @@ def _run_compute_queued(
         stub.async_kv_waiting = async_kv_waiting
     if connector is not _UNSET:
         stub.connector = connector
+    if remote_prefill_req_ids is not _UNSET:
+        stub._remote_prefill_req_ids = remote_prefill_req_ids
     return InstrumentedScheduler._compute_queued(stub)
 
 
@@ -744,24 +749,85 @@ def test_kv_holding_waiting_promoted_after_remote_kv_received_counts_as_decode()
     """Disagg decode-engine: once remote KV finishes loading, vLLM promotes
     the request back to WAITING inside kv_holding_waiting with
     num_computed_tokens = prompt_len - 1 until a running slot opens.
+
+    In vLLM 0.35+, NIXL clears ``do_remote_prefill`` to False during
+    ``update_state_after_alloc`` so ``connector.may_load_async`` returns False;
+    held-KV decode classification must survive via tracked request identity
+    while ordinary local-prefill requests and failed loads stay in prefill.
     """
-    remote = {"do_remote_prefill": True}
-    q = _run_compute_queued(
-        waiting=[],
-        kv_holding_waiting=[
-            _make_request(
-                RequestStatus.WAITING,
-                num_tokens=2000,
-                num_computed_tokens=1999,
-                kv_transfer_params=remote,
-            )
-            for _ in range(2)
-        ],
+    connector = SimpleNamespace(
+        may_load_async=lambda req: bool(
+            req.kv_transfer_params and req.kv_transfer_params.get("do_remote_prefill")
+        )
     )
-    assert q.num_prefill_requests == 0
-    assert q.sum_prefill_tokens == 0
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.waiting = []
+    stub.kv_holding_waiting = []
+    stub.connector = connector
+    stub._remote_prefill_req_ids = set()
+    stub._prompt_len_per_req = {}
+
+    # 1. Remote-prefilled requests enter WAITING_FOR_REMOTE_KVS while NIXL
+    # consumes do_remote_prefill=False, then get promoted back to WAITING in
+    # kv_holding_waiting with held KV blocks.
+    req_a = _make_request(
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        num_tokens=2000,
+        num_computed_tokens=1999,
+        kv_transfer_params={"do_remote_prefill": False},
+        request_id="remote-a",
+    )
+    req_b = _make_request(
+        RequestStatus.WAITING,
+        num_tokens=2000,
+        num_computed_tokens=0,
+        kv_transfer_params={"do_remote_prefill": True},
+        request_id="remote-b",
+    )
+    assert InstrumentedScheduler._is_remote_prefill_request(stub, req_b)
+    stub._remote_prefill_req_ids.add(req_b.request_id)
+    stub.kv_holding_waiting = [req_a]
+    q_inflight = InstrumentedScheduler._compute_queued(stub)
+    assert q_inflight.num_decode_requests == 1
+    assert "remote-a" in stub._remote_prefill_req_ids
+
+    # Transfer completes: both promoted to WAITING with do_remote_prefill=False.
+    req_a.status = RequestStatus.WAITING
+    req_b.kv_transfer_params["do_remote_prefill"] = False
+    req_b.num_computed_tokens = 1999
+
+    # Ordinary local-prefill request holding local prefix blocks stays prefill.
+    local_req = _make_request(
+        RequestStatus.WAITING,
+        num_tokens=1000,
+        num_computed_tokens=512,
+        kv_transfer_params=None,
+        request_id="local-prefill",
+    )
+    # Failed remote load had blocks freed (num_computed_tokens=0) -> prefill.
+    failed_req = _make_request(
+        RequestStatus.WAITING,
+        num_tokens=800,
+        num_computed_tokens=0,
+        kv_transfer_params={"do_remote_prefill": False},
+        request_id="remote-failed",
+    )
+    stub._remote_prefill_req_ids.add(failed_req.request_id)
+
+    stub.waiting = [failed_req]
+    stub.kv_holding_waiting = [req_a, req_b, local_req]
+    q = InstrumentedScheduler._compute_queued(stub)
     assert q.num_decode_requests == 2
     assert q.sum_decode_kv_tokens == 3998
+    assert q.num_prefill_requests == 2
+    assert q.sum_prefill_tokens == 1800
+
+    # Cleanup removes finished request IDs.
+    InstrumentedScheduler._cleanup_finished(
+        stub, SimpleNamespace(finished_req_ids=["remote-a", "remote-b"])
+    )
+    assert "remote-a" not in stub._remote_prefill_req_ids
+    assert "remote-b" not in stub._remote_prefill_req_ids
 
 
 def test_waiting_remote_prefill_respects_connector_and_prefill_engine_flags():
@@ -1997,6 +2063,7 @@ def heartbeat_scheduler(monkeypatch):
     stub._schedule_times = deque()
     stub._last_update_time = 0.0
     stub._inflight_outputs = {}
+    stub._remote_prefill_req_ids = set()
     stub._heartbeat_queued = instrumented_scheduler_module.QueuedRequestMetrics()
     stub._heartbeat_snapshot_time = float("-inf")
     stub._cleanup_finished = MagicMock()

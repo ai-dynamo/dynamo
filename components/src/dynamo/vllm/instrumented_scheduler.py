@@ -2741,6 +2741,7 @@ class InstrumentedScheduler(AsyncScheduler):
         self._last_update_time: float = 0.0
         self._bench_last_output_arrival: float = 0.0
         self._prompt_len_per_req: dict[str, int] = {}
+        self._remote_prefill_req_ids: set[str] = set()
         self._bench_active: bool = False
         self._bench_phase: _BenchPhase = _BenchPhase.IDLE
         self._bench_synchronizer: _BenchmarkSynchronizer | None = None
@@ -2891,9 +2892,22 @@ class InstrumentedScheduler(AsyncScheduler):
         self._refresh_heartbeat_state()
         return output
 
+    def _is_remote_prefill_request(self, request: Request) -> bool:
+        """Return whether ``request`` will load its prompt KV remotely."""
+        if hasattr(self, "connector"):
+            connector = self.connector
+            if connector is None:
+                return False
+            if hasattr(connector, "may_load_async"):
+                return bool(connector.may_load_async(request))
+        params = request.kv_transfer_params
+        return bool(isinstance(params, dict) and params.get("do_remote_prefill"))
+
     def add_request(self, request: Request) -> None:
         """Mark arrivals busy before vLLM changes its scheduling queues."""
         self._mark_heartbeat_busy()
+        if self._is_remote_prefill_request(request):
+            self._remote_prefill_req_ids.add(request.request_id)
         super().add_request(request)
         self._refresh_heartbeat_state(allow_snapshot=False)
 
@@ -2905,6 +2919,8 @@ class InstrumentedScheduler(AsyncScheduler):
         """Finish requests without forgetting batches still awaiting output."""
         self._mark_heartbeat_busy()
         aborted = super().finish_requests(request_ids, finished_status)
+        for req in aborted:
+            self._remote_prefill_req_ids.discard(req.request_id)
         self._refresh_heartbeat_state()
         return aborted
 
@@ -3242,27 +3258,45 @@ class InstrumentedScheduler(AsyncScheduler):
             if connector is not None
             else None
         )
+        remote_prefill_ids = (
+            self._remote_prefill_req_ids
+            if hasattr(self, "_remote_prefill_req_ids")
+            else None
+        )
         for request in chain.from_iterable(waiting_queues):
-            if request.status in (
-                RequestStatus.PREEMPTED,
-                RequestStatus.WAITING_FOR_REMOTE_KVS,
-            ):
+            if request.status == RequestStatus.PREEMPTED:
                 decode_kv.add(request.num_computed_tokens)
-            elif request.status == RequestStatus.WAITING and not (
-                has_connector_attr and connector is None
-            ):
-                if may_load_async is not None:
-                    is_remote_prefill = bool(may_load_async(request))
-                else:
-                    params = getattr(request, "kv_transfer_params", None)
-                    is_remote_prefill = bool(
-                        isinstance(params, dict) and params.get("do_remote_prefill")
-                    )
-                if is_remote_prefill:
-                    # Remote-prefilled decode requests sit in WAITING both before
-                    # KV load starts (num_computed_tokens == 0) and after KV is
-                    # received in kv_holding_waiting while waiting for a slot.
-                    decode_kv.add(request.num_computed_tokens or request.num_tokens)
+            elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                decode_kv.add(request.num_computed_tokens)
+                if remote_prefill_ids is not None:
+                    remote_prefill_ids.add(request.request_id)
+            elif request.status == RequestStatus.WAITING:
+                # Preserve decode classification after NIXL clears
+                # do_remote_prefill in update_state_after_alloc (vLLM 0.35+):
+                # promoted requests in kv_holding_waiting still hold remote KV
+                # (num_computed_tokens > 0), whereas failed loads free their
+                # blocks (num_computed_tokens == 0) and recompute as prefill.
+                if (
+                    remote_prefill_ids is not None
+                    and request.request_id in remote_prefill_ids
+                    and request.num_computed_tokens > 0
+                ):
+                    decode_kv.add(request.num_computed_tokens)
+                elif not (has_connector_attr and connector is None):
+                    if may_load_async is not None:
+                        is_remote_prefill = bool(may_load_async(request))
+                    else:
+                        params = request.kv_transfer_params
+                        is_remote_prefill = bool(
+                            isinstance(params, dict)
+                            and params.get("do_remote_prefill")
+                        )
+                    if is_remote_prefill:
+                        decode_kv.add(
+                            request.num_computed_tokens or request.num_tokens
+                        )
+                    else:
+                        prefill.add(request.num_tokens)
                 else:
                     prefill.add(request.num_tokens)
             else:
@@ -3284,6 +3318,7 @@ class InstrumentedScheduler(AsyncScheduler):
     def _cleanup_finished(self, output: SchedulerOutput) -> None:
         for req_id in output.finished_req_ids:
             self._prompt_len_per_req.pop(req_id, None)
+            self._remote_prefill_req_ids.discard(req_id)
 
     # ------------------------------------------------------------------
     # Benchmark mode
