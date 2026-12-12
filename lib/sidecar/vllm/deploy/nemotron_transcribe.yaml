@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Transcribe a short WAV through Dynamo's chat completions endpoint on one H200.
+#   kubectl apply -f lib/sidecar/vllm/deploy/nemotron_transcribe.yaml
+#   kubectl wait --for=condition=Ready dgd/nemotron-transcribe-sidecar --timeout=30m
+#   kubectl port-forward svc/nemotron-transcribe-sidecar-frontend 8000:8000
+#
+# In a second terminal, run this with a WAV file named clip.wav:
+#   base64 < clip.wav | tr -d '\n' | jq -Rs '{
+#     model: "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+#     messages: [{role: "user", content: [
+#       {type: "text", text: "Transcribe the following audio into text."},
+#       {type: "audio_url", audio_url: {url: ("data:audio/wav;base64," + .)}}
+#     ]}], temperature: 0, max_tokens: 256, chat_template_kwargs: {enable_thinking: false}
+#   }' | curl -fsS http://localhost:8000/v1/chat/completions --json @- | jq -r '.choices[0].message.content'
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: nemotron-transcribe-sidecar
+spec:
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.0
+  - name: worker
+    type: worker
+    replicas: 1
+    podTemplate:
+      spec:
+        initContainers:
+        - name: runtime
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.0
+          command:
+          - dynamo-vllm-sidecar
+          args:
+          - --grpc-endpoint
+          - 127.0.0.1:30001
+          - --dyn-reasoning-parser
+          - nemotron_v3
+          restartPolicy: Always
+        containers:
+        - name: main
+          image: vllm/vllm-openai:nightly-94e09ea83c2bc6fcdf169fe80694dfb9b97f14c1
+          startupProbe:
+            grpc:
+              port: 30001
+              service: ''
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 180
+          readinessProbe:
+            grpc:
+              port: 30001
+              service: ''
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            grpc:
+              port: 30001
+              service: ''
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            limits:
+              nvidia.com/gpu: '1'
+            requests:
+              ephemeral-storage: 80Gi
+          command:
+          - vllm
+          - serve
+          args:
+          - nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B
+          # This vLLM nightly rejects newer configs that contain both text_config and llm_config.
+          - --revision
+          - ef905575a106fdad904f3b0ce661dccad654607d
+          - --grpc-port
+          - '30001'
+          - --max-model-len
+          - '4096'
+          - --max-num-seqs
+          - '4'
+          - --reasoning-parser
+          - nemotron_v3
+          - --limit-mm-per-prompt
+          - '{"audio":{"count":2,"length":480000}}'
+          - --no-enable-prefix-caching
+          - --enforce-eager
+          env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
+        nodeSelector:
+          nvidia.com/gpu.product: NVIDIA-H200
+        tolerations:
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: 'true'
+          effect: NoSchedule
+  backendFramework: vllm
