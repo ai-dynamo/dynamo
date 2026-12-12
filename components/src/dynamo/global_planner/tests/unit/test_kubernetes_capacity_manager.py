@@ -12,7 +12,10 @@ import pytest
 
 from dynamo.global_planner.capacity_manager import PoolSpec
 from dynamo.global_planner.gpu_cost import GpuCostConfig, GpuCostResolver
-from dynamo.global_planner.kubernetes_capacity_manager import KubernetesCapacityManager
+from dynamo.global_planner.kubernetes_capacity_manager import (
+    KubernetesCapacityManager,
+    compute_dynamo_namespace,
+)
 from dynamo.planner import SubComponentType, TargetReplica
 from dynamo.planner.errors import GPUShapeUnavailableError
 
@@ -99,25 +102,27 @@ def _install_connector(cm, key, spec, parent_dgd_name="my-dgd"):
 # ---------------------------------------------------------------------------- #
 
 
-def test_managed_deployment_names_explicit():
-    cm = KubernetesCapacityManager("my-ns")
-    assert cm._managed_deployment_names({"my-ns-model-a", "my-ns-model-b"}) == {
-        "model-a",
-        "model-b",
-    }
-
-
-def test_managed_deployment_names_implicit():
-    cm = KubernetesCapacityManager("my-ns")
-    assert cm._managed_deployment_names(None) is None
-
-
-def test_managed_deployment_names_mismatched_prefix():
-    cm = KubernetesCapacityManager("my-ns")
-    # Only the caller matching the cluster prefix contributes a deployment name.
-    assert cm._managed_deployment_names({"other-ns-model-a", "my-ns-model-b"}) == {
-        "model-b"
-    }
+# Every non-global case in deploy/operator/api/dynamo_namespace_test.go.
+@pytest.mark.parametrize(
+    "namespace, dgd_name, want",
+    [
+        ("default", "graph", "default-graph"),
+        ("default", "qwen3-0.6b", "default-qwen3-0-6b"),
+        ("n" * 36, "g" + "a" * 25, "n" * 36 + "-g" + "a" * 25),
+        ("n" * 36, "g" + "a" * 26, "n" * 36 + "-gaaaaaaaa-27479653da05e5b6"),
+        ("n" * 36, "g" + "a" * 27, "n" * 36 + "-gaaaaaaaa-7a36c9d0a158ef97"),
+        ("n" * 63, "g" * 253, "n" * 46 + "-157805ad40ce537b"),
+        ("n" * 45, "g" * 30, "n" * 45 + "-06d6fb254bb1ce6f"),
+        ("n" * 36, "g" * 35 + "-v1", "n" * 36 + "-ggggggggg-1e3408b7c8511096"),
+        ("n" * 36, "g" * 35 + "-v2", "n" * 36 + "-ggggggggg-a79bf6d68f7c92a9"),
+        ("n" * 36, "g" * 30 + ".v1", "n" * 36 + "-ggggggggg-f10edfd42a3d1379"),
+        ("n" * 36, "g" * 30 + "-v1", "n" * 36 + "-ggggggggg-5e504c90d7339d87"),
+        ("a-b", "c" + "g" * 61, "a-b-c" + "g" * 41 + "-32d278bf93ca9881"),
+        ("a", "b-c" + "g" * 61, "a-b-c" + "g" * 41 + "-c611648e5ddf3f08"),
+    ],
+)
+def test_compute_dynamo_namespace_matches_operator(namespace, dgd_name, want):
+    assert compute_dynamo_namespace(namespace, dgd_name) == want
 
 
 # ---------------------------------------------------------------------------- #
@@ -151,6 +156,44 @@ def test_discover_explicit_mode():
         assert "default/model-a" in cm.connectors
         assert "default/model-b" not in cm.connectors
         assert mock_connector_cls.call_count == 1
+
+
+# Golden values from deploy/operator/api/dynamo_namespace_test.go.
+@pytest.mark.parametrize(
+    "namespace, dgd_name, dynamo_namespace",
+    [
+        ("default", "qwen3-0.6b", "default-qwen3-0-6b"),
+        (
+            "n" * 36,
+            "gaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-gaaaaaaaa-27479653da05e5b6",
+        ),
+        (
+            "n" * 36,
+            "gggggggggggggggggggggggggggggg.v1",
+            "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn-ggggggggg-f10edfd42a3d1379",
+        ),
+    ],
+)
+def test_discover_explicit_mode_matches_operator_namespace(
+    namespace, dgd_name, dynamo_namespace
+):
+    # The operator writes dots as hyphens and shortens values over 63 bytes, so
+    # the DGD name can't be recovered by stripping the namespace prefix.
+    cm = KubernetesCapacityManager(namespace)
+    with (
+        patch(
+            "dynamo.global_planner.kubernetes_capacity_manager.KubernetesAPI"
+        ) as mock_kube_cls,
+        patch("dynamo.global_planner.kubernetes_capacity_manager.KubernetesConnector"),
+    ):
+        mock_kube_cls.return_value.list_graph_deployments.return_value = [
+            {"metadata": {"name": dgd_name}},
+            {"metadata": {"name": "other"}},
+        ]
+
+        assert cm.discover({dynamo_namespace}) == [dgd_name]
+        assert f"{namespace}/{dgd_name}" in cm.connectors
 
 
 def test_discover_implicit_mode():

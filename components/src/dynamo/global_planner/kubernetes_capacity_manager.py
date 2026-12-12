@@ -16,6 +16,7 @@ a generic ``worker`` — the role hinted by its Planner's
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Optional
 
@@ -36,6 +37,24 @@ from dynamo.planner.monitoring.dgd_services import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Kubernetes label value limit; the Dynamo namespace is also a label value.
+_MAX_DYNAMO_NAMESPACE_LENGTH = 63
+
+
+def compute_dynamo_namespace(k8s_namespace: str, dgd_name: str) -> str:
+    """Return the Dynamo namespace the operator derives for a DGD.
+
+    Mirrors ``ComputeDynamoNamespace`` in ``deploy/operator/api/v1beta1``: dots
+    become hyphens, and values over 63 bytes are shortened to a prefix plus 16
+    hex characters of SHA-256 of ``"{k8s_namespace}/{dgd_name}"``.
+    """
+    value = f"{k8s_namespace}-{dgd_name.replace('.', '-')}"
+    if len(value) <= _MAX_DYNAMO_NAMESPACE_LENGTH:
+        return value
+    suffix = hashlib.sha256(f"{k8s_namespace}/{dgd_name}".encode()).hexdigest()[:16]
+    prefix = value[: _MAX_DYNAMO_NAMESPACE_LENGTH - len(suffix) - 1].rstrip("-")
+    return f"{prefix}-{suffix}"
 
 
 class KubernetesCapacityManager(CapacityManager):
@@ -66,31 +85,6 @@ class KubernetesCapacityManager(CapacityManager):
     # Discovery / registration                                           #
     # ------------------------------------------------------------------ #
 
-    def _managed_deployment_names(
-        self, managed_deployments: Optional[set[str]]
-    ) -> Optional[set[str]]:
-        """Derive the deployment names this GlobalPlanner manages.
-
-        Returns a set of deployment names in explicit mode, or ``None`` in
-        implicit mode. The operator convention is
-        ``DYN_NAMESPACE = "{namespace}-{deployment_name}"``, so the deployment
-        name is the managed identity with the namespace prefix stripped.
-        """
-        if managed_deployments is None:
-            return None
-
-        prefix = f"{self.namespace}-"
-        names = set()
-        for deployment in managed_deployments:
-            if deployment.startswith(prefix):
-                names.add(deployment[len(prefix) :])
-            else:
-                logger.warning(
-                    f"Managed deployment '{deployment}' does not start with "
-                    f"expected prefix '{prefix}'; cannot derive deployment name"
-                )
-        return names
-
     def discover(self, managed_deployments: Optional[set[str]]) -> list[str]:
         """Pre-populate connectors for deployments managed by this GlobalPlanner.
 
@@ -98,8 +92,9 @@ class KubernetesCapacityManager(CapacityManager):
         startup, even if they haven't sent a scale request yet. In explicit mode
         (``managed_deployments`` set) only matching deployments are discovered; in
         implicit mode (``None``) all deployments in the namespace are discovered.
+        Managed entries are Dynamo namespaces, so a DGD matches when its
+        operator-derived Dynamo namespace is in the set.
         """
-        managed_deployment_names = self._managed_deployment_names(managed_deployments)
         try:
             kube_api = KubernetesAPI(self.namespace)
             dgds = kube_api.list_graph_deployments()
@@ -110,8 +105,9 @@ class KubernetesCapacityManager(CapacityManager):
                     continue
                 # In explicit mode, skip deployments not in the managed set.
                 if (
-                    managed_deployment_names is not None
-                    and name not in managed_deployment_names
+                    managed_deployments is not None
+                    and compute_dynamo_namespace(self.namespace, name)
+                    not in managed_deployments
                 ):
                     continue
                 participant_id = f"{self.namespace}/{name}"
