@@ -27,7 +27,8 @@ server. See the [sidecar overview](../README.md) for installation.
 | Attention DP (`--attn-dp-size N`) | Yes, one sidecar per node |
 | Replica DP (`--dp-size N`) | Aggregated and decode; SGLang's Rust server rejects it for prefill |
 | Image, video, and audio input | Yes, as URLs |
-| Native encoder disaggregation (E/PD, `--language-only`) | No; the sidecar refuses to start when every listener's native HTTP port is ready and `/server_info` reports `language_only: true`. It starts anyway if `/server_info` is unreadable or an HTTP port is absent (see [support notes](../SUPPORT_NOTES.md#sglang)) |
+| Standalone encoder selected by Dynamo (`--route-to-encoder`) | Aggregated language worker only, on an SGLang build with sgl-project/sglang#51754 (see [support notes](../SUPPORT_NOTES.md#sglang)) |
+| Native encoder disaggregation (E/PD, `--language-only` with `--encoder-urls`) | No; without `--route-to-encoder` the sidecar refuses to start when every listener's native HTTP port is ready and `/server_info` reports `language_only: true`. It starts anyway if `/server_info` is unreadable or an HTTP port is absent (see [support notes](../SUPPORT_NOTES.md#sglang)) |
 
 SGLang's Rust server runs one listener per DP rank: listener `k` on a node
 binds `--port + k` and `--grpc-port + k`, so keep the two ports at least the

@@ -15,7 +15,9 @@ use futures::FutureExt;
 use serde::Deserialize;
 
 use crate::GrpcEndpoint;
-use crate::engine::{BootstrapHostFallback, SglangEngine, SglangEngineOptions};
+use crate::engine::{
+    BootstrapHostFallback, SglangEncoderOptions, SglangEngine, SglangEngineOptions,
+};
 
 /// The engine type SGLang registers as.
 pub const ENGINE_TYPE: &str = "sglang";
@@ -31,6 +33,10 @@ pub struct SglangParameters {
     pub bootstrap_host: Option<String>,
     pub native_http_max_event_bytes: Option<NonZeroUsize>,
     pub structural_tag: Option<StructuralTagFlag>,
+    /// The model of an encode worker. Only the sidecar sets it: a frontend
+    /// hosts no encode worker.
+    #[serde(skip)]
+    pub encoder: SglangEncoderOptions,
 }
 
 impl SglangParameters {
@@ -46,6 +52,7 @@ impl SglangParameters {
             bootstrap_host_fallback: _,
             native_http_max_event_bytes,
             structural_tag,
+            encoder,
             worker: _,
         } = options;
         Self {
@@ -53,6 +60,7 @@ impl SglangParameters {
             bootstrap_host: bootstrap_host.clone(),
             native_http_max_event_bytes: Some(*native_http_max_event_bytes),
             structural_tag: structural_tag.clone(),
+            encoder: encoder.clone(),
         }
     }
 
@@ -63,6 +71,7 @@ impl SglangParameters {
             bootstrap_host,
             native_http_max_event_bytes,
             structural_tag,
+            encoder,
         } = self;
         options.transport = transport;
         options.bootstrap_host = bootstrap_host;
@@ -70,6 +79,7 @@ impl SglangParameters {
             options.native_http_max_event_bytes = bytes;
         }
         options.structural_tag = structural_tag;
+        options.encoder = encoder;
     }
 
     /// What [`SglangEngineOptions::validate`] refuses, checked when the registry resolves the
@@ -146,6 +156,12 @@ mod tests {
         options.bootstrap_host = Some("prefill.example".to_string());
         options.native_http_max_event_bytes = NonZeroUsize::new(4096).unwrap();
         options.structural_tag = Some(StructuralTagFlag(None));
+        options.encoder = SglangEncoderOptions {
+            model_path: Some("native-model".to_string()),
+            tokenizer_path: Some("native-tokenizer".to_string()),
+            served_model_name: Some("chat-model".to_string()),
+            advertise_endpoint: Some("encoder.example:30002".to_string()),
+        };
         options
     }
 
@@ -161,6 +177,7 @@ mod tests {
             expected.native_http_max_event_bytes
         );
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+        assert_eq!(rebuilt.encoder, expected.encoder);
     }
 
     #[test]
@@ -182,8 +199,17 @@ mod tests {
 
     #[test]
     fn registry_parameters_reject_an_unknown_key() {
-        let parameters = EngineParameters::from_json(r#"{"bootstrap_hst": "x"}"#).unwrap();
-        assert!(parameters.deserialize::<SglangParameters>().is_err());
+        // A misspelt key, and the encoder's, which only the sidecar sets.
+        for json in [
+            r#"{"bootstrap_hst": "x"}"#,
+            r#"{"encoder": {"model_path": "x"}}"#,
+        ] {
+            let parameters = EngineParameters::from_json(json).unwrap();
+            assert!(
+                parameters.deserialize::<SglangParameters>().is_err(),
+                "{json}"
+            );
+        }
         let parameters = EngineParameters::from_json(r#"{"bootstrap_host": "x"}"#).unwrap();
         assert_eq!(
             parameters

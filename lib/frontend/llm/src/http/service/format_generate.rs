@@ -406,6 +406,7 @@ async fn handler(
         lora_name: selection.lora_name.as_deref(),
         tower_connector_lora_enabled: selection.tower_connector_lora_enabled,
         supports_content_parts: selection.supports_content_parts,
+        requires_encoder_result: selection.requires_encoder_result,
         image_routing: image_routing
             .as_ref()
             .map(|routing| routing as &dyn ImageRouting),

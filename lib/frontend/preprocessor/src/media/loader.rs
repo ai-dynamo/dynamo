@@ -221,7 +221,7 @@ pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// URL policy and HTTP client construction for a [`MediaFetcher`] configuration.
-pub(crate) trait MediaFetcherPolicy {
+pub trait MediaFetcherPolicy {
     fn check_if_url_allowed(&self, url: &url::Url) -> Result<()>;
 
     /// Full policy check: runs `check_if_url_allowed` and, for hostname

@@ -8,6 +8,10 @@
 //! [`dynamo_sglang::SglangEngineOptions`], and builds the engine with the
 //! `sglang` plugin's factory, with those settings as its parameters, once the
 //! shared sidecar runner has started probes and connected the runtime.
+//!
+//! With `--disaggregation-mode encode` the sidecar instead fronts SGLang's
+//! native HTTP encoder (`--encoder-only`) as a Dynamo encode worker, and
+//! `--grpc-endpoint` names the encoder's HTTP listener.
 
 use clap::{CommandFactory, FromArgMatches};
 use dynamo_sglang::plugin::{self, SglangParameters};
