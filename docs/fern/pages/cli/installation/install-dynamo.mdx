@@ -159,11 +159,20 @@ On a single machine you can run either of two configurations:
 |---|---|---|
 | **Extra services** | None | etcd + NATS (via Docker Compose) |
 | **Discovery** | Local filesystem | etcd |
-| **Events** | ZMQ (in-process) | NATS |
+| **Events** | ZMQ | ZMQ (default), NATS (opt-in) |
 | **Scope** | Single machine only | Single **or** multi-node |
 | **Failure cleanup** | None | Lease-based auto-cleanup (default 10s TTL) — a crashed worker's endpoints are removed automatically and the frontend reroutes |
-| **KV events / routing / planner** | Not available | Available |
+| **KV events and KV-aware routing** | Available (ZMQ, no NATS or etcd) | Available |
 | **Matches production / Kubernetes** | No | Yes |
+
+For vLLM KV events in `file` mode:
+
+| Setting | Requirement |
+|---|---|
+| **Enable publishing** | Set `--kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'` and keep prefix caching enabled. Omitting the flag or using `--no-enable-prefix-caching` disables publishing. |
+| **Multiple workers** | Give each worker on the same host a unique port, such as `tcp://*:5558`. |
+| **Network access** | The wildcard endpoint accepts unauthenticated subscribers. Events include cached token IDs that can reveal prompt content. Restrict the port to trusted hosts with a firewall or network isolation. |
+| **NATS overrides** | NATS is required when either plane selects it: `--event-plane nats` / `DYN_EVENT_PLANE=nats`, or `--request-plane nats` / `DYN_REQUEST_PLANE=nats`. |
 
 The `file` mode is the lightest way to get a model answering with no prerequisites — ideal for a quick local smoke test. This guide uses **etcd + NATS** instead because it is the same discovery path Dynamo uses for multi-node and Kubernetes deployments, so what you learn here carries forward to production.
 
