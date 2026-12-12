@@ -12,12 +12,10 @@ from dynamo.common.snapshot.constants import (
     READY_FOR_SNAPSHOT_FILE,
     RESTORE_COMPLETE_FILE,
     SNAPSHOT_CONTROL_DIR_ENV,
+    SNAPSHOT_REFRESH_ENVIRONMENT_FILE,
 )
 from dynamo.common.snapshot.lifecycle import SnapshotConfig, elect_and_wake
-from dynamo.common.snapshot.restore_context import (
-    refresh_snapshot_restore_config,
-    write_snapshot_restore_context,
-)
+from dynamo.common.snapshot.restore_context import refresh_snapshot_restore_config
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
@@ -81,7 +79,12 @@ async def test_snapshot_lifecycle_applies_destination_offline_policy(
         monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     else:
         monkeypatch.setenv("HF_HUB_OFFLINE", destination_policy)
-    write_snapshot_restore_context()
+    refresh_environment = (
+        f"HF_HUB_OFFLINE={destination_policy}\0".encode()
+        if destination_policy is not None
+        else b""
+    )
+    (tmp_path / SNAPSHOT_REFRESH_ENVIRONMENT_FILE).write_bytes(refresh_environment)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     (tmp_path / RESTORE_COMPLETE_FILE).write_text("done", encoding="utf-8")
     controller = _PauseController()

@@ -361,8 +361,8 @@ func applyDynamoRestorePolicy(pod *corev1.Pod, mappings []podcontract.ContainerM
 			)
 		}
 		for _, env := range container.Env {
-			if env.Name == podcontract.RestoreStandbyModeEnv && (env.Value != "1" || env.ValueFrom != nil) {
-				return fmt.Errorf("restore destination container %q has conflicting %s", mapping.Destination, podcontract.RestoreStandbyModeEnv)
+			if env.Name == consts.RestoreStandbyEnv && (env.Value != "1" || env.ValueFrom != nil) {
+				return fmt.Errorf("restore destination container %q has conflicting %s", mapping.Destination, consts.RestoreStandbyEnv)
 			}
 		}
 	}
@@ -373,14 +373,14 @@ func applyDynamoRestorePolicy(pod *corev1.Pod, mappings []podcontract.ContainerM
 		container := containers[mapping.Destination]
 		found := false
 		for _, env := range container.Env {
-			if env.Name == podcontract.RestoreStandbyModeEnv {
+			if env.Name == consts.RestoreStandbyEnv {
 				found = true
 				break
 			}
 		}
 		if !found {
 			container.Env = append(container.Env, corev1.EnvVar{
-				Name:  podcontract.RestoreStandbyModeEnv,
+				Name:  consts.RestoreStandbyEnv,
 				Value: "1",
 			})
 		}
