@@ -50,10 +50,14 @@ mod conditional_bypass;
 mod handoff;
 mod provider;
 mod query;
+mod session_order;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
-pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
+pub use provider::{
+    DraftModelPools, PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo,
+};
 pub use query::PrefillReservation;
+pub use session_order::{DISAGG_SPEC_DECODE, SessionOrder, session_draft_model};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -277,6 +281,9 @@ pub struct PrefillRouter {
     /// Decode routing owns conditional-disagg planning and dispatch. This is
     /// installed after the frontend constructs its one decode `RoutingHost`.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
+    /// The session order of speculative decoding. Set only for a model whose decode workers
+    /// ask for it.
+    session_order: OnceLock<SessionOrder>,
     selection_policy: Option<SelectionPolicySource>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
     provider: Arc<dyn PrefillEndpointProvider>,
@@ -344,11 +351,21 @@ pub trait PrefillRouterLifecycle: Send + Sync {
         group_id: &str,
         endpoint: &EndpointId,
     ) -> Option<std::collections::HashSet<u64>>;
+
+    /// The prefill router behind this handle. The session order of speculative decoding uses
+    /// it to select a prefill worker of the draft model.
+    fn as_prefill_router(self: Arc<Self>) -> Option<Arc<PrefillRouter>> {
+        None
+    }
 }
 
 impl PrefillRouterLifecycle for PrefillRouter {
     fn set_target(&self, target: Option<WorkerSetTarget>) {
         self.set_target(target);
+    }
+
+    fn as_prefill_router(self: Arc<Self>) -> Option<Arc<PrefillRouter>> {
+        Some(self)
     }
 
     fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
@@ -485,6 +502,8 @@ impl
 
         let passthrough_phase = req.phase();
         if self.conditional_disagg_policy.is_enabled()
+            // The session order always needs the prefill leg and the draft session.
+            && self.session_order.get().is_none()
             && handoff != EncoderHandoff::MustConsume
             && !requires_prefill
             && !(req.encoder_result.is_some() && engine_ctx.is_stopped())
@@ -604,11 +623,29 @@ impl PrefillRouter {
                 .build()
                 .into());
         }
+        if self.session_order.get().is_some() && !self.is_query_only(request) {
+            return Err(DynamoError::builder()
+                .class(ErrorClass::Unavailable)
+                .message(format!(
+                    "The session order of model {} needs a prefill worker",
+                    self.model_name
+                ))
+                .build()
+                .into());
+        }
         Ok(())
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {
         self.conditional_disagg_policy.is_enabled()
+    }
+
+    /// Install the session order of speculative decoding. The frontend calls this one time,
+    /// when the card of the decode workers asks for the session order.
+    pub fn set_session_order(&self, session_order: SessionOrder) {
+        if self.session_order.set(session_order).is_err() {
+            tracing::warn!(model = %self.model_name, "PrefillRouter already has a session order");
+        }
     }
 
     pub fn set_decode_routing_host(&self, routing_host: Arc<RoutingHost>) -> Result<()> {
@@ -771,6 +808,10 @@ impl PrefillRouter {
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let (mut req, context) = request.into_parts();
         let engine_ctx = context.context();
+        let session_order = self.session_order.get();
+        if let Some(session_order) = session_order {
+            session_order.make_explicit(&mut req);
+        }
         let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
         let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
@@ -808,19 +849,38 @@ impl PrefillRouter {
                  Expected prefill_worker_id to be set via x-dynamo-prefill-instance-id header by external router (e.g., EPP)."
             );
         }
-        let RemotePrefill {
-            outcome,
-            topology_constraints,
-            completion,
-        } = async {
+        let mut session = match session_order {
+            Some(session_order) => Some(session_order.open(self, &req, &context).await?),
+            None => None,
+        };
+        let prefill = async {
             let dispatched = self
                 .dispatch_prefill(prefill_context, &binding, handoff, engine_ctx.clone())
                 .await?;
             self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await
-        }
-        .await
-        .inspect_err(log_prefill_failure)?;
+                .inspect_err(log_prefill_failure)
+        };
+        let (remote_prefill, descriptor) = match session.as_mut() {
+            // The session order runs the prefill leg and the adapter request at the same
+            // time. A failure of one leg stops the other leg.
+            Some(session) => {
+                let first_frame = async {
+                    session
+                        .first_frame()
+                        .await
+                        .inspect_err(|_| prefill_engine_ctx.stop_generating())
+                };
+                let (remote_prefill, descriptor) = tokio::try_join!(prefill, first_frame)?;
+                (remote_prefill, Some(descriptor))
+            }
+            None => (prefill.await?, None),
+        };
+        let RemotePrefill {
+            outcome,
+            topology_constraints,
+            completion,
+        } = remote_prefill;
 
         let outcome = match outcome {
             PrefillOutcome::Terminal { output } => {
@@ -854,8 +914,11 @@ impl PrefillRouter {
         let existing_override = decode_req.router_config_override.take();
         decode_req.router_config_override = Some(build_decode_router_override(
             existing_override,
-            self.conditional_disagg_policy.is_enabled(),
+            self.conditional_disagg_policy.is_enabled() || session.is_some(),
         ));
+        if let (Some(session), Some(descriptor)) = (&session, descriptor) {
+            session.prepare_decode(&mut decode_req, descriptor);
+        }
         let annotated = |name| decode_req.annotations.iter().any(|a| a == name);
         let output = match (
             annotated(PREFILL_OUTPUT_ANNOTATION),
@@ -866,7 +929,7 @@ impl PrefillRouter {
             (true, true) => PrefillNeed::BeforeFirst,
         };
         let decode = next.generate(context.map(|_| decode_req));
-        match completion {
+        let response = match completion {
             Some(completion) => {
                 completion
                     .forward_decode(
@@ -878,6 +941,10 @@ impl PrefillRouter {
                     .await
             }
             None => decode.await,
+        };
+        match session {
+            Some(session) => Ok(session.guard(response?)),
+            None => response,
         }
     }
 
@@ -1011,6 +1078,7 @@ pub(crate) use tests::epd::reject_stale_media_plan;
 #[cfg(test)]
 mod tests {
     pub(super) mod epd;
+    mod session_order;
 
     use super::*;
     use dynamo_kv_router::config::KvRouterConfig;
