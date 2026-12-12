@@ -3240,6 +3240,7 @@ def _decode_warmup_engine(events, image=False):
 
     return SimpleNamespace(
         async_generate=async_generate,
+        shutdown=Mock(),
         tokenizer_manager=SimpleNamespace(
             model_config=SimpleNamespace(is_image_understandable_model=image),
             freeze_gc=freeze_gc,
@@ -3354,16 +3355,18 @@ def warmup_startup(monkeypatch):
         engine.server_args = server_args
         config = SimpleNamespace(
             server_args=server_args,
-            dynamo_args=SimpleNamespace(
-                namespace="test",
-                component="worker",
-                endpoint="generate",
-                freeze_gc_after_init=False,
-                frontend_decoding=False,
-                use_sglang_tokenizer=False,
-                endpoint_types="chat",
-                custom_jinja_template=None,
-                response_plane="tcp",
+            dynamo_args=sglang_args.DynamoConfig.from_cli_args(
+                argparse.Namespace(
+                    namespace="test",
+                    component="worker",
+                    endpoint="generate",
+                    freeze_gc_after_init=False,
+                    frontend_decoding=False,
+                    use_sglang_tokenizer=False,
+                    endpoint_types="chat",
+                    custom_jinja_template=None,
+                    response_plane="tcp",
+                )
             ),
             serving_mode=DisaggregationMode.AGGREGATED
             if mode == "null"
