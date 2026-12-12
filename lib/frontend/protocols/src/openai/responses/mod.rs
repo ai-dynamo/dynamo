@@ -4187,6 +4187,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -4244,6 +4245,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: None,
@@ -4320,6 +4322,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: None,
@@ -4776,6 +4779,7 @@ mod tests {
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![ChatChoice {
+                    token_ids: None,
                     index: 0,
                     #[allow(deprecated)]
                     message: ChatCompletionResponseMessage {
