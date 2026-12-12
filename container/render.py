@@ -100,10 +100,11 @@ def parse_args():
     parser.add_argument(
         "--cuda-version",
         type=str,
-        default="13.0",
-        choices=["13.0", "13.4"],
+        default=None,
+        choices=["13.0", "13.2", "13.4"],
         help=(
-            "CUDA version to use. [13.0 for vllm and sglang, 13.4 for trtllm].\n"
+            "CUDA version to use. Defaults to the framework's version:\n"
+            "13.2 for vllm, 13.4 for trtllm, 13.0 for sglang and dynamo.\n"
             "Not required for non-cuda devices.\n"
             "Not supported by Triton - CUDA version is predefined by its release image."
         ),
@@ -116,7 +117,7 @@ def parse_args():
         choices=["", "enterprise"],
         help=(
             "Optional runtime variant from context.yaml's <framework>.variants.\n"
-            "  enterprise  vllm cuda runtime on the NIM vLLM enterprise base"
+            "  enterprise  vllm or sglang cuda runtime on the NIM enterprise base"
         ),
     )
     parser.add_argument(
@@ -144,7 +145,7 @@ def validate_args(args):
                 "wheel_builder",
                 "base",
             ],
-            "cuda_version": ["13.0"],
+            "cuda_version": ["13.2"],
         },
         "trtllm": {
             "device": ["cuda"],
@@ -176,7 +177,7 @@ def validate_args(args):
             "target": [
                 "runtime",
             ],
-            "cuda_version": ["13.4"],
+            "cuda_version": ["13.5"],
         },
         "dynamo": {
             "device": ["cuda"],
@@ -205,15 +206,17 @@ def validate_args(args):
                 "fixed by the Triton release image."
             )
         args.cuda_version = valid_inputs["triton"]["cuda_version"][0]
+    elif args.cuda_version is None:
+        args.cuda_version = valid_inputs[args.framework]["cuda_version"][0]
 
     if args.variant == "enterprise" and not (
-        args.framework == "vllm"
+        args.framework in ("vllm", "sglang")
         and args.device == "cuda"
         and args.target == "runtime"
         and not args.make_efa
     ):
         raise ValueError(
-            "--variant enterprise requires --framework vllm --device cuda "
+            "--variant enterprise requires --framework vllm or sglang --device cuda "
             "--target runtime without --make-efa"
         )
 

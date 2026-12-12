@@ -28,7 +28,7 @@ pub use kube::{KubeDiscoveryClient, hash_container_name, hash_pod_name};
 
 pub mod utils;
 use crate::{
-    component::{DeviceType, Instance, TransportType},
+    component::{DeviceType, TransportType},
     pipeline::network::RequestPlanePayloadCodec,
 };
 pub use utils::watch_and_extract_field;
@@ -570,7 +570,7 @@ pub enum DiscoverySpec {
         component: String,
         endpoint: String,
         /// ModelDeploymentCard serialized as JSON
-        /// This allows lib/runtime to remain independent of lib/llm types
+        /// This allows lib/runtime to remain independent of lib/frontend/llm types
         /// DiscoverySpec.from_model() and DiscoveryInstance.deserialize_model() are ergonomic helpers to create and deserialize the model card.
         card_json: serde_json::Value,
         /// Optional suffix appended after instance_id in the key path (e.g., for LoRA adapters)
@@ -720,7 +720,7 @@ pub enum DiscoveryInstance {
         endpoint: String,
         instance_id: u64,
         /// ModelDeploymentCard serialized as JSON
-        /// This allows lib/runtime to remain independent of lib/llm types
+        /// This allows lib/runtime to remain independent of lib/frontend/llm types
         card_json: serde_json::Value,
         /// Optional suffix appended after instance_id in the key path (e.g., for LoRA adapters)
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1706,6 +1706,13 @@ pub trait Discovery: Send + Sync {
         cancel_token: Option<CancellationToken>,
     ) -> Result<DiscoveryStream>;
 
+    /// Also discover the model cards of workers that registered but are not ready yet. Their
+    /// endpoints, event channels and event sources stay hidden until they are ready. One-way
+    /// and process-wide: it applies to every list and watch, including those already open.
+    /// Backends that publish a card as soon as it is registered have nothing to do. Kubernetes
+    /// discovery applies it only in Pod mode.
+    fn include_starting_model_cards(&self) {}
+
     /// Clean up resources held by this discovery backend.
     /// For KV store backends, this deletes owned registrations immediately rather than
     /// waiting for TTL expiry. Default is a no-op for backends that don't need cleanup.
@@ -1839,6 +1846,7 @@ pub(crate) mod startup_contract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::Instance;
 
     #[test]
     fn endpoint_channel_id_path_round_trips_reserved_segments() {

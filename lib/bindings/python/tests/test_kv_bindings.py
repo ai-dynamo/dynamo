@@ -352,10 +352,15 @@ async def test_worker_publisher_updates_reservation_load(monkeypatch, unused_tcp
             {"model_name": "model", "token_ids": [5, 6, 7, 8], "selection_id": "target"}
         )
         assert load() == (1, 1, 4)
+        active = service.loads(model_name="model")[0]
+        assert active["expired_requests"] == 0
+        assert isinstance(active["loads"][0]["oldest_request_age_secs"], int)
         await asyncio.to_thread(publisher.mark_prefill_completed, "target")
         await wait_load((1, 1, 0))
         await asyncio.to_thread(publisher.free, "target")
         await wait_load((0, 0, 0))
+        idle = service.loads(model_name="model")[0]
+        assert "oldest_request_age_secs" not in idle["loads"][0]
     finally:
         await asyncio.to_thread(publisher.close)
         await service.shutdown_async()
@@ -513,7 +518,12 @@ async def test_selection_service_malformed_payload_raises_value_error(
         with pytest.raises(ValueError, match="boolean"):
             await service.select({"token_ids": [1, 2, 3, 4], "is_eagle": "false"})
 
-        for field in ("is_eagle", "engine_owned_mm_identity", "idempotent_stores"):
+        for field in (
+            "is_eagle",
+            "engine_owned_mm_identity",
+            "mm_request_cache_scope",
+            "idempotent_stores",
+        ):
             with pytest.raises(ValueError, match="boolean"):
                 await service.upsert_worker({"worker_id": 1, field: "false"})
             with pytest.raises(ValueError, match="boolean"):

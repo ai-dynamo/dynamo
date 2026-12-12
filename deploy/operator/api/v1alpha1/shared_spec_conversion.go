@@ -148,6 +148,7 @@ func ConvertFromDynamoComponentDeploymentSharedSpec(src *DynamoComponentDeployme
 	// ComponentType: v1beta1 promotes the legacy v1alpha1 worker subcomponent
 	// values to first-class component types.
 	dst.ComponentType = sharedComponentTypeToHub(src)
+	dst.Retune = src.Retune
 
 	// v1alpha1 ServiceName <-> v1beta1 ComponentName: the same logical
 	// identifier, renamed at v1beta1 to align with the
@@ -541,6 +542,7 @@ func ConvertToDynamoComponentDeploymentSharedSpec(src *v1beta1.DynamoComponentDe
 	}
 
 	dst.ComponentType, dst.SubComponentType = sharedComponentTypeFromHub(src.ComponentType)
+	dst.Retune = src.Retune
 	dst.GlobalDynamoNamespace = src.GlobalDynamoNamespace
 	dst.Replicas = src.Replicas
 	dst.MinAvailable = src.MinAvailable
@@ -620,10 +622,12 @@ func saveSharedHubOnlySpec(src *v1beta1.DynamoComponentDeploymentSharedSpec, con
 	}
 	if experimentalNeedsWholeHubPreservation(src.Experimental) {
 		save.Experimental = src.Experimental.DeepCopy()
-	} else if src.Experimental != nil && src.Experimental.Grove != nil {
-		// The grove block has no v1alpha1 representation; preserve it sparsely
-		// when the rest of the experimental block converts to alpha fields.
-		save.Experimental = &v1beta1.ExperimentalSpec{Grove: src.Experimental.Grove.DeepCopy()}
+	} else if src.Experimental != nil && (src.Experimental.Grove != nil || src.Experimental.Power != nil) {
+		// Preserve hub-only fields when the rest of experimental converts to alpha fields.
+		save.Experimental = &v1beta1.ExperimentalSpec{
+			Grove: src.Experimental.Grove.DeepCopy(),
+			Power: src.Experimental.Power.DeepCopy(),
+		}
 	}
 	return nil
 }
@@ -1718,11 +1722,10 @@ func restoreSharedHubOnlyFields(dst, preserved *v1beta1.DynamoComponentDeploymen
 	restoreSharedHubOnlyFrontendSidecar(dst, preserved)
 	if dst.Experimental == nil && experimentalNeedsWholeHubPreservation(preserved.Experimental) {
 		dst.Experimental = preserved.Experimental.DeepCopy()
-	} else if dst.Experimental != nil && preserved.Experimental != nil &&
-		dst.Experimental.Grove == nil && preserved.Experimental.Grove != nil {
-		// The experimental block was rebuilt from alpha fields (GMS, failover,
-		// checkpoint); merge back the sparsely preserved hub-only grove block.
+	} else if dst.Experimental != nil && preserved.Experimental != nil {
+		// Merge hub-only fields into the experimental block rebuilt from alpha fields.
 		dst.Experimental.Grove = preserved.Experimental.Grove.DeepCopy()
+		dst.Experimental.Power = preserved.Experimental.Power.DeepCopy()
 	}
 	return nil
 }

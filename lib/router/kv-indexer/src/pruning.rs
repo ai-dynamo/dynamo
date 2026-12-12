@@ -277,6 +277,11 @@ impl Drop for WorkerPruneManagerInner {
 }
 
 impl WorkerPruneManager {
+    /// How long an entry lives before it is pruned.
+    pub fn ttl(&self) -> Duration {
+        self.inner.config.ttl
+    }
+
     pub fn new(config: PruneConfig) -> Self {
         let (ready_tx, _) = watch::channel(0);
         let (schedule_tx, schedule_rx) = watch::channel(0);
@@ -768,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_expiry_heap_rebuilds_under_churn() {
+    fn repeated_inserts_for_one_rank_keep_one_heap_entry() {
         let manager = WorkerPruneManager::new(PruneConfig {
             ttl: Duration::from_secs(60),
         });

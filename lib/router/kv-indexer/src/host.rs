@@ -21,7 +21,8 @@ pub use crate::kv_indexer::{KvIndexer, apply_prune_removes, apply_routing_decisi
 pub use crate::local::LocalKvIndexer;
 pub use crate::lower_tier::LowerTierMatchDetails;
 pub use crate::lower_tier_indexers::{
-    LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails, query_lower_tiers_with_options,
+    LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails, max_reusable_blocks,
+    query_lower_tiers_with_options,
 };
 #[cfg(feature = "export")]
 pub use crate::metrics::{
@@ -56,7 +57,8 @@ pub use crate::types::{
     KvRouterError, MatchDetails, RoutingDecisionHashes, WireTieredMatchDetails,
 };
 
-// What the frontend host (lib/llm) names beyond the lists above.
+// What the frontend host (lib/frontend/llm, lib/router/state-sync), worker-side publisher
+// (lib/backends/common), and KV state agent (lib/router/kv-state-agent) name beyond the lists above.
 pub use crate::api::{
     IndexerQueryRequest, IndexerQueryResponse, IndexerRecordRoutingDecisionRequest,
     IndexerRecordRoutingDecisionResponse, KV_INDEXER_QUERY_ENDPOINT,

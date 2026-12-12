@@ -606,6 +606,11 @@ class DiagnosticsRecorder:
             "scaling_in_progress": "orange",
             "worker_count_mismatch": "red",
             "insufficient_data": "pink",
+            "scale_cooldown": "teal",
+            "scale_down_pending_consecutive": "olive",
+            "scale_down_refused_inflight_growing": "brown",
+            "scale_down_spacing": "tan",
+            "throughput_scale_down": "navy",
         }
         _TP_COLORS = {
             "scale": "green",
@@ -615,6 +620,7 @@ class DiagnosticsRecorder:
             "predict_failed": "red",
             "model_not_ready": "orange",
             "partner_not_ready": "pink",
+            "capacity_misses_sla": "brown",
         }
 
         # Detect disagg mode: if any per-component reason is populated,

@@ -12,10 +12,14 @@ model:
 status: experimental  # Day-0
 artifacts:
   recipe_specific_images:
+  - nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0-kimi-k3-post.1
   - nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.1-kimi-k3-post.1
   - nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.0-kimi-k3-dev.1
   - nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.5.0-kimi-k3-dev.1
   recipe_specific_image_periods:
+  - image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0-kimi-k3-post.1
+    source_revision: d7c536fa7dbd9f3a38bbaa22ec42f79e81483469
+    source_kind: deploy-asset
   - image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.1-kimi-k3-post.1
     source_revision: 22031aba1fb33524370a26150e9fd7a7751d9fef
     source_kind: github-release
