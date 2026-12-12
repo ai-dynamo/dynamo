@@ -79,7 +79,7 @@ kubectl port-forward -n <namespace> svc/sglang-sidecar-agg-frontend 8000:8000
 
 Multinode deployments use complete `leader` and `worker` role PodTemplates. See
 [`multinode_tp.yaml`](deploy/multinode_tp.yaml), [`multinode_dp.yaml`](deploy/multinode_dp.yaml),
-and the [SGLang sidecar guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes).
+and the [SGLang sidecar guide](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/sg-lang/sidecar#deploy-on-kubernetes).
 
 ### Kubernetes manifest notes
 

@@ -117,7 +117,7 @@ For KV routing, use `deploy/agg_kv_router.yaml` or `deploy/disagg_kv_router.yaml
 
 Multinode deployments use complete `leader` and `worker` role PodTemplates. See
 [`multinode_tp.yaml`](deploy/multinode_tp.yaml), [`multinode_dp.yaml`](deploy/multinode_dp.yaml),
-and the [TensorRT-LLM sidecar guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
+and the [TensorRT-LLM sidecar guide](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/tensor-rt-llm/sidecar#deploy-on-kubernetes).
 
 ## Topologies
 
