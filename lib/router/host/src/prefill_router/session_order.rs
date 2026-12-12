@@ -18,7 +18,7 @@
 //!    that has the pairing tag of the adapter.
 //! 6. Stop the adapter request when the decode stream ends.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use dynamo_runtime::{
     error::{DynamoError, ErrorClass},
     pipeline::{
         AsyncEngineContextProvider, Context, ManyOut, PushRouter, PushRouterOptions,
-        ResponseStream, RouterMode, SingleIn,
+        ResponseStream, RouterMode,
     },
     protocols::{EndpointId, annotated::Annotated, maybe_error::MaybeError},
 };
@@ -54,6 +54,20 @@ const VERSION: u64 = 1;
 const DRAFT_MODEL: &str = "draft_model";
 /// Time limit for the first frame of the adapter.
 const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(30);
+/// Time between two tries when the adapter has no free session.
+const FULL_RETRY: Duration = Duration::from_millis(10);
+/// Text of the adapter error for a draft decoder that has no free session.
+const FULL_TEXT: &str = "no free session";
+
+/// Return true when the adapter refused the request because the draft decoder is full. The
+/// adapter opens no session for such a request.
+fn is_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<DynamoError>()
+            .is_some_and(|error| error.class() == ErrorClass::CapacityExhausted)
+    }) || format!("{error:#}").contains(FULL_TEXT)
+}
 
 type LlmStream = ManyOut<Annotated<LLMEngineOutput>>;
 
@@ -251,11 +265,6 @@ impl SessionOrder {
         }
         let mut adapter_request = request.clone();
         set_block(&mut adapter_request, block);
-        let adapter_request = Context::with_id_and_metadata(
-            adapter_request,
-            source.id().to_string(),
-            source.metadata().clone(),
-        );
         tracing::debug!(
             request_id = source.id(),
             adapter_id,
@@ -268,8 +277,10 @@ impl SessionOrder {
             pairing,
             adapters,
             decoders: self.decoders.clone(),
-            context: adapter_request.context(),
-            request: Some(adapter_request),
+            context: None,
+            request: adapter_request,
+            request_id: source.id().to_string(),
+            metadata: source.metadata().clone(),
             stream: None,
             held: Some((permit, reservation)),
         })
@@ -328,8 +339,11 @@ pub(super) struct Session {
     adapters: Arc<Adapters>,
     decoders: RuntimeConfigWatch,
     /// Context of the adapter request. A stop of this context ends the draft session.
-    context: Arc<dyn AsyncEngineContext>,
-    request: Option<SingleIn<PreprocessedRequest>>,
+    context: Option<Arc<dyn AsyncEngineContext>>,
+    /// The adapter request, with the ID and the metadata of the client request.
+    request: PreprocessedRequest,
+    request_id: String,
+    metadata: BTreeMap<String, String>,
     stream: Option<LlmStream>,
     /// The session count of the adapter and the booking of the draft prefill server.
     held: Option<(OwnedSemaphorePermit, Option<PrefillReservation>)>,
@@ -340,22 +354,30 @@ impl Session {
     /// frame does not go to the client.
     pub(super) async fn first_frame(&mut self) -> Result<Value> {
         let adapter_id = self.adapter_id;
-        let request = self
-            .request
-            .take()
-            .expect("the adapter request starts one time");
         let frame = tokio::time::timeout(FIRST_FRAME_LIMIT, async {
-            let stream = self
-                .adapters
-                .router
-                .direct(request, adapter_id)
-                .await
-                .map_err(|error| {
-                    draft_error(format!(
-                        "the request to adapter {adapter_id} failed: {error:#}"
-                    ))
-                })?;
-            Ok::<_, DynamoError>(self.stream.insert(stream).next().await)
+            loop {
+                let request = Context::with_id_and_metadata(
+                    self.request.clone(),
+                    self.request_id.clone(),
+                    self.metadata.clone(),
+                );
+                self.context = Some(request.context());
+                match self.adapters.router.direct(request, adapter_id).await {
+                    Ok(stream) => {
+                        return Ok::<_, DynamoError>(self.stream.insert(stream).next().await);
+                    }
+                    // The session count becomes free when the adapter request stops. The
+                    // draft decoder releases the session a short time after that. A new
+                    // session in this interval gets a refusal. Try again: the release
+                    // completes in some milliseconds.
+                    Err(error) if is_full(&error) => tokio::time::sleep(FULL_RETRY).await,
+                    Err(error) => {
+                        return Err(draft_error(format!(
+                            "the request to adapter {adapter_id} failed: {error:#}"
+                        )));
+                    }
+                }
+            }
         })
         .await
         .map_err(|_| {
@@ -453,7 +475,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.context.stop_generating();
+        if let Some(context) = &self.context {
+            context.stop_generating();
+        }
         let held = self.held.take();
         // The adapter request is open until the adapter closes its stream. Hold the session
         // count and the booking until then.
