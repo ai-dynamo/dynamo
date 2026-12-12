@@ -219,6 +219,8 @@ The object uses the upstream AISimulate field names, including `snake_case`. The
 it as an RFC 7386 JSON Merge Patch over the typed lowering. Override values win; JSON `null` deletes
 a lowered field.
 
+With client-side `kubectl apply`, use `{"$null": true}` to delete a field because that client removes native nulls. `kubectl create` and server-side apply preserve native nulls; see the [DGDR API reference](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx).
+
 The effective input is assembled in this order:
 
 ```text
@@ -241,6 +243,8 @@ at execution time. The operator validates DGD overrides independently of AISimul
 that matches the operator release.
 
 ## Customize the Candidate DGD
+
+Reusing a recipe requires mapping its modeled settings to search inputs and its deployment customizations to `spec.overrides.dgd`; DGDR does not import the recipe as an evaluated baseline.
 
 Add one partial `nvidia.com/v1beta1` DGD under `spec.overrides.dgd` to customize every selected
 Candidate independently. For example, add a scheduling constraint to the generated Frontend:
@@ -273,11 +277,17 @@ Overrides](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#v1
 
 ## Monitor the Run
 
-Resolve the active Run from the Request:
+Resolve the active Run, or the newest retained terminal Run after execution finishes. Use the native v1beta2 representation and wait until the controller has observed the current Request generation:
 
 ```bash
-RUN=$(kubectl get dgdr qwen-search -n inference \
-  -o jsonpath='{.status.activeRunRef.name}')
+RUN=$(kubectl get dynamographdeploymentrequests.v1beta2.nvidia.com qwen-search -n inference -o json \
+  | jq -er '
+      if .status.observedGeneration != .metadata.generation then
+        error("Request generation not yet observed; retry after acceptance")
+      else
+        .status.activeRunRef.name // .status.recentRunRefs[0].name
+        // error("No Run reference yet; retry after acceptance")
+      end')
 
 kubectl get dgdrrun "$RUN" -n inference -o yaml
 ```
@@ -410,7 +420,14 @@ Wait for the owning Run to become terminal, then inspect its outcome and select 
 
 ```bash
 kubectl wait --for=condition=Completed "dgdrrun/$RUN" -n inference --timeout=30m
-kubectl get dgdrrun "$RUN" -n inference
+kubectl get dgdrrun "$RUN" -n inference -o json \
+  | jq -e 'if .status.phase == "Succeeded" then .status.phase
+           else error("Run did not succeed: " + (.status.phase // "Unknown")) end'
+```
+
+Continue only when this check succeeds. A successful Run can contain invalid Candidates; choose a `Valid=True` result from `status.candidateRefs`:
+
+```bash
 CANDIDATE=$(kubectl get dgdrrun "$RUN" -n inference \
   -o jsonpath='{.status.candidateRefs[0].name}')
 kubectl get dgdc "$CANDIDATE" -n inference -o yaml
@@ -433,8 +450,7 @@ kubectl get dgdc "$CANDIDATE" -n inference -o json \
     ' > qwen-production.yaml
 ```
 
-Review the generated manifest, select any labels and annotations intended for the new DGD, and
-create it:
+Review the manifest's images, Secret and PVC references, GPU placement, and networking against the target cluster. Select any labels and annotations intended for the independent DGD, then create it:
 
 ```bash
 kubectl create -f qwen-production.yaml
