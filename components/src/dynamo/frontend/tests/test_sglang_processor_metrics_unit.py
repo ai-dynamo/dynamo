@@ -293,6 +293,35 @@ def test_step_carries_tokens_and_the_engine_usage_report(module_stubs):
     assert "llm_metrics" not in step
 
 
+def test_preproc_forwards_inline_audio_with_other_media(module_stubs):
+    module = _load_processor_module(module_stubs)
+    request = {
+        "model": "test-model",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "compare"},
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                    {"type": "image_url", "image_url": {"url": "http://x/b.png"}},
+                    {"type": "video_url", "video_url": {"url": "http://x/c.mp4"}},
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "AA==", "format": "wav"},
+                    },
+                ],
+            }
+        ],
+    }
+
+    preproc = module._build_dynamo_preproc(request, list(range(10)), "test-model", None)
+    assert preproc["multi_modal_data"] == {
+        "image_url": [{"Url": "http://x/a.png"}, {"Url": "http://x/b.png"}],
+        "video_url": [{"Url": "http://x/c.mp4"}],
+        "audio_url": [{"Url": "data:audio/wav;base64,AA=="}],
+    }
+
+
 @pytest.mark.parametrize("stream_interval", [1, 2])
 def test_engine_usage_reports_survive_flushes(module_stubs, stream_interval):
     module = _load_processor_module(module_stubs)
