@@ -3227,6 +3227,14 @@ class TestRoutedEnginePath:
                 id="one-stop-metadata-other-choice",
             ),
             pytest.param(("hello STOP tail",), "empty", id="tokens-after-stop-empty"),
+            *[
+                pytest.param(
+                    ("hello STOP", "world"),
+                    f"{backend_end}-routing",
+                    id=f"one-stop-{backend_end}-routing",
+                )
+                for backend_end in ("metadata", "empty", "metadata-other-choice")
+            ],
         ],
     )
     async def test_local_stop_preserves_late_backend_outcome(
@@ -3240,6 +3248,17 @@ class TestRoutedEnginePath:
             "prompt_logprobs": 0,
             "nvext": {"extra_fields": ["prompt_logprobs"]},
         }
+        with_routing = backend_end.endswith("-routing")
+        backend_end = backend_end.removesuffix("-routing")
+        if with_routing:
+            # Emit the local stop immediately while the sibling keeps generating.
+            request.pop("prompt_logprobs")
+            request["stream"] = True
+            request["nvext"] = {"extra_fields": ["worker_id"]}
+            request["stream_options"] = {
+                "include_usage": True,
+                "continuous_usage_stats": True,
+            }
         sampling_params = SamplingParams(
             n=len(texts),
             max_tokens=16,
@@ -3321,6 +3340,9 @@ class TestRoutedEnginePath:
             frames.append(terminal)
         if len(texts) == 2 and backend_end != "metadata-other-choice":
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
+        if with_routing:
+            for frame in frames:
+                frame["routing_data"] = {"choice": {"index": frame.get("index", 0)}}
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
         # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
@@ -3337,14 +3359,20 @@ class TestRoutedEnginePath:
             "external", request, _base_preproc(), vllm_preproc, posts
         )
 
-        # The stopped choice's last step waits for the worker's prompt logprobs;
-        # its tokens are reported at once.
+        # When prompt logprobs are requested, the stopped choice's last step
+        # waits for the worker's report; its tokens are reported at once.
         first = await anext(response_stream)
-        assert first == {
-            "_dynamo_parsed": True,
-            "index": 0,
-            "token_ids": frames[0]["token_ids"],
-        }
+        if with_routing:
+            assert first["finish_reason"] == "stop"
+            assert first["index"] == 0
+            assert first["token_ids"] == frames[0]["token_ids"]
+            assert first["routing_data"] == frames[0]["routing_data"]
+        else:
+            assert first == {
+                "_dynamo_parsed": True,
+                "index": 0,
+                "token_ids": frames[0]["token_ids"],
+            }
         assert engine.yielded == 1
         assert len(processor.output_processor.request_states) == len(texts) - 1
         if backend_end == "close":
@@ -3396,6 +3424,12 @@ class TestRoutedEnginePath:
         )
         # Tokens after a local stop are not reported.
         assert _reported_tokens(steps) == output_tokens
+        if with_routing:
+            # After the local finish, only genuine backend reports may emit a step.
+            late_steps = [step for step in steps[1:] if step["index"] == 0]
+            assert len(late_steps) == (1 if backend_end == "metadata" else 0)
+            if late_steps:
+                assert late_steps[0]["routing_data"] == terminal["routing_data"]
 
     @pytest.mark.asyncio
     async def test_prompt_logprobs_survive_buffered_output(self, vllm_processor_module):
@@ -3843,6 +3877,97 @@ class TestRoutedEnginePath:
                 "logprobs": None,
                 "token_ids": [101],
             }
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("visible_output", [True, False])
+    async def test_routed_choice_metrics_survive_visible_and_buffered_output(
+        self, vllm_processor_module, visible_output
+    ):
+        module = vllm_processor_module
+        choices = [
+            {
+                "index": index,
+                "worker_id": {
+                    "prefill_worker_id": 10 + index,
+                    "prefill_dp_rank": index,
+                    "decode_worker_id": 20 + index,
+                    "decode_dp_rank": index,
+                },
+                "prefill_worker_type": "prefill",
+                "decode_worker_type": "decode",
+            }
+            for index in range(2)
+        ]
+        frames = [
+            {
+                "index": 1,
+                "token_ids": [101],
+                "routing_data": {"choice": choices[1]},
+            },
+            {
+                "index": 0,
+                "token_ids": [102, 103],
+                "routing_data": {"choice": choices[0]},
+            },
+            {
+                "index": 1,
+                "token_ids": [],
+                "finish_reason": "length",
+                "routing_data": {"choice": choices[1]},
+            },
+        ]
+        processor = _make_processor(module, _FakeRoutedEngine(frames))
+
+        class BufferedPostProcessor(_FakePostProcessor):
+            def process_output(self, output):
+                return None
+
+        post = _FakePostProcessor() if visible_output else BufferedPostProcessor()
+        preproc = _base_preproc()
+        vllm_preproc = module.EngineCoreRequest(
+            request_id="choice-metrics",
+            external_req_id="choice-metrics",
+            prompt_token_ids=preproc["token_ids"],
+            mm_features=None,
+            sampling_params=SamplingParams(n=2),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        steps = [
+            item
+            async for item in processor._generate_and_stream(
+                "choice-metrics",
+                {"model": MODEL},
+                preproc,
+                vllm_preproc,
+                {0: post, 1: post},
+            )
+        ]
+        assert all(step["_dynamo_parsed"] for step in steps)
+        if visible_output:
+            # The fake output processor emits choice zero even for choice one's
+            # engine frame; accounting must retain its original attribution.
+            visible_steps = [step for step in steps if "delta" in step]
+            assert [step["index"] for step in visible_steps] == [0, 0, 0]
+            assert len(steps) == 5
+        else:
+            assert all("delta" not in step for step in steps)
+            assert len(steps) == 3
+        accounting_steps = [step for step in steps if "routing_data" in step]
+        assert [step["index"] for step in accounting_steps] == [1, 0, 1]
+        assert [step["routing_data"]["choice"] for step in accounting_steps] == [
+            choices[1],
+            choices[0],
+            choices[1],
+        ]
+        assert [step["token_ids"] for step in accounting_steps] == [
+            [101],
+            [102, 103],
+            [],
         ]
 
     @pytest.mark.asyncio

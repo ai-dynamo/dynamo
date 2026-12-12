@@ -1400,9 +1400,11 @@ class VllmProcessor:
                     break
 
                 prompt_logprobs.update(engine_response)
+                # Parsers may emit another choice or buffer all visible output.
+                # Attribute these tokens to the routed engine frame itself.
                 engine_report = {
                     key: engine_response[key]
-                    for key in ("completion_usage", "engine_data")
+                    for key in ("completion_usage", "engine_data", "routing_data")
                     if engine_response.get(key) is not None
                 }
 
@@ -1450,7 +1452,11 @@ class VllmProcessor:
                     if locally_finished and not pending_terminals:
                         break
                     # The choice ended here, but the worker's late usage still counts.
-                    if engine_report:
+                    # Routing metadata alone must not emit another step after its finish.
+                    if (
+                        "completion_usage" in engine_report
+                        or "engine_data" in engine_report
+                    ):
                         yield {
                             "_dynamo_parsed": True,
                             "index": output_idx,
