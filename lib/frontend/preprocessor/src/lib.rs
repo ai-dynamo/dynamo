@@ -7,6 +7,7 @@
 //! parsers and the detokenizer (`backend`).
 
 pub mod backend;
+pub mod chat_processor_output;
 mod edit;
 pub mod media;
 pub(crate) mod mistral_grammar;
@@ -19,11 +20,13 @@ pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
-pub mod speculative_prefill;
+pub mod responses_truncation;
+#[cfg(all(test, feature = "mm-routing"))]
+mod sglang_mm_prefix_tests;
+mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
 pub mod tool_choice;
-pub mod tools;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]
@@ -40,7 +43,7 @@ use dynamo_protocols::types::{
 };
 use dynamo_renderer::{OAIPromptFormatter, PromptRenderError, RenderedPrompt};
 use dynamo_runtime::config::{
-    env_is_falsey, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
+    env_is_falsey, env_is_truthy, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
 };
 use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
 use dynamo_runtime::telemetry::{LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTrace};
@@ -48,7 +51,7 @@ use either::Either;
 use futures::Stream;
 use futures::stream::{self, StreamExt};
 use std::borrow::Cow;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::metrics::frontend_perf::{
@@ -174,6 +177,60 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .message(message.into())
         .build()
         .into()
+}
+
+/// fancy-regex's backtracking limits, as its `Display` text (a returned error)
+/// and its `Debug` text (tiktoken-rs unwraps the error, so it reaches us in a
+/// panic message). Inputs such as a very long run of one character hit them.
+const SPLIT_REGEX_LIMIT_MARKERS: [&str; 4] = [
+    "Max stack size exceeded for backtracking",
+    "Max limit for backtracking count exceeded",
+    "RuntimeError(StackOverflow)",
+    "RuntimeError(BacktrackLimitExceeded)",
+];
+
+const UNTOKENIZABLE_PROMPT_MESSAGE: &str = "prompt could not be tokenized: it may contain an \
+     extremely long run of repeated characters or whitespace";
+
+/// Run a tokenizer call on request input of `input_len` bytes. A failure of the
+/// tokenizer's split regex depends on the input, so it is returned as an
+/// invalid-argument error. Other errors are returned and other panics resume.
+fn encode_request_input<T>(
+    input_len: usize,
+    encode: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let is_split_regex_limit = |text: &str| {
+        SPLIT_REGEX_LIMIT_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+    };
+    let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)) {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => {
+            let failure = format!("{error:#}");
+            if !is_split_regex_limit(&failure) {
+                return Err(error);
+            }
+            failure
+        }
+        Err(panic) => {
+            let failure = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied());
+            match failure {
+                Some(failure) if is_split_regex_limit(failure) => failure.to_owned(),
+                _ => std::panic::resume_unwind(panic),
+            }
+        }
+    };
+    tracing::warn!(input_len, %failure, "Tokenizer failed on request input");
+    Err(DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .public_message(UNTOKENIZABLE_PROMPT_MESSAGE)
+        .build()
+        .into())
 }
 
 // Preserves terminal versus recoverable failures when moka shares a
@@ -645,8 +702,8 @@ mod embedding_base64_transport_tests {
     }
 }
 
-pub const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
-pub const ANNOTATION_TOKEN_IDS: &str = "token_ids";
+const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
+const ANNOTATION_TOKEN_IDS: &str = "token_ids";
 pub const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mode";
 
 /// Drain a standalone router's forwarded `routing_data` onto this request's tracker so the
@@ -870,7 +927,10 @@ impl ReasoningUsageEstimator {
 fn record_reply_end(
     tracker: &RequestTracker,
     response: &Annotated<NvCreateChatCompletionStreamResponse>,
+    is_single_choice: bool,
 ) {
+    use dynamo_protocols::types::FinishReason;
+
     let finished = response
         .data
         .iter()
@@ -878,10 +938,18 @@ fn record_reply_end(
         .filter_map(|choice| choice.finish_reason);
     for finish_reason in finished {
         if let Some(progress) = tracker.classifier_progress() {
-            progress.record_reply_end(
-                finish_reason == dynamo_protocols::types::FinishReason::ToolCalls,
-            );
+            if is_single_choice && finish_reason == FinishReason::Stop {
+                progress.record_single_choice_stop();
+            } else {
+                progress.record_reply_end(finish_reason == FinishReason::ToolCalls);
+            }
         }
+    }
+    // A terminal stream error can follow a stop without carrying a choice.
+    if response.is_error()
+        && let Some(progress) = tracker.classifier_progress()
+    {
+        progress.invalidate_single_choice_stop();
     }
 }
 
@@ -1209,16 +1277,14 @@ fn runtime_has_vllm_generate_capability(
         .unwrap_or(false)
 }
 
+/// vLLM applies EXIF orientation when it loads an image URL, so count image
+/// tokens from the shown size for every model family.
 #[cfg(feature = "mm-routing")]
 fn routing_image_dimension_policy(
     runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     frontend_decoding: bool,
-    prompt_layout: Option<RoutingImagePromptLayout>,
 ) -> RoutingImageDimensionPolicy {
-    if runtime_has_vllm_generate_capability(runtime_config)
-        && !frontend_decoding
-        && matches!(prompt_layout, Some(RoutingImagePromptLayout::KimiK3 { .. }))
-    {
+    if runtime_has_vllm_generate_capability(runtime_config) && !frontend_decoding {
         RoutingImageDimensionPolicy::ExifTransposed
     } else {
         RoutingImageDimensionPolicy::Encoded
@@ -1588,6 +1654,278 @@ fn try_expand_mm_routing_tokens(
     }
 }
 
+#[cfg(feature = "mm-routing")]
+struct ImageRoutingInputs<'a> {
+    tokenizer: &'a dyn Tokenizer,
+    counter: &'a mm_routing::image::ImageRoutingProcessor,
+    image_token_id: TokenIdType,
+    prompt_layout: RoutingImagePromptLayout,
+    prepend_bos: Option<TokenIdType>,
+    context_length: usize,
+    block_size: usize,
+    dimension_policy: RoutingImageDimensionPolicy,
+}
+
+#[cfg(feature = "mm-routing")]
+impl ImageRoutingInputs<'_> {
+    fn expand(
+        &self,
+        images: &[MmImageEntry],
+        token_ids: &[TokenIdType],
+        text_prompt_len: Option<usize>,
+    ) -> Option<(Vec<TokenIdType>, usize)> {
+        let counter = self.counter;
+        let image_token_id = self.image_token_id;
+        let placeholder_count = token_ids
+            .iter()
+            .filter(|&&token_id| token_id == image_token_id)
+            .count();
+        if placeholder_count != images.len() {
+            tracing::warn!(
+                target: "mm_routing",
+                placeholder_count,
+                image_count = images.len(),
+                routing_image_token_id = image_token_id,
+                "placeholder token count in tokenized prompt does not match image count; \
+                 skipping MM routing info (text-prefix routing only)"
+            );
+            return None;
+        }
+        // Adjacent pads form one image run in vLLM's KV events.
+        if matches!(self.prompt_layout, RoutingImagePromptLayout::RepeatedPad)
+            && token_ids
+                .windows(2)
+                .any(|pair| pair[0] == image_token_id && pair[1] == image_token_id)
+        {
+            return None;
+        }
+        let dimensions: Vec<(u32, u32)> = images
+            .iter()
+            .map(|image| (image.width, image.height))
+            .collect();
+        let text_prompt_len = if counter.uses_request_context_budget() {
+            match text_prompt_len {
+                Some(text_prompt_len) => text_prompt_len,
+                None => {
+                    tracing::debug!(
+                        target: "mm_routing",
+                        model = counter.model_id(),
+                        "request text length unavailable for batch image budgeting; skipping MM routing info"
+                    );
+                    return None;
+                }
+            }
+        } else {
+            token_ids.len()
+        };
+        let n_tokens = match counter.count_tokens_for_images(
+            &dimensions,
+            self.context_length,
+            text_prompt_len,
+        ) {
+            Ok(counts) => counts,
+            Err(error) => {
+                tracing::warn!(
+                    target: "mm_routing",
+                    model = counter.model_id(),
+                    %error,
+                    "request-wide image-token accounting failed; skipping MM routing info"
+                );
+                return None;
+            }
+        };
+        if let Err(error) = counter.validate_image_prompt(token_ids) {
+            tracing::warn!(
+                target: "mm_routing",
+                model = counter.model_id(),
+                %error,
+                "image prompt layout is unsupported; skipping MM routing info"
+            );
+            return None;
+        }
+        let (expanded, expanded_prompt_len) = try_expand_mm_routing_tokens(
+            self.tokenizer,
+            self.prompt_layout,
+            self.prepend_bos,
+            image_token_id,
+            images,
+            &n_tokens,
+            token_ids,
+            counter.model_id(),
+        )?;
+        Some((expanded, expanded_prompt_len))
+    }
+
+    fn data_url_image_routing(
+        &self,
+        token_ids: &[TokenIdType],
+        data_urls: &[&str],
+    ) -> Option<(
+        dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
+        Vec<u64>,
+    )> {
+        if data_urls.is_empty() || self.block_size == 0 {
+            return None;
+        }
+        // Kimi's structural-token span in worker KV events is unverified.
+        // Boundary blocks may need MM metadata this projection cannot supply.
+        if matches!(self.prompt_layout, RoutingImagePromptLayout::KimiK3 { .. }) {
+            return None;
+        }
+        let placeholder_count = token_ids
+            .iter()
+            .filter(|&&token_id| token_id == self.image_token_id)
+            .count();
+        if placeholder_count != data_urls.len() || self.counter.uses_request_context_budget() {
+            return None;
+        }
+        let images: Vec<MmImageEntry> = data_urls
+            .iter()
+            .map(|url| {
+                let mm_hash = OpenAIPreprocessor::hash_image_url(url);
+                let (width, height) = OpenAIPreprocessor::cached_data_url_image_dims(
+                    mm_hash,
+                    url,
+                    self.dimension_policy,
+                )
+                .ok()?;
+                Some(MmImageEntry {
+                    mm_hash,
+                    width,
+                    height,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let (mut expanded, expanded_prompt_len) = self.expand(&images, token_ids, None)?;
+        let total_tokens = expanded.len().div_ceil(self.block_size) * self.block_size;
+        expanded.resize(total_tokens, 0);
+        let mm_hashes = images.iter().map(|image| image.mm_hash).collect();
+        Some((
+            dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
+                routing_token_ids: expanded,
+                block_mm_infos: Vec::new(),
+                expanded_prompt_len,
+            },
+            mm_hashes,
+        ))
+    }
+}
+
+/// Image routing metadata for Generate, independent of chat preprocessing.
+pub struct GenerateImageRouting {
+    #[cfg(feature = "mm-routing")]
+    tokenizer: Arc<dyn Tokenizer>,
+    #[cfg(feature = "mm-routing")]
+    counter: mm_routing::image::ImageRoutingProcessor,
+    #[cfg(feature = "mm-routing")]
+    image_token_id: TokenIdType,
+    #[cfg(feature = "mm-routing")]
+    prompt_layout: RoutingImagePromptLayout,
+    #[cfg(feature = "mm-routing")]
+    context_length: usize,
+    #[cfg(feature = "mm-routing")]
+    block_size: usize,
+    #[cfg(feature = "mm-routing")]
+    dimension_policy: RoutingImageDimensionPolicy,
+}
+
+impl GenerateImageRouting {
+    pub fn try_new(
+        mdc: &ModelDeploymentCard,
+        tokenizer: Option<dynamo_tokenizers::Tokenizer>,
+    ) -> Result<Option<Arc<Self>>> {
+        #[cfg(not(feature = "mm-routing"))]
+        {
+            let _ = (mdc, tokenizer);
+            Ok(None)
+        }
+        #[cfg(feature = "mm-routing")]
+        {
+            if mdc
+                .runtime_config
+                .effective_tokenizer_backend()
+                .is_fastokens()
+                || !mdc.has_tokenizer()
+                || mdc.kv_cache_block_size == 0
+            {
+                return Ok(None);
+            }
+            let Some(model_dir) = mdc_model_dir(mdc) else {
+                return Ok(None);
+            };
+            let Some(model_info) = mdc.resolved_model_info()? else {
+                return Ok(None);
+            };
+            let counter = mm_routing::image::ImageRoutingProcessor::try_new_for_runtime(
+                mdc.source_path(),
+                Some(&model_info.model_type()),
+                &model_dir,
+                mm_routing::image::ImageRoutingRuntime::VllmNativeGenerate,
+            )?;
+            let routing_tokens = mm_routing::image::resolve_routing_tokens(
+                mdc.source_path(),
+                &model_dir,
+                Some(&counter),
+            );
+            // Generate must preserve the caller's supplied token sequence.
+            if routing_tokens.bos_token_string.is_some() {
+                return Ok(None);
+            }
+            let Some(kind) = routing_tokens.image_prompt_kind else {
+                return Ok(None);
+            };
+            let Some(image_token_id) = routing_tokens.image_token_id else {
+                return Ok(None);
+            };
+            let tokenizer = tokenizer.map_or_else(|| mdc.tokenizer(), Ok)?;
+            let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
+            let prompt_layout = resolve_routing_image_prompt_layout(
+                tokenizer.as_ref(),
+                kind,
+                Some(image_token_id),
+            )?;
+            Ok(Some(Arc::new(Self {
+                tokenizer,
+                counter,
+                image_token_id,
+                prompt_layout,
+                context_length: mdc.effective_context_length() as usize,
+                block_size: mdc.kv_cache_block_size as usize,
+                dimension_policy: routing_image_dimension_policy(&mdc.runtime_config, false),
+            })))
+        }
+    }
+
+    pub fn data_url_image_routing(
+        &self,
+        token_ids: &[TokenIdType],
+        data_urls: &[&str],
+    ) -> Option<(
+        dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
+        Vec<u64>,
+    )> {
+        #[cfg(not(feature = "mm-routing"))]
+        {
+            let _ = (token_ids, data_urls);
+            None
+        }
+        #[cfg(feature = "mm-routing")]
+        {
+            ImageRoutingInputs {
+                tokenizer: self.tokenizer.as_ref(),
+                counter: &self.counter,
+                image_token_id: self.image_token_id,
+                prompt_layout: self.prompt_layout,
+                prepend_bos: None,
+                context_length: self.context_length,
+                block_size: self.block_size,
+                dimension_policy: self.dimension_policy,
+            }
+            .data_url_image_routing(token_ids, data_urls)
+        }
+    }
+}
+
 struct MediaFetchTask<'a> {
     modality: &'static str,
     slot_idx: usize,
@@ -1604,6 +1942,25 @@ pub struct MultimodalCounts {
 }
 
 impl MultimodalCounts {
+    /// Count the `image_url` / `video_url` / `audio_url` parts of a chat request's messages.
+    /// An `input_audio` part is audio, as it is once Dynamo has preprocessed the request.
+    pub(crate) fn from_messages(messages: &[ChatCompletionRequestMessage]) -> Self {
+        let mut counts = Self::default();
+        for part in messages
+            .iter()
+            .filter_map(multimodal_content_parts)
+            .flatten()
+        {
+            match part.media_content_type() {
+                Some("image_url") => counts.image += 1,
+                Some("video_url") => counts.video += 1,
+                Some("audio_url" | "input_audio") => counts.audio += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
     /// Count `image_url` / `video_url` / `audio_url` parts (vec length per modality).
     fn from_preprocessed(request: &PreprocessedRequest) -> Self {
         let count = |key: &str| {
@@ -1871,6 +2228,7 @@ pub fn has_custom_content(request: &impl OAIChatLikeRequest) -> bool {
 /// rendering must use the transformed messages rather than the original slice.
 struct NormalizedArgsRequest<'a, R> {
     inner: &'a R,
+    messages_override: Option<serde_json::Value>,
     normalize_tool_call_args: bool,
     continue_final_message: bool,
     named_tool: Option<&'a str>,
@@ -1886,6 +2244,9 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
     }
 
     fn messages(&self) -> minijinja::value::Value {
+        if let Some(messages) = &self.messages_override {
+            return minijinja::value::Value::from_serialize(messages);
+        }
         let mut json = serde_json::to_value(self.inner.messages()).unwrap_or_default();
         if self.normalize_tool_call_args
             && let Err(e) = crate::prompt::normalize_tool_call_arguments(&mut json)
@@ -1908,6 +2269,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
             );
         }
         minijinja::value::Value::from_serialize(&json)
+    }
+
+    fn template_messages_json_override(&self) -> Option<serde_json::Value> {
+        self.messages_override.clone()
     }
 
     fn tools(&self) -> Option<minijinja::value::Value> {
@@ -1953,6 +2318,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
         } else {
             self.inner.template_tools()
         }
+    }
+
+    fn reasoning_effort(&self) -> Option<minijinja::value::Value> {
+        self.inner.reasoning_effort()
     }
 
     fn raw_tools(&self) -> Option<minijinja::value::Value> {
@@ -2031,11 +2400,36 @@ impl<R: NvExtProvider> NvExtProvider for NormalizedArgsRequest<'_, R> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 struct PreprocessRequestOptions {
     preserve_omitted_max_tokens: bool,
     /// Request key for the `preprocess.*` NVTX ranges, from [`dynamo_runtime::nvtx::request_key`].
     nvtx_key: Option<u64>,
+    timings: PreprocessTimings,
+}
+
+/// Observe completed phases once per request, including work from rejected renders.
+#[derive(Debug, Default)]
+struct PreprocessTimings {
+    template: Option<Duration>,
+    tokenize: Option<Duration>,
+    preprocess: Option<Duration>,
+}
+
+impl Drop for PreprocessTimings {
+    fn drop(&mut self) {
+        if let Some(elapsed) = self.template {
+            TEMPLATE_SECONDS.observe(elapsed.as_secs_f64());
+        }
+        if let Some(elapsed) = self.tokenize {
+            TOKENIZE_SECONDS.observe(elapsed.as_secs_f64());
+        }
+        if let Some(elapsed) = self.preprocess {
+            STAGE_DURATION_SECONDS
+                .with_label_values(&[STAGE_PREPROCESS])
+                .observe(elapsed.as_secs_f64());
+        }
+    }
 }
 
 struct ResponseGrammarContext {
@@ -2163,8 +2557,8 @@ pub struct OpenAIPreprocessor {
     /// `None` disables exact MM routing.
     #[cfg(feature = "mm-routing")]
     routing_image_prompt_layout: Option<RoutingImagePromptLayout>,
-    /// Dimension semantics used by URL-passthrough routing. Kimi-K3's vLLM
-    /// processor applies EXIF transpose before rendering its dimension block.
+    /// Dimension semantics used by URL-passthrough routing. vLLM applies EXIF
+    /// transpose when it loads an image URL.
     #[cfg(feature = "mm-routing")]
     routing_image_dimension_policy: RoutingImageDimensionPolicy,
     /// BOS token id to prepend to the routing-side sequence so per-block
@@ -2247,7 +2641,7 @@ impl OpenAIPreprocessor {
     fn omitted_max_tokens_default(
         prompt_len: usize,
         token_limit: Option<u32>,
-        options: PreprocessRequestOptions,
+        options: &PreprocessRequestOptions,
     ) -> Option<u32> {
         if options.preserve_omitted_max_tokens {
             return None;
@@ -3009,7 +3403,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Builds a preprocessor with an optional speculative-prefill shutdown token.
-    pub fn new_with_parts_and_cancel(
+    fn new_with_parts_and_cancel(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: dynamo_tokenizers::Tokenizer,
@@ -3023,25 +3417,6 @@ impl OpenAIPreprocessor {
             speculative_prefill_cancel,
             true,
             None,
-        )
-    }
-
-    /// Build a discovered-worker pipeline with per-worker grammar timing metadata.
-    pub fn new_with_parts_and_runtime_configs(
-        mdc: ModelDeploymentCard,
-        formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: dynamo_tokenizers::Tokenizer,
-        speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: RuntimeConfigWatch,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_parts_inner(
-            mdc,
-            (formatter, PromptToolHistory::AsProvided),
-            tokenizer,
-            None,
-            speculative_prefill_cancel,
-            true,
-            Some(runtime_configs),
         )
     }
 
@@ -3390,11 +3765,8 @@ impl OpenAIPreprocessor {
         }
 
         #[cfg(feature = "mm-routing")]
-        let routing_image_dimension_policy = routing_image_dimension_policy(
-            &runtime_config,
-            media_loader.is_some(),
-            routing_image_prompt_layout,
-        );
+        let routing_image_dimension_policy =
+            routing_image_dimension_policy(&runtime_config, media_loader.is_some());
 
         // Force the dim-fetch HTTP client to build at startup for any
         // MM-countable or routable preprocessor, so TLS / env-var / reqwest-init
@@ -3489,14 +3861,16 @@ impl OpenAIPreprocessor {
 
     /// Encode a string to it's tokens
     pub fn tokenize(&self, s: &str) -> anyhow::Result<Encoding> {
-        self.tokenizer.encode(s)
+        encode_request_input(s.len(), || self.tokenizer.encode(s))
     }
 
     /// Encode a rendered prompt while preserving model-specific special-token
     /// boundaries.
     pub fn tokenize_rendered_prompt(&self, prompt: &RenderedPrompt) -> anyhow::Result<Encoding> {
         match prompt.encode_segments() {
-            Some(segments) => self.tokenizer.encode_segments(&segments),
+            Some(segments) => encode_request_input(prompt.as_str().len(), || {
+                self.tokenizer.encode_segments(&segments)
+            }),
             None => self.tokenize(prompt.as_str()),
         }
     }
@@ -3621,17 +3995,19 @@ impl OpenAIPreprocessor {
         HashMap<String, String>,
         PromptReasoningPrefill,
     )> {
-        let (request, annotations, prompt_injected_reasoning, _image_tokens) = self
+        let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
+        let (preprocessed, annotations, prompt_injected_reasoning, _image_tokens) = self
             .preprocess_request_with_options(
                 request,
                 tracker,
-                PreprocessRequestOptions::default(),
+                &mut PreprocessRequestOptions::default(),
                 None,
                 None,
                 None,
             )
             .await?;
-        Ok((request, annotations, prompt_injected_reasoning))
+        Self::capture_prompt_token_ids(request, tracker, &preprocessed.token_ids);
+        Ok((preprocessed, annotations, prompt_injected_reasoning))
     }
 
     async fn preprocess_request_with_options<
@@ -3647,7 +4023,7 @@ impl OpenAIPreprocessor {
         &self,
         request: &R,
         tracker: Option<&RequestTracker>,
-        options: PreprocessRequestOptions,
+        options: &mut PreprocessRequestOptions,
         lora_name: Option<String>,
         tool_result_indices: Option<&ToolResultIndices>,
         runtime_lora: Option<&RuntimeLoraSelection>,
@@ -3657,7 +4033,6 @@ impl OpenAIPreprocessor {
         PromptReasoningPrefill,
         Option<usize>,
     )> {
-        let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
         let preprocess_start = Instant::now();
         let mut builder = self.builder_with_lora(request, lora_name, runtime_lora)?;
 
@@ -3674,7 +4049,7 @@ impl OpenAIPreprocessor {
             })
             .with_context(|| "Failed to apply prompt template")?
         };
-        TEMPLATE_SECONDS.observe(template_start.elapsed().as_secs_f64());
+        *options.timings.template.get_or_insert_default() += template_start.elapsed();
 
         let tokenize_start = Instant::now();
         let (token_ids, annotations) = {
@@ -3683,7 +4058,7 @@ impl OpenAIPreprocessor {
                 .await
                 .with_context(|| "Failed to gather tokens")?
         };
-        TOKENIZE_SECONDS.observe(tokenize_start.elapsed().as_secs_f64());
+        *options.timings.tokenize.get_or_insert_default() += tokenize_start.elapsed();
 
         let (_mm_routing_entries, image_tokens) = self
             .gather_multi_modal_data_with_image_tokens(
@@ -3700,9 +4075,7 @@ impl OpenAIPreprocessor {
         // moves once.
         builder.token_ids(token_ids);
 
-        STAGE_DURATION_SECONDS
-            .with_label_values(&[STAGE_PREPROCESS])
-            .observe(preprocess_start.elapsed().as_secs_f64());
+        *options.timings.preprocess.get_or_insert_default() += preprocess_start.elapsed();
 
         if let Some(nvext) = request.nvext()
             && let Some(router_params) = &nvext.router
@@ -4190,6 +4563,7 @@ impl OpenAIPreprocessor {
         {
             self.apply_template_inner(&NormalizedArgsRequest {
                 inner: request,
+                messages_override: None,
                 normalize_tool_call_args: self.normalize_tool_call_args,
                 continue_final_message: emulate_continuation,
                 named_tool: named_tool.as_deref(),
@@ -4258,15 +4632,44 @@ impl OpenAIPreprocessor {
                 }
                 tracing::warn!("Raw prompt requested but not available");
             }
-            let formatted_prompt = self
+            let mut formatted_prompt = self
                 .formatter
                 .render_prompt(request)
                 .map_err(Self::map_prompt_render_error)?;
-            // Removing NUL after rendering can join text into a control token.
             if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
-                return Err(invalid_argument_error(
-                    "Rendered chat prompt contains a NUL byte",
-                ));
+                // Only tool output has a printable binary-text representation. Re-render
+                // from structured fields so a NUL can never join two control-token halves.
+                drop(formatted_prompt);
+                let reject_nul =
+                    || invalid_argument_error("Rendered chat prompt contains a NUL byte");
+                let mut messages = if let Some(messages) = request.template_messages_json_override()
+                {
+                    messages
+                } else if let Some(messages) = request.typed_messages() {
+                    dynamo_protocols::types::chat_messages_for_function_template(messages)
+                        .map_err(|_| reject_nul())?
+                } else {
+                    serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+                };
+                if !prompt::escape_tool_output_nuls(&mut messages)? {
+                    return Err(reject_nul());
+                }
+                let view = NormalizedArgsRequest {
+                    inner: request,
+                    messages_override: Some(messages),
+                    normalize_tool_call_args: false,
+                    continue_final_message: false,
+                    named_tool: None,
+                    final_message_start_tag: None,
+                    rendering: None,
+                };
+                formatted_prompt = self
+                    .formatter
+                    .render_prompt(&view)
+                    .map_err(Self::map_prompt_render_error)?;
+                if formatted_prompt.as_str().contains('\0') {
+                    return Err(reject_nul());
+                }
             }
             Ok(Some(formatted_prompt))
         } else {
@@ -4974,30 +5377,6 @@ impl OpenAIPreprocessor {
         Ok((Vec::new(), None))
     }
 
-    /// Build image-only exact routing info without changing the worker-bound
-    /// token IDs. Kept as the public compatibility surface; request
-    /// preprocessing uses the mixed-media builder internally.
-    #[cfg(feature = "mm-routing")]
-    pub fn gather_mm_exact_routing_info(
-        &self,
-        builder: &mut PreprocessedRequestBuilder,
-        image_entries: &[MmImageEntry],
-        token_ids: &[dynamo_frontend_protocols::TokenIdType],
-    ) -> Result<()> {
-        let entries: Vec<_> = image_entries
-            .iter()
-            .map(|entry| MmRoutingEntry::Image {
-                mm_hash: entry.mm_hash,
-                width: entry.width,
-                height: entry.height,
-            })
-            .collect();
-        if let Some(info) = self.build_mm_exact_routing_info(&entries, token_ids, None) {
-            builder.mm_routing_info(Some(info));
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "mm-routing")]
     fn build_mm_exact_routing_info(
         &self,
@@ -5054,10 +5433,6 @@ impl OpenAIPreprocessor {
             .iter()
             .all(|entry| matches!(entry, MmRoutingEntry::Image { .. }))
         {
-            let counter = self
-                .image_token_counter
-                .as_ref()
-                .expect("image counter requirement checked above");
             let images: Vec<MmImageEntry> = entries
                 .iter()
                 .map(|entry| match entry {
@@ -5073,77 +5448,17 @@ impl OpenAIPreprocessor {
                     MmRoutingEntry::Video { .. } => unreachable!("all entries checked as images"),
                 })
                 .collect();
-            let image_token_id = image_token_id.expect("image token requirement checked above");
-            let placeholder_count = token_ids
-                .iter()
-                .filter(|&&token_id| token_id == image_token_id)
-                .count();
-            if placeholder_count != images.len() {
-                tracing::warn!(
-                    target: "mm_routing",
-                    placeholder_count,
-                    image_count = images.len(),
-                    routing_image_token_id = image_token_id,
-                    "placeholder token count in tokenized prompt does not match image count; \
-                     skipping MM routing info (text-prefix routing only)"
-                );
-                return None;
+            let (expanded, expanded_prompt_len) = ImageRoutingInputs {
+                tokenizer: self.tokenizer.as_ref(),
+                counter: self.image_token_counter.as_ref()?,
+                image_token_id: image_token_id?,
+                prompt_layout: self.routing_image_prompt_layout?,
+                prepend_bos: self.routing_prepend_bos,
+                context_length: self.context_length as usize,
+                block_size,
+                dimension_policy: self.routing_image_dimension_policy,
             }
-            let dimensions: Vec<(u32, u32)> = images
-                .iter()
-                .map(|image| (image.width, image.height))
-                .collect();
-            let text_prompt_len = if counter.uses_request_context_budget() {
-                match image_text_prompt_len {
-                    Some(text_prompt_len) => text_prompt_len,
-                    None => {
-                        tracing::debug!(
-                            target: "mm_routing",
-                            model = counter.model_id(),
-                            "request text length unavailable for batch image budgeting; skipping MM routing info"
-                        );
-                        return None;
-                    }
-                }
-            } else {
-                token_ids.len()
-            };
-            let n_tokens = match counter.count_tokens_for_images(
-                &dimensions,
-                self.context_length as usize,
-                text_prompt_len,
-            ) {
-                Ok(counts) => counts,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "mm_routing",
-                        model = counter.model_id(),
-                        %error,
-                        "request-wide image-token accounting failed; skipping MM routing info"
-                    );
-                    return None;
-                }
-            };
-            if let Err(error) = counter.validate_image_prompt(token_ids) {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model = counter.model_id(),
-                    %error,
-                    "image prompt layout is unsupported; skipping MM routing info"
-                );
-                return None;
-            }
-            let (expanded, expanded_prompt_len) = try_expand_mm_routing_tokens(
-                self.tokenizer.as_ref(),
-                self.routing_image_prompt_layout
-                    .expect("image prompt layout requirement checked above"),
-                self.routing_prepend_bos,
-                image_token_id,
-                &images,
-                &n_tokens,
-                token_ids,
-                counter.model_id(),
-            )?;
+            .expand(&images, token_ids, image_text_prompt_len)?;
             (expanded, expanded_prompt_len, Vec::new())
         } else {
             if image_counter_required
@@ -5368,6 +5683,9 @@ impl OpenAIPreprocessor {
         url: &str,
         dimension_policy: RoutingImageDimensionPolicy,
     ) -> Result<(u32, u32)> {
+        if url.starts_with("data:") {
+            return Self::cached_data_url_image_dims(mm_hash, url, dimension_policy);
+        }
         use moka::future::Cache;
         use std::sync::LazyLock;
 
@@ -5429,20 +5747,7 @@ impl OpenAIPreprocessor {
         const DIM_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
         if let Some(rest) = url.strip_prefix("data:") {
-            let comma = rest
-                .find(',')
-                .ok_or_else(|| anyhow::anyhow!("malformed data URI: no comma"))?;
-            let prefix = &rest[..comma];
-            let payload = &rest[comma + 1..];
-            let bytes: Vec<u8> = if prefix.contains(";base64") {
-                use base64::Engine;
-                base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .map_err(|e| anyhow::anyhow!("data URI base64 decode: {}", e))?
-            } else {
-                payload.as_bytes().to_vec()
-            };
-            return Self::dimensions_from_image_bytes(&bytes, dimension_policy);
+            return Self::data_url_image_dims(rest, dimension_policy);
         }
 
         if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -5486,7 +5791,8 @@ impl OpenAIPreprocessor {
                 );
             }
             let bytes = resp.bytes().await?;
-            match Self::dimensions_from_image_bytes(&bytes, dimension_policy) {
+            let last_attempt = range_end == LARGE_RANGE;
+            match Self::dimensions_from_image_bytes(&bytes, dimension_policy, last_attempt) {
                 Ok((w, h)) => return Ok((w, h)),
                 Err(_) if range_end < LARGE_RANGE => {
                     range_end = LARGE_RANGE;
@@ -5498,22 +5804,84 @@ impl OpenAIPreprocessor {
     }
 
     #[cfg(feature = "mm-routing")]
+    fn cached_data_url_image_dims(
+        mm_hash: u64,
+        url: &str,
+        dimension_policy: RoutingImageDimensionPolicy,
+    ) -> Result<(u32, u32)> {
+        use moka::sync::Cache;
+        use std::sync::LazyLock;
+
+        static DIM_CACHE: LazyLock<Cache<(u64, RoutingImageDimensionPolicy), (u32, u32)>> =
+            LazyLock::new(|| {
+                Cache::builder()
+                    .max_capacity(100_000)
+                    .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+                    .build()
+            });
+        let rest = url
+            .strip_prefix("data:")
+            .ok_or_else(|| anyhow::anyhow!("expected an inline data URI"))?;
+        DIM_CACHE
+            .try_get_with((mm_hash, dimension_policy), || {
+                Self::data_url_image_dims(rest, dimension_policy)
+                    .map_err(ImageDimFetchFailure::from_error)
+            })
+            .map_err(|error| error.to_error())
+    }
+
+    /// Dimensions of an inline image after validating the whole data payload.
+    #[cfg(feature = "mm-routing")]
+    fn data_url_image_dims(
+        rest: &str,
+        dimension_policy: RoutingImageDimensionPolicy,
+    ) -> Result<(u32, u32)> {
+        let (prefix, payload) = rest
+            .split_once(',')
+            .ok_or_else(|| anyhow::anyhow!("malformed data URI: no comma"))?;
+        let bytes = if prefix.contains(";base64") {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|e| anyhow::anyhow!("data URI base64 decode: {}", e))?
+        } else {
+            payload.as_bytes().to_vec()
+        };
+        Self::dimensions_from_image_bytes(&bytes, dimension_policy, true)
+    }
+
+    /// `bytes` may be a prefix of the image. An EXIF block it cuts off is an
+    /// error, so the caller can fetch more, unless `last_attempt`; then the
+    /// stored size is used.
+    #[cfg(feature = "mm-routing")]
     fn dimensions_from_image_bytes(
         bytes: &[u8],
         dimension_policy: RoutingImageDimensionPolicy,
+        last_attempt: bool,
     ) -> Result<(u32, u32)> {
-        use image::{ImageDecoder, ImageReader, metadata::Orientation};
+        use image::{ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
         use std::io::Cursor;
 
         let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        if dimension_policy == RoutingImageDimensionPolicy::Encoded {
-            return Ok(reader.into_dimensions()?);
-        }
-
+        let format = reader.format();
         let mut decoder = reader.into_decoder()?;
         let (width, height) = decoder.dimensions();
+        if dimension_policy == RoutingImageDimensionPolicy::Encoded {
+            return Ok((width, height));
+        }
+
+        let exif = if format == Some(ImageFormat::WebP) {
+            media::exif_orientation(bytes, ImageFormat::WebP)
+        } else {
+            decoder.orientation().map_err(Into::into)
+        };
+        let orientation = match exif {
+            Ok(orientation) => orientation,
+            Err(_) if last_attempt => Orientation::NoTransforms,
+            Err(error) => return Err(error),
+        };
         let swaps_axes = matches!(
-            decoder.orientation()?,
+            orientation,
             Orientation::Rotate90
                 | Orientation::Rotate270
                 | Orientation::Rotate90FlipH
@@ -5664,8 +6032,6 @@ impl OpenAIPreprocessor {
             }
         }
 
-        Self::capture_prompt_token_ids(request, tracker, &tokens_out);
-
         Ok((tokens_out, annotations))
     }
 
@@ -5724,7 +6090,10 @@ impl OpenAIPreprocessor {
             prompt.to_string()
         };
         let tokenizer = self.tokenizer.clone();
-        let encoding = tokio::task::spawn_blocking(move || tokenizer.encode(&owned)).await??;
+        let encoding = tokio::task::spawn_blocking(move || {
+            encode_request_input(owned.len(), || tokenizer.encode(&owned))
+        })
+        .await??;
         if let Some(t) = tracker {
             t.record_tokenize_latency(encode_start.elapsed());
         }
@@ -5757,7 +6126,9 @@ impl OpenAIPreprocessor {
             let segments = prompt
                 .encode_segments()
                 .expect("prompt was checked for rendered segments");
-            tokenizer.encode_segments(&segments)
+            encode_request_input(prompt.as_str().len(), || {
+                tokenizer.encode_segments(&segments)
+            })
         })
         .await??;
         if let Some(t) = tracker {
@@ -5809,17 +6180,25 @@ impl OpenAIPreprocessor {
         let mut all_token_ids = match &request.inner.input {
             dynamo_protocols::types::EmbeddingInput::String(s) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
-                let encoding = tokenizer.encode(s)?;
+                let owned = s.clone();
+                let encoding = tokio::task::spawn_blocking(move || {
+                    encode_request_input(owned.len(), || tokenizer.encode(&owned))
+                })
+                .await??;
                 vec![encoding.token_ids().to_vec()]
             }
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
                 let input_strs: Vec<String> = arr.to_vec();
+                let input_len = input_strs.iter().map(String::len).sum();
                 let encodings = tokio::task::spawn_blocking({
                     let tokenizer = tokenizer.clone();
                     let strs = input_strs.clone();
                     move || {
-                        tokenizer.encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        encode_request_input(input_len, || {
+                            tokenizer
+                                .encode_batch(&strs.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                        })
                     }
                 })
                 .await??;
@@ -6898,7 +7277,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Transform engine embedding output stream to OpenAI embedding response stream
-    pub fn transform_embedding_postprocessor_stream<S>(
+    fn transform_embedding_postprocessor_stream<S>(
         stream: S,
         original_request: NvCreateEmbeddingRequest,
     ) -> impl Stream<Item = Annotated<NvCreateEmbeddingResponse>> + Send
@@ -6955,7 +7334,7 @@ impl OpenAIPreprocessor {
 
     /// Determine if we should apply the tool calling jail based on configuration
     /// Returns Ok(true) if jail should be applied, Ok(false) if not, or Err if invalid config
-    pub fn should_apply_tool_jail(
+    fn should_apply_tool_jail(
         tool_call_parser: Option<&String>,
         tool_choice: Option<&ChatCompletionToolChoiceOption>,
         has_tools: bool,
@@ -7046,7 +7425,6 @@ impl OpenAIPreprocessor {
             Annotated as JailAnnotated, apply_tool_calling_jail,
             apply_tool_calling_jail_with_guided_streaming,
         };
-        use std::sync::{Arc, Mutex};
 
         // The jail operates on the shared `Create` payload and never touches the
         // dynamo-only typed `llm_metrics`, which `transform_postprocessor_stream`
@@ -7671,10 +8049,17 @@ impl OpenAIPreprocessor {
         let reasoning_disabled_by_request =
             !Self::unified_keeps_gemma4_reasoning(tool_call_parser, reasoning_parser)
                 && Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args);
-        has_reasoning_decoder
-            && Self::wants_reasoning_as_content_when_empty(chat_template_args)
-            && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
-                || !reasoning_disabled_by_request)
+        let complete_only_kimi_parser = [tool_call_parser, reasoning_parser]
+            .into_iter()
+            .flatten()
+            .filter_map(dynamo_model_card::parser_family::canonical_family)
+            .any(|family| family == dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY)
+            && !env_is_truthy(env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING);
+        complete_only_kimi_parser
+            || (has_reasoning_decoder
+                && Self::wants_reasoning_as_content_when_empty(chat_template_args)
+                && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
+                    || !reasoning_disabled_by_request))
     }
 
     /// Parsers that begin streaming in reasoning mode (force_reasoning=true).
@@ -8999,26 +9384,97 @@ impl
         let scope = RequestScope::from_context(&context);
         let tracker = Some(response_generator.tracker());
         scope.apply_upstream_elapsed(tracker.as_deref());
-        let preprocess_options = PreprocessRequestOptions {
+        let preprocess_stage = StageGuard::new(STAGE_PREPROCESS, "");
+        let mut preprocess_options = PreprocessRequestOptions {
             preserve_omitted_max_tokens: context
                 .get::<bool>(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY)
                 .ok()
                 .is_some_and(|flag| *flag),
             nvtx_key: dynamo_runtime::nvtx::request_key(context.id()),
+            ..Default::default()
         };
 
-        // convert the chat completion request to a common completion request
-        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = self
-            .preprocess_request_with_options(
-                &request,
-                tracker.as_deref(),
-                preprocess_options,
-                scope.lora_name(),
-                Some(&tool_result_indices),
-                runtime_lora.as_deref(),
-            )
-            .instrument(preprocessing.clone())
-            .await?;
+        let auto_truncate = context
+            .get_optional::<bool>(responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|enabled| *enabled)
+            && !tool_result_indices.has_rewritten_tool_results();
+        let auto_budget = self
+            .envelope
+            .token_budget
+            .filter(|budget| auto_truncate && budget.reject_prompt_overflow);
+        let requested_output = request.inner.max_completion_tokens;
+        let can_retry = auto_budget
+            .is_some_and(|budget| budget.combined_limit > requested_output.unwrap_or(1).max(1));
+        // Responses auto truncation reserves the explicit output allowance even
+        // when the engine normally owns combined overflow.
+        let output_reservation = auto_budget
+            .filter(|budget| requested_output.is_some() && !budget.reject_total_overflow)
+            .map(|budget| TokenBudget {
+                reject_total_overflow: true,
+                ..budget
+            });
+        let check_cancelled = || {
+            if context.controller().is_killed() {
+                Err(DynamoError::builder()
+                    .error_type(ErrorType::Cancelled)
+                    .message("Request cancelled during preprocessing")
+                    .build())
+            } else {
+                Ok(())
+            }
+        };
+        let mut older_turns = None;
+        let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
+            check_cancelled()?;
+            let result = self
+                .preprocess_request_with_options(
+                    &request,
+                    tracker.as_deref(),
+                    &mut preprocess_options,
+                    scope.lora_name(),
+                    Some(&tool_result_indices),
+                    runtime_lora.as_deref(),
+                )
+                .instrument(preprocessing.clone())
+                .await;
+            check_cancelled()?;
+            let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
+            let result = result.and_then(|render| {
+                if let Some(budget) = output_reservation.as_ref()
+                    && let Err(error) =
+                        Self::validate_preprocessed_token_budget(&render.0, Some(budget))
+                    && older_turns.get_or_insert_with(cutoffs).is_some()
+                {
+                    return Err(error);
+                }
+                Ok(render)
+            });
+            match result {
+                Err(error)
+                    if can_retry
+                        && error.chain().any(|source| {
+                            source.downcast_ref::<DynamoError>().is_some_and(|error| {
+                                matches!(
+                                    error.public_details(),
+                                    Some(PublicDetails::ContextLength { .. })
+                                )
+                            })
+                        }) =>
+                {
+                    let remaining = older_turns.get_or_insert_with(cutoffs);
+                    let Some(range) = remaining.as_mut().and_then(Iterator::next) else {
+                        return Err(error);
+                    };
+                    request.inner.messages.drain(range);
+                }
+                result => break result?,
+            }
+        };
+        Self::capture_prompt_token_ids(&request, tracker.as_deref(), &common_request.token_ids);
+        drop(preprocess_options);
+        drop(preprocess_stage);
         if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
         }
@@ -9055,8 +9511,9 @@ impl
                         )
                 })
         });
+        let choice_count = request.inner.n.unwrap_or(1);
         validate_legacy_jail_nvext_choice_count(
-            request.inner.n.unwrap_or(1),
+            choice_count,
             request
                 .nvext
                 .as_ref()
@@ -9095,9 +9552,6 @@ impl
             response_generator.update_isl(isl);
         }
 
-        // repack the common completion request
-        let common_request = context.map(|_| common_request);
-
         // create a stream of annotations this will be prepend to the response stream
         let annotations: Vec<Annotated<NvCreateChatCompletionStreamResponse>> = annotations
             .into_iter()
@@ -9107,6 +9561,8 @@ impl
         drop(preprocessing);
 
         // forward the common completion request to the next operator
+        check_cancelled()?;
+        let common_request = context.map(|_| common_request);
         let response_stream = next.generate(common_request).await?;
         // Extract context once
         let context = response_stream.context();
@@ -9141,7 +9597,7 @@ impl
         let reply_tracker = reply_tracker.filter(|tracker| tracker.classifier_progress().is_some());
         let transformed_stream = edit::edit_items(transformed_stream, move |response| {
             if let Some(tracker) = &reply_tracker {
-                record_reply_end(tracker, response);
+                record_reply_end(tracker, response, choice_count == 1);
             }
         });
         let transformed_stream = Self::normalize_chat_stream_roles(transformed_stream);
@@ -9262,6 +9718,7 @@ impl
             let (token_ids, ann) = self
                 .gather_tokens(&request, None, tracker.as_deref())
                 .await?;
+            Self::capture_prompt_token_ids(&request, tracker.as_deref(), &token_ids);
             builder.token_ids(token_ids);
             ann
         };
@@ -9483,7 +9940,7 @@ mod token_data_tests {
     }
 
     /// [`tinyllama_card`] with the given `tokenizer.json` and chat template.
-    fn tinyllama_card_with_template(
+    pub(super) fn tinyllama_card_with_template(
         tokenizer: &str,
         template: &str,
     ) -> (ModelDeploymentCard, tempfile::TempDir) {
@@ -9639,6 +10096,80 @@ mod token_data_tests {
         assert_rejected(&preprocessor, &[0, 3]).await;
     }
 
+    #[tokio::test]
+    async fn untokenizable_prompt_is_rejected_as_invalid_argument() {
+        // A long run of one character exceeds fancy-regex's backtrack limit in
+        // the split pattern: the TikToken backend panics on it, Tekken returns Err.
+        let content = " ".repeat(1_000_000);
+        for dir in [
+            "../llm/tests/data/sample-models/mock-tiktoken",
+            "../llm/tests/data/sample-models/mock-mistral-tekken",
+        ] {
+            let mdc = ModelDeploymentCard::load_from_disk(dir, None).unwrap();
+            let tokenizer = mdc.tokenizer().unwrap();
+            let preprocessor = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
+            let error = preprocessor
+                .preprocess_request(&user_request(&content), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .map(DynamoError::error_type),
+                Some(ErrorType::InvalidArgument),
+                "{dir}: {error:#}"
+            );
+            let public_message = error
+                .downcast_ref::<DynamoError>()
+                .and_then(DynamoError::public_message);
+            assert!(
+                public_message.is_some_and(|m| m.starts_with("prompt could not be tokenized")),
+                "{dir}: {public_message:?}"
+            );
+            let message = format!("{error:#}");
+            assert!(
+                !message.contains("panicked") && !message.contains("unwrap"),
+                "{dir}: {message}"
+            );
+            // System One and the gateway tokenize synchronously through these.
+            let error = preprocessor
+                .render_systemone_question(
+                    "test-model",
+                    &content,
+                    None,
+                    &["A".to_string(), "B".to_string()],
+                    (usize::MAX, usize::MAX),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .and_then(DynamoError::public_message),
+                Some(UNTOKENIZABLE_PROMPT_MESSAGE),
+                "{dir}: {error:#}"
+            );
+            preprocessor
+                .preprocess_request(&user_request("hello"), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unrelated_tokenizer_failures_are_not_invalid_argument() {
+        let error =
+            encode_request_input::<()>(1, || anyhow::bail!("tokenizer file missing")).unwrap_err();
+        assert!(error.downcast_ref::<DynamoError>().is_none(), "{error:#}");
+        let panic = std::panic::catch_unwind(|| {
+            encode_request_input::<()>(1, || panic!("failed to spawn rayon thread"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"failed to spawn rayon thread")
+        );
+    }
+
     #[test]
     fn added_tokens_in_tokenizer_json_encode_as_ordinary_text() {
         // Only tokenizer.json lists `<x>`, as `special: false` like DeepSeek-R1's
@@ -9713,6 +10244,93 @@ mod token_data_tests {
             prompt_token_ids(formatter, &mdc, &user_request("a<x>")),
             [2, 1, user_marker.parse::<u32>().unwrap()]
         );
+    }
+
+    #[tokio::test]
+    async fn tool_output_nuls_are_printable_in_the_model_prompt() {
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let chat = OpenAIPreprocessor::new(mdc).unwrap();
+        for (input, expected) in [
+            ("ok", "ok"),
+            (r"\u0000", r"\u0000"),
+            ("<\0x>", r"<\u0000x>"),
+            (
+                "line\n\\u0000\0\0",
+                r"line
+\\u0000\u0000\u0000",
+            ),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model":"test-model",
+                    "messages":[{"role":"tool","tool_call_id":"c","content":input}]
+                }))
+                .unwrap();
+            let rendered = chat.apply_template(&request).unwrap().unwrap();
+            assert_eq!(rendered.as_str(), format!("<x>{expected}"));
+            let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+            if input.contains('\0') {
+                assert_eq!(processed.token_ids.iter().filter(|&&id| id == 2).count(), 1);
+            }
+            assert_eq!(
+                serde_json::to_value(&request.inner.messages).unwrap()[0]["content"],
+                input
+            );
+        }
+
+        let mixed: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"user\0text"},
+                        {"role":"tool","tool_call_id":"c","content":"tool\0text"}]
+        }))
+        .unwrap();
+        let error = chat.preprocess_request(&mixed, None).await.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<DynamoError>()
+                .map(DynamoError::error_type),
+            Some(ErrorType::InvalidArgument)
+        );
+        assert!(format!("{error:#}").contains("NUL"));
+    }
+
+    #[test]
+    fn tool_output_nul_retry_preserves_responses_history_phase() {
+        use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+        let response: NvCreateResponse = serde_json::from_value(serde_json::json!({
+            "model":"test-model", "input":[
+                {"type":"message","id":"msg_1","role":"assistant","status":"completed",
+                 "phase":"commentary","content":[{"type":"output_text","text":"Earlier.","annotations":[]}]},
+                {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"a\0b"}
+            ]
+        })).unwrap();
+        let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
+        chat.normalize_responses_history_phases(true);
+        let template =
+            "{% for m in messages %}{{ m.recipient|default('none') }}:{{ m.content }};{% endfor %}";
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+        let pre = OpenAIPreprocessor::new(mdc).unwrap();
+        let prompt = pre.apply_template(&chat).unwrap().unwrap();
+        assert!(prompt.as_str().contains("commentary:Earlier."));
+        assert!(prompt.as_str().contains(r"a\u0000b"));
+    }
+
+    #[test]
+    fn tool_output_nul_escaping_preserves_other_blocks_and_roles() {
+        let mut messages = serde_json::json!([
+            {"role":"assistant","content":"keep\0","reasoning_content":"keep\0"},
+            {"role":"tool","tool_call_id":"x","content":[
+                {"type":"text","text":"a\0b"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                {"type":"text","text":r"C:\a\b"}]},
+            {"role":"tool","tool_call_id":"y","content":"second\0"}
+        ]);
+        let mut expected = messages.clone();
+        expected[1]["content"][0]["text"] = serde_json::json!(r"a\u0000b");
+        expected[2]["content"] = serde_json::json!(r"second\u0000");
+        assert!(prompt::escape_tool_output_nuls(&mut messages).unwrap());
+        assert_eq!(messages, expected);
+        assert!(!prompt::escape_tool_output_nuls(&mut messages).unwrap());
     }
 
     #[tokio::test]
@@ -10458,6 +11076,9 @@ pub mod test_fixtures {
         pub native: String,
         pub arguments: String,
         pub release: Option<Arc<tokio::sync::Semaphore>>,
+        pub split_at: Option<usize>,
+        pub pause_reached: Option<Arc<tokio::sync::Semaphore>>,
+        pub chunk_sizes: Option<Vec<usize>>,
     }
 
     #[async_trait]
@@ -10501,10 +11122,29 @@ pub mod test_fixtures {
                 }
                 _ => self.native.clone(),
             };
+            let parts: Vec<String> = if let Some(chunk_sizes) = &self.chunk_sizes {
+                assert!(self.split_at.is_none());
+                let characters: Vec<char> = raw.chars().collect();
+                assert_eq!(chunk_sizes.iter().sum::<usize>(), characters.len());
+                let mut offset = 0;
+                chunk_sizes
+                    .iter()
+                    .map(|size| {
+                        let end = offset + size;
+                        let part = characters[offset..end].iter().collect();
+                        offset = end;
+                        part
+                    })
+                    .collect()
+            } else if let Some(split_at) = self.split_at {
+                vec![raw[..split_at].to_string(), raw[split_at..].to_string()]
+            } else {
+                raw.chars().map(|character| character.to_string()).collect()
+            };
             let mut chunks = Vec::new();
-            for (index, character) in raw.chars().enumerate() {
+            for (index, part) in parts.into_iter().enumerate() {
                 let response = serde_json::from_value(
-                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":character.to_string()},"finish_reason":null}]}),
+                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":part},"finish_reason":null}]}),
                 )?;
                 chunks.push(Annotated::from_data(response));
             }
@@ -10513,9 +11153,19 @@ pub mod test_fixtures {
                 .into_iter()
                 .filter_map(|marker| raw.find(marker).map(|at| raw[..at].chars().count()))
                 .collect();
+            let split_at = self.split_at;
+            let pause_reached = self.pause_reached.clone();
             let release = self.release.clone();
             let source = async_stream::stream! {
                 for (index, chunk) in chunks.into_iter().enumerate() {
+                    if split_at.is_some() && index == 1 {
+                        if let Some(reached) = &pause_reached {
+                            reached.add_permits(1);
+                        }
+                        if let Some(release) = &release {
+                            release.acquire().await.expect("replay barrier closed").forget();
+                        }
+                    }
                     if pauses.contains(&index) && let Some(release) = &release {
                         release.acquire().await.expect("replay barrier closed").forget();
                     }
@@ -12002,6 +12652,129 @@ mod tests {
 
     impl Tokenizer for SystemOneCountingTokenizer {}
 
+    const TOKENIZER_PANIC: &str =
+        "called `Result::unwrap()` on an `Err` value: RuntimeError(StackOverflow)";
+
+    /// Fails every encode, by panicking (as `tiktoken-rs` does when its split
+    /// regex fails) or by returning `Err` (as the Tekken tokenizer does).
+    struct FailingTokenizer {
+        panics: bool,
+    }
+
+    impl FailingTokenizer {
+        fn fail(&self) -> anyhow::Result<Encoding> {
+            if self.panics {
+                panic!("{TOKENIZER_PANIC}");
+            }
+            anyhow::bail!("Max limit for backtracking count exceeded")
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Encoder for FailingTokenizer {
+        fn encode(&self, _input: &str) -> anyhow::Result<Encoding> {
+            self.fail()
+        }
+
+        fn encode_batch(&self, _inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            self.fail().map(|encoding| vec![encoding])
+        }
+
+        fn encode_segments(
+            &self,
+            _segments: &[dynamo_tokenizers::EncodeSegment<'_>],
+        ) -> anyhow::Result<Encoding> {
+            self.fail()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for FailingTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
+                String::new(),
+            ))
+        }
+    }
+
+    impl Tokenizer for FailingTokenizer {}
+
+    #[tokio::test]
+    async fn tokenizer_failure_is_invalid_argument_with_public_message() {
+        for panics in [true, false] {
+            let mdc = ModelDeploymentCard::load_from_disk(
+                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            let mut embedding_mdc = mdc.clone();
+            let mut preprocessor = match Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap()) {
+                Ok(preprocessor) => preprocessor,
+                Err(_) => panic!("test preprocessor unexpectedly shared"),
+            };
+            preprocessor.tokenizer = Arc::new(FailingTokenizer { panics });
+
+            let chat: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}]
+            }))
+            .unwrap();
+            let completion: NvCreateCompletionRequest = serde_json::from_value(
+                serde_json::json!({"model": "test-model", "prompt": "hello"}),
+            )
+            .unwrap();
+            embedding_mdc.model_type = dynamo_model_card::model_type::ModelType::Embedding;
+            let embedder = match Arc::try_unwrap(
+                OpenAIPreprocessor::new_for_embeddings(embedding_mdc).unwrap(),
+            ) {
+                Ok(preprocessor) => preprocessor,
+                Err(_) => panic!("test preprocessor unexpectedly shared"),
+            };
+            let embedding_tokenizers = embedder.embedding_tokenizers.as_ref().unwrap();
+            for tokenizer in [
+                &embedding_tokenizers.with_special_tokens,
+                &embedding_tokenizers.without_special_tokens,
+            ] {
+                assert!(tokenizer.set(Arc::new(FailingTokenizer { panics })).is_ok());
+            }
+            let embed = |input: serde_json::Value| -> NvCreateEmbeddingRequest {
+                serde_json::from_value(serde_json::json!({"model": "test-model", "input": input}))
+                    .unwrap()
+            };
+
+            let errors = [
+                preprocessor
+                    .preprocess_request(&chat, None)
+                    .await
+                    .unwrap_err(),
+                preprocessor
+                    .gather_tokens(&completion, None, None)
+                    .await
+                    .unwrap_err(),
+                embedder
+                    .preprocess_embedding_request(&embed(serde_json::json!("hello")))
+                    .await
+                    .unwrap_err(),
+                embedder
+                    .preprocess_embedding_request(&embed(serde_json::json!(["hello", "world"])))
+                    .await
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                let dynamo_error = error
+                    .downcast_ref::<DynamoError>()
+                    .unwrap_or_else(|| panic!("panics={panics}: {error:#}"));
+                assert_eq!(dynamo_error.error_type(), ErrorType::InvalidArgument);
+                assert_eq!(
+                    dynamo_error.public_message(),
+                    Some(UNTOKENIZABLE_PROMPT_MESSAGE)
+                );
+            }
+        }
+    }
+
     #[test]
     fn systemone_prompt_budget_rejects_before_candidate_tokenization() {
         let mdc = ModelDeploymentCard::load_from_disk(
@@ -13391,24 +14164,53 @@ mod tests {
             );
             chunk
         }
-        fn recorded(chunks: &[Annotated<NvCreateChatCompletionStreamResponse>]) -> Option<bool> {
+        fn recorded(
+            chunks: &[Annotated<NvCreateChatCompletionStreamResponse>],
+            is_single_choice: bool,
+        ) -> (Option<bool>, Option<bool>) {
             let (progress, updater) = dynamo_admission::host::request_progress(0);
             let tracker = RequestTracker::new();
             tracker.set_classifier_progress(updater);
             for chunk in chunks {
-                record_reply_end(&tracker, chunk);
+                record_reply_end(&tracker, chunk, is_single_choice);
             }
-            progress.reply_tool_call()
+            (
+                progress.reply_tool_call(),
+                progress.reply_single_choice_stop(),
+            )
         }
-        use FinishReason::{Stop, ToolCalls};
+        use FinishReason::{Length, Stop, ToolCalls};
 
         let both = chunk(&[Some(Stop), Some(ToolCalls)]);
-        assert_eq!(recorded(&[both]), Some(true));
+        assert_eq!(recorded(&[both], false), (Some(true), Some(false)));
         // A choice that stops later does not clear it.
         let then_stop = [chunk(&[Some(ToolCalls)]), chunk(&[Some(Stop)])];
-        assert_eq!(recorded(&then_stop), Some(true));
-        assert_eq!(recorded(&[chunk(&[Some(Stop)])]), Some(false));
-        assert_eq!(recorded(&[chunk(&[None])]), None);
+        assert_eq!(recorded(&then_stop, false), (Some(true), Some(false)));
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)])], false),
+            (Some(false), Some(false))
+        );
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)])], true),
+            (Some(false), Some(true))
+        );
+        assert_eq!(
+            recorded(&[chunk(&[Some(Length)])], true),
+            (Some(false), Some(false))
+        );
+        assert_eq!(recorded(&[chunk(&[None])], true), (None, None));
+
+        for finishes in [[Stop, Length], [Length, Stop]] {
+            let chunks = finishes.map(|finish| chunk(&[Some(finish)]));
+            assert_eq!(recorded(&chunks, true), (Some(false), Some(false)));
+        }
+
+        let error = Annotated::from_error("invalid choice index 1");
+        assert_eq!(recorded(std::slice::from_ref(&error), true), (None, None));
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)]), error], true),
+            (Some(false), Some(false))
+        );
     }
 
     fn glm47_stream_chunk(
@@ -14658,7 +15460,87 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn exact_routing_rejects_image_placeholder_count_mismatch() {
+    fn generate_image_routing_needs_metadata_without_chat_preprocessing() {
+        let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
+        std::fs::write(
+            model_dir.path().join("config.json"),
+            serde_json::json!({
+                "architectures": ["Qwen3VLForConditionalGeneration"],
+                "model_type": "qwen3_vl",
+                "image_token_id": 151655,
+                "eos_token_id": 2,
+                "max_position_embeddings": 8192,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut card = ModelDeploymentCard::load_from_disk(model_dir.path(), None).unwrap();
+        let tokenizer_card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.tokenizer = tokenizer_card.tokenizer;
+        card.kv_cache_block_size = 16;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        assert!(card.prompt_formatter.is_none());
+        assert!(card.chat_template_file.is_none());
+
+        let routing = GenerateImageRouting::try_new(&card, None).unwrap().unwrap();
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let (info, hashes) = routing
+            .data_url_image_routing(&[7, 151655, 8], &[url])
+            .unwrap();
+        assert_eq!(hashes, [OpenAIPreprocessor::hash_image_url(url)]);
+        assert!(info.expanded_prompt_len > 3);
+        assert_eq!(info.routing_token_ids.len() % 16, 0);
+
+        card.tokenizer = None;
+        assert!(
+            GenerateImageRouting::try_new(&card, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn generate_image_routing_rejects_unverified_kimi_structural_spans() {
+        let model_dir = mm_routing::dmm::tests::kimi_k3_model_dir("kimi_k3");
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+            "moonshotai/Kimi-K3",
+            Some("kimi_k3"),
+            model_dir.path(),
+        )
+        .unwrap();
+        let routing = GenerateImageRouting {
+            tokenizer: Arc::new(RoutingTestTokenizer {
+                atomic_controls: true,
+                fail_plain_text: false,
+            }),
+            counter,
+            image_token_id: 163605,
+            prompt_layout: RoutingImagePromptLayout::KimiK3 {
+                media_begin: 163602,
+                media_content: 163603,
+                media_end: 163604,
+            },
+            context_length: 8192,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        };
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        assert!(
+            routing
+                .data_url_image_routing(&[7, 163605, 8], &[url])
+                .is_none(),
+            "Generate must keep token-only routing without a verified worker span contract"
+        );
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn exact_image_routing_counts_and_fails_closed() {
         let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "Qwen/Qwen3-VL-2B-Instruct",
@@ -14696,6 +15578,101 @@ mod tests {
                 .build_mm_exact_routing_info(&image, &[7, 10, 10, 8], None)
                 .is_none(),
             "extra placeholder must fail closed at the production boundary"
+        );
+
+        let two_images = [0x1234, 0x5678].map(|mm_hash| MmRoutingEntry::Image {
+            mm_hash,
+            width: 1,
+            height: 1,
+        });
+        assert!(
+            preprocessor
+                .build_mm_exact_routing_info(&two_images, &[7, 10, 10, 8], None)
+                .is_none(),
+            "chat must reject adjacent pads too"
+        );
+        assert!(
+            preprocessor
+                .build_mm_exact_routing_info(&two_images, &[7, 10, 8, 10, 9], None)
+                .is_some(),
+            "separated chat image pads remain supported"
+        );
+
+        let routing = GenerateImageRouting {
+            tokenizer: preprocessor.tokenizer.clone(),
+            counter: preprocessor.image_token_counter.take().unwrap(),
+            image_token_id: 10,
+            prompt_layout: RoutingImagePromptLayout::RepeatedPad,
+            context_length: preprocessor.context_length as usize,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        };
+        use base64::Engine;
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let url = format!("data:image/png;base64,{png}");
+        let n = routing.counter.count_tokens(1, 1).unwrap();
+        let (info, mm_hashes) = routing
+            .data_url_image_routing(&[7, 10, 8], &[&url])
+            .expect("data URL image routing");
+        let mm_hash = xxhash_rust::xxh3::xxh3_64(url.as_bytes());
+        assert_eq!(mm_hashes, [mm_hash]);
+        let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(mm_hash);
+        let mut expected = vec![7];
+        expected.extend(std::iter::repeat_n(fill, n));
+        expected.push(8);
+        assert_eq!(info.expanded_prompt_len, expected.len());
+        expected.resize(expected.len().div_ceil(16) * 16, 0);
+        assert_eq!(info.routing_token_ids, expected);
+
+        // A valid header must not hide a malformed base64 tail.
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .unwrap();
+        bytes.resize(bytes.len() + 100_000, 0);
+        let long_url = format!(
+            "data:image/png;base64,{}!!!!",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        );
+        assert!(
+            routing
+                .data_url_image_routing(&[7, 10, 8], &[&long_url])
+                .is_none()
+        );
+
+        assert!(
+            OpenAIPreprocessor::data_url_image_dims(
+                long_url.strip_prefix("data:").unwrap(),
+                RoutingImageDimensionPolicy::Encoded,
+            )
+            .is_err(),
+            "chat image dimensions must reject a malformed base64 tail"
+        );
+
+        for (name, token_ids, url) in [
+            (
+                "malformed data URL",
+                &[7, 10, 8][..],
+                "data:image/png;base64,!!",
+            ),
+            ("remote URL", &[7, 10, 8], "https://example.com/a.png"),
+            ("missing placeholder", &[7, 8], url.as_str()),
+            ("already expanded", &[7, 10, 10, 8], url.as_str()),
+        ] {
+            assert!(
+                routing.data_url_image_routing(token_ids, &[url]).is_none(),
+                "{name}"
+            );
+        }
+        assert!(
+            routing
+                .data_url_image_routing(&[7, 10, 10, 8], &[&url, &url])
+                .is_none(),
+            "adjacent placeholders merge into one worker image run"
+        );
+        assert!(
+            routing
+                .data_url_image_routing(&[7, 10, 8, 10, 9], &[&url, &url])
+                .is_some()
         );
     }
 
@@ -14807,6 +15784,27 @@ mod tests {
                 .is_none(),
             "missing rendered-text length must fail closed"
         );
+
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let generate = GenerateImageRouting {
+            tokenizer: preprocessor.tokenizer.clone(),
+            counter: preprocessor.image_token_counter.take().unwrap(),
+            image_token_id: 18,
+            prompt_layout: preprocessor.routing_image_prompt_layout.unwrap(),
+            context_length: 4096,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        };
+        for text_len in [4, 4000] {
+            let mut token_ids = vec![7; text_len];
+            token_ids.extend([18, 8, 18, 9, 18]);
+            assert!(
+                generate
+                    .data_url_image_routing(&token_ids, &[url; 3])
+                    .is_none(),
+                "Generate must fail closed without a verified text budget"
+            );
+        }
     }
 
     #[cfg(feature = "mm-routing")]
@@ -16663,7 +17661,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 Some(100),
-                PreprocessRequestOptions::default()
+                &PreprocessRequestOptions::default()
             ),
             Some(90)
         );
@@ -16671,7 +17669,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 Some(100),
-                PreprocessRequestOptions {
+                &PreprocessRequestOptions {
                     preserve_omitted_max_tokens: true,
                     ..Default::default()
                 },
@@ -16682,7 +17680,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 None,
-                PreprocessRequestOptions::default()
+                &PreprocessRequestOptions::default()
             ),
             None
         );
@@ -16690,7 +17688,7 @@ mod tests {
             OpenAIPreprocessor::omitted_max_tokens_default(
                 10,
                 Some(0),
-                PreprocessRequestOptions::default()
+                &PreprocessRequestOptions::default()
             ),
             Some(0)
         );
@@ -17011,6 +18009,232 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_auto_truncation_dispatches_only_the_retained_text_turn() {
+        use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+
+        // Isolate the process-global histograms from other tests.
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::responses_auto_truncation_dispatches_only_the_retained_text_turn"
+            ),
+            &[],
+        ) {
+            return;
+        }
+
+        let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
+            r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
+                "model":{"type":"WordLevel","unk_token":"[UNK]",
+                         "vocab":{"[UNK]":0,"instructions":1,"latest":2,"old":3,"answer":4,"tail":5,"hello":6}}}"#,
+            "{% for m in messages %}{{ m.content }} {% endfor %}",
+        );
+        let response_request = |input| {
+            let request: NvCreateResponse = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "instructions": "instructions",
+                "max_output_tokens": 8,
+                "input": input
+            }))
+            .unwrap();
+            NvCreateChatCompletionRequest::try_from(request).unwrap()
+        };
+        let input = serde_json::json!([
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "latest"}
+        ]);
+        let request = response_request(input.clone());
+        let mut phased_input = input.clone();
+        phased_input[1]["phase"] = serde_json::json!("commentary");
+        let phased_request = response_request(phased_input);
+        let mut assistant_greeting_input = input.clone();
+        assistant_greeting_input.as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"role": "assistant", "content": "hello"}),
+        );
+        let assistant_greeting_request = response_request(assistant_greeting_input);
+        let mut assistant_tail_input = input;
+        assistant_tail_input
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"role": "assistant", "content": "tail"}));
+        let assistant_tail_request = response_request(assistant_tail_input);
+        let full_prompt: &[u32] = &[1, 3, 4, 3, 4, 2];
+        let retained_prompt: &[u32] = &[1, 2];
+        let retained_with_greeting: &[u32] = &[1, 6, 2];
+        let retained_with_assistant: &[u32] = &[1, 2, 5];
+        for (request, prompt_overflow, total_overflow, auto, max_output, expected_prompt) in [
+            (&request, true, true, false, 8, None),
+            (&request, true, true, true, 8, Some(retained_prompt)),
+            (&request, true, false, false, 8, Some(full_prompt)),
+            (&request, true, false, true, 8, Some(retained_prompt)),
+            (&request, true, false, true, 9, None),
+            (&request, false, false, true, 8, Some(full_prompt)),
+            (&phased_request, true, true, true, 8, None),
+            (
+                &assistant_greeting_request,
+                true,
+                true,
+                true,
+                7,
+                Some(retained_with_greeting),
+            ),
+            (
+                &assistant_tail_request,
+                true,
+                true,
+                true,
+                7,
+                Some(retained_with_assistant),
+            ),
+        ] {
+            let mut mdc = mdc.clone();
+            mdc.runtime_config
+                .set_engine_specific(
+                    TOKEN_BUDGET_RUNTIME_KEY,
+                    token_budget(10, prompt_overflow, total_overflow),
+                )
+                .unwrap();
+            let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+            let mut request = request.clone();
+            request.inner.max_completion_tokens = Some(max_output);
+            let mut context = PipelineContext::new(request);
+            if auto {
+                context.insert(
+                    responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+                    true,
+                );
+            }
+            let capture = Arc::new(PromptRecordingBackend::default());
+            let preprocess = STAGE_DURATION_SECONDS.with_label_values(&[STAGE_PREPROCESS]);
+            let counts = || {
+                [
+                    TEMPLATE_SECONDS.get_sample_count(),
+                    TOKENIZE_SECONDS.get_sample_count(),
+                    preprocess.get_sample_count(),
+                ]
+            };
+            let before = counts();
+            let result = Operator::generate(preprocessor.as_ref(), context, capture.clone()).await;
+            let case = (prompt_overflow, total_overflow, auto, max_output);
+            assert_eq!(counts(), before.map(|count| count + 1), "{case:?}");
+            let requests = capture.requests.lock().unwrap();
+            if let Some(expected_prompt) = expected_prompt {
+                let [dispatched] = requests.as_slice() else {
+                    panic!(
+                        "{case:?}: expected one dispatched prompt, got {}",
+                        requests.len()
+                    );
+                };
+                assert_eq!(dispatched.token_ids.as_slice(), expected_prompt, "{case:?}");
+                assert_eq!(
+                    dispatched.stop_conditions.max_tokens,
+                    Some(max_output),
+                    "{case:?}"
+                );
+            } else {
+                let Err(error) = result else {
+                    panic!("{case:?}: over-budget input must fail");
+                };
+                assert!(
+                    matches!(
+                        error
+                            .downcast_ref::<DynamoError>()
+                            .and_then(DynamoError::public_details),
+                        Some(PublicDetails::ContextLength { .. })
+                    ),
+                    "{error:#}"
+                );
+                assert!(requests.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_auto_truncation_stops_after_cancelled_encode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancellingTokenizer {
+            context: Arc<dyn AsyncEngineContext>,
+            encodes: AtomicUsize,
+        }
+
+        impl dynamo_tokenizers::traits::Encoder for CancellingTokenizer {
+            fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+                self.encodes.fetch_add(1, Ordering::Relaxed);
+                self.context.kill();
+                Ok(Encoding::Sp(vec![0; input.split_whitespace().count()]))
+            }
+
+            fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+                inputs.iter().map(|input| self.encode(input)).collect()
+            }
+        }
+
+        impl dynamo_tokenizers::traits::Decoder for CancellingTokenizer {
+            fn decode(
+                &self,
+                _: &[TokenIdType],
+                _: bool,
+            ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+                panic!("cancelled preprocessing must not decode")
+            }
+        }
+
+        impl Tokenizer for CancellingTokenizer {}
+
+        let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
+            r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
+                "model":{"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0}}}"#,
+            "{% for m in messages %}{{ m.content }} {% endfor %}",
+        );
+        // The full prompt needs three tokens. Cover both a would-be retry and a
+        // would-be dispatch when the first render fits.
+        for max_completion_tokens in [8, 7] {
+            let mut mdc = mdc.clone();
+            mdc.runtime_config
+                .set_engine_specific(TOKEN_BUDGET_RUNTIME_KEY, token_budget(10, true, true))
+                .unwrap();
+            let Ok(mut preprocessor) = Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap())
+            else {
+                panic!("test preprocessor unexpectedly shared");
+            };
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "old question"},
+                        {"role": "user", "content": "latest"}
+                    ],
+                    "max_completion_tokens": max_completion_tokens
+                }))
+                .unwrap();
+            let mut context = PipelineContext::new(request);
+            context.insert(
+                responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+                true,
+            );
+            let tokenizer = Arc::new(CancellingTokenizer {
+                context: context.context(),
+                encodes: AtomicUsize::new(0),
+            });
+            preprocessor.tokenizer = tokenizer.clone();
+
+            let backend = Arc::new(PromptRecordingBackend::default());
+            let result = Operator::generate(&preprocessor, context, backend.clone()).await;
+            let Err(error) = result else {
+                panic!("request cancelled during encode must return an error");
+            };
+            assert!(dynamo_runtime::error::request_was_cancelled(error.as_ref()));
+            assert_eq!(tokenizer.encodes.load(Ordering::Relaxed), 1);
+            assert!(backend.requests.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn test_completion_operator_rejects_token_budget_overflow() {
         let mut mdc = ModelDeploymentCard::load_from_disk(
             "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
@@ -17223,7 +18447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_operator_tells_the_classifier_a_reply_ended_in_a_tool_call() {
+    async fn chat_operator_reports_reply_end_after_tool_parsing() {
         let mut mdc = ModelDeploymentCard::load_from_disk(
             "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
@@ -17245,22 +18469,38 @@ mod tests {
             "tool_choice": "auto",
         }))
         .unwrap();
-        let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
-        let next: Arc<
-            dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
-        > = Arc::new(RepliesWith {
-            text: r#"<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>"#,
-            classifier_progress,
-        });
+        for (text, tool_call) in [
+            (
+                r#"<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>"#,
+                true,
+            ),
+            ("The weather is clear.", false),
+        ] {
+            let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
+            let next: Arc<
+                dyn AsyncEngine<
+                        SingleIn<PreprocessedRequest>,
+                        ManyOut<Annotated<BackendOutput>>,
+                        Error,
+                    >,
+            > = Arc::new(RepliesWith {
+                text,
+                classifier_progress,
+            });
 
-        let mut stream =
-            Operator::generate(preprocessor.as_ref(), PipelineContext::new(request), next)
-                .await
-                .unwrap();
-        while stream.next().await.is_some() {}
+            let mut stream = Operator::generate(
+                preprocessor.as_ref(),
+                PipelineContext::new(request.clone()),
+                next,
+            )
+            .await
+            .unwrap();
+            while stream.next().await.is_some() {}
 
-        // The worker finished with `stop`; only the tool-call parser makes that `tool_calls`.
-        assert_eq!(progress.reply_tool_call(), Some(true));
+            // The worker reports stop in both cases. The parser turns the tool reply into ToolCalls.
+            assert_eq!(progress.reply_tool_call(), Some(tool_call));
+            assert_eq!(progress.reply_single_choice_stop(), Some(!tool_call));
+        }
     }
 
     /// Records dispatched requests, then fails before any output.
@@ -17855,6 +19095,7 @@ mod tests {
         let normalized = NormalizedArgsRequest {
             named_tool: None,
             inner: &request,
+            messages_override: None,
             normalize_tool_call_args: true,
             continue_final_message: true,
             final_message_start_tag: None,
@@ -17900,6 +19141,7 @@ mod tests {
                 .render_prompt(&NormalizedArgsRequest {
                     named_tool: None,
                     inner: request,
+                    messages_override: None,
                     normalize_tool_call_args: false,
                     continue_final_message: true,
                     final_message_start_tag: None,
@@ -20925,6 +22167,74 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k3_complete_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_complete_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
+        ));
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi-k3"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_reasoning_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_reasoning_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            None,
+            Some("kimi_k3"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_streaming_opt_in_does_not_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_streaming_opt_in_does_not_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "true"),
+            ],
+        ) {
+            return;
+        }
+        assert!(!OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
     fn gemma4_paired_parsers_legacy_route_defers_nothing_with_thinking_off() {
         if crate::test_utils::run_isolated(
             concat!(
@@ -21111,19 +22421,14 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn exif_dimension_policy_is_limited_to_kimi_k3_vllm_url_passthrough() {
+    fn exif_dimension_policy_is_limited_to_vllm_url_passthrough() {
         use dynamo_model_card::local_model::runtime_config::{
             ModelRuntimeConfig, SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
         };
 
-        let kimi_k3 = Some(RoutingImagePromptLayout::KimiK3 {
-            media_begin: 1,
-            media_content: 2,
-            media_end: 3,
-        });
         let mut runtime_config = ModelRuntimeConfig::default();
         assert_eq!(
-            routing_image_dimension_policy(&runtime_config, false, kimi_k3),
+            routing_image_dimension_policy(&runtime_config, false),
             RoutingImageDimensionPolicy::Encoded
         );
 
@@ -21132,7 +22437,7 @@ mod tests {
             .set_engine_specific(SGLANG_GENERATE_CAPABILITY, true)
             .unwrap();
         assert_eq!(
-            routing_image_dimension_policy(&sglang_config, false, kimi_k3),
+            routing_image_dimension_policy(&sglang_config, false),
             RoutingImageDimensionPolicy::Encoded
         );
 
@@ -21140,19 +22445,11 @@ mod tests {
             .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
             .unwrap();
         assert_eq!(
-            routing_image_dimension_policy(&runtime_config, false, kimi_k3),
+            routing_image_dimension_policy(&runtime_config, false),
             RoutingImageDimensionPolicy::ExifTransposed
         );
         assert_eq!(
-            routing_image_dimension_policy(&runtime_config, true, kimi_k3),
-            RoutingImageDimensionPolicy::Encoded
-        );
-        assert_eq!(
-            routing_image_dimension_policy(
-                &runtime_config,
-                false,
-                Some(RoutingImagePromptLayout::RepeatedPad),
-            ),
+            routing_image_dimension_policy(&runtime_config, true),
             RoutingImageDimensionPolicy::Encoded
         );
     }
@@ -21220,6 +22517,7 @@ mod tests {
             OpenAIPreprocessor::dimensions_from_image_bytes(
                 &jpeg,
                 RoutingImageDimensionPolicy::Encoded,
+                true,
             )
             .unwrap(),
             (2, 1)
@@ -21228,10 +22526,48 @@ mod tests {
             OpenAIPreprocessor::dimensions_from_image_bytes(
                 &jpeg,
                 RoutingImageDimensionPolicy::ExifTransposed,
+                true,
             )
             .unwrap(),
             (1, 2)
         );
+    }
+
+    /// A 2x1 WebP whose EXIF (orientation 6) the 4 KiB fetch cuts off needs
+    /// the 64 KiB fetch; if that cuts it off too, the stored size is used.
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn exif_transposed_dimensions_use_stored_size_when_exif_is_cut_off() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::webp::WebPEncoder};
+
+        let mut exif = vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
+            0,
+        ];
+        exif.resize(40 * 1024, 0);
+        let mut webp = Vec::new();
+        let mut encoder = WebPEncoder::new_lossless(&mut webp);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&[0; 6], 2, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let dims = |bytes: &[u8], last_attempt| {
+            OpenAIPreprocessor::dimensions_from_image_bytes(
+                bytes,
+                RoutingImageDimensionPolicy::ExifTransposed,
+                last_attempt,
+            )
+        };
+
+        assert_eq!(dims(&webp, false).unwrap(), (1, 2));
+        let cut = &webp[..4 * 1024];
+        assert!(dims(cut, false).is_err());
+        assert_eq!(dims(cut, true).unwrap(), (2, 1));
+        // A declared 4 GiB EXIF chunk is never allocated.
+        let chunk = webp.windows(4).position(|w| w == b"EXIF").unwrap();
+        let mut huge = webp[..chunk + 8].to_vec();
+        huge[chunk + 4..].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert_eq!(dims(&huge, true).unwrap(), (2, 1));
     }
 
     /// Rotating S3 / GCS / Azure SAS signatures change the URL and
