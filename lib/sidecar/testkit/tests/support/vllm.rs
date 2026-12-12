@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_mocker::common::protocols::EngineType;
+use dynamo_model_card::local_model::runtime_config::{
+    TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+    TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
@@ -585,6 +589,21 @@ impl ProcessFixture for Fixture {
         assert!(card.runtime_config.tool_call_parser.is_none());
         assert!(card.runtime_config.reasoning_parser.is_none());
         assert_eq!(card.effective_context_length(), 4096);
+        // The mock engine reports vllm-proto 0.6 and no reasoning parser.
+        assert_eq!(
+            card.runtime_config
+                .get_engine_specific::<bool>(
+                    TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY
+                )
+                .unwrap(),
+            Some(false)
+        );
+        assert!(
+            !card
+                .runtime_config
+                .runtime_data
+                .contains_key(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+        );
     }
 }
 

@@ -398,14 +398,19 @@ Parsers marked **Force-reasoning: Yes** start reasoning without an opening tag. 
         token. Requests that allow tool calls keep tool-call parsing. To apply
         JSON constraints immediately even when the prompt
         ends in `<think>`, use these settings on the Python workers launched
-        with `python -m dynamo.sglang` or `python -m dynamo.vllm`:
+        with `python -m dynamo.sglang` or `python -m dynamo.vllm`, or on the
+        vLLM and SGLang sidecars:
 
         - **SGLang:** Leave the engine's `--reasoning-parser` unset.
-        - **vLLM:** Leave the engine's `--reasoning-parser` unset, or pass
-          `--structured-outputs-config '{"enable_in_reasoning":true}'`.
+        - **vLLM:** On the Python worker, leave the engine's `--reasoning-parser`
+          unset or pass
+          `--structured-outputs-config '{"enable_in_reasoning":true}'`. On the
+          vLLM sidecar, start vllm-rs with `--reasoning-parser none`; its
+          default, `auto`, picks the model's parser.
 
-        The vLLM and SGLang sidecars advertise a native reasoning gate when
-        detected and leave grammar timing unspecified otherwise. For the open
+        The vLLM sidecar reports that JSON constraints apply from the first
+        token only when its gRPC server reports vllm-proto 0.6.0 or later;
+        with an older server, grammar timing is unspecified. For the open
         `<think>` case above, Dynamo retains reasoning parsing.
 
         When streaming JSON directly, Dynamo skips reasoning parsing and
