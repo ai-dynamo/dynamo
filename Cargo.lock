@@ -2876,6 +2876,7 @@ version = "1.9.0"
 dependencies = [
  "blake3",
  "prost 0.13.5",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
  "thiserror 2.0.18",

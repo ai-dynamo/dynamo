@@ -18,4 +18,6 @@ pub mod service;
 
 pub use backends::clock::{Clock, ManualClock, SystemClock};
 pub use backends::dynamodb::{ConnectError, DynamoDbConfig, DynamoDbPoolStore};
+pub use backends::routing_policy::{DynamoDbRoutingPolicyStore, MemoryRoutingPolicyStore};
+pub use pool_discovery::{RoutingPolicyStore, RoutingPolicyStoreError};
 pub use service::{PoolDiscoveryBackend, Tls, routes, serve};

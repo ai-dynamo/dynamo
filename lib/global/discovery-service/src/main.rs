@@ -52,8 +52,9 @@ use dynamo_global_discovery_service::backends::kubernetes::{
 use dynamo_global_discovery_service::backends::memory::{MemoryPoolStore, StaticReplicaDirectory};
 use dynamo_global_discovery_service::backends::registered::RegisteredPoolDirectory;
 use dynamo_global_discovery_service::backends::routers::RouterStore;
+use dynamo_global_discovery_service::backends::routing_policy::MemoryRoutingPolicyStore;
 use dynamo_global_discovery_service::pool_discovery::{
-    PoolDirectory, PoolRegistrar, RouterReplica, RouterReplicaId,
+    PoolDirectory, PoolRegistrar, RouterReplica, RouterReplicaId, RoutingPolicyStore,
 };
 use dynamo_global_discovery_service::service::{self, PoolDiscoveryBackend, Tls};
 use kube::Client;
@@ -495,16 +496,28 @@ fn lease(args: &Args) -> Result<Lease> {
 async fn registration_storage(
     args: &Args,
     lease: Lease,
-) -> Result<(Arc<PoolDirectory>, Arc<dyn PoolRegistrar>, Arc<RouterStore>)> {
+) -> Result<(
+    Arc<PoolDirectory>,
+    Arc<dyn PoolRegistrar>,
+    Arc<RouterStore>,
+    Arc<dyn RoutingPolicyStore>,
+)> {
     match args.registration_storage {
         RegistrationStorage::Memory => {
             let store = Arc::new(MemoryPoolStore::new(lease));
-            Ok((store.clone(), store, Arc::new(RouterStore::memory(lease))))
+            Ok((
+                store.clone(),
+                store,
+                Arc::new(RouterStore::memory(lease)),
+                Arc::new(MemoryRoutingPolicyStore::new()),
+            ))
         }
         RegistrationStorage::Dynamodb => {
             let store = connect_dynamodb(lease, dynamodb_config(args)?).await?;
             let routers = Arc::new(store.router_store());
-            Ok((store.clone(), store, routers))
+            let routing_policy: Arc<dyn RoutingPolicyStore> =
+                Arc::new(store.routing_policy_store());
+            Ok((store.clone(), store, routers, routing_policy))
         }
     }
 }
@@ -541,13 +554,15 @@ async fn connect_dynamodb(lease: Lease, config: DynamoDbConfig) -> Result<Arc<Dy
 
 /// Pools from registrations; router replicas from `--router`.
 async fn registrations_backend(args: &Args) -> Result<PoolDiscoveryBackend> {
-    let (pools, registrar, registrations) = registration_storage(args, lease(args)?).await?;
+    let (pools, registrar, registrations, routing_policy) =
+        registration_storage(args, lease(args)?).await?;
     if args.router_discovery == RouterDiscovery::Registrations {
         return Ok(PoolDiscoveryBackend {
             pools,
             routers: registrations.clone(),
             registrar: Some(registrar),
             router_registrar: Some(registrations),
+            routing_policy: Some(routing_policy),
         });
     }
     if args.routers.is_empty() {
@@ -561,6 +576,7 @@ async fn registrations_backend(args: &Args) -> Result<PoolDiscoveryBackend> {
         routers: Arc::new(StaticReplicaDirectory::new(args.routers.clone())),
         registrar: Some(registrar),
         router_registrar: None,
+        routing_policy: Some(routing_policy),
     })
 }
 
@@ -597,7 +613,7 @@ async fn mcs_backend(args: &Args, mcs: McsImplementation) -> Result<PoolDiscover
         );
     };
     let lease = lease(args)?;
-    let (registrations, registrar, _) = registration_storage(args, lease).await?;
+    let (registrations, registrar, _, routing_policy) = registration_storage(args, lease).await?;
     let client = kubernetes_client()
         .await
         .context("create the Kubernetes client")?;
@@ -619,6 +635,7 @@ async fn mcs_backend(args: &Args, mcs: McsImplementation) -> Result<PoolDiscover
         routers: Arc::new(McsReplicaDirectory::new(client, &router, mcs)),
         registrar: Some(registrar),
         router_registrar: None,
+        routing_policy: Some(routing_policy),
     })
 }
 
