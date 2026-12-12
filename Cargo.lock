@@ -3890,6 +3890,7 @@ version = "1.9.0"
 dependencies = [
  "async-trait",
  "criterion",
+ "dynamo-error",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
@@ -3902,6 +3903,7 @@ dependencies = [
  "rustc-hash 2.1.2",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
