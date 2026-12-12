@@ -4,16 +4,18 @@
 //! Request dispatch, encoder-result release, and cancellation settlement.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, LLMEngineOutputExt,
     PreprocessedRequest, usage,
 };
 use futures::stream::BoxStream;
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use super::TrtllmEngine;
-use crate::client;
+use crate::client::{self, TrtllmClient};
 use crate::convert::{
     ResponseState, build_encode_request, build_generate_request_with_routing,
     validate_remote_media_urls,
@@ -64,6 +66,43 @@ impl Drop for EncoderHandoffCleanup {
 /// accumulated so far.
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
     LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
+}
+
+async fn drain_expired(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Abort a cancelled handoff decode request TensorRT-LLM never answered. The
+/// adapter sends no abort before a first token, so this is the engine's only one.
+/// Shutdown interrupts the abort.
+async fn abort_undrained_decode(
+    client: &TrtllmClient,
+    request_id: &str,
+    timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    tracing::warn!(
+        request_id,
+        ?timeout,
+        "Cancelled TensorRT-LLM decode request produced no first token before the drain deadline; forcing abort"
+    );
+    tokio::select! {
+        biased;
+        _ = shutdown => {}
+        result = client.abort(request_id.to_string()) => {
+            if let Err(error) = result {
+                // Escaped: the message embeds the engine's gRPC status text.
+                tracing::warn!(
+                    request_id,
+                    error = %error.to_string().escape_debug(),
+                    "TensorRT-LLM Control.Abort failed"
+                );
+            }
+        }
+    }
 }
 
 impl TrtllmEngine {
@@ -226,11 +265,13 @@ impl TrtllmEngine {
         let mut shutdown_cancellation = Box::pin(async move { shutdown.cancelled().await });
 
         // Dispatch and response headers need the same protection as streaming.
-        let stream = tokio::select! {
-            biased;
-            _ = &mut request_cancellation, if !needs_cancellation_deferral => None,
-            _ = &mut shutdown_cancellation => None,
-            result = async {
+        // One deadline, set at the first deferred cancellation, bounds the header
+        // and first-token waits; a silent engine then gets `Control.Abort`.
+        let drain_timeout = self.decode_cancel_drain_timeout;
+        let mut drain_deadline: Option<Instant> = None;
+        // Scoped so the dispatch, and its borrow of `request_id`, ends here.
+        let stream = {
+            let dispatch = async {
                 validate_remote_media_urls(&request, self.allow_remote_media_urls)?;
                 let proto_request = build_generate_request_with_routing(
                     request,
@@ -240,28 +281,78 @@ impl TrtllmEngine {
                     self.mode,
                     use_dp_targeting,
                 )?;
-                client.generate(
-                    proto_request,
-                    target_dp_rank,
-                    parent_affinity.as_deref().zip(self.subagent_affinity_auth_key.as_deref()),
-                ).await
-            } => Some(result?),
+                client
+                    .generate(
+                        proto_request,
+                        target_dp_rank,
+                        parent_affinity
+                            .as_deref()
+                            .zip(self.subagent_affinity_auth_key.as_deref()),
+                    )
+                    .await
+            };
+            tokio::pin!(dispatch);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut request_cancellation, if drain_deadline.is_none() => {
+                        if !needs_cancellation_deferral {
+                            break None;
+                        }
+                        drain_deadline = Some(Instant::now() + drain_timeout);
+                    }
+                    _ = &mut shutdown_cancellation => break None,
+                    _ = drain_expired(drain_deadline) => {
+                        abort_undrained_decode(
+                            client,
+                            &request_id,
+                            drain_timeout,
+                            &mut shutdown_cancellation,
+                        )
+                        .await;
+                        break None;
+                    }
+                    result = &mut dispatch => break Some(result?),
+                }
+            }
         };
         let Some(mut stream) = stream else {
             let output = cancelled(&state);
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
+        let abort_client = needs_cancellation_deferral.then(|| client.clone());
 
         Ok(Box::pin(async_stream::stream! {
             let mut is_transfer_settled = false;
             loop {
+                if drain_deadline.is_some() && is_transfer_settled {
+                    yield Ok(cancelled(&state));
+                    break;
+                }
                 tokio::select! {
                     biased;
-                    _ = &mut request_cancellation, if !needs_cancellation_deferral || is_transfer_settled => {
+                    _ = &mut request_cancellation, if drain_deadline.is_none() => {
+                        if needs_cancellation_deferral && !is_transfer_settled {
+                            drain_deadline = Some(Instant::now() + drain_timeout);
+                            continue;
+                        }
                         yield Ok(cancelled(&state));
                         break;
                     }
                     _ = &mut shutdown_cancellation => {
+                        yield Ok(cancelled(&state));
+                        break;
+                    }
+                    _ = drain_expired(drain_deadline), if drain_deadline.is_some() => {
+                        if let Some(client) = &abort_client {
+                            abort_undrained_decode(
+                                client,
+                                &request_id,
+                                drain_timeout,
+                                &mut shutdown_cancellation,
+                            )
+                            .await;
+                        }
                         yield Ok(cancelled(&state));
                         break;
                     }

@@ -31,6 +31,9 @@ use crate::proto as pb;
 
 mod generation;
 
+/// TensorRT-LLM 1.4.0rc2's default `CacheTransceiverConfig.kv_transfer_timeout_ms`, in seconds.
+pub const DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS: u64 = 60;
+
 const ALREADY_STARTED: &str = "TensorRT-LLM sidecar has already started";
 const LOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_INITIAL_LOAD_AGE: Duration = Duration::from_secs(5);
@@ -100,6 +103,9 @@ pub struct TrtllmEngine {
     /// Cancelled once TensorRT-LLM stops serving after `start`, with the reason set first.
     lost: CancellationToken,
     lost_reason: Arc<std::sync::OnceLock<String>>,
+    /// How long a cancelled handoff decode request waits for headers and its
+    /// first token before the sidecar aborts it.
+    decode_cancel_drain_timeout: Duration,
 }
 
 /// What [`TrtllmEngine::connect`] needs beyond what TensorRT-LLM reports about
@@ -125,6 +131,9 @@ pub struct TrtllmEngineOptions {
     /// sidecar sets it from `DYN_MM_ALLOW_REMOTE_URLS`, the shared media
     /// policy's variable.
     pub allow_remote_media_urls: bool,
+    /// How long a cancelled handoff decode request waits for headers and its
+    /// first token before the engine sends `Control.Abort`.
+    pub decode_cancel_drain_timeout: Duration,
     /// The caller's worker settings, including its disaggregation role, which
     /// TensorRT-LLM does not report. [`TrtllmEngine::connect`] sets
     /// `model_name` to `model_path`, clears `served_model_name`, turns
@@ -146,6 +155,9 @@ impl TrtllmEngineOptions {
             subagent_affinity_auth_key: None,
             structural_tag: None,
             allow_remote_media_urls: true,
+            decode_cancel_drain_timeout: Duration::from_secs(
+                DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS,
+            ),
             worker: WorkerConfig::default(),
         }
     }
@@ -207,7 +219,16 @@ impl TrtllmEngine {
             load_failed: CancellationToken::new(),
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
+            decode_cancel_drain_timeout: Duration::from_secs(
+                DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS,
+            ),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_decode_cancel_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.decode_cancel_drain_timeout = timeout;
+        self
     }
 
     /// Shorten supervision so failure-path tests do not wait out production limits.
@@ -256,6 +277,7 @@ impl TrtllmEngine {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            decode_cancel_drain_timeout,
             worker: base,
         } = options;
         let mode = base.disaggregation_mode;
@@ -274,6 +296,7 @@ impl TrtllmEngine {
         let mut engine = Self::new(endpoint, transport, model.clone(), mode);
         engine.subagent_affinity_auth_key = subagent_affinity_auth_key;
         engine.allow_remote_media_urls = allow_remote_media_urls;
+        engine.decode_cancel_drain_timeout = decode_cancel_drain_timeout;
         engine.route_to_encoder = base.route_to_encoder;
         // Off by default: TensorRT-LLM's xgrammar rejects several tag formats (NVIDIA/TensorRT-LLM#19913).
         let structural_tag = resolve_structural_tag(structural_tag.as_ref(), false);
