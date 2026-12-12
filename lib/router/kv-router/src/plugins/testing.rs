@@ -283,6 +283,13 @@ impl SelectionCase {
         self
     }
 
+    /// Whether the prompt counts as prefill load, as
+    /// `WorkerSelectionRequest::tracks_prefill_tokens` returns it.
+    pub fn track_prefill_tokens(mut self, track: bool) -> Self {
+        self.request.track_prefill_tokens = track;
+        self
+    }
+
     /// The caller's priorities, as `RequestInfo::priority_jump` and
     /// `RequestInfo::strict_priority` return them.
     pub fn priority(mut self, priority_jump: f64, strict_priority: u32) -> Self {
