@@ -24,11 +24,16 @@ fn gate_allows(
     recheck_at: &Cell<Option<Instant>>,
 ) -> bool {
     match gate.check(&queued.dispatch_head(policy_class)) {
-        DispatchDecision::Go { target } => {
+        DispatchDecision::Go {
+            target,
+            backend_priority,
+        } => {
             queued.gate_target.set(target);
+            queued.gate_backend_priority.set(backend_priority);
             true
         }
         DispatchDecision::Hold { until } => {
+            queued.gate_backend_priority.set(None);
             // A deadline that already passed arms nothing: re-arming it would wake the actor
             // again at once while the gate still holds.
             if let Some(until) = until.filter(|until| *until > Instant::now()) {
@@ -307,15 +312,19 @@ impl<
             }
             // The request selects under the target its dispatch check judged; the gate learns
             // the head left the queue once, here.
-            if let Some(gate) = &gate {
+            let gate_backend_priority = if let Some(gate) = &gate {
                 queued.request.affinity_target = queued.affinity_target();
                 let target = queued.gate_target.take();
+                let priority = queued.gate_backend_priority.take();
                 let policy_class = &self.profile.class(class_index).name;
                 gate.dispatched(
                     &queued.dispatch_head(policy_class),
                     queued.request.pinned_worker.or(target),
                 );
-            }
+                priority
+            } else {
+                None
+            };
             let prepared = self
                 .turn_prepared
                 .take_for(queued.enqueue_turn, was_refreshed);
@@ -329,6 +338,7 @@ impl<
                 attempt_tx: queued.attempt_tx,
                 lifecycle_transfer: queued.lifecycle_transfer,
                 eligibility_refresh: queued.eligibility_refresh,
+                gate_backend_priority,
             };
             // Admission checks the due time again before selection and before booking or
             // delivery.
