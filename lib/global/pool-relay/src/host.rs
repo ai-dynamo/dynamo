@@ -82,10 +82,27 @@ use dynamo_state_sync::membership::{
 
 pub(crate) const DEFAULT_EXPECTED_UNIQUE_BLOCKS: usize = 1_048_576;
 const DEFAULT_RECOVERY_FETCH_CONCURRENCY: usize = 16;
+
 const DEFAULT_PUBLICATION_THRESHOLD: usize = 16;
 const DEFAULT_PUBLICATION_DELAY: Duration = Duration::from_millis(1);
 const GLOBAL_ROUTERS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const GLOBAL_DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Clones share the relay-wide RPC limits across all endpoint slots.
+#[derive(Clone)]
+struct RecoveryPermits {
+    initial: Arc<Semaphore>,
+    gap: Arc<Semaphore>,
+}
+
+impl RecoveryPermits {
+    fn new(per_class: usize) -> Self {
+        Self {
+            initial: Arc::new(Semaphore::new(per_class)),
+            gap: Arc::new(Semaphore::new(per_class)),
+        }
+    }
+}
 
 fn validate_publication_capacity(expected_unique_blocks: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -1144,7 +1161,7 @@ async fn run_host_supervisor(
     terminal: Arc<HostTerminalState>,
     topology: Arc<TopologyPublisher>,
 ) -> anyhow::Result<()> {
-    let recovery_fetch_permit = Arc::new(Semaphore::new(DEFAULT_RECOVERY_FETCH_CONCURRENCY));
+    let recovery_permits = RecoveryPermits::new(DEFAULT_RECOVERY_FETCH_CONCURRENCY);
     let mut slots: HashMap<EndpointId, EndpointSlotTask> = HashMap::new();
     let mut retired_slots = JoinSet::new();
     let mut catalog_rx = pools.watch_catalog();
@@ -1182,7 +1199,7 @@ async fn run_host_supervisor(
                         metadata_rx,
                         status.clone(),
                         Arc::new(Semaphore::new(1)),
-                        recovery_fetch_permit.clone(),
+                        recovery_permits.clone(),
                         pools.clone(),
                         recovery_attempt_timeout,
                         slot_cancel.clone(),
@@ -1530,7 +1547,7 @@ async fn run_endpoint_slot(
     mut metadata_rx: watch::Receiver<Option<EndpointMembership>>,
     status: SharedEndpointStatus,
     rebuild_permit: Arc<Semaphore>,
-    recovery_fetch_permit: Arc<Semaphore>,
+    recovery_permits: RecoveryPermits,
     pools: Arc<PoolRegistry>,
     recovery_attempt_timeout: Duration,
     cancel: CancellationToken,
@@ -1781,7 +1798,7 @@ async fn run_endpoint_slot(
                 }),
                 membership_watch,
                 rebuild_permit.clone(),
-                recovery_fetch_permit.clone(),
+                recovery_permits.clone(),
                 pools.clone(),
                 recovery_attempt_timeout,
                 cancel.child_token(),
@@ -2077,7 +2094,7 @@ async fn start_endpoint_pool(
     serving_facts: Option<PoolServingFacts>,
     membership_watch: KvSourceMembershipWatch,
     rebuild_permit: Arc<Semaphore>,
-    recovery_fetch_permit: Arc<Semaphore>,
+    recovery_permits: RecoveryPermits,
     pools: Arc<PoolRegistry>,
     recovery_attempt_timeout: Duration,
     cancel: CancellationToken,
@@ -2117,7 +2134,8 @@ async fn start_endpoint_pool(
         membership_watch,
         "pool-relay".to_string(),
         "pool_relay",
-        recovery_fetch_permit,
+        recovery_permits.initial,
+        recovery_permits.gap,
         recovery_attempt_timeout,
         cancel,
     )
@@ -3664,7 +3682,7 @@ mod tests {
             metadata_rx,
             status,
             Arc::new(Semaphore::new(1)),
-            Arc::new(Semaphore::new(1)),
+            RecoveryPermits::new(1),
             registry.clone(),
             Duration::from_secs(1),
             slot_cancel.clone(),
@@ -3758,7 +3776,7 @@ mod tests {
             metadata_rx,
             status,
             Arc::new(Semaphore::new(1)),
-            Arc::new(Semaphore::new(1)),
+            RecoveryPermits::new(1),
             registry.clone(),
             Duration::from_secs(1),
             slot_cancel.clone(),
@@ -3872,7 +3890,7 @@ mod tests {
             metadata_rx,
             status.clone(),
             Arc::new(Semaphore::new(1)),
-            Arc::new(Semaphore::new(1)),
+            RecoveryPermits::new(1),
             registry.clone(),
             Duration::from_secs(1),
             slot_cancel.clone(),
@@ -3951,7 +3969,7 @@ mod tests {
         let registry = Arc::new(registry());
         let mut catalog_rx = registry.watch_catalog();
         let rebuild_permit = Arc::new(Semaphore::new(2));
-        let recovery_fetch_permit = Arc::new(Semaphore::new(2));
+        let recovery_permits = RecoveryPermits::new(2);
         let prefill_cancel = CancellationToken::new();
         let decode_cancel = CancellationToken::new();
         let topology = Arc::new(TopologyPublisher::new(
@@ -3965,7 +3983,7 @@ mod tests {
             prefill_metadata_rx,
             Arc::new(RwLock::new(EndpointSlotStatus::default())),
             rebuild_permit.clone(),
-            recovery_fetch_permit.clone(),
+            recovery_permits.clone(),
             registry.clone(),
             Duration::from_secs(1),
             prefill_cancel.clone(),
@@ -3979,7 +3997,7 @@ mod tests {
             decode_metadata_rx,
             Arc::new(RwLock::new(EndpointSlotStatus::default())),
             rebuild_permit,
-            recovery_fetch_permit,
+            recovery_permits,
             registry.clone(),
             Duration::from_secs(1),
             decode_cancel.clone(),
