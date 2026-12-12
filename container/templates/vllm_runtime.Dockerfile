@@ -268,10 +268,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
-# Keep the upstream Python solve intact: install only Dynamo-owned wheels and
-# suppress transitive dependency resolution unless a later validation proves a
-# missing package must be added explicitly.
-
 # Install Dynamo runtime wheels and the optional GMS wheel.
 # Use --no-deps to prevent dependency conflicts with the upstream solve.
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
@@ -557,6 +553,12 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     /opt/venv/bin/python -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_spec('PyNvVideoCodec') else 0)" && \
     /opt/venv/bin/python -c "import importlib.metadata as m, re, sys; names={re.sub(r'[-_.]+', '-', n).lower() for d in m.distributions() if (n := (d.metadata or {}).get('Name'))}; sys.exit(1 if 'mooncake-transfer-engine-cuda13' in names else 0)" && \
     rm -rf /opt/uv/cache
+{% endif %}
+
+{% if target not in ("dev", "local-dev") %}
+{% set aisim_python = python_executable %}
+{% set aisim_installer = "uv pip install " + pip_target %}
+{% include "templates/aisim_install.Dockerfile" %}
 {% endif %}
 
 # Remove the vLLM source tree shipped in the base image to avoid pytest
