@@ -27,9 +27,9 @@ use super::{
     RouteDoc,
     metrics::process_response_and_observe_metrics,
     openai::{
-        ErrorMessage, ErrorResponse, check_model_serving_ready, check_ready, context_from_headers,
-        error_is_invalid_argument, extract_error_type_from_response, get_or_create_request_id,
-        payload_too_large_error,
+        ErrorMessage, ErrorResponse, MarkErrorResponse, check_model_serving_ready, check_ready,
+        context_from_headers, error_is_invalid_argument, extract_error_type_from_response,
+        get_or_create_request_id, payload_too_large_error,
     },
     service_v2,
 };
@@ -289,7 +289,7 @@ async fn dispatch_audio_transcription(
         .get_transcriptions_engine(&model)
         .map_err(|error| {
             let response = ErrorMessage::from_model_error(&error);
-            inflight.mark_error(extract_error_type_from_response(&response));
+            inflight.mark_error_response(&response);
             response
         })?;
     let mut response_collector = inflight.response_collector();

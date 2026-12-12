@@ -3385,6 +3385,7 @@ name = "dynamo-metrics"
 version = "1.9.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dynamo-env-names",
  "dynamo-error",
  "once_cell",

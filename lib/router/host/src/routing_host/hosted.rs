@@ -341,7 +341,7 @@ impl RoutingHost {
         };
         guard.retarget_worker(target.worker_id);
         if uses_occupancy {
-            tracing::info!(
+            tracing::debug!(
                 router_mode = self.inner.router_mode().telemetry_label(),
                 worker_id = target.worker_id,
                 candidate_count,
@@ -352,7 +352,7 @@ impl RoutingHost {
         } else if target_constraint.is_some() && (!is_direct || has_affinity_session) {
             // `dispatch_exact` (session-affinity hits and explicit targets) logs nothing, while
             // the other non-occupancy paths log from `PushRouter`; keep one line per request.
-            tracing::info!(
+            tracing::debug!(
                 router_mode = self.inner.router_mode().telemetry_label(),
                 worker_id = target.worker_id,
                 dp_rank = ?target.dp_rank,

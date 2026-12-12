@@ -16,6 +16,7 @@ dynamo-env-names = { workspace = true }
 dynamo-error = { workspace = true }
 
 anyhow = { workspace = true }
+chrono = { workspace = true }
 once_cell = { version = "1" }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }

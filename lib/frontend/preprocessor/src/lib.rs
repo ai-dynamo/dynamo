@@ -782,6 +782,7 @@ fn build_llm_metric_annotation(
         tokenize_latency: tracker.and_then(|t| t.tokenize_latency()),
         detokenize_total_latency: tracker.and_then(|t| t.detokenize_total_latency()),
         detokenize_count: tracker.map(|t| t.detokenize_count()),
+        timing: None,
     }
 }
 
@@ -5976,7 +5977,7 @@ impl OpenAIPreprocessor {
                                     tokens,
                                     self.token_id_bound,
                                 )?;
-                                tracing::info!(
+                                tracing::debug!(
                                     token_count = tokens.len(),
                                     first_tokens = ?&tokens[..std::cmp::min(5, tokens.len())],
                                     "[SIDECAR-SKIP-TOKENIZE] Found nvext.token_data — using pre-computed tokens, SKIPPING tokenization"
@@ -7195,7 +7196,7 @@ impl OpenAIPreprocessor {
                             .prompt_tokens_details
                             .as_ref()
                             .and_then(|d| d.cached_tokens.map(|c| c as usize));
-                        let llm_metrics = build_llm_metric_annotation(
+                        let mut llm_metrics = build_llm_metric_annotation(
                             tracker,
                             usage.prompt_tokens as usize,
                             usage.completion_tokens as usize,
@@ -7204,6 +7205,8 @@ impl OpenAIPreprocessor {
                             self.mm_counts,
                             self.image_tokens,
                         );
+                        // Only this final chunk carries timing; per-token chunks would serialize it for nothing.
+                        llm_metrics.timing = tracker.map(|t| t.get_timing_info());
                         if self.trace_tokens_enabled {
                             dynamo_telemetry::request_trace::record_llm_metric_tokens(
                                 tracker,
@@ -12419,6 +12422,53 @@ mod tests {
             assert_eq!(output.reasoning, "plan", "{body}");
             assert_eq!(output.text, "answer", "{body}");
         }
+    }
+
+    // At the default `info` level the frontend writes one line per request,
+    // `request completed`, so the per-request parser-path decision stays at debug.
+    #[test]
+    fn parser_path_decision_logs_at_debug() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::parser_path_decision_logs_at_debug"),
+            &[],
+        ) {
+            return;
+        }
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-mistral-tekken");
+        let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        card.runtime_config.tool_call_parser = Some("mistral".to_string());
+        card.runtime_config.reasoning_parser = Some("mistral".to_string());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            preprocessor
+                .tool_processing_route(
+                    &parser_route_test_request(ChatCompletionToolChoiceOption::Auto),
+                    &dynamo_frontend_protocols::openai::GuidedToolConstraint::None,
+                )
+                .unwrap();
+        });
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("DEBUG") && line.contains("unified parser path decision")),
+            "{logs}"
+        );
+        assert!(!logs.lines().any(|line| line.contains(" INFO ")), "{logs}");
     }
 
     // The Unified mistral_4 family is the default generation, and its forced-choice

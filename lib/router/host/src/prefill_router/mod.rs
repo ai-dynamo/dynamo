@@ -501,7 +501,7 @@ impl
                         let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
                     }
                     let worker = decision.plan.worker();
-                    tracing::info!(
+                    tracing::debug!(
                         request_id = %request_id,
                         worker_id = worker.worker_id,
                         dp_rank = worker.dp_rank,
