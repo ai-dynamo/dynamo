@@ -1277,6 +1277,103 @@ mod tests {
         );
     }
 
+    /// An SGLang worker reports a recurrent state in each tier that holds it,
+    /// with that tier's attention pages. A hybrid worker's host-tier hit is
+    /// credited up to its host-tier checkpoint, and a hybrid worker with host
+    /// pages and no host checkpoint gets no host credit. Nothing in the router
+    /// is specific to the host tier or to SGLang.
+    #[tokio::test]
+    async fn sglang_host_tier_state_credits_the_host_prefix_up_to_its_checkpoint() {
+        use dynamo_kv_events::zmq_wire::{RawKvEvent, ZmqEventNormalizer, decode_event_batch};
+
+        let indexer = make_test_indexer();
+        let with_state = WorkerWithDpRank::new(7, 0);
+        let without_state = WorkerWithDpRank::new(8, 0);
+        let sequence: Vec<_> = [11, 12, 13, 14, 15]
+            .into_iter()
+            .map(LocalBlockHash)
+            .collect();
+        let chain = compute_seq_hash_for_block(&sequence);
+        for worker in [with_state, without_state] {
+            indexer
+                .try_apply_event(store_event(
+                    worker.worker_id,
+                    0,
+                    1,
+                    &[],
+                    &[11, 12, 13, 14, 15],
+                    StorageTier::HostPinned,
+                ))
+                .await
+                .unwrap();
+            indexer.declare_recurrent_layout(worker);
+        }
+        // The state sits at the fourth of the five host pages.
+        let raw = |event: serde_json::Value| -> RawKvEvent {
+            let wire = rmp_serde::to_vec_named(&serde_json::json!([0.0, [event], 0])).unwrap();
+            decode_event_batch(&wire).unwrap().events.remove(0)
+        };
+        let state_store = |medium: &str| {
+            raw(serde_json::json!({
+                "type": "BlockStored", "block_hashes": [chain[3]],
+                "parent_block_hash": chain[2], "token_ids": [], "block_size": 4,
+                "medium": medium, "group_idx": 1, "kv_cache_spec_kind": "mamba"
+            }))
+        };
+        let state_removal = |medium: &str| {
+            raw(serde_json::json!({
+                "type": "BlockRemoved", "block_hashes": [chain[3]], "medium": medium,
+                "group_idx": 1, "kv_cache_spec_kind": "mamba"
+            }))
+        };
+        let mut normalizer = ZmqEventNormalizer::new(4).with_recurrent_groups(Some(vec![1]));
+        let host_hits = |result: &crate::TieredMatchDetails, worker: WorkerWithDpRank| {
+            result
+                .lower_tier
+                .get(&StorageTier::HostPinned)
+                .and_then(|tier| tier.hits.get(&worker))
+                .copied()
+                .unwrap_or(0)
+        };
+
+        let event = normalizer
+            .normalize(state_store("CPU_PINNED"), 1, with_state)
+            .unwrap()
+            .into_router_event()
+            .unwrap();
+        indexer.try_apply_event(event).await.unwrap();
+        flush_indexer(&indexer).await;
+        let result = indexer.find_tiered_matches(sequence.clone()).await.unwrap();
+        assert!(result.device.overlap_scores.scores.is_empty());
+        assert_eq!(
+            host_hits(&result, with_state),
+            4,
+            "up to the host checkpoint, not all five host pages"
+        );
+        assert_eq!(
+            host_hits(&result, without_state),
+            0,
+            "a hybrid worker with no host checkpoint gets no host credit"
+        );
+
+        // The GPU copy of a state that was never on the GPU is not a change.
+        assert!(
+            normalizer
+                .normalize(state_removal("GPU"), 2, with_state)
+                .is_none()
+        );
+        // Evicting the host copy withdraws the credit.
+        let event = normalizer
+            .normalize(state_removal("CPU_PINNED"), 3, with_state)
+            .unwrap()
+            .into_router_event()
+            .unwrap();
+        indexer.try_apply_event(event).await.unwrap();
+        flush_indexer(&indexer).await;
+        let result = indexer.find_tiered_matches(sequence).await.unwrap();
+        assert_eq!(host_hits(&result, with_state), 0);
+    }
+
     async fn assert_rank_reset_is_acknowledged(indexer: Indexer) {
         let reset_rank = WorkerWithDpRank::new(7, 0);
         let retained_rank = WorkerWithDpRank::new(7, 1);

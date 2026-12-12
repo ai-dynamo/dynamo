@@ -37,6 +37,7 @@ from dynamo.sglang._compat import (
     ConfigArgumentMerger,
     add_sglang_cli_compat,
     kv_events_config_with_dynamo_format,
+    kv_events_config_with_recurrent_checkpoints,
     resolved_server_args,
     sglang_default_mla_attention_backend,
     sglang_dsa_supports_decode_context_parallel,
@@ -46,6 +47,7 @@ from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
 from dynamo.sglang.capacity import sglang_dp_layout
 from dynamo.sglang.elastic_ep_preflight import check_elastic_ep_backend
 from dynamo.sglang.gateway import effective_gateway_workers
+from dynamo.sglang.recurrent_kv import recurrent_kv_events_enabled
 
 configure_dynamo_logging()
 PREFILL_DECODE_DISAGGREGATION_MODE = "pd"
@@ -82,6 +84,11 @@ class DynamoConfig(DynamoRuntimeConfig, DynamoSGLangConfig):
     # `use_kv_events` on `router_advertisement`, which means the router
     # subscribes to them -- the reason the two live on separate objects.
     use_kv_events: bool = False
+    # The recurrent layout of this worker's KV event publisher, recorded by the
+    # publisher once it is set up (see ``recurrent_kv``). Registration
+    # advertises it, so only a worker whose publisher exists is advertised as
+    # hybrid. None for dense workers and for the option off.
+    recurrent_kv_layout: Optional[dict[str, Any]] = None
     # Routing this worker set advertises in its model card; None inherits the
     # frontend's configuration.
     router_advertisement: Optional[WorkerRouterConfig] = None
@@ -932,6 +939,10 @@ async def parse_args(args: list[str]) -> Config:
             parsed_args.tokenizer_worker_num = gateway_count
         parsed_args.kv_events_config = kv_events_config_with_dynamo_format(
             parsed_args.kv_events_config
+        )
+        parsed_args.kv_events_config = kv_events_config_with_recurrent_checkpoints(
+            parsed_args.kv_events_config,
+            enabled=recurrent_kv_events_enabled(),
         )
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
