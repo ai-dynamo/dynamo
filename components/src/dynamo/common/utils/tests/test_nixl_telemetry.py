@@ -165,3 +165,21 @@ class TestNixlPrometheusBasePort:
     )
     def test_inactive_configuration_has_no_base_port(self, override):
         assert nixl_prometheus_base_port({**OPERATOR_ENV, **override}) is None
+
+    def test_shared_port_exporter_only_counts_when_named(self):
+        env = {**OPERATOR_ENV, "NIXL_TELEMETRY_EXPORTER": "prometheus_mp"}
+        assert nixl_prometheus_base_port(env) is None
+        assert (
+            nixl_prometheus_base_port(env, exporters=("prometheus", "prometheus_mp"))
+            == 19090
+        )
+
+    def test_unset_enable_counts_only_when_capture_is_requested(self):
+        env = dict(OPERATOR_ENV)
+        del env["NIXL_TELEMETRY_ENABLE"]
+        assert nixl_prometheus_base_port(env) is None
+        assert nixl_prometheus_base_port(env, capture_requested=True) == 19090
+
+    def test_false_enable_wins_over_requested_capture(self):
+        env = {**OPERATOR_ENV, "NIXL_TELEMETRY_ENABLE": "n"}
+        assert nixl_prometheus_base_port(env, capture_requested=True) is None
