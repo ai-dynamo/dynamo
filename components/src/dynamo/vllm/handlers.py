@@ -127,7 +127,7 @@ from .engine_generate import (
     response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
-from .lora_state import LoRAState
+from .lora_state import LoRAState, add_lora_failure, validate_lora_config
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
     CustomEncoderAdapter,
@@ -2486,11 +2486,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     )
             except Exception as e:
                 await self._restore_lora(lora_name, old_info, in_place=True)
-                return {
-                    "status": "error",
-                    "message": f"Failed to add LoRA '{lora_name}': {e}",
-                    "lora_name": lora_name,
-                }
+                return add_lora_failure(lora_name, e)
+        elif (rejection := self._reject_unfit_lora(lora_name, lora_path)) is not None:
+            return rejection
 
         self._lora_state.loaded_loras[lora_name] = LoRAInfo(id=lora_id, path=lora_path)
         logger.info(
@@ -2699,6 +2697,17 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             finally:
                 self._lora_state.end_request(admitted_lora_request.lora_name)
 
+    def _reject_unfit_lora(self, lora_name: str, lora_path: str) -> dict | None:
+        """Check an adapter the engine will first load at request time."""
+        try:
+            validate_lora_config(lora_path, self.engine_client.vllm_config.lora_config)
+        except ValueError as e:
+            return add_lora_failure(lora_name, e, incompatible=True)
+        except OSError as e:
+            # vLLM reports an unreadable adapter when a request first uses it.
+            logger.debug(f"Skipping config check for LoRA {lora_name}: {e}")
+        return None
+
     def _preload_lora_into_engine(self) -> bool:
         """Whether lifecycle registration should eagerly activate the adapter.
 
@@ -2861,6 +2870,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     preload_into_engine = (
                         self._preload_lora_into_engine() or is_hot_swap
                     )
+                    if not preload_into_engine:
+                        rejection = self._reject_unfit_lora(lora_name, lora_path)
+                        if rejection is not None:
+                            yield rejection
+                            return
                     if preload_into_engine:
                         try:
                             async with self._pause_lock:
@@ -2885,11 +2899,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                 # For new loads that weren't hot-swap, clean up reservation
                                 if capacity_reserved:
                                     self._lora_state.loaded_loras.pop(lora_name, None)
-                            yield {
-                                "status": "error",
-                                "message": f"Failed to add LoRA '{lora_name}': {e}",
-                                "lora_name": lora_name,
-                            }
+                            yield add_lora_failure(lora_name, e)
                             return
 
                     # Insert or update the real LoRA info (replaces placeholder if reserved).

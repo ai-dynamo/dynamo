@@ -986,3 +986,182 @@ async def test_legacy_unload_unregister_failure_preserves_engine_state(monkeypat
     assert results[-1]["status"] == "error"
     handler.engine_client.remove_lora.assert_not_awaited()
     assert handler._lora_state.loaded_loras["adapterA"] == original
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "While loading LoRA, expected target modules in {'in_proj_qkv'} but "
+        "received ['linear_attn.in_proj_k']. Please verify that the loaded LoRA "
+        "module is correct",
+        "LoRA rank 64 is greater than max_lora_rank 16.",
+        "LoRA rank `r` must be a positive integer, got 0.",
+        "vLLM does not yet support DoRA.",
+        "vLLM does not support LoRA bias (lora_bias).",
+        "Adapter bias is not supported.",
+        "Missing required configuration fields: {'r'}",
+    ],
+)
+@pytest.mark.asyncio
+async def test_load_reports_incompatible_adapter_as_422(monkeypatch, reason):
+    handler = _make_prefill_handler()
+    handler.config.disaggregation_mode = DisaggregationMode.DECODE
+    handler._lora_capacity = 4
+    handler.engine_client.add_lora.side_effect = Exception(
+        f"Call to add_lora method failed: {reason}"
+    )
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": "/cache/adapter"}
+        )
+    )
+    monkeypatch.delenv("DYN_LORA_HOTSWAP_ENABLED", raising=False)
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {"lora_name": "adapterA", "source": {"uri": "file:///adapter"}}
+        )
+    ]
+
+    assert results[-1]["status"] == "error"
+    assert results[-1]["status_code"] == 422
+    assert reason in results[-1]["message"]
+    assert "adapterA" not in handler._lora_state.loaded_loras
+
+
+@pytest.mark.asyncio
+async def test_load_keeps_slot_exhaustion_a_server_error(monkeypatch):
+    handler = _make_prefill_handler()
+    handler.config.disaggregation_mode = DisaggregationMode.DECODE
+    handler.engine_client.add_lora.side_effect = Exception(
+        "Call to add_lora method failed: No free lora slots"
+    )
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": "/cache/adapter"}
+        )
+    )
+    monkeypatch.delenv("DYN_LORA_HOTSWAP_ENABLED", raising=False)
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {"lora_name": "adapterA", "source": {"uri": "file:///adapter"}}
+        )
+    ]
+
+    assert results[-1]["status"] == "error"
+    assert "status_code" not in results[-1]
+
+
+@pytest.mark.asyncio
+async def test_load_inplace_reports_incompatible_adapter_as_422(monkeypatch):
+    handler = _make_prefill_handler()
+    handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
+    original = LoRAInfo(id=123, path="/cache/old")
+    handler._lora_state.loaded_loras = {"adapterA": original}
+    handler._engine_loaded_loras = {"adapterA"}
+    handler.engine_client.add_lora.side_effect = [
+        Exception(
+            "Call to add_lora method failed: LoRA rank 64 is greater than "
+            "max_lora_rank 16."
+        ),
+        None,
+    ]
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": "/cache/new"}
+        )
+    )
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {
+                "lora_name": "adapterA",
+                "source": {"uri": "file:///adapter"},
+                "load_inplace": True,
+            }
+        )
+    ]
+
+    assert results[-1]["status"] == "error"
+    assert results[-1]["status_code"] == 422
+    assert handler._lora_state.loaded_loras["adapterA"] == original
+
+
+def _write_adapter_config(path, **overrides):
+    path.mkdir(parents=True, exist_ok=True)
+    config = {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj"], **overrides}
+    (path / "adapter_config.json").write_text(json.dumps(config))
+    return str(path)
+
+
+@pytest.mark.asyncio
+async def test_prefill_load_rejects_unsupported_adapter_as_422(monkeypatch, tmp_path):
+    from vllm.config.lora import LoRAConfig
+
+    handler = _make_prefill_handler()
+    handler.engine_client.vllm_config.lora_config = LoRAConfig(max_lora_rank=16)
+    adapter = _write_adapter_config(tmp_path / "adapter", use_dora=True)
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": adapter}
+        )
+    )
+    register = AsyncMock()
+    monkeypatch.delenv("DYN_LORA_HOTSWAP_ENABLED", raising=False)
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+    monkeypatch.setattr(handlers_mod, "register_model", register)
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {"lora_name": "adapterA", "source": {"uri": "file:///adapter"}}
+        )
+    ]
+
+    assert results[-1]["status"] == "error"
+    assert results[-1]["status_code"] == 422
+    assert "DoRA" in results[-1]["message"]
+    handler.engine_client.add_lora.assert_not_awaited()
+    register.assert_not_awaited()
+    assert "adapterA" not in handler._lora_state.loaded_loras
+
+
+@pytest.mark.asyncio
+async def test_prefill_load_accepts_supported_adapter(monkeypatch, tmp_path):
+    from vllm.config.lora import LoRAConfig
+
+    handler = _make_prefill_handler()
+    handler.engine_client.vllm_config.lora_config = LoRAConfig(max_lora_rank=16)
+    adapter = _write_adapter_config(tmp_path / "adapter")
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": adapter}
+        )
+    )
+    monkeypatch.delenv("DYN_LORA_HOTSWAP_ENABLED", raising=False)
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+    monkeypatch.setattr(handlers_mod, "register_model", AsyncMock())
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {"lora_name": "adapterA", "source": {"uri": "file:///adapter"}}
+        )
+    ]
+
+    assert results[-1]["status"] == "success"
+    handler.engine_client.add_lora.assert_not_awaited()
+    assert handler._lora_state.loaded_loras["adapterA"].path == adapter

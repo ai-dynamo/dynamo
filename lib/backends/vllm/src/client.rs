@@ -314,6 +314,15 @@ impl LoraRpcError {
     }
 
     pub(crate) fn into_dynamo(self) -> DynamoError {
+        if self.code == tonic::Code::Internal
+            && crate::lora::is_incompatible_lora_message(&self.message)
+        {
+            return DynamoError::builder()
+                .class(dynamo_error::ErrorClass::InvalidRequest)
+                .message(format!("{}: {} ({:?})", self.rpc, self.message, self.code))
+                .public_message(crate::lora::INVALID_LORA_ADAPTER)
+                .build();
+        }
         status_to_dynamo(self.rpc, tonic::Status::new(self.code, self.message))
     }
 }
@@ -340,5 +349,60 @@ async fn lora_rpc<T>(
             code: tonic::Code::DeadlineExceeded,
             message: format!("{rpc} exceeded the {LORA_RPC_DEADLINE:?} lifecycle deadline"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod lora_rpc_error_tests {
+    use dynamo_error::ErrorClass;
+
+    use super::{LoraRpcError, tonic};
+    use crate::lora::INVALID_LORA_ADAPTER;
+
+    fn error(code: tonic::Code, message: &str) -> LoraRpcError {
+        LoraRpcError {
+            rpc: "LoadLora",
+            code,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn incompatible_adapter_from_engine_is_a_client_error() {
+        let error = error(
+            tonic::Code::Internal,
+            "failed to load LoRA adapter `adapterA`: Call to add_lora method failed: \
+             While loading LoRA, expected target modules in {'in_proj_qkv'} but received \
+             ['linear_attn.in_proj_k']",
+        )
+        .into_dynamo();
+
+        assert_eq!(error.class(), ErrorClass::InvalidRequest);
+        assert_eq!(error.public_message(), Some(INVALID_LORA_ADAPTER));
+        assert!(error.message().contains("expected target modules in"));
+    }
+
+    #[test]
+    fn other_engine_failures_stay_internal() {
+        let error = error(
+            tonic::Code::Internal,
+            "failed to load LoRA adapter `adapterA`: No free lora slots",
+        )
+        .into_dynamo();
+
+        assert_eq!(error.class(), ErrorClass::Internal);
+        assert_eq!(error.public_message(), None);
+    }
+
+    #[test]
+    fn adapter_messages_only_reclassify_internal_failures() {
+        let error = error(
+            tonic::Code::InvalidArgument,
+            "LoRA rank 64 is greater than max_lora_rank 16.",
+        )
+        .into_dynamo();
+
+        assert_eq!(error.class(), ErrorClass::InvalidRequest);
+        assert_eq!(error.public_message(), None);
     }
 }
