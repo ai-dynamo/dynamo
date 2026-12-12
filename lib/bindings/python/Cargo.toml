@@ -97,6 +97,7 @@ dynamo-vllm-sidecar = { path = "../../sidecar/vllm", default-features = false }
 anyhow = { version = "1" }
 async-stream = { version = "0.3" }
 async-trait = { version = "0.1" }
+base64 = { version = "0.22" }
 bytes = { version = "1" }
 dashmap = { version = "6.1" }
 futures = { version = "0.3" }
@@ -107,6 +108,8 @@ parking_lot = { version = "0.12.4" }
 serde = { version = "1" }
 serde_json = { version = "1.0.138" }
 serde-transcode = "1.1"
+# 0.11 uses the SHA-2 instructions of x86-64 and aarch64 CPUs without the `asm` feature.
+sha2 = { version = "0.11" }
 thiserror = { version = "2.0" }
 tokio = { version = "1.46.0", features = ["full"] }
 tokio-stream = { version = "0" }
