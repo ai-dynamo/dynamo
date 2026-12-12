@@ -10,7 +10,7 @@ subtitle: Field reference for the Dynamo-specific CLI flags and environment vari
 These flags configure the in-process worker. A sidecar worker runs a stock TensorRT-LLM server and takes its own flags; see [TensorRT-LLM Sidecar](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md).
 
 <Note>
-  Unlike the vLLM and SGLang backends, TensorRT-LLM's parallelism, batch limits, and KV cache sizing have first-class Dynamo flags on this page. A YAML file passed with `--extra-engine-args`, or `--override-engine-args` (an inline JSON object string), can set the same engine arguments, along with low-level engine settings that have no flag. [Engine argument precedence](#engine-argument-precedence) lists which value the engine uses when more than one source sets an argument. The flags on this page plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers) form the complete Dynamo configuration surface for this backend.
+  Unlike the vLLM and SGLang backends, TensorRT-LLM's parallelism, batch limits, and KV cache sizing have first-class Dynamo flags on this page. For large language model (LLM) inference, a YAML file passed with `--extra-engine-args` or an inline JSON object passed with `--override-engine-args` can set the same engine arguments, along with low-level engine settings that have no flag. See [Engine argument precedence](#engine-argument-precedence) for the merge order and worker-specific behavior. The flags on this page plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers) form the complete Dynamo configuration surface for this backend.
 </Note>
 
 ## How the config is loaded
@@ -60,7 +60,7 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 
 ### Engine argument precedence
 
-The worker builds these TensorRT-LLM engine arguments from flags on this page:
+Text LLM workers build the following TensorRT-LLM engine arguments from flags on this page. Multimodal and encode workers share the merge described here, with additional rules before engine initialization.
 
 | Flag | Engine argument |
 |---|---|
@@ -98,7 +98,11 @@ Inside `kv_cache_config`, the merge is per field: a YAML file that sets other fi
 
 After the merge, the worker still adjusts a few engine arguments that it manages itself. It removes `num_postprocess_workers`, and with `--publish-kv-events` it can set `kv_cache_config.event_buffer_max_size` when that field is unset or `0`.
 
-The worker logs a warning that contains `override_engine_args will replace` when `--override-engine-args` or a `--trtllm.*` flag replaces a value. The YAML file replaces flag values without a warning. To check the values that the worker passes to TensorRT-LLM, look for the INFO line that contains `TensorRT-LLM engine args:` in the worker startup log.
+The worker logs a warning that contains `override_engine_args will replace` when `--override-engine-args` or a `--trtllm.*` flag replaces a value. The YAML file replaces flag values without a warning. To inspect the merged arguments, look for the INFO line that contains `TensorRT-LLM engine args:` in the worker startup log.
+
+- **Multimodal workers** set `skip_tokenizer_init` to `false` after logging the merged arguments, even if an earlier source sets it to `true`.
+- **Encode workers** pass only `model`, `max_batch_size`, `trust_remote_code`, `tensor_parallel_size`, and `model_kwargs` from the merged arguments to `MultimodalEncoder`.
+- **Image and video diffusion workers** configure the VisualGen engine from diffusion defaults, environment variables, and CLI flags. They ignore `--extra-engine-args`, `--override-engine-args`, and `--trtllm.<key>` for engine configuration.
 
 ## Model loading
 
