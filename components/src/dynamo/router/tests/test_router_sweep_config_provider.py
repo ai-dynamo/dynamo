@@ -327,7 +327,8 @@ def test_public_router_policy_config_reaches_runtime_config() -> None:
 
 
 @_old_router_section
-def test_public_router_ais_load_model_reaches_runtime_config() -> None:
+@pytest.mark.parametrize("dcp", [None, 2])
+def test_public_router_ais_load_model_reaches_runtime_config(dcp) -> None:
     replay_spec = create_provider().compile_prediction(
         {
             "policy": "kv_router",
@@ -343,11 +344,13 @@ def test_public_router_ais_load_model_reaches_runtime_config() -> None:
                 "workers": {
                     "aggregated": {
                         "parallelism": {
-                            "tensor": 1,
+                            "tensor": dcp or 1,
                             "attention_data": 1,
                             "moe_tensor": 1,
                             "moe_expert": 1,
-                        }
+                            "decode_context": dcp,
+                        },
+                        "kv_cache": {"block_size": 128} if dcp else {},
                     }
                 },
             },
@@ -366,6 +369,9 @@ def test_public_router_ais_load_model_reaches_runtime_config() -> None:
         model="example/model",
         backend_version="0.11.0",
         worker_type="aggregated",
+        tp=dcp or 1,
+        dcp=dcp,
+        kv_block_size=128 if dcp else None,
     ).to_dict(resolve_systems_paths=False)
     expected["systems_paths"] = []
     assert hook_config["ais_perf_config"] == expected
