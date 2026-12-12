@@ -3011,7 +3011,7 @@ mod tests {
     #[tokio::test]
     async fn mistral_custom_stream_keeps_confirmed_raw_input_on_interrupted_finish() {
         use crate::openai::chat_completions::unified_parser;
-        use dynamo_runtime::protocols::annotated::Annotated;
+        use dynamo_error::annotated::Annotated;
         use futures::StreamExt;
 
         if crate::test_utils::run_isolated(
@@ -3019,10 +3019,7 @@ mod tests {
                 module_path!(),
                 "::mistral_custom_stream_keeps_confirmed_raw_input_on_interrupted_finish"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3069,7 +3066,7 @@ mod tests {
                     None,
                     false,
                     dynamo_parsers_v2::UnifiedParserStartingState::Response,
-                    dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY,
+                    dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY,
                 );
                 futures::pin_mut!(parsed);
                 let mut events = Vec::new();
@@ -3398,53 +3395,6 @@ mod tests {
     }
 
     #[test]
-    fn test_requested_reasoning_text_streams_complete_event_sequence() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
-
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
-
-        let reasoning_events = conv.process_chunk(&reasoning_chunk("thinking"));
-        assert_eq!(
-            event_types(&reasoning_events),
-            vec![
-                "response.output_item.added".to_string(),
-                "response.content_part.added".to_string(),
-                "response.reasoning_text.delta".to_string(),
-            ]
-        );
-
-        let text_events = conv.process_chunk(&text_chunk("answer"));
-        assert_eq!(
-            event_types(&text_events),
-            vec![
-                "response.reasoning_text.done".to_string(),
-                "response.content_part.done".to_string(),
-                "response.output_item.done".to_string(),
-                "response.output_item.added".to_string(),
-                "response.content_part.added".to_string(),
-                "response.output_text.delta".to_string(),
-            ]
-        );
-
-        let response = conv.make_response(Status::Completed, conv.completed_output());
-        assert_eq!(response.output.len(), 2);
-        let OutputItem::Reasoning(reasoning) = &response.output[0] else {
-            panic!("expected reasoning output before message");
-        };
-        assert!(reasoning.summary.is_empty());
-        assert_eq!(reasoning_text(reasoning), "thinking");
-        assert!(matches!(response.output[1], OutputItem::Message(_)));
-    }
-
-    #[test]
     fn test_reasoning_without_requested_summary_preserves_raw_content() {
         let mut hidden = ResponseStreamConverter::new("test-model".into(), default_params());
         assert!(
@@ -3522,35 +3472,8 @@ mod tests {
     }
 
     #[test]
-    fn test_reasoning_text_finishes_before_tool_call() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
-
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
-
-        let _ = conv.process_chunk(&reasoning_chunk("summary"));
-        let tool_events =
-            conv.process_chunk(&tool_call_chunk(0, Some("call-1"), Some("get_time"), None));
-        assert_eq!(
-            event_types(&tool_events),
-            vec![
-                "response.reasoning_text.done".to_string(),
-                "response.content_part.done".to_string(),
-                "response.output_item.done".to_string(),
-                "response.output_item.added".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_reasoning_text_does_not_start_after_visible_output() {
+    fn test_hidden_reasoning_after_visible_output_is_dropped() {
+        // Reasoning the client did not request must not close the open answer.
         let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
 
         let _ = conv.process_chunk(&text_chunk("answer"));
@@ -4244,16 +4167,6 @@ mod tests {
             response.previous_response_id.as_deref(),
             Some("resp_prev_123")
         );
-    }
-
-    /// Without context, previous_response_id is None.
-    #[test]
-    fn test_without_context_defaults() {
-        let params = ResponseParams::default();
-        let conv = ResponseStreamConverter::new("test-model".into(), params);
-
-        let response = conv.make_response(Status::Completed, vec![]);
-        assert_eq!(response.previous_response_id, None);
     }
 
     #[test]

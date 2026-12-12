@@ -41,7 +41,10 @@ use crate::{migration::Migration, routing_host::request_guard::RouteObservation}
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestTracker,
-    worker::preprocessor::{AgentContextBuilder, MmRoutingInfo, RoutingHints},
+    worker::{
+        lora::RuntimeLoraHints,
+        preprocessor::{AgentContextBuilder, MmRoutingInfo, RoutingHints},
+    },
 };
 use dynamo_lora::{
     LoadEstimator, LoraFilter, LoraReplicaConfig, LoraRoutingTable, LoraStateTracker,
@@ -111,10 +114,23 @@ async fn device_aware_matches_session_scoped_embedding_cache_updates() {
     let global = "d9c0194de9d0e748f68eb695c4252c33aa6aa9fde01e19250ee9e0fcc21e465e";
     let scope = "8052c7193227f50a324ce06a6e541f26b6a53f947ef79948421d3615adbf0709";
     let scoped = format!("{scope}:{global}");
-    for (advertised, images, full_hit) in [
-        (vec![scoped.as_str()], vec![image, image], true),
-        (vec![global], vec![image], true),
-        (vec![scoped.as_str(), global], vec![image, missing], false),
+    let RoutingPolicy::Hosted(picker) = &host.policy else {
+        unreachable!()
+    };
+    let occupancy = host.hosted_occupancy.as_ref().unwrap();
+    let same = Some("cpu-session-same");
+    for (advertised, session, images, full_hit) in [
+        (vec![scoped.as_str()], same, vec![image, image], true),
+        (vec![scoped.as_str()], Some("other"), vec![image], false),
+        (vec![scoped.as_str()], None, vec![image], false),
+        (vec![global], same, vec![image], true),
+        // Advertising an image twice cannot stand in for a second image.
+        (
+            vec![scoped.as_str(), global],
+            same,
+            vec![image, missing],
+            false,
+        ),
     ] {
         cache.remove_worker(worker_id);
         cache.apply_event(&MultimodalEmbeddingCacheEvent {
@@ -125,7 +141,7 @@ async fn device_aware_matches_session_scoped_embedding_cache_updates() {
             },
         });
         let mut req = request();
-        req.image_cache_scope = Some("cpu-session-same".to_owned());
+        req.image_cache_scope = session.map(str::to_owned);
         req.multi_modal_data = Some(std::collections::HashMap::from([(
             "image_url".to_string(),
             images
@@ -133,12 +149,11 @@ async fn device_aware_matches_session_scoped_embedding_cache_updates() {
                 .map(|url| MultimodalData::RawUrl(url.to_owned()))
                 .collect(),
         )]));
-        let selected = host
-            .inner
-            .select_device_aware_and_reserve(&req, None)
+        let selected = occupancy
+            .select_and_reserve(&host.inner, picker, &req, None)
             .unwrap();
-        assert!(selected.embedding_cache_hit());
-        assert_eq!(selected.into_reservation().is_none(), full_hit);
+        assert_eq!(selected.worker_id, worker_id);
+        assert_eq!(selected.reservation.is_none(), full_hit, "{session:?}");
     }
     runtime.shutdown();
 }
@@ -212,11 +227,13 @@ async fn builtin_host_constructs_only_declared_capabilities() {
             "test",
             "custom:///opaque",
         )),
-        base_model_name: Some("test".into()),
-        lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-            "custom:///opaque".into(),
-        )),
-        lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+        runtime_lora: RuntimeLoraHints {
+            base_model_name: Some("test".into()),
+            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                "custom:///opaque".into(),
+            )),
+            lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+        },
         ..Default::default()
     });
     let error = match host.generate(Context::new(runtime_request)).await {
@@ -258,7 +275,7 @@ async fn builtin_host_constructs_only_declared_capabilities() {
     let mut guard: RequestGuard = RequestGuard::new_builtin(
         Arc::clone(&host.request_metrics),
         selection.worker_id,
-        Some(selection.reservation),
+        selection.reservation,
         None,
         &request(),
     );
@@ -627,14 +644,14 @@ async fn builtin_lora_keeps_separate_selection_and_cleanup() {
         watch::channel(HashMap::from([(worker_id, runtime_config)]));
     let policy = crate::lora_routing::LoraHostedPolicy::hosted(
         filter,
-        Arc::clone(&estimator),
+        crate::lora_demand::LoraDemand::new(Arc::clone(&estimator)),
         RouterMode::RoundRobin,
         Some(runtime_configs_rx),
     )
     .unwrap();
     let host = RoutingHost::builder(client, RouterMode::RoundRobin)
         .load_context(load_context)
-        .candidate_policy(Some(policy))
+        .lora_policy(Some(policy))
         .dispatch(Arc::clone(&dispatch) as LlmDispatch)
         .build()
         .await
@@ -658,9 +675,12 @@ async fn builtin_lora_keeps_separate_selection_and_cleanup() {
     let mut incomplete_request = request();
     incomplete_request.routing = Some(RoutingHints {
         lora_name: Some("adapter".into()),
-        lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-            "custom:///opaque".into(),
-        )),
+        runtime_lora: RuntimeLoraHints {
+            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                "custom:///opaque".into(),
+            )),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let incomplete_request: PreprocessedRequest =
@@ -673,16 +693,19 @@ async fn builtin_lora_keeps_separate_selection_and_cleanup() {
     assert_eq!(dispatch.worker_ids.lock().unwrap().len(), 2);
 
     let mut runtime_request = request();
+    let arrivals_before_affinity_rejection = estimator.get_raw_arrival_counts();
     runtime_request.routing = Some(RoutingHints {
         lora_name: Some(dynamo_lora::runtime::adapter_key(
             "test",
             "custom:///opaque",
         )),
-        base_model_name: Some("test".into()),
-        lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-            "custom:///opaque".into(),
-        )),
-        lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+        runtime_lora: RuntimeLoraHints {
+            base_model_name: Some("test".into()),
+            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                "custom:///opaque".into(),
+            )),
+            lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+        },
         backend_instance_id: Some(stale_worker),
         ..Default::default()
     });
@@ -695,6 +718,11 @@ async fn builtin_lora_keeps_separate_selection_and_cleanup() {
         &[ErrorType::InvalidArgument],
         &[]
     ));
+    assert_eq!(
+        estimator.get_raw_arrival_counts(),
+        arrivals_before_affinity_rejection
+    );
+    assert!(estimator.get_inflight_counts().is_empty());
     assert_eq!(dispatch.worker_ids.lock().unwrap().len(), 2);
 
     let mut adapter_request = request();
@@ -714,6 +742,41 @@ async fn builtin_lora_keeps_separate_selection_and_cleanup() {
 
     drop(host);
     runtime.shutdown();
+}
+
+#[test]
+fn hosted_lora_rejected_candidates_do_not_record_demand() {
+    let estimator = Arc::new(LoadEstimator::new());
+    let policy = crate::lora_routing::LoraHostedPolicy::hosted(
+        Arc::new(LoraFilter::new(
+            LoraRoutingTable::new(),
+            LoraStateTracker::new(),
+        )),
+        crate::lora_demand::LoraDemand::new(estimator.clone()),
+        RouterMode::RoundRobin,
+        None,
+    )
+    .unwrap();
+    let mut input = request();
+    input.routing_mut().lora_name = Some("adapter".into());
+    for (live, free) in [(Vec::new(), Vec::new()), (vec![1], Vec::new())] {
+        assert!(
+            policy
+                .select(&input, None, &|| live.clone(), &|| free.clone())
+                .is_err()
+        );
+        assert!(estimator.get_raw_arrival_counts().is_empty());
+        assert!(estimator.get_inflight_counts().is_empty());
+    }
+    let accepted = policy
+        .select(&input, None, &|| vec![1], &|| vec![1])
+        .unwrap()
+        .unwrap();
+    assert_eq!(estimator.get_raw_arrival_counts()["adapter"], 1);
+    assert_eq!(estimator.get_inflight_counts()["adapter"], 1);
+    drop(accepted);
+    assert!(estimator.get_inflight_counts().is_empty());
+    assert_eq!(estimator.get_raw_arrival_counts()["adapter"], 1);
 }
 
 #[tokio::test]
@@ -782,7 +845,7 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
     ]));
     let policy = crate::lora_routing::LoraHostedPolicy::hosted(
         Arc::new(LoraFilter::new(LoraRoutingTable::new(), tracker)),
-        Arc::new(LoadEstimator::new()),
+        crate::lora_demand::LoraDemand::new(Arc::new(LoadEstimator::new())),
         RouterMode::RoundRobin,
         Some(configs_rx),
     )
@@ -790,11 +853,13 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
     let mut input = request();
     input.routing = Some(RoutingHints {
         lora_name: Some(adapter),
-        base_model_name: Some("test".into()),
-        lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-            "custom:///opaque".into(),
-        )),
-        lora_resolution_version: Some(2),
+        runtime_lora: RuntimeLoraHints {
+            base_model_name: Some("test".into()),
+            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                "custom:///opaque".into(),
+            )),
+            lora_resolution_version: Some(2),
+        },
         allowed_worker_ids: Some(HashSet::from([101, 202])),
         ..Default::default()
     });
@@ -812,7 +877,7 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
     let dispatch = Arc::new(CompletedBuiltinDispatch::default());
     let host = RoutingHost::builder(client, RouterMode::RoundRobin)
         .load_context(load_context)
-        .candidate_policy(Some(policy.clone()))
+        .lora_policy(Some(policy.clone()))
         .dispatch(dispatch.clone() as LlmDispatch)
         .build()
         .await
@@ -2380,7 +2445,7 @@ async fn router_with_config_classifier_and_policy(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -2625,7 +2690,10 @@ async fn kv_rejects_partial_runtime_metadata_before_dispatch() {
             "test",
             "custom:///opaque",
         )),
-        base_model_name: Some("test".into()),
+        runtime_lora: RuntimeLoraHints {
+            base_model_name: Some("test".into()),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let input: PreprocessedRequest =
@@ -2751,7 +2819,7 @@ async fn router_with_recorded_dispatch_affinity_and_classifier(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -3420,7 +3488,7 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             Some(filter),
         ),
@@ -3451,11 +3519,13 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             "test",
             "custom:///opaque",
         )),
-        base_model_name: Some("test".into()),
-        lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-            "custom:///opaque".into(),
-        )),
-        lora_resolution_version: Some(2),
+        runtime_lora: RuntimeLoraHints {
+            base_model_name: Some("test".into()),
+            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                "custom:///opaque".into(),
+            )),
+            lora_resolution_version: Some(2),
+        },
         ..Default::default()
     });
 
@@ -4810,7 +4880,7 @@ async fn two_worker_migration_harness(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
         load_context.scheduler_load_sender(),
@@ -5211,6 +5281,303 @@ async fn exhausted_migration_aborts_parked_lifecycle_with_worker_failure() {
         })
     );
     assert!(observations_rx.try_recv().is_err());
+    harness.runtime.shutdown();
+}
+
+/// Decode workers. Each attempt streams one token, `[attempt]`. The first
+/// `held` attempts then stay open until the router stops them, as decode does
+/// while prefill is still finishing; later attempts finish.
+struct DecodeDispatch {
+    held: usize,
+    attempts: AtomicUsize,
+}
+
+impl DecodeDispatch {
+    fn holding(held: usize) -> Self {
+        Self {
+            held,
+            attempts: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for DecodeDispatch {
+    async fn generate(
+        &self,
+        request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let (_, context) = request.transfer(());
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let held = attempt <= self.held;
+        let token = Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![u32::try_from(attempt).unwrap()],
+            finish_reason: (!held).then_some(FinishReason::Stop),
+            ..Default::default()
+        });
+        let token = stream::once(async move { token });
+        let stream: ManyOut<Annotated<LLMEngineOutput>> = if held {
+            ResponseStream::new(Box::pin(token.chain(stream::pending())), context.context())
+        } else {
+            ResponseStream::new(Box::pin(token), context.context())
+        };
+        Ok(stream)
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _instance: Instance,
+        _address: String,
+        _input: ManyIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        unreachable!("the KV router dispatches unary requests")
+    }
+}
+
+/// Stands in for the bootstrap prefill hop in front of decode. On each of its
+/// first `failing` attempts, decode streams its first item, then a migratable
+/// prefill failure stops decode, marking the stop as one for a retry when
+/// `mark` is set, and surfaces once decode has ended.
+struct PrefillFailsWhileDecodeStreams {
+    decode: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    mark: bool,
+    failing: usize,
+    attempts: AtomicUsize,
+}
+
+impl PrefillFailsWhileDecodeStreams {
+    fn new(
+        decode: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+        mark: bool,
+        failing: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            decode,
+            mark,
+            failing,
+            attempts: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+    for PrefillFailsWhileDecodeStreams
+{
+    async fn generate(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let state = request.migration_state.clone().filter(|_| self.mark);
+        let mut decode = self.decode.generate(request).await?;
+        if self.attempts.fetch_add(1, Ordering::SeqCst) >= self.failing {
+            return Ok(decode);
+        }
+        let context = decode.context();
+        let stream = async_stream::stream! {
+            if let Some(item) = decode.next().await {
+                yield item;
+            }
+            if let Some(state) = state.as_ref() {
+                state.mark_stop_for_retry();
+            }
+            decode.context().stop_generating();
+            while decode.next().await.is_some() {}
+            if let Some(state) = state.as_ref() {
+                state.take_stop_for_retry();
+            }
+            yield Annotated {
+                data: None,
+                id: None,
+                event: Some("error".to_string()),
+                comment: None,
+                error: Some(
+                    DynamoError::builder()
+                        .error_type(ErrorType::Backend(BackendError::Disconnected))
+                        .message("prefill worker disconnected")
+                        .build(),
+                ),
+            };
+        };
+        Ok(ResponseStream::new(Box::pin(stream), context))
+    }
+}
+
+/// Generated tokens across `responses`, which must carry no error.
+fn tokens_without_errors(responses: &[Annotated<LLMEngineOutput>]) -> Vec<u32> {
+    responses
+        .iter()
+        .flat_map(|response| {
+            assert!(response.error.is_none(), "{:?}", response.error);
+            response
+                .data
+                .as_ref()
+                .map(|data| data.token_ids.clone())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+async fn assert_bookings_released(harness: &MigrationHarness) {
+    let loads = harness
+        .chooser
+        .get_potential_loads(&[], None, None, None, None)
+        .await
+        .unwrap();
+    assert!(
+        loads.iter().all(|load| load.active_requests == 0),
+        "every attempt's decode booking must be released: {loads:?}"
+    );
+}
+
+/// A prefill failure stops decode for Migration's retry. Decode parks its
+/// classifier lifecycle and the retry continues it, as after a decode failure:
+/// one classification and one terminal event for the logical request.
+#[tokio::test]
+#[serial_test::serial]
+async fn prefill_failure_stop_for_retry_continues_one_classifier_lifecycle() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
+    let harness = two_worker_migration_harness(
+        "prefill-failure-stop-for-retry",
+        Arc::new(DecodeDispatch::holding(1)),
+        Some(RecordingClassifier {
+            calls: Arc::clone(&calls),
+            observations: observations_tx,
+        }),
+    )
+    .await;
+    let engine = PrefillFailsWhileDecodeStreams::new(harness.engine.clone(), true, 1);
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+
+    let responses: Vec<_> = migration
+        .generate(Context::new(request()), engine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+
+    assert_eq!(tokens_without_errors(&responses), [1, 2]);
+    let observation = tokio::time::timeout(Duration::from_secs(1), observations_rx.recv())
+        .await
+        .expect("classifier terminal event timed out")
+        .expect("classifier event channel closed");
+    assert!(
+        matches!(observation, ClassifierObservation::Completed(_)),
+        "the stopped decode must not abort the lifecycle Migration retries: {observation:?}"
+    );
+    assert!(
+        observations_rx.try_recv().is_err(),
+        "the logical request must emit exactly one terminal lifecycle event"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "the retry must reuse the cached classification"
+    );
+    assert_bookings_released(&harness).await;
+    harness.runtime.shutdown();
+}
+
+/// Without the mark a stop is a client cancel: decode aborts its classifier
+/// lifecycle with no cause, and a retry starts and classifies a new one.
+#[tokio::test]
+#[serial_test::serial]
+async fn unmarked_stop_aborts_decode_classifier_lifecycle() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
+    let harness = two_worker_migration_harness(
+        "unmarked-decode-stop",
+        Arc::new(DecodeDispatch::holding(1)),
+        Some(RecordingClassifier {
+            calls: Arc::clone(&calls),
+            observations: observations_tx,
+        }),
+    )
+    .await;
+    let engine = PrefillFailsWhileDecodeStreams::new(harness.engine.clone(), false, 1);
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+
+    let responses: Vec<_> = migration
+        .generate(Context::new(request()), engine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+
+    assert_eq!(tokens_without_errors(&responses), [1, 2]);
+    let mut observations = Vec::new();
+    for _ in 0..2 {
+        observations.push(
+            tokio::time::timeout(Duration::from_secs(1), observations_rx.recv())
+                .await
+                .expect("classifier event timed out")
+                .expect("classifier event channel closed"),
+        );
+    }
+    assert!(
+        matches!(
+            observations.as_slice(),
+            [
+                ClassifierObservation::Aborted { cause: None },
+                ClassifierObservation::Completed(_)
+            ]
+        ),
+        "{observations:?}"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_bookings_released(&harness).await;
+    harness.runtime.shutdown();
+}
+
+/// With no retry left, Migration aborts the lifecycle decode parked, with the
+/// prefill failure the client also receives as the cause.
+#[tokio::test]
+#[serial_test::serial]
+async fn prefill_failure_without_a_retry_aborts_parked_lifecycle_with_cause() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
+    let harness = two_worker_migration_harness(
+        "prefill-failure-retries-exhausted",
+        Arc::new(DecodeDispatch::holding(2)),
+        Some(RecordingClassifier {
+            calls: Arc::clone(&calls),
+            observations: observations_tx,
+        }),
+    )
+    .await;
+    let engine = PrefillFailsWhileDecodeStreams::new(harness.engine.clone(), true, 2);
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+
+    let responses: Vec<_> = migration
+        .generate(Context::new(request()), engine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+
+    let (failure, tokens) = responses.split_last().expect("the client gets a response");
+    assert_eq!(tokens_without_errors(tokens), [1, 2]);
+    let disconnected = ErrorType::Backend(BackendError::Disconnected);
+    assert!(match_error_chain(
+        failure
+            .error
+            .as_ref()
+            .expect("the prefill failure reaches the client"),
+        &[disconnected],
+        &[]
+    ));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), observations_rx.recv())
+            .await
+            .expect("classifier abort event timed out"),
+        Some(ClassifierObservation::Aborted {
+            cause: Some(disconnected),
+        })
+    );
+    assert!(observations_rx.try_recv().is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_bookings_released(&harness).await;
     harness.runtime.shutdown();
 }
 
@@ -6502,12 +6869,18 @@ worker_selection:
         RouterMode::DeviceAwareWeighted,
     ] {
         let error = check_hint_policies_route_on_kv_path(mode, &config, &[WorkerType::Aggregated])
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
-            error
-                .to_string()
-                .contains("the hints in worker_selection.aggregated run only on the KV path"),
+            error.contains("the hints in worker_selection.aggregated run only on the KV path"),
             "{mode:?}: {error}"
+        );
+        // Device-aware-weighted cannot run on the KV path, so its error does not point there.
+        let points_to_kv = mode != RouterMode::DeviceAwareWeighted;
+        assert_eq!(
+            error.contains("run --router-mode kv"),
+            points_to_kv,
+            "{error}"
         );
     }
     check_hint_policies_route_on_kv_path(RouterMode::KV, &config, &[WorkerType::Aggregated])

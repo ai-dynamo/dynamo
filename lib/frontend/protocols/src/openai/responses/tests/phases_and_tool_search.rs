@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::*;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_renderer::{ChatTemplate, ContextMixins, OAIPromptFormatter, PromptFormatter};
 use serde_json::{Value, json};
 
@@ -184,7 +185,7 @@ async fn phased_chunks(
     text: &str,
     char_chunks: bool,
 ) -> Vec<crate::openai::chat_completions::NvCreateChatCompletionStreamResponse> {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     use futures::StreamExt;
     let texts = if char_chunks {
         text.chars().map(|c| c.to_string()).collect()
@@ -213,7 +214,7 @@ async fn phased_chunks(
 #[tokio::test]
 async fn commentary_stream_lifecycle_and_unary_order_are_preserved() {
     use crate::openai::chat_completions::DeltaAggregator;
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     const TURN: &str = concat!(
         "<|start|>assistant to=self<|message|>Private.<|eom|>",
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
@@ -466,7 +467,7 @@ fn client_search_replay_requires_matching_unique_call_ids() {
 
 #[tokio::test]
 async fn raw_unary_parser_preserves_phase_and_tool_order() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     let turn = concat!(
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
         "<|start|>assistant to=user<|message|>Done.<|eot|>"
@@ -486,26 +487,24 @@ async fn raw_unary_parser_preserves_phase_and_tool_order() {
 
 #[tokio::test]
 async fn interrupted_final_answer_leaves_completed_commentary_intact() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     use futures::StreamExt;
     let turn = concat!(
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
         "<|start|>assistant to=user<|message|>Unfinished"
     );
-    let chunks: Vec<_> =
-        crate::openai::chat_completions::tool_parser_v2::apply_unified_stream_with_phases(
-            futures::stream::iter([Annotated::from_data(raw_chunk(turn, Some("length")))]),
-            None,
-            "muse_spark".into(),
-            crate::openai::GuidedToolConstraint::None,
-            dynamo_parsers_v2::unified::UnifiedParserStartingState::None,
-            false,
-            true,
-            true,
-        )
-        .filter_map(|chunk| async move { chunk.data })
-        .collect()
-        .await;
+    let chunks: Vec<_> = crate::openai::chat_completions::unified_parser::apply_stream_with_policy(
+        futures::stream::iter([Annotated::from_data(raw_chunk(turn, Some("length")))]),
+        None,
+        crate::openai::GuidedToolConstraint::None,
+        dynamo_parsers_v2::unified::UnifiedParserStartingState::None,
+        "muse_spark",
+        false,
+        Default::default(),
+    )
+    .filter_map(|chunk| async move { chunk.data })
+    .collect()
+    .await;
     let mut converter =
         stream_converter::ResponseStreamConverter::new("/model".into(), Default::default());
     let mut events = Vec::new();
@@ -543,11 +542,11 @@ fn python_chat_processor_preserves_history_phases_without_changing_worker_wire()
     let mut response = request(json!([]), input);
     response.inner.instructions = Some("Follow instructions.".into());
     let chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
-    let config = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-        tool_call_parser: Some("muse_spark_open".into()),
+    let config = ConfiguredParsers {
+        tool_call_parser: Some("muse_spark_open"),
         ..Default::default()
     };
-    let python = chat.python_chat_processor_request_json(&config).unwrap();
+    let python = chat.python_chat_processor_request_json(config).unwrap();
     assert_eq!(
         python["responses_history_phases"],
         json!(["commentary", null, "final_answer"])
@@ -567,7 +566,7 @@ fn python_chat_processor_preserves_history_phases_without_changing_worker_wire()
     assert!(decoded.responses_tools.is_none());
     assert!(
         decoded
-            .python_chat_processor_request_json(&config)
+            .python_chat_processor_request_json(config)
             .unwrap()
             .get("responses_history_phases")
             .is_none()

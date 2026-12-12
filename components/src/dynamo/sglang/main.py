@@ -7,6 +7,7 @@ import os
 import sys
 
 import uvloop
+from sglang.srt.plugins import load_plugins
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.constants import DisaggregationMode
@@ -17,7 +18,7 @@ from dynamo.common.snapshot.restore_context import (
 )
 from dynamo.common.utils.runtime import create_runtime
 from dynamo.runtime.logging import configure_dynamo_logging
-from dynamo.sglang._compat import override_server_args
+from dynamo.sglang._compat import keep_dynamo_root_logging, override_server_args
 from dynamo.sglang.args import parse_args
 from dynamo.sglang.gateway import (
     build_gateway_engine,
@@ -49,6 +50,8 @@ logger = logging.getLogger(__name__)
 
 
 async def worker(argv: list[str] | None = None):
+    if is_gateway_child():
+        load_plugins()
     if argv is None:
         argv = sys.argv[1:]
     config = await parse_args(argv)
@@ -58,6 +61,10 @@ async def worker(argv: list[str] | None = None):
     # launches its scheduler processes, each of which needs its own exporter port
     # and, under pure data parallelism, the publisher's KV metrics address.
     install_scheduler_process_wrapper()
+    # SGLang 1.0.0 logging workaround: keeps Dynamo's root logger after SGLang
+    # resets it. Remove once Dynamo pins an SGLang release that includes
+    # sgl-project/sglang#50803 (see keep_dynamo_root_logging).
+    keep_dynamo_root_logging()
 
     if (
         config.server_args.load_format == "gms"

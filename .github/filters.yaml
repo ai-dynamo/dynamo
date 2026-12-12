@@ -111,6 +111,7 @@ ignore:
   - '**/.gitattributes'
   - 'LICENSE'
   - 'CODEOWNERS'
+  - 'contributors.yaml'
   - '.coveragerc'
   # CI filter documentation does not affect any CI job, and `**` skips dotfile
   # directories, so the '**/*.md' rule above misses this one.
@@ -263,6 +264,8 @@ operator:
   - 'components/src/dynamo/profiler/utils/dgd_override.py'
   - 'components/src/dynamo/profiler/tests/integration/test_dgd_override_go_integration.py'
   - 'components/src/dynamo/profiler/utils/dgdr_*'
+  # Generated DGDR models import Planner configuration and its AIS config helpers.
+  - 'components/src/dynamo/common/ais_perf_model.py'
   # The operator check also owns the Go/Python snapshot environment contract test.
   - 'components/src/dynamo/common/snapshot/**'
 
@@ -373,6 +376,8 @@ deploy:
 
 dgdr:
   - '.github/workflows/shared-dgdr-deploy-test.yml'
+  # Builds the -aisim-data image that the DGDR deploy tests run.
+  - 'container/deps/fetch_aisim_data.py'
   - 'components/src/dynamo/aisimulate/output/dgdr_run/**'
   - 'tests/conftest.py'
   - 'tests/deploy/conftest.py'
@@ -541,6 +546,9 @@ rust:
   # changes.
   - 'lib/bindings/python/codegen/templates/prometheus_names.py.template'
   - 'lib/bindings/python/src/dynamo/prometheus_names.py'
+  # Compiled into the sidecar testkit's schema-release parity test
+  # (lib/sidecar/testkit/tests/trtllm_encoder.rs).
+  - 'lib/sidecar/trtllm/launch/disagg_multimodal_e_pd.sh'
   # Router crate files. Their markdown docs do not need the Rust jobs.
   - 'lib/router/**'
   - '!lib/router/**/*.md'

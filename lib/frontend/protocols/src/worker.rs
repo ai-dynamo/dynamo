@@ -12,7 +12,7 @@
 
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_runtime::error::{DynamoError, ErrorType};
+use dynamo_error::{DynamoError, ErrorType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -52,9 +52,12 @@ pub fn invalid_argument_error(message: impl Into<String>) -> anyhow::Error {
         .into()
 }
 
+pub mod decision;
 pub mod decoded_media;
 mod guided_grammar;
 pub mod llm_backend;
+pub mod lora;
+pub mod lora_errors;
 pub mod metadata_upload;
 pub mod preprocessor;
 pub mod timing;
@@ -461,11 +464,17 @@ pub struct SamplingOptions {
     pub guided_decoding: Option<GuidedDecodingOptions>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Guided Decoding Options
 ///
 /// Only one constraint may be set: `json`, `regex`, `choice`, `grammar` or
 /// `structural_tag`. `backend` and `whitespace_pattern` are modifiers rather than
-/// constraints, so either may accompany a constraint. See [`Self::validate`].
+/// constraints, so either may accompany a constraint. `ebnf_full_assistant` is
+/// also a modifier and is only meaningful alongside `grammar`. See
+/// [`Self::validate`].
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct GuidedDecodingOptions {
     /// If specified, the output will follow the JSON schema. Can be a string, an object, or null.
@@ -483,6 +492,12 @@ pub struct GuidedDecodingOptions {
     /// If specified, the output will follow the context-free grammar. Can be a string or null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grammar: Option<String>,
+
+    /// Whether an EBNF grammar owns the complete assistant response, including
+    /// reasoning and tool-call markup. SGLang uses this to select its
+    /// full-assistant grammar backend instead of constraining only output text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ebnf_full_assistant: bool,
 
     /// If specified, the backend to use for guided decoding, can be backends like xgrammar or custom guided decoding backend
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -513,6 +528,7 @@ impl GuidedDecodingOptions {
             regex,
             choice,
             grammar,
+            ebnf_full_assistant: false,
             backend,
             whitespace_pattern,
             structural_tag,
@@ -588,6 +604,11 @@ impl GuidedDecodingOptions {
     /// constraint was requested at all, so a request carrying only a modifier engages no
     /// guided decoding rather than building a constraint-less object.
     pub fn validate(&self) -> Result<()> {
+        if self.ebnf_full_assistant && self.grammar.is_none() {
+            return Err(invalid_argument_error(
+                "ebnf_full_assistant requires a grammar constraint",
+            ));
+        }
         let constraints = [
             ("json", self.json.is_some()),
             ("regex", self.regex.is_some()),
@@ -922,7 +943,7 @@ mod tests {
     /// frontend inside a terminal chunk rather than failing the whole response.
     #[test]
     fn test_engine_output_carries_string_form_error_message() {
-        use dynamo_runtime::protocols::maybe_error::MaybeError;
+        use dynamo_error::maybe_error::MaybeError;
 
         let chunk = r#"{"token_ids":[],"finish_reason":"error: CustomEncoder failed: placeholder tokens (0) != image tensors (1)"}"#;
         let output: llm_backend::LLMEngineOutput = serde_json::from_str(chunk).unwrap();
@@ -1145,6 +1166,33 @@ mod tests {
     }
 
     #[test]
+    fn test_guided_decoding_full_assistant_modifier_round_trips() {
+        let options = GuidedDecodingOptions {
+            grammar: Some("root ::= \"ok\"".to_string()),
+            ebnf_full_assistant: true,
+            ..Default::default()
+        };
+        options.validate().unwrap();
+        let invalid = GuidedDecodingOptions {
+            ebnf_full_assistant: true,
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let json = serde_json::to_value(&options).unwrap();
+        assert_eq!(json["grammar"], "root ::= \"ok\"");
+        assert_eq!(json["ebnf_full_assistant"], true);
+        let decoded = serde_json::from_value::<GuidedDecodingOptions>(json).unwrap();
+        assert_eq!(decoded.grammar, options.grammar);
+        assert!(decoded.ebnf_full_assistant);
+
+        let msgpack = rmp_serde::to_vec_named(&options).unwrap();
+        let decoded = rmp_serde::from_slice::<GuidedDecodingOptions>(&msgpack).unwrap();
+        assert_eq!(decoded.grammar, options.grammar);
+        assert!(decoded.ebnf_full_assistant);
+    }
+
+    #[test]
     fn test_guided_decoding_options_from_optional() {
         // All None returns Ok(None)
         let opts = GuidedDecodingOptions::from_optional(None, None, None, None, None, None, None);
@@ -1248,11 +1296,11 @@ mod tests {
         .unwrap_err();
 
         let dynamo_error = error
-            .downcast_ref::<dynamo_runtime::error::DynamoError>()
+            .downcast_ref::<dynamo_error::DynamoError>()
             .expect("guided-decoding conflicts must remain typed for HTTP 400 mapping");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
         assert_eq!(
             dynamo_error.message(),
@@ -1267,11 +1315,11 @@ mod tests {
             GuidedDecodingOptions::validated(None, None, None, Some(grammar), None, None, None);
         let error = result.unwrap_err();
         let dynamo_error = error
-            .downcast_ref::<dynamo_runtime::error::DynamoError>()
+            .downcast_ref::<dynamo_error::DynamoError>()
             .expect("guided grammar depth must remain typed for HTTP 400 mapping");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
         assert!(dynamo_error.message().contains("nesting depth"));
     }
@@ -1300,11 +1348,11 @@ mod tests {
         let error = validate_grammar(grammar)
             .expect_err("grammar whose root cannot terminate must be rejected");
         let dynamo_error = error
-            .downcast_ref::<dynamo_runtime::error::DynamoError>()
+            .downcast_ref::<dynamo_error::DynamoError>()
             .expect("non-terminating guided grammar must remain typed for HTTP 400 mapping");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
         assert!(
             dynamo_error.message().contains("guided_grammar"),

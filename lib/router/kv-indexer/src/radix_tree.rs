@@ -12,9 +12,10 @@ use std::{
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::compressed_radix::{NodeState, append_dump_events};
+use super::edge_index::EdgeIndex;
 use super::{
-    EventWarningKind, MatchDetails, PreBoundEventCounters, ResidentBlockCountsHandle,
-    ResidentBlockTracker,
+    EventWarningKind, MatchDetails, MatchObserver, PreBoundEventCounters,
+    ResidentBlockCountsHandle, ResidentBlockTracker,
 };
 use crate::prelude::*;
 
@@ -84,6 +85,7 @@ impl RadixBlock {
 }
 
 pub struct RadixTree {
+    pub(crate) native_block_ids: std::sync::Arc<crate::native_block_ids::NativeBlockIds>,
     root: SharedRadixBlock,
     lookup: FxHashMap<WorkerWithDpRank, WorkerLookup>,
     /// Live per-rank block counts, once a policy reads them.
@@ -121,6 +123,7 @@ impl RadixTree {
     pub fn new() -> Self {
         Self {
             root: Rc::new(RefCell::new(RadixBlock::root())),
+            native_block_ids: std::sync::Arc::default(),
             lookup: FxHashMap::default(),
             resident_blocks: None,
         }
@@ -150,6 +153,31 @@ impl RadixTree {
         early_exit: bool,
         retain_kv_transfer_chain: bool,
     ) -> MatchDetails {
+        self.find_match_details_observing(sequence, early_exit, retain_kv_transfer_chain, None)
+    }
+
+    pub(crate) fn find_match_details_with_observer(
+        &self,
+        sequence: Vec<LocalBlockHash>,
+        early_exit: bool,
+        retain_kv_transfer_chain: bool,
+        observer: &mut dyn MatchObserver,
+    ) -> MatchDetails {
+        self.find_match_details_observing(
+            sequence,
+            early_exit,
+            retain_kv_transfer_chain,
+            Some(observer),
+        )
+    }
+
+    fn find_match_details_observing(
+        &self,
+        sequence: Vec<LocalBlockHash>,
+        early_exit: bool,
+        retain_kv_transfer_chain: bool,
+        mut observer: Option<&mut dyn MatchObserver>,
+    ) -> MatchDetails {
         let mut details = MatchDetails::new();
         if sequence.is_empty() {
             return details;
@@ -170,14 +198,38 @@ impl RadixTree {
             };
             let node = node.borrow();
             let walk_len = node.state.edge.len().min(sequence.len() - seq_pos);
-            let edge_match_len = node
-                .state
-                .edge
-                .iter()
-                .take(walk_len)
-                .zip(&sequence[seq_pos..])
-                .take_while(|((local_hash, _), query_hash)| local_hash == *query_hash)
-                .count();
+            let edge_match_len = if let Some(observer) = observer.as_deref_mut() {
+                if first_node {
+                    observer.reserve_workers(
+                        node.state.full_edge_workers.len() + node.state.worker_cutoffs.len(),
+                    );
+                    for &worker in &node.state.full_edge_workers {
+                        observer.observe_worker(worker);
+                    }
+                    for &worker in node.state.worker_cutoffs.keys() {
+                        observer.observe_worker(worker);
+                    }
+                }
+                let mut matched = 0;
+                for (offset, &(local_hash, external_hash)) in
+                    node.state.edge.iter().take(walk_len).enumerate()
+                {
+                    if local_hash != sequence[seq_pos + offset] {
+                        break;
+                    }
+                    observer.observe_block(seq_pos + offset + 1, external_hash);
+                    matched += 1;
+                }
+                matched
+            } else {
+                node.state
+                    .edge
+                    .iter()
+                    .take(walk_len)
+                    .zip(&sequence[seq_pos..])
+                    .take_while(|((local_hash, _), query_hash)| local_hash == *query_hash)
+                    .count()
+            };
 
             if edge_match_len == 0 {
                 break;
@@ -285,6 +337,7 @@ impl RadixTree {
         event: RouterEvent,
         counters: Option<&PreBoundEventCounters>,
     ) -> Result<(), KvCacheEventError> {
+        self.native_block_ids.observe(&event);
         let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
         let event_id = event.event.event_id;
         self.lookup.entry(worker).or_default();
@@ -339,7 +392,7 @@ impl RadixTree {
                 };
                 let parent_pos = {
                     let node_ref = node.borrow();
-                    let Some(&pos) = node_ref.state.edge_index.get(&parent_hash) else {
+                    let Some(pos) = node_ref.state.position(parent_hash) else {
                         self.log_missing_parent(worker, event_id, &store);
                         return Err(KvCacheEventError::ParentBlockNotFound);
                     };
@@ -512,9 +565,8 @@ impl RadixTree {
 
             let suffix_edge = node_ref.state.edge.split_off(pos);
             let suffix_first_local = suffix_edge[0].0;
-            for &(_, hash) in &suffix_edge {
-                node_ref.state.edge_index.remove(&hash);
-            }
+            let state = &mut node_ref.state;
+            state.edge_index.truncate(&state.edge);
 
             let mut suffix_full = FxHashSet::with_capacity_and_hasher(
                 node_ref.state.full_edge_workers.len(),
@@ -543,7 +595,7 @@ impl RadixTree {
 
             let suffix = Rc::new(RefCell::new(RadixBlock {
                 state: NodeState {
-                    edge_index: NodeState::edge_index_for(&suffix_edge),
+                    edge_index: EdgeIndex::build(&suffix_edge),
                     edge: suffix_edge,
                     worker_cutoffs: suffix_cutoffs,
                     full_edge_workers: suffix_full,
@@ -661,7 +713,7 @@ impl RadixTree {
 
             let (min_pos, min_hash) = {
                 let node_ref = node.borrow();
-                let Some(&first_pos) = node_ref.state.edge_index.get(&block_hash) else {
+                let Some(first_pos) = node_ref.state.position(block_hash) else {
                     drop(node_ref);
                     lookup.insert(block_hash, node);
                     first_error.get_or_insert(KvCacheEventError::BlockNotFound);
@@ -677,8 +729,7 @@ impl RadixTree {
                         if !Rc::ptr_eq(&node, candidate_node) {
                             break;
                         }
-                        let Some(&candidate_pos) = node_ref.state.edge_index.get(&candidate_hash)
-                        else {
+                        let Some(candidate_pos) = node_ref.state.position(candidate_hash) else {
                             break;
                         };
                         if !node_ref.state.covers_pos(worker, candidate_pos) {
@@ -742,6 +793,7 @@ impl RadixTree {
     }
 
     pub fn remove_worker(&mut self, worker_id: WorkerId) {
+        self.native_block_ids.remove_worker(worker_id);
         self.remove_or_clear_worker_blocks(worker_id, false);
         if let Some(tracker) = &mut self.resident_blocks {
             tracker.remove(|worker| worker.worker_id == worker_id);
@@ -750,6 +802,7 @@ impl RadixTree {
 
     pub fn remove_worker_dp_rank(&mut self, worker_id: WorkerId, dp_rank: DpRank) {
         let rank = WorkerWithDpRank { worker_id, dp_rank };
+        self.native_block_ids.remove_rank(rank);
         self.drop_rank(rank);
         if let Some(tracker) = &mut self.resident_blocks {
             tracker.remove(|worker| worker == rank);
@@ -874,6 +927,7 @@ impl RadixTree {
             }
         }
 
+        self.native_block_ids.attach_to_dump(&mut events);
         events
     }
 

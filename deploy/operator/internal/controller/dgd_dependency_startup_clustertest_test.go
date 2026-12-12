@@ -8,10 +8,12 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,19 +88,19 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			}
 			require.NoError(t, env.Client().Create(ctx, modelConfig))
 
-			t.Log("Create the dependency Service with no endpoints and keep its Deployment at zero replicas")
+			t.Log("Create the dependency Service without a selector and start the dependency Pod")
 			dependencyLabels := map[string]string{"app": dependency.name}
-			require.NoError(t, env.Client().Create(ctx, &corev1.Service{
+			dependencyService := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: dependency.name, Namespace: env.Namespace()},
 				Spec: corev1.ServiceSpec{
-					Selector: dependencyLabels,
-					Ports:    []corev1.ServicePort{{Name: dependency.name, Port: dependency.port, TargetPort: intstr.FromInt32(dependency.port)}},
+					Ports: []corev1.ServicePort{{Name: dependency.name, Port: dependency.port, TargetPort: intstr.FromInt32(dependency.port)}},
 				},
-			}))
+			}
+			require.NoError(t, env.Client().Create(ctx, dependencyService))
 			dependencyDeployment := &appsv1.Deployment{
 				ObjectMeta: metav1.ObjectMeta{Name: dependency.name, Namespace: env.Namespace()},
 				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To(int32(0)),
+					Replicas: ptr.To(int32(1)),
 					Selector: &metav1.LabelSelector{MatchLabels: dependencyLabels},
 					Template: corev1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{Labels: dependencyLabels},
@@ -125,7 +127,15 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			}
 			require.NoError(t, env.Client().Create(ctx, dependencyDeployment))
 
+			t.Log("Wait for the dependency Pod to become ready before starting the frontend and worker")
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				deployment := &appsv1.Deployment{}
+				require.NoError(c, env.Client().Get(ctx, client.ObjectKeyFromObject(dependencyDeployment), deployment))
+				require.Equal(c, int32(1), deployment.Status.AvailableReplicas)
+			}, 2*time.Minute, time.Second)
+
 			t.Log("Create a frontend with explicit startup protection and a runtime 1.6.0 mock worker")
+			const dependencyEndpointGate = "dynamo.nvidia.com/wait-for-dependency-endpoint"
 			dgd := &nvidiacomv1beta1.DynamoGraphDeployment{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "late-" + dependency.name, Namespace: env.Namespace(),
@@ -163,6 +173,10 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 					}
 				}
 				if componentType == nvidiacomv1beta1.ComponentTypeWorker {
+					// Delay the worker so the frontend exercises the etcd outage with its startup probe.
+					if dependency.name == "etcd" {
+						component.PodTemplate.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: dependencyEndpointGate}}
+					}
 					component.PodTemplate.Spec.Containers[0].Command = []string{"python3"}
 					component.PodTemplate.Spec.Containers[0].Args = []string{"-m", "dynamo.mocker", "--model-path", modelPath, "--model-name", "mock-llama"}
 				}
@@ -193,79 +207,113 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				return SetupDynamoComponentDeployment(mgr, DynamoComponentDeploymentSetupOptions{SetupOptions: setupOptions})
 			})
 
-			t.Log("Wait for both main containers to run and record their identities and start times")
+			t.Log("Wait for the first main container to run and record every application Pod observed")
 			podSelector := client.MatchingLabels{commonconsts.KubeLabelDynamoGraphDeploymentName: dgd.Name}
 			podIDs := make(map[string]types.UID)
-			var earliestStart, laterStart time.Time
-			var frontendPod string
+			var earliestStart time.Time
+			var firstPod string
+			var firstComponent string
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				pods := &corev1.PodList{}
 				require.NoError(c, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), podSelector))
-				require.Len(c, pods.Items, 2)
+				require.LessOrEqual(c, len(pods.Items), 2)
+
+				earliestStart = time.Time{}
+				firstPod = ""
+				firstComponent = ""
 				for _, pod := range pods.Items {
+					recordDependencyStartupPod(c, &pod, podIDs)
+					if len(pod.Status.ContainerStatuses) == 0 {
+						continue
+					}
 					require.Len(c, pod.Status.ContainerStatuses, 1)
 					status := pod.Status.ContainerStatuses[0]
 					require.Equal(c, commonconsts.MainContainerName, status.Name)
-					require.NotNil(c, status.State.Running)
 					require.Zero(c, status.RestartCount)
-					podIDs[pod.Name] = pod.UID
-					if earliestStart.IsZero() || status.State.Running.StartedAt.Time.Before(earliestStart) {
+					if status.State.Running != nil && (firstPod == "" || status.State.Running.StartedAt.Time.Before(earliestStart)) {
 						earliestStart = status.State.Running.StartedAt.Time
-					}
-					if status.State.Running.StartedAt.Time.After(laterStart) {
-						laterStart = status.State.Running.StartedAt.Time
-					}
-					if pod.Labels[commonconsts.KubeLabelDynamoComponentType] == string(nvidiacomv1beta1.ComponentTypeFrontend) {
-						frontendPod = pod.Name
+						firstPod = pod.Name
+						firstComponent = pod.Labels[commonconsts.KubeLabelDynamoComponentType]
 					}
 				}
+				require.NotEmpty(c, firstPod)
 			}, 2*time.Minute, time.Second)
-			require.NotEmpty(t, frontendPod)
 
-			t.Log("Check that container startup skew leaves time for dependency recovery")
-			if skew := laterStart.Sub(earliestStart); skew >= 15*time.Second {
-				t.Fatalf("container start skew %s reaches the 15s test fixture limit", skew)
+			if dependency.name == "etcd" {
+				require.Equal(t, string(nvidiacomv1beta1.ComponentTypeFrontend), firstComponent, "the frontend must drive etcd recovery")
 			}
 
-			t.Log("Keep the dependency unavailable for 60 seconds while both original pods stay unready without restarting")
+			t.Log("Keep the dependency unavailable for 60 seconds from the first container start and observe its retry")
+			const (
+				startupConnectTimeout = 2 * time.Minute
+				maxRetryBackoff       = 30 * time.Second // etcd's startup retry cap
+				connectionMargin      = 5 * time.Second
+				endpointReadyTimeout  = 10 * time.Second
+			)
+			endpointReadyBy := earliestStart.Add(startupConnectTimeout - maxRetryBackoff - connectionMargin)
+			restoreBy := endpointReadyBy.Add(-endpointReadyTimeout)
+			outageUntil := earliestStart.Add(time.Minute)
+			restoreCtx, cancelRestore := context.WithDeadline(ctx, restoreBy)
+			defer cancelRestore()
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
 				pods := &corev1.PodList{}
-				require.NoError(t, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), podSelector))
-				require.Len(t, pods.Items, 2)
+				require.NoError(t, env.Client().List(restoreCtx, pods, client.InNamespace(env.Namespace()), podSelector),
+					"observe the application Pods before restoring %s", dependency.name)
+				require.LessOrEqual(t, len(pods.Items), 2)
+				firstPodRunning := false
 				for _, pod := range pods.Items {
-					require.Equal(t, podIDs[pod.Name], pod.UID)
-					require.Len(t, pod.Status.ContainerStatuses, 1)
-					status := pod.Status.ContainerStatuses[0]
-					require.NotNil(t, status.State.Running)
-					require.Nil(t, status.State.Terminated)
-					require.Nil(t, status.LastTerminationState.Terminated)
-					require.Zero(t, status.RestartCount)
-					require.False(t, status.Ready)
+					recordDependencyStartupPod(t, &pod, podIDs)
 					for _, condition := range pod.Status.Conditions {
 						if condition.Type == corev1.PodReady {
 							require.NotEqual(t, corev1.ConditionTrue, condition.Status)
 						}
 					}
+					if len(pod.Status.ContainerStatuses) == 0 {
+						continue
+					}
+					require.Len(t, pod.Status.ContainerStatuses, 1)
+					status := pod.Status.ContainerStatuses[0]
+					require.Equal(t, commonconsts.MainContainerName, status.Name)
+					require.Nil(t, status.State.Terminated)
+					require.Nil(t, status.LastTerminationState.Terminated)
+					require.Zero(t, status.RestartCount)
+					require.False(t, status.Ready)
+					if pod.Name == firstPod {
+						firstPodRunning = status.State.Running != nil
+					}
 				}
-				if time.Since(laterStart) >= 60*time.Second {
-					break
+				require.True(t, firstPodRunning, "first application Pod %s stopped running during the outage", firstPod)
+
+				// Restore the dependency once the first container has retried, even if its peer is pending.
+				if !time.Now().Before(outageUntil) {
+					logs, err := kubeClient.CoreV1().Pods(env.Namespace()).GetLogs(firstPod, &corev1.PodLogOptions{
+						Container: commonconsts.MainContainerName,
+					}).Timeout(2 * time.Second).DoRaw(restoreCtx)
+					if err == nil && strings.Contains(string(logs), dependency.retryLog) {
+						break
+					}
 				}
 				select {
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
+				case <-restoreCtx.Done():
+					t.Fatalf("wait for Pod %s to retry before restoring %s: %v", firstPod, dependency.name, restoreCtx.Err())
 				case <-ticker.C:
 				}
 			}
 
-			t.Log("Start the dependency and wait for a ready Service endpoint inside the default startup deadline")
-			require.NoError(t, env.Client().Get(ctx, client.ObjectKeyFromObject(dependencyDeployment), dependencyDeployment))
-			dependencyDeployment.Spec.Replicas = ptr.To(int32(1))
-			require.NoError(t, env.Client().Update(ctx, dependencyDeployment))
+			t.Log("Expose the ready dependency Pod and wait for its Service endpoint before the last retry window")
+			serviceBeforeRestore := dependencyService.DeepCopy()
+			dependencyService.Spec.Selector = dependencyLabels
+			require.NoError(t, env.Client().Patch(restoreCtx, dependencyService, client.MergeFrom(serviceBeforeRestore)),
+				"restore %s before its endpoint publication window", dependency.name)
+			cancelRestore()
+
+			endpointCtx, cancelEndpoint := context.WithDeadline(ctx, endpointReadyBy)
+			defer cancelEndpoint()
 			require.Eventually(t, func() bool {
 				slices := &discoveryv1.EndpointSliceList{}
-				if err := env.Client().List(ctx, slices, client.InNamespace(env.Namespace()), client.MatchingLabels{discoveryv1.LabelServiceName: dependency.name}); err != nil {
+				if err := env.Client().List(endpointCtx, slices, client.InNamespace(env.Namespace()), client.MatchingLabels{discoveryv1.LabelServiceName: dependency.name}); err != nil {
 					return false
 				}
 				for _, slice := range slices.Items {
@@ -276,21 +324,49 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 					}
 				}
 				return false
-			}, 30*time.Second, time.Second)
+			}, time.Until(endpointReadyBy), time.Second, "publish the %s endpoint with time left for a startup retry", dependency.name)
 
-			t.Log("Wait for both original pods to become ready with no restarts")
+			if dependency.name == "etcd" {
+				t.Log("Release the pending worker only after the etcd endpoint is ready")
+				var worker corev1.Pod
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					pods := &corev1.PodList{}
+					require.NoError(c, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), client.MatchingLabels{
+						commonconsts.KubeLabelDynamoGraphDeploymentName: dgd.Name,
+						commonconsts.KubeLabelDynamoComponentType:       string(nvidiacomv1beta1.ComponentTypeWorker),
+					}))
+					require.Len(c, pods.Items, 1)
+					worker = pods.Items[0]
+					recordDependencyStartupPod(c, &worker, podIDs)
+				}, 2*time.Minute, time.Second)
+				require.Equal(t, []corev1.PodSchedulingGate{{Name: dependencyEndpointGate}}, worker.Spec.SchedulingGates)
+				require.Empty(t, worker.Spec.NodeName)
+				beforeRelease := worker.DeepCopy()
+				worker.Spec.SchedulingGates = nil
+				require.NoError(t, env.Client().Patch(ctx, &worker, client.MergeFrom(beforeRelease)))
+			}
+
+			t.Log("Wait for both application Pods to become ready with no restarts")
+			var frontendPod string
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				pods := &corev1.PodList{}
 				require.NoError(c, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), podSelector))
 				require.Len(c, pods.Items, 2)
+				frontendPod = ""
 				for _, pod := range pods.Items {
-					require.Equal(c, podIDs[pod.Name], pod.UID)
+					recordDependencyStartupPod(c, &pod, podIDs)
 					require.Len(c, pod.Status.ContainerStatuses, 1)
 					status := pod.Status.ContainerStatuses[0]
+					require.Equal(c, commonconsts.MainContainerName, status.Name)
 					require.Zero(c, status.RestartCount)
 					require.Nil(c, status.LastTerminationState.Terminated)
 					require.True(c, status.Ready)
+					if pod.Labels[commonconsts.KubeLabelDynamoComponentType] == string(nvidiacomv1beta1.ComponentTypeFrontend) {
+						frontendPod = pod.Name
+					}
 				}
+				require.NotEmpty(c, frontendPod)
+				require.Len(c, podIDs, 2)
 			}, 2*time.Minute, time.Second)
 
 			t.Log("Verify worker discovery through the frontend models API using the Kubernetes pod proxy")
@@ -311,8 +387,8 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				require.Contains(c, modelNames, "mock-llama")
 			}, time.Minute, time.Second)
 
-			t.Log("Verify that the frontend retried the dependency connection before recovering")
-			logs, err := kubeClient.CoreV1().Pods(env.Namespace()).GetLogs(frontendPod, &corev1.PodLogOptions{Container: commonconsts.MainContainerName}).DoRaw(ctx)
+			t.Log("Verify that the first application Pod retried the dependency connection before recovering")
+			logs, err := kubeClient.CoreV1().Pods(env.Namespace()).GetLogs(firstPod, &corev1.PodLogOptions{Container: commonconsts.MainContainerName}).DoRaw(ctx)
 			require.NoError(t, err)
 			require.Contains(t, string(logs), dependency.retryLog)
 			if dependency.name == "nats" {
@@ -323,4 +399,15 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func recordDependencyStartupPod(t require.TestingT, pod *corev1.Pod, podIDs map[string]types.UID) {
+	component := pod.Labels[commonconsts.KubeLabelDynamoComponentType]
+	require.Contains(t, []nvidiacomv1beta1.ComponentType{nvidiacomv1beta1.ComponentTypeFrontend, nvidiacomv1beta1.ComponentTypeWorker},
+		nvidiacomv1beta1.ComponentType(component))
+	if uid, seen := podIDs[component]; seen {
+		require.Equal(t, uid, pod.UID, "%s Pod was replaced", component)
+		return
+	}
+	podIDs[component] = pod.UID
 }
