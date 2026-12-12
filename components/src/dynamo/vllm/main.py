@@ -711,6 +711,9 @@ def setup_kv_event_publisher(
                 if recurrent_layout is not None
                 else None
             ),
+            # Events whose lookahead differs from the registered one are
+            # dropped, because the router cannot match them.
+            hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
         kv_publishers.append(kv_publisher)
 
@@ -761,10 +764,8 @@ def setup_fpm_relay(
     """
     Set up forward pass metrics relays for the event plane.
 
-    Creates one FpmEventRelay per dp_rank. Each relay subscribes to the
-    local raw ZMQ PUB from InstrumentedScheduler (in the EngineCore child
-    process) and re-publishes to the Dynamo event plane with automatic
-    discovery registration.
+    Subscribe to the worker's EngineCore ZMQ sockets. Numbered passes can
+    be sampled across the ranks before publication to the event plane.
 
     Returns:
         List of FpmEventRelay instances, or None if FPM is not enabled.
@@ -782,21 +783,14 @@ def setup_fpm_relay(
         return None
 
     dp_start, dp_size = get_dp_range_for_worker(vllm_config)
-    relays = []
-
-    for dp_rank in range(dp_start, dp_start + dp_size):
-        base_port = envs.DYN_FORWARDPASS_METRIC_PORT
-        zmq_endpoint = f"tcp://127.0.0.1:{base_port + dp_rank}"
-
-        relay = FpmEventRelay(
-            endpoint=generate_endpoint,
-            zmq_endpoint=zmq_endpoint,
-        )
-        relays.append(relay)
-
-        logger.info(f"FPM relay for dp_rank={dp_rank} subscribing to {zmq_endpoint}")
-
-    return relays if relays else None
+    base_port = envs.DYN_FORWARDPASS_METRIC_PORT
+    sockets = [
+        f"tcp://127.0.0.1:{base_port + rank}"
+        for rank in range(dp_start, dp_start + dp_size)
+    ]
+    if not sockets:
+        return None
+    return [FpmEventRelay.for_ranks(generate_endpoint, dp_start, sockets)]
 
 
 def setup_vllm_engine(
@@ -1179,6 +1173,8 @@ async def register_vllm_model(
             SPEC_DECODE_RUNTIME_KEY, json.dumps(spec_decode)
         )
         logging.info("Published vLLM spec decode runtime metadata: %s", spec_decode)
+
+    runtime_config.hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
     # Set topology and KV transfer policy for topology-aware routing
     apply_topology_config(runtime_config, _worker_topology_config())
