@@ -33,9 +33,14 @@ including its error responses and SSE keep-alives. A request whose model no pool
 serves gets 404. One whose pool cannot take it, by failing to answer or by
 answering 503 or the overload status, goes to another pool (see
 [Failover](#failover)); the last pool tried answers it, or the Global Frontend
-answers 503 if that pool could not be reached. `/v1/models` lists the
-configured models, `/health` is healthy while some pool has a frontend, and
-`/live` always answers.
+answers 503 if that pool could not be reached. A model whose pools are known
+but none is ready to take requests gets 503 with `Retry-After: 1`. While a pool
+that needs a Relay view has had none for less than 10 s, as when a replica has
+just started and its Relays have not reported yet, the Global Frontend cannot
+tell an unknown model from one that pool serves, so any model without a
+routable pool also gets 503 with `Retry-After: 1` instead of 404. `/v1/models`
+lists the configured models, `/health` is healthy while some pool has a
+frontend, and `/live` always answers.
 
 ## Pool selection
 

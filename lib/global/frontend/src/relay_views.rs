@@ -1,20 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dynamo_global_common::PoolId;
 use dynamo_global_router::{Pool, PoolSignals, RelaySource, ReportReceipt};
 use dynamo_global_view_receiver::{ApplyError, PoolViews, StreamToken};
 use parking_lot::Mutex;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{PoolSnapshot, RelayPoolState};
 
 type View = Arc<RelayPoolState>;
 type Views = PoolViews<RelaySourceKey, PoolId, ReceivedView>;
+
+/// How long a pool that needs a Relay view but has none, because it was just
+/// discovered or lost its last view, keeps every model without a routable
+/// pool unready (503) rather than unserved (404). Relays look for new
+/// replicas every 5 s, so this allows two of their refreshes; a pool whose
+/// Relay never connects stops holding unknown models after it.
+const AWAIT_REPORT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct ReceivedView {
@@ -86,6 +95,10 @@ struct Inner {
     views: Mutex<Views>,
     signals: Option<Arc<PoolSignals>>,
     requires_view: fn(&Pool) -> bool,
+    /// Pools that need a view and have none, with when that began.
+    awaiting: Mutex<HashMap<PoolId, Instant>>,
+    /// When the next of them stops counting as awaiting a report.
+    deadline: watch::Sender<Option<Instant>>,
 }
 
 impl Inner {
@@ -130,18 +143,60 @@ impl Inner {
                 }
             }
         }
-        let pools = discovery
+        let (pools, held): (Vec<_>, Vec<_>) = discovery.pools().iter().partition(|pool| {
+            !(self.requires_view)(pool)
+                || views
+                    .pool_views(&pool.id)
+                    .any(|(_, view)| view.ready_for(&pool.model))
+        });
+        // A model that a known pool serves but no routable pool does is
+        // unready, not unserved: the model discovery lists for a pool still
+        // waiting, or one a live Relay view reports, ready or not.
+        let routable = pools
+            .iter()
+            .map(|pool| pool.model.as_str())
+            .collect::<HashSet<_>>();
+        let reported = discovery.pools().iter().flat_map(|pool| {
+            views
+                .pool_views(&pool.id)
+                .flat_map(|(_, view)| view.state.reported_models())
+                .map(String::as_str)
+        });
+        let unready = held
+            .iter()
+            .map(|pool| pool.model.as_str())
+            .chain(reported)
+            .filter(|model| !model.is_empty() && !routable.contains(model))
+            .map(str::to_owned)
+            .collect();
+        // Until a pool reports, this replica cannot know what it serves.
+        let now = Instant::now();
+        let mut awaiting = self.awaiting.lock();
+        let silent = discovery
             .pools()
             .iter()
             .filter(|pool| {
-                !(self.requires_view)(pool)
-                    || views
-                        .pool_views(&pool.id)
-                        .any(|(_, view)| view.ready_for(&pool.model))
+                (self.requires_view)(pool) && views.pool_views(&pool.id).next().is_none()
             })
-            .cloned()
-            .collect();
-        let next = PoolSnapshot::new(pools);
+            .map(|pool| &pool.id)
+            .collect::<HashSet<_>>();
+        awaiting.retain(|pool, _| silent.contains(pool));
+        for pool in silent {
+            awaiting.entry(pool.clone()).or_insert(now);
+        }
+        let deadline = awaiting
+            .values()
+            .map(|since| *since + AWAIT_REPORT)
+            .filter(|until| *until > now)
+            .min();
+        drop(awaiting);
+        self.deadline.send_if_modified(|current| {
+            let changed = *current != deadline;
+            *current = deadline;
+            changed
+        });
+        let next = PoolSnapshot::with_unready(pools.into_iter().cloned().collect(), unready)
+            .awaiting_reports(deadline.is_some());
         self.snapshot.send_if_modified(|current| {
             if **current == next {
                 return false;
@@ -185,21 +240,36 @@ impl RelayGatedPoolCatalog {
         requires_view: fn(&Pool) -> bool,
     ) -> Self {
         let (snapshot, _) = watch::channel(Arc::new(PoolSnapshot::default()));
+        let (deadline, _) = watch::channel(None);
         let inner = Arc::new(Inner {
             discovery: discovery.clone(),
             snapshot,
             views: Mutex::new(Views::new()),
             signals,
             requires_view,
+            awaiting: Mutex::new(HashMap::new()),
+            deadline,
         });
         inner.refresh();
         let watcher = Arc::clone(&inner);
+        let mut deadline = inner.deadline.subscribe();
         tokio::spawn(async move {
             let mut discovery = discovery;
             loop {
+                // Nothing else changes when a pool stops awaiting its first
+                // report, so wake for it.
+                let until = *deadline.borrow_and_update();
+                let expired = async move {
+                    match until {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     changed = discovery.changed() => { if changed.is_err() { break; } watcher.refresh(); }
+                    _ = deadline.changed() => {}
+                    _ = expired => watcher.refresh(),
                 }
             }
         });
@@ -287,8 +357,10 @@ impl RelayStreamGuard {
             .pool_views(pool)
             .find(|(source, _)| *source == &self.source)
             .map(|(_, view)| view);
-        let readiness_changed =
-            previous.is_none_or(|old| old.state.ready_models() != state.ready_models());
+        let readiness_changed = previous.is_none_or(|old| {
+            old.state.ready_models() != state.ready_models()
+                || old.state.reported_models() != state.reported_models()
+        });
         let old_source = previous.map(|view| view.source());
         let received = ReceivedView::new(state, previous, pool, inner.signals.as_deref());
         let new_source = received.source();
@@ -377,6 +449,11 @@ mod tests {
     use dynamo_pool_relay::wan::grpc::protocol as wire;
 
     fn state(replica: u64, ready: bool) -> Arc<RelayPoolState> {
+        state_with(replica, &[("model", ready)])
+    }
+
+    /// A Relay's state reporting each of `models` ready or not.
+    fn state_with(replica: u64, models: &[(&str, bool)]) -> Arc<RelayPoolState> {
         let identity = wire::RelayIdentity {
             drt_instance_id: replica,
             relay_incarnation: 1,
@@ -392,15 +469,18 @@ mod tests {
             protocol_version: wire::RELAY_PROTOCOL_VERSION,
             contract_marker: wire::RELAY_CONTRACT_MARKER,
             relay: Some(identity),
-            entries: vec![wire::TopologyEntry {
-                canonical_model_id: "model".into(),
-                state: if ready {
-                    wire::ServingReadinessState::Ready
-                } else {
-                    wire::ServingReadinessState::Unavailable
-                } as i32,
-                ..Default::default()
-            }],
+            entries: models
+                .iter()
+                .map(|(model, ready)| wire::TopologyEntry {
+                    canonical_model_id: (*model).into(),
+                    state: if *ready {
+                        wire::ServingReadinessState::Ready
+                    } else {
+                        wire::ServingReadinessState::Unavailable
+                    } as i32,
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         };
         Arc::new(
@@ -416,6 +496,102 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_model_waiting_for_a_ready_view_is_unready() {
+        let key = PoolKey::new("east", "dynamo", "blue").unwrap();
+        let blue = Pool::new(
+            &key,
+            "model",
+            "east",
+            vec!["http://blue:8000".parse().unwrap()],
+        );
+        let pool = blue.id.clone();
+        let (_sender, candidates) = watch::channel(Arc::new(PoolSnapshot::new(vec![blue])));
+        let cancel = CancellationToken::new();
+        let catalog = RelayGatedPoolCatalog::new(candidates, cancel.clone());
+        let current = catalog.subscribe();
+        assert!(current.borrow().pools().is_empty());
+        assert!(current.borrow().is_unready("model"));
+        // Until the pool reports, any model may turn out to be its.
+        assert!(current.borrow().is_unready("other"));
+
+        let mut view = catalog.open(RelaySourceKey {
+            pool: pool.clone(),
+            service: pool.to_string(),
+            replica: "1".into(),
+        });
+        view.replace_state_snapshot(0, Some(state(1, false)))
+            .unwrap();
+        assert!(current.borrow().is_unready("model"));
+        assert!(!current.borrow().is_unready("other"));
+        view.upsert_state(1, state(1, true)).unwrap();
+        assert_eq!(current.borrow().pools().len(), 1);
+        assert!(!current.borrow().is_unready("model"));
+        drop(view);
+        assert!(current.borrow().pools().is_empty());
+        assert!(current.borrow().is_unready("model"));
+        assert!(current.borrow().is_unready("other"));
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_never_reports_stops_holding_unknown_models() {
+        let key = PoolKey::new("east", "dynamo", "blue").unwrap();
+        let blue = Pool::new(
+            &key,
+            "model",
+            "east",
+            vec!["http://blue:8000".parse().unwrap()],
+        );
+        let (_sender, candidates) = watch::channel(Arc::new(PoolSnapshot::new(vec![blue])));
+        let cancel = CancellationToken::new();
+        let catalog = RelayGatedPoolCatalog::new(candidates, cancel.clone());
+        let current = catalog.subscribe();
+        assert!(current.borrow().is_unready("ghost"));
+        tokio::time::sleep(AWAIT_REPORT - Duration::from_millis(1)).await;
+        assert!(current.borrow().is_unready("ghost"));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(!current.borrow().is_unready("ghost"));
+        // Discovery still lists the pool for its model.
+        assert!(current.borrow().is_unready("model"));
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_model_a_relay_reports_but_not_ready_is_unready() {
+        let key = PoolKey::new("east", "dynamo", "blue").unwrap();
+        let blue = Pool::new(
+            &key,
+            "model",
+            "east",
+            vec!["http://blue:8000".parse().unwrap()],
+        );
+        let pool = blue.id.clone();
+        let (_sender, candidates) = watch::channel(Arc::new(PoolSnapshot::new(vec![blue])));
+        let cancel = CancellationToken::new();
+        let catalog = RelayGatedPoolCatalog::new(candidates, cancel.clone());
+        let current = catalog.subscribe();
+        let mut view = catalog.open(RelaySourceKey {
+            pool: pool.clone(),
+            service: pool.to_string(),
+            replica: "1".into(),
+        });
+        // Discovery does not list "adapter"; only the Relay's report names it.
+        view.replace_state_snapshot(
+            0,
+            Some(state_with(1, &[("model", true), ("adapter", false)])),
+        )
+        .unwrap();
+        assert_eq!(current.borrow().pools().len(), 1);
+        assert!(!current.borrow().is_unready("model"));
+        assert!(current.borrow().is_unready("adapter"));
+        assert!(!current.borrow().is_unready("ghost"));
+        view.upsert_state(1, state_with(1, &[("model", true)]))
+            .unwrap();
+        assert!(!current.borrow().is_unready("adapter"));
+        cancel.cancel();
     }
 
     #[tokio::test]
