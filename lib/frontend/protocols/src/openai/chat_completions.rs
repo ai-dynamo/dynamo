@@ -244,7 +244,7 @@ impl NvCreateChatCompletionRequest {
                 _ => reasoning_effort
                     .as_ref()
                     .and_then(|effort| effort.as_str())
-                    .map(|effort| effort != "none"),
+                    .map(|effort| !reasoning_effort_disables_thinking(effort)),
             });
         if let Some(on) = decided {
             set_thinking(args, on);
@@ -269,6 +269,12 @@ const THINKING_KEYS: [&str; 3] = ["thinking", "enable_thinking", "thinking_mode"
 /// A `chat_template_kwargs` key that the normalizer reads as a thinking control.
 pub fn is_thinking_control_key(key: &str) -> bool {
     THINKING_KEYS.contains(&key) || key == "reasoning_effort"
+}
+
+/// Whether a `reasoning_effort` grade turns thinking off. `off` is the Qwen4
+/// spelling of `none`; a nested one reaches the model's readers as written.
+pub fn reasoning_effort_disables_thinking(effort: &str) -> bool {
+    matches!(effort, "none" | "off")
 }
 
 fn set_thinking(args: &mut HashMap<String, serde_json::Value>, on: bool) {
@@ -2231,6 +2237,42 @@ mod tests {
                 );
                 assert_eq!(args.get("reasoning_effort"), Some(&json!(effort)));
             }
+        }
+    }
+
+    #[test]
+    fn test_reasoning_effort_off_disables_thinking() {
+        // Qwen4 spells the disabled grade `off`. A nested `off` reaches the
+        // renderer as written; a top-level `off` deserializes as `none`.
+        for (placement, effort) in [
+            (
+                json!({"chat_template_args": {"reasoning_effort": "off"}}),
+                "off",
+            ),
+            (json!({"reasoning_effort": "off"}), "none"),
+        ] {
+            let mut payload = json!({
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "Hello"}],
+            });
+            for (key, value) in placement.as_object().expect("object") {
+                payload[key] = value.clone();
+            }
+            let mut request: NvCreateChatCompletionRequest =
+                serde_json::from_value(payload).expect("request should deserialize");
+
+            request
+                .normalize_reasoning_template_args()
+                .expect("reasoning effort should normalize");
+
+            let args = request
+                .chat_template_args
+                .as_ref()
+                .expect("chat_template_args should be populated");
+            assert_eq!(args.get("thinking"), Some(&json!(false)));
+            assert_eq!(args.get("enable_thinking"), Some(&json!(false)));
+            assert_eq!(args.get("thinking_mode"), Some(&json!("disabled")));
+            assert_eq!(args.get("reasoning_effort"), Some(&json!(effort)));
         }
     }
 

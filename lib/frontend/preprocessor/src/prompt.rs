@@ -21,7 +21,7 @@ use dynamo_runtime::error::{DynamoError, ErrorType};
 
 use dynamo_renderer::{
     ChatTemplate, ChatTemplateValue, ContextMixins, PromptFormatter, RenderedPrompt,
-    RenderedSegment, kimi_k3_formatter_for, native_formatter_for,
+    RenderedSegment, kimi_k3_formatter_for, native_formatter_for, qwen4_formatter_for,
 };
 
 use dynamo_frontend_protocols::openai::{
@@ -417,6 +417,25 @@ fn prompt_formatter_with_history_from_mdc_with(
         return Ok((formatter, PromptToolHistory::Positional));
     }
 
+    // Selected here, ahead of the generic native lookup, so the formatter honors
+    // `--exclude-tools-when-tool-choice-none` like the Jinja path does.
+    if let Some(formatter) = qwen4_formatter_for(
+        &model_type_lower,
+        mdc.runtime_config.exclude_tools_when_tool_choice_none,
+    ) {
+        // The checkpoint ships no Jinja template and this model has no template
+        // route, so an explicit override is refused instead of dropped.
+        let custom_template = mdc
+            .chat_template_file
+            .as_ref()
+            .is_some_and(|template| template.is_custom());
+        anyhow::ensure!(
+            !custom_template,
+            "Qwen4 is rendered by its native formatter; remove the custom chat template"
+        );
+        return Ok((formatter, PromptToolHistory::AsProvided));
+    }
+
     if let Some(formatter) = native_formatter_for(&model_type_lower, &display_name_lower) {
         return Ok((formatter, PromptToolHistory::AsProvided));
     }
@@ -799,6 +818,36 @@ mod tests {
             alternatives[0]["properties"]["name"]["enum"],
             json!(["lookup"])
         );
+    }
+
+    #[test]
+    fn chat_allowed_tools_keeps_catalog_in_raw_tool_view() {
+        use dynamo_frontend_protocols::openai::chat_completions::allowed_tools::AllowedToolsRequest;
+        use dynamo_renderer::OAIChatLikeRequest;
+        use serde_json::json;
+
+        let wire: AllowedToolsRequest = serde_json::from_value(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "Look it up"}],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup"}},
+                {"type": "function", "function": {"name": "delete"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "allowed_tools": {
+                "mode": "auto", "tools": [{"type": "function", "function": {"name": "lookup"}}]
+            }}
+        }))
+        .unwrap();
+        let (request, _) = wire.normalize().unwrap();
+        // Native renderers read this view; it must not shrink to the allowed subset.
+        let raw = serde_json::to_value(request.raw_tools().unwrap()).unwrap();
+        let names: Vec<_> = raw
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].clone())
+            .collect();
+        assert_eq!(names, vec![json!("lookup"), json!("delete")]);
     }
 
     #[test]
