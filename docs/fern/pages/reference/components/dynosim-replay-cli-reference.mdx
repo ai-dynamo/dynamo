@@ -499,8 +499,14 @@ hardware offload recipe.
 - `router.use_kv_events: false` replays a router started with `--no-router-kv-events`: it indexes
   its own routing decisions, forgets them 120 s (the frontend's `--router-ttl-secs` default) after
   the last one, and reads no engine KV events. Offline replay only.
-- With `router.policy: kv_router`, `router.policy_config` (`predict` only) names the router policy
-  YAML that the live router takes with `--router-policy-config`. The
+- With `router.policy: kv_router`, `router.policy_config` names the router policy YAML that the
+  live router takes with `--router-policy-config`. A `recommend` section takes one path or
+  `choices` of paths, where a `null` choice searches the default policy; it searches them only
+  under `kv_router`, and `router.use_kv_events` and `router.conversation_affinity` keep one value
+  for every `kv_router` candidate. A `recommend` section containing any of these three keys
+  requires `kv_router` among its policies. `retune.router` accepts only runtime-tunable fields
+  and preserves the running router's startup values. DGD export accepts the default startup
+  configuration, represented by omitting these three keys from the selected candidate. The
   [worker-selection policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#worker-selection-policies)
   it selects replaces the default cost function. The replay seed does not reach that policy, a
   policy that reads the clock reads wall time, and `router.conversation_affinity` pins a session's

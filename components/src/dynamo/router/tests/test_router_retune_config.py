@@ -53,8 +53,21 @@ def test_every_policy_parameter_is_public_an_extension_or_not_retunable() -> Non
             RouterRetuneConfig.model_validate({name: 1.0})
 
 
-def test_retune_router_section_rejects_key() -> None:
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ais_perf_model", {"use": "engine"}),
+        ("policy_config", "two-tier.yaml"),
+        ("policy_config", {"choices": [None, "two-tier.yaml"]}),
+        ("policy_config", None),
+        ("use_kv_events", False),
+        ("conversation_affinity", {"mode": "session"}),
+    ],
+)
+def test_retune_router_section_rejects_startup_only_fields(
+    field: str, value: object
+) -> None:
     with pytest.raises(
-        ValidationError, match=r"retune\.router\.ais_perf_model is not supported"
+        ValidationError, match=rf"retune\.router\.{field} is not supported"
     ):
-        RouterRetuneConfig.model_validate({"ais_perf_model": {"use": "engine"}})
+        RouterRetuneConfig.model_validate({field: value})
