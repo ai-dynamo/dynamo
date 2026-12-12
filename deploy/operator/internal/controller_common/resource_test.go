@@ -21,7 +21,9 @@ import (
 	"context"
 	stderrors "errors"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1299,4 +1301,42 @@ func TestSyncResourceDeleteUsesObservedPreconditions(t *testing.T) {
 	if deleteResourceVersion == nil || *deleteResourceVersion != observedResourceVersion {
 		t.Fatalf("delete ResourceVersion precondition = %v, want %q", deleteResourceVersion, observedResourceVersion)
 	}
+}
+
+func TestSyncResourceCapsEventNote(t *testing.T) {
+	g := gomega.NewGomegaWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(gomega.Succeed())
+	// The note prefix is 36 bytes, so the 1,024-byte cut falls inside a "€".
+	createErr := stderrors.New(strings.Repeat("€", 700))
+	kubeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				return createErr
+			},
+		}).
+		Build()
+	recorder := events.NewFakeRecorder(16)
+	r := syncResourceTestReconciler{Client: kubeClient, recorder: recorder}
+
+	_, _, err := SyncResource(
+		context.Background(),
+		r,
+		syncResourceTestParent("parent-uid"),
+		func(context.Context) (*corev1.ConfigMap, bool, error) {
+			return syncResourceTestConfigMap("value"), false, nil
+		},
+	)
+	g.Expect(err).To(gomega.MatchError(createErr))
+
+	g.Expect(recorder.Events).To(gomega.HaveLen(1))
+	note, found := strings.CutPrefix(<-recorder.Events, corev1.EventTypeWarning+" CreateConfigMap ")
+	g.Expect(found).To(gomega.BeTrue())
+	full := "Failed to create ConfigMap default: " + createErr.Error()
+	g.Expect(len(note)).To(gomega.BeNumerically("<=", MaxEventNoteBytes))
+	g.Expect(utf8.ValidString(note)).To(gomega.BeTrue())
+	g.Expect(strings.HasPrefix(full, note)).To(gomega.BeTrue())
+	g.Expect(note).To(gomega.HavePrefix("Failed to create "))
+	g.Expect(note).To(gomega.HaveLen(1023))
 }
