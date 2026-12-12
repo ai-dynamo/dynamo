@@ -31,6 +31,7 @@ pub struct VllmParameters {
     pub http_endpoint: Option<String>,
     pub rl_world_size: Option<NonZeroU32>,
     pub structural_tag: Option<StructuralTagFlag>,
+    pub max_output_tokens: Option<NonZeroU32>,
 }
 
 impl VllmParameters {
@@ -44,6 +45,7 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            max_output_tokens,
             worker: _,
         } = options;
         Self {
@@ -53,6 +55,7 @@ impl VllmParameters {
                 .map(|endpoint| endpoint.as_str().to_string()),
             rl_world_size: *rl_world_size,
             structural_tag: structural_tag.clone(),
+            max_output_tokens: *max_output_tokens,
         }
     }
 
@@ -63,6 +66,7 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            max_output_tokens,
         } = self;
         options.transport = transport;
         options.http_endpoint = http_endpoint
@@ -70,6 +74,7 @@ impl VllmParameters {
             .transpose()?;
         options.rl_world_size = rl_world_size;
         options.structural_tag = structural_tag;
+        options.max_output_tokens = max_output_tokens;
         Ok(())
     }
 
@@ -143,6 +148,7 @@ mod tests {
         );
         options.rl_world_size = NonZeroU32::new(8);
         options.structural_tag = Some(StructuralTagFlag(None));
+        options.max_output_tokens = NonZeroU32::new(32);
         options
     }
 
@@ -157,6 +163,7 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, expected.http_endpoint);
         assert_eq!(rebuilt.rl_world_size, expected.rl_world_size);
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+        assert_eq!(rebuilt.max_output_tokens, expected.max_output_tokens);
     }
 
     #[test]
@@ -170,6 +177,7 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
         assert_eq!(rebuilt.structural_tag, None);
+        assert_eq!(rebuilt.max_output_tokens, None);
     }
 
     #[test]

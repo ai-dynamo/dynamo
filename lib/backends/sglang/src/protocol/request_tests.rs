@@ -39,8 +39,14 @@ fn build(
     request: &PreprocessedRequest,
     mode: DisaggregationMode,
 ) -> Result<pb::GenerateRequest, DynamoError> {
-    build_generate_request(request, "rid", mode, target(Some("prefill"), Some(5000)))
-        .map(|(generate, _)| generate)
+    build_generate_request(
+        request,
+        "rid",
+        mode,
+        target(Some("prefill"), Some(5000)),
+        None,
+    )
+    .map(|(generate, _)| generate)
 }
 
 fn assert_invalid(error: DynamoError, message: &str) {
@@ -127,6 +133,7 @@ fn request_maps_native_fields_and_full_width_room() {
         "rid-1",
         DisaggregationMode::Decode,
         target(None, None),
+        None,
     )
     .unwrap();
     assert_eq!(input_ids(&mapped), [1, 2, 3]);
@@ -164,12 +171,42 @@ fn prefill_clamps_generation_and_disables_decode_only_options() {
 }
 
 #[test]
+fn output_token_limit_caps_the_decode_budget() {
+    let ceiling = NonZeroU32::new(32);
+    let build = |max_tokens, min_tokens, limit| {
+        let mut request = request();
+        request.stop_conditions.max_tokens = max_tokens;
+        request.stop_conditions.min_tokens = min_tokens;
+        build_generate_request(
+            &request,
+            "rid",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+            limit,
+        )
+        .map(|(generate, _)| sampling(&generate).max_new_tokens)
+    };
+    assert_eq!(build(Some(8), None, ceiling).unwrap(), Some(8));
+    assert_eq!(build(Some(64), None, ceiling).unwrap(), Some(32));
+    assert_eq!(build(None, None, ceiling).unwrap(), Some(32));
+    // A ceiling above SGLang's 128-token default must not raise it.
+    assert_eq!(build(None, None, NonZeroU32::new(8192)).unwrap(), None);
+    assert_eq!(build(Some(64), None, None).unwrap(), Some(64));
+    assert_eq!(build(None, Some(32), ceiling).unwrap(), Some(32));
+    assert_invalid(
+        build(None, Some(33), ceiling).unwrap_err(),
+        "min_tokens (33) exceeds the effective maximum output tokens (32)",
+    );
+}
+
+#[test]
 fn prefill_handoff_round_trips_to_decode_request() {
     let (prefill, handoff) = build_generate_request(
         &request(),
         "rid-prefill",
         DisaggregationMode::Prefill,
         target(Some("prefill.internal"), Some(5001)),
+        None,
     )
     .unwrap();
     let handoff = handoff.unwrap();
@@ -192,6 +229,7 @@ fn decode_requires_rendezvous_params() {
         "rid-3",
         DisaggregationMode::Decode,
         target(None, None),
+        None,
     )
     .unwrap_err();
     assert_invalid(error, "neither bootstrap_info nor prefill_result");
@@ -1062,6 +1100,7 @@ fn prefill_names_dispatched_rank() {
         "rid",
         DisaggregationMode::Prefill,
         ranked(Some(3), 31_003, 4),
+        None,
     )
     .unwrap();
     assert_eq!(prefill.disagg_prefill_dp_rank, Some(3));
@@ -1099,6 +1138,7 @@ fn handoff_names_rank_only_when_prefill_named_it() {
             "rid",
             DisaggregationMode::Prefill,
             ranked(dispatched, 31_003, size),
+            None,
         )
         .unwrap();
         let (_, port, room) = rendezvous(&prefill).unwrap();

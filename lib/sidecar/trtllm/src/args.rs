@@ -3,7 +3,7 @@
 
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{DynamoError, WorkerConfig};
-use dynamo_sidecar_common::SidecarArgs;
+use dynamo_sidecar_common::{OutputTokenLimitArgs, SidecarArgs};
 use dynamo_trtllm::TrtllmEngineOptions;
 
 /// The shared media policy's variable. It has no flag.
@@ -17,6 +17,9 @@ const ALLOW_REMOTE_URLS_ENV: &str = "DYN_MM_ALLOW_REMOTE_URLS";
 pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
+
+    #[command(flatten)]
+    pub output_token_limit: OutputTokenLimitArgs,
 
     /// Hugging Face model ID or local path used for tokenization and templates.
     #[arg(long)]
@@ -83,6 +86,7 @@ impl Args {
             subagent_affinity_auth_key: self.subagent_affinity_auth_key,
             structural_tag: common.dyn_structural_tag.take(),
             allow_remote_media_urls: allow_remote_media_urls(allow_remote_urls)?,
+            max_output_tokens: self.output_token_limit.max_output_tokens,
             worker: WorkerConfig {
                 default_thinking_mode: self.default_thinking_mode,
                 ..common.worker_config()
@@ -134,6 +138,8 @@ mod tests {
             "disabled",
             "--dyn-structural-tag",
             "false",
+            "--max-output-tokens",
+            "32",
             "--request-plane",
             "tcp",
             "--namespace",
@@ -177,6 +183,7 @@ mod tests {
         );
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
+        assert_eq!(options.max_output_tokens, std::num::NonZeroU32::new(32));
         assert!(!options.allow_remote_media_urls);
 
         let worker = options.worker;

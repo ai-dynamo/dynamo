@@ -26,9 +26,13 @@ fn media_strings_move_into_generate_request() {
             _ => unreachable!(),
         };
         let request = epd_request(vec![("image_url", vec![media])]);
-        let wire =
-            build_generate_request(request, "move-media".into(), DisaggregationMode::Aggregated)
-                .unwrap();
+        let wire = build_generate_request(
+            request,
+            "move-media".into(),
+            DisaggregationMode::Aggregated,
+            None,
+        )
+        .unwrap();
         let source = match wire.media[0].source.as_ref().unwrap() {
             pb::media_item::Source::DataUri(value) | pb::media_item::Source::Url(value) => value,
             other => panic!("unexpected media source: {other:?}"),
@@ -81,7 +85,7 @@ fn plugin_preserves_typed_controls() {
         if mode.is_decode() {
             request.prefill_result = decode_request().prefill_result;
         }
-        let wire = build_generate_request(request, "native".to_string(), mode).unwrap();
+        let wire = build_generate_request(request, "native".to_string(), mode, None).unwrap();
         let stopping = wire.stopping.expect("stopping");
         assert_eq!(stopping.max_new_tokens, 8);
         assert_eq!(stopping.min_new_tokens, 2);
@@ -107,8 +111,13 @@ fn prefill_uses_canonical_controls_without_decode_sampling_json() {
         "token_ids": [11, 22, 33],
         "sampling_params": {"skip_special_tokens": false, "max_tokens": 100}
     }));
-    let wire = build_generate_request(request, "prefill".to_string(), DisaggregationMode::Prefill)
-        .expect("prefill does not require native decode sampling");
+    let wire = build_generate_request(
+        request,
+        "prefill".to_string(),
+        DisaggregationMode::Prefill,
+        None,
+    )
+    .expect("prefill does not require native decode sampling");
     let stopping = wire.stopping.expect("stopping");
     assert_eq!(stopping.max_new_tokens, 1);
     assert_eq!(stopping.min_new_tokens, 1);
@@ -121,7 +130,7 @@ fn plugin_projects_kv_transfer() {
             "token_ids": [11], "sampling_params": {},
             "kv_transfer_params": {"remote_engine_id": "caller"}
         }));
-        let wire = build_generate_request(request, "native".into(), mode).unwrap();
+        let wire = build_generate_request(request, "native".into(), mode, None).unwrap();
         let kv = struct_to_json_v14(
             wire.kv.unwrap().kv_transfer_params.unwrap(),
             PEER,
@@ -156,6 +165,7 @@ fn unsafe_media_uuids_are_rejected() {
             request,
             "unsafe-media-uuid".to_string(),
             DisaggregationMode::Encode,
+            None,
         )
         .expect_err("unsafe UUID must be rejected");
         assert!(error.to_string().contains("safe identifier"));
@@ -172,6 +182,7 @@ fn encode_requests_accept_image_and_video_media_only() {
             request.clone(),
             format!("encode-{shape}"),
             DisaggregationMode::Encode,
+            None,
         )
         .unwrap_or_else(|error| panic!("{shape}: {error}"));
         assert_eq!(wire_media(&wire), expected_wire_media(&request), "{shape}");
@@ -201,6 +212,7 @@ fn encode_requests_accept_image_and_video_media_only() {
             request,
             format!("encode-{shape}"),
             DisaggregationMode::Encode,
+            None,
         ) else {
             panic!("{shape}: Encode must reject audio");
         };
@@ -235,6 +247,7 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
             request,
             "zero-controls".into(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .unwrap();
         assert_eq!(wire.request_id, "zero-controls");
@@ -303,16 +316,21 @@ fn native_envelope_controls_are_validated() {
         build_generate_request(
             request(),
             "supported".into(),
-            DisaggregationMode::Aggregated
+            DisaggregationMode::Aggregated,
+            None
         )
         .is_ok()
     );
     for (expected, change) in cases {
         let mut request = request();
         change(&mut request);
-        let error =
-            build_generate_request(request, "rejected".into(), DisaggregationMode::Aggregated)
-                .expect_err(expected);
+        let error = build_generate_request(
+            request,
+            "rejected".into(),
+            DisaggregationMode::Aggregated,
+            None,
+        )
+        .expect_err(expected);
         assert_eq!(
             error.error_type(),
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -336,8 +354,13 @@ fn canonical_cache_identity_and_bypass_alias_precedence_are_preserved() {
     ] {
         let mut request = request();
         request.extra_args = Some(extra);
-        let wire = build_generate_request(request, "cache".into(), DisaggregationMode::Aggregated)
-            .unwrap();
+        let wire = build_generate_request(
+            request,
+            "cache".into(),
+            DisaggregationMode::Aggregated,
+            None,
+        )
+        .unwrap();
         let kv = wire.kv.unwrap();
         assert_eq!(kv.cache_salt, "dynamo-cache-salt:cache-salt");
         assert_eq!(kv.bypass_prefix_cache, expected);
@@ -345,8 +368,13 @@ fn canonical_cache_identity_and_bypass_alias_precedence_are_preserved() {
     let mut prefixed = request();
     prefixed.routing.as_mut().unwrap().cache_namespace = Some("dynamo-cache-salt:caller".into());
     prefixed.extra_args = None;
-    let wire = build_generate_request(prefixed, "prefixed".into(), DisaggregationMode::Aggregated)
-        .unwrap();
+    let wire = build_generate_request(
+        prefixed,
+        "prefixed".into(),
+        DisaggregationMode::Aggregated,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         wire.kv.unwrap().cache_salt,
         "dynamo-cache-salt:dynamo-cache-salt:caller"
@@ -358,6 +386,7 @@ fn canonical_cache_identity_and_bypass_alias_precedence_are_preserved() {
         no_namespace,
         "no-cache-identity".into(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .unwrap();
     assert!(wire.kv.unwrap().cache_salt.is_empty());
@@ -385,6 +414,7 @@ fn native_handoff_ports_and_opaque_payloads_are_preserved() {
                 request.clone(),
                 "decode".into(),
                 DisaggregationMode::Decode,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -406,6 +436,7 @@ fn vllm_extensions_preserve_native_fields() {
         request(),
         "native-fields".into(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .unwrap();
     assert_eq!(sent.priority, 0);
@@ -450,9 +481,13 @@ fn canonical_priority_preserves_native_ordering() {
             priority: Some(priority),
             ..Default::default()
         });
-        let wire =
-            build_generate_request(request, "priority".into(), DisaggregationMode::Aggregated)
-                .unwrap();
+        let wire = build_generate_request(
+            request,
+            "priority".into(),
+            DisaggregationMode::Aggregated,
+            None,
+        )
+        .unwrap();
         assert_eq!(wire.priority, expected);
     }
 }
@@ -467,6 +502,7 @@ fn completion_marker_preserves_native_token_limits() {
             request,
             "completion-marker".into(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -481,11 +517,43 @@ fn prefill_limits_generation() {
     let mut request = minimal_request();
     request.stop_conditions.max_tokens = Some(100);
     request.stop_conditions.min_tokens = Some(4);
-    let wire =
-        build_generate_request(request, "prefill".into(), DisaggregationMode::Prefill).unwrap();
+    let wire = build_generate_request(request, "prefill".into(), DisaggregationMode::Prefill, None)
+        .unwrap();
     let stopping = wire.stopping.unwrap();
     assert_eq!(stopping.max_new_tokens, 1);
     assert_eq!(stopping.min_new_tokens, 1);
+}
+
+#[test]
+fn output_token_limit_caps_the_decode_budget() {
+    let ceiling = NonZeroU32::new(32);
+    let build = |max_tokens, min_tokens, limit| {
+        let mut request = minimal_request();
+        request.stop_conditions.max_tokens = max_tokens;
+        request.stop_conditions.min_tokens = min_tokens;
+        build_generate_request(
+            request,
+            "ceiling".into(),
+            DisaggregationMode::Aggregated,
+            limit,
+        )
+        .map(|wire| wire.stopping.unwrap().max_new_tokens)
+    };
+    assert_eq!(build(Some(8), None, ceiling).unwrap(), 8);
+    assert_eq!(build(Some(64), None, ceiling).unwrap(), 32);
+    assert_eq!(build(None, None, ceiling).unwrap(), 32);
+    assert_eq!(build(Some(0), None, ceiling).unwrap(), 32);
+    assert_eq!(build(Some(64), None, None).unwrap(), 64);
+    assert_eq!(build(Some(0), None, None).unwrap(), 0);
+    assert_eq!(build(None, Some(32), ceiling).unwrap(), 32);
+    let error = build(None, Some(33), ceiling).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("effective maximum output tokens"),
+        "{error}"
+    );
+    assert_invalid(error);
 }
 
 #[test]
@@ -545,14 +613,19 @@ fn invalid_canonical_controls_are_rejected_before_submission() {
         minimal_request(),
         "supported".into(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .unwrap();
     for &(expected, mutate) in cases {
         let mut request = minimal_request();
         mutate(&mut request);
-        let error =
-            build_generate_request(request, "invalid".into(), DisaggregationMode::Aggregated)
-                .expect_err("invalid canonical control");
+        let error = build_generate_request(
+            request,
+            "invalid".into(),
+            DisaggregationMode::Aggregated,
+            None,
+        )
+        .expect_err("invalid canonical control");
         assert!(error.to_string().contains(expected), "{expected}: {error}");
         assert_invalid(error);
     }
@@ -565,7 +638,7 @@ fn reasoning_parser_kwargs_ignore_keys_the_gate_cannot_carry() {
         "chat_template_kwargs": {"enable_thinking": false},
         "future_control": true,
     }}));
-    let gate = build_generate_request(request, "id".into(), DisaggregationMode::Aggregated)
+    let gate = build_generate_request(request, "id".into(), DisaggregationMode::Aggregated, None)
         .unwrap()
         .engine_reasoning_gate
         .unwrap();
@@ -583,10 +656,11 @@ fn sampling_passthrough_reaches_decoding_parameters() {
         "bad_words_token_ids": vec![[1]; 128],
         "detokenize": false,
     }}));
-    let decoding = build_generate_request(request, "id".into(), DisaggregationMode::Aggregated)
-        .unwrap()
-        .decoding
-        .unwrap();
+    let decoding =
+        build_generate_request(request, "id".into(), DisaggregationMode::Aggregated, None)
+            .unwrap()
+            .decoding
+            .unwrap();
     assert_eq!(decoding.allowed_token_ids, vec![10, 11]);
     assert_eq!(decoding.bad_words_token_ids.len(), 128);
 }
@@ -647,8 +721,13 @@ fn guide_variants_preserve_type_and_payload() {
     ] {
         let mut request = minimal_request();
         request.sampling_options.guided_decoding = Some(guide);
-        let wire = build_generate_request(request, "guide".into(), DisaggregationMode::Aggregated)
-            .unwrap();
+        let wire = build_generate_request(
+            request,
+            "guide".into(),
+            DisaggregationMode::Aggregated,
+            None,
+        )
+        .unwrap();
         assert_eq!(wire.decoding.unwrap().structured_output, Some(expected));
     }
 }
@@ -672,6 +751,7 @@ fn guide_modifiers_are_rejected() {
             request,
             "guide-modifier".into(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .unwrap_err();
         assert_invalid(error);
@@ -691,6 +771,7 @@ fn conflicting_guides_are_rejected() {
             request,
             "conflicting-guides".into(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .unwrap_err(),
     );
@@ -701,8 +782,13 @@ fn stopping_tokens_are_merged_and_deduplicated() {
     let mut request = minimal_request();
     request.stop_conditions.stop_token_ids = Some(vec![3, 2, 3]);
     request.stop_conditions.stop_token_ids_hidden = Some(vec![2, 4]);
-    let wire =
-        build_generate_request(request, "stops".into(), DisaggregationMode::Aggregated).unwrap();
+    let wire = build_generate_request(
+        request,
+        "stops".into(),
+        DisaggregationMode::Aggregated,
+        None,
+    )
+    .unwrap();
     assert_eq!(wire.stopping.unwrap().stop_token_ids, [2, 3, 4]);
 }
 
@@ -717,8 +803,13 @@ fn top_k_preserves_default_and_explicit_limits() {
     ] {
         let mut request = minimal_request();
         request.sampling_options.top_k = top_k;
-        let wire = build_generate_request(request, "top-k".into(), DisaggregationMode::Aggregated)
-            .unwrap();
+        let wire = build_generate_request(
+            request,
+            "top-k".into(),
+            DisaggregationMode::Aggregated,
+            None,
+        )
+        .unwrap();
         assert_eq!(wire.sampling.unwrap().top_k, expected);
     }
 }
@@ -731,7 +822,7 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
         prompt_tokens_details: None,
     });
     let wire =
-        build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
+        build_generate_request(request, "decode".into(), DisaggregationMode::Decode, None).unwrap();
     assert_eq!(
         struct_to_json_v14(
             wire.kv.unwrap().kv_transfer_params.unwrap(),
@@ -748,8 +839,13 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
             prompt_tokens_details: None,
         });
         assert_invalid(
-            build_generate_request(request, "bad-handoff".into(), DisaggregationMode::Decode)
-                .unwrap_err(),
+            build_generate_request(
+                request,
+                "bad-handoff".into(),
+                DisaggregationMode::Decode,
+                None,
+            )
+            .unwrap_err(),
         );
     }
 }
@@ -777,6 +873,7 @@ fn canonical_sampling_and_stopping_fields_are_preserved() {
         request,
         "canonical-fields".into(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .unwrap();
     assert_eq!(wire.request_id, "canonical-fields");
@@ -812,8 +909,13 @@ fn frontend_owns_output_text_and_stop_strings() {
     // and hidden stop token 2. vLLM gets the stop token IDs only.
     let mut request = request();
     request.output_options.skip_special_tokens = Some(false);
-    let wire = build_generate_request(request, "token-only".into(), DisaggregationMode::Aggregated)
-        .unwrap();
+    let wire = build_generate_request(
+        request,
+        "token-only".into(),
+        DisaggregationMode::Aggregated,
+        None,
+    )
+    .unwrap();
     let stopping = wire.stopping.unwrap();
     assert!(stopping.stop_strings.is_empty());
     assert!(!stopping.include_stop_strings);
@@ -837,6 +939,7 @@ fn oversized_logprob_counts_are_rejected() {
             request,
             "shared-request".into(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .expect_err("oversized logprob count");
         assert!(error.to_string().contains("fit in i32"));
@@ -858,6 +961,7 @@ fn selected_lora_adapter_is_forwarded() {
         request,
         "shared-lora".into(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .unwrap();
     assert_eq!(wire.lora_name, "adapter-a");
@@ -910,7 +1014,7 @@ fn plugin_sampling_reaches_proto() {
         if mode.is_decode() {
             request.prefill_result = decode_request().prefill_result;
         }
-        let wire = build_generate_request(request, "native".to_string(), mode)
+        let wire = build_generate_request(request, "native".to_string(), mode, None)
             .expect("vllm-proto 0.3 preserves projected sampling controls");
         assert_eq!(wire.temperature, Some(0.2));
         let sampling = wire.sampling.expect("sampling");
@@ -934,6 +1038,7 @@ fn native_generate_preserves_explicitly_disabled_sampling_controls() {
         defaults,
         "defaults".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("omitted rendered temperature resolves to the vLLM default");
     assert_eq!(wire.temperature, Some(1.0));
@@ -945,6 +1050,7 @@ fn native_generate_preserves_explicitly_disabled_sampling_controls() {
             disabled,
             "disabled".to_string(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .expect("proto 0.5 preserves explicit zero");
         assert_eq!(wire.sampling.unwrap().top_k, Some(0));
@@ -956,6 +1062,7 @@ fn native_generate_preserves_explicitly_disabled_sampling_controls() {
         disabled,
         "disabled".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("proto 0.5 preserves explicit zero");
     assert_eq!(wire.sampling.unwrap().min_p, Some(0.0));
@@ -971,6 +1078,7 @@ fn plugin_projects_prefix_cache_bypass() {
             request,
             "cache-bypass".into(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -987,7 +1095,7 @@ fn native_envelope_rejects_disabled_token_ids() {
         request.extra_args = Some(json!({
             "vllm_tito": {"sampling_params": {"return_token_ids": false}}
         }));
-        let error = build_generate_request(request, "native".to_string(), mode)
+        let error = build_generate_request(request, "native".to_string(), mode, None)
             .expect_err("the gRPC response always requires output token ids");
         assert_eq!(
             error.error_type(),
@@ -1026,6 +1134,7 @@ fn rendered_null_passthrough_fields_are_ignored() {
         defaults_request,
         "renderer-defaults".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("nullable stock-renderer metadata should be ignored");
 
@@ -1041,6 +1150,7 @@ fn rendered_null_passthrough_fields_are_ignored() {
             request,
             format!("unsupported-{field}"),
             DisaggregationMode::Aggregated,
+            None,
         )
         .expect_err("non-null renderer metadata must not be discarded");
         assert!(error.to_string().contains(field));
@@ -1054,7 +1164,7 @@ fn unprojected_native_sampling_is_rejected_instead_of_silently_discarded() {
         request.extra_args = Some(json!({
             "vllm_tito": {"sampling_params": {"logit_bias": {"42": 1.0}}}
         }));
-        let error = build_generate_request(request, "native".to_string(), mode)
+        let error = build_generate_request(request, "native".to_string(), mode, None)
             .expect_err("unprojected sampling controls must not be discarded");
         assert_eq!(
             error.error_type(),
@@ -1079,6 +1189,7 @@ fn logit_bias_is_forwarded_to_decoding_parameters() {
         request,
         "logit-bias".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("logit_bias request should convert");
     let decoding = wire.decoding.expect("decoding parameters");
@@ -1094,6 +1205,7 @@ fn preprocessed_multimodal_features_are_forwarded_to_vllm_grpc() {
         request,
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("preprocessed features should be forwarded");
 
@@ -1122,6 +1234,7 @@ fn preprocessed_sparse_embedding_mask_is_forwarded_to_vllm_grpc() {
         request_with_preprocessed_features(features),
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("sparse embedding mask should be forwarded");
 
@@ -1145,6 +1258,7 @@ fn preprocessed_routing_identity_matches_inline_content() {
         request,
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("matching content-derived routing identity");
     let Some(pb::media_item::Source::Features(feature)) = wire.media[0].source.as_ref() else {
@@ -1167,6 +1281,7 @@ fn preprocessed_routing_identity_matches_inline_content() {
         mismatched,
         "request-2".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect_err("routing identity from different content must be rejected");
     assert!(error.to_string().contains("does not match"));
@@ -1178,12 +1293,14 @@ fn preprocessed_multimodal_identifier_is_bound_to_inline_content() {
         request_with_preprocessed_features(image_features(VALID_MM_KWARGS_BASE64)),
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("first feature should be forwarded");
     let second = build_generate_request(
         request_with_preprocessed_features(image_features(ALTERNATE_MM_KWARGS_BASE64)),
         "request-2".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("second feature should be forwarded");
 
@@ -1204,6 +1321,7 @@ fn preprocessed_multimodal_identifier_is_scoped_by_lora() {
             request,
             "request-1".to_string(),
             DisaggregationMode::Aggregated,
+            None,
         )
         .expect("preprocessed features should be forwarded")
     };
@@ -1250,6 +1368,7 @@ fn preprocessed_multimodal_identifier_is_scoped_by_lora() {
         routed_adapter,
         "request-routed-adapter".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("adapter identity must remain scoped");
     assert_eq!(
@@ -1266,6 +1385,7 @@ fn renderer_mm_metadata_is_accepted_with_complete_inline_kwargs() {
         request_with_preprocessed_features(with_null),
         "request-null-metadata".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("the vLLM renderer serializes mm_metadata as null");
 
@@ -1275,6 +1395,7 @@ fn renderer_mm_metadata_is_accepted_with_complete_inline_kwargs() {
         request_with_preprocessed_features(with_metadata),
         "request-non-null-metadata".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect("redundant renderer metadata is allowed with complete inline kwargs");
 
@@ -1288,6 +1409,7 @@ fn renderer_mm_metadata_is_accepted_with_complete_inline_kwargs() {
         request_with_preprocessed_features(metadata_only),
         "request-metadata-only".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect_err("renderer metadata without inline kwargs must fail closed");
     assert!(error.to_string().contains("kwargs_data"));
@@ -1309,6 +1431,7 @@ fn preprocessed_features_reject_routing_metadata_without_payload() {
         request,
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect_err("routing metadata without features must be rejected");
     assert!(error.to_string().contains("requires preprocessed"));
@@ -1327,6 +1450,7 @@ fn preprocessed_features_cannot_mix_with_raw_media() {
         request,
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .expect_err("raw media and preprocessed features must not be mixed");
     assert!(error.to_string().contains("cannot be mixed"));
@@ -1338,6 +1462,7 @@ fn frontend_router_metadata_does_not_require_engine_support() {
         request(),
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .unwrap();
     for (fields, is_supported) in [
@@ -1361,6 +1486,7 @@ fn frontend_router_metadata_does_not_require_engine_support() {
             request,
             "request-1".to_string(),
             DisaggregationMode::Aggregated,
+            None,
         );
         if is_supported {
             assert_eq!(result.unwrap(), baseline);
@@ -1378,6 +1504,7 @@ fn frontend_router_metadata_rejects_non_array_fields() {
         request,
         "request-1".to_string(),
         DisaggregationMode::Aggregated,
+        None,
     )
     .unwrap_err();
     assert_eq!(
@@ -1451,8 +1578,13 @@ fn kv_hints_reach_vllm_without_inexact_actions() {
             kv_fetch("a2", vec![11, (1 << 63) + 1]),
         ],
     ));
-    let wire =
-        build_generate_request(request, "hints".into(), DisaggregationMode::Aggregated).unwrap();
+    let wire = build_generate_request(
+        request,
+        "hints".into(),
+        DisaggregationMode::Aggregated,
+        None,
+    )
+    .unwrap();
     let hints = wire.kv_hints.expect("kv_hints");
     assert_eq!(hints.protocol_version, "0.1");
     assert_eq!(hints.message_id, "msg-123");

@@ -6,7 +6,7 @@
 //! ([`dynamo_backend_common::CommonArgs`]) with the engine endpoint and the
 //! transport settings.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use clap::Args;
@@ -68,6 +68,19 @@ impl GrpcTransportArgs {
             startup_deadline: Duration::from_secs(self.grpc_startup_deadline_secs),
         }
     }
+}
+
+/// The worker output-token ceiling, for sidecars whose engine applies it.
+#[derive(Args, Clone, Debug)]
+pub struct OutputTokenLimitArgs {
+    /// Worker-side output token ceiling. Smaller client budgets are honored;
+    /// larger or omitted budgets are clamped to it. A native SGLang `/generate`
+    /// request with no `max_new_tokens` keeps SGLang's default unless the
+    /// ceiling is lower; set `SGLANG_MAX_NEW_TOKENS_LIMIT` on the SGLang server
+    /// to bound it.
+    /// Disabled by default.
+    #[arg(long = "max-output-tokens", env = "DYN_OUTPUT_TOKEN_LIMIT")]
+    pub max_output_tokens: Option<NonZeroU32>,
 }
 
 /// Standard worker and gRPC transport flags for a sidecar executable.
