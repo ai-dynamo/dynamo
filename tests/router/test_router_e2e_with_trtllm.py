@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Timing notes (nightly run 33193163913, H100 GPU-parallel stage, 2 slots):
-# - Two-worker GPU-1 router cases: kv_router_basic 137s, indexers_sync 129s,
+# Timing notes (nightly run 33193163913, H100, 2 slots, workers started together):
+# - kv_router_basic 137s, indexers_sync 129s,
 #   router_decisions_multiple_workers 120s, including process teardown.
+# - Workers start one at a time with a 180s budget each, so two workers need
+#   at most 360s plus about 25s of test run: inside the 420s markers.
 # These tests load a real model and can be slow/flaky when GPU resources are contended,
 # so we set explicit pytest timeouts to fail fast on hangs (see per-test markers below).
 import logging
@@ -216,7 +218,7 @@ class TRTLLMProcess(ManagedEngineProcessMixin):
             process = ManagedProcess(
                 command=command,
                 env=env,
-                timeout=180,  # Allow time for model loading (TRT-LLM may take longer)
+                timeout=180,  # Per-worker startup budget; see timing notes above
                 display_output=True,
                 health_check_ports=[],
                 health_check_urls=[
@@ -225,7 +227,11 @@ class TRTLLMProcess(ManagedEngineProcessMixin):
                         check_health_ready,
                     )
                 ],
-                log_dir=request.node.name,
+                # One log per worker: every worker's command is `python3`, so a
+                # shared log_dir would put them all in one `python3.log.txt`.
+                log_dir=os.path.join(
+                    request.node.name, f"{self.component_name}_worker{worker_idx}"
+                ),
                 terminate_all_matching_process_names=False,
             )
             self.worker_processes.append(process)
@@ -237,6 +243,7 @@ class TRTLLMProcess(ManagedEngineProcessMixin):
 
     process_name = "TRT-LLM worker"
     cleanup_name = "TRT-LLM worker resources"
+    wait_for_ready_before_next_launch = True
 
 
 @pytest.mark.gpu_1
@@ -244,7 +251,7 @@ class TRTLLMProcess(ManagedEngineProcessMixin):
 @pytest.mark.profiled_vram_gib(7.8)
 @pytest.mark.requested_trtllm_kv_tokens(2592)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-@pytest.mark.timeout(420)  # 3x slowest two-worker run (137s, nightly 33193163913)
+@pytest.mark.timeout(420)  # 2 x 180s worker startup + run; see timing notes
 def test_trtllm_kv_router_basic(
     request,
     runtime_services_dynamic_ports,
@@ -308,7 +315,7 @@ def test_router_decisions_trtllm_attention_dp(
 @pytest.mark.profiled_vram_gib(7.8)
 @pytest.mark.requested_trtllm_kv_tokens(2592)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-@pytest.mark.timeout(420)  # 3x slowest two-worker run (137s, nightly 33193163913)
+@pytest.mark.timeout(420)  # 2 x 180s worker startup + run; see timing notes
 def test_router_decisions_trtllm_multiple_workers(
     request,
     runtime_services_dynamic_ports,
@@ -369,7 +376,7 @@ def test_router_decisions_trtllm_disagg(
 @pytest.mark.nightly
 @pytest.mark.profiled_vram_gib(7.8)
 @pytest.mark.requested_trtllm_kv_tokens(2592)
-@pytest.mark.timeout(420)  # 3x slowest two-worker run (137s, nightly 33193163913)
+@pytest.mark.timeout(420)  # 2 x 180s worker startup + run; see timing notes
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 @pytest.mark.parametrize("event_plane", ["nats"], indirect=True)
 def test_trtllm_indexers_sync(
