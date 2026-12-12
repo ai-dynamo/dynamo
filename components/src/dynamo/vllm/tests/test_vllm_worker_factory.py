@@ -338,7 +338,9 @@ async def test_custom_encoder_shutdown_engine_on_startup_failure(
     vllm_config = SimpleNamespace(
         additional_config={},
         cache_config=SimpleNamespace(num_gpu_blocks=1),
-        model_config=SimpleNamespace(max_model_len=1024),
+        model_config=SimpleNamespace(
+            max_model_len=1024, architecture="Qwen3ForCausalLM"
+        ),
         shutdown_timeout=5.0,
     )
     engine_setup: EngineSetupResult = (
@@ -1631,7 +1633,9 @@ def restore_path_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.setattr(
             f"dynamo.vllm.worker_factory.{handler_cls}",
-            Mock(return_value=Mock(embedding_cache_manager=None)),
+            Mock(
+                return_value=Mock(embedding_cache_manager=None, _decision_worker=None)
+            ),
         )
     for payload_cls in ("VllmHealthCheckPayload", "VllmPrefillHealthCheckPayload"):
         monkeypatch.setattr(
@@ -1675,6 +1679,7 @@ async def test_fpm_relay_starts_only_after_shadow_election(
     )
     handler = Mock(
         embedding_cache_manager=None,
+        _decision_worker=None,
         _pause_controller=SimpleNamespace(pause=AsyncMock()),
     )
     handler_cls = "DecodeWorkerHandler" if path == "decode" else "PrefillWorkerHandler"
@@ -2542,7 +2547,9 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
             "benchmark": {"output_path": str(tmp_path / "bench.json"), "timeout": 1}
         },
         cache_config=SimpleNamespace(num_gpu_blocks=1),
-        model_config=SimpleNamespace(max_model_len=1024),
+        model_config=SimpleNamespace(
+            max_model_len=1024, architecture="Qwen3ForCausalLM"
+        ),
         shutdown_timeout=5.0,
     )
     engine_setup: EngineSetupResult = (
@@ -2579,7 +2586,7 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
     )
     monkeypatch.setattr(
         "dynamo.vllm.worker_factory.DecodeWorkerHandler",
-        Mock(return_value=Mock(embedding_cache_manager=None)),
+        Mock(return_value=Mock(embedding_cache_manager=None, _decision_worker=None)),
     )
     runtime = Mock()
     runtime.endpoint.return_value = Mock(connection_id=Mock(return_value="worker-id"))
@@ -2604,6 +2611,84 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
         custom_jinja_template=None,
     )
     return factory, runtime, config, engine_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native, failure",
+    [(False, None), (True, None), (True, "construct"), (True, "canary")],
+)
+async def test_decision_worker_initialization_precedes_registration(
+    monkeypatch, tmp_path, native, failure
+):
+    register = AsyncMock(side_effect=_ReachedRegistration)
+    factory, runtime, config, engine_client = _decode_benchmark_factory(
+        monkeypatch, tmp_path, register
+    )
+    vllm_config = factory.setup_vllm_engine.return_value[1]
+    vllm_config.additional_config = {}
+    vllm_config.model_config.architecture = "TestDecisionModel"
+    select = Mock(return_value=native)
+    validate = Mock()
+    monkeypatch.setattr("dynamo.vllm.worker_factory.native_decision_model", select)
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.validate_native_decision_config", validate
+    )
+    runtime.endpoint.return_value.first_token_source = AsyncMock(return_value=None)
+    shutdown = asyncio.Event()
+
+    async def initialize(event):
+        assert event is shutdown
+        register.assert_not_awaited()
+        if failure == "canary":
+            raise RuntimeError("native startup canary failed")
+
+    capabilities = {"max_questions": 8}
+    executor = SimpleNamespace(
+        initialize=AsyncMock(side_effect=initialize),
+        capabilities=Mock(return_value=capabilities),
+    )
+    handler = Mock(embedding_cache_manager=None, _decision_worker=None)
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.DecodeWorkerHandler", Mock(return_value=handler)
+    )
+
+    def construct(engine):
+        assert engine is engine_client
+        validate.assert_called_once_with(vllm_config, config)
+        register.assert_not_awaited()
+        if failure == "construct":
+            raise RuntimeError("native worker construction failed")
+        return executor
+
+    constructor = Mock(side_effect=construct)
+    monkeypatch.setattr("dynamo.vllm.decision_worker.DecisionWorker", constructor)
+
+    with pytest.raises(RuntimeError if failure else _ReachedRegistration):
+        await factory._create_decode_worker(runtime, config, shutdown, [])
+
+    select.assert_called_once_with(vllm_config.model_config)
+    if native:
+        constructor.assert_called_once_with(engine_client)
+    else:
+        constructor.assert_not_called()
+        validate.assert_not_called()
+    if native and failure != "construct":
+        assert handler._decision_worker is executor
+        executor.initialize.assert_awaited_once_with(shutdown)
+    else:
+        assert handler._decision_worker is None
+        executor.initialize.assert_not_awaited()
+    if failure:
+        register.assert_not_awaited()
+    else:
+        register.assert_awaited_once()
+        assert register.await_args.kwargs["worker_decision_capabilities"] == (
+            capabilities if native else None
+        )
+    assert shutdown.is_set()
+    handler.cleanup.assert_called_once()
+    engine_client.shutdown.assert_called_once_with(timeout=5.0)
 
 
 @pytest.mark.asyncio

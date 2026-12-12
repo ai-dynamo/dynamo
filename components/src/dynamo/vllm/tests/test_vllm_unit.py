@@ -20,6 +20,7 @@ import torch
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
+from dynamo.common.decision import DECISION_WORKER_V1
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm import decision_execution as decisions
 from dynamo.vllm import envs, errors
@@ -3366,7 +3367,7 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
         ),
     ],
 )
-async def test_register_vllm_model_publishes_lora_registration_contract(
+async def test_register_vllm_model_publishes_registration_contract(
     monkeypatch, enable_lora, model_type, worker_type, lora_capable
 ):
     vllm_main = _load_vllm_main()
@@ -3376,9 +3377,27 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
 
+    decision_capabilities = (
+        {
+            "max_questions": 8,
+            "max_candidates": 26,
+            "question_types": ["Predicate", "Choice", "Score"],
+            "measured_cache_reads": True,
+            "prompt_format_version": 1,
+        }
+        if not enable_lora
+        and model_type == dynamo_llm.ModelType.Chat
+        and worker_type == dynamo_llm.WorkerType.Aggregated
+        else None
+    )
+
     async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
         runtime_data = kwargs["runtime_config"].runtime_data
+        if decision_capabilities is not None:
+            assert json.loads(runtime_data[DECISION_WORKER_V1]) == decision_capabilities
+        else:
+            assert DECISION_WORKER_V1 not in runtime_data
         if enable_lora and lora_capable:
             assert json.loads(runtime_data["lora_requires_registration"]) is True
             assert kwargs["max_gpu_lora_count"] == 3
@@ -3457,6 +3476,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         Mock(),
         vllm_config,
         worker_type=worker_type,
+        worker_decision_capabilities=decision_capabilities,
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
