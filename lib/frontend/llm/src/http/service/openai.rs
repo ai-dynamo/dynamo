@@ -6158,7 +6158,37 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
         code,
         Json(ErrorMessage {
             message: format!("Route not found: {} {}", method, uri.path()),
-            error_type: map_error_code_to_error_type(code),
+            // Not `map_error_code_to_error_type`: it reports "Overloaded" when the
+            // configured overload status is `404`.
+            error_type: semantic_error_type(ErrorClass::NotFound, code),
+            code: code.as_u16(),
+            details: None,
+            context_length: None,
+            metric_error_type: None,
+        }),
+    )
+}
+
+/// Returns an OpenAI-compatible JSON `404` error response for a mounted
+/// inference route that is switched off: no registered model serves it, for
+/// example after the last worker of that model type stops, or it was disabled
+/// through `HttpService::enable_model_endpoint`.
+pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
+    let code = StatusCode::NOT_FOUND;
+    record_local_failure(ErrorClass::NotFound);
+    (
+        code,
+        Json(ErrorMessage {
+            message: format!(
+                "The `{}` endpoint is disabled on this frontend. \
+                 If the frontend's model list has no model that serves it, \
+                 its workers may be stopped or still starting; \
+                 retry once such a model is registered. \
+                 If a model that serves it is listed, \
+                 the endpoint was switched off and has to be re-enabled.",
+                uri.path()
+            ),
+            error_type: semantic_error_type(ErrorClass::NotFound, code),
             code: code.as_u16(),
             details: None,
             context_length: None,
@@ -12405,6 +12435,35 @@ mod tests {
             ErrorType::Overload
         );
         assert!(!response.1.message.contains("private"));
+    }
+
+    #[test]
+    fn not_found_routes_are_not_overload_when_status_collides() {
+        const CHILD: &str = "DYNAMO_TEST_NOT_FOUND_404_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http::service::openai::tests::not_found_routes_are_not_overload_when_status_collides", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "404")
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(overload_status_code().as_u16(), 404);
+        let unmatched =
+            unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
+        assert_eq!(unmatched.0.as_u16(), 404);
+        assert_eq!(unmatched.1.error_type, "Not Found");
+        let disabled = disabled_endpoint_response(&Uri::from_static("/v1/chat/completions"));
+        assert_eq!(disabled.0.as_u16(), 404);
+        assert_eq!(disabled.1.error_type, "Not Found");
     }
 
     #[tokio::test]

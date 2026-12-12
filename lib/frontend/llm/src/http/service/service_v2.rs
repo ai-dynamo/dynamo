@@ -81,6 +81,37 @@ async fn unmatched_route_fallback(
     }
 }
 
+/// Returns a protocol-compatible JSON `404` error response for a mounted
+/// inference route whose endpoint type is switched off.
+///
+/// The Anthropic Messages route receives an Anthropic error envelope and a
+/// Generate route the error body of its format. All other routes receive an
+/// OpenAI-compatible envelope.
+fn disabled_endpoint_response(
+    endpoint_type: EndpointType,
+    request: &axum::extract::Request,
+    generate_formats: &HashMap<String, dynamo_generate_format::SharedFormat>,
+) -> axum::response::Response {
+    // Records the not-found failure once; the protocol bodies below must not record again.
+    let (status, axum::Json(error)) = super::openai::disabled_endpoint_response(request.uri());
+    if endpoint_type == EndpointType::Generate
+        && let Some(format) = request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .and_then(|path| generate_formats.get(path.as_str()))
+    {
+        return super::format_generate::error_response(format, status, error.message());
+    }
+    if endpoint_type == EndpointType::AnthropicMessages {
+        return super::anthropic::pre_route_rejection_response(
+            request.headers(),
+            status,
+            error.message(),
+        );
+    }
+    (status, axum::Json(error)).into_response()
+}
+
 /// Returns whether `path` is `namespace` or a route beneath it.
 fn path_within_namespace(path: &str, namespace: &str) -> bool {
     let namespace = namespace.trim_end_matches('/');
@@ -1874,11 +1905,13 @@ impl HttpServiceConfigBuilder {
             endpoint_routes.insert(EndpointType::SystemOne, (docs, route));
         }
 
+        let mut generate_formats = HashMap::new();
         if !generate_routes.is_empty() {
             tracing::warn!("The engine-native Generate APIs are experimental.");
             let mut generate_docs = Vec::new();
             let mut generate_route = axum::Router::new();
             for (path, format) in generate_routes {
+                generate_formats.insert(path.clone(), format.clone());
                 let (docs, route) =
                     super::format_generate::router(state.clone(), Some(path), format);
                 generate_docs.extend(docs);
@@ -1887,8 +1920,10 @@ impl HttpServiceConfigBuilder {
             endpoint_routes.insert(EndpointType::Generate, (generate_docs, generate_route));
         }
 
+        let generate_formats = Arc::new(generate_formats);
         for endpoint_type in EndpointType::all() {
             let state_route = state.clone();
+            let generate_formats = generate_formats.clone();
             if !endpoint_routes.contains_key(&endpoint_type) {
                 tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
                 continue;
@@ -1897,6 +1932,7 @@ impl HttpServiceConfigBuilder {
             let route = route.route_layer(axum::middleware::from_fn(
                 move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
                     let state: Arc<State> = state_route.clone();
+                    let generate_formats = generate_formats.clone();
                     async move {
                         // Check if the endpoint is enabled
                         let enabled = state.flags.get(&endpoint_type);
@@ -1904,7 +1940,11 @@ impl HttpServiceConfigBuilder {
                             Ok(next.run(req).await)
                         } else {
                             tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
-                            Err(axum::http::StatusCode::NOT_FOUND)
+                            Err(disabled_endpoint_response(
+                                endpoint_type,
+                                &req,
+                                &generate_formats,
+                            ))
                         }
                     }
                 },
@@ -3861,6 +3901,118 @@ mod tests {
             openai_body.get("error").is_none(),
             "sibling paths must use the OpenAI error envelope"
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_disabled_endpoint_returns_json_404() {
+        let (port, state, handle) = spawn_service(|builder| builder).await;
+        state.flags.set(&EndpointType::Chat, false);
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("request failed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(body["code"], 404);
+        assert_eq!(body["type"], "Not Found");
+        assert_eq!(
+            body["message"],
+            "The `/v1/chat/completions` endpoint is disabled on this frontend. \
+             If the frontend's model list has no model that serves it, \
+             its workers may be stopped or still starting; \
+             retry once such a model is registered. \
+             If a model that serves it is listed, \
+             the endpoint was switched off and has to be re-enabled."
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    // Serial because other tests set `DYN_HTTP_SVC_ANTHROPIC_PATH`.
+    #[serial_test::serial]
+    async fn test_disabled_anthropic_endpoint_returns_anthropic_envelope() {
+        let (port, state, handle) =
+            spawn_service(|builder| builder.enable_anthropic_endpoints(true)).await;
+        state.flags.set(&EndpointType::AnthropicMessages, false);
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": "model",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("request failed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let request_id = resp
+            .headers()
+            .get("request-id")
+            .expect("request-id header must be set")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "not_found_error");
+        assert_eq!(
+            body["error"]["message"],
+            "The `/v1/messages` endpoint is disabled on this frontend. \
+             If the frontend's model list has no model that serves it, \
+             its workers may be stopped or still starting; \
+             retry once such a model is registered. \
+             If a model that serves it is listed, \
+             the endpoint was switched off and has to be re-enabled."
+        );
+        assert_eq!(body["request_id"], request_id);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    // Serial because other tests set the Generate path variables.
+    #[serial_test::serial]
+    async fn test_disabled_generate_endpoints_return_format_error_body() {
+        install_readiness_formats();
+        let (port, state, handle) = spawn_service(|builder| builder.enable_engine_apis(true)).await;
+        state.flags.set(&EndpointType::Generate, false);
+
+        for path in ["/generate", "/inference/v1/generate"] {
+            let resp = reqwest::Client::new()
+                .post(format!("http://localhost:{port}{path}"))
+                .json(&serde_json::json!({"text": "hi"}))
+                .send()
+                .await
+                .expect("request failed");
+
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+            let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+            assert!(body.get("message").is_none(), "{body}");
+            assert_eq!(
+                body["error"]["message"],
+                format!(
+                    "The `{path}` endpoint is disabled on this frontend. \
+                     If the frontend's model list has no model that serves it, \
+                     its workers may be stopped or still starting; \
+                     retry once such a model is registered. \
+                     If a model that serves it is listed, \
+                     the endpoint was switched off and has to be re-enabled."
+                )
+            );
+        }
 
         handle.abort();
     }

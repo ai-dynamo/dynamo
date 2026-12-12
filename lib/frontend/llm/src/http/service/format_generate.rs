@@ -131,7 +131,7 @@ const CANCELLED: StatusCode = match StatusCode::from_u16(499) {
     Err(_) => StatusCode::BAD_REQUEST,
 };
 
-fn error_response(format: &SharedFormat, status: StatusCode, message: &str) -> Response {
+pub(super) fn error_response(format: &SharedFormat, status: StatusCode, message: &str) -> Response {
     (status, Json(format.error_body(status, message))).into_response()
 }
 
