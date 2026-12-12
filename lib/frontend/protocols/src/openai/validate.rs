@@ -492,18 +492,21 @@ pub fn validate_messages(messages: &[ChatCompletionRequestMessage]) -> Result<()
     }
     // Prior assistant tool-call messages in the request must carry arguments
     // as a JSON object string; reject bad non-empty shapes before chat-template rendering.
-    // This was caught in MiniMax-M3 multi-turn tool-call tests
-    for (message_index, message) in messages.iter().enumerate() {
-        if let ChatCompletionRequestMessage::Assistant(assistant) = message
-            && let Some(tool_calls) = &assistant.tool_calls
-        {
-            for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {
-                validate_json_object_string(
-                    &tool_call.function.arguments,
-                    format!(
-                        "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
-                    ),
-                )?;
+    // This was caught in MiniMax-M3 multi-turn tool-call tests.
+    // Skipped in non-strict mode: renderers like Kimi K3 accept raw argument strings.
+    if !*DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION {
+        for (message_index, message) in messages.iter().enumerate() {
+            if let ChatCompletionRequestMessage::Assistant(assistant) = message
+                && let Some(tool_calls) = &assistant.tool_calls
+            {
+                for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {
+                    validate_json_object_string(
+                        &tool_call.function.arguments,
+                        format!(
+                            "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
+                        ),
+                    )?;
+                }
             }
         }
     }
@@ -1748,6 +1751,83 @@ mod tests {
                     assert_plain_error(result, rejected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tool_call_arguments_preflight_respects_strict_schema_switch() {
+        const CHILD: &str = "DYNAMO_TOOL_ARGS_PREFLIGHT_TEST_CHILD";
+        const EXPECT_ACCEPTED: &str = "DYNAMO_TOOL_ARGS_PREFLIGHT_EXPECT_ACCEPTED";
+
+        if std::env::var_os(CHILD).is_some() {
+            use crate::openai::chat_completions::NvCreateChatCompletionRequest;
+
+            let expect_accepted: bool = std::env::var(EXPECT_ACCEPTED)
+                .expect("expect accepted flag")
+                .parse()
+                .expect("boolean expect accepted flag");
+
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "weather?"},
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": "[1, 2, 3]"
+                            }
+                        }]
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+                ],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {"type": "object", "properties": {}}
+                    }
+                }]
+            }))
+            .expect("deserialize request");
+
+            let result = ValidateRequest::validate(&request);
+            if expect_accepted {
+                assert!(
+                    result.is_ok(),
+                    "disabled strict preflight must accept non-object tool arguments: {result:?}"
+                );
+            } else {
+                let err = result
+                    .expect_err("strict preflight must reject non-object tool arguments")
+                    .to_string();
+                assert!(
+                    err.contains("`messages[1].tool_calls[0].function.arguments`"),
+                    "unexpected validation error: {err}"
+                );
+            }
+            return;
+        }
+
+        for (expect_accepted, relax) in [("false", false), ("true", true)] {
+            let mut command = crate::test_utils::isolated_command(
+                "openai::validate::tests::tool_call_arguments_preflight_respects_strict_schema_switch",
+            );
+            command
+                .env(CHILD, "1")
+                .env(EXPECT_ACCEPTED, expect_accepted);
+            if relax {
+                command.env(DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, "1");
+            } else {
+                command.env_remove(DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
+            }
+            let output = command
+                .output()
+                .unwrap_or_else(|e| panic!("run isolated preflight test: {e}"));
+            crate::test_utils::assert_isolated_success(&output);
         }
     }
 }
