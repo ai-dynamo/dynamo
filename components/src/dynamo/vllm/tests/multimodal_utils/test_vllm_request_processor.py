@@ -168,6 +168,7 @@ async def test_image_uuids_are_computed_once_off_the_event_loop(monkeypatch, mod
     ],
 )
 async def test_supplied_image_uuids_skip_hashing(monkeypatch, supplied):
+    monkeypatch.setenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", "1")
     processor = _processor(model="llava-hf/llava-1.5-7b-hf")
     processor.image_loader.load_image_batch.return_value = [Image.new("RGB", (2, 2))]
     compute_mm_uuids = MagicMock()
@@ -1035,8 +1036,9 @@ async def test_audio_in_video_preserves_order_and_merges_standalone_audio():
     ids=["all-modalities", "audio-without-uuid", "video-modality-omitted"],
 )
 async def test_audio_in_video_aligns_derived_audio_uuids(
-    standalone_audio_uuid, video_uuids, expected_uuids
+    standalone_audio_uuid, video_uuids, expected_uuids, monkeypatch
 ):
+    monkeypatch.setenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", "1")
     processor = _processor()
     video_a, video_b = object(), object()
     standalone_audio, audio_a, audio_b = object(), object(), object()
@@ -1124,7 +1126,31 @@ async def test_build_tokens_prompt_forwards_hashes_kwargs_and_vision_chunk():
 
 
 @pytest.mark.asyncio
-async def test_build_tokens_prompt_prefers_opaque_user_uuids_without_padding():
+async def test_build_tokens_prompt_uses_image_content_with_repeated_client_uuid(
+    monkeypatch,
+):
+    monkeypatch.delenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", raising=False)
+    processor = _processor()
+    request = {
+        "token_ids": [1, 2, 3],
+        "multi_modal_data": {"image_url": [{"Url": "https://example.com/image.png"}]},
+        "multi_modal_uuids": {"image_url": ["shared-image-id"]},
+    }
+    identities = []
+    for color in [(255, 0, 0), (0, 0, 255), (255, 0, 0)]:
+        image = Image.new("RGB", (8, 8), color=color)
+        prompt = await _build_prompt(processor, request, {"image": image}, None)
+        identities.append(prompt["multi_modal_uuids"]["image"][0])
+    assert identities[0] != identities[1]
+    assert identities[0] == identities[2]
+    assert "shared-image-id" not in identities
+
+
+@pytest.mark.asyncio
+async def test_build_tokens_prompt_prefers_opaque_user_uuids_without_padding(
+    monkeypatch,
+):
+    monkeypatch.setenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", "1")
     processor = _processor()
     mm_data = {"image": [object(), None]}
 
@@ -1144,7 +1170,10 @@ async def test_build_tokens_prompt_prefers_opaque_user_uuids_without_padding():
 
 
 @pytest.mark.asyncio
-async def test_build_tokens_prompt_forwards_opaque_uuid_for_unified_vision_chunk():
+async def test_build_tokens_prompt_forwards_opaque_uuid_for_unified_vision_chunk(
+    monkeypatch,
+):
+    monkeypatch.setenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", "1")
     processor = _processor(unified_vision_chunk=True)
     mm_data = {"vision_chunk": [None]}
 
@@ -1203,8 +1232,25 @@ def test_vllm_processor_cache_handles_uuid_only_unified_vision_chunk():
     assert parse_mm_data.call_args.kwargs == {"validate": False}
 
 
+def test_validate_rejects_uuid_only_image_unless_client_uuids_allowed(monkeypatch):
+    processor = _processor()
+    request = {
+        "token_ids": [1],
+        "multi_modal_data": {"image_url": [{"UuidOnly": "cached-image"}]},
+        "multi_modal_uuids": {"image_url": ["cached-image"]},
+    }
+
+    monkeypatch.delenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", raising=False)
+    with pytest.raises(InvalidArgument, match="DYN_MM_ALLOW_CLIENT_CACHE_UUIDS=1"):
+        processor.validate_multimodal_request(request)
+
+    monkeypatch.setenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", "1")
+    processor.validate_multimodal_request(request)
+
+
 @pytest.mark.asyncio
-async def test_worker_uuid_cache_miss_has_actionable_recovery_advice():
+async def test_worker_uuid_cache_miss_has_actionable_recovery_advice(monkeypatch):
+    monkeypatch.setenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", "1")
     uuid = "catalog/image:v2"
     request = {
         "token_ids": [1],
@@ -1260,7 +1306,10 @@ async def test_worker_uuid_cache_miss_has_actionable_recovery_advice():
 
 
 @pytest.mark.asyncio
-async def test_build_tokens_prompt_forwards_user_uuids_for_each_modality() -> None:
+async def test_build_tokens_prompt_forwards_user_uuids_for_each_modality(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("DYN_MM_ALLOW_CLIENT_CACHE_UUIDS", "1")
     processor = _processor(unified_vision_chunk=True)
     mm_data = {
         "vision_chunk": [object(), object()],
