@@ -100,6 +100,7 @@
 /lib/router/kv-indexer/                                                                                 @ai-dynamo/dynamo-router-codeowners
 /lib/router/slot-tracker/                                                                               @ai-dynamo/dynamo-router-codeowners
 /lib/router/kv-state-agent/                                                                             @ai-dynamo/dynamo-router-codeowners
+/components/src/dynamo/duru/                                                                            @ai-dynamo/dynamo-router-codeowners
 /lib/router/kv-router/tests/                                                                            @ai-dynamo/dynamo-router-codeowners
 /lib/router/session-affinity/                                                                           @ai-dynamo/dynamo-router-codeowners
 /lib/router/worker-selection/                                                                           @ai-dynamo/dynamo-router-codeowners
