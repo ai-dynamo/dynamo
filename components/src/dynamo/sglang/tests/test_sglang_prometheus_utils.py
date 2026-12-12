@@ -4,7 +4,7 @@
 """Unit tests for Prometheus utilities."""
 
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 import pytest
@@ -101,40 +101,36 @@ class TestEngineMetricsExpositionCache:
         assert calls == 2
 
     def test_concurrent_scrapes_coalesce_to_single_collection(self):
-        started = threading.Event()
+        leader_started = threading.Event()
+        all_arrived = threading.Event()
         release = threading.Event()
+        arrivals = 0
         calls = 0
+
+        def clock() -> float:
+            nonlocal arrivals
+            arrivals += 1
+            if arrivals == 8:
+                all_arrived.set()
+            return 100.0
 
         def collect() -> str:
             nonlocal calls
             calls += 1
-            started.set()
+            leader_started.set()
             assert release.wait(timeout=5.0)
             return "sglang:tokens_total 42.0\n"
 
-        # Tiny TTL ensures followers share the in-flight leader result via
-        # singleflight rather than relying solely on post-completion TTL hits.
-        cache = _ExpositionCache(collect, ttl_s=0.001)
-        results: list[str] = []
-        errors: list[BaseException] = []
+        cache = _ExpositionCache(collect, ttl_s=1.0, clock=clock)
 
-        def worker() -> None:
-            try:
-                results.append(cache.get())
-            except BaseException as exc:
-                errors.append(exc)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            leader = pool.submit(cache.get)
+            assert leader_started.wait(timeout=5.0)
+            followers = [pool.submit(cache.get) for _ in range(7)]
+            assert all_arrived.wait(timeout=5.0)
+            release.set()
+            results = [fut.result(timeout=5.0) for fut in [leader, *followers]]
 
-        threads = [threading.Thread(target=worker) for _ in range(8)]
-        threads[0].start()
-        assert started.wait(timeout=5.0)
-        for t in threads[1:]:
-            t.start()
-        time.sleep(0.05)
-        release.set()
-        for t in threads:
-            t.join(timeout=5.0)
-
-        assert not errors
         assert calls == 1
         assert results == ["sglang:tokens_total 42.0\n"] * 8
 
