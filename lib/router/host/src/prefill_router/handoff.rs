@@ -6,7 +6,7 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use dynamo_runtime::{
-    error::{DynamoError, ErrorClass},
+    error::{DynamoError, ErrorClass, ErrorType},
     pipeline::{AsyncEngineContext, AsyncEngineContextProvider, ManyOut, ResponseStream},
     protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
@@ -378,9 +378,13 @@ fn cancel_prefill_on_decode_error(
     }
 }
 
-/// Recognize an explicit decode admission refusal without waiting for Prefill.
-/// Cancel only when the caller permits it; an encoder export may still need consumption.
-/// Ambiguous transport errors preserve independent-prefill transfer cleanup.
+/// Recognize a decode leg that no decode worker took, so no receiver waits for the staged KV,
+/// without waiting for Prefill: an explicit decode admission refusal, or `WorkerUnavailable`.
+/// Every `WorkerUnavailable` source fires before a decode worker accepts the request: no
+/// decode worker in the prefill worker's KV-transfer domain, an addressed worker that does not
+/// serve the endpoint, and a draining SGLang worker's gate. Cancel only when the caller permits
+/// it; an encoder export may still need consumption. Ambiguous transport errors preserve
+/// independent-prefill transfer cleanup.
 fn cancel_prefill_on_decode_rejection(
     error: &(dyn std::error::Error + 'static),
     prefill_context: Option<&dyn AsyncEngineContext>,
@@ -388,11 +392,12 @@ fn cancel_prefill_on_decode_rejection(
     let mut current = Some(error);
     while let Some(cause) = current {
         if let Some(error) = cause.downcast_ref::<DynamoError>()
-            && error.class() == ErrorClass::CapacityExhausted
+            && (error.class() == ErrorClass::CapacityExhausted
+                || error.error_type() == ErrorType::WorkerUnavailable)
         {
             if let Some(prefill_context) = prefill_context {
                 tracing::debug!(request_id = %prefill_context.id(), %error,
-                    "Cancelling remote prefill after decode admission rejection");
+                    "Cancelling remote prefill: no decode worker took the request");
                 prefill_context.stop_generating();
             }
             return true;
@@ -1193,6 +1198,9 @@ mod tests {
                 ErrorType::ResourceExhausted,
                 ErrorType::CapacityExhausted,
                 ErrorType::Backend(BackendError::WorkerOverloaded),
+                // No decode worker took the request: none in the prefill worker's
+                // KV-transfer domain, or the addressed one has no handler for it.
+                ErrorType::WorkerUnavailable,
             ] {
                 assert_dispatch_rejection_cancels_prefill(
                     output,
@@ -1215,6 +1223,9 @@ mod tests {
                 ErrorType::ResourceExhausted,
                 ErrorType::CapacityExhausted,
                 ErrorType::Backend(BackendError::WorkerOverloaded),
+                // No decode worker took the request: none in the prefill worker's
+                // KV-transfer domain, or the addressed one has no handler for it.
+                ErrorType::WorkerUnavailable,
             ] {
                 assert_stream_rejection_cancels_prefill(output, error_type).await;
             }

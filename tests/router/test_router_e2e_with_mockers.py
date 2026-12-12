@@ -1381,12 +1381,15 @@ def test_disagg_topology_required_prefill_pin_match_and_mismatch(
                 )
                 logger.info("Decode zone-a worker ids: %s", decode_ids)
 
-                frontend_port = allocate_frontend_ports(request, 1)[0]
+                frontend_port, migration_frontend_port = allocate_frontend_ports(
+                    request, 2
+                )
                 _test_disagg_topology_required_prefill_pin_match_and_mismatch(
                     decode_workers=decode_workers,
                     block_size=BLOCK_SIZE,
                     request=request,
                     frontend_port=frontend_port,
+                    migration_frontend_port=migration_frontend_port,
                     test_payload=TEST_PAYLOAD,
                     prefill_zone_a_id=prefill_zone_a_id,
                     prefill_zone_b_id=prefill_zone_b_id,

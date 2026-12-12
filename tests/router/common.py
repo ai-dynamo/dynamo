@@ -1507,6 +1507,24 @@ def _get_frontend_rejection_metric(
     return _parse_frontend_rejection_metric(metrics_response.text, model_name, endpoint)
 
 
+def _get_frontend_migration_total(frontend_port: int, model_name: str) -> int:
+    """Read the frontend ``model_migration_total`` for a model, summed over migration types."""
+    metrics_url = f"http://localhost:{frontend_port}/metrics"
+    try:
+        metrics_response = requests.get(metrics_url, timeout=5)
+        metrics_response.raise_for_status()
+    except requests.RequestException as e:
+        raise AssertionError(
+            f"Failed to fetch frontend metrics from {metrics_url}: {e}"
+        ) from e
+    metric_name = f"{name_prefix.FRONTEND}_{frontend_service.MODEL_MIGRATION_TOTAL}"
+    total = 0
+    for line in metrics_response.text.splitlines():
+        if line.startswith(f"{metric_name}{{") and f'model="{model_name}"' in line:
+            total += int(float(line.rsplit(None, 1)[1]))
+    return total
+
+
 def _verify_frontend_rejection_metrics(
     frontend_port: int,
     model_name: str,
@@ -2672,8 +2690,14 @@ def _test_disagg_topology_required_prefill_pin_match_and_mismatch(
     prefill_zone_b_id: int,
     shared_namespace: str,
     request_plane: str = "tcp",
+    migration_frontend_port: int | None = None,
 ):
-    """Validate required topology constraints derived from pinned prefill workers."""
+    """Validate required topology constraints derived from pinned prefill workers.
+
+    With ``migration_frontend_port``, also check that a frontend with migration
+    enabled serves every unpinned request: one whose prefill lands in zone b,
+    which has no decode worker, is retried with another prefill worker.
+    """
     with KVRouterProcess(
         request,
         block_size,
@@ -2779,6 +2803,8 @@ def _test_disagg_topology_required_prefill_pin_match_and_mismatch(
                 },
             }
             async with aiohttp.ClientSession() as session:
+                # Zone b has no decode worker: decode routing finds none in the
+                # pinned prefill worker's domain and reports it as unavailable.
                 await post_expect_status(
                     session,
                     zone_b_payload,
@@ -2787,6 +2813,56 @@ def _test_disagg_topology_required_prefill_pin_match_and_mismatch(
                 )
 
         asyncio.run(run_requests())
+
+    if migration_frontend_port is None:
+        return
+    with KVRouterProcess(
+        request,
+        block_size,
+        migration_frontend_port,
+        namespace=decode_workers.namespace,
+        request_plane=request_plane,
+        min_initial_workers=decode_workers.num_workers,
+        extra_env={"DYN_MIGRATION_LIMIT": "1"},
+    ):
+        migration_url = f"http://localhost:{migration_frontend_port}"
+
+        async def run_migrated_requests() -> None:
+            await wait_for_frontend_ready(
+                frontend_url=migration_url,
+                expected_num_workers=decode_workers.num_workers,
+                timeout=120,
+                engine_workers=decode_workers,
+                request_plane=request_plane,
+            )
+            async with aiohttp.ClientSession() as session:
+                for attempt in range(20):
+                    # A fresh prompt each time, so cached blocks don't steer prefill.
+                    payload = {
+                        "model": test_payload["model"],
+                        "messages": [{"role": "user", "content": uuid.uuid4().hex}],
+                        "max_tokens": 1,
+                        "stream": False,
+                    }
+                    async with session.post(
+                        f"{migration_url}/v1/chat/completions", json=payload
+                    ) as response:
+                        body = await response.text()
+                        assert response.status == 200, (
+                            f"Expected unpinned request {attempt} to be served, "
+                            f"got status={response.status} body={body}"
+                        )
+
+        asyncio.run(run_migrated_requests())
+        # Every request returning 200 proves nothing on its own if none landed in zone b;
+        # the migration counter shows that at least one was retried and then served.
+        migrations = _get_frontend_migration_total(
+            migration_frontend_port, test_payload["model"]
+        )
+        assert migrations > 0, (
+            "Expected at least one unpinned request to land in zone b and be migrated, "
+            f"but model_migration_total is {migrations}"
+        )
 
 
 def _test_router_decisions_disagg_round_robin_prefill_dp_rank(
