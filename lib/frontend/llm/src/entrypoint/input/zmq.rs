@@ -125,6 +125,16 @@ struct Peer {
     req: bool,
 }
 
+// Bytes moves its owner to stable storage before borrowing the slice.
+// This keeps both inline and heap-backed libzmq messages alive through gRPC.
+struct ZmqPayload(tmq::Message);
+
+impl AsRef<[u8]> for ZmqPayload {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 enum Event {
     Send(Peer, u64, ActionFrame),
     Ended(Peer, u64),
@@ -234,7 +244,7 @@ impl Relay {
             id: Bytes::copy_from_slice(&peer),
             req: kind.is_empty(),
         };
-        let payload = Bytes::copy_from_slice(&payload);
+        let payload = Bytes::from_owner(ZmqPayload(payload));
         let frame = match &kind[..] {
             b"open" => {
                 let model = std::str::from_utf8(&payload).ok().filter(|m| !m.is_empty());
@@ -443,6 +453,17 @@ fn decode_close(payload: &[u8]) -> (Option<u16>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_retains_the_zmq_allocation() {
+        let message = tmq::Message::from(vec![42; 256 * 1024]);
+        let ptr = message.as_ptr();
+        let bytes = Bytes::from_owner(ZmqPayload(message));
+        assert_eq!(bytes.as_ptr(), ptr);
+        let slice = bytes.slice(1..);
+        drop(bytes);
+        assert_eq!(slice[0], 42);
+    }
 
     #[test]
     fn close_payload_round_trips() {
