@@ -144,7 +144,6 @@ vllm:
   enable_gpu_memory_service: "true"
   enable_modelexpress: "true"
   modelexpress_version: "0.9.0"
-  modelexpress_git_rev: "212c721679c51461232911a36d75679080a4f540"
 
 sglang:
   cuda13.0:
@@ -187,7 +186,6 @@ sglang:
   enable_gpu_memory_service: "true"
   enable_modelexpress: "true"
   modelexpress_version: "0.9.0"
-  modelexpress_git_rev: "212c721679c51461232911a36d75679080a4f540"
 
 trtllm:
   cuda13.4:
