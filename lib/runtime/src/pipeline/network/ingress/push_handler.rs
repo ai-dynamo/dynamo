@@ -407,10 +407,12 @@ where
             // Notify before the publish: engine progress counts even if the send fails.
             // Error chunks do not prove health, so they never reset the canary.
             // Neither do chunks of a stopped or killed request: the backend answers
-            // the cancel with an abort frame even when its engine is stuck.
+            // the cancel with an abort frame even when its engine is stuck. Endpoints
+            // that reply before their engine runs count only the clean end below.
             if !is_error
                 && let Some(notifier) = self.endpoint_health_check_notifier.get()
                 && !context.is_stopped()
+                && self.health_check_on_completion_only.get() != Some(&true)
             {
                 notifier.notify_one();
             }
@@ -1806,13 +1808,24 @@ mod tests {
     /// Run the pump with a health-check notifier set, after `teardown` stops or
     /// kills the request context (`TransportOnly` leaves it live). With
     /// `receiver_alive` false every `send` fails, as when the client has left.
+    /// `engine` gets the request context; `completion_only` sets that endpoint option. Only a
+    /// `frozen` (never-ending) stream may time out; `start_paused` keeps finite streams finishing.
     /// Returns whether the pump left a notification permit for the canary.
-    async fn pump_resets_canary(
-        engine: impl Stream<Item = TestResponse> + Send + 'static,
+    async fn pump_resets_canary<S>(
+        engine: impl FnOnce(Arc<dyn AsyncEngineContext>) -> S,
         teardown: Teardown,
         receiver_alive: bool,
-    ) -> bool {
+        completion_only: bool,
+        frozen: bool,
+    ) -> bool
+    where
+        S: Stream<Item = TestResponse> + Send + 'static,
+    {
         let ingress = TestIngress::new();
+        ingress
+            .health_check_on_completion_only
+            .set(completion_only)
+            .unwrap();
         let notifier = Arc::new(tokio::sync::Notify::new());
         ingress
             .set_endpoint_health_check_notifier(notifier.clone())
@@ -1830,10 +1843,18 @@ mod tests {
             Teardown::TransportOnly => {}
         }
         let response_stream: ManyOut<TestResponse> =
-            ResponseStream::new(Box::pin(engine), engine_ctx);
-        ingress
-            .pump_response_stream(response_stream, &publisher, RequestPlanePayloadCodec::Json)
-            .await;
+            ResponseStream::new(Box::pin(engine(engine_ctx.clone())), engine_ctx);
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            ingress.pump_response_stream(
+                response_stream,
+                &publisher,
+                RequestPlanePayloadCodec::Json,
+            ),
+        )
+        .await
+        .is_ok();
+        assert_eq!(finished, !frozen, "only a frozen stream may time out");
 
         // `notify_one` stores a permit when no task is waiting, so a pending
         // notification resolves immediately here.
@@ -1843,23 +1864,32 @@ mod tests {
     /// Issue #15707: under overload the client often leaves before the engine
     /// sends its first chunk, so every publish fails. The engine is still
     /// making progress, so the canary timer must be reset.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn publish_failure_with_engine_progress_still_resets_canary() {
         let chunk = TestResponse::from_data(serde_json::json!({ "token": 0 }));
         assert!(
-            pump_resets_canary(stream::iter([chunk]), Teardown::TransportOnly, false).await,
+            pump_resets_canary(
+                |_| stream::iter([chunk]),
+                Teardown::TransportOnly,
+                false,
+                false,
+                false,
+            )
+            .await,
             "a produced non-error chunk must reset the canary even when the publish fails"
         );
     }
 
     /// Error chunks do not prove the engine is healthy, so they must not reset
     /// the canary timer even though they are engine output.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn error_only_output_does_not_reset_canary() {
         assert!(
             !pump_resets_canary(
-                stream::iter(vec![TestResponse::from_error("boom")]),
+                |_| stream::iter(vec![TestResponse::from_error("boom")]),
                 Teardown::TransportOnly,
+                false,
+                false,
                 false,
             )
             .await,
@@ -1873,7 +1903,7 @@ mod tests {
     /// of the cancelled stream (live receiver: the end-of-stream site) may
     /// reset the canary. The clean end of a live stream, even an empty one,
     /// still does.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_request_does_not_reset_canary() {
         let cancelled = || {
             stream::iter([TestResponse::from_data(
@@ -1883,14 +1913,85 @@ mod tests {
         for teardown in [Teardown::Stop, Teardown::Kill] {
             for receiver_alive in [false, true] {
                 assert!(
-                    !pump_resets_canary(cancelled(), teardown, receiver_alive).await,
+                    !pump_resets_canary(|_| cancelled(), teardown, receiver_alive, false, false)
+                        .await,
                     "{teardown:?} (receiver_alive={receiver_alive}): a cancelled request must not reset the canary"
                 );
             }
         }
         assert!(
-            pump_resets_canary(stream::empty(), Teardown::TransportOnly, true).await,
+            pump_resets_canary(
+                |_| stream::empty(),
+                Teardown::TransportOnly,
+                true,
+                false,
+                false
+            )
+            .await,
             "the clean end of a live stream must reset the canary"
+        );
+    }
+
+    /// DYN-5918: with `health_check_on_completion_only`, a prefill bootstrap reply on a live
+    /// request must not reset the canary; a clean end does, as does the reply without the option.
+    #[tokio::test(start_paused = true)]
+    async fn prefill_bootstrap_reply_does_not_reset_canary() {
+        let bootstrap = || {
+            TestResponse::from_data(serde_json::json!({
+                "token_ids": [],
+                "text": null,
+                "finish_reason": null,
+                "disaggregated_params": {
+                    "bootstrap_host": "127.0.0.1",
+                    "bootstrap_port": 12345,
+                    "bootstrap_room": 1,
+                },
+            }))
+        };
+        let frozen =
+            |_: Arc<dyn AsyncEngineContext>| stream::iter([bootstrap()]).chain(stream::pending());
+        assert!(
+            !pump_resets_canary(frozen, Teardown::TransportOnly, true, true, true).await,
+            "a bootstrap reply from a frozen scheduler must not reset the canary"
+        );
+        for teardown in [Teardown::Stop, Teardown::Kill] {
+            let cancelled_after_bootstrap = |ctx: Arc<dyn AsyncEngineContext>| {
+                stream::iter([bootstrap()]).chain(stream::once(async move {
+                    match teardown {
+                        Teardown::Kill => ctx.kill(),
+                        _ => ctx.stop(),
+                    }
+                    TestResponse::from_data(
+                        serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),
+                    )
+                }))
+            };
+            assert!(
+                !pump_resets_canary(
+                    cancelled_after_bootstrap,
+                    Teardown::TransportOnly,
+                    true,
+                    true,
+                    false,
+                )
+                .await,
+                "{teardown:?}: a bootstrap reply followed by a cancel must not reset the canary"
+            );
+        }
+        assert!(
+            pump_resets_canary(
+                |_| stream::iter([bootstrap()]),
+                Teardown::TransportOnly,
+                true,
+                true,
+                false,
+            )
+            .await,
+            "a prefill that ends cleanly must reset the canary"
+        );
+        assert!(
+            pump_resets_canary(frozen, Teardown::TransportOnly, true, false, true).await,
+            "without the option a live bootstrap reply still resets the canary"
         );
     }
 }

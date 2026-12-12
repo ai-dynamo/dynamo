@@ -140,9 +140,8 @@ impl HealthCheckManager {
 
                     _ = notifier.notified() => {
                         // Activity detected - reset timer for this endpoint only.
-                        // A notification marks a non-error response chunk or clean
-                        // stream completion of a live request, even for an empty
-                        // stream. Neither path requires a successful publish.
+                        // `Ingress::pump_response_stream` decides which responses
+                        // count as activity; none requires a successful publish.
                         debug!("Activity detected for {}, resetting health check timer", endpoint_subject);
                         manager.drt.system_health().lock().set_endpoint_health_status(
                             &endpoint_subject,

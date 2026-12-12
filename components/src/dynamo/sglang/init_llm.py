@@ -528,6 +528,9 @@ async def init_prefill(
                 graceful_shutdown=True,
                 metrics_labels=metrics_labels,
                 health_check_payload=health_check_payload,
+                # The bootstrap reply is sent before the scheduler runs, so only a
+                # prefill that ends is engine progress for the health check.
+                health_check_on_completion_only=True,
             ),
             load_lora_endpoint.serve_endpoint(
                 handler.load_lora,
