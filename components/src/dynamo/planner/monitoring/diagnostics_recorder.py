@@ -20,8 +20,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-import plotly.graph_objects as go  # type: ignore[import-untyped]
-from plotly.subplots import make_subplots  # type: ignore[import-untyped]
+try:
+    import plotly.graph_objects as go  # type: ignore[import-untyped]
+    from plotly.subplots import make_subplots  # type: ignore[import-untyped]
+except ImportError:
+    go = None
+    make_subplots = None
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.types import PlannerEffects, TickDiagnostics, TickInput
@@ -223,6 +227,13 @@ class DiagnosticsRecorder:
 
         This method has no side effects (no file I/O, no snapshot clearing).
         """
+        if go is None or make_subplots is None:
+            raise ModuleNotFoundError(
+                "DiagnosticsRecorder HTML reports require the optional dependency "
+                "'plotly' (install container/deps/requirements.planner.txt or "
+                "`pip install plotly`).",
+                name="plotly",
+            )
         # TODO: link x-axes across all subplots (e.g. ``fig.update_xaxes(
         # matches="x")`` or shared_xaxes=True in make_subplots) so zooming
         # into a time range on one chart also zooms the others.  Currently

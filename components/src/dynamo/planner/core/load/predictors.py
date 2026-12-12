@@ -13,22 +13,55 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import logging
 import math
 import warnings
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
-import pandas as pd
-import pmdarima
-from filterpy.kalman import KalmanFilter
-from prophet import Prophet
+
+try:
+    import pandas as pd
+except ImportError:
+    pd = None  # type: ignore[assignment]
+
+try:
+    import pmdarima
+except ImportError:
+    pmdarima = None
+
+try:
+    from filterpy.kalman import KalmanFilter
+except ImportError:
+    KalmanFilter = None
+
+try:
+    from prophet import Prophet
+except ImportError:
+    Prophet = None
+
+if TYPE_CHECKING:
+    import pmdarima as _pmdarima
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.runtime.logging import configure_dynamo_logging
+
+
+def _require_optional_dependency(
+    loaded: Any, package: str, module_name: str, predictor_name: str
+) -> None:
+    if loaded is None:
+        raise ModuleNotFoundError(
+            f"{predictor_name} requires the optional dependency '{package}' "
+            f"(install container/deps/requirements.planner.txt or `pip install {package}`).",
+            name=module_name,
+        )
+
 
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
@@ -131,8 +164,9 @@ class ARIMAPredictor(BasePredictor):
         LOG1P = "log1p"
 
     def __init__(self, config: PlannerConfig) -> None:
+        _require_optional_dependency(pmdarima, "pmdarima", "pmdarima", "ARIMAPredictor")
         super().__init__(minimum_data_points=5)
-        self.model: pmdarima.ARIMA | None = None
+        self.model: _pmdarima.ARIMA | None = None
         # Keep raw values so we can fit in raw space first, then fallback to log1p space.
         self._raw_buffer: list[float] = []
         # Pending raw points to incrementally update the fitted model with.
@@ -183,6 +217,8 @@ class ARIMAPredictor(BasePredictor):
         # pmdarima's constant-series shortcut fits a zero-mean model.
         if self._is_constant(self._raw_buffer):
             return self.get_last_value()
+
+        _require_optional_dependency(pmdarima, "pmdarima", "pmdarima", "ARIMAPredictor")
 
         try:
             # Fit auto ARIMA model once, then only do incremental updates.
@@ -299,6 +335,8 @@ class ARIMAPredictor(BasePredictor):
 # Time-series forecasting model from Meta
 class ProphetPredictor(BasePredictor):
     def __init__(self, config: PlannerConfig) -> None:
+        _require_optional_dependency(pd, "pandas", "pandas", "ProphetPredictor")
+        _require_optional_dependency(Prophet, "prophet", "prophet", "ProphetPredictor")
         super().__init__(minimum_data_points=5)
         self._use_log1p = config.load_predictor_log1p
         self.window_size = config.prophet_window_size
@@ -342,6 +380,9 @@ class ProphetPredictor(BasePredictor):
         if len(self.data_buffer) < self.minimum_data_points:
             return self.get_last_value()
 
+        _require_optional_dependency(pd, "pandas", "pandas", "ProphetPredictor")
+        _require_optional_dependency(Prophet, "prophet", "prophet", "ProphetPredictor")
+
         # Convert to DataFrame
         df = pd.DataFrame(self.data_buffer)
 
@@ -376,6 +417,9 @@ class KalmanPredictor(BasePredictor):
     """
 
     def __init__(self, config: PlannerConfig) -> None:
+        _require_optional_dependency(
+            KalmanFilter, "filterpy", "filterpy", "KalmanPredictor"
+        )
         super().__init__(minimum_data_points=config.kalman_min_points)
         self._use_log1p = config.load_predictor_log1p
         q_level = config.kalman_q_level
