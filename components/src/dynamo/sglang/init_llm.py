@@ -6,12 +6,14 @@ import gc
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import sglang as sgl
 from sglang.srt.entrypoints.http_server import _get_vlm_warmup_image_base64
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.observability.trace import set_global_trace_level
 from sglang.srt.utils import is_mps
@@ -26,9 +28,11 @@ from dynamo.sglang.drain_controls import (
     unregister_worker_drain_controls,
 )
 from dynamo.sglang.gateway import (
+    ENV_WARMUP_DIR,
     attached_engine_load_time,
     gateway_child_index,
     gateway_worker_count,
+    is_gateway_child,
     serve_via_gateway_children,
 )
 from dynamo.sglang.health_check import (
@@ -64,7 +68,7 @@ async def _warmup_prefill_engine(
         raise
     except asyncio.TimeoutError as exc:
         await finish_worker_teardown(metrics_task, lambda: None, body_failed=True)
-        logging.error("Prefill warmup timed out after 1800s — aborting worker startup")
+        logging.error("Prefill warmup timed out — aborting worker startup")
         raise RuntimeError(
             "Prefill warmup timed out; worker cannot serve requests"
         ) from exc
@@ -92,6 +96,40 @@ def _warmup_timeout() -> float:
     """SGLANG_WARMUP_TIMEOUT in seconds, 600 when unset, as launch_server uses."""
     timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     return timeout if timeout > 0 else 600
+
+
+async def _run_custom_warmups(engine, server_args) -> None:
+    """Run SGLang's custom --warmups once per engine, as launch_server's lifespan
+    does: not on elastic EP scale joiners, and only in gateway child 0 when
+    several gateway children share the engine."""
+    if (
+        server_args.warmups is None
+        or getattr(server_args, "ep_join_mode", None) == "scale"
+    ):
+        return
+    warmup_dir = Path(os.environ[ENV_WARMUP_DIR]) if is_gateway_child() else None
+    if warmup_dir is not None and gateway_child_index() != 0:
+        # The parent supervises child exits; only child 0 times the warmup.
+        while not (warmup_dir / "ready").exists():
+            if (warmup_dir / "failed").exists():
+                raise RuntimeError("Gateway child 0 custom warmup failed")
+            await asyncio.sleep(0.05)
+        return
+
+    succeeded = False
+    try:
+        await asyncio.wait_for(
+            execute_warmups(
+                server_args.disaggregation_mode,
+                server_args.warmups.split(","),
+                engine.tokenizer_manager,
+            ),
+            timeout=_warmup_timeout(),
+        )
+        succeeded = True
+    finally:
+        if warmup_dir is not None:
+            (warmup_dir / ("ready" if succeeded else "failed")).touch()
 
 
 async def _image_warmup(engine: sgl.Engine) -> None:
@@ -134,7 +172,8 @@ async def _image_warmup(engine: sgl.Engine) -> None:
 
 async def _warmup_decode_engine(engine: sgl.Engine, server_args) -> None:
     """Prepare the engine as sglang.launch_server does before it serves: its
-    warmup request, POST /freeze_gc, then the 1-token /health generation.
+    custom --warmups, its warmup request, POST /freeze_gc, then the 1-token
+    /health generation.
 
     Without an eager forward first, CUDA-graph decode stays slower for the life
     of the process. Without the freeze, full collections walk ~1M startup
@@ -144,9 +183,11 @@ async def _warmup_decode_engine(engine: sgl.Engine, server_args) -> None:
     still runs. Raises if the warmup fails, as launch_server exits then.
     """
     started = time.time()
-    generate = not server_args.skip_server_warmup and (
-        getattr(server_args, "ep_join_mode", None) != "scale"
-    )
+    joiner = getattr(server_args, "ep_join_mode", None) == "scale"
+    # Custom --warmups run before the server warmup and regardless of
+    # --skip-server-warmup, as in launch_server's lifespan.
+    await _run_custom_warmups(engine, server_args)
+    generate = not server_args.skip_server_warmup and not joiner
     if generate:
         if _uses_image_warmup(engine, server_args):
             await _image_warmup(engine)
@@ -263,12 +304,11 @@ async def init_decode(
 
     shutdown_endpoints[:] = [generate_endpoint]
 
-    if (
-        attached_engine is None
-        and server_args.disaggregation_mode == "null"
-        and server_args.node_rank == 0
-    ):
-        await _warmup_decode_engine(engine, server_args)
+    if server_args.node_rank == 0:
+        if server_args.disaggregation_mode == "null" and attached_engine is None:
+            await _warmup_decode_engine(engine, server_args)
+        else:
+            await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint
@@ -482,6 +522,9 @@ async def init_prefill(
     )
 
     shutdown_endpoints[:] = [generate_endpoint]
+
+    if server_args.node_rank == 0:
+        await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint

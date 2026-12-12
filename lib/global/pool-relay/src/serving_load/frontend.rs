@@ -979,7 +979,6 @@ mod tests {
                 missing_roles: Vec::new(),
                 members: Vec::new(),
                 duplicate_role_endpoints: Vec::new(),
-                legacy_fallback_active: false,
                 adapters: Vec::new(),
             }],
         };

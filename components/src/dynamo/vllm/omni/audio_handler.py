@@ -23,6 +23,7 @@ except ImportError:
 
 from dynamo.common.http import HttpStatusError, HttpTimeoutError, fetch_bytes
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
 from dynamo.common.multimodal.media_source import decode_data_uri
 from dynamo.common.protocols import sanitize_media_passthrough
 from dynamo.common.protocols.audio_protocol import NvCreateAudioSpeechRequest
@@ -506,6 +507,8 @@ class AudioGenerationHandler:
                 # without decoding the rest of it.
                 wav_data = audio.read(max_frames + 1, dtype="float32", always_2d=True)
         except sf.LibsndfileError as exc:
+            if exc.code in SOUNDFILE_HOST_ERROR_CODES:
+                raise
             # LibsndfileError is a RuntimeError, so without this a payload that
             # is valid base64 but not audio still reaches the client as a 500.
             raise ValueError(

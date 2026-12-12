@@ -10,14 +10,13 @@
 
 use std::collections::HashSet;
 
-use crate::model_card::ModelDeploymentCard;
 use dynamo_router_protocol::worker_type::WorkerType;
 
 /// The readiness-relevant projection of one WorkerSet: one distinct worker card shape
 /// with the number of live workers behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadinessUnit {
-    /// `None` is a legacy card without a declared worker type.
+    /// `None` is a card without a declared worker type; it keeps the namespace not ready.
     pub worker_type: Option<WorkerType>,
     pub live_count: usize,
     pub needs: Vec<Vec<WorkerType>>,
@@ -26,40 +25,24 @@ pub struct ReadinessUnit {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadinessEval {
     pub ready: bool,
-    pub has_legacy: bool,
-    pub legacy_live_workers: usize,
+    /// Some unit has no declared worker type, so the namespace is not ready.
+    pub has_untyped: bool,
+    pub untyped_live_workers: usize,
     pub present: HashSet<WorkerType>,
     pub missing: HashSet<WorkerType>,
     pub ambiguous: HashSet<WorkerType>,
-}
-
-/// Project the topology implicit in a pre-`worker_type` prefill card into the
-/// explicit contract used by current workers.
-///
-/// TODO(v1.5): Remove this projection together with the missing-role fallback
-/// in `effective_worker_type` and the legacy readiness bypass after the v1.2
-/// MDC compatibility window expires.
-pub fn normalize_legacy_prefill_topology(card: &mut ModelDeploymentCard) {
-    if card.worker_type.is_some() || !card.model_type.supports_prefill() {
-        return;
-    }
-
-    card.worker_type = Some(WorkerType::Prefill);
-    if card.needs.is_empty() {
-        card.needs = vec![vec![WorkerType::Decode]];
-    }
 }
 
 /// Whether a namespace's units are ready to serve traffic.
 pub fn evaluate_readiness(units: &[ReadinessUnit]) -> ReadinessEval {
     let mut present: HashSet<WorkerType> = HashSet::new();
     let mut missing: HashSet<WorkerType> = HashSet::new();
-    let mut has_legacy = false;
-    let mut legacy_live_workers = 0usize;
+    let mut has_untyped = false;
+    let mut untyped_live_workers = 0usize;
     let mut has_live_worker = false;
     let mut live_units_by_type = std::collections::HashMap::new();
 
-    // First pass: which worker types have a live worker (+ legacy detection).
+    // First pass: which worker types have a live worker (+ untyped detection).
     for unit in units {
         if unit.live_count > 0 {
             has_live_worker = true;
@@ -71,25 +54,12 @@ pub fn evaluate_readiness(units: &[ReadinessUnit]) -> ReadinessEval {
                     *live_units_by_type.entry(worker_type).or_insert(0usize) += 1;
                 }
             }
-            // No declared worker_type → legacy card.
+            // No declared worker_type: its role is unknown, so the namespace is not ready.
             None => {
-                has_legacy = true;
-                legacy_live_workers += unit.live_count;
+                has_untyped = true;
+                untyped_live_workers += unit.live_count;
             }
         }
-    }
-
-    // COMPAT branch: a legacy card disables strict gating; the disaggregated
-    // worker types can't be reconstructed, so ready iff any worker is live.
-    if has_legacy {
-        return ReadinessEval {
-            ready: has_live_worker,
-            has_legacy,
-            legacy_live_workers,
-            present,
-            missing,
-            ambiguous: HashSet::new(),
-        };
     }
 
     let ambiguous = live_units_by_type
@@ -128,9 +98,9 @@ pub fn evaluate_readiness(units: &[ReadinessUnit]) -> ReadinessEval {
     }
 
     ReadinessEval {
-        ready: has_live_worker && missing.is_empty() && ambiguous.is_empty(),
-        has_legacy,
-        legacy_live_workers,
+        ready: has_live_worker && !has_untyped && missing.is_empty() && ambiguous.is_empty(),
+        has_untyped,
+        untyped_live_workers,
         present,
         missing,
         ambiguous,
@@ -189,22 +159,19 @@ mod tests {
     }
 
     #[test]
-    fn evaluator_matches_legacy_fallback_for_legacy_only_and_mixed_inputs() {
+    fn untyped_units_keep_untyped_only_and_mixed_inputs_not_ready() {
         for units in [
             vec![unit(None, 1, vec![])],
             vec![
                 unit(None, 1, vec![]),
-                unit(Some(WorkerType::Decode), 0, vec![vec![WorkerType::Prefill]]),
+                unit(Some(WorkerType::Aggregated), 1, vec![]),
             ],
+            vec![unit(None, 0, vec![])],
         ] {
             let evaluation = evaluate_readiness(&units);
-            assert!(evaluation.ready);
-            assert!(evaluation.has_legacy);
-            assert!(evaluation.missing.is_empty());
+            assert!(!evaluation.ready);
+            assert!(evaluation.has_untyped);
         }
-        let unavailable = evaluate_readiness(&[unit(None, 0, vec![])]);
-        assert!(!unavailable.ready);
-        assert!(unavailable.has_legacy);
     }
 
     #[test]
@@ -240,26 +207,10 @@ mod tests {
     }
 
     #[test]
-    fn normalization_projects_legacy_prefill_cards() {
-        use crate::model_card::ModelDeploymentCard;
-        use crate::model_type::ModelType;
-
-        let mut legacy_prefill = ModelDeploymentCard::with_name_only("m");
-        legacy_prefill.model_type = ModelType::Prefill;
-        normalize_legacy_prefill_topology(&mut legacy_prefill);
-        assert_eq!(legacy_prefill.worker_type, Some(WorkerType::Prefill));
-        assert_eq!(legacy_prefill.needs, vec![vec![WorkerType::Decode]]);
-
-        let mut plain_legacy = ModelDeploymentCard::with_name_only("m");
-        normalize_legacy_prefill_topology(&mut plain_legacy);
-        assert_eq!(plain_legacy.worker_type, None);
-    }
-
-    #[test]
     fn empty_topology_is_not_ready() {
         let evaluation = evaluate_readiness(&[]);
         assert!(!evaluation.ready);
-        assert!(!evaluation.has_legacy);
+        assert!(!evaluation.has_untyped);
         assert!(evaluation.present.is_empty());
         assert!(evaluation.missing.is_empty());
     }

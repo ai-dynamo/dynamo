@@ -16,6 +16,7 @@ from dynamo.sglang.health_check import (
     SglangEmbeddingHealthCheckPayload,
     SglangRerankHealthCheckPayload,
 )
+from dynamo.sglang.init_llm import _run_custom_warmups
 from dynamo.sglang.publisher import (
     finish_worker_teardown,
     set_forward_pass_metrics_worker_id,
@@ -67,6 +68,9 @@ async def _init_pooling(
     server_args = config.use_resolved_server_args(engine.server_args)
 
     shutdown_endpoints[:] = [generate_endpoint]
+
+    if server_args.node_rank == 0:
+        await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint

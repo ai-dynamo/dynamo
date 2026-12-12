@@ -35,10 +35,11 @@ fixed positional prefix followed by an optional metadata tail.
 `BlockStored` optional tail:
 
 ```text
-block_mm_infos
-group_idx
-kv_cache_spec_kind
-kv_cache_spec_sliding_window
+group_idx                     u32
+kv_cache_spec_kind            string
+kv_cache_spec_sliding_window  u32
+locality                      string
+ownership                     string
 ```
 
 `BlockRemoved` fixed prefix:
@@ -52,9 +53,11 @@ kv_cache_spec_sliding_window
 `BlockRemoved` optional tail:
 
 ```text
-group_idx
-kv_cache_spec_kind
-kv_cache_spec_sliding_window
+group_idx                     u32
+kv_cache_spec_kind            string
+kv_cache_spec_sliding_window  u32
+locality                      string
+ownership                     string
 ```
 
 For positional events, later fields require placeholders for all earlier
@@ -62,16 +65,25 @@ positional slots. For example, a `BlockStored` event that wants to carry
 `group_idx` must also include positions 5 through 8, even if they are `None`.
 The event may terminate early only when no later fields are present.
 
-The tail is parsed by type where possible. Because `group_idx` and
-`kv_cache_spec_sliding_window` are both `u32`, numeric tail fields are
-order-sensitive: the first numeric tail value is `group_idx`, and the second is
-`kv_cache_spec_sliding_window`.
+Both event types use the same five tail slots, in this order. Each slot is
+`None` or the type listed. A tail may stop after any slot, and elements after
+the fifth slot are ignored. A tail that does not match this layout fails to
+decode, and so does the batch that carries it. That includes `block_mm_infos`
+sent as a tail slot and the v1.2 forms that omitted unused slots; send
+`block_mm_infos` as a named map key, or as multimodal hashes in `extra_keys`.
 
 ## Producer Notes
 
 vLLM's `BlockStored` tuple includes the vLLM-compatible fixed prefix before
 the metadata tail, so `group_idx` and cache metadata are parsed from tail
 positions.
+
+With EAGLE or MTP, vLLM's `BlockStored` map carries `lookahead_token_ids`. For
+each block, it lists the tokens after the block that the block's hash also
+covers. The parser appends the last block's list to `token_ids` and hashes
+windows of `block_size` plus that width. If the lists differ in width, or do
+not match the tokens that follow each block, the parser hashes the blocks
+without lookahead. The parser reads this field only from map events.
 
 SGLang workers should always publish with `"format": "dynamo"` in
 `--kv-events-config`, with or without LoRA. `dynamo.sglang` adds it when no

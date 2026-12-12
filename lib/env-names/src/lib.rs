@@ -444,6 +444,11 @@ pub mod llm {
     /// behavior at runtime, no redeploy required.
     pub const DYN_ENABLE_GUIDED_TOOL_STREAMING: &str = "DYN_ENABLE_GUIDED_TOOL_STREAMING";
 
+    /// Opt in to streaming native Kimi K3 tool-call fragments before the v2 parser
+    /// confirms that the tool call is complete. With the v2 parser (the default),
+    /// each call is buffered until complete unless this option is truthy.
+    pub const DYN_KIMI_K3_TOOL_CALL_STREAMING: &str = "DYN_KIMI_K3_TOOL_CALL_STREAMING";
+
     /// Backend stream inactivity timeout in seconds.
     ///
     /// When set to a positive integer, the frontend will kill the engine context
@@ -531,8 +536,12 @@ pub mod llm {
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
 
-    /// Event-plane publication of forward-pass metrics: `full` (default) or `on_change`.
+    /// Event-plane publication of forward-pass metrics: `on_change` (default) or `full`.
     pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
+    /// Minimum time between on_change publications for one DP rank, in milliseconds.
+    pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";
+    /// Refresh stable on_change load on the next eligible frame or complete DP iteration.
+    pub const DYN_FPM_MAX_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MAX_PUBLISH_INTERVAL_MS";
 
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
@@ -1131,6 +1140,8 @@ mod tests {
             llm::DYN_LORA_ENABLED,
             llm::DYN_SERVING_LOAD_PUBLISH,
             llm::DYN_FPM_PUBLISH_MODE,
+            llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS,
+            llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,
@@ -1152,6 +1163,7 @@ mod tests {
             llm::DYN_PARSER_VERSION,
             llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
             llm::DYN_ENABLE_GUIDED_TOOL_STREAMING,
+            llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
             llm::DYN_KV_STATE_AGENT_HOST_DISCOVERY_TIMEOUT_SECS,
             llm::DYN_MM_NIXL_PROGRESS_DELAY_US,
             llm::DYN_TOKEN_ECHO_DELAY_MS,
