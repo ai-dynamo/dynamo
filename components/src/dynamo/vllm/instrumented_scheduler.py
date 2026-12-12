@@ -2924,6 +2924,12 @@ class InstrumentedScheduler(AsyncScheduler):
         self._refresh_heartbeat_state()
         return aborted
 
+    def _update_waiting_for_remote_kv(self, request: Request) -> None:
+        """Discard remote-prefill identity when a remote KV load fails."""
+        if request.request_id in self.failed_recving_kv_req_ids:
+            self._remote_prefill_req_ids.discard(request.request_id)
+        super()._update_waiting_for_remote_kv(request)
+
     def _mark_heartbeat_busy(self) -> None:
         """Suppress idle heartbeats while a scheduler mutation is in progress."""
         if not self._bench_active:
@@ -3251,13 +3257,6 @@ class InstrumentedScheduler(AsyncScheduler):
         # queue; remove the check once they ship 0.34.
         if hasattr(self, "async_kv_waiting"):
             waiting_queues += (self.async_kv_waiting,)
-        has_connector_attr = hasattr(self, "connector")
-        connector = self.connector if has_connector_attr else None
-        may_load_async = (
-            getattr(connector, "may_load_async", None)
-            if connector is not None
-            else None
-        )
         remote_prefill_ids = (
             self._remote_prefill_req_ids
             if hasattr(self, "_remote_prefill_req_ids")
@@ -3268,32 +3267,15 @@ class InstrumentedScheduler(AsyncScheduler):
                 decode_kv.add(request.num_computed_tokens)
             elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 decode_kv.add(request.num_computed_tokens)
-                if remote_prefill_ids is not None:
-                    remote_prefill_ids.add(request.request_id)
             elif request.status == RequestStatus.WAITING:
-                # Preserve decode classification after NIXL clears
-                # do_remote_prefill in update_state_after_alloc (vLLM 0.35+):
-                # promoted requests in kv_holding_waiting still hold remote KV
-                # (num_computed_tokens > 0), whereas failed loads free their
-                # blocks (num_computed_tokens == 0) and recompute as prefill.
                 if (
                     remote_prefill_ids is not None
                     and request.request_id in remote_prefill_ids
                     and request.num_computed_tokens > 0
                 ):
                     decode_kv.add(request.num_computed_tokens)
-                elif not (has_connector_attr and connector is None):
-                    if may_load_async is not None:
-                        is_remote_prefill = bool(may_load_async(request))
-                    else:
-                        params = request.kv_transfer_params
-                        is_remote_prefill = bool(
-                            isinstance(params, dict) and params.get("do_remote_prefill")
-                        )
-                    if is_remote_prefill:
-                        decode_kv.add(request.num_computed_tokens or request.num_tokens)
-                    else:
-                        prefill.add(request.num_tokens)
+                elif self._is_remote_prefill_request(request):
+                    decode_kv.add(request.num_computed_tokens or request.num_tokens)
                 else:
                     prefill.add(request.num_tokens)
             else:
