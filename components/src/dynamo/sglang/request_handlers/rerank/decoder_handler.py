@@ -28,6 +28,7 @@ from dynamo.sglang.request_handlers.rerank.rerank_handler import (
 logger = logging.getLogger(__name__)
 
 _QWEN3_RERANKER_SUFFIX = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+_MAX_IN_FLIGHT_DOCUMENTS = 128
 
 
 class DecoderRerankWorkerHandler(RerankWorkerHandler):
@@ -190,16 +191,32 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
             tokenizer.encode(label, add_special_tokens=False)[0]
             for label in ("yes", "no")
         ]
-        tasks = [
-            asyncio.create_task(
-                self._score_document(rerank_request.query, doc, labels, context)
-            )
-            for doc in rerank_request.documents
-        ]
+        documents = iter(enumerate(rerank_request.documents))
+        active: dict[asyncio.Task[dict[str, Any]], int] = {}
+        scores: dict[int, dict[str, Any]] = {}
         try:
-            return await asyncio.gather(*tasks)
+            while True:
+                while len(active) < _MAX_IN_FLIGHT_DOCUMENTS:
+                    entry = next(documents, None)
+                    if entry is None:
+                        break
+                    index, doc = entry
+                    task = asyncio.create_task(
+                        self._score_document(rerank_request.query, doc, labels, context)
+                    )
+                    active[task] = index
+
+                if not active:
+                    return [scores[index] for index in range(len(scores))]
+                done, _ = await asyncio.wait(
+                    active, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    # Surface an error before dispatching more candidates.
+                    scores[active[task]] = task.result()
+                    del active[task]
         finally:
-            for task in tasks:
+            for task in active:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*active, return_exceptions=True)

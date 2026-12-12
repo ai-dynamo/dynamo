@@ -23,6 +23,8 @@ from dynamo.llm.exceptions import (  # noqa: E402
     HttpError,
     InvalidArgument,
 )
+from dynamo.sglang.protocol import RerankRequest  # noqa: E402
+from dynamo.sglang.request_handlers.rerank import decoder_handler  # noqa: E402
 from dynamo.sglang.request_handlers.rerank.decoder_handler import (  # noqa: E402
     DecoderRerankWorkerHandler,
 )
@@ -363,9 +365,49 @@ async def test_plain_native_abort_is_cancellation():
 
 
 @pytest.mark.asyncio
-async def test_scoring_failure_aborts_remaining_candidate():
-    handler, manager = _handler([ValueError("engine failed"), None])
+async def test_reuses_candidate_slots_and_preserves_document_order(monkeypatch):
+    handler, _ = _handler([])
+    monkeypatch.setattr(decoder_handler, "_MAX_IN_FLIGHT_DOCUMENTS", 2)
+    releases = [asyncio.Event() for _ in range(4)]
+    starts = asyncio.Queue()
+
+    async def score(query, document, labels, context):
+        index = int(document)
+        starts.put_nowait(index)
+        await releases[index].wait()
+        return {"index": index}
+
+    monkeypatch.setattr(handler, "_score_document", score)
+    request = RerankRequest(
+        model="reranker", query="query", documents=["0", "1", "2", "3"]
+    )
+    task = asyncio.create_task(handler._run_pairs(request, _Context()))
+    try:
+        async with asyncio.timeout(2):
+            assert [await starts.get(), await starts.get()] == [0, 1]
+            assert starts.empty()
+            for completed in (1, 2):
+                releases[completed].set()
+                assert await starts.get() == completed + 1
+                assert starts.empty()
+            releases[3].set()
+            releases[0].set()
+            assert await task == [{"index": index} for index in range(4)]
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_scoring_failure_aborts_remaining_candidate(monkeypatch):
+    handler, manager = _handler([ValueError("engine failed"), None, None])
+    monkeypatch.setattr(decoder_handler, "_MAX_IN_FLIGHT_DOCUMENTS", 2)
     with pytest.raises(InvalidArgument, match="engine failed"):
-        await asyncio.wait_for(_generate(handler, _Context()), timeout=2)
+        await asyncio.wait_for(
+            _generate(handler, _Context(), documents=["bad", "active", "queued"]),
+            timeout=2,
+        )
+    assert len(manager.requests) == 2
     assert manager.aborts == [manager.requests[1].rid]
     assert manager.rid_to_state == {}
