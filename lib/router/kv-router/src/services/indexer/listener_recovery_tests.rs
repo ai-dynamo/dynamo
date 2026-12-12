@@ -46,6 +46,7 @@ fn registered_listener(
         connect_sub_socket(endpoint).unwrap(),
         None,
         record.watermark(),
+        record.snapshot_bootstrap_first_batch(),
     )
 }
 
