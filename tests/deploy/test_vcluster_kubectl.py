@@ -109,15 +109,15 @@ def test_recovers_connection_failure(kubectl_stub, monkeypatch, error):
     assert (kubectl_stub / "delays").read_text() == "5\n"
 
 
-def test_stops_after_three_retries(kubectl_stub, monkeypatch):
+def test_stops_after_six_attempts(kubectl_stub, monkeypatch):
     monkeypatch.setenv("ERROR", "Unable to connect to the server: EOF")
     monkeypatch.setenv("FAILURES", "10")
 
     result = run_retry("get", "namespaces")
 
     assert result.returncode == 7
-    assert len(json.loads((kubectl_stub / "calls.json").read_text())) == 4
-    assert (kubectl_stub / "delays").read_text() == "5\n5\n5\n"
+    assert len(json.loads((kubectl_stub / "calls.json").read_text())) == 6
+    assert (kubectl_stub / "delays").read_text() == "5\n10\n15\n20\n30\n"
 
 
 @pytest.mark.parametrize(
