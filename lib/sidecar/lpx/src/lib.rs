@@ -9,18 +9,26 @@
 //! connects the engine once the shared sidecar runner has started probes and
 //! connected the runtime. When one engine spans several Pods, only the sidecar
 //! on rank 0 serves; the others stand by.
+//!
+//! When the first argument is `draft-session`, the sidecar hosts
+//! [`dynamo_lpx::DraftSessionEngine`] instead: the session adapter of a draft
+//! decoder in disaggregated speculative decoding. That mode uses no OpenEngine
+//! server.
 
 use std::num::NonZeroU32;
 
-use dynamo_lpx::LpxEngine;
+use dynamo_lpx::{DraftSessionEngine, LpxEngine};
 use dynamo_sidecar_common::SidecarStartupError;
 
-use args::Args;
+use args::{Args, DraftSessionArgs};
 
 pub mod args;
 mod standby;
 
 use standby::run_standby;
+
+/// The first argument that selects the session adapter of a draft decoder.
+const DRAFT_SESSION_MODE: &str = "draft-session";
 
 /// Parses `argv` and runs the sidecar until SIGTERM or SIGINT. A nonzero
 /// `--node-rank` stands by; only rank 0 serves the engine. When the engine's
@@ -28,7 +36,14 @@ use standby::run_standby;
 /// withdraws from discovery and drains, and the sidecar exits with an error.
 /// A command-line error is a [`SidecarStartupError::Cli`], so the executable
 /// can exit as clap does.
-pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
+///
+/// A mode name as the first argument selects a mode that has its own
+/// arguments and connects to no OpenEngine server.
+pub fn run(mut argv: Vec<String>) -> anyhow::Result<()> {
+    if argv.get(1).is_some_and(|mode| mode == DRAFT_SESSION_MODE) {
+        argv.remove(1);
+        return run_draft_session(argv);
+    }
     let args = <Args as clap::Parser>::try_parse_from(argv).map_err(SidecarStartupError::from)?;
     // Decided before any other argument is checked, so a standby never
     // depends on the serving configuration.
@@ -38,4 +53,19 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let options = args.engine_options();
     options.validate()?;
     dynamo_sidecar_common::run((options.worker.runtime.clone(), LpxEngine::connect(options)))
+}
+
+/// Runs the session adapter of a draft decoder. The adapter waits until the
+/// draft decoder accepts sessions, then registers.
+fn run_draft_session(argv: Vec<String>) -> anyhow::Result<()> {
+    let args = <DraftSessionArgs as clap::Parser>::try_parse_from(argv)
+        .map_err(SidecarStartupError::from)?;
+    if let Some(rank) = NonZeroU32::new(args.node_rank) {
+        return run_standby(rank);
+    }
+    let options = args.options();
+    dynamo_sidecar_common::run((
+        options.worker.runtime.clone(),
+        DraftSessionEngine::connect(options),
+    ))
 }

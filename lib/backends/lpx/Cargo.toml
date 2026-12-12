@@ -28,7 +28,12 @@ dynamo-trtllm = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+# The status port of a draft decoder and the mirror release of a draft
+# prefill server are HTTP.
+reqwest = { workspace = true }
 serde_json = { workspace = true }
+# The prompt digest of a draft session.
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tonic-v14 = { workspace = true }

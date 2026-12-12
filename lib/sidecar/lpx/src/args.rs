@@ -3,14 +3,22 @@
 
 //! Command-line arguments for the LPX sidecar.
 
-use dynamo_backend_common::WorkerConfig;
-use dynamo_lpx::LpxEngineOptions;
+use std::time::Duration;
+
+use dynamo_backend_common::{CommonArgs, WorkerConfig};
+use dynamo_lpx::{DraftSessionOptions, LpxEngineOptions};
 use dynamo_sidecar_common::SidecarArgs;
+
+/// The environment variable that holds the API key of the draft prefill
+/// servers. It is not an argument, so that the key shows in no command line.
+const DRAFT_PREFILL_API_KEY_ENV: &str = "LPU_RIFT_API_KEY";
 
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
     name = "dynamo-lpx-sidecar",
-    about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server"
+    about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server",
+    after_help = "The first argument `draft-session` selects a different mode. \
+                  See `dynamo-lpx-sidecar draft-session --help`."
 )]
 pub struct Args {
     #[command(flatten)]
@@ -60,6 +68,101 @@ impl Args {
     }
 }
 
+/// Arguments of the `draft-session` mode: the session adapter of a draft
+/// decoder in disaggregated speculative decoding.
+///
+/// The adapter uses no OpenEngine server. It registers as a decode worker of
+/// the draft model, thus `--disaggregation-mode` has no effect.
+#[derive(clap::Parser, Clone, Debug)]
+#[command(
+    name = "dynamo-lpx-sidecar draft-session",
+    bin_name = "dynamo-lpx-sidecar draft-session",
+    about = "Run the session adapter of a draft decoder for disaggregated speculative decoding"
+)]
+pub struct DraftSessionArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    /// The name of the draft model. The adapter registers as a decode worker
+    /// of this model.
+    #[arg(long, env = "DYN_SERVED_MODEL_NAME")]
+    pub served_model_name: String,
+
+    /// Hugging Face model ID or local path for the tokenizer and the chat
+    /// template of the model card. Without it, the card has the name only.
+    #[arg(long)]
+    pub model_path: Option<String>,
+
+    /// A host of the draft decoder. Give the argument one time for each host.
+    /// The adapter finds the host that accepts sessions: its status port
+    /// answers `/readyz` with `ready`, and its session port accepts a
+    /// connection.
+    #[arg(long = "quasar-host", required = true)]
+    pub quasar_hosts: Vec<String>,
+
+    /// The session port of the draft decoder.
+    #[arg(long)]
+    pub quasar_session_port: u16,
+
+    /// The status port of the draft decoder.
+    #[arg(long, default_value_t = 18091)]
+    pub quasar_status_port: u16,
+
+    /// The number of sessions that the draft decoder can have open at one
+    /// time. The adapter publishes it; the frontend sends no more requests
+    /// than this.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub sessions: u32,
+
+    /// The pairing tag. A target decoder works only with the adapter that
+    /// publishes the same tag.
+    #[arg(long)]
+    pub pairing: String,
+
+    /// The URL of a draft prefill server. Give the argument one time for each
+    /// server, in the producer order of the draft decoder. When a session
+    /// ends, the adapter releases the mirror of its prompt at the server that
+    /// the frontend selected for the session. The API key of the servers
+    /// comes from the environment variable `LPU_RIFT_API_KEY`.
+    #[arg(long = "draft-prefill-url")]
+    pub draft_prefill_urls: Vec<String>,
+
+    /// The limit, in seconds, of each wait for the draft decoder or for a
+    /// draft prefill server.
+    #[arg(
+        long,
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub session_timeout_secs: u64,
+
+    /// Rank of this Pod in a multi-Pod engine. On a rank that is not 0, the
+    /// sidecar stands by as the serving mode does.
+    #[arg(long = "node-rank", env = "DYNAMO_RANK", default_value_t = 0)]
+    pub node_rank: u32,
+}
+
+impl DraftSessionArgs {
+    /// The adapter options these arguments describe.
+    pub fn options(self) -> DraftSessionOptions {
+        DraftSessionOptions {
+            served_model_name: self.served_model_name,
+            model_path: self.model_path,
+            quasar_hosts: self.quasar_hosts,
+            session_port: self.quasar_session_port,
+            status_port: self.quasar_status_port,
+            sessions: self.sessions,
+            pairing: self.pairing,
+            draft_prefill_urls: self.draft_prefill_urls,
+            api_key: std::env::var(DRAFT_PREFILL_API_KEY_ENV)
+                .ok()
+                .filter(|key| !key.is_empty()),
+            timeout: Duration::from_secs(self.session_timeout_secs),
+            worker: self.common.worker_config(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -68,6 +171,49 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    #[test]
+    fn draft_session_mode_needs_no_engine_endpoint_and_no_model_path() {
+        let options = DraftSessionArgs::try_parse_from([
+            "sidecar",
+            "--served-model-name",
+            "target-draft",
+            "--namespace",
+            "test-namespace",
+            "--quasar-host",
+            "draft-0.example",
+            "--quasar-host",
+            "draft-1.example",
+            "--quasar-session-port",
+            "49121",
+            "--sessions",
+            "24",
+            "--pairing",
+            "group-0",
+            "--draft-prefill-url",
+            "http://prefill-0.example:8000",
+            "--draft-prefill-url",
+            "http://prefill-1.example:8000",
+        ])
+        .unwrap()
+        .options();
+        assert_eq!(options.served_model_name, "target-draft");
+        assert_eq!(options.model_path, None);
+        assert_eq!(options.quasar_hosts, ["draft-0.example", "draft-1.example"]);
+        assert_eq!(options.session_port, 49121);
+        assert_eq!(options.status_port, 18091);
+        assert_eq!(options.sessions, 24);
+        assert_eq!(options.pairing, "group-0");
+        assert_eq!(
+            options.draft_prefill_urls,
+            [
+                "http://prefill-0.example:8000",
+                "http://prefill-1.example:8000"
+            ]
+        );
+        assert_eq!(options.timeout, Duration::from_secs(30));
+        assert!(options.worker.namespace.starts_with("test-namespace"));
+    }
 
     #[test]
     fn engine_options_carry_every_argument() {
