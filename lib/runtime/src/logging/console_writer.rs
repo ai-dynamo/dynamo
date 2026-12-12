@@ -13,7 +13,8 @@
 //! drained by a dedicated thread. When the queue is full the line is dropped and
 //! counted. The writer thread reports the count by writing a notice straight to
 //! stderr, since a notice sent through the full queue would be dropped too.
-//! Lines still queued at process exit are flushed with a timeout.
+//! Lines still queued at process exit, or when a thread panics, are flushed
+//! with a timeout.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +31,8 @@ use tracing_subscriber::fmt::MakeWriter;
 const DEFAULT_CONSOLE_QUEUE_LINES: usize = 65_536;
 const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const PANIC_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+const WRITER_THREAD_NAME: &str = "dynamo-console-log";
 /// How long the writer thread lets lines collect after a line wakes it. Waking
 /// it costs the logging thread a syscall, so a steady stream of lines pays that
 /// once per batch instead of once per line.
@@ -118,7 +121,7 @@ impl NonBlockingWriter {
         // If the thread cannot start, `rx` is dropped and every write falls back
         // to a direct write.
         let _ = std::thread::Builder::new()
-            .name("dynamo-console-log".to_string())
+            .name(WRITER_THREAD_NAME.to_string())
             .spawn(move || {
                 drain(
                     &mut sink,
@@ -290,6 +293,7 @@ where
         unsafe {
             libc::atexit(flush_console_at_exit);
         }
+        flush_console_on_panic();
         writer
     })
 }
@@ -308,6 +312,20 @@ pub(crate) fn flush_console(timeout: Duration) -> bool {
 
 extern "C" fn flush_console_at_exit() {
     flush_console(EXIT_FLUSH_TIMEOUT);
+}
+
+/// A panic is often followed by an exit that skips `atexit`: `panic = "abort"`,
+/// a supervisor killing the process, or a crash while unwinding. Writing the
+/// queued lines before the panic message keeps what led up to it in the log.
+fn flush_console_on_panic() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // The writer thread cannot wait for itself.
+        if std::thread::current().name() != Some(WRITER_THREAD_NAME) {
+            flush_console(PANIC_FLUSH_TIMEOUT);
+        }
+        previous(info);
+    }));
 }
 
 #[cfg(test)]
@@ -501,6 +519,42 @@ mod tests {
         assert!(
             stderr.contains(MARKER),
             "marker missing from stderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn queued_lines_are_written_before_a_panic_message() {
+        // The child queues a line, panics, and exits without running exit
+        // handlers, as a process killed right after a panic would.
+        const CHILD_ENV: &str = "DYN_TEST_CONSOLE_PANIC_CHILD";
+        const MARKER: &str = "queued before the panic";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let writer = console(1024, |_| Vec::new());
+            // A process's first panic is slow enough that the writer thread
+            // could write the line before it even without the panic flush.
+            let _ = std::panic::catch_unwind(|| panic!("warm-up panic"));
+            write_line(writer, &format!("{MARKER}\n"));
+            let _ = std::panic::catch_unwind(|| panic!("test panic"));
+            // SAFETY: ends the child at once, skipping `atexit` handlers.
+            unsafe { libc::_exit(0) };
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::console_writer::tests::queued_lines_are_written_before_a_panic_message",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stderr}");
+        let marker = stderr.find(MARKER);
+        let panic = stderr.find("test panic");
+        assert!(
+            marker.is_some() && panic.is_some() && marker < panic,
+            "queued line missing or after the panic message: {stderr}"
         );
     }
 
