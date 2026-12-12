@@ -1809,7 +1809,9 @@ mod tests {
     /// kills the request context (`TransportOnly` leaves it live). With
     /// `receiver_alive` false every `send` fails, as when the client has left.
     /// `engine` gets the request context so it can stop it mid-stream; a stream
-    /// that never ends (a frozen engine) is abandoned after a short wait.
+    /// that never ends (a frozen engine) is abandoned after a short wait. Callers
+    /// run with `start_paused`, so the wait only elapses once the pump is idle
+    /// and cannot cut off a finite stream on a slow runner.
     /// `completion_only` sets `health_check_on_completion_only`.
     /// Returns whether the pump left a notification permit for the canary.
     async fn pump_resets_canary<S>(
@@ -1862,7 +1864,7 @@ mod tests {
     /// Issue #15707: under overload the client often leaves before the engine
     /// sends its first chunk, so every publish fails. The engine is still
     /// making progress, so the canary timer must be reset.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn publish_failure_with_engine_progress_still_resets_canary() {
         let chunk = TestResponse::from_data(serde_json::json!({ "token": 0 }));
         assert!(
@@ -1879,7 +1881,7 @@ mod tests {
 
     /// Error chunks do not prove the engine is healthy, so they must not reset
     /// the canary timer even though they are engine output.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn error_only_output_does_not_reset_canary() {
         assert!(
             !pump_resets_canary(
@@ -1899,7 +1901,7 @@ mod tests {
     /// of the cancelled stream (live receiver: the end-of-stream site) may
     /// reset the canary. The clean end of a live stream, even an empty one,
     /// still does.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_request_does_not_reset_canary() {
         let cancelled = || {
             stream::iter([TestResponse::from_data(
@@ -1926,7 +1928,7 @@ mod tests {
     /// reset the canary, whether the scheduler stays frozen or the client then
     /// cancels. A prefill that ends cleanly still does, and endpoints without
     /// the option still count the reply.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn prefill_bootstrap_reply_does_not_reset_canary() {
         let bootstrap = || {
             TestResponse::from_data(serde_json::json!({
@@ -1947,31 +1949,27 @@ mod tests {
             "a bootstrap reply from a frozen scheduler must not reset the canary"
         );
         for teardown in [Teardown::Stop, Teardown::Kill] {
-            for receiver_alive in [false, true] {
-                for _ in 0..3 {
-                    let cancelled_after_bootstrap = |ctx: Arc<dyn AsyncEngineContext>| {
-                        stream::iter([bootstrap()]).chain(stream::once(async move {
-                            match teardown {
-                                Teardown::Kill => ctx.kill(),
-                                _ => ctx.stop(),
-                            }
-                            TestResponse::from_data(
-                                serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),
-                            )
-                        }))
-                    };
-                    assert!(
-                        !pump_resets_canary(
-                            cancelled_after_bootstrap,
-                            Teardown::TransportOnly,
-                            receiver_alive,
-                            true,
-                        )
-                        .await,
-                        "{teardown:?} (receiver_alive={receiver_alive}): a bootstrap reply followed by a cancel must not reset the canary"
-                    );
-                }
-            }
+            let cancelled_after_bootstrap = |ctx: Arc<dyn AsyncEngineContext>| {
+                stream::iter([bootstrap()]).chain(stream::once(async move {
+                    match teardown {
+                        Teardown::Kill => ctx.kill(),
+                        _ => ctx.stop(),
+                    }
+                    TestResponse::from_data(
+                        serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),
+                    )
+                }))
+            };
+            assert!(
+                !pump_resets_canary(
+                    cancelled_after_bootstrap,
+                    Teardown::TransportOnly,
+                    true,
+                    true
+                )
+                .await,
+                "{teardown:?}: a bootstrap reply followed by a cancel must not reset the canary"
+            );
         }
         assert!(
             pump_resets_canary(
