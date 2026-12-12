@@ -10,6 +10,11 @@ on:
         description: 'BuildKit builder name'
         required: true
         type: string
+      untrusted:
+        description: "'true' routes the build to the untrusted runner, BuildKit service and ECR repository"
+        required: false
+        type: string
+        default: 'false'
       build_timeout_minutes:
         description: 'Timeout in minutes for the sidecar build'
         required: false
@@ -63,11 +68,20 @@ on:
         description: 'Name of the workflow artifact containing the amd64 dynamo-*-sidecar binaries'
         value: ${{ jobs.build.outputs.binary_artifact }}
 
+# Non-sensitive CI constants, written as literals rather than repository
+# variables so this workflow also runs for forked pull requests.
+env:
+  AWS_DEFAULT_REGION: us-west-2
+  ECR_REGISTRY: 210086341041.dkr.ecr.us-west-2.amazonaws.com
+
 jobs:
   build:
     name: Build multi-arch cpu
-    runs-on: prod-builder-v3
+    runs-on: ${{ inputs.untrusted == 'true' && 'stg-builder-untrusted-v1' || 'prod-builder-v3' }}
     timeout-minutes: ${{ inputs.build_timeout_minutes }}
+    env:
+      BUILDKIT_NAMESPACE: ${{ inputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
+      ECR_REPOSITORY: ${{ inputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}
     permissions:
       actions: read
       contents: read
@@ -81,15 +95,13 @@ jobs:
       - name: Docker Login
         uses: $/.github/actions/docker-login
         with:
-          aws_default_region: ${{ vars.AWS_DEFAULT_REGION }}
-          ecr_registry: ${{ vars.ECR_REGISTRY }}
+          aws_default_region: ${{ env.AWS_DEFAULT_REGION }}
+          ecr_registry: ${{ env.ECR_REGISTRY }}
 
       - name: Calculate target tag
         id: calculate-target-tag
         shell: bash
         env:
-          ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
           IMAGE_TAG_SUFFIX: ${{ inputs.image_tag_suffix }}
         run: |
           set -euo pipefail
@@ -103,14 +115,12 @@ jobs:
           builder_name: ${{ inputs.builder_name }}
           flavor: general
           arch: linux/amd64,linux/arm64
-          namespace: ${{ vars.BUILDKIT_NAMESPACE }}
+          namespace: ${{ env.BUILDKIT_NAMESPACE }}
 
       - name: Calculate extra tags
         id: extra-tags
         shell: bash
         env:
-          ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
           EXTRA_TAGS: ${{ inputs.extra_tags }}
         run: |
           set -euo pipefail
@@ -138,7 +148,7 @@ jobs:
           dockerfile: ./lib/sidecar/Dockerfile
           platform: linux/amd64,linux/arm64
           cuda_version: ''
-          aws_default_region: ${{ vars.AWS_DEFAULT_REGION }}
+          aws_default_region: ${{ env.AWS_DEFAULT_REGION }}
           extra_tags: ${{ steps.extra-tags.outputs.tags }}
           # Keep in sync with "Extract sidecar binaries" and "Compliance
           # extract" below, so their builds cache-hit this one.
@@ -153,7 +163,7 @@ jobs:
           builder_name: ${{ inputs.builder_name }}
           flavor: general
           arch: linux/amd64,linux/arm64
-          namespace: ${{ vars.BUILDKIT_NAMESPACE }}
+          namespace: ${{ env.BUILDKIT_NAMESPACE }}
 
       # No derived per-backend test image: shared-test.yml pulls the backend's
       # own -test image unmodified and installs the sidecar binary from this
@@ -200,7 +210,7 @@ jobs:
         if: ${{ inputs.diff_event_context != '' }}
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           DIFF_EVENT_CONTEXT: ${{ inputs.diff_event_context }}
           DIFF_CURRENT_BRANCH: ${{ inputs.diff_current_branch }}
           DIFF_BASE_BRANCH: ${{ inputs.diff_base_branch }}
@@ -240,7 +250,7 @@ jobs:
           builder_name: ${{ inputs.builder_name }}
           flavor: general
           arch: linux/amd64,linux/arm64
-          namespace: ${{ vars.BUILDKIT_NAMESPACE }}
+          namespace: ${{ env.BUILDKIT_NAMESPACE }}
 
       - name: Compliance extract
         uses: $/.github/actions/compliance-extract
@@ -249,7 +259,7 @@ jobs:
           diff_base_label: ${{ steps.resolve-diff-base.outputs.base_label }}
           diff_base_artifact_id: ${{ steps.resolve-diff-base.outputs.base_artifact_id }}
           diff_base_run_id: ${{ steps.resolve-diff-base.outputs.base_run_id }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          gh_token: ${{ github.token }}
           framework: dynamo-sidecar
           target: runtime
           dockerfile: lib/sidecar/Dockerfile
