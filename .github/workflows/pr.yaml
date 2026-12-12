@@ -197,6 +197,10 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
         run: |
+          # "cancelled" is deliberately not accepted: a job killed by its own
+          # timeout-minutes (pods that never reach Ready, a hung port-forward)
+          # is reported as cancelled, not failure, so allowing it turns a whole
+          # matrix of deploy tests that never ran into a green merge gate.
           {
             echo "### Deploy job results"
             echo
