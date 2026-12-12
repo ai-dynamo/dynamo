@@ -13636,6 +13636,7 @@ mod tests {
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 role,

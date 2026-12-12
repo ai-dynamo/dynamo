@@ -293,6 +293,8 @@ impl DeltaGenerator {
             model: self.state.model().to_string(),
             system_fingerprint: self.state.system_fingerprint().cloned(),
             choices: vec![dynamo_protocols::types::Choice {
+                prompt_token_ids: None,
+                token_ids: None,
                 text: text.unwrap_or_default(),
                 index,
                 finish_reason,

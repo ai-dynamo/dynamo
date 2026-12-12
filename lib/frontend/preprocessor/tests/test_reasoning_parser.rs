@@ -24,6 +24,7 @@ fn create_mock_response_chunk(
 ) -> Annotated<NvCreateChatCompletionStreamResponse> {
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
