@@ -139,6 +139,8 @@ pub trait SelectionConfigHostExt: sealed::Sealed + Sized {
 
     fn with_decode_active_request_weight(self, decode_active_request_weight: f64) -> Self;
 
+    fn with_prefix_affinity_weight(self, prefix_affinity_weight: f64) -> Self;
+
     fn with_host_cache_hit_weight(self, host_cache_hit_weight: f64) -> Self;
 
     fn with_disk_cache_hit_weight(self, disk_cache_hit_weight: f64) -> Self;
