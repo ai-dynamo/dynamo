@@ -1808,10 +1808,11 @@ mod tests {
     /// Run the pump with a health-check notifier set, after `teardown` stops or
     /// kills the request context (`TransportOnly` leaves it live). With
     /// `receiver_alive` false every `send` fails, as when the client has left.
-    /// `engine` gets the request context so it can stop it mid-stream; a stream
-    /// that never ends (a frozen engine) is abandoned after a short wait. Callers
-    /// run with `start_paused`, so the wait only elapses once the pump is idle
-    /// and cannot cut off a finite stream on a slow runner.
+    /// `engine` gets the request context so it can stop it mid-stream. Set
+    /// `frozen` when the stream never ends (a frozen engine): only then may the
+    /// pump be abandoned after a short wait, and a finite stream must finish.
+    /// Callers run with `start_paused`, so the wait only elapses once the pump
+    /// is idle and cannot cut off a finite stream on a slow runner.
     /// `completion_only` sets `health_check_on_completion_only`.
     /// Returns whether the pump left a notification permit for the canary.
     async fn pump_resets_canary<S>(
@@ -1819,6 +1820,7 @@ mod tests {
         teardown: Teardown,
         receiver_alive: bool,
         completion_only: bool,
+        frozen: bool,
     ) -> bool
     where
         S: Stream<Item = TestResponse> + Send + 'static,
@@ -1846,7 +1848,7 @@ mod tests {
         }
         let response_stream: ManyOut<TestResponse> =
             ResponseStream::new(Box::pin(engine(engine_ctx.clone())), engine_ctx);
-        let _ = tokio::time::timeout(
+        let finished = tokio::time::timeout(
             std::time::Duration::from_millis(100),
             ingress.pump_response_stream(
                 response_stream,
@@ -1854,7 +1856,9 @@ mod tests {
                 RequestPlanePayloadCodec::Json,
             ),
         )
-        .await;
+        .await
+        .is_ok();
+        assert_eq!(finished, !frozen, "only a frozen stream may time out");
 
         // `notify_one` stores a permit when no task is waiting, so a pending
         // notification resolves immediately here.
@@ -1872,7 +1876,8 @@ mod tests {
                 |_| stream::iter([chunk]),
                 Teardown::TransportOnly,
                 false,
-                false
+                false,
+                false,
             )
             .await,
             "a produced non-error chunk must reset the canary even when the publish fails"
@@ -1887,6 +1892,7 @@ mod tests {
             !pump_resets_canary(
                 |_| stream::iter(vec![TestResponse::from_error("boom")]),
                 Teardown::TransportOnly,
+                false,
                 false,
                 false,
             )
@@ -1911,13 +1917,21 @@ mod tests {
         for teardown in [Teardown::Stop, Teardown::Kill] {
             for receiver_alive in [false, true] {
                 assert!(
-                    !pump_resets_canary(|_| cancelled(), teardown, receiver_alive, false).await,
+                    !pump_resets_canary(|_| cancelled(), teardown, receiver_alive, false, false)
+                        .await,
                     "{teardown:?} (receiver_alive={receiver_alive}): a cancelled request must not reset the canary"
                 );
             }
         }
         assert!(
-            pump_resets_canary(|_| stream::empty(), Teardown::TransportOnly, true, false).await,
+            pump_resets_canary(
+                |_| stream::empty(),
+                Teardown::TransportOnly,
+                true,
+                false,
+                false
+            )
+            .await,
             "the clean end of a live stream must reset the canary"
         );
     }
@@ -1945,7 +1959,7 @@ mod tests {
         let frozen =
             |_: Arc<dyn AsyncEngineContext>| stream::iter([bootstrap()]).chain(stream::pending());
         assert!(
-            !pump_resets_canary(frozen, Teardown::TransportOnly, true, true).await,
+            !pump_resets_canary(frozen, Teardown::TransportOnly, true, true, true).await,
             "a bootstrap reply from a frozen scheduler must not reset the canary"
         );
         for teardown in [Teardown::Stop, Teardown::Kill] {
@@ -1965,7 +1979,8 @@ mod tests {
                     cancelled_after_bootstrap,
                     Teardown::TransportOnly,
                     true,
-                    true
+                    true,
+                    false,
                 )
                 .await,
                 "{teardown:?}: a bootstrap reply followed by a cancel must not reset the canary"
@@ -1976,13 +1991,14 @@ mod tests {
                 |_| stream::iter([bootstrap()]),
                 Teardown::TransportOnly,
                 true,
-                true
+                true,
+                false,
             )
             .await,
             "a prefill that ends cleanly must reset the canary"
         );
         assert!(
-            pump_resets_canary(frozen, Teardown::TransportOnly, true, false).await,
+            pump_resets_canary(frozen, Teardown::TransportOnly, true, false, true).await,
             "without the option a live bootstrap reply still resets the canary"
         );
     }
