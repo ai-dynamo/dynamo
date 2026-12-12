@@ -119,7 +119,12 @@ impl PrefillRouter {
         if self.conditional_disagg_policy.needs_prefill_worker_busy() {
             let busy = match self.peek_prefill_chosen_worker_busy(request).await {
                 Ok(busy) => busy,
-                Err(error) if is_cancelled(&error) => return Err(error),
+                Err(error)
+                    if is_cancelled(&error)
+                        || dynamo_error::queue_budget_error(error.as_ref()).is_some() =>
+                {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::debug!(
                         request_id,

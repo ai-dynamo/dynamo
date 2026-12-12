@@ -390,9 +390,14 @@ later capacity recheck or cache refresh does not restart it.
 `edf` class may set it to `true`; any other `queue_policy` with `true` is
 rejected at startup. With it, the class rejects a request that is still waiting
 for admission when its due time passes: the request's explicit deadline, which
-wins even when later, else router ingress plus `slo_ttft_ms`. The request gets
-the router's queue-deadline error, spends none of its class's
-scheduling credit, and is counted in
+wins even when later, else router ingress plus `slo_ttft_ms`. An expired
+explicit deadline returns the router's queue-deadline error. When the class
+queue budget expires, OpenAI and Anthropic HTTP endpoints return the overload
+status configured by `DYN_HTTP_OVERLOAD_STATUS_CODE` (default 529) without a
+`Retry-After` header. For class-budget expiry at dispatch, native `/generate`
+and `/inference/v1/generate` return HTTP 429, System One returns HTTP 504, and
+KServe gRPC completions and tensor inference return `RESOURCE_EXHAUSTED`.
+Both expiry paths spend zero class scheduling credit. The router counts both in
 `dynamo_frontend_router_admission_rejected_total` with
 `reason="due_time_passed"`. A request whose client has already disconnected
 when the router checks it is dropped uncounted. The router wakes at the earliest

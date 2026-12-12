@@ -16,6 +16,16 @@ pub(super) fn classify(
     if dynamo_error::request_was_cancelled(cause) {
         return DispatchError::cancelled();
     }
+    // Preserve System One's deadline response for class budget expiry.
+    if let Some(error) = dynamo_error::queue_budget_error(cause) {
+        return DispatchError {
+            status: super::StatusCode::GATEWAY_TIMEOUT,
+            public_message: "Request deadline exceeded",
+            detail: error.reason().as_str().to_string(),
+            retry_after: false,
+            is_capacity_exhausted: false,
+        };
+    }
     if dynamo_error::request_was_rejected(cause) {
         return DispatchError {
             status: overload_status_code(),

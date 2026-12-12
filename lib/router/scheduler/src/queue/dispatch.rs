@@ -326,6 +326,7 @@ impl<
             let context = AdmissionContext {
                 class_index,
                 due_at: queued.due_at,
+                class_budget: queued.class_budget,
                 attempt_tx: queued.attempt_tx,
                 lifecycle_transfer: queued.lifecycle_transfer,
                 eligibility_refresh: queued.eligibility_refresh,

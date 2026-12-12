@@ -79,6 +79,7 @@ fn scheduler_error_status(error: &KvSchedulerError) -> StatusCode {
         // respond to like the overloaded family, not a gateway timeout.
         KvSchedulerError::AllEligibleWorkersOverloaded
         | KvSchedulerError::PinnedWorkerOverloaded { .. }
+        | KvSchedulerError::QueueBudgetExpired
         | KvSchedulerError::QueueRejected(_)
         | KvSchedulerError::DeadlineExceeded => StatusCode::TOO_MANY_REQUESTS,
         KvSchedulerError::PinnedWorkerNotAllowed { .. }
