@@ -104,7 +104,8 @@ ordering applies within a tier.
 
 A worker-selection policy replaces the worker-ranking step of the routing pipeline: it decides which
 eligible worker receives a request. Dynamo still owns discovery, eligibility, queueing, reservations,
-accounting, and metrics. The built-in selector and its cost model above remain the default.
+accounting, and metrics. With `--router-mode kv`, Dynamo defaults to `dynamo-two-tier-cost-fn`
+unless you select another policy.
 
 The Dynamo frontend ships a set of built-in worker-selection policies, so selecting one needs
 `--router-policy-config` only — no rebuild, no custom image. They come from the policy catalog the
@@ -113,25 +114,25 @@ link no catalog and reject a configured policy type at startup.
 
 | Policy type | Behavior |
 |---|---|
-| `default` | Dynamo's built-in selector and cost model. Reserved; always available. |
+| `default` | Dynamo's built-in selector (`dynamo-two-tier-cost-fn` with its default thresholds). Reserved; always available. |
 | `round-robin` | One shared rotation over the eligible workers. |
 | `random` | A uniform random eligible worker. |
 | `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
 | `device-aware-weighted` | The least-loaded CPU worker while the CPU workers' total load stays under their weighted share, otherwise the least-loaded non-CPU worker. Select it with `--router-mode device-aware-weighted`. The KV path supplies no worker devices, so naming it under `worker_selection` fails at startup. See [Device-Aware Weighted Routing](routing-concepts.md#device-aware-weighted-routing). |
-| `dynamo-default-cost-fn` | The default cost model with configurable scoring and sampling parameters. |
-| `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
+| `dynamo-two-tier-cost-fn` | Default for `--router-mode kv`. Ranks on two tiers: active-request load first, then weighted prefix overlap (`device_blocks + host_cache_hit_weight * host_blocks`, default `0.75`). Prefers the worker holding the largest weighted overlap above `cache_threshold` unless load is badly imbalanced; ties are sampled uniformly. Plain disaggregated decode omits cache inputs and routes by active requests. Host-pinned blocks use the router-wide `host_cache_hit_weight` (`0.0` for device-only); setting `host_cache_hit_weight` in this policy's own `parameters` fails at startup. |
+| `dynamo-default-cost-fn` | The previous additive cost model with configurable scoring and sampling parameters. |
+| `kvcr` | The additive cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
-| `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then prefix overlap on device and in host-pinned (CPU offload) memory. Prefers the worker holding the largest weighted prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce its thresholds exactly. Host-pinned blocks count at the router-wide host cache weight (`--router-host-cache-hit-weight`, `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, or `host_cache_hit_weight` under the `router` section; default `0.75`). Set it to `0.0` for device-only ranking. Unlike the default policy, this policy doesn't accept `host_cache_hit_weight` in its own `parameters`; setting it there fails at startup. |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
-Name the policy type under each worker role in the same YAML file that `--router-policy-config`
-already points at:
+To keep the previous additive cost model, select `dynamo-default-cost-fn` in the YAML file passed to
+`--router-policy-config`:
 
 ```yaml
 worker_selection:
-  aggregated: dynamo-two-tier-cost-fn
-  prefill: dynamo-two-tier-cost-fn
-  decode: dynamo-two-tier-cost-fn
+  aggregated: dynamo-default-cost-fn
+  prefill: dynamo-default-cost-fn
+  decode: dynamo-default-cost-fn
 ```
 
 `aggregated`, `prefill`, `decode`, and `encode` each select a policy, so prefill and decode pools
@@ -814,8 +815,9 @@ off unless `DYN_ENABLE_FRONTEND_ADMIN_API=1` is set.
 
 ### Worker Selection
 
-The frontend admin API can update the built-in default policy's scoring parameters without
-replacing the router's queue, KV index, or active request bookings.
+The frontend admin API can update `dynamo-default-cost-fn` scoring parameters without replacing the
+router's queue, KV index, or active request bookings. The two-tier default
+(`dynamo-two-tier-cost-fn`) does not support runtime scoring updates.
 The update replaces the scorer and picker between routing decisions. Requests that already
 have a selected worker keep that worker; subsequent selections, including queued requests,
 use the new parameters.

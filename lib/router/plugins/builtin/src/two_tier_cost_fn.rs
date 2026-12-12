@@ -26,14 +26,14 @@
 //! (`DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, default 0.75), the same one the built-in selector uses.
 //! Setting it to 0.0 reproduces the ported router's device-only cache ranking.
 //!
-//! Ties between equally ranked workers resolve on candidate row order, which the host leaves
-//! unspecified. This matches the ported implementation; note that Dynamo's built-in selector
-//! instead samples uniformly among ties.
+//! Ties between equally ranked workers are sampled uniformly.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use dynamo_kv_router::plugins::worker_selection::*;
+
+use crate::default::sample_minimum;
 
 /// Policy type selected under a `worker_selection` role.
 pub const POLICY_TYPE: &str = "dynamo-two-tier-cost-fn";
@@ -112,7 +112,9 @@ thread_local! {
 }
 
 fn least_loaded(load: &[u64], rows: impl Iterator<Item = usize>) -> Option<usize> {
-    rows.min_by_key(|&row| load[row])
+    sample_minimum(rows.map(|row| (row, load[row])), u64::MAX, |ties| {
+        fastrand::usize(0..ties)
+    })
 }
 
 /// Add disjoint device and host matches with weighted host credit.
@@ -168,13 +170,19 @@ fn select_row(
 
 struct TwoTierCostFnPicker {
     parameters: PolicyParameters,
+    cache_enabled: bool,
 }
 
 impl WorkerPicker for TwoTierCostFnPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
         // Active request counts, not `LOAD` rows: the host projects `LOAD` rows' decode cost
         // from every rank's overlap with active prompts, which this policy never reads.
-        WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS
+        // Plain decode and zero-credit load-only configs omit `CACHE` so the host starts no indexer.
+        if self.cache_enabled {
+            WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS
+        } else {
+            WorkerInputs::ACTIVE_REQUESTS
+        }
     }
 
     /// Select a candidate row, reporting unavailable cache or load inputs as policy errors.
@@ -183,9 +191,12 @@ impl WorkerPicker for TwoTierCostFnPicker {
         request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
-        let cache = input
-            .cache()
-            .ok_or_else(|| WorkerSelectionPolicyError::failed("cache input unavailable"))?;
+        if input.is_empty() {
+            return Err(WorkerSelectionPolicyError::failed("no eligible worker"));
+        }
+        if request.info().pinned_worker().is_some() {
+            return Ok(0);
+        }
         ACTIVE_REQUEST_COUNTS.with_borrow_mut(|load| {
             load.clear();
             for row in 0..input.len() {
@@ -193,10 +204,39 @@ impl WorkerPicker for TwoTierCostFnPicker {
                     WorkerSelectionPolicyError::failed("active request counts unavailable")
                 })?);
             }
+            if !self.cache_enabled {
+                return least_loaded(load, 0..load.len())
+                    .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"));
+            }
+            let cache = input
+                .cache()
+                .ok_or_else(|| WorkerSelectionPolicyError::failed("cache input unavailable"))?;
             select_row(&self.parameters, cache, load, request.request_blocks())
                 .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
         })
     }
+}
+
+pub fn default_factory() -> WorkerSelectionPolicyFactory {
+    factory(Parameters::default())
+}
+
+fn factory(parameters: Parameters) -> WorkerSelectionPolicyFactory {
+    Arc::new(move |context| {
+        let config = context.selection_config();
+        let cache_enabled = (context.worker_type() != WorkerType::Decode
+            || config.conditional_disagg_enabled())
+            && config.overlap_score_credit() != 0.0;
+        WorkerSelectionPolicy::new(
+            context.worker_type().as_str(),
+            Vec::new(),
+            Box::new(TwoTierCostFnPicker {
+                parameters: parameters.resolve(config),
+                cache_enabled,
+            }),
+        )
+        .with_exclusive_affinity(true)
+    })
 }
 
 /// Build a policy factory with instance overrides taking precedence over router settings.
@@ -206,15 +246,7 @@ fn provider(
     let parameters: Parameters = parameters.deserialize()?;
     parameters.validate()?;
 
-    Ok(Arc::new(move |context| {
-        WorkerSelectionPolicy::new(
-            context.worker_type().as_str(),
-            Vec::new(),
-            Box::new(TwoTierCostFnPicker {
-                parameters: parameters.resolve(context.selection_config()),
-            }),
-        )
-    }))
+    Ok(factory(parameters))
 }
 
 pub fn register(
@@ -255,9 +287,9 @@ mod tests {
     }
 
     /// Select with `(worker_id, device_blocks, host_blocks, active_requests)` fixtures.
-    fn select_tiers(
+    fn select_tiers<const N: usize>(
         parameters: Parameters,
-        workers: [(u64, usize, usize, usize); 2],
+        workers: [(u64, usize, usize, usize); N],
         config: SelectionConfig,
     ) -> WorkerWithDpRank {
         let mut case = SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE);
@@ -275,9 +307,67 @@ mod tests {
         let policy = WorkerSelectionPolicy::new(
             "test",
             Vec::new(),
-            Box::new(TwoTierCostFnPicker { parameters }),
+            Box::new(TwoTierCostFnPicker {
+                parameters,
+                cache_enabled: true,
+            }),
         );
         case.select(&policy).unwrap()
+    }
+
+    #[test]
+    fn samples_ties_in_both_tiers_and_the_fallback() {
+        fastrand::seed(42);
+        for (device_blocks, active_requests) in [(0, 0), (8, 4)] {
+            let workers = [
+                (A, device_blocks, active_requests),
+                (B, device_blocks, active_requests),
+            ];
+            let observed: std::collections::HashSet<_> = (0..32).map(|_| select(workers)).collect();
+            assert_eq!(observed, [worker(A), worker(B)].into());
+        }
+        let chosen: std::collections::HashSet<_> = (0..32)
+            .map(|_| {
+                select_tiers(
+                    Parameters::default(),
+                    [(A, 0, 0, 0), (B, 0, 0, 0), (42, 10, 0, 40)],
+                    SelectionConfig::default(),
+                )
+            })
+            .collect();
+        assert_eq!(chosen, [worker(A), worker(B)].into());
+    }
+
+    #[test]
+    fn plain_decode_and_zero_credit_omit_cache_inputs() {
+        let partition = RoutingPartitionRef::new("model", "default");
+        let build = |config: &SelectionConfig, role: WorkerType| {
+            default_factory()(WorkerSelectionPolicyContext::new(config, role, partition))
+        };
+        let plain = build(&SelectionConfig::default(), WorkerType::Decode);
+        assert_eq!(
+            plain.required_worker_inputs(),
+            WorkerInputs::ACTIVE_REQUESTS
+        );
+        assert!(plain.uses_exclusive_affinity_target());
+
+        let zero_credit = build(
+            &SelectionConfig::default().with_overlap_score_credit(0.0),
+            WorkerType::Aggregated,
+        );
+        assert_eq!(
+            zero_credit.required_worker_inputs(),
+            WorkerInputs::ACTIVE_REQUESTS
+        );
+
+        let conditional = build(
+            &SelectionConfig::default().with_conditional_disagg_enabled(true),
+            WorkerType::Decode,
+        );
+        assert_eq!(
+            conditional.required_worker_inputs(),
+            WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS
+        );
     }
 
     #[test]
