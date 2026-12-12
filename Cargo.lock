@@ -4575,6 +4575,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dynamo-backend-common",
+ "dynamo-runtime",
  "dynamo-sidecar-common",
  "dynamo-vllm",
  "reqwest 0.12.28",
