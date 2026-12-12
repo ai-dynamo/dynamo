@@ -7,8 +7,9 @@
 //! head, whether a queued turn may go and where; lifecycle events settle the ledger. The router
 //! queue keeps the waiting turns, in per-session lanes it keys by session id, so a held session blocks only itself.
 
-mod capacity;
-mod scheduler;
+pub(crate) mod capacity;
+pub(crate) mod policy;
+pub(crate) mod scheduler;
 
 pub use capacity::{WorkerCapacityProvider, WorkerCapacitySnapshot};
 
@@ -33,7 +34,9 @@ use super::{ConfigError, ThunderAgentConfig};
 /// allocate per head.
 const CAPACITY_SNAPSHOT_TTL: Duration = Duration::from_millis(100);
 
-fn capacity_provider(context: RequestClassifierContext) -> Arc<dyn WorkerCapacityProvider> {
+pub(crate) fn capacity_provider(
+    context: RequestClassifierContext,
+) -> Arc<dyn WorkerCapacityProvider> {
     let block_size = u64::from(context.block_size());
     Arc::new(move || {
         let workers = context.workers();
