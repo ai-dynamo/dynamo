@@ -36,6 +36,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -179,6 +180,23 @@ func (r *graphReconciler) renderPodCliqueSet(
 			}
 			service.Spec.Selector[dynamo.LPXServingLabel] = consts.KubeLabelValueTrue
 			service.Spec.Selector[grovecommon.LabelPartOfKey] = pcs.Name
+			// Only rank 0 of an Agent serves; other ranks stand by and answer 404. A hybrid
+			// workload serves through its Cyborg Pods, every one of which serves.
+			if workload.Pipeline() != lpx.PipelineHybrid {
+				service.Spec.Selector[grovecommon.LabelPodCliquePodIndex] = "0"
+			}
+			for _, clique := range rendered.Cliques {
+				if clique.Name != serving {
+					continue
+				}
+				if port, ok := hostNetworkSystemPort(&clique.Spec.PodSpec); ok {
+					for i := range service.Spec.Ports {
+						if service.Spec.Ports[i].Name == consts.DynamoSystemPortName {
+							service.Spec.Ports[i].TargetPort = intstr.FromInt32(port)
+						}
+					}
+				}
+			}
 			resources = append(resources, service)
 		}
 
@@ -192,6 +210,35 @@ func (r *graphReconciler) renderPodCliqueSet(
 		return nil, nil, err
 	}
 	return pcs, resources, nil
+}
+
+// hostNetworkSystemPort returns the fixed DYN_SYSTEM_PORT of a host-network runtime container
+// that declares no system port, which a Service then cannot target by name.
+func hostNetworkSystemPort(podSpec *corev1.PodSpec) (int32, bool) {
+	if !podSpec.HostNetwork {
+		return 0, false
+	}
+	runtime := common.FindContainerByName(podSpec.InitContainers, consts.RuntimeContainerName)
+	if runtime == nil || slices.ContainsFunc(runtime.Ports, func(port corev1.ContainerPort) bool {
+		return port.Name == consts.DynamoSystemPortName
+	}) {
+		return 0, false
+	}
+	// The last entry of a repeated variable wins in the container.
+	var env *corev1.EnvVar
+	for i := range runtime.Env {
+		if runtime.Env[i].Name == "DYN_SYSTEM_PORT" {
+			env = &runtime.Env[i]
+		}
+	}
+	if env == nil || env.ValueFrom != nil {
+		return 0, false
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(env.Value))
+	if err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return int32(port), true
 }
 
 func checkPodCliqueSetSize(pcs *grovev1alpha1.PodCliqueSet) error {

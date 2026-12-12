@@ -482,6 +482,8 @@ func TestLPXRenderingIncludesDiscoveryServices(t *testing.T) {
 			nextPCS, nextResources, err := r.renderPodCliqueSet(t.Context(), child, dgd, workloads, nil)
 			require.NoError(t, err)
 
+			// Grove sets the part-of and Pod index labels on each Pod, not on its template.
+			rankZero := map[string]string{grovecommon.LabelPartOfKey: pcs.Name, grovecommon.LabelPodCliquePodIndex: "0"}
 			t.Log("Only serving roles advertise model discovery")
 			for index, clique := range pcs.Spec.Template.Cliques {
 				require.Subset(t, clique.Spec.PodSpec.Containers[0].Env, dgd.Spec.Env)
@@ -491,8 +493,11 @@ func TestLPXRenderingIncludesDiscoveryServices(t *testing.T) {
 					service := getResource[*corev1.Service](t, resources, lpxTestWorkloadByName(t, workloads, clique.Labels[consts.KubeLabelDynamoComponent]).ResourcePrefix()+"-serve")
 					require.NotEqual(t, clique.Labels[consts.KubeLabelDynamoWorkerHash], nextPCS.Spec.Template.Cliques[index].Labels[consts.KubeLabelDynamoWorkerHash])
 					for _, revision := range []*grovev1alpha1.PodCliqueTemplateSpec{clique, nextPCS.Spec.Template.Cliques[index]} {
-						require.True(t, labels.SelectorFromSet(service.Spec.Selector).Matches(labels.Merge(revision.Labels, map[string]string{grovecommon.LabelPartOfKey: pcs.Name})))
+						require.True(t, labels.SelectorFromSet(service.Spec.Selector).Matches(labels.Merge(revision.Labels, rankZero)))
 					}
+					t.Log("An Agent Service skips standby ranks; a hybrid Service selects every Cyborg Pod")
+					standby := labels.Merge(clique.Labels, map[string]string{grovecommon.LabelPartOfKey: pcs.Name, grovecommon.LabelPodCliquePodIndex: "1"})
+					require.Equal(t, tc.pipeline == lpx.PipelineHybrid, labels.SelectorFromSet(service.Spec.Selector).Matches(standby))
 				} else {
 					require.NotContains(t, clique.Labels, consts.KubeLabelDynamoDiscoveryEnabled)
 					require.NotContains(t, clique.Labels, consts.KubeLabelDynamoBaseModelHash)
@@ -507,7 +512,7 @@ func TestLPXRenderingIncludesDiscoveryServices(t *testing.T) {
 				require.Equal(t, service.Spec.Selector, getResource[*corev1.Service](t, nextResources, service.Name).Spec.Selector)
 				selected := 0
 				for _, clique := range pcs.Spec.Template.Cliques {
-					if labels.SelectorFromSet(service.Spec.Selector).Matches(labels.Merge(clique.Labels, map[string]string{grovecommon.LabelPartOfKey: pcs.Name})) {
+					if labels.SelectorFromSet(service.Spec.Selector).Matches(labels.Merge(clique.Labels, rankZero)) {
 						selected++
 					}
 				}
@@ -521,13 +526,17 @@ func TestLPXRenderingIncludesDiscoveryServices(t *testing.T) {
 				require.Equal(t, string(child.UID), service.Labels[deploymentUIDLabel])
 				require.Equal(t, consts.KubeLabelValueTrue, service.Labels[consts.KubeLabelDynamoDiscoveryEnabled])
 				require.Equal(t, consts.DiscoveryBackendKubernetes, service.Labels[consts.KubeLabelDynamoDiscoveryBackend])
-				require.Equal(t, map[string]string{
+				wantSelector := map[string]string{
 					consts.KubeLabelDynamoComponent:     groupName,
 					consts.KubeLabelDynamoComponentType: string(component.ComponentType),
 					consts.KubeLabelDynamoNamespace:     dgd.GetDynamoNamespaceForComponent(component),
 					dynamo.LPXServingLabel:              consts.KubeLabelValueTrue,
 					grovecommon.LabelPartOfKey:          pcs.Name,
-				}, service.Spec.Selector)
+				}
+				if tc.pipeline != lpx.PipelineHybrid {
+					wantSelector[grovecommon.LabelPodCliquePodIndex] = "0"
+				}
+				require.Equal(t, wantSelector, service.Spec.Selector)
 			}
 		})
 	}
