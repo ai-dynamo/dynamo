@@ -36,7 +36,7 @@ use dynamo_runtime::{
     pipeline::OccupancyReservation,
     protocols::annotated::Annotated,
 };
-use dynamo_scheduler::host::RequestLifecycle;
+use dynamo_scheduler::host::{KeyedTrackingHash, RequestLifecycle};
 use dynamo_session_affinity::host::AffinityLease;
 use dynamo_slot_tracker::host::DecodeProgressUpdate;
 
@@ -117,8 +117,23 @@ fn private_tail_blocks(tail_tokens: usize, block_size: usize) -> usize {
     }
 }
 
-/// Incrementally extends the same canonical hash chain used for prompt routing.
+pub(super) fn output_hash_options<'a>(
+    request: &'a PreprocessedRequest,
+    block_mm_infos: Option<&'a [Option<BlockExtraInfo>]>,
+    lookahead_tokens: u32,
+) -> BlockHashOptions<'a> {
+    let routing = request.routing.as_ref();
+    BlockHashOptions {
+        block_mm_infos,
+        lora_name: routing.and_then(|r| r.lora_name.as_deref()),
+        cache_namespace: routing.and_then(|r| r.cache_namespace.as_deref()),
+        lookahead_tokens: Some(lookahead_tokens),
+    }
+}
+
+/// Incrementally extends complete prompt blocks in the chosen hash domain.
 struct CanonicalOutputTracker {
+    keyed_hash: Option<KeyedTrackingHash>,
     template: OutputHashBranch,
     branches: HashMap<u32, OutputHashBranch>,
     block_size: u32,
@@ -171,6 +186,7 @@ impl CanonicalOutputTracker {
         };
         let reported_private_blocks = prompt_private_blocks(tokens.len(), complete_blocks, stride);
         Self {
+            keyed_hash: None,
             template,
             branches: HashMap::new(),
             block_size,
@@ -224,22 +240,27 @@ impl CanonicalOutputTracker {
         while branch.tail.len().saturating_sub(consumed) >= materialization_size {
             let mm_info = branch.first_mm_info.clone().map(Some);
             let mm_infos = mm_info.as_ref().map(std::slice::from_ref);
-            let local_hash = compute_block_hash_for_seq(
-                &branch.tail[consumed..consumed + window_size],
-                self.block_size,
-                BlockHashOptions {
-                    block_mm_infos: mm_infos,
-                    lora_name: self.lora_name.as_deref(),
-                    cache_namespace: self.cache_namespace.as_deref(),
-                    lookahead_tokens: Some(self.lookahead_tokens),
-                },
-            )
-            .into_iter()
-            .next()
-            .expect("a complete canonical block must produce one hash");
-            let sequence_hash = branch.parent_hash.map_or(local_hash.0, |parent| {
-                compute_next_seq_hash(parent, local_hash)
-            });
+            let window = &branch.tail[consumed..consumed + window_size];
+            let options = BlockHashOptions {
+                block_mm_infos: mm_infos,
+                lora_name: self.lora_name.as_deref(),
+                cache_namespace: self.cache_namespace.as_deref(),
+                lookahead_tokens: Some(self.lookahead_tokens),
+            };
+            let (local_hash, sequence_hash) = if let Some(keyed) = &self.keyed_hash {
+                keyed
+                    .extend(window, self.block_size, options, branch.parent_hash)
+                    .expect("a complete canonical block must produce one hash")
+            } else {
+                let local_hash = compute_block_hash_for_seq(window, self.block_size, options)
+                    .into_iter()
+                    .next()
+                    .expect("a complete canonical block must produce one hash");
+                let sequence_hash = branch.parent_hash.map_or(local_hash.0, |parent| {
+                    compute_next_seq_hash(parent, local_hash)
+                });
+                (local_hash, sequence_hash)
+            };
             blocks.push(ApproximateLruBlock {
                 local_hash,
                 sequence_hash,
@@ -647,6 +668,9 @@ pub(super) struct RequestGuard {
     observability: RequestObservability,
     output_blocks: OutputBlockTracker,
     approximate_lru: Option<ApproximateRequestLease>,
+    materialize_to_approximate_lru: bool,
+    wants_classifier_output_hashes: bool,
+    separate_classifier_hashes: Option<Box<CanonicalOutputTracker>>,
     output_hashes: Option<CanonicalOutputTracker>,
     record_itl_at_completion: bool,
     prefill_marked: bool,
@@ -694,9 +718,50 @@ impl RequestGuard {
             )),
         });
         let approximate_lru = cleanup.approximate_lru.clone();
-        let output_hashes = approximate_lru.as_ref().map(|_| {
-            CanonicalOutputTracker::new(request, block_size as u32, chooser.lookahead_tokens())
+        let materialize_to_approximate_lru = approximate_lru.is_some();
+        let classifier = cleanup.request_lifecycle.as_ref().filter(|lifecycle| {
+            lifecycle
+                .required_request_inputs()
+                .contains(dynamo_admission::RequestInputs::OUTPUT_HASHES)
         });
+        let new_tracker = || {
+            CanonicalOutputTracker::new(request, chooser.block_size(), chooser.lookahead_tokens())
+        };
+        let prompt_parent = classifier.and_then(|lifecycle| lifecycle.prompt_hash_parent());
+        let separate_classifier_hashes = classifier.and_then(|_| {
+            let keyed = chooser.tracking_hash.keyed_tracking_hash(
+                chooser.tracking_hash_scope(),
+                output_hash_options(request, None, chooser.lookahead_tokens()),
+            );
+            let (tokens, mm_infos) = request.block_mm_routing_info();
+            let logical_len = request.logical_routing_len();
+            if keyed.is_none() && logical_len == tokens.len() {
+                return None;
+            }
+            let options = output_hash_options(request, mm_infos, chooser.lookahead_tokens());
+            let mut tracker = CanonicalOutputTracker::from_parts(
+                &tokens[..logical_len],
+                mm_infos,
+                chooser.block_size(),
+                chooser.lookahead_tokens(),
+                options.lora_name.map(str::to_owned),
+                options.cache_namespace.map(str::to_owned),
+            );
+            tracker.keyed_hash = keyed;
+            tracker.set_prompt_parent(prompt_parent);
+            Some(Box::new(tracker))
+        });
+        let wants_classifier_output_hashes = classifier.is_some();
+        let wants_public_classifier_hashes =
+            wants_classifier_output_hashes && separate_classifier_hashes.is_none();
+        let output_hashes = (materialize_to_approximate_lru || wants_public_classifier_hashes)
+            .then(|| {
+                let mut tracker = new_tracker();
+                if wants_public_classifier_hashes {
+                    tracker.set_prompt_parent(prompt_parent);
+                }
+                tracker
+            });
         let mut output_blocks = OutputBlockTracker::new(
             track_output_blocks,
             isl_tokens,
@@ -714,6 +779,9 @@ impl RequestGuard {
             observability: RequestObservability::new(request.tracker.clone(), request_metrics),
             output_blocks,
             approximate_lru,
+            materialize_to_approximate_lru,
+            wants_classifier_output_hashes,
+            separate_classifier_hashes,
             output_hashes,
             record_itl_at_completion: false,
             prefill_marked: false,
@@ -748,6 +816,9 @@ impl RequestGuard {
             // when the request completes rather than observing every streamed token.
             output_blocks: OutputBlockTracker::new(false, request.token_ids.len(), 1, None),
             approximate_lru: None,
+            materialize_to_approximate_lru: false,
+            wants_classifier_output_hashes: false,
+            separate_classifier_hashes: None,
             output_hashes: None,
             record_itl_at_completion: true,
             prefill_marked: false,
@@ -813,6 +884,9 @@ impl RequestGuard {
         hashes: RoutingDecisionHashes,
     ) -> Result<(), dynamo_kv_indexer::host::KvRouterError> {
         let parent_hash = hashes.sequence_hashes.last().copied();
+        if let Some(output_hashes) = self.output_hashes.as_mut() {
+            output_hashes.set_prompt_parent(parent_hash);
+        }
         let private_blocks = self
             .output_hashes
             .as_ref()
@@ -822,11 +896,11 @@ impl RequestGuard {
         };
         let mode = lease.acquire(hashes, private_blocks).await?;
         if mode != ApproximateAcquireMode::Lru {
-            self.output_hashes = None;
-            return Ok(());
-        }
-        if let Some(output_hashes) = self.output_hashes.as_mut() {
-            output_hashes.set_prompt_parent(parent_hash);
+            self.materialize_to_approximate_lru = false;
+            if !self.wants_classifier_output_hashes || self.separate_classifier_hashes.is_some() {
+                self.output_hashes = None;
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -907,17 +981,49 @@ impl RequestGuard {
     }
 
     fn materialize_output_hashes(&mut self, item: &Annotated<LLMEngineOutput>) {
-        if self
-            .cleanup
-            .lifecycle()
-            .is_some_and(RequestAttemptLease::is_active)
-            && let (Some(data), Some(output_hashes), Some(lease)) = (
-                item.data.as_ref(),
-                self.output_hashes.as_mut(),
-                self.approximate_lru.as_ref(),
-            )
-            && let Some(materialized) =
-                output_hashes.observe(data.index.unwrap_or(0), &data.token_ids)
+        let should_materialize_lru = self.materialize_to_approximate_lru
+            && self
+                .cleanup
+                .lifecycle()
+                .is_some_and(RequestAttemptLease::is_active);
+        if !self.wants_classifier_output_hashes && !should_materialize_lru {
+            return;
+        }
+        let Some(data) = item.data.as_ref() else {
+            return;
+        };
+        let branch_index = data.index.unwrap_or(0);
+        if branch_index == 0
+            && let Some(tracker) = self.separate_classifier_hashes.as_mut()
+            && let Some(materialized) = tracker.observe(branch_index, &data.token_ids)
+            && let Some(lifecycle) = self.cleanup.request_lifecycle_mut()
+        {
+            lifecycle.observe_output_sequence_hashes(
+                materialized.blocks.iter().map(|block| block.sequence_hash),
+            );
+        }
+        if !should_materialize_lru
+            && (self.separate_classifier_hashes.is_some() || branch_index != 0)
+        {
+            return;
+        }
+        let Some(output_hashes) = self.output_hashes.as_mut() else {
+            return;
+        };
+        let Some(materialized) = output_hashes.observe(branch_index, &data.token_ids) else {
+            return;
+        };
+        if self.wants_classifier_output_hashes
+            && self.separate_classifier_hashes.is_none()
+            && branch_index == 0
+            && let Some(lifecycle) = self.cleanup.request_lifecycle_mut()
+        {
+            lifecycle.observe_output_sequence_hashes(
+                materialized.blocks.iter().map(|block| block.sequence_hash),
+            );
+        }
+        if should_materialize_lru
+            && let Some(lease) = self.approximate_lru.as_ref()
             && let Err(error) = lease.materialize(
                 materialized.parent_hash,
                 materialized.blocks,
@@ -1197,6 +1303,59 @@ mod output_hash_tests {
                 .chain(second.blocks)
                 .collect::<Vec<_>>(),
             expected
+        );
+    }
+
+    #[test]
+    fn keyed_reply_blocks_match_the_next_turn_prompt() {
+        use dynamo_router_protocol::identity::RoutingPartitionRef;
+        use dynamo_scheduler::host::{
+            TrackingHashAlgorithm, TrackingHashConfig, TrackingHashContext, TrackingHashScope,
+        };
+        let context = TrackingHashContext::new(TrackingHashConfig {
+            algorithm: TrackingHashAlgorithm::KeyedXxh3V1,
+            key_id: Some("test".into()),
+            provider_key: Some([19; 32].into()),
+        });
+        let scope = TrackingHashScope {
+            partition: RoutingPartitionRef::new("model", "group"),
+            block_size: 4,
+        };
+        let options = BlockHashOptions {
+            lora_name: Some("adapter"),
+            cache_namespace: Some("tenant"),
+            ..Default::default()
+        };
+        let prompt = [1, 2, 3, 4, 5, 6];
+        let mut tracker = CanonicalOutputTracker::from_parts(
+            &prompt,
+            None,
+            4,
+            0,
+            Some("adapter".into()),
+            Some("tenant".into()),
+        );
+        let mut hashes = context.compute_sequence_hashes(scope, &prompt, options, None);
+        tracker.set_prompt_parent(hashes.last().copied());
+        tracker.keyed_hash = context.keyed_tracking_hash(scope, options);
+        for chunk in [&[7, 8, 9][..], &[10, 11, 12, 13]] {
+            hashes.extend(
+                tracker
+                    .observe(0, chunk)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .map(|block| block.sequence_hash),
+            );
+        }
+        let next_prompt = (1..=13).collect::<Vec<_>>();
+        assert_eq!(
+            hashes,
+            context.compute_sequence_hashes_for_tracking(scope, &next_prompt, options, true, None)
+        );
+        assert_ne!(
+            hashes,
+            compute_seq_hash_for_block(&compute_block_hash_for_seq(&next_prompt, 4, options))
         );
     }
 
@@ -1507,5 +1666,44 @@ mod decode_progress_tests {
         assert_eq!(decode_progress_output_limit(&request, phase), Some(128));
         request.sampling_options.best_of = Some(2);
         assert_eq!(decode_progress_output_limit(&request, phase), None);
+    }
+
+    #[test]
+    fn canonical_output_tracker_extends_prompt_sequence_hashes() {
+        let block_size = 4u32;
+        let prompt: Vec<u32> = vec![10, 11, 12, 13, 14, 15];
+        let output: Vec<u32> = vec![16, 17, 18, 19, 20, 21, 22];
+
+        let mut prompt_hashes =
+            dynamo_kv_hashing::routing::TokensWithHashes::new(prompt.clone(), block_size);
+        let prompt_seq = prompt_hashes.get_or_compute_seq_hashes().to_vec();
+        assert_eq!(prompt_seq.len(), 1);
+
+        let mut combined = prompt.clone();
+        combined.extend_from_slice(&output);
+        let mut full_hashes =
+            dynamo_kv_hashing::routing::TokensWithHashes::new(combined, block_size);
+        let full_seq = full_hashes.get_or_compute_seq_hashes().to_vec();
+        assert_eq!(full_seq.len(), 3);
+        assert_eq!(full_seq[0], prompt_seq[0]);
+
+        let request = PreprocessedRequest::builder()
+            .model("test".to_string())
+            .token_ids(prompt)
+            .stop_conditions(Default::default())
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .build()
+            .unwrap();
+        let mut tracker = CanonicalOutputTracker::new(&request, block_size, 0);
+        tracker.set_prompt_parent(prompt_seq.last().copied());
+
+        let mut emitted = Vec::new();
+        for &tok in &output {
+            if let Some(materialized) = tracker.observe(0, &[tok]) {
+                emitted.extend(materialized.blocks.iter().map(|b| b.sequence_hash));
+            }
+        }
+        assert_eq!(emitted, vec![full_seq[1], full_seq[2]]);
     }
 }

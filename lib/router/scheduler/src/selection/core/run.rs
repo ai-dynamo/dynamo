@@ -268,6 +268,23 @@ impl SelectionCore {
         allow_cache_credit: bool,
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> SelectionRun {
+        self.run_selection_with_normalized_prompt(
+            operation,
+            allow_cache_credit,
+            eligibility_refresh,
+            None,
+        )
+        .await
+    }
+
+    /// Use the normalization already performed for this operation's classifier, if present.
+    pub async fn run_selection_with_normalized_prompt(
+        &self,
+        operation: SelectionOperation<'_>,
+        allow_cache_credit: bool,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+        normalized: Option<Box<crate::selection::input::NormalizedPrompt>>,
+    ) -> SelectionRun {
         let mut lookup = None;
         let result = match self.ensure_running() {
             Err(error) => Err(error),
@@ -276,7 +293,7 @@ impl SelectionCore {
                 _ = self.cancel_token.cancelled() => {
                     Err(SelectionError::Scheduler(KvSchedulerError::SubscriberShutdown))
                 }
-                result = self.run_selection_inner(operation, &mut lookup, allow_cache_credit, eligibility_refresh) => result,
+                result = self.run_selection_inner(operation, &mut lookup, allow_cache_credit, eligibility_refresh, normalized) => result,
             },
         };
         SelectionRun { result, lookup }
@@ -288,6 +305,7 @@ impl SelectionCore {
         lookup: &mut Option<LookupTimings>,
         allow_cache_credit: bool,
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+        normalized: Option<Box<crate::selection::input::NormalizedPrompt>>,
     ) -> Result<SelectionOutcome, SelectionError> {
         let SelectionOperation {
             key,
@@ -378,6 +396,7 @@ impl SelectionCore {
             .prepare_selection_inputs(
                 &entry,
                 &prompt,
+                normalized,
                 track_active_blocks
                     .then(|| self.config.assume_kv_reuse(router_config_override.as_ref())),
                 allow_cache_credit,
@@ -766,21 +785,25 @@ impl SelectionCore {
         &self,
         entry: &SelectionEntry,
         prompt: &PromptView<'_>,
+        normalized: Option<Box<crate::selection::input::NormalizedPrompt>>,
         tracking_assume_kv_reuse: Option<bool>,
         allow_cache_credit: bool,
         query_shared_cache: bool,
         retain_kv_transfer_chain: bool,
         lookup: &mut Option<LookupTimings>,
     ) -> Result<PreparedSelectionInputs, SelectionError> {
-        let normalized = prompt.normalize_for_selection(
-            entry.block_size,
-            entry.lookahead_tokens,
-            tracking_assume_kv_reuse.map(|assume_kv_reuse| TrackingHashInput {
-                context: &self.tracking_hash,
-                scope: tracking_scope(entry),
-                assume_kv_reuse,
-            }),
-        )?;
+        let normalized = match normalized {
+            Some(normalized) => *normalized,
+            None => prompt.normalize_for_selection(
+                entry.block_size,
+                entry.lookahead_tokens,
+                tracking_assume_kv_reuse.map(|assume_kv_reuse| TrackingHashInput {
+                    context: &self.tracking_hash,
+                    scope: tracking_scope(entry),
+                    assume_kv_reuse,
+                }),
+            )?,
+        };
         let indexer_lookup = async {
             let started = Instant::now();
             let tiered = if !allow_cache_credit || normalized.block_hashes.is_empty() {

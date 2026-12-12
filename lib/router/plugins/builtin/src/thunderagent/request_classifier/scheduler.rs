@@ -241,8 +241,24 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> DispatchDecision {
+        self.check_with_policy(request_id, capacities, now, false, false, true)
+    }
+
+    /// Policy-parameterized check shared with Duru: optionally overrides the new-program
+    /// ceiling (so initial admissions share resume headroom when established programs wait),
+    /// optionally permits an alpha admission exception when normal capacity fails, and
+    /// controls whether `resume_timeout_seconds` forces admission.
+    pub(crate) fn check_with_policy(
+        &mut self,
+        request_id: &str,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        use_resume_ceiling_for_new: bool,
+        allow_alpha_exception: bool,
+        allow_timeout_force: bool,
+    ) -> DispatchDecision {
         self.expire_retained_programs(now);
-        let go = |target| DispatchDecision::Go { target };
+        let go = DispatchDecision::go;
         let Some(request) = self.requests.get(request_id) else {
             // Not classified here (no session, or registered before the limit): untracked.
             return go(None);
@@ -262,14 +278,19 @@ impl State {
                 .filter(|worker| capacities.is_live(*worker)));
         }
         let forced_at = request.registered_at + self.config.resume_timeout();
-        let forced = now >= forced_at;
+        let forced_by_timeout = allow_timeout_force && now >= forced_at;
+        let forced = forced_by_timeout || allow_alpha_exception;
         let input_tokens = request.input_tokens;
         let request_pin = request.pinned_worker;
         // A hold wakes at the next retention expiry: room can come from one with no turn
         // starting or ending.
         let next_expiry = self.next_retention_expiry;
         let hold = || DispatchDecision::Hold {
-            until: Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at))),
+            until: if allow_timeout_force {
+                Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at)))
+            } else {
+                next_expiry
+            },
         };
 
         if let Some(program) = program
@@ -311,14 +332,16 @@ impl State {
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
         };
-        let ceiling = if resume {
+        let use_resume_ceiling = resume || use_resume_ceiling_for_new;
+        let ceiling = if use_resume_ceiling {
             (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
         } else {
             1.0
         };
         let pinned_worker = request_pin;
         // Most held heads are refused here, from one cached number, without a rank walk.
-        let may_fit = pinned_worker.is_some() || required <= self.largest_room(capacities, resume);
+        let may_fit = pinned_worker.is_some()
+            || required <= self.largest_room(capacities, use_resume_ceiling);
         if may_fit
             && let Some(worker) = self.fit_worker(
                 required,
@@ -331,12 +354,57 @@ impl State {
             return go(Some(worker));
         }
         if forced {
-            // Waited long enough: dispatch onto the pin, else the rank with the most room once
-            // acting programs' tokens have decayed.
+            // Waited long enough or authorized by alpha exception: dispatch onto the pin,
+            // else the rank with the most room once acting programs' tokens have decayed.
             let target = pinned_worker.or_else(|| self.most_decayed_room(capacities, now));
             return go(target);
         }
         hold()
+    }
+
+    pub(crate) fn next_retention_expiry(&self) -> Option<Instant> {
+        self.next_retention_expiry
+    }
+
+    pub(crate) fn has_queued_requests(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    /// True when `request_id` does not compete in the new/paused admission queue (untracked,
+    /// already dispatched, final turn, or continuing turn of an already-active program).
+    pub(crate) fn is_immediate_admission(&self, request_id: &str) -> bool {
+        let Some(request) = self.requests.get(request_id) else {
+            return true;
+        };
+        if request.phase == RequestPhase::Dispatched {
+            return true;
+        }
+        if self.in_flight.contains_key(&request.session_id) {
+            return false;
+        }
+        if request.session_final {
+            return true;
+        }
+        self.programs
+            .get(&request.session_id)
+            .is_some_and(|program| program.lifecycle == ProgramLifecycle::Active)
+    }
+
+    /// All waiting candidates. Only the host can determine which one heads a keyed lane.
+    pub(crate) fn queued_admissions(&self) -> impl Iterator<Item = (&str, &str, Instant, bool)> {
+        self.requests.iter().filter_map(|(id, req)| {
+            let program = self.programs.get(&req.session_id);
+            (req.phase == RequestPhase::Queued
+                && !req.session_final
+                && !self.in_flight.contains_key(&req.session_id)
+                && program.is_none_or(|p| p.lifecycle != ProgramLifecycle::Active))
+            .then_some((
+                id.as_str(),
+                req.session_id.as_str(),
+                req.registered_at,
+                program.is_none(),
+            ))
+        })
     }
 
     /// The host took `request_id` out of the queue for `target`. Commits the admission the last
@@ -349,6 +417,17 @@ impl State {
         target: Option<WorkerWithDpRank>,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
+    ) -> bool {
+        self.dispatched_with_options(request_id, target, capacities, now, true)
+    }
+
+    pub(crate) fn dispatched_with_options(
+        &mut self,
+        request_id: &str,
+        target: Option<WorkerWithDpRank>,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
     ) -> bool {
         let Some(request) = self.requests.get(request_id) else {
             return false;
@@ -399,7 +478,7 @@ impl State {
             request.prior_program = prior;
             request.began_program = true;
         }
-        self.reconcile(capacities, now) || freed
+        self.reconcile_with_options(capacities, now, allow_greedy_resume) || freed
     }
 
     pub(crate) fn on_event(
@@ -407,6 +486,25 @@ impl State {
         event: ClassifyEvent,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
+    ) -> bool {
+        self.on_event_with_options(event, capacities, now, true)
+    }
+
+    pub(crate) fn on_event_without_greedy_resume(
+        &mut self,
+        event: ClassifyEvent,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+    ) -> bool {
+        self.on_event_with_options(event, capacities, now, false)
+    }
+
+    fn on_event_with_options(
+        &mut self,
+        event: ClassifyEvent,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
     ) -> bool {
         let changed = match event {
             ClassifyEvent::Sent { request_id, worker }
@@ -417,7 +515,13 @@ impl State {
             {
                 // The host dispatched without asking the gate (a class that never queues):
                 // commit as if it had, with the worker it chose.
-                return self.dispatched(&request_id, Some(worker), capacities, now);
+                return self.dispatched_with_options(
+                    &request_id,
+                    Some(worker),
+                    capacities,
+                    now,
+                    allow_greedy_resume,
+                );
             }
             ClassifyEvent::Sent { request_id, worker } => self.sent(&request_id, worker),
             ClassifyEvent::Completed {
@@ -433,7 +537,7 @@ impl State {
         if !changed {
             return false;
         }
-        self.reconcile(capacities, now);
+        self.reconcile_with_options(capacities, now, allow_greedy_resume);
         true
     }
 
@@ -453,12 +557,21 @@ impl State {
     /// paused programs that fit, and pauses idle programs on ranks over the threshold. Returns
     /// whether any program changed. Per-rank charges are maintained by every program change,
     /// so this visits only the paused programs and the programs of ranks over their threshold.
-    fn reconcile(&mut self, capacities: &WorkerCapacitySnapshot, now: Instant) -> bool {
+    fn reconcile_with_options(
+        &mut self,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
+    ) -> bool {
         debug_assert_eq!(self.normal_usage, self.recomputed_normal_usage());
         let expired = self.expire_retained_programs(now);
         let cleared = self.clear_removed_workers(capacities);
         let mut usage = self.normal_usage.clone();
-        let resumed = self.greedy_resume(capacities, &mut usage);
+        let resumed = if allow_greedy_resume {
+            self.greedy_resume(capacities, &mut usage)
+        } else {
+            false
+        };
         let paused = self.pause_until_safe(capacities, &mut usage);
         expired || cleared || resumed || paused
     }
@@ -1075,7 +1188,7 @@ impl State {
         Some(acting_since + config.session_retention())
     }
 
-    fn expire_retained_programs(&mut self, now: Instant) -> bool {
+    pub(crate) fn expire_retained_programs(&mut self, now: Instant) -> bool {
         if self
             .next_retention_expiry
             .is_none_or(|deadline| now < deadline)
@@ -1293,10 +1406,6 @@ mod tests {
         updater
     }
 
-    fn go(target: Option<WorkerWithDpRank>) -> DispatchDecision {
-        DispatchDecision::Go { target }
-    }
-
     fn complete(
         state: &mut State,
         request_id: &str,
@@ -1330,9 +1439,15 @@ mod tests {
         let caps = capacities(&[(1, 1_000), (2, 1_000)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Asking again changes nothing.
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.programs.is_empty());
 
         // Taking room for a new program frees nothing a held head could use.
@@ -1354,7 +1469,28 @@ mod tests {
 
         // The next new session lands on the other rank.
         register(&mut state, "b1", "b", 200, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(2))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(2)))
+        );
+    }
+
+    #[test]
+    fn new_request_uses_cached_resume_room_when_a_paused_program_waits() {
+        let mut state = state(config());
+        let now = Instant::now();
+        let cards = capacities(&[(1, 1000), (2, 900)]);
+        // With the 100-token buffer, this needs 900 tokens. Only the ordinary ceiling fits.
+        register(&mut state, "r", "s", 800, now);
+        assert!(matches!(
+            state.check_with_policy("r", &cards, now, true, false, true),
+            DispatchDecision::Hold { .. }
+        ));
+        assert!(state.room_cache.is_some());
+        assert!(matches!(
+            state.check("r", &cards, now),
+            DispatchDecision::Go { .. }
+        ));
     }
 
     #[test]
@@ -1363,7 +1499,10 @@ mod tests {
         let caps = capacities(&[(1, 400)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), &caps, now);
 
         // A second turn of the same session waits for the first with no timer: its terminal
@@ -1383,7 +1522,10 @@ mod tests {
         );
 
         complete(&mut state, "a1", worker(1), 220, &caps, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Still no room for b: a holds 320 of 400.
         assert!(matches!(
             state.check("b1", &caps, now),
@@ -1392,7 +1534,10 @@ mod tests {
 
         // Past the timeout b goes anyway, onto the rank with the most decayed room.
         let later = now + Duration::from_secs(60);
-        assert_eq!(state.check("b1", &caps, later), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, later),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1422,7 +1567,10 @@ mod tests {
 
         // With no event in between, the check itself settles the expired program, once, and
         // sizes room without it.
-        assert_eq!(state.check("b1", &caps, expiry), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, expiry),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(!state.programs.contains_key("a"));
         assert!(state.normal_usage.is_empty());
         state.dispatched("b1", Some(worker(1)), &caps, expiry);
@@ -1453,7 +1601,7 @@ mod tests {
         ));
         assert_eq!(
             state.check("a2", &caps, short_deadline),
-            go(Some(worker(1)))
+            DispatchDecision::go(Some(worker(1)))
         );
         assert_eq!(current_token_total(&state.programs["a"]), 220);
         assert_eq!(state.normal_usage[&worker(1)], 320);
@@ -1508,7 +1656,10 @@ mod tests {
             }
         );
         a.record_single_choice_stop();
-        assert_eq!(state.check("c1", &caps, b_deadline), go(Some(worker(1))));
+        assert_eq!(
+            state.check("c1", &caps, b_deadline),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.programs.contains_key("a"));
         assert!(!state.programs.contains_key("b"));
     }
@@ -1573,7 +1724,10 @@ mod tests {
         state.dispatched("a1", Some(worker(1)), &caps, now);
         complete(&mut state, "a1", worker(1), 400, &caps, now);
         register(&mut state, "b1", "b", 300, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), &caps, now);
         // b's context grows past the threshold: 500 + 100 + 400 + 100 = 1,100 > 900.
         complete(&mut state, "b1", worker(1), 500, &caps, now);
@@ -1591,7 +1745,10 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
         assert!(!state.programs.contains_key("b"));
@@ -1600,7 +1757,10 @@ mod tests {
 
         // a's next turn goes where it was resumed.
         register(&mut state, "a2", "a", 420, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1628,7 +1788,10 @@ mod tests {
         assert_eq!(state.programs["a"].step_count, 1);
 
         register(&mut state, "a3", "a", 300, now);
-        assert_eq!(state.check("a3", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a3", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a3", Some(worker(1)), &caps, now);
         assert_eq!(state.programs["a"].step_count, 2);
         state.on_event(
@@ -1679,7 +1842,7 @@ mod tests {
         // Past the timeout the pin is honored regardless.
         assert_eq!(
             state.check("a2", &caps, now + Duration::from_secs(60)),
-            go(Some(worker(1)))
+            DispatchDecision::go(Some(worker(1)))
         );
     }
 
@@ -1689,7 +1852,7 @@ mod tests {
         let caps = WorkerCapacitySnapshot::default();
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(None));
+        assert_eq!(state.check("a1", &caps, now), DispatchDecision::go(None));
         state.dispatched("a1", None, &caps, now);
         assert_eq!(state.programs["a"].assigned_worker, None);
         assert!(state.normal_usage.is_empty());
@@ -1711,7 +1874,10 @@ mod tests {
 
         // b is in flight and cannot be evicted; a is idle and goes.
         register(&mut state, "c1", "c", 100, now);
-        assert_eq!(state.check("c1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("c1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("c1", Some(worker(1)), &caps, now);
         assert!(!state.programs.contains_key("a"));
         assert!(state.programs.contains_key("c"));
@@ -1741,14 +1907,20 @@ mod tests {
         let now = Instant::now();
 
         let a_progress = register_with_updater(&mut state, "a1", "a", 598, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), &caps, now);
         a_progress.update_context_tokens(600);
         complete(&mut state, "a1", worker(1), 600, &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 600);
 
         let b_progress = register_with_updater(&mut state, "b1", "b", 100, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 700);
         b_progress.update_context_tokens(900);
@@ -1772,12 +1944,18 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
 
         assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
