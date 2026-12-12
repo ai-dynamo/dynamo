@@ -66,7 +66,7 @@ adapter so callers (mode subclasses) have a single entry point.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Optional, Sequence
@@ -104,8 +104,10 @@ from dynamo.planner.core.types import (
     WorkerCounts,
 )
 from dynamo.planner.plugins.builtins import (
+    BuiltinAgentPropose,
     BuiltinLoadPredict,
     BuiltinLoadPropose,
+    BuiltinMpcPropose,
     BuiltinThroughputPropose,
 )
 from dynamo.planner.plugins.builtins.observe import (
@@ -144,6 +146,8 @@ from dynamo.planner.reconfiguration import (
 )
 
 log = logging.getLogger(__name__)
+
+_POLICY_BUILTINS = {"mpc_scaling": "mpc_propose", "agent_scaling": "agent_propose"}
 
 
 @dataclass(frozen=True)
@@ -530,6 +534,9 @@ class OrchestratorEngineAdapter:
         (``core/live_signals.py``) for the ``burst_scaling`` options; None
         detaches them."""
         self._scaling_state.live_signals = signals
+        policy = self._policy_builtin()
+        if policy is not None:
+            policy.attach_frontend_series(signals)
 
     def _builtin_registrations(self) -> dict[str, dict[str, Any]]:
         """``register_internal`` arguments (without the instance) of every
@@ -569,6 +576,23 @@ class OrchestratorEngineAdapter:
                 "requires_produced_fields": [],
                 "observation_window_seconds": observation_window,
             }
+        # A whole-fleet policy runs alone: the config has the two loops
+        # above off with it.
+        policy = cfg.fleet_policy()
+        if policy is not None:
+            interval = float(getattr(cfg, policy).adjustment_interval_seconds)
+            registrations[_POLICY_BUILTINS[policy]] = {
+                "plugin_type": "propose",
+                "priority": 30,
+                "execution_interval_seconds": interval,
+                "needs": [
+                    "observations.traffic",
+                    "observations.fpm",
+                    "observations.workers",
+                ],
+                "requires_produced_fields": [],
+                "observation_window_seconds": interval,
+            }
         return registrations
 
     def _new_builtin(self, name: str) -> Any:
@@ -576,7 +600,29 @@ class OrchestratorEngineAdapter:
             return BuiltinLoadPredict(self._config, self._capabilities)
         if name == "throughput_propose":
             return BuiltinThroughputPropose(self._config, self._scaling_state)
+        if name == "mpc_propose":
+            return BuiltinMpcPropose(self._config, self._capabilities, self._clock)
+        if name == "agent_propose":
+            return BuiltinAgentPropose(self._config, self._capabilities, self._clock)
         return BuiltinLoadPropose(self._config, self._scaling_state)
+
+    def _policy_builtin(self) -> Any:
+        """The whole-fleet policy builtin that is registered, if one is."""
+        for name in _POLICY_BUILTINS.values():
+            if name in self._builtins:
+                return self._builtins[name]
+        return None
+
+    def completion_feedback_request(
+        self,
+    ) -> Optional[tuple[Callable[[Mapping[str, Any]], None], float]]:
+        """What a whole-fleet policy needs of the host's telemetry: (callback
+        for a sample that carries ``completion_feedback``, sampling interval
+        in seconds), or None without such a policy."""
+        policy = self._policy_builtin()
+        if policy is None or not policy.reads_telemetry:
+            return None
+        return policy.on_completion_feedback, policy.completion_feedback_interval_s
 
     def _register_builtin_plugins(self) -> None:
         """Register the in-process builtins that implement local planning."""
@@ -676,10 +722,10 @@ class OrchestratorEngineAdapter:
         self._capabilities = capabilities
         self._scaling_state.update_capabilities(capabilities)
         self._orchestrator.update_capabilities(capabilities)
-        predict = self._builtins.get("load_predict")
-        update_predict_caps = getattr(predict, "update_capabilities", None)
-        if callable(update_predict_caps):
-            update_predict_caps(capabilities)
+        for name in ("load_predict", *_POLICY_BUILTINS.values()):
+            update_caps = getattr(self._builtins.get(name), "update_capabilities", None)
+            if callable(update_caps):
+                update_caps(capabilities)
 
     async def bootstrap_plugins(
         self, *, historical_traffic: Optional[Sequence[TrafficObservation]] = None
@@ -1144,7 +1190,15 @@ class OrchestratorEngineAdapter:
                 )
         if self._retune_executor is not None:
             self._retune_executor.shutdown(wait=False, cancel_futures=True)
-        await self._orchestrator.shutdown()
+        policy = self._policy_builtin()
+        try:
+            if policy is not None:
+                # Closes what the policy holds, such as its endpoint client.
+                await policy.shutdown()
+        finally:
+            # The plugins are shut down also when the policy's cleanup
+            # failed; its error is raised after that.
+            await self._orchestrator.shutdown()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1178,10 +1232,16 @@ class OrchestratorEngineAdapter:
         # no load-loop diagnostics and no FPM pull (``internal_fpm_due``
         # below). Gate on any scaling, not ``enable_load_scaling``, because
         # throughput-only SLA planners still need the load loop for FPM.
-        load_loop_due = self._config.scaling_enabled() and self._interval_due(
-            self._last_load_loop_monotonic,
-            float(self._config.load_adjustment_interval_seconds),
-            at_monotonic,
+        # A whole-fleet policy runs no load loop either: its builtin asks for
+        # the FPM it reads.
+        load_loop_due = (
+            self._config.scaling_enabled()
+            and self._config.fleet_policy() is None
+            and self._interval_due(
+                self._last_load_loop_monotonic,
+                float(self._config.load_adjustment_interval_seconds),
+                at_monotonic,
+            )
         )
         throughput_loop_due = (
             self._config.enable_throughput_scaling
@@ -1246,6 +1306,11 @@ class OrchestratorEngineAdapter:
             traffic_duration_s = 0.0
 
         fpm_consumers_due = due_consumers("observations.fpm")
+        policy = self._policy_builtin()
+        policy_due = policy is not None and any(
+            p.plugin_id == policy.plugin_id
+            for p in due_consumers("observations.workers")
+        )
         internal_fpm_due = self._config.optimization_target == "sla" and load_loop_due
 
         # ``run_load_scaling`` / ``run_throughput_scaling`` flags are
@@ -1258,6 +1323,7 @@ class OrchestratorEngineAdapter:
             at_monotonic_s=at_monotonic,
             run_load_scaling=load_loop_due,
             run_throughput_scaling=throughput_loop_due,
+            run_fleet_policy=policy_due,
             need_batch_scheduling=batch_loop_due,
             need_worker_states=True,
             need_worker_fpm=bool(fpm_consumers_due) or internal_fpm_due,

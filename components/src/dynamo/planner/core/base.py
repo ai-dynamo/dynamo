@@ -222,6 +222,14 @@ class NativePlannerBase:
                 "planner.retune is replay-only with executor 'local'; "
                 "use executor: dgdr"
             )
+        policy = config.fleet_policy()
+        if policy is not None and getattr(config, policy).feedback == "telemetry":
+            # Only replay delivers that feedback: a live policy would wait
+            # for it and never propose a fleet.
+            raise ValueError(
+                f"{policy}.feedback 'telemetry' is replay-only; a live planner "
+                "reads feedback: frontend"
+            )
         self.runtime = runtime
         self.config = config
         self.environment = environment
@@ -782,6 +790,11 @@ class NativePlannerBase:
                     min_gpu_budget,
                     max_gpu_budget,
                 )
+                # As at startup: a whole-fleet policy plans at most its
+                # max_replicas workers of a pool.
+                errors += self.config.fleet_policy_endpoint_errors(
+                    prefill_min_endpoint, decode_min_endpoint
+                )
                 if errors:
                     raise _MinimumEndpointValidationError("; ".join(errors))
 
@@ -909,7 +922,7 @@ class NativePlannerBase:
         refresh = getattr(self.environment, "refresh_live_signals", None)
         if attach is None or refresh is None:
             return
-        if not self.config.burst_scaling.enabled:
+        if not self.config.reads_frontend_series():
             attach(None)
             return
         try:
@@ -1386,6 +1399,7 @@ class NativePlannerBase:
         return (
             tick.run_load_scaling
             or tick.run_throughput_scaling
+            or tick.run_fleet_policy
             or effects.scale_to is not None
             or bool(effects.batch_drain_limits)
             or bool(diag.audit_events)

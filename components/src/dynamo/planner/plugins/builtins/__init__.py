@@ -9,10 +9,16 @@ from dynamo.planner.plugins.builtins.local_planner import (
     BuiltinThroughputPropose,
 )
 from dynamo.planner.plugins.builtins.observe import EnvironmentObservePlugin
+from dynamo.planner.plugins.builtins.policy_engines import (
+    BuiltinAgentPropose,
+    BuiltinMpcPropose,
+)
 
 __all__ = [
+    "BuiltinAgentPropose",
     "BuiltinLoadPredict",
     "BuiltinLoadPropose",
+    "BuiltinMpcPropose",
     "BuiltinThroughputPropose",
     "EnvironmentObservePlugin",
 ]

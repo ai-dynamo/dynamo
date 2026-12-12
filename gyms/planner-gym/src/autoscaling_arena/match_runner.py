@@ -1644,7 +1644,7 @@ def _build_sim_factory(
 
         return factory
     if autoscaler.type == "mpc":
-        from autoscaling_arena.adapters import mpc as mpc_module
+        from autoscaling_arena.adapters import planner_mpc as mpc_module
 
         capacity_spec = dict(parameters.pop("forward_model"))
         capacity_type = capacity_spec.pop("type")

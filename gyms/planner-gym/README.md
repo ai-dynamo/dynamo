@@ -672,6 +672,11 @@ KnowLine-31B, served locally. Code builds the measured observations and the
 feasible joint prefill/decode fleets, the model chooses among them, and every
 answer is validated before it is applied.
 
+Both are also options of Dynamo's Planner, `mpc_scaling` and `agent_scaling`
+([MPC and Agent Scaling](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md#mpc-and-agent-scaling-experimental)).
+The MPC controller and the agent's decision policy are the Planner's own code
+(`dynamo.planner.core.mpc_scaling` and `dynamo.planner.core.agent_scaling`), which the Gym runs.
+
 Both read measured SLO outcomes from replay telemetry (`completion_feedback`),
 which the AISimulate release pinned by Dynamo emits. Each guide states the
 requirement. The [Autoscaling Gym](#current-standings) compares both with the

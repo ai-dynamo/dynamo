@@ -16,19 +16,11 @@ import json
 import math
 import time
 from collections import deque
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import httpx
 from autoscaling_arena.adapters._regression_bootstrap import _NoopRegressionBootstrap
-from autoscaling_arena.adapters.aggregation import (
-    aggregate_kv_util,
-    aggregate_queue_depth,
-    aggregate_queued_prefill_tokens,
-    current_replica_target,
-)
-from autoscaling_arena.adapters.knowline_policy import KnowLinePolicy
 from autoscaling_arena.decision_endpoint import decision_base_url, decision_http_client
 from autoscaling_arena.decision_replay import dispatch_ledger, recorded_calls
 from autoscaling_arena.policy_contracts import (
@@ -36,6 +28,13 @@ from autoscaling_arena.policy_contracts import (
     POLICY_CONTRACTS,
 )
 
+from dynamo.planner.core.agent_scaling import (
+    FleetChoicePolicy,
+    fleet_snapshot,
+    is_probability,
+    validate_answer,
+)
+from dynamo.planner.core.fleet_signals import current_replica_target
 from dynamo.planner.core.types import (
     PlannerEffects,
     ScalingDecision,
@@ -43,51 +42,6 @@ from dynamo.planner.core.types import (
     TickInput,
     WorkerCapabilities,
 )
-
-
-def _probability(value: Any) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(value)
-        and 0 <= value <= 1
-    )
-
-
-def _validate_answer(answer: Any, options: dict[str, Any]) -> None:
-    if not isinstance(answer, dict) or answer.get("type") != "choice":
-        raise ValueError("expected a Choice answer")
-    probabilities = answer.get("probabilities")
-    if (
-        not isinstance(probabilities, dict)
-        or set(probabilities) != set(options)
-        or not all(_probability(p) for p in probabilities.values())
-        or not _probability(answer.get("confidence"))
-        or not isinstance(answer.get("choice"), str)
-        or answer["choice"] not in options
-    ):
-        raise ValueError("invalid Choice distribution or selection")
-    # Hosted Jev can round each probability to two decimal places (e.g.
-    # 0.05 + 0.93 + 0.01). Allow only the resulting quantization error;
-    # retain the reported distribution and chosen action without renormalizing.
-    rounded = all(
-        math.isclose(p, round(p, 2), rel_tol=0, abs_tol=1e-12)
-        for p in probabilities.values()
-    )
-    if rounded:
-        # Each value stands for an unrounded probability within half a
-        # hundredth of it and inside [0, 1]; some such set must sum to one.
-        lowest = math.fsum(max(0.0, p - 0.005) for p in probabilities.values())
-        highest = math.fsum(min(1.0, p + 0.005) for p in probabilities.values())
-        consistent = lowest - 1e-12 <= 1 <= highest + 1e-12
-    else:
-        consistent = math.isclose(
-            math.fsum(probabilities.values()), 1, rel_tol=0, abs_tol=1e-3
-        )
-    if not consistent:
-        raise ValueError("Choice probability mass exceeds rounding tolerance")
-    if probabilities[answer["choice"]] < max(probabilities.values()):
-        raise ValueError("Choice selection is not a highest-probability option")
 
 
 class JevAutoscaler(_NoopRegressionBootstrap):
@@ -145,7 +99,7 @@ class JevAutoscaler(_NoopRegressionBootstrap):
                 raise ValueError(
                     "poll interval and timeout must be finite and positive"
                 )
-        if not _probability(min_confidence) or failure_mode not in {"raise", "hold"}:
+        if not is_probability(min_confidence) or failure_mode not in {"raise", "hold"}:
             raise ValueError("invalid confidence threshold or failure mode")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be nonempty")
@@ -204,7 +158,7 @@ class JevAutoscaler(_NoopRegressionBootstrap):
         self.consumes_replay_telemetry = provider == "self_hosted"
         self.telemetry_interval_s = FEEDBACK_TELEMETRY_INTERVAL_S
         self._knowline = (
-            KnowLinePolicy(mode, self._context, self._bounds, step)
+            FleetChoicePolicy(mode, self._context, self._bounds, step)
             if self.consumes_replay_telemetry
             else None
         )
@@ -232,39 +186,6 @@ class JevAutoscaler(_NoopRegressionBootstrap):
             traffic_metrics_duration_s=self._interval,
         )
 
-    def _snapshot(self, tick_input: TickInput) -> dict[str, Any]:
-        pools = {}
-        for role in self._roles:
-            wc = tick_input.worker_counts
-            observed_pool = "all" if self._mode == "agg" else role
-            fpm = tick_input.fpm_observations
-            observations = getattr(fpm, role, None) if fpm else None
-            ready = getattr(wc, f"ready_num_{role}", None)
-            queue = (
-                aggregate_queue_depth(fpm, pool=observed_pool) if observations else None
-            )
-            pools[role] = {
-                "ready": ready,
-                "expected": getattr(wc, f"expected_num_{role}", None),
-                "scaling_in_progress": getattr(wc, f"{role}_scaling_in_progress", None),
-                "waiting_requests": queue,
-                "waiting_requests_per_ready_worker": (
-                    queue / ready if queue is not None and ready else None
-                ),
-                "queued_prefill_tokens": (
-                    aggregate_queued_prefill_tokens(fpm, pool=observed_pool)
-                    if observations
-                    else None
-                ),
-                "mean_kv_utilization": aggregate_kv_util(
-                    fpm, self._caps, pool=observed_pool
-                ),
-            }
-        traffic = asdict(tick_input.traffic) if tick_input.traffic else None
-        if traffic and traffic["duration_s"] > 0:
-            traffic["requests_per_second"] = traffic["num_req"] / traffic["duration_s"]
-        return {"now_s": tick_input.now_s, "pools": pools, "traffic": traffic}
-
     @property
     def _roles(self) -> tuple[str, ...]:
         return ("prefill", "decode") if self._mode == "disagg" else ("decode",)
@@ -272,7 +193,7 @@ class JevAutoscaler(_NoopRegressionBootstrap):
     async def tick(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
     ) -> PlannerEffects:
-        snapshot = self._snapshot(tick_input)
+        snapshot = fleet_snapshot(tick_input, mode=self._mode, capabilities=self._caps)
         current = {
             role: current_replica_target(
                 tick_input.worker_counts, role=role, minimum=self._bounds[role][0]
@@ -425,7 +346,7 @@ class JevAutoscaler(_NoopRegressionBootstrap):
                 raise ValueError("missing or unexpected answers")
             for role in questions:
                 stage = f"choice_{role}"
-                _validate_answer(answers[role], questions[role]["criteria"])
+                validate_answer(answers[role], questions[role]["criteria"])
             stage = "usage"
             usage = result.get("usage")
             if usage is not None and not isinstance(usage, dict):
@@ -460,7 +381,7 @@ class JevAutoscaler(_NoopRegressionBootstrap):
                     answer.get("probabilities") if isinstance(answer, dict) else None
                 )
                 if isinstance(probabilities, dict) and all(
-                    _probability(value) for value in probabilities.values()
+                    is_probability(value) for value in probabilities.values()
                 ):
                     record["probability_sum"] = math.fsum(probabilities.values())
             target = dict(current)

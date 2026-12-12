@@ -12,7 +12,7 @@ import pytest
 planner_types = pytest.importorskip("dynamo.planner.core.types")
 metrics = importlib.import_module("dynamo.common.forward_pass_metrics")
 adapters = importlib.import_module("autoscaling_arena.adapters")
-aggregation = importlib.import_module("autoscaling_arena.adapters.aggregation")
+aggregation = importlib.import_module("dynamo.planner.core.fleet_signals")
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.gpu_0, pytest.mark.unit]
 

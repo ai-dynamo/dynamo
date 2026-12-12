@@ -3,6 +3,7 @@
 
 import asyncio
 import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.control_api import _build_app
+from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.environment.metrics_provider.prometheus_traffic_provider import (
     PrometheusTrafficProvider,
 )
@@ -405,3 +407,121 @@ async def test_direct_accept_length_is_responsive_and_cancellation_safe(
     assert client.get_avg_spec_decode_accept_length.call_count == 2
     client.get_avg_kv_hit_rate.assert_not_called()
     assert provider.metrics_state == Metrics()
+
+
+def _policy_provider(interval_s: int, series: LiveSignals, read_ago_s: float = 0.0):
+    """A provider under ``agent_scaling`` whose frontend series are
+    ``series``, read ``read_ago_s`` before now."""
+    series.origin_s = time.time() - read_ago_s - (series.read_at_s - series.origin_s)
+    config = PlannerConfig.model_validate(
+        {
+            "namespace": "base-ns",
+            "backend": "vllm",
+            "mode": "agg",
+            "optimization_target": "sla",
+            "ttft_ms": 500.0,
+            "itl_ms": 50.0,
+            "throughput_metrics_source": "frontend",
+            "agent_scaling": {
+                "enabled": True,
+                "base_url": "http://localhost",
+                "model": "decision-model",
+                "adjustment_interval_seconds": interval_s,
+            },
+        }
+    )
+    module = "dynamo.planner.environment.metrics_provider.prometheus_traffic_provider"
+    patches = [
+        patch(f"{module}.PrometheusAPIClient"),
+        patch(f"{module}.PrometheusSignalFeeder"),
+    ]
+    client = patches[0].start().return_value
+    feeder = patches[1].start().return_value
+    feeder.signals = series
+    feeder.refresh.return_value = series
+    # What the pull returns: a burst of 150 requests, as the increase over
+    # the throughput loop's 180 s.
+    client.get_avg_time_to_first_token.return_value = 0.1
+    client.get_avg_inter_token_latency.return_value = 0.01
+    client.get_avg_request_count.return_value = 150.0
+    client.get_avg_request_duration.return_value = 0.2
+    client.get_avg_input_sequence_tokens.return_value = 100.0
+    client.get_avg_output_sequence_tokens.return_value = 20.0
+    client.get_avg_kv_hit_rate.return_value = 0.5
+    client.get_avg_spec_decode_accept_length.return_value = None
+    provider = PrometheusTrafficProvider(
+        config=config, state_source=_state_source(), metrics_state=Metrics()
+    )
+    return provider, patches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interval_s,started,window_s", [(5, 60.0, 5.0), (15, 90.0, 15.0)]
+)
+async def test_a_fleet_policy_reads_the_requests_started_in_its_own_interval(
+    interval_s, started, window_s
+):
+    series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
+    for end_s, count in ((15, 30.0), (20, 0.0), (25, 60.0), (30, 60.0)):
+        series.add_started(end_s, count)
+    series.advance(30.0)  # the scrape of 25 s is the newest readable one
+    provider, patches = _policy_provider(interval_s, series)
+    try:
+        # As in a tick: the series are read first, then the traffic.
+        await provider.refresh_live_signals()
+        observation = await provider.collect_traffic()
+    finally:
+        for started_patch in patches:
+            started_patch.stop()
+
+    assert (observation.num_req, observation.duration_s) == (started, window_s)
+    # The lengths and the KV hit rate are those of the pull.
+    assert (observation.isl, observation.osl) == (100.0, 20.0)
+    assert observation.kv_hit_rate == 0.5
+    assert provider.metrics_state.num_req == 150.0
+    assert provider.metrics_state.traffic_window_s == 180
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fed_until_s,read_ago_s",
+    [
+        # The feeder is two scrapes behind: the newest scrape is 15 s old.
+        (15.0, 0.0),
+        # The series were last read 20 s ago, with a scrape of 5 s then.
+        (None, 20.0),
+    ],
+)
+async def test_a_fleet_policy_reads_no_traffic_from_series_that_stopped(
+    fed_until_s, read_ago_s
+):
+    series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
+    for end_s in (5, 10, 15, 20, 25):
+        series.add_started(end_s, 30.0)
+    series.advance(30.0, fed_until_s=fed_until_s)
+    provider, patches = _policy_provider(5, series, read_ago_s)
+    try:
+        await provider.refresh_live_signals()
+        observation = await provider.collect_traffic()
+    finally:
+        for started_patch in patches:
+            started_patch.stop()
+
+    assert observation is None
+
+
+@pytest.mark.asyncio
+async def test_a_fleet_policy_reads_no_traffic_before_a_scrape_is_readable():
+    series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
+    series.add_started(5, 30.0)
+    series.advance(5.0)
+    provider, patches = _policy_provider(5, series)
+    try:
+        await provider.refresh_live_signals()
+        observation = await provider.collect_traffic()
+    finally:
+        for started_patch in patches:
+            started_patch.stop()
+
+    assert observation is None

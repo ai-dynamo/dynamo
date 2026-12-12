@@ -880,6 +880,11 @@ request trace, and its error names the AISimulate setting.
 | `components/src/dynamo/planner/config/` | PlannerConfig schema, defaults, backend component names, and profiling bootstrap specs. |
 | `components/src/dynamo/planner/core/burst_scaling.py` | `burst_scaling` rules: the decision hooks of both loops and the guards of the observed-latency trigger. |
 | `components/src/dynamo/planner/core/live_signals.py` | Scrape-binned request counters and histograms, and the window queries the rules use. |
+| `components/src/dynamo/planner/core/mpc_scaling.py` | `mpc_scaling` policy: capacity model, arrival forecast, and the plan over the cold-start horizon. |
+| `components/src/dynamo/planner/core/agent_scaling.py` | `agent_scaling` policy: the decision request, the endpoint client, and answer validation. |
+| `components/src/dynamo/planner/core/outcome_feedback.py` | Completion feedback both policies learn from. |
+| `components/src/dynamo/planner/core/frontend_feedback.py` | Completion feedback built from the frontend's Prometheus series, one scrape at a time. |
+| `components/src/dynamo/planner/plugins/builtins/policy_engines.py` | Builtin PROPOSE plugins that run `mpc_scaling` and `agent_scaling`. |
 | `components/src/dynamo/planner/monitoring/burst_signals.py` | Live feeder of the signal layer: one Prometheus range query per tick. |
 | `components/src/dynamo/planner/offline/replay_signals.py` | Replay feeder of the signal layer: the same series emulated from the simulator. |
 | `components/src/dynamo/planner/retune/controller.py` | `RetuneController`: window schedule, candidate checks, sweep launch and harvest, and scoring decisions. |

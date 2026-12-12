@@ -60,6 +60,7 @@ a separate profile-data ConfigMap; see the [Profiler Guide](../profiler/profiler
 | Metrics, diagnostics reports, missing inputs, or runtime floor and budget changes | [Planner Operations](planner-operations.md) |
 | Backend requirements and scale-down limitations | [Current Limitations](planner-operations.md#current-limitations) |
 | Scaling for bursts, rate steps, and mixed prompt lengths | [Burst Scaling](#burst-scaling-experimental) on this page |
+| One policy that decides both pools together, by a model of the engines or by a decision model | [MPC and Agent Scaling](#mpc-and-agent-scaling-experimental) on this page |
 | Router and Planner parameters, retuned from served traffic | [Periodic Retune](#periodic-retune-experimental) on this page |
 | Several DGDs, a shared GPU budget, or one endpoint over multiple pools | [Global Planner Guide](global-planner-guide.md) |
 
@@ -229,6 +230,104 @@ Requirements and limits:
 | Understand the series, the windows, and each rule | [Planner Design](planner-design.md#burst-scaling-experimental) |
 | Look up every field and default | [`burst_scaling` reference](../../../../reference/components/planner-configuration.mdx#burst-scaling-experimental) |
 | Compare the options on a recorded trace | [Replay Burst Scaling](aisimulate-planner-replay.mdx#replay-burst-scaling) |
+
+## MPC and Agent Scaling (Experimental)
+
+> [!WARNING]
+> **Experimental.** Both policies were developed in planner-in-the-loop replay. On a live Planner
+> they read the frontend's Prometheus series; that path is covered by unit tests and by replay
+> with emulated series only. Run with [`advisory: true`](../../../../reference/components/planner-configuration.mdx#advisory-mode)
+> first.
+
+The throughput and load loops size each pool on its own. `mpc_scaling` and `agent_scaling` each
+replace both loops with one policy that chooses the prefill and decode replicas together, toward
+the most requests within `ttft_ms` and `itl_ms` per GPU-second. They are the Dynamo-MPC and
+Dynamo-Agent entries of the [Autoscaling Gym](https://github.com/ai-dynamo/dynamo/tree/main/gyms/planner-gym),
+which compares them with the Planner's loops on 60 traces.
+
+| Policy | How it decides | Needs |
+|---|---|---|
+| `mpc_scaling` | Forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with the performance model over a horizon that covers the cold-start delay, and takes the fleet with the most good requests per GPU-second | `ais_perf_model`, written as perf model configs and not as `dataset_profiles` |
+| `agent_scaling` | Sends the admissible fleets and the measured outcomes to a decision model, and applies its choice at or above `min_confidence` | A decision endpoint and a positive `max_gpu_budget` |
+
+```yaml
+mode: agg
+optimization_target: sla
+ttft_ms: 2000
+itl_ms: 50
+max_gpu_budget: 40
+ais_perf_model:
+  model: Qwen/Qwen3-32B
+  system: h200_sxm
+  backend: vllm
+mpc_scaling:
+  enabled: true
+  cold_start_seconds: 30
+```
+
+```yaml
+mode: disagg
+optimization_target: sla
+ttft_ms: 2000
+itl_ms: 50
+max_gpu_budget: 40
+agent_scaling:
+  enabled: true
+  base_url: http://127.0.0.1:18080
+  model: PelaAI/KnowLine-31B-Gen1
+```
+
+`base_url` is the address at which the Planner reaches the decision server. `127.0.0.1:18080` is
+the server of the [Dynamo-Agent guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/dynamo-agent.md)
+on the Planner's own host; a Planner in a pod needs the server's Service address.
+
+Each policy is a builtin plugin of the [runtime pipeline](planner-design.md#runtime-pipeline):
+it proposes absolute replica targets, and the minimum endpoints, the GPU budget, and the later
+stages apply to them as to any proposal.
+
+Requirements and limits:
+
+- `optimization_target: sla` and `mode` `agg` or `disagg`. A config that enables one policy has
+  the load and throughput loops off, and cannot enable the other policy, `retune`, or
+  `burst_scaling`.
+- Both learn from the outcomes of completed requests, and neither substitutes a guess for a
+  missing measurement: without feedback a policy holds the fleet, and the tick records a
+  rejected proposal (`mpc_scale_no_feedback` or `agent_scale_no_feedback`).
+- `feedback: frontend`, the default, reads the outcomes from the frontend's Prometheus series,
+  one 5-second scrape at a time: the requests that ended and those of them that succeeded
+  (`requests_total` by status), and the TTFT and ITL histograms. A live Planner reads them from
+  Prometheus, and replay emulates them. The share of requests within an
+  objective is read from the histogram bucket that holds it, so its resolution is the bucket
+  width of the frontend (`DYN_METRICS_TTFT_*`, `DYN_METRICS_ITL_*`); the ITL share counts token
+  gaps, not requests. Prometheus must scrape the frontend every 5 seconds
+  (`burst_scaling.signals.scrape_interval_seconds`), and a scrape is read one scrape later
+  (`lag_scrapes: 1`). While the newest sample is older than 10 seconds when the series are
+  read, the policy holds the fleet; `burst_scaling.signals.max_staleness_seconds` does not
+  change that limit.
+- A live Planner takes the request rate from the same series, under the same 10-second
+  limit: the requests the frontend started over the policy's `adjustment_interval_seconds`,
+  rounded up to whole scrape intervals, up to the newest readable scrape. The request lengths
+  and the KV hit rate are averages over `throughput_adjustment_interval_seconds`. Replay hands
+  a policy the requests of its interval as the simulator counts them, without the scrape lag.
+- `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay
+  only: a live Planner refuses it at startup. It is scored against the SLA of the replay, so set
+  that to the Planner's `ttft_ms` and `itl_ms` (`sla_ttft_ms` and `sla_itl_ms`, or
+  `evaluation.sla`).
+- A fleet outside the minimum endpoints, `max_replicas`, or the GPU budget is first brought back
+  inside them. `agent_scaling` does that without asking the model.
+- On 24 short traces of the Autoscaling Gym, `mpc_scaling` on the emulated frontend series
+  reached 97% of the goodput per GPU it reaches on telemetry feedback (77% on the worst trace).
+- The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,
+  or the SLA targets builds the policy again: it applies from the next decision, and a policy
+  on frontend feedback first waits for the scrapes that begin after the change. A minimum above
+  `max_replicas` is rejected.
+
+| Next | Guide |
+|---|---|
+| Look up every field and default | [`mpc_scaling` and `agent_scaling` reference](../../../../reference/components/planner-configuration.mdx#mpc-and-agent-scaling-experimental) |
+| Replay a policy offline, or compare both in a recommendation | [Replay MPC and Agent Scaling](aisimulate-planner-replay.mdx#replay-mpc-and-agent-scaling-experimental) |
+| The MPC's model and its settings | [Dynamo-MPC guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/mpc.md) |
+| The decision request and the model | [Dynamo-Agent guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/dynamo-agent.md) |
 
 ## Periodic Retune (Experimental)
 

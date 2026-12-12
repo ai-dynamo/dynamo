@@ -409,12 +409,19 @@ class ReplayPlannerAdapter:
     def telemetry_request(
         self,
     ) -> Optional[tuple[Callable[[dict[str, Any]], None], float]]:
-        """The replay telemetry the burst_scaling options need: (callback,
-        sampling interval in ms), or None when they are off."""
+        """The replay telemetry the planner reads: (callback, sampling
+        interval in ms), or None when nothing reads it. The burst_scaling
+        options read it, and so does a whole-fleet policy (mpc_scaling,
+        agent_scaling); the config allows one of the two."""
         feeder = self._signal_feeder
-        if feeder is None:
+        if feeder is not None:
+            return feeder.telemetry_callback, feeder.telemetry_interval_ms
+        feedback_request = getattr(self._engine, "completion_feedback_request", None)
+        request = feedback_request() if feedback_request is not None else None
+        if request is None:
             return None
-        return feeder.telemetry_callback, feeder.telemetry_interval_ms
+        callback, interval_s = request
+        return callback, interval_s * 1000.0
 
     def on_tick(self, result: dict[str, Any]) -> dict[str, Any]:
         """Drive one planner tick from the runtime snapshot. Returns the scaling
@@ -753,6 +760,14 @@ class ReplayPlannerAdapter:
             "builtin_load_propose",
             "builtin_throughput_propose",
         ]
+        policy = self._config.fleet_policy()
+        if policy is not None:
+            # The whole-fleet policy runs in place of the three above.
+            builtin_plugin_ids = [
+                "builtin_mpc_propose"
+                if policy == "mpc_scaling"
+                else "builtin_agent_propose"
+            ]
         plugin_pipeline = [
             {"plugin_id": plugin_id, "source": "builtin"}
             for plugin_id in builtin_plugin_ids
@@ -826,6 +841,7 @@ class ReplayPlannerAdapter:
         return (
             tick.run_load_scaling
             or tick.run_throughput_scaling
+            or tick.run_fleet_policy
             or effects.scale_to is not None
             or bool(diag.audit_events)
             or bool(diag.short_circuit_reason)
@@ -936,7 +952,11 @@ class ReplayPlannerAdapter:
         """
         scale = effects.scale_to
         if scale is None:
-            if tick.run_load_scaling or tick.run_throughput_scaling:
+            if (
+                tick.run_load_scaling
+                or tick.run_throughput_scaling
+                or tick.run_fleet_policy
+            ):
                 self._last_recommended.clear()
             return
         if self._is_disagg:

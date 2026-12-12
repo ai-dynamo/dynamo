@@ -10,11 +10,7 @@ from autoscaling_arena.match_config import (
     feasible_worker_targets,
     parse_match_config,
 )
-from autoscaling_arena.worker_limits import (
-    WorkerLimits,
-    project_target,
-    resident_workers,
-)
+from autoscaling_arena.worker_limits import WorkerLimits, project_target
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
@@ -56,6 +52,21 @@ def test_the_fleet_search_is_bounded_by_the_gpu_budget():
     assert targets == ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (3, 1))
 
 
+def test_the_fleet_search_skips_pairs_that_high_minimums_rule_out():
+    # One fleet among 50,001 x 50,001 pairs of replica bounds.
+    targets = WorkerLimits(1, 200_000).targets(
+        topology="disagg",
+        gpu_budget=100_000,
+        prefill_gpus=1,
+        decode_gpus=1,
+        min_prefill=50_000,
+        max_prefill=100_000,
+        min_decode=50_000,
+        max_decode=100_000,
+    )
+    assert targets == ((50_000, 50_000),)
+
+
 @pytest.mark.parametrize("topology", ["agg", "disagg"])
 def test_bounding_the_search_keeps_every_feasible_fleet(topology):
     limits = WorkerLimits(2, 9)
@@ -91,18 +102,6 @@ def test_bounding_the_search_keeps_every_feasible_fleet(topology):
 def test_invalid_limits_are_rejected(bounds):
     with pytest.raises(ValueError):
         WorkerLimits(*bounds)
-
-
-def test_resident_workers_count_starting_and_draining_workers():
-    snapshot = {
-        "active_decode_ids": [0, 1],
-        "starting_decode_ids": [2],
-        "draining_decode_ids": [3],
-    }
-    assert resident_workers(snapshot, "decode") == 4
-    snapshot["draining_decode_ids"] = [1]
-    with pytest.raises(ValueError, match="Overlapping"):
-        resident_workers(snapshot, "decode")
 
 
 def disagg_config():

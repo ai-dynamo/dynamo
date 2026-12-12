@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.live_signals import LiveSignals
+from dynamo.planner.core.outcome_feedback import MAX_FEEDBACK_AGE_S
 from dynamo.planner.core.types import TrafficObservation
 from dynamo.planner.environment.interface import (
     DeploymentStateSource,
@@ -112,14 +113,60 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
             accept_length_str,
         )
 
+        window_s: float = duration_s
+        policy = self.config.fleet_policy()
+        if policy is not None and getattr(self.config, policy).feedback == "frontend":
+            started = self._started_in_policy_interval(policy)
+            if started is None:
+                logger.info(
+                    "The frontend series hold no scrape of the last %g s; %s "
+                    "has no request count for this tick",
+                    MAX_FEEDBACK_AGE_S,
+                    policy,
+                )
+                return None
+            num_req, window_s = started
+            logger.info(
+                "Requests started in the last %.0f s of the frontend series, "
+                "for %s: %.0f",
+                window_s,
+                policy,
+                num_req,
+            )
+
         return TrafficObservation(
-            duration_s=duration_s,
+            duration_s=window_s,
             num_req=num_req,
             isl=isl,
             osl=osl,
             kv_hit_rate=m.kv_hit_rate,
             accept_length=m.accept_length,
         )
+
+    def _started_in_policy_interval(self, policy: str) -> Optional[tuple[float, float]]:
+        """(requests started, seconds) over the interval a whole-fleet policy
+        decides at, read from the frontend series.
+
+        The pull above is PromQL increases over the throughput loop's window,
+        180 s by default: a policy that decides every few seconds would read
+        a burst spread over that window, where replay hands it the requests
+        of its own interval. A PromQL range of that interval holds too few
+        samples to evaluate. The frontend series count the started requests
+        scrape by scrape; they were read at the start of this tick.
+
+        None while no scrape is readable, and while the newest one is older
+        than the feedback a policy accepts: series that stopped being fed
+        still hold their last scrapes, which are not this interval's."""
+        feeder = self._signal_feeder
+        if feeder is None:
+            return None
+        signals = feeder.signals
+        newest_scrape_s = signals.read_at_s - signals.readable_lag_s
+        age_s = signals.time_of_read(time.time()) - newest_scrape_s
+        if age_s > MAX_FEEDBACK_AGE_S + 1e-6:
+            return None
+        interval_s = getattr(self.config, policy).adjustment_interval_seconds
+        return signals.started_over(interval_s)
 
     async def _collect_metrics(
         self, interval_str: str, *, scope: Literal["traffic", "kv", "accept_length"]
@@ -152,7 +199,7 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         """Read the frontend series the ``burst_scaling`` options use up to
         now. None when no option needs them. A failed query leaves the
         series as they were; they turn stale and the options stand down."""
-        if not self.config.burst_scaling.enabled:
+        if not self.config.reads_frontend_series():
             self._signal_feeder = None
             return None
         async with self._collection_lock:

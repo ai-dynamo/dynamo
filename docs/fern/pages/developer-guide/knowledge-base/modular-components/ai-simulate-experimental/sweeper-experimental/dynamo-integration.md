@@ -126,6 +126,11 @@ Each Planner preset sub-item owns a complete knob set:
 Named presets and custom mappings are validated against the complete sub-item. The provider fills
 family defaults for conditionally inactive predictor knobs before validation.
 
+A `scaling_policy` preset can also list a whole-fleet policy: a mapping with one key,
+`mpc_scaling` or `agent_scaling`, that holds that `PlannerConfig` block with `enabled: true`. The
+candidate replays with that policy and both loops off. See
+[Replay MPC and Agent Scaling](../../planner/aisimulate-planner-replay.mdx#replay-mpc-and-agent-scaling-experimental).
+
 The Planner provider derives load-predictor parameters from all configured scaling intervals during
 `generate_search_space`. Enabled candidates materialize a concrete `PlannerConfig` runtime hook.
 The Router provider materializes either round-robin behavior without a hook or a concrete KV-router

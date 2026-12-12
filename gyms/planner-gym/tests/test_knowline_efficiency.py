@@ -12,14 +12,45 @@ from feedback_fixtures import knowline_context, sample
 httpx = pytest.importorskip("httpx")
 types = pytest.importorskip("dynamo.planner.core.types")
 from autoscaling_arena.adapters.jev import JevAutoscaler  # noqa: E402
-from autoscaling_arena.adapters.knowline_policy import KnowLinePolicy  # noqa: E402
+from autoscaling_arena.policy_contracts import (  # noqa: E402
+    FEEDBACK_TELEMETRY_INTERVAL_S,
+    POLICY_CONTRACTS,
+)
+from autoscaling_arena.worker_limits import WorkerLimits  # noqa: E402
+
+from dynamo.planner.core import agent_scaling, outcome_feedback  # noqa: E402
+from dynamo.planner.core.agent_scaling import FleetChoicePolicy  # noqa: E402
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 MODEL = "PelaAI/KnowLine-31B-Gen1"
 
 
+def test_the_gym_and_the_planner_agree_on_what_they_define_twice():
+    # The Gym's config checks run without Dynamo, so it keeps its own copy of
+    # the feasible fleets, the policy identity and the feedback interval.
+    assert POLICY_CONTRACTS["knowline"] == agent_scaling.POLICY_CONTRACT
+    assert (
+        FEEDBACK_TELEMETRY_INTERVAL_S == outcome_feedback.COMPLETION_FEEDBACK_INTERVAL_S
+    )
+    for topology in ("agg", "disagg"):
+        for budget in (8, 24, 40):
+            limits = {
+                "topology": topology,
+                "gpu_budget": budget,
+                "prefill_gpus": 4,
+                "decode_gpus": 8,
+                "min_prefill": 1,
+                "max_prefill": 3,
+                "min_decode": 2,
+                "max_decode": 4,
+            }
+            assert WorkerLimits(2, 6).targets(
+                **limits
+            ) == agent_scaling.feasible_fleets(**limits, min_total=2, max_total=6)
+
+
 def policy(budget=24, mode="disagg", **limits):
-    return KnowLinePolicy(
+    return FleetChoicePolicy(
         mode,
         knowline_context(budget, **limits),
         {"prefill": (1, 16), "decode": (1, 16)},

@@ -14,7 +14,13 @@ from aisim.config.common import Choices, IntegerRange, NumericRange
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from dynamo.aisimulate.domains import CHOICE_FORM, CHOICES, KNOB_FORM, RANGE, SCALAR
-from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.config.planner_config import (
+    AgentScalingConfig,
+    MpcScalingConfig,
+    PlannerConfig,
+)
+
+from .presets import FLEET_POLICIES, fleet_policy
 
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
 NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
@@ -113,6 +119,26 @@ class ScalingPolicyMapping(BaseModel):
         return self
 
 
+class FleetPolicyMapping(BaseModel):
+    """A scaling-policy entry that runs a whole-fleet policy in place of the
+    load and throughput loops: one of the two blocks, enabled."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mpc_scaling: MpcScalingConfig | None = None
+    agent_scaling: AgentScalingConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_one_enabled_policy(self) -> FleetPolicyMapping:
+        # A key written with null counts: ``fleet_policy`` goes by the keys.
+        blocks = [getattr(self, name) for name in self.model_fields_set]
+        if len(blocks) != 1 or blocks[0] is None or not blocks[0].enabled:
+            raise ValueError(
+                f"names one of {' and '.join(FLEET_POLICIES)}, with enabled: true"
+            )
+        return self
+
+
 class FpmSamplingMapping(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -163,7 +189,7 @@ class PresetControl(BaseModel):
         return self
 
 
-def _validate_preset_mapping(
+def validate_preset_mapping(
     model: type[BaseModel], group: str, entry: dict[str, Any]
 ) -> None:
     """Validate one preset mapping, reporting its errors against the entry.
@@ -273,10 +299,13 @@ class PlannerRecommendationConfig(BaseModel):
                     "load_sensitivity": LoadSensitivityMapping,
                     "load_predictor": LoadPredictorMapping,
                 }
-                mapping_model = mapping_models[group]
                 for entry in control.preset:
-                    if isinstance(entry, dict):
-                        _validate_preset_mapping(mapping_model, group, entry)
+                    if not isinstance(entry, dict):
+                        continue
+                    mapping_model = mapping_models[group]
+                    if group == "scaling_policy" and fleet_policy(entry) is not None:
+                        mapping_model = FleetPolicyMapping
+                    validate_preset_mapping(mapping_model, group, entry)
         sensitivity = self.load_scaling_down_sensitivity
         sensitivity_values = (
             sensitivity.choices if isinstance(sensitivity, Choices) else [sensitivity]
@@ -556,6 +585,20 @@ class PlannerRetuneConfig(PlannerRecommendationConfig):
                     f"retune.planner.{live} is not a public planner name; "
                     f"write {public} instead"
                 )
+        scaling_policy = value.get("scaling_policy")
+        preset = (
+            scaling_policy.get("preset")
+            if isinstance(scaling_policy, Mapping)
+            else None
+        )
+        if isinstance(preset, list) and any(
+            fleet_policy(entry) is not None for entry in preset
+        ):
+            raise ValueError(
+                f"retune.planner.scaling_policy cannot name {' or '.join(FLEET_POLICIES)}: "
+                "retune tunes the load and throughput loops, which such a policy "
+                "replaces"
+            )
         startup = sorted(PLANNER_RETUNE_STARTUP_ONLY.intersection(value))
         if startup:
             raise ValueError(
