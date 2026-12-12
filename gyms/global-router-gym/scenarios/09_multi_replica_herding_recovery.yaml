@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: multi-replica-herding-recovery
+description: Eight independent Global Frontend replicas with 2s Relay reporting windows experiencing bursty arrivals and mid-run pool recovery to expose herding.
+duration_ms: 120000
+
+topology:
+  regions: [us-east-2]
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+
+fleet:
+  pools:
+    - id: us-east-2/dynamo/pool-a
+      region: us-east-2
+      model: Qwen/Qwen3-32B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, replicas: 2 }
+      relay: { report_window_ms: 2000 }
+    - id: us-east-2/dynamo/pool-b
+      region: us-east-2
+      model: Qwen/Qwen3-32B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, replicas: 2 }
+      relay: { report_window_ms: 2000 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    affinity_store: { type: dynamodb, scope: herding-v1, read_latency_ms: 3.0, write_latency_ms: 6.0, cache_ttl_ms: 1500 }
+  ingresses:
+    - { id: gr-east, region: us-east-2, replicas: 8, replica_lb: round_robin }
+  endpoints:
+    main: { routing: { fixed: gr-east } }
+
+tenants:
+  - { id: synthetic, tier: standard, credential_id: tok_syn }
+
+traffic:
+  streams:
+    - id: bursty-sessions
+      tenant: synthetic
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model: { fixed: Qwen/Qwen3-32B }
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_synthetic, generator: agentic_code, num_sessions: 400, turns_per_session: 6 }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: gamma, rate_per_sec: 20.0, cv: 4.0, seed: 99 }
+
+events:
+  - { at_ms: 30000, type: pool_outage, pool: us-east-2/dynamo/pool-b, duration_ms: 20000 }
+
+objectives:
+  global:
+    max_pool_load_imbalance: 0.35
+    ttft_p99_ms: 1500
+    error_rate_max: 0.02

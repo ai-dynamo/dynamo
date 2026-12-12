@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "global-router-gym"
+version = "0.1.0"
+description = "Scenario-driven evaluation framework for NVIDIA Dynamo Global Router across virtual replay, deployed Mocker, and real hardware."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "PyYAML>=6.0",
+    "pydantic>=2.7,<3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0", "pytest-timeout>=2.4.0"]
+aws = ["boto3>=1.35"]
+aiperf = ["aiperf"]
+
+[project.scripts]
+global-router-gym = "global_router_gym.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "-p", "no:vllm_tests",
+    "-p", "no:trtllm_tests",
+    "-p", "no:triton_tests",
+    "-p", "no:sglang_tests",
+]
+markers = [
+    "pre_merge: tests suitable for pre-merge CI",
+    "unit: unit tests",
+    "gpu_0: tests that do not require a GPU",
+    "aws: live AWS integration tests",
+]

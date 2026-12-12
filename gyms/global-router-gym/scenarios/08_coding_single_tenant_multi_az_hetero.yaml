@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: coding-single-tenant-multi-az-hetero
+description: Single-tenant multi-model coding platform across two AZs in one region with heterogeneous H200 disagg and H100 agg pools.
+duration_ms: 180000
+
+topology:
+  regions: [us-east-2]
+  zones: { us-east-2: [us-east-2a, us-east-2b] }
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+      same_region_cross_zone: { rtt_ms: 2.0, bandwidth_gbps: 25.0 }
+
+fleet:
+  pools:
+    - id: us-east-2/dynamo/h200-disagg
+      region: us-east-2
+      zone: us-east-2a
+      model: coding-frontier
+      frontends: 2
+      engine: { mode: disaggregated, hardware: h200_sxm, prefill_replicas: 4, decode_replicas: 6 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 500 }
+    - id: us-east-2/dynamo/h100-agg
+      region: us-east-2
+      zone: us-east-2b
+      model: coding-frontier
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, replicas: 4 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 500 }
+    - id: us-east-2/dynamo/fast-helper
+      region: us-east-2
+      zone: us-east-2a
+      model: coding-fast
+      frontends: 1
+      engine: { mode: aggregated, hardware: h100_sxm, replicas: 4 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 500 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    affinity_store: { type: dynamodb, scope: coding-az, read_latency_ms: 3.0, write_latency_ms: 6.0, cache_ttl_ms: 1000 }
+  ingresses:
+    - { id: gr-east, region: us-east-2, replicas: 4, replica_lb: round_robin }
+  endpoints:
+    main: { routing: { fixed: gr-east } }
+
+tenants:
+  - { id: coding-app, tier: enterprise, credential_id: tok_app }
+
+traffic:
+  streams:
+    - id: swebench-sessions
+      tenant: coding-app
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model:
+        from_trace:
+          map: { Kimi-K2.5: coding-frontier, helper: coding-fast }
+          default: coding-frontier
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_public, dataset: exgentic_v2, filters: { benchmark: swebench, harness: tool_calling } }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 8.0, seed: 7 }
+
+objectives:
+  global:
+    ttft_p95_ms: 800
+    session_stickiness_min: 0.90
+    error_rate_max: 0.005

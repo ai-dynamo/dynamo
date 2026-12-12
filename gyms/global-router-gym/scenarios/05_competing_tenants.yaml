@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: competing-tenants
+description: A bursty batch tenant competing alongside a latency-sensitive interactive enterprise tenant on shared pools.
+duration_ms: 180000
+
+topology:
+  regions: [us-east-2]
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+
+fleet:
+  pools:
+    - id: us-east-2/dynamo/shared-a
+      region: us-east-2
+      model: Qwen/Qwen3-32B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h200_sxm, backend: vllm, replicas: 4 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: us-east-2/dynamo/shared-b
+      region: us-east-2
+      model: Qwen/Qwen3-32B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h200_sxm, backend: vllm, replicas: 4 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    affinity_store: { type: dynamodb, scope: fairness-v1, read_latency_ms: 3.0, write_latency_ms: 6.0 }
+  ingresses:
+    - { id: gr-east, region: us-east-2, replicas: 4, replica_lb: round_robin }
+  endpoints:
+    main: { routing: { fixed: gr-east } }
+
+tenants:
+  - { id: interactive-vip, tier: enterprise, credential_id: tok_vip }
+  - { id: bursty-bulk, tier: batch, credential_id: tok_bulk }
+
+traffic:
+  streams:
+    - id: vip-chat
+      tenant: interactive-vip
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model: { fixed: Qwen/Qwen3-32B }
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_synthetic, generator: multiturn_chat, num_sessions: 100, turns_per_session: 6, prompt_tokens_mean: 512, output_tokens_mean: 128 }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 6.0, seed: 11 }
+    - id: bulk-bursts
+      tenant: bursty-bulk
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model: { fixed: Qwen/Qwen3-32B }
+      session_header: none
+      source: { kind: aiperf_synthetic, generator: synthetic_text, num_sessions: 300, turns_per_session: 1, prompt_tokens_mean: 4096, output_tokens_mean: 512 }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: gamma, rate_per_sec: 15.0, cv: 4.0, seed: 12 }
+
+objectives:
+  global:
+    error_rate_max: 0.01
+  per_tenant:
+    interactive-vip:
+      ttft_p95_ms: 600
+      session_stickiness_min: 0.85
+    bursty-bulk:
+      ttft_p95_ms: 2500
