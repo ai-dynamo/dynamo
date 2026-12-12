@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from dynamo.common.utils.env import env_bool as common_env_bool
+from dynamo.common.utils.env import runtime_lora_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ def require_lora_load_request(request: Mapping[str, Any] | None) -> LoRALoadRequ
         raise RLAdminValidationError(
             "'dyn-lora-' names are reserved for request-time adapters"
         )
-    if common_env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED") and "|" in lora_name:
+    if runtime_lora_enabled() and "|" in lora_name:
         raise RLAdminValidationError(
             "'|' in lora_name is reserved for request-time adapter identifiers"
         )
