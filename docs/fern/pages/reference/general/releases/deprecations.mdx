@@ -21,6 +21,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 ## v1.9.0 - Upcoming
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend sends `input_trigger` in every `agent_context` it passes to workers**. A session-tagged native `/generate` request now sends `"input_trigger": "other"` where the field was absent before, so workers and the router session context see `other` instead of no trigger. Chat Completions, Responses, and Anthropic Messages keep their classified values, Completions keeps sending `other`, and request traces are unchanged. Workers and the standalone router still accept an `agent_context` without `input_trigger`, which frontends through v1.8 send on native `/generate`. They will start requiring it in v1.11.
+
+  > **Migrate:** Custom senders of `PreprocessedRequest`, including request dicts passed to `KvRouter.generate_from_request`, set `agent_context.input_trigger` before v1.11.
+
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed `start_worker_kv_query_endpoint` from `dynamo_backend_common::kv_publisher`.** ([#20569](https://github.com/ai-dynamo/dynamo/pull/20569)). This status-less helper was kept for rolling upgrades from v1.2 Worker-only publishers. Worker KV query replies do not change: a Worker recovery dump is still an all-rank (`ResetScope::All`) replacement.
 
   > **Migrate (Rust):** Call `start_worker_kv_query_endpoint_with_status` with the same arguments plus a status argument: `None` for a worker without a KV state agent (the old behavior), or `Some(status)` with the agent's `Arc<KvStateAgentStatusCell>`.

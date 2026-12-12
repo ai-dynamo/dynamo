@@ -145,7 +145,8 @@ Dynamo emits `request_end` after an eligible response stream finishes or is drop
   "event_source": "dynamo",
   "agent_context": {
     "session_id": "research-run-42:researcher",
-    "parent_session_id": "research-run-42:planner"
+    "parent_session_id": "research-run-42:planner",
+    "input_trigger": "user_message"
   },
   "request": {
     "request_id": "dynamo-request-id",
