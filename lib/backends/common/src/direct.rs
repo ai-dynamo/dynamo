@@ -667,6 +667,7 @@ impl DirectEngineHost {
             transport: TransportType::Direct(self.spec.url.clone()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         });
         let model = model_card_instance(
             config.namespace,
@@ -1302,6 +1303,7 @@ mod tests {
             transport: TransportType::Direct(A.to_string()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         };
         (dispatch, AddressedRequest::for_instance(request, instance))
     }
@@ -1658,6 +1660,7 @@ mod tests {
             transport: TransportType::Direct(A.to_string()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         };
         StreamingDispatch::<ActionFrame, ActionResponse>::generate_bidirectional(
             dispatch,

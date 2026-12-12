@@ -18,7 +18,7 @@ use crate::metrics::transport_metrics::{
 use crate::pipeline::network::codec::{
     TcpRequestFrame, TcpRequestMessage, check_tcp_request_max_message_size,
 };
-use crate::pipeline::network::get_tcp_max_message_size;
+use crate::pipeline::network::{ACK_REQUEST_TOO_LARGE_PREFIX, get_tcp_max_message_size};
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
@@ -47,7 +47,11 @@ use tokio_util::codec::FramedRead;
 /// Default timeout for TCP request acknowledgment
 const DEFAULT_TCP_REQUEST_TIMEOUT_SECS: u64 = 5;
 
-const MAX_MESSAGE_SIZE_USER_MESSAGE: &str = "Request payload is too large for this deployment. Reduce the input size or metadata size and retry.";
+/// Size rejection sent by workers that predate [`ACK_REQUEST_TOO_LARGE_PREFIX`].
+/// `message too large:` is only produced by the frame size check in `codec.rs`.
+const LEGACY_ACK_REQUEST_TOO_LARGE_PREFIX: &str = "Read error: message too large:";
+
+pub(crate) const MAX_MESSAGE_SIZE_USER_MESSAGE: &str = "Request payload is too large for this deployment. Reduce the input size or metadata size and retry.";
 const INVALID_REQUEST_USER_MESSAGE: &str = "Request cannot be encoded for this deployment. Reduce the endpoint path, metadata, or payload size and retry.";
 
 /// Default connection pool size per host.
@@ -871,6 +875,11 @@ impl TcpConnection {
 
             match result {
                 Ok(response_msg) => {
+                    // A terminal rejection retires the socket even if its caller was canceled.
+                    if is_size_rejection_ack(&response_msg.data) {
+                        healthy.store(false, Ordering::Relaxed);
+                        writer_notify.notify_one();
+                    }
                     let _ = tx.send(Ok(response_msg.data));
                 }
                 Err(e) => {
@@ -1023,18 +1032,25 @@ fn cannot_connect_error(addr: SocketAddr, error: anyhow::Error) -> anyhow::Error
     )
 }
 
-fn validate_request_frame_size(frame_len: usize, max_message_size: usize) -> Result<()> {
-    if let Err(cause) = check_tcp_request_max_message_size(frame_len, max_message_size) {
-        return Err(anyhow::anyhow!(
-            DynamoError::builder()
-                .error_type(ErrorType::InvalidArgument)
-                .message(MAX_MESSAGE_SIZE_USER_MESSAGE)
-                .cause(cause)
-                .build()
-        ));
-    }
+fn is_size_rejection_ack(ack: &[u8]) -> bool {
+    ack.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+        || ack.starts_with(LEGACY_ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+}
 
-    Ok(())
+/// A request over a TCP size limit, whether the frontend's own or the worker's.
+fn max_message_size_error(cause: io::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .message(MAX_MESSAGE_SIZE_USER_MESSAGE)
+            .public_message(MAX_MESSAGE_SIZE_USER_MESSAGE)
+            .cause(cause)
+            .build()
+    )
+}
+
+fn validate_request_frame_size(frame_len: usize, max_message_size: usize) -> Result<()> {
+    check_tcp_request_max_message_size(frame_len, max_message_size).map_err(max_message_size_error)
 }
 
 fn invalid_request_error(cause: std::io::Error) -> anyhow::Error {
@@ -1720,13 +1736,13 @@ impl Default for TcpRequestClient {
     }
 }
 
-#[async_trait]
-impl RequestPlaneClient for TcpRequestClient {
-    async fn send_request(
+impl TcpRequestClient {
+    async fn send_with_limit(
         &self,
         address: String,
         payload: Bytes,
         mut headers: Headers,
+        max_message_size: usize,
     ) -> Result<Bytes> {
         tracing::debug!("TCP client sending request to address: {}", address);
         let payload_len = payload.len();
@@ -1737,7 +1753,7 @@ impl RequestPlaneClient for TcpRequestClient {
             headers.insert("x-endpoint-path".to_string(), endpoint_name.clone());
         }
 
-        let request = prepare_request(payload, headers, self.max_message_size).map_err(|e| {
+        let request = prepare_request(payload, headers, max_message_size).map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
             tracing::warn!(%addr, error = ?e, "TCP request validation failed");
@@ -1766,12 +1782,21 @@ impl RequestPlaneClient for TcpRequestClient {
         match result {
             Ok(Ok(response)) => {
                 self.stats
-                    .responses_received
-                    .fetch_add(1, Ordering::Relaxed);
-                self.stats
                     .bytes_received
                     .fetch_add(response.len() as u64, Ordering::Relaxed);
                 TCP_BYTES_RECEIVED_TOTAL.inc_by(response.len() as f64);
+                if is_size_rejection_ack(&response) {
+                    const MAX_REJECTION_DETAIL_BYTES: usize = 256;
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    TCP_ERRORS_TOTAL.inc();
+                    let detail = &response[..response.len().min(MAX_REJECTION_DETAIL_BYTES)];
+                    let reply = String::from_utf8_lossy(detail).into_owned();
+                    tracing::warn!(%addr, worker_response = %reply, "Request rejected by worker");
+                    return Err(max_message_size_error(io::Error::other(reply)));
+                }
+                self.stats
+                    .responses_received
+                    .fetch_add(1, Ordering::Relaxed);
                 // conn (Arc) dropped here -- connection stays in pool
                 Ok(response)
             }
@@ -1793,6 +1818,30 @@ impl RequestPlaneClient for TcpRequestClient {
                 ))
             }
         }
+    }
+}
+
+#[async_trait]
+impl RequestPlaneClient for TcpRequestClient {
+    async fn send_request(
+        &self,
+        address: String,
+        payload: Bytes,
+        headers: Headers,
+    ) -> Result<Bytes> {
+        self.send_with_limit(address, payload, headers, self.max_message_size)
+            .await
+    }
+
+    async fn send_request_with_tcp_limit(
+        &self,
+        address: String,
+        payload: Bytes,
+        headers: Headers,
+        worker_max_message_size: usize,
+    ) -> Result<Bytes> {
+        let limit = self.max_message_size.min(worker_max_message_size);
+        self.send_with_limit(address, payload, headers, limit).await
     }
 
     fn transport_name(&self) -> &'static str {
@@ -1964,7 +2013,212 @@ mod tests {
         ));
         let typed = err.downcast_ref::<DynamoError>().unwrap();
         assert_eq!(typed.message(), MAX_MESSAGE_SIZE_USER_MESSAGE);
+        assert_eq!(typed.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
         assert!(err.chain().any(|cause| cause.to_string().contains("1025")));
+    }
+
+    #[tokio::test]
+    async fn test_worker_size_rejection_maps_to_invalid_argument() {
+        let size = "message too large: 67108874 bytes (max: 33554432 bytes)";
+        // Current workers, and workers that predate ACK_REQUEST_TOO_LARGE_PREFIX.
+        for reply in [
+            format!("{ACK_REQUEST_TOO_LARGE_PREFIX} {size}"),
+            format!("Read error: {size}"),
+        ] {
+            assert_worker_size_rejection_maps_to_invalid_argument(reply).await;
+        }
+    }
+
+    async fn assert_worker_size_rejection_maps_to_invalid_argument(reply: String) {
+        use crate::pipeline::network::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            ZeroCopyTcpDecoder::new()
+                .read_message(&mut stream)
+                .await
+                .unwrap();
+            let encoded = TcpResponseMessage::new(Bytes::from(reply))
+                .encode()
+                .unwrap();
+            stream.write_all(&encoded).await.unwrap();
+
+            // Hold the old socket open so EOF cannot retire it before the follow-up.
+            let (mut replacement, _) = listener.accept().await.unwrap();
+            ZeroCopyTcpDecoder::new()
+                .read_message(&mut replacement)
+                .await
+                .unwrap();
+            let ack = TcpResponseMessage::empty().encode().unwrap();
+            replacement.write_all(&ack).await.unwrap();
+        });
+
+        let client = TcpRequestClient::new().unwrap();
+        let err = client
+            .send_request(
+                format!("{addr}/generate"),
+                Bytes::from_static(b"payload"),
+                Headers::new(),
+            )
+            .await
+            .unwrap_err();
+
+        // Not migratable: every worker with the same limits would reject it too.
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::InvalidArgument],
+            &[]
+        ));
+        let typed = err.downcast_ref::<DynamoError>().unwrap();
+        assert_eq!(typed.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
+        assert!(
+            err.chain()
+                .any(|cause| cause.to_string().contains("67108874"))
+        );
+        let stats = client.stats();
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.responses_received, 0);
+
+        let response = client
+            .send_request(
+                format!("{addr}/generate"),
+                Bytes::from_static(b"follow-up"),
+                Headers::new(),
+            )
+            .await
+            .expect("the follow-up should use a fresh connection");
+        assert!(response.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_size_rejection_retires_connection_after_caller_cancellation() {
+        use crate::pipeline::network::codec::TcpResponseMessage;
+
+        let (mut worker, reader) = tokio::io::duplex(1024);
+        let queue = Arc::new(SegQueue::new());
+        let healthy = Arc::new(AtomicBool::new(true));
+        let writer_notify = Arc::new(tokio::sync::Notify::new());
+
+        let (first_tx, first_rx) = oneshot::channel();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let (last_tx, last_rx) = oneshot::channel();
+        queue.push(first_tx);
+        queue.push(cancelled_tx);
+        queue.push(last_tx);
+        drop(cancelled_rx);
+
+        let reader = tokio::spawn(TcpConnection::reader_task(
+            Box::new(reader),
+            queue,
+            healthy.clone(),
+            writer_notify.clone(),
+        ));
+        let ack = TcpResponseMessage::empty().encode().unwrap();
+        worker.write_all(&ack).await.unwrap();
+        let rejection = TcpResponseMessage::new(Bytes::from_static(b"Request too large: test"))
+            .encode()
+            .unwrap();
+        worker.write_all(&rejection).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(first_rx.await.unwrap().unwrap().is_empty());
+            writer_notify.notified().await;
+            assert!(!healthy.load(Ordering::Relaxed));
+            drop(worker);
+            assert!(last_rx.await.unwrap().is_err());
+            reader.await.unwrap().unwrap();
+        })
+        .await
+        .expect("the reader should retire the socket before the worker closes it");
+    }
+
+    #[tokio::test]
+    async fn worker_frame_limit_is_checked_before_connect() {
+        use crate::pipeline::network::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("{}/generate", listener.local_addr().unwrap());
+        let payload = Bytes::from_static(b"payload");
+        let headers = Headers::from([
+            ("x-endpoint-path".to_string(), "generate".to_string()),
+            ("request-id".to_string(), "test".to_string()),
+        ]);
+        let frame_len = TcpRequestMessage::with_headers(
+            "generate".to_string(),
+            headers.clone(),
+            payload.clone(),
+        )
+        .encoded_len()
+        .unwrap();
+        let mut client = TcpRequestClient::with_config(TcpRequestConfig {
+            pool_size: 1,
+            ..TcpRequestConfig::default()
+        })
+        .unwrap();
+        client.max_message_size = frame_len;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut decoder = ZeroCopyTcpDecoder::new();
+                let ack = TcpResponseMessage::empty().encode().unwrap();
+                for _ in 0..2 {
+                    decoder.read_message(&mut stream).await.unwrap();
+                    stream.write_all(&ack).await.unwrap();
+                }
+            });
+
+            let err = client
+                .send_request_with_tcp_limit(
+                    address.clone(),
+                    payload.clone(),
+                    headers.clone(),
+                    frame_len - 1,
+                )
+                .await
+                .unwrap_err();
+            let err = err.downcast_ref::<DynamoError>().unwrap();
+            assert_eq!(err.error_type(), ErrorType::InvalidArgument);
+            assert_eq!(err.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
+            assert_eq!(client.stats().requests_sent, 0);
+            let err = client
+                .send_request_with_tcp_limit(
+                    address.clone(),
+                    Bytes::from_static(b"payload!"),
+                    headers.clone(),
+                    frame_len + 1,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<DynamoError>().unwrap().error_type(),
+                ErrorType::InvalidArgument
+            );
+            assert!(client.pool.hosts.is_empty());
+            assert_eq!(client.stats().bytes_sent, 0);
+
+            let ack = client
+                .send_request_with_tcp_limit(
+                    address.clone(),
+                    payload.clone(),
+                    headers.clone(),
+                    frame_len,
+                )
+                .await
+                .unwrap();
+            assert!(ack.is_empty());
+            let ack = client
+                .send_request(address, payload, headers)
+                .await
+                .unwrap();
+            assert!(ack.is_empty());
+            server.await.unwrap();
+        })
+        .await
+        .expect("TCP frame-limit check should complete");
     }
 
     #[tokio::test]
@@ -3563,6 +3817,7 @@ mod tests {
                 transport: TransportType::Tcp(tcp_addr),
                 device_type: None,
                 request_plane_codec: None,
+                tcp_max_message_size: None,
             }])
             .unwrap();
 

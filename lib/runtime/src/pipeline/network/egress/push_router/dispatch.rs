@@ -763,6 +763,7 @@ mod tests {
                     transport: crate::component::TransportType::Direct(url.to_string()),
                     device_type: None,
                     request_plane_codec: None,
+                    tcp_max_message_size: None,
                 }))
                 .await
                 .unwrap();

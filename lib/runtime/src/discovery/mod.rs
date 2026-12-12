@@ -564,6 +564,8 @@ pub enum DiscoverySpec {
         /// Payload codec accepted by this endpoint's request-plane worker.
         /// `None` represents a legacy JSON-only worker.
         request_plane_codec: Option<RequestPlanePayloadCodec>,
+        /// Maximum encoded request frame size for a TCP endpoint.
+        tcp_max_message_size: Option<usize>,
     },
     Model {
         namespace: String,
@@ -653,6 +655,7 @@ impl DiscoverySpec {
                 transport,
                 device_type,
                 request_plane_codec,
+                tcp_max_message_size,
             } => DiscoveryInstance::Endpoint(crate::component::Instance {
                 namespace,
                 component,
@@ -661,6 +664,7 @@ impl DiscoverySpec {
                 transport,
                 device_type,
                 request_plane_codec,
+                tcp_max_message_size,
             }),
             Self::Model {
                 namespace,
@@ -1887,39 +1891,40 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_codec_metadata_round_trips_and_defaults_when_omitted() {
+    fn endpoint_request_plane_metadata_round_trips_and_defaults_when_omitted() {
         let instance = DiscoverySpec::Endpoint {
             namespace: "default".to_string(),
             component: "worker".to_string(),
             endpoint: "generate".to_string(),
-            transport: TransportType::Nats("worker.generate".to_string()),
+            transport: TransportType::Tcp("127.0.0.1:1234/generate".to_string()),
             device_type: None,
             request_plane_codec: Some(RequestPlanePayloadCodec::Msgpack),
+            tcp_max_message_size: Some(4096),
         }
         .into_instance(42);
 
         let mut metadata = serde_json::to_value(&instance).unwrap();
         assert_eq!(metadata["request_plane_codec"], "msgpack");
+        assert_eq!(metadata["tcp_max_message_size"], 4096);
         let round_trip: DiscoveryInstance = serde_json::from_value(metadata.clone()).unwrap();
-        match round_trip {
-            DiscoveryInstance::Endpoint(instance) => assert_eq!(
-                instance.request_plane_codec,
-                Some(RequestPlanePayloadCodec::Msgpack)
-            ),
-            _ => panic!("expected endpoint discovery metadata"),
-        }
+        let DiscoveryInstance::Endpoint(round_trip) = round_trip else {
+            panic!("expected endpoint discovery metadata");
+        };
+        assert_eq!(
+            round_trip.request_plane_codec,
+            Some(RequestPlanePayloadCodec::Msgpack)
+        );
+        assert_eq!(round_trip.tcp_max_message_size, Some(4096));
 
-        metadata
-            .as_object_mut()
-            .unwrap()
-            .remove("request_plane_codec");
+        let fields = metadata.as_object_mut().unwrap();
+        fields.remove("request_plane_codec");
+        fields.remove("tcp_max_message_size");
         let legacy: DiscoveryInstance = serde_json::from_value(metadata).unwrap();
-        match legacy {
-            DiscoveryInstance::Endpoint(instance) => {
-                assert_eq!(instance.request_plane_codec, None)
-            }
-            _ => panic!("expected endpoint discovery metadata"),
-        }
+        let DiscoveryInstance::Endpoint(legacy) = legacy else {
+            panic!("expected legacy endpoint discovery metadata");
+        };
+        assert_eq!(legacy.request_plane_codec, None);
+        assert_eq!(legacy.tcp_max_message_size, None);
     }
 
     #[test]
@@ -1932,6 +1937,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         });
         let model = DiscoveryInstance::Model {
             namespace: "ns".to_string(),

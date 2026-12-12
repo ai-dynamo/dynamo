@@ -77,6 +77,18 @@ pub trait RequestPlaneClient: Send + Sync {
         headers: Headers,
     ) -> Result<Bytes>;
 
+    /// Send a request to a worker that advertises a TCP frame size limit.
+    /// Transports other than TCP apply their own limits.
+    async fn send_request_with_tcp_limit(
+        &self,
+        address: String,
+        payload: Bytes,
+        headers: Headers,
+        _worker_max_message_size: usize,
+    ) -> Result<Bytes> {
+        self.send_request(address, payload, headers).await
+    }
+
     /// Get the transport name
     ///
     /// Returns a static string identifier for the transport type.

@@ -190,6 +190,33 @@ fn parse_tcp_request_frame(bytes: &[u8]) -> Result<TcpRequestWireHeader, std::io
     Ok(parsed)
 }
 
+/// A TCP request frame larger than `DYN_TCP_MAX_MESSAGE_SIZE`. Carried inside the
+/// `InvalidData` error so readers can tell it apart from other `InvalidData` errors,
+/// such as TLS record failures.
+#[derive(Debug)]
+pub(super) struct MessageTooLarge {
+    total_len: usize,
+    max_message_size: usize,
+}
+
+impl std::fmt::Display for MessageTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "message too large: {} bytes (max: {} bytes)",
+            self.total_len, self.max_message_size
+        )
+    }
+}
+
+impl std::error::Error for MessageTooLarge {}
+
+pub(super) fn is_message_too_large(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<MessageTooLarge>())
+}
+
 pub(super) fn check_tcp_request_max_message_size(
     total_len: usize,
     max_message_size: usize,
@@ -197,10 +224,10 @@ pub(super) fn check_tcp_request_max_message_size(
     if total_len > max_message_size {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "message too large: {} bytes (max: {} bytes)",
-                total_len, max_message_size
-            ),
+            MessageTooLarge {
+                total_len,
+                max_message_size,
+            },
         ));
     }
 

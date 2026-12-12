@@ -1093,6 +1093,7 @@ mod tests {
             transport: TransportType::Tcp(format!("tcp://127.0.0.1:{}", 10_000 + instance_id)),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         }
     }
 
