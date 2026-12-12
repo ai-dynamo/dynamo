@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-shadow"
+description = "Shadow taps: the pipeline operator that mirrors a frontend's tokenized requests, and optionally its responses, to event-plane topics for a shadow deployment"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[features]
+# `TEST_CONFIG_PATH`, which lets a test in another crate name a tap config without
+# setting `DYN_SHADOW_TAP_CONFIG` for the whole process.
+testing = []
+
+[dependencies]
+# repo
+dynamo-frontend-protocols = { workspace = true }
+dynamo-runtime = { workspace = true }
+
+# workspace
+anyhow = { workspace = true }
+futures = { workspace = true }
+prometheus = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+bitflags = "2.4"
+serde_yaml = "0.9.34"
+
+[dev-dependencies]
+dynamo-metrics = { workspace = true }
+dynamo-router-host = { workspace = true }
+rmp-serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

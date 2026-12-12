@@ -16,11 +16,13 @@ use dynamo_runtime::{
     engine::{AsyncEngineStream, Data},
     pipeline::{Context, ManyOut, Operator, ServiceBackend, ServiceFrontend, SingleIn, Source},
 };
+use dynamo_shadow::{ShadowOrigin, ShadowTaps};
 
 pub async fn build_pipeline<Req, Resp>(
     card: &ModelDeploymentCard,
     engine: ExecutionContext,
     tokenizer: dynamo_tokenizers::Tokenizer,
+    shadow_taps: Option<ShadowTaps>,
 ) -> anyhow::Result<Arc<ServiceFrontend<SingleIn<Req>, ManyOut<Annotated<Resp>>>>>
 where
     Req: Data,
@@ -41,7 +43,7 @@ where
     )?;
     let preprocessor =
         OpenAIPreprocessor::new_with_model_formatter(card.clone(), tokenizer.clone(), None, None)?;
-    link_pipeline(engine, tokenizer, preprocessor)
+    link_pipeline(engine, tokenizer, preprocessor, shadow_taps)
 }
 
 type InputFrontend<Req, Resp> = Arc<ServiceFrontend<SingleIn<Req>, ManyOut<Annotated<Resp>>>>;
@@ -50,15 +52,17 @@ pub(crate) fn build_completions_pipeline(
     card: &ModelDeploymentCard,
     engine: ExecutionContext,
     tokenizer: dynamo_tokenizers::Tokenizer,
+    shadow_taps: Option<ShadowTaps>,
 ) -> anyhow::Result<InputFrontend<NvCreateCompletionRequest, NvCreateCompletionResponse>> {
     let preprocessor = OpenAIPreprocessor::new_for_completions(card.clone(), tokenizer.clone())?;
-    link_pipeline(engine, tokenizer, preprocessor)
+    link_pipeline(engine, tokenizer, preprocessor, shadow_taps)
 }
 
 fn link_pipeline<Req, Resp>(
     engine: ExecutionContext,
     tokenizer: dynamo_tokenizers::Tokenizer,
     preprocessor: Arc<OpenAIPreprocessor>,
+    shadow_taps: Option<ShadowTaps>,
 ) -> anyhow::Result<InputFrontend<Req, Resp>>
 where
     Req: Data,
@@ -75,13 +79,28 @@ where
     let backend = Backend::from_tokenizer(tokenizer).into_operator();
     let engine = ServiceBackend::from_engine(engine);
 
-    Ok(frontend
-        .link(preprocessor.forward_edge())?
-        .link(backend.forward_edge())?
-        .link(engine)?
-        .link(backend.backward_edge())?
-        .link(preprocessor.backward_edge())?
-        .link_terminal(frontend)?)
+    // The tap sits where the public APIs have become one `PreprocessedRequest`.
+    let shadow_tap = shadow_taps.as_ref().map(|taps| {
+        dynamo_shadow::tap_for(taps, ShadowOrigin::of_request::<Req>())
+            .into_operator_for::<BackendOutput>()
+    });
+    let detokenize = backend.forward_edge();
+    let preprocessed = frontend.link(preprocessor.forward_edge())?;
+    match &shadow_tap {
+        Some(tap) => preprocessed
+            .link(tap.forward_edge())?
+            .link(detokenize.clone())?,
+        None => preprocessed.link(detokenize.clone())?,
+    };
+    let generated = detokenize.link(engine)?.link(backend.backward_edge())?;
+    let postprocess = preprocessor.backward_edge();
+    match &shadow_tap {
+        Some(tap) => generated
+            .link(tap.backward_edge())?
+            .link(postprocess.clone())?,
+        None => generated.link(postprocess.clone())?,
+    };
+    Ok(postprocess.link_terminal(frontend)?)
 }
 
 #[cfg(test)]
@@ -200,6 +219,7 @@ mod tests {
                 &card,
                 Arc::new(TokenChunks(chunks)),
                 tokenizer.clone().into(),
+                None,
             )
             .await
             .unwrap();
@@ -261,7 +281,7 @@ mod tests {
             let result = build_pipeline::<
                 NvCreateChatCompletionRequest,
                 NvCreateChatCompletionStreamResponse,
-            >(&card, Arc::new(UnusedEngine), tokenizer)
+            >(&card, Arc::new(UnusedEngine), tokenizer, None)
             .await;
             if has_args || mode == "1" {
                 result.unwrap();

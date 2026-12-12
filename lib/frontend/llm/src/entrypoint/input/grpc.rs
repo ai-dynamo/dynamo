@@ -141,4 +141,86 @@ mod tests {
                 .expect("metrics bind failure must initiate runtime shutdown");
         }
     }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn bad_shadow_tap_config_stops_a_dynamic_frontend_at_startup() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "schema_version: 1\ntaps:\n  - {name: t, capture: request, filters: [nope]}\n",
+        )
+        .unwrap();
+        let model = Box::new(
+            LocalModelBuilder::default()
+                .model_name(Some("bad-taps".to_string()))
+                .http_port(0)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let engine_config = EngineConfig::Dynamic {
+            model,
+            chat_engine_factory: None,
+            prefill_load_estimator: None,
+        };
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+
+        let started = dynamo_shadow::TEST_CONFIG_PATH.scope(
+            Some(config.path().to_path_buf()),
+            tokio::time::timeout(Duration::from_secs(5), run(drt, engine_config)),
+        );
+        let error = started
+            .await
+            .expect("a bad tap config must stop startup, not leave the server running")
+            .expect_err("an unknown filter name is a config error");
+        assert!(format!("{error:#}").contains("nope"), "got {error:#}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn shadow_tap_config_is_an_error_for_a_text_engine() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "schema_version: 1\ntaps:\n  - {name: t, capture: request}\n",
+        )
+        .unwrap();
+        let model = Box::new(
+            LocalModelBuilder::default()
+                .model_name(Some("text-engine".to_string()))
+                .http_port(0)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let engine_config = EngineConfig::InProcessText {
+            engine: make_echo_engine(),
+            model,
+        };
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+
+        let started = dynamo_shadow::TEST_CONFIG_PATH.scope(
+            Some(config.path().to_path_buf()),
+            tokio::time::timeout(Duration::from_secs(5), run(drt, engine_config)),
+        );
+        let error = started
+            .await
+            .expect("a tap config that cannot take effect must stop startup")
+            .expect_err("a text engine has no tokenized request to mirror");
+        assert!(
+            format!("{error:#}").contains("text engine"),
+            "got {error:#}"
+        );
+    }
 }

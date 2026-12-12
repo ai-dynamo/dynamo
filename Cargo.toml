@@ -13,6 +13,7 @@ members = [
     "lib/router/state-sync-core",
     "lib/router/host",
     "lib/frontend/discovery",
+    "lib/frontend/shadow",
     "lib/global/pool-relay",
     "lib/lora",
     "lib/rl",
@@ -132,6 +133,7 @@ dynamo-state-sync = { path = "lib/router/state-sync", version = "1.9.0" }
 dynamo-state-sync-core = { path = "lib/router/state-sync-core", version = "1.9.0" }
 dynamo-router-host = { path = "lib/router/host", version = "1.9.0" }
 dynamo-discovery = { path = "lib/frontend/discovery", version = "1.9.0" }
+dynamo-shadow = { path = "lib/frontend/shadow", version = "1.9.0" }
 dynamo-pool-relay = { path = "lib/global/pool-relay", version = "1.9.0" }
 dynamo-metrics = { path = "lib/metrics", version = "1.9.0" }
 dynamo-data-gen = { path = "lib/data-gen", version = "1.9.0" }
