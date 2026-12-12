@@ -625,3 +625,130 @@ async fn inline_system_after_tool_is_merged_before_native_rendering() {
         }
     }).await;
 }
+
+const LENIENT: &str = "DYN_ANTHROPIC_LENIENT_REQUESTS";
+
+async fn post(svc: &HarnessService, path: &str, body: &Value) -> reqwest::Response {
+    svc.client
+        .post(format!("{}{path}", svc.base_url))
+        .timeout(Duration::from_secs(10))
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+fn with_server_tool(mut body: Value) -> Value {
+    body["tools"] = json!([
+        {"type": "web_search_20250305", "name": "web_search"},
+        {"name": "read", "input_schema": {"type": "object"}}
+    ]);
+    body
+}
+
+fn with_unknown_block(mut body: Value) -> Value {
+    body["messages"][0]["content"] = json!([
+        {"type": "text", "text": "ping"},
+        {"type": "new_kind", "text": "kept"},
+        {"type": "other_kind"}
+    ]);
+    body
+}
+
+#[tokio::test]
+#[serial]
+async fn lenient_requests_are_off_by_default() {
+    temp_env::async_with_vars([ENV[0], ENV[1], (LENIENT, None::<&str>)], async {
+        let svc = HarnessService::start([]).await;
+        for (path, body, expected) in [
+            (
+                "/v1/messages",
+                with_server_tool(request()),
+                "server tool type \"web_search_20250305\" is not supported",
+            ),
+            (
+                "/v1/messages",
+                with_unknown_block(request()),
+                "content block type \"new_kind\" is not supported",
+            ),
+            (
+                "/v1/messages/count_tokens",
+                with_unknown_block(request()),
+                "content block type \"new_kind\" is not supported",
+            ),
+        ] {
+            let response = post(&svc, path, &body).await;
+            let error =
+                assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected)
+            );
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn lenient_requests_drop_server_tools_and_degrade_unknown_blocks() {
+    temp_env::async_with_vars([ENV[0], ENV[1], (LENIENT, Some("1"))], async {
+        let script = load_agent_fixture("text.sse").await.unwrap();
+        let svc = HarnessService::start(std::iter::repeat_n(script, 3)).await;
+
+        // Server tool dropped, client tool kept.
+        let response = post(&svc, "/v1/messages", &with_server_tool(request())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Unknown blocks degraded to text.
+        let response = post(&svc, "/v1/messages", &with_unknown_block(request())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Only server tools: no tools left, `any` is cleared.
+        let mut only_server = request();
+        only_server["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+        only_server["tool_choice"] = json!({"type": "any"});
+        let response = post(&svc, "/v1/messages", &only_server).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 3);
+        let tools = requests[0].inner.tools.as_ref().expect("client tool kept");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].function.name, "read");
+        let sent = serde_json::to_string(&requests[1].inner.messages).unwrap();
+        assert!(sent.contains("kept"));
+        assert!(sent.contains("'other_kind' omitted"));
+        assert!(requests[2].inner.tools.is_none());
+        assert_eq!(requests[2].inner.tool_choice, None);
+
+        // A tool_choice naming the dropped server tool still fails.
+        let mut named = request();
+        named["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+        named["tool_choice"] = json!({"type": "tool", "name": "web_search"});
+        let response = post(&svc, "/v1/messages", &named).await;
+        let error = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("is an Anthropic server tool")
+        );
+
+        // count_tokens degrades unknown content blocks as well.
+        let response = post(
+            &svc,
+            "/v1/messages/count_tokens",
+            &with_unknown_block(request()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert!(body["input_tokens"].is_number());
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}

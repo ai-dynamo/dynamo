@@ -53,11 +53,16 @@ impl Default for MetricsConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnthropicApiConfig {
     strip_preamble: bool,
+    lenient_requests: bool,
 }
 
 impl AnthropicApiConfig {
+    /// `lenient_requests` is read from `DYN_ANTHROPIC_LENIENT_REQUESTS` (off by default).
     pub fn new(strip_preamble: bool) -> Self {
-        Self { strip_preamble }
+        Self {
+            strip_preamble,
+            lenient_requests: env_is_truthy(env_llm::DYN_ANTHROPIC_LENIENT_REQUESTS),
+        }
     }
 
     pub fn strip_preamble(&self) -> bool {
@@ -67,6 +72,16 @@ impl AnthropicApiConfig {
     pub fn set_strip_preamble(&mut self, strip_preamble: bool) {
         self.strip_preamble = strip_preamble;
     }
+
+    /// Whether `/v1/messages` drops server tools and degrades unknown content
+    /// blocks instead of rejecting the request.
+    pub fn lenient_requests(&self) -> bool {
+        self.lenient_requests
+    }
+
+    pub fn set_lenient_requests(&mut self, lenient_requests: bool) {
+        self.lenient_requests = lenient_requests;
+    }
 }
 
 impl Default for AnthropicApiConfig {
@@ -75,6 +90,7 @@ impl Default for AnthropicApiConfig {
             strip_preamble: std::env::var(env_llm::DYN_STRIP_ANTHROPIC_PREAMBLE)
                 .map(|value| is_truthy(&value))
                 .unwrap_or(true),
+            lenient_requests: env_is_truthy(env_llm::DYN_ANTHROPIC_LENIENT_REQUESTS),
         }
     }
 }
@@ -412,6 +428,26 @@ mod tests {
         assert!(!config.streaming_dispatch().tool_dispatch());
         assert!(config.streaming_dispatch().reasoning_dispatch());
         assert_eq!(config.reasoning_field(), ReasoningField::Reasoning);
+    }
+
+    #[test]
+    fn anthropic_lenient_requests_default_off_and_follow_env() {
+        temp_env::with_var(
+            env_llm::DYN_ANTHROPIC_LENIENT_REQUESTS,
+            None::<&str>,
+            || {
+                assert!(!AnthropicApiConfig::default().lenient_requests());
+                assert!(!AnthropicApiConfig::new(true).lenient_requests());
+            },
+        );
+        temp_env::with_var(env_llm::DYN_ANTHROPIC_LENIENT_REQUESTS, Some("1"), || {
+            assert!(AnthropicApiConfig::default().lenient_requests());
+            assert!(AnthropicApiConfig::new(true).lenient_requests());
+            assert!(FrontendApiConfig::default().anthropic().lenient_requests());
+        });
+        let mut config = AnthropicApiConfig::new(true);
+        config.set_lenient_requests(true);
+        assert!(config.lenient_requests());
     }
 
     #[test]
