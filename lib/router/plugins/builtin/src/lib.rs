@@ -16,8 +16,8 @@ mod sticky_min_load;
 mod thunderagent;
 mod two_tier_cost_fn;
 pub use default::{
-    KVCR_POLICY_TYPE, default_factory, default_policy, default_policy_with_rng, kvcr_policy,
-    startup_policy_parameters,
+    KVCR_POLICY_TYPE, PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT, default_factory, default_policy,
+    default_policy_with_rng, default_role_policy_with_rng, kvcr_policy, startup_policy_parameters,
 };
 
 /// Registry every host links: the required default plus the routing modes

@@ -1062,3 +1062,112 @@ fn startup_policy_parameters_match_the_default_factory_for_every_role() {
         }
     }
 }
+
+/// Plain decode: one rank holds a single long context, the others many short ones.
+fn decode_rank_choice(config: &KvRouterConfig) -> (WorkerWithDpRank, f64) {
+    let (workers, mut request) = fixture(2, 160);
+    request.overlap = Default::default();
+    request.track_prefill_tokens = false;
+    let long_context = WorkerWithDpRank::new(0, 0);
+    for (worker, load) in &mut request.worker_loads {
+        *load = Default::default();
+        if *worker == long_context {
+            load.active_requests = 1;
+            load.active_decode_blocks = 100;
+        } else {
+            load.active_requests = 10;
+            load.active_decode_blocks = 20;
+        }
+    }
+    let policy = dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+        &SelectionConfig::from(config),
+        WorkerType::Decode,
+        RoutingPartitionRef::new("model", "default"),
+    ));
+    let weight = policy.runtime_config().unwrap().parameters()["decode_active_request_weight"]
+        .as_f64()
+        .unwrap();
+    let selected = policy
+        .select_worker(selection_input(&workers, &request, 16))
+        .unwrap()
+        .worker;
+    (selected, weight)
+}
+
+#[test]
+fn plain_decode_balances_request_counts_by_default() {
+    let (selected, weight) = decode_rank_choice(&KvRouterConfig::default());
+    assert_eq!(
+        weight,
+        dynamo_router_policies::PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT
+    );
+    assert_eq!(selected, WorkerWithDpRank::new(0, 0));
+}
+
+#[test]
+fn plain_decode_keeps_a_configured_request_weight() {
+    let config = KvRouterConfig {
+        decode_active_request_weight: 0.5,
+        ..Default::default()
+    };
+    let (selected, weight) = decode_rank_choice(&config);
+    assert_eq!(weight, 0.5);
+    // 0.5 per request does not outweigh 80 extra blocks: block balancing picks a short rank.
+    assert_ne!(selected, WorkerWithDpRank::new(0, 0));
+}
+
+#[test]
+fn request_weight_default_applies_only_to_plain_decode() {
+    for (role, conditional_disagg_enabled) in [
+        (WorkerType::Aggregated, false),
+        (WorkerType::Prefill, false),
+        (WorkerType::Decode, true),
+    ] {
+        let config = KvRouterConfig {
+            conditional_disagg_enabled,
+            ..Default::default()
+        };
+        let startup = dynamo_router_policies::startup_policy_parameters(
+            &SelectionConfig::from(&config),
+            role,
+        );
+        assert_eq!(
+            startup["decode_active_request_weight"], 0.0,
+            "role={role:?} conditional_disagg={conditional_disagg_enabled}"
+        );
+    }
+}
+
+#[test]
+fn role_policy_resolves_the_request_weight_as_the_factory_does() {
+    let weight = |config: &KvRouterConfig, role| {
+        dynamo_router_policies::default_role_policy_with_rng(
+            SelectionConfig::from(config),
+            role,
+            "test",
+            Some(Arc::new(Mutex::new(fastrand::Rng::with_seed(7)))),
+        )
+        .runtime_config()
+        .unwrap()
+        .parameters()["decode_active_request_weight"]
+            .as_f64()
+            .unwrap()
+    };
+    let disagg = KvRouterConfig::default();
+    assert_eq!(
+        weight(&disagg, WorkerType::Decode),
+        dynamo_router_policies::PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT
+    );
+    assert_eq!(weight(&disagg, WorkerType::Aggregated), 0.0);
+    assert_eq!(weight(&disagg, WorkerType::Prefill), 0.0);
+    let conditional = KvRouterConfig {
+        conditional_disagg_enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(weight(&conditional, WorkerType::Decode), 0.0);
+    let configured = KvRouterConfig {
+        decode_active_request_weight: 32.0,
+        ..Default::default()
+    };
+    assert_eq!(weight(&configured, WorkerType::Decode), 32.0);
+}

@@ -85,7 +85,7 @@ The router uses a cost function that combines cache-aware prefill cost, potentia
    - `fetchable_blocks` are the prompt blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), beyond the blocks it holds on device, in host memory, or on disk. Only the [`kvcr` policy](configuration-and-tuning.md#worker-selection-policies) credits them; for the default policy they are `0`
    - The combined cache credit is clamped so adjusted prefill blocks cannot become negative
    - `prefill_load_scale` controls adjusted prompt-side load relative to potential decode blocks
-   - `decode_active_request_weight` defaults to `0`; use a positive value only when decode step latency depends materially on active batch size
+   - `decode_active_request_weight` defaults to `200` on disaggregated decode workers without conditional disaggregation, where it keeps request counts balanced across data-parallel ranks, and to `0` elsewhere; on those other roles, use a positive value only when decode step latency depends materially on active batch size
    - Higher overlap credits favor cache reuse (improving TTFT), while lower credits prioritize even load distribution (improving ITL)
 
    The experimental conditional-disaggregation path has a decode-worker exception. When the decode worker does not track prefill tokens and a positive overlap credit permits conditional prefill bypass, its score is `max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`; it does not add the ordinary prefill term.

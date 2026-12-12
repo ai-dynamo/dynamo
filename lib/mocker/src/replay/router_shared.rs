@@ -235,8 +235,8 @@ pub(super) fn replay_selector(config: &KvRouterConfig) -> anyhow::Result<Default
 
 /// The selector of one replay worker pool. A worker-selection policy that `config` selects for
 /// `worker_type` resolves from `router_plugins` (the policies Dynamo ships when `None`) and is
-/// built by its registered factory. Otherwise the selector runs Dynamo's default, which
-/// `selector_seed` seeds.
+/// built by its registered factory. Otherwise the selector runs Dynamo's default, resolved for
+/// `worker_type` as the live router resolves it, which `selector_seed` seeds.
 pub(super) fn replay_selector_with_seed(
     config: &KvRouterConfig,
     worker_type: WorkerType,
@@ -262,10 +262,12 @@ pub(super) fn replay_selector_with_seed(
         ));
     }
 
-    Ok(match selector_seed {
-        Some(seed) => DefaultWorkerSelector::new_seeded(Some(selection_config), "replay", seed),
-        None => DefaultWorkerSelector::new(Some(selection_config), "replay"),
-    })
+    Ok(DefaultWorkerSelector::for_role(
+        selection_config,
+        "replay",
+        worker_type,
+        selector_seed,
+    ))
 }
 
 fn replay_plugins(
@@ -428,6 +430,44 @@ mod tests {
             error
                 .to_string()
                 .contains("unknown worker-selection policy type \"test\"")
+        );
+    }
+    #[test]
+    fn replay_default_selector_resolves_the_plain_decode_request_weight() {
+        let weight = |config: &KvRouterConfig, role| {
+            replay_selector_with_seed(config, role, None, Some(7))
+                .unwrap()
+                .runtime_control()
+                .runtime_config()
+                .unwrap()
+                .parameters()["decode_active_request_weight"]
+                .as_f64()
+                .unwrap()
+        };
+        // Disaggregated replay decodes as the live router does, not block-only.
+        let disagg = KvRouterConfig::default();
+        assert_eq!(
+            weight(&disagg, WorkerType::Decode),
+            dynamo_router_policies::PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT
+        );
+        assert_eq!(weight(&disagg, WorkerType::Aggregated), 0.0);
+        assert_eq!(weight(&disagg, WorkerType::Prefill), 0.0);
+        let conditional = KvRouterConfig {
+            conditional_disagg_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(weight(&conditional, WorkerType::Decode), 0.0);
+
+        // A clone keeps the role.
+        let decode = replay_selector_with_seed(&disagg, WorkerType::Decode, None, Some(7)).unwrap();
+        let clone = decode.clone();
+        assert_eq!(
+            clone
+                .runtime_control()
+                .runtime_config()
+                .unwrap()
+                .parameters()["decode_active_request_weight"],
+            dynamo_router_policies::PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT
         );
     }
 }

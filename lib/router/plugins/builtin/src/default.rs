@@ -48,6 +48,20 @@ pub fn default_policy_with_rng(
     runtime_policy(config, parameters, Preset::Default, worker_label, rng)
 }
 
+/// [`default_policy_with_rng`] for one worker role, resolved as [`default_factory`] resolves it:
+/// a plain decode role (decode without conditional disaggregation) scores no cache credit and
+/// takes [`PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT`] when no request weight is configured. Offline
+/// replay builds its default selector with this, so it routes as the live router does.
+pub fn default_role_policy_with_rng(
+    config: SelectionConfig,
+    role: WorkerType,
+    worker_label: &'static str,
+    rng: Option<Arc<Mutex<fastrand::Rng>>>,
+) -> WorkerSelectionPolicy {
+    let parameters = role_parameters(&config, role, PolicyParameters::from(&config));
+    runtime_policy(config, parameters, Preset::Default, worker_label, rng)
+}
+
 /// Construct the `kvcr` preset from configured policy parameters: the default cost plus credit for
 /// the blocks a worker could copy from a peer, weighted by `shared_cache_multiplier`. The selected
 /// worker is committed to the copy its cost assumed.
@@ -140,6 +154,28 @@ fn policy_for_role(
     )
 }
 
+/// Block-equivalent cost of each active request on a plain decode worker when no
+/// `decode_active_request_weight` is configured.
+///
+/// Plain decode has no cache credit, so with a zero weight it balances booked prompt blocks
+/// only: a rank holding a few long contexts repels new requests and a rank holding many short
+/// ones attracts them, and the request count per rank skews far more than its KV. Data-parallel
+/// decode ranks step together, so the rank with the most requests sets everyone's step time.
+/// A weight of a few hundred blocks per request keeps request counts close while blocks still
+/// break near-ties.
+pub const PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT: f64 = 200.0;
+
+/// The active-request weight a plain decode role scores with, and whether it is an explicit
+/// zero that brings back block-only balancing.
+fn plain_decode_request_weight(parameters: &PolicyParameters) -> (f64, bool) {
+    if parameters.decode_active_request_weight_configured {
+        let weight = parameters.decode_active_request_weight;
+        (weight, weight == 0.0)
+    } else {
+        (PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT, false)
+    }
+}
+
 fn role_parameters(
     config: &SelectionConfig,
     role: WorkerType,
@@ -149,14 +185,66 @@ fn role_parameters(
     // Plain decode has no cache inputs; expose its effective startup values so runtime
     // attempts to enable any cache credit are rejected by the input-capability check.
     if is_plain_decode {
+        let (decode_active_request_weight, block_only) = plain_decode_request_weight(&parameters);
+        if block_only {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "decode_active_request_weight is 0 on disaggregated decode workers: \
+                     decode routing balances prompt blocks only and can pile requests onto \
+                     the ranks with the shortest contexts. Leave it unset to use the default \
+                     of {PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT}."
+                );
+            });
+        }
         PolicyParameters {
             overlap_score_credit: 0.0,
             host_cache_hit_weight: 0.0,
             disk_cache_hit_weight: 0.0,
             shared_cache_multiplier: 0.0,
+            decode_active_request_weight,
             ..parameters
         }
     } else {
         parameters
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_decode_weight_defaults_when_unconfigured_and_flags_an_explicit_zero() {
+        let unconfigured = PolicyParameters::from(&SelectionConfig::default());
+        assert!(!unconfigured.decode_active_request_weight_configured);
+        assert_eq!(
+            plain_decode_request_weight(&unconfigured),
+            (PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT, false)
+        );
+
+        let explicit_zero = PolicyParameters {
+            decode_active_request_weight: 0.0,
+            decode_active_request_weight_configured: true,
+            ..unconfigured
+        };
+        assert_eq!(plain_decode_request_weight(&explicit_zero), (0.0, true));
+
+        let explicit = PolicyParameters {
+            decode_active_request_weight: 32.0,
+            decode_active_request_weight_configured: true,
+            ..unconfigured
+        };
+        assert_eq!(plain_decode_request_weight(&explicit), (32.0, false));
+    }
+
+    #[test]
+    fn policy_parameters_mark_a_set_weight_as_configured() {
+        let parameters: super::parameters::Parameters =
+            serde_json::from_value(serde_json::json!({"decode_active_request_weight": 0.0}))
+                .unwrap();
+        let resolved = parameters.resolve(&SelectionConfig::default());
+        assert!(resolved.decode_active_request_weight_configured);
+        assert_eq!(plain_decode_request_weight(&resolved), (0.0, true));
     }
 }
