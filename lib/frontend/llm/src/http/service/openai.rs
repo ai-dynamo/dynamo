@@ -7305,6 +7305,10 @@ async fn audio_speech(
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
     let stream = engine.generate(request).await.map_err(|e| {
+        if ctx.is_killed() {
+            inflight.mark_error(ErrorType::Cancelled);
+            return ErrorMessage::client_disconnected();
+        }
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
@@ -7315,11 +7319,15 @@ async fn audio_speech(
         err_response
     })?;
 
-    let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-        .await
-        .inspect_err(|error_response| {
-            inflight.mark_error(extract_error_type_from_response(error_response));
-        })?;
+    let stream = until_client_disconnects(
+        check_for_backend_error_info(stream, BackendErrorCheck::UntilFirstEvent),
+        &ctx,
+    )
+    .await
+    .inspect_err(|error_response| {
+        log_pre_commit_error(&request_id, error_response);
+        inflight.mark_error(extract_error_type_from_response(error_response));
+    })?;
 
     let mut http_queue_guard = Some(http_queue_guard);
     let stream = stream.inspect(move |response| {
@@ -7332,31 +7340,46 @@ async fn audio_speech(
 
     if streams_audio_chunks {
         let mut stream = Box::pin(stream);
-        let first_response = loop {
-            let Some(annotated) = stream.next().await else {
-                let err_response = ErrorMessage::internal_server_error(
-                    "Audio stream ended without producing data",
-                );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
-                return Err(err_response);
-            };
-            let annotated = annotated.ok().map_err(|e| {
-                let err_response = ErrorMessage::internal_server_error_with_details(
-                    "Audio stream failed before producing data",
-                    e.to_string(),
-                );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
-                err_response
-            })?;
-            let Some(response) = annotated.data else {
-                continue;
-            };
-            if response.status == "failed" {
-                inflight.mark_error(ErrorType::Validation);
-                return Ok((StatusCode::BAD_REQUEST, Json(response)).into_response());
-            }
-            if !response.data.is_empty() {
-                break response;
+        let first_response = {
+            let killed = ctx.killed();
+            tokio::pin!(killed);
+            loop {
+                let next = tokio::select! {
+                    () = &mut killed => {
+                        inflight.mark_error(ErrorType::Cancelled);
+                        return Err(ErrorMessage::client_disconnected());
+                    }
+                    item = stream.next() => item,
+                };
+                if ctx.is_killed() {
+                    inflight.mark_error(ErrorType::Cancelled);
+                    return Err(ErrorMessage::client_disconnected());
+                }
+                let Some(annotated) = next else {
+                    let err_response = ErrorMessage::internal_server_error(
+                        "Audio stream ended without producing data",
+                    );
+                    inflight.mark_error(extract_error_type_from_response(&err_response));
+                    return Err(err_response);
+                };
+                let annotated = annotated.ok().map_err(|e| {
+                    let err_response = ErrorMessage::internal_server_error_with_details(
+                        "Audio stream failed before producing data",
+                        e.to_string(),
+                    );
+                    inflight.mark_error(extract_error_type_from_response(&err_response));
+                    err_response
+                })?;
+                let Some(response) = annotated.data else {
+                    continue;
+                };
+                if response.status == "failed" {
+                    inflight.mark_error(ErrorType::Validation);
+                    return Ok((StatusCode::BAD_REQUEST, Json(response)).into_response());
+                }
+                if !response.data.is_empty() {
+                    break response;
+                }
             }
         };
 
@@ -7366,6 +7389,10 @@ async fn audio_speech(
             .map(|audio| audio_content_type(&audio.output_format))
             .unwrap_or("audio/wav");
         let first_chunks = decode_audio_chunks(&first_response).map_err(|e| {
+            if ctx.is_killed() {
+                inflight.mark_error(ErrorType::Cancelled);
+                return ErrorMessage::client_disconnected();
+            }
             let err_response = ErrorMessage::internal_server_error_with_details(
                 "Failed to decode audio stream",
                 e,
@@ -7374,10 +7401,19 @@ async fn audio_speech(
             err_response
         })?;
         if first_chunks.is_empty() {
+            if ctx.is_killed() {
+                inflight.mark_error(ErrorType::Cancelled);
+                return Err(ErrorMessage::client_disconnected());
+            }
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
             inflight.mark_error(extract_error_type_from_response(&err_response));
             return Err(err_response);
+        }
+
+        if ctx.is_killed() {
+            inflight.mark_error(ErrorType::Cancelled);
+            return Err(ErrorMessage::client_disconnected());
         }
 
         stream_handle.arm();
@@ -7455,6 +7491,10 @@ async fn audio_speech(
     let response = NvAudioSpeechResponse::from_annotated_stream(stream)
         .await
         .map_err(|e| {
+            if ctx.is_killed() {
+                inflight.mark_error(ErrorType::Cancelled);
+                return ErrorMessage::client_disconnected();
+            }
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
             inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -7463,6 +7503,10 @@ async fn audio_speech(
 
     // Check for failure before marking success
     if response.status == "failed" {
+        if ctx.is_killed() {
+            inflight.mark_error(ErrorType::Cancelled);
+            return Err(ErrorMessage::client_disconnected());
+        }
         // Without this the guard drops on its default and books this 400 as an
         // internal error.
         inflight.mark_error(ErrorType::Validation);
@@ -7476,6 +7520,10 @@ async fn audio_speech(
             .map(|audio| audio_content_type(&audio.output_format))
             .unwrap_or("audio/wav");
         let chunks = decode_audio_chunks(&response).map_err(|e| {
+            if ctx.is_killed() {
+                inflight.mark_error(ErrorType::Cancelled);
+                return ErrorMessage::client_disconnected();
+            }
             let err_response = ErrorMessage::internal_server_error_with_details(
                 "Failed to decode audio response",
                 e,
@@ -7484,6 +7532,10 @@ async fn audio_speech(
             err_response
         })?;
         if chunks.is_empty() {
+            if ctx.is_killed() {
+                inflight.mark_error(ErrorType::Cancelled);
+                return Err(ErrorMessage::client_disconnected());
+            }
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
             inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -7500,6 +7552,10 @@ async fn audio_speech(
             .header("content-length", content_length.to_string())
             .body(Body::from(audio_bytes))
             .map_err(|e| {
+                if ctx.is_killed() {
+                    inflight.mark_error(ErrorType::Cancelled);
+                    return ErrorMessage::client_disconnected();
+                }
                 let err_response = ErrorMessage::internal_server_error_with_details(
                     "Failed to build audio response",
                     e.to_string(),
@@ -7508,10 +7564,20 @@ async fn audio_speech(
                 err_response
             })?;
         inflight.mark_ok();
+        // If the engine context was killed (client disconnect), the response was
+        // assembled but never delivered. Override to cancelled.
+        if ctx.is_killed() {
+            inflight.mark_error(ErrorType::Cancelled);
+        }
         return Ok(response);
     }
 
     inflight.mark_ok();
+    // If the engine context was killed (client disconnect), the response was
+    // assembled but never delivered. Override to cancelled.
+    if ctx.is_killed() {
+        inflight.mark_error(ErrorType::Cancelled);
+    }
     Ok(Json(response).into_response())
 }
 

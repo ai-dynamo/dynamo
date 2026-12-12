@@ -211,10 +211,14 @@ impl
         let response_ctx = ctx.clone();
         let started = self.started.clone();
         let cancelled = self.cancelled.clone();
+        let kill_ctx = ctx.clone();
+        tokio::spawn(async move {
+            kill_ctx.killed().await;
+            cancelled.notify_one();
+        });
         let stream = stream! {
             started.notify_one();
             ctx.stopped().await;
-            cancelled.notify_one();
             yield Annotated::from_data(NvAudioSpeechResponse::empty());
         };
 
@@ -3117,6 +3121,345 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
 
     cancel_token.cancel();
     task.await.unwrap().unwrap();
+}
+
+#[derive(Default)]
+struct AudioYieldThenWaitForKillEngine {
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<NvAudioSpeechResponse>>,
+        Error,
+    > for AudioYieldThenWaitForKillEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateAudioSpeechRequest>,
+    ) -> Result<ManyOut<Annotated<NvAudioSpeechResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let response_ctx = ctx.clone();
+        let request_id = ctx.id().to_string();
+        let output_format = request.response_format.unwrap_or_else(|| "wav".to_string());
+        let model = request.model.unwrap_or_default();
+        let started = self.started.clone();
+        let cancelled = self.cancelled.clone();
+        let stream = stream! {
+            yield audio_response(
+                &request_id,
+                &model,
+                &output_format,
+                b"complete-audio",
+                "completed",
+            );
+            started.notify_one();
+            ctx.stopped().await;
+            cancelled.notify_one();
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), response_ctx))
+    }
+}
+
+#[derive(Default)]
+struct AudioYieldOnKillEngine {
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<NvAudioSpeechResponse>>,
+        Error,
+    > for AudioYieldOnKillEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateAudioSpeechRequest>,
+    ) -> Result<ManyOut<Annotated<NvAudioSpeechResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let response_ctx = ctx.clone();
+        let request_id = ctx.id().to_string();
+        let output_format = request.response_format.unwrap_or_else(|| "pcm".to_string());
+        let model = request.model.unwrap_or_default();
+        let started = self.started.clone();
+        let cancelled = self.cancelled.clone();
+        let kill_ctx = ctx.clone();
+        tokio::spawn(async move {
+            kill_ctx.killed().await;
+            cancelled.notify_one();
+        });
+        let stream = stream! {
+            // Leading empty frame passes `until_client_disconnects` so the
+            // streaming `first_response` loop and pre-arm kill guard run.
+            yield Annotated::from_data(NvAudioSpeechResponse::empty());
+            started.notify_one();
+            ctx.stopped().await;
+            yield audio_response(
+                &request_id,
+                &model,
+                &output_format,
+                b"buffered-pcm-chunk",
+                "in_progress",
+            );
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), response_ctx))
+    }
+}
+
+struct AudioStayPendingEngine {
+    emit_empty_first: bool,
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+}
+
+impl AudioStayPendingEngine {
+    fn new(emit_empty_first: bool) -> Self {
+        Self {
+            emit_empty_first,
+            started: Arc::new(tokio::sync::Notify::new()),
+            cancelled: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<NvAudioSpeechResponse>>,
+        Error,
+    > for AudioStayPendingEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateAudioSpeechRequest>,
+    ) -> Result<ManyOut<Annotated<NvAudioSpeechResponse>>, Error> {
+        let (_request, context) = request.transfer(());
+        let ctx = context.context();
+        let response_ctx = ctx.clone();
+        let emit_empty_first = self.emit_empty_first;
+        let started = self.started.clone();
+        let cancelled = self.cancelled.clone();
+        let kill_ctx = ctx.clone();
+        tokio::spawn(async move {
+            kill_ctx.killed().await;
+            cancelled.notify_one();
+        });
+        let stream = stream! {
+            if emit_empty_first {
+                yield Annotated::from_data(NvAudioSpeechResponse::empty());
+            }
+            started.notify_one();
+            std::future::pending::<()>().await;
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), response_ctx))
+    }
+}
+
+async fn assert_audio_disconnect_cancelled(
+    engine: OpenAIAudiosStreamingEngine,
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+    body: serde_json::Value,
+    request_type: RequestType,
+) {
+    const MODEL: &str = "audio-model";
+
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    service
+        .enable_model_endpoint(EndpointType::Audios, true)
+        .unwrap();
+    let state = service.state_clone();
+    let card = ModelDeploymentCard::with_name_only(MODEL);
+    state
+        .manager()
+        .add_audios_model(MODEL, card.mdcsum(), engine)
+        .unwrap();
+    let metrics = state.metrics_clone();
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+
+    let request_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/audio/speech"))
+            .json(&body)
+            .send()
+            .await
+    });
+
+    timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("audio engine should have started");
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    timeout(std::time::Duration::from_secs(2), cancelled.notified())
+        .await
+        .expect("disconnect must cancel the audio engine context");
+
+    wait_for_counter(
+        &metrics,
+        MODEL,
+        &Endpoint::Audios,
+        &request_type,
+        &Status::Error,
+        &ErrorType::Cancelled,
+        1,
+    )
+    .await;
+    assert_eq!(
+        metrics.get_request_counter(
+            MODEL,
+            &Endpoint::Audios,
+            &request_type,
+            &Status::Success,
+            &ErrorType::None,
+        ),
+        0,
+    );
+    assert_eq!(
+        metrics.get_request_counter(
+            MODEL,
+            &Endpoint::Audios,
+            &request_type,
+            &Status::Error,
+            &ErrorType::Internal,
+        ),
+        0,
+    );
+    // Give the connection monitor task a scheduling window so a second
+    // disconnect from an armed stream handle would be observed here.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        metrics.get_client_disconnect_count(),
+        1,
+        "one disconnect must be recorded once",
+    );
+    let cancellation_labels = dynamo_metrics::request::CancellationLabels {
+        model: MODEL.to_string(),
+        endpoint: Endpoint::Audios.to_string(),
+        request_type: request_type.as_str().to_string(),
+    };
+    assert_eq!(
+        metrics.get_cancellation_count(&cancellation_labels),
+        1,
+        "one disconnect must be one cancellation",
+    );
+    assert_eq!(
+        metrics.get_inflight_count(MODEL),
+        0,
+        "the handler must release its inflight slot",
+    );
+
+    token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_audio_speech_unary_disconnect_is_metered_as_cancelled() {
+    const MODEL: &str = "audio-model";
+
+    for body in [
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "mp3",
+            "data_source": "url"
+        }),
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "mp3"
+        }),
+    ] {
+        let engine = Arc::new(FirstAudioGateEngine::default());
+        assert_audio_disconnect_cancelled(
+            engine.clone(),
+            engine.started.clone(),
+            engine.cancelled.clone(),
+            body,
+            RequestType::Unary,
+        )
+        .await;
+    }
+
+    for body in [
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "mp3",
+            "data_source": "url"
+        }),
+        serde_json::json!({
+            "model": MODEL,
+            "input": "hello",
+            "response_format": "mp3"
+        }),
+    ] {
+        let engine = Arc::new(AudioYieldThenWaitForKillEngine::default());
+        assert_audio_disconnect_cancelled(
+            engine.clone(),
+            engine.started.clone(),
+            engine.cancelled.clone(),
+            body,
+            RequestType::Unary,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_audio_speech_streaming_disconnect_before_first_chunk_is_metered_as_cancelled() {
+    const MODEL: &str = "audio-model";
+    let pcm_body = serde_json::json!({
+        "model": MODEL,
+        "input": "hello",
+        "response_format": "pcm"
+    });
+
+    let engine = Arc::new(FirstAudioGateEngine::default());
+    assert_audio_disconnect_cancelled(
+        engine.clone(),
+        engine.started.clone(),
+        engine.cancelled.clone(),
+        pcm_body.clone(),
+        RequestType::Stream,
+    )
+    .await;
+
+    for emit_empty_first in [false, true] {
+        let stay_pending = Arc::new(AudioStayPendingEngine::new(emit_empty_first));
+        assert_audio_disconnect_cancelled(
+            stay_pending.clone(),
+            stay_pending.started.clone(),
+            stay_pending.cancelled.clone(),
+            pcm_body.clone(),
+            RequestType::Stream,
+        )
+        .await;
+    }
+
+    let yield_on_kill = Arc::new(AudioYieldOnKillEngine::default());
+    assert_audio_disconnect_cancelled(
+        yield_on_kill.clone(),
+        yield_on_kill.started.clone(),
+        yield_on_kill.cancelled.clone(),
+        pcm_body,
+        RequestType::Stream,
+    )
+    .await;
 }
 
 /// Audio engine that must not receive a request. The frontend rejects the

@@ -394,3 +394,107 @@ async fn client_disconnect_cancels_transcription() {
 
     service.shutdown().await;
 }
+
+#[derive(Default)]
+struct YieldThenWaitForKillTranscriptionEngine {
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateAudioTranscriptionRequest>,
+        ManyOut<Annotated<NvAudioTranscriptionResponse>>,
+        Error,
+    > for YieldThenWaitForKillTranscriptionEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateAudioTranscriptionRequest>,
+    ) -> Result<ManyOut<Annotated<NvAudioTranscriptionResponse>>, Error> {
+        let (_request, context) = request.transfer(());
+        let context = context.context();
+        let stream_context = context.clone();
+        let started = self.started.clone();
+        let cancelled = self.cancelled.clone();
+
+        let stream = async_stream::stream! {
+            yield Annotated::from_data(NvAudioTranscriptionResponse {
+                text: "partial".to_string(),
+                usage: None,
+                language: None,
+                duration: None,
+                segments: None,
+                words: None,
+            });
+            started.notify_one();
+            stream_context.stopped().await;
+            cancelled.notify_one();
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), context))
+    }
+}
+
+#[tokio::test]
+async fn client_disconnect_after_response_item_is_metered_as_cancelled() {
+    let engine = Arc::new(YieldThenWaitForKillTranscriptionEngine::default());
+    let service = TestService::start_with_engine(engine.clone()).await;
+
+    let base_url = service.base_url.clone();
+    let client = service.client.clone();
+    let request_task = tokio::spawn(async move {
+        let form = reqwest::multipart::Form::new()
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(b"audio".to_vec())
+                    .file_name("sample.wav")
+                    .mime_str("audio/wav")
+                    .unwrap(),
+            )
+            .text("language", "en")
+            .text("response_format", "json");
+        client
+            .post(format!("{base_url}/v1/audio/transcriptions"))
+            .multipart(form)
+            .send()
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), engine.started.notified())
+        .await
+        .expect("transcription engine should have yielded its item");
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(2), engine.cancelled.notified())
+        .await
+        .expect("client disconnect did not cancel transcription inference");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.metrics.get_request_counter(
+            MODEL,
+            &Endpoint::Transcriptions,
+            &RequestType::Unary,
+            &Status::Error,
+            &MetricErrorType::Cancelled,
+        ) != 1
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("client disconnect was not recorded as a cancelled request");
+    assert_eq!(
+        service.metrics.get_request_counter(
+            MODEL,
+            &Endpoint::Transcriptions,
+            &RequestType::Unary,
+            &Status::Success,
+            &MetricErrorType::None,
+        ),
+        0,
+    );
+
+    service.shutdown().await;
+}
