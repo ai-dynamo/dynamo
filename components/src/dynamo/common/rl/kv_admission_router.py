@@ -1,31 +1,62 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Real-KV-calibrated per-worker session admission and routing for agentic RL.
+"""KV-aware per-worker session admission and routing for multi-turn agentic RL.
 
-Combines Dynamo's runtime-free Rust :class:`dynamo._core.SelectionService`
-(RadixTree prefix overlap, SlotTracker active-block accounting, and hard
-session affinity) with a live engine-KV-calibrated Model-Predictive Control
-(MPC) session admission gate:
+Background & Motivation
+-----------------------
+In long-horizon agentic RL rollouts (e.g., 50+ turns per trajectory, 100K+
+tokens per session), hundreds of multi-turn trajectories run concurrently on a
+pool of inference replicas (SGLang / vLLM):
 
-- **Turn-1 vs Turn-2..N separation (zero head-of-line blocking)**: Only newly
-  arriving (Turn-1) sessions wait in the admission queue when workers are at
-  KV capacity. Already-admitted multi-turn sessions (Turn 2..N, plus partial
-  rollout resumes after colocate weight-sync aborts) bypass the Turn-1 queue
-  and route immediately to their affinity-pinned worker.
-- **Anti-siphoning Lookahead KV + MPC per-worker capacity**: Estimates the
-  cluster-wide EMA per-session KV footprint
-  ``k_bar = sum(kv_j) / sum(active_j)`` (frozen across RL ``sleep`` and
-  wake-up re-prefill windows) and computes each worker's effective per-session
-  footprint ``k_eff_i = max(k_bar, max(kv_i, kv_proj_i) / active_i)`` so:
-    1. Workers holding young/short trajectories are capped at
-       ``floor(kv_target / k_bar)`` — eliminating delayed-feedback siphoning.
-    2. Workers holding unusually heavy trajectories shrink *independently* to
-       ``floor(kv_target / k_local_i)`` without throttling healthy peers or
-       suffering AIMD integral windup.
-- **Zero-intrusion Ray RL integration**: Exports :data:`DynamoRLRayRouter`
-  (``@ray.remote(max_concurrency=4096)``) compatible with Ray-based RL rollout frameworks (e.g. ``verl``)
-  ``rollout.router_config_path`` plugin loading.
+1. **Static concurrency breaks**: Setting a fixed limit too low leaves GPUs
+   under-utilized; setting it too high overflows KV cache, causing request
+   retraction, prefix cache thrashing, and throughput collapse.
+2. **Naive per-worker KV routing breaks ("delayed-feedback siphoning")**:
+   When a worker finishes several long trajectories, its KV usage temporarily
+   drops. If the router floods it with many brand-new (Turn-1) sessions that
+   look tiny right now, all of them grow together 10-20 minutes later and
+   blow up that worker's KV cache.
+3. **Global throttling and AIMD are suboptimal**: Throttling the whole cluster
+   when one worker gets heavy wastes healthy peers, while classic AIMD
+   backoffs over-shrink on transient chunked-prefill queues.
+4. **Colocated RL sleep / wake-up**: Between rollout steps, engines sleep for
+   policy training and wake up with empty KV caches while hundreds of in-flight
+   trajectories re-prefill. Admission must freeze during both windows.
+
+How This Module Solves It
+-------------------------
+- **Turn-1 vs Turn-2..N separation**: Only brand-new (Turn-1) sessions wait in
+  the admission queue when workers are full. Already-admitted sessions
+  (Turn 2..N) bypass the queue and always go straight to their pinned worker
+  so prefix caches stay hot and running trajectories never stall.
+- **Per-worker KV capacity estimation**: Periodically scrapes each worker's
+  ``/metrics`` endpoint to estimate the cluster-wide average KV footprint per
+  active session (``k_bar = sum(kv) / sum(active)``). Each worker's session cap
+  is set directly from ``floor(kv_target / max(k_bar, k_local))``:
+  - Workers with young/short sessions are capped using ``k_bar`` so they do
+    not siphon excess Turn-1 sessions.
+  - Workers with unusually long sessions shrink independently using their own
+    ``k_local`` without slowing down healthy peers.
+- **Colocate sleep / re-prefill freeze**: Detects sleep (0 running, ~0% KV) and
+  wake-up re-prefill bursts, holding Turn-1 admission and freezing ``k_bar``
+  until steady decoding resumes.
+- **Dynamo SelectionService + Ray plugin**: Runs atop Dynamo's in-process Rust
+  ``dynamo._core.SelectionService`` (session affinity, reservation tracking,
+  optional prefix overlap) and exposes ``DynamoRLRayRouter`` for zero-intrusion
+  plugin loading via ``router_config_path`` (e.g., in ``verl``).
+
+Main Components
+---------------
+- Metrics helpers: :class:`WorkerKVMetrics`, :func:`parse_worker_kv_metrics`,
+  :func:`_scrape_worker_metrics_sync` — fetch & parse SGLang/vLLM ``/metrics``.
+- Config & state: :class:`KVAdmissionConfig`, :class:`_WorkerState`.
+- Core controller: :class:`DynamoKVAdmissionController` — pure ``asyncio``
+  controller handling admission/routing (``admit_or_route``), lifecycle
+  updates (``release_turn``, ``release_session``), and background KV-based
+  capacity updates (``observe_metrics``, ``_poll_loop``).
+- Ray adapter: :class:`_DynamoRLRayRouterImpl` / :data:`DynamoRLRayRouter` —
+  thin Ray actor wrapper implementing the rollout load-balancer interface.
 """
 
 from __future__ import annotations
@@ -286,6 +317,7 @@ class DynamoKVAdmissionController:
         self._stopped: bool = False
 
     def _register_worker_state(self, address: str) -> _WorkerState:
+        """Create and register tracking state for a new inference worker."""
         if address in self._workers:
             return self._workers[address]
         cfg = self.config
@@ -306,6 +338,7 @@ class DynamoKVAdmissionController:
         return st
 
     def _maybe_create_selection_service(self) -> Any | None:
+        """Lazily create the in-process Rust SelectionService if enabled and installed."""
         if self._selection_service is not None:
             return self._selection_service
         if not self.config.use_selection_service:
@@ -339,6 +372,7 @@ class DynamoKVAdmissionController:
         return self._selection_service
 
     async def _upsert_worker_to_selection_service(self, st: _WorkerState) -> None:
+        """Register one worker endpoint into SelectionService (idempotent)."""
         svc = self._selection_service
         if svc is None or st.address in self._sel_svc_upserted:
             return
@@ -406,6 +440,7 @@ class DynamoKVAdmissionController:
                 pass
 
     async def add_workers(self, addresses: Sequence[str]) -> None:
+        """Dynamically add inference workers and wake queued Turn-1 sessions."""
         for addr in addresses:
             addr_s = str(addr).strip()
             if not addr_s:
@@ -416,6 +451,7 @@ class DynamoKVAdmissionController:
         self._wake_t1_waiters()
 
     async def remove_workers(self, addresses: Sequence[str]) -> None:
+        """Remove inference workers and unbind sessions pinned to them."""
         for addr in addresses:
             st = self._workers.pop(addr, None)
             if st is None:
@@ -440,6 +476,7 @@ class DynamoKVAdmissionController:
         return self._kv_per_session
 
     def _effective_kv(self, st: _WorkerState, live_kv: float | None = None) -> float:
+        """Return lookahead KV usage: max(live KV, active * k_bar, live + recent admits)."""
         kv = st.kv_usage if live_kv is None else live_kv
         if self._kv_per_session > 0.0:
             lookahead = st.active * self._kv_per_session
@@ -449,9 +486,11 @@ class DynamoKVAdmissionController:
         return kv + (1.5 / max(1, st.c_max)) * st.admitted_since_poll
 
     def _is_sustained_queued(self, st: _WorkerState) -> bool:
+        """Return True only when a worker stays heavily queued across multiple polls."""
         return st.consec_queued_polls >= max(1, int(self.config.sustained_queue_polls))
 
     def _is_worker_hard_blocked(self, st: _WorkerState) -> bool:
+        """Return True if a worker must stop accepting new Turn-1 sessions for safety."""
         if self._engine_paused or self._in_reprefill:
             return True
         if st.active < st.c_min:
@@ -469,6 +508,7 @@ class DynamoKVAdmissionController:
         self,
         overlap_by_wid: Mapping[int, float] | None = None,
     ) -> _WorkerState | None:
+        """Pick the lowest effective-KV worker with free capacity (optional prefix tie-break)."""
         eligible = [
             st
             for st in self._workers.values()
@@ -487,6 +527,7 @@ class DynamoKVAdmissionController:
         return min(eligible, key=_score)
 
     def _wake_t1_waiters(self) -> None:
+        """Admit queued Turn-1 sessions in FIFO order while eligible workers have capacity."""
         while self._t1_waiters:
             # Drop already-cancelled futures first.
             sid, fut = self._t1_waiters[0]
@@ -509,6 +550,7 @@ class DynamoKVAdmissionController:
             fut.set_result(st.address)
 
     def _rollback_admission(self, session_id: str, server_id: str) -> None:
+        """Undo a Turn-1 slot assignment if the waiting coroutine was cancelled."""
         if self._active_sessions.get(session_id) == server_id:
             self._active_sessions.pop(session_id, None)
             self._session_last_seen.pop(session_id, None)
@@ -520,6 +562,7 @@ class DynamoKVAdmissionController:
     async def _query_overlap_ratios(
         self, prompt_ids: Sequence[int] | None
     ) -> dict[int, float] | None:
+        """Query Rust SelectionService RadixTree for per-worker prompt prefix overlap."""
         if (
             not self.config.enable_prompt_overlap
             or self._selection_service is None
@@ -552,6 +595,7 @@ class DynamoKVAdmissionController:
         is_turn1: bool,
         prompt_ids: Sequence[int] | None,
     ) -> str | None:
+        """Record a per-turn reservation and session affinity binding in SelectionService."""
         svc = self._selection_service
         if svc is None or st.address not in self._sel_svc_upserted:
             return None
@@ -882,6 +926,7 @@ class DynamoKVAdmissionController:
         return {a: st.target for a, st in self._workers.items()}
 
     async def _poll_once(self) -> None:
+        """Concurrently scrape /metrics from all workers and run one observe_metrics tick."""
         addrs = list(self._workers.keys())
         if not addrs:
             return
@@ -904,6 +949,7 @@ class DynamoKVAdmissionController:
         self.observe_metrics(metrics)
 
     async def _poll_loop(self) -> None:
+        """Background loop polling worker /metrics every poll_interval_s seconds."""
         while not self._stopped:
             try:
                 await self._poll_once()
@@ -914,6 +960,7 @@ class DynamoKVAdmissionController:
             await asyncio.sleep(max(0.2, float(self.config.poll_interval_s)))
 
     def _maybe_log_status(self, now: float, state: str, *, force: bool = False) -> None:
+        """Emit a compact cluster-wide telemetry summary on target changes or log_interval_s."""
         if not force and (now - self._last_log_ts) < self.config.log_interval_s:
             return
         self._last_log_ts = now
@@ -964,6 +1011,7 @@ class DynamoKVAdmissionController:
         )
 
     def get_status(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of per-worker targets, active counts, and KV."""
         ws = list(self._workers.values())
         return {
             "workers": {
