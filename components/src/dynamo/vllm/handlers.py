@@ -4625,7 +4625,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 async for res in gen:
                     if nvtx_stages.first_output_pending:
                         nvtx_stages.first_output()
-                    logger.debug(f"kv transfer params: {res.kv_transfer_params}")
+                    logger.debug("kv transfer params: %s", res.kv_transfer_params)
 
                     token_ids = res.outputs[0].token_ids if res.outputs else []
 
