@@ -3161,6 +3161,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-runtime",
  "futures",
+ "http-body 1.0.1",
  "parking_lot",
  "prost 0.13.5",
  "rmp",
@@ -3171,6 +3172,7 @@ dependencies = [
  "tokio-util",
  "tonic 0.13.1",
  "tonic-build 0.13.1",
+ "tower",
  "tracing",
  "uuid",
 ]

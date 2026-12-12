@@ -8,16 +8,16 @@ use bytes::Bytes;
 use dynamo_backend_common::experimental::actions::{ActionFrame, ActionFrameKind};
 use rmp::Marker;
 use serde::Deserialize;
+use tonic::transport::Channel;
 
-use crate::{Client, wire::Observation};
+use crate::wire::Observation;
 
 const UNSUPPORTED_DATA: u16 = 1003;
 const INVALID_PAYLOAD: u16 = 1007;
 const INTERNAL_ERROR: u16 = 1011;
 
 // MessagePack structs deserialize from arrays in declaration order. Borrow the image bytes
-// from the WebSocket frame so decoding a tagged observation does not copy its cameras. The
-// gRPC encode then copies an observation once, tagged or stock.
+// from the WebSocket frame so decoding a tagged observation does not copy its cameras.
 #[derive(Deserialize)]
 struct Envelope<'a> {
     version: &'a str,
@@ -94,7 +94,7 @@ impl PolicyRequest {
     /// `unbudgeted` bounds a request that carries no `remaining_ms`, which includes every
     /// stock request. Without it, a scheduler that stops answering would hold the session,
     /// and every stock observation queued behind this one, for as long as it stays connected.
-    pub async fn predict(self, mut client: Client, unbudgeted: Duration) -> ActionFrame {
+    pub async fn predict(self, channel: Channel, unbudgeted: Duration) -> ActionFrame {
         let id = self.observation.request_id.clone();
         let mut request = tonic::Request::new(self.observation);
         // A budget also travels as the gRPC deadline, for the scheduler; a request that
@@ -110,7 +110,8 @@ impl PolicyRequest {
             None => unbudgeted,
         };
         let deadline = Instant::now() + budget;
-        let reply = match tokio::time::timeout(budget, client.predict(request)).await {
+        let reply = match tokio::time::timeout(budget, crate::predict::send(channel, request)).await
+        {
             Ok(reply) => reply,
             Err(_) => Err(tonic::Status::deadline_exceeded(
                 "no reply within the budget",

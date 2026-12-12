@@ -3815,6 +3815,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-runtime",
  "futures",
+ "http-body 1.0.1",
  "hyper-util",
  "parking_lot",
  "prost 0.13.5",

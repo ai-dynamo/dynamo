@@ -22,6 +22,7 @@ bytes.workspace = true
 dynamo-backend-common.workspace = true
 dynamo-runtime.workspace = true
 futures.workspace = true
+http-body = "1"
 parking_lot.workspace = true
 prost.workspace = true
 rmp.workspace = true
@@ -31,6 +32,7 @@ serde_bytes.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
+tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
@@ -40,4 +42,3 @@ tonic-build.workspace = true
 [dev-dependencies]
 hyper-util = { workspace = true, features = ["tokio"] }
 tokio-stream = { workspace = true, features = ["net"] }
-tower.workspace = true

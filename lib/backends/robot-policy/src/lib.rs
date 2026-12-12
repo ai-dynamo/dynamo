@@ -11,6 +11,7 @@ use std::{
 
 mod openpi;
 pub mod plugin;
+mod predict;
 
 use bytes::Bytes;
 use dynamo_backend_common::{
@@ -52,7 +53,6 @@ const REPLICA_STOPPED: u16 = 1012;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // Room for the bounded IDs and protobuf headers around one OpenPI frame.
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
-type Client = PolicySchedulerClient<Channel>;
 
 /// Why a replica cannot serve.
 enum ProbeFailure {
@@ -80,7 +80,7 @@ impl std::fmt::Display for ProbeFailure {
 /// One gRPC policy scheduler replica, hosted directly by Dynamo as a single [`ActionEngine`].
 struct PolicyReplica {
     url: String,
-    client: Client,
+    channel: Channel,
     /// Whether the last `Describe` round found the replica serving. False until `start` has.
     is_serving: AtomicBool,
     /// The model `start` found. A later `Describe` that reports another one fails.
@@ -90,10 +90,10 @@ struct PolicyReplica {
 }
 
 impl PolicyReplica {
-    fn new(url: String, client: Client) -> Self {
+    fn new(url: String, channel: Channel) -> Self {
         Self {
             url,
-            client,
+            channel,
             is_serving: AtomicBool::new(false),
             model: OnceLock::new(),
             metadata: RwLock::new(Bytes::new()),
@@ -107,16 +107,17 @@ impl PolicyReplica {
         let channel = lazy_channel(endpoint, |endpoint| {
             endpoint
                 .connect_timeout(PROBE_TIMEOUT)
+                // Receive one maximum-sized reply per stream and allow the
+                // session's concurrent replies to share the connection.
+                .initial_stream_window_size(MAX_RPC_BYTES as u32)
+                .initial_connection_window_size((MAX_PENDING_PER_SESSION * MAX_RPC_BYTES) as u32)
                 // A host that vanishes sends no FIN or RST. Fail its calls in flight and
                 // reconnect, instead of waiting for TCP to give up on the connection.
                 .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
                 .keep_alive_timeout(KEEPALIVE_TIMEOUT)
                 .keep_alive_while_idle(true)
         })?;
-        let client = Client::new(channel)
-            .max_encoding_message_size(MAX_RPC_BYTES)
-            .max_decoding_message_size(MAX_RPC_BYTES);
-        Ok(Self::new(endpoint.as_str().to_string(), client))
+        Ok(Self::new(endpoint.as_str().to_string(), channel))
     }
 
     /// Records what a health round found, and logs it when the round before found otherwise.
@@ -136,7 +137,8 @@ impl PolicyReplica {
     /// One `Describe` round, at start and in every health round. Caches the metadata of a
     /// replica that serves, and returns the model it reports.
     async fn describe(&self) -> Result<String, ProbeFailure> {
-        let mut client = self.client.clone();
+        let mut client = PolicySchedulerClient::new(self.channel.clone())
+            .max_decoding_message_size(MAX_RPC_BYTES);
         let describe = client.describe(DescribeRequest {});
         let info = match tokio::time::timeout(PROBE_TIMEOUT, describe).await {
             Err(_) => return Err(ProbeFailure::NoAnswer),
@@ -251,7 +253,7 @@ impl ActionEngine for PolicyReplica {
             .0
             .take()
             .ok_or_else(|| invalid_argument("session has no input"))?;
-        let client = self.client.clone();
+        let channel = self.channel.clone();
         let metadata = self.metadata.read().clone();
         let closed = self.closed.clone();
         let stop = context.clone();
@@ -267,7 +269,7 @@ impl ActionEngine for PolicyReplica {
             let mut last_turn: Option<oneshot::Receiver<()>> = None;
             // Limit both outstanding observations and buffered replies per robot.
             let replies = input.enumerate().map(|(index, frame)| {
-                let client = client.clone();
+                let channel = channel.clone();
                 let client_close = frame.kind == ActionFrameKind::Close;
                 let request = PolicyRequest::decode(frame, &session, index as u64);
                 let turn = match &request {
@@ -288,7 +290,7 @@ impl ActionEngine for PolicyReplica {
                         let _ = before.await;
                     }
                     match request {
-                        Ok(request) => request.predict(client, UNBUDGETED_PREDICT_TIMEOUT).await,
+                        Ok(request) => request.predict(channel, UNBUDGETED_PREDICT_TIMEOUT).await,
                         Err(close) => close,
                     }
                 }
