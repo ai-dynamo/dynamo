@@ -520,6 +520,7 @@ enum InferRequest {
     Tensor {
         request: NvCreateTensorRequest,
         set_raw_output_contents: bool,
+        model_version: String,
     },
     /// OpenAI Completions model request, with any request-template defaults applied.
     Completions(NvCreateCompletionRequest),
@@ -537,18 +538,20 @@ impl InferRequest {
     #[allow(clippy::result_large_err)]
     fn from_model_infer(
         state: &State,
-        request: ModelInferRequest,
+        mut request: ModelInferRequest,
         template: Option<&RequestTemplate>,
     ) -> Result<Self, Status> {
         let model = request.model_name.clone();
 
         if state.is_tensor_model(&model) {
             let set_raw_output_contents = !request.raw_input_contents.is_empty();
+            let model_version = std::mem::take(&mut request.model_version);
             let request = NvCreateTensorRequest::try_from(request)
                 .map_err(|e| Status::invalid_argument(format!("Failed to parse request: {}", e)))?;
             return Ok(InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
+                model_version,
             });
         }
 
@@ -584,7 +587,17 @@ impl InferRequest {
             InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
-            } => tensor_unary_response(state, request, set_raw_output_contents, metadata).await?,
+                model_version,
+            } => {
+                tensor_unary_response(
+                    state,
+                    request,
+                    set_raw_output_contents,
+                    metadata,
+                    model_version,
+                )
+                .await?
+            }
             InferRequest::Completions(completion_request) => {
                 if completion_request.inner.stream.unwrap_or(false) {
                     return Err(Status::invalid_argument(
@@ -625,6 +638,7 @@ impl InferRequest {
             InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
+                ..
             } => {
                 let stream = tensor_response_stream(state, request, true, metadata).await?;
                 let output = async_stream::try_stream! {
@@ -1384,6 +1398,7 @@ mod unary_tensor_metrics_tests {
             let response = NvCreateTensorResponse {
                 id: request.id,
                 model: request.model,
+                model_version: None,
                 tensors: vec![Tensor {
                     metadata: TensorMetadata {
                         name: "output".to_string(),
