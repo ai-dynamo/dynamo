@@ -227,27 +227,46 @@ def _install_test_capacity_preflight(stub, capacity=None):
         stub._bench_decode_capture_sizes = []
 
 
-def _make_request(status, num_tokens: int, num_computed_tokens: int = 0):
+_UNSET = object()
+
+
+def _make_request(
+    status,
+    num_tokens: int,
+    num_computed_tokens: int = 0,
+    kv_transfer_params: dict | None = None,
+):
     """Build a minimal stand-in for ``vllm.v1.request.Request``.
 
-    Only the three attributes read by ``_compute_queued`` are populated.
+    Populates the attributes read by ``_compute_queued``.
     """
     return SimpleNamespace(
         status=status,
         num_tokens=num_tokens,
         num_computed_tokens=num_computed_tokens,
+        kv_transfer_params=kv_transfer_params,
     )
 
 
-def _run_compute_queued(waiting, kv_holding_waiting):
+def _run_compute_queued(
+    waiting,
+    kv_holding_waiting,
+    *,
+    async_kv_waiting=_UNSET,
+    connector=_UNSET,
+):
     """Invoke the real ``InstrumentedScheduler._compute_queued`` on a stub.
 
     Bypasses ``__init__`` (which needs full vLLM config) and populates only
-    the two attributes the method reads.
+    the attributes the method reads.
     """
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     stub.waiting = waiting
     stub.kv_holding_waiting = kv_holding_waiting
+    if async_kv_waiting is not _UNSET:
+        stub.async_kv_waiting = async_kv_waiting
+    if connector is not _UNSET:
+        stub.connector = connector
     return InstrumentedScheduler._compute_queued(stub)
 
 
@@ -683,6 +702,125 @@ def test_kv_holding_waiting_for_remote_kvs_counts_as_queued_decode():
     # Classified as decode with KV = num_computed_tokens.
     assert q.num_decode_requests == 2
     assert q.sum_decode_kv_tokens == 1500
+
+
+def test_waiting_remote_prefill_before_kv_load_counts_as_queued_decode():
+    """Disagg decode-engine: remote-prefilled requests in WAITING before KV
+    load starts (num_computed_tokens == 0) count as queued decode using
+    num_tokens across both self.waiting and self.async_kv_waiting.
+    """
+    remote = {"do_remote_prefill": True}
+    connector = SimpleNamespace(
+        may_load_async=lambda req: bool(
+            req.kv_transfer_params and req.kv_transfer_params.get("do_remote_prefill")
+        )
+    )
+    q = _run_compute_queued(
+        waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=2000,
+                kv_transfer_params=remote,
+            )
+            for _ in range(3)
+        ],
+        kv_holding_waiting=[],
+        async_kv_waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=1500,
+                kv_transfer_params=remote,
+            ),
+        ],
+        connector=connector,
+    )
+    assert q.num_prefill_requests == 0
+    assert q.sum_prefill_tokens == 0
+    assert q.num_decode_requests == 4
+    assert q.sum_decode_kv_tokens == 3 * 2000 + 1500
+
+
+def test_kv_holding_waiting_promoted_after_remote_kv_received_counts_as_decode():
+    """Disagg decode-engine: once remote KV finishes loading, vLLM promotes
+    the request back to WAITING inside kv_holding_waiting with
+    num_computed_tokens = prompt_len - 1 until a running slot opens.
+    """
+    remote = {"do_remote_prefill": True}
+    q = _run_compute_queued(
+        waiting=[],
+        kv_holding_waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=2000,
+                num_computed_tokens=1999,
+                kv_transfer_params=remote,
+            )
+            for _ in range(2)
+        ],
+    )
+    assert q.num_prefill_requests == 0
+    assert q.sum_prefill_tokens == 0
+    assert q.num_decode_requests == 2
+    assert q.sum_decode_kv_tokens == 3998
+
+
+def test_waiting_remote_prefill_respects_connector_and_prefill_engine_flags():
+    """Connector absence or may_load_async=False keeps WAITING requests in
+    prefill, including prefill-side requests with do_remote_decode=True.
+    """
+    # Prefill engine: do_remote_decode=True, do_remote_prefill=False -> prefill.
+    prefill_connector = SimpleNamespace(
+        may_load_async=lambda req: bool(
+            req.kv_transfer_params and req.kv_transfer_params.get("do_remote_prefill")
+        )
+    )
+    q_prefill = _run_compute_queued(
+        waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=1024,
+                kv_transfer_params={
+                    "do_remote_decode": True,
+                    "do_remote_prefill": False,
+                },
+            ),
+        ],
+        kv_holding_waiting=[],
+        connector=prefill_connector,
+    )
+    assert q_prefill.num_prefill_requests == 1
+    assert q_prefill.sum_prefill_tokens == 1024
+    assert q_prefill.num_decode_requests == 0
+
+    # Non-disagg engine (connector=None): WAITING stays prefill even if
+    # kv_transfer_params is present.
+    q_no_conn = _run_compute_queued(
+        waiting=[
+            _make_request(
+                RequestStatus.WAITING,
+                num_tokens=512,
+                kv_transfer_params={"do_remote_prefill": True},
+            ),
+        ],
+        kv_holding_waiting=[],
+        connector=None,
+    )
+    assert q_no_conn.num_prefill_requests == 1
+    assert q_no_conn.sum_prefill_tokens == 512
+    assert q_no_conn.num_decode_requests == 0
+
+    # Custom connector returning may_load_async=True without do_remote_prefill.
+    custom_connector = SimpleNamespace(may_load_async=lambda _req: True)
+    q_custom = _run_compute_queued(
+        waiting=[
+            _make_request(RequestStatus.WAITING, num_tokens=768),
+        ],
+        kv_holding_waiting=[],
+        connector=custom_connector,
+    )
+    assert q_custom.num_prefill_requests == 0
+    assert q_custom.num_decode_requests == 1
+    assert q_custom.sum_decode_kv_tokens == 768
 
 
 def test_kv_holding_waiting_for_structured_output_counts_as_queued_prefill():

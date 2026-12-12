@@ -130,7 +130,8 @@ class QueuedRequestMetrics(
     until a request is actually scheduled.
     """
 
-    # Number of queued prefill requests (status=WAITING).
+    # Number of queued prefill requests (status=WAITING, excluding
+    # remote-prefilled decode requests).
     num_prefill_requests: int = 0
 
     # Total prompt token count of queued prefill requests.
@@ -139,11 +140,11 @@ class QueuedRequestMetrics(
     # Population variance of prompt lengths for queued prefill requests.
     var_prefill_length: float = 0.0
 
-    # Number of queued decode requests (preempted -- were decoding but got
-    # evicted back to the waiting queue due to memory pressure).
+    # Number of queued decode requests (preempted decodes and remote-prefilled
+    # decode requests waiting for KV transfer or a running slot).
     num_decode_requests: int = 0
 
-    # Total KV context length of queued decode (preempted) requests.
+    # Total KV context length of queued decode requests.
     sum_decode_kv_tokens: int = 0
 
     # Population variance of KV context lengths for queued decode requests.

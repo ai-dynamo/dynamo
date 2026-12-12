@@ -3235,12 +3235,36 @@ class InstrumentedScheduler(AsyncScheduler):
         # queue; remove the check once they ship 0.34.
         if hasattr(self, "async_kv_waiting"):
             waiting_queues += (self.async_kv_waiting,)
+        has_connector_attr = hasattr(self, "connector")
+        connector = self.connector if has_connector_attr else None
+        may_load_async = (
+            getattr(connector, "may_load_async", None)
+            if connector is not None
+            else None
+        )
         for request in chain.from_iterable(waiting_queues):
             if request.status in (
                 RequestStatus.PREEMPTED,
                 RequestStatus.WAITING_FOR_REMOTE_KVS,
             ):
                 decode_kv.add(request.num_computed_tokens)
+            elif request.status == RequestStatus.WAITING and not (
+                has_connector_attr and connector is None
+            ):
+                if may_load_async is not None:
+                    is_remote_prefill = bool(may_load_async(request))
+                else:
+                    params = getattr(request, "kv_transfer_params", None)
+                    is_remote_prefill = bool(
+                        isinstance(params, dict) and params.get("do_remote_prefill")
+                    )
+                if is_remote_prefill:
+                    # Remote-prefilled decode requests sit in WAITING both before
+                    # KV load starts (num_computed_tokens == 0) and after KV is
+                    # received in kv_holding_waiting while waiting for a slot.
+                    decode_kv.add(request.num_computed_tokens or request.num_tokens)
+                else:
+                    prefill.add(request.num_tokens)
             else:
                 prefill.add(request.num_tokens)
 
