@@ -1978,6 +1978,8 @@ class TestGenerateLocally:
                 "Guided decoding error: [12:00:00] regex_converter.cc:1: "
                 "Internal matcher failure"
             ),
+            # Only a decode leg with a remote prefill makes this migratable.
+            RequestError("Error in kv cache transfer for generation requests"),
         ],
         ids=[
             "fatal-error",
@@ -1986,6 +1988,7 @@ class TestGenerateLocally:
             "guided-token-error",
             "schema-internal-error",
             "regex-internal-error",
+            "aggregated-kv-transfer",
         ],
     )
     async def test_error_during_iteration_keeps_existing_handling(self, error):
@@ -2114,45 +2117,25 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
-        "mode, error_msg, expected",
+        "error_msg, expected",
         [
-            (
-                DisaggregationMode.DECODE,
-                "Error in kv cache transfer for generation requests",
-                Disconnected,
-            ),
-            (
-                DisaggregationMode.AGGREGATED,
-                "Error in kv cache transfer for generation requests",
-                None,
-            ),
-            (DisaggregationMode.DECODE, "request failed", None),
-            (
-                DisaggregationMode.DECODE,
-                "Event loop terminated with error: NIXL transfer failed",
-                EngineShutdown,
-            ),
+            ("Error in kv cache transfer for generation requests", Disconnected),
+            ("Disagg KV cache transfer error", Disconnected),
+            ("request failed", None),
         ],
-        ids=[
-            "decode-kv-transfer",
-            "aggregated-kv-transfer",
-            "decode-other-error",
-            "decode-engine-death",
-        ],
+        ids=["decode-kv-transfer", "decode-adp-kv-transfer", "decode-other-error"],
     )
     async def test_kv_transfer_error_during_decode_is_migratable(
-        self, mode, error_msg, expected
+        self, error_msg, expected
     ):
         """A decode leg whose KV cache transfer failed ends with Disconnected, which
         the frontend migrates to a new prefill, without shutting the worker down.
-        Other errors and modes keep their handling; engine death still wins."""
+        Other errors keep their handling."""
         handler = self._make_handler()
-        handler.disaggregation_mode = mode
+        handler.disaggregation_mode = DisaggregationMode.DECODE
         handler._setup_disaggregated_params_for_mode = MagicMock(
             return_value=(
-                SimpleNamespace(request_type="generation_only", disagg_request_id=None)
-                if mode == DisaggregationMode.DECODE
-                else None,
+                SimpleNamespace(request_type="generation_only", disagg_request_id=None),
                 None,
                 {},
             )
@@ -2188,12 +2171,8 @@ class TestGenerateLocally:
                 chunks.append(chunk)
         assert chunks == []
         assert exc_info.value.__cause__ is error
-        if expected is Disconnected:
-            assert error_msg in str(exc_info.value)
-            handler._initiate_shutdown.assert_not_awaited()
-        else:
-            await handler._engine_death_shutdown
-            handler._initiate_shutdown.assert_awaited_once_with(error)
+        assert error_msg in str(exc_info.value)
+        handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.core

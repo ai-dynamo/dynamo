@@ -1800,7 +1800,7 @@ class HandlerBase(BaseGenerativeHandler):
                 logging.warning(
                     "Request %s: KV cache transfer from prefill failed; "
                     "ending it as migratable",
-                    request_id,
+                    context.id(),
                 )
                 raise Disconnected(error_msg) from e
             if not output_tokens_per_choice:
