@@ -22,7 +22,7 @@ static INSTALLED_PLUGINS: OnceLock<RouterPluginRegistry> = OnceLock::new();
 /// `default` selection. Every host install path reads it from here, so changing the default
 /// policy is a change to this function alone.
 fn host_default_factory() -> WorkerSelectionPolicyFactory {
-    dynamo_router_policies::default_factory()
+    dynamo_router_policies::two_tier_cost_fn_factory()
 }
 
 /// Install the linked catalog once for frontend and embedded router construction, adding

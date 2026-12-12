@@ -1273,7 +1273,7 @@ async fn terminal_item_does_not_skip_transport_eof() {
     let (router, runtime) = router(None).await;
     let inputs = router.required_worker_inputs();
     assert!(inputs.contains(WorkerInputs::CACHE));
-    assert!(inputs.contains(WorkerInputs::LOAD));
+    assert!(inputs.contains(WorkerInputs::ACTIVE_REQUESTS));
     let context = Context::new(()).context();
     let drained = Arc::new(AtomicBool::new(false));
     let source_drained = Arc::clone(&drained);

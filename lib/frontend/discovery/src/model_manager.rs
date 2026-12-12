@@ -3332,7 +3332,10 @@ mod tests {
         let registered = manager.router_policies.list(Some("test-model"));
         assert_eq!(registered.len(), 1);
         assert!(Arc::ptr_eq(&registered[0].1, router.policy_control()));
-        assert_eq!(registered[0].1.get().await.unwrap().revision(), 0);
+        assert!(matches!(
+            registered[0].1.get().await,
+            Err(dynamo_worker_selection::host::RuntimePolicyError::Unsupported)
+        ));
         drop(router);
         distributed.shutdown();
     }

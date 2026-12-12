@@ -70,7 +70,9 @@ The Frontend and worker snippets above are drawn from the [disagg-kv-router reci
 
 ## Tuning Knobs
 
-The KV router scores each worker as `prefill_load_scale * adjusted_prefill_blocks + decode_blocks`, where cache-overlap credit subtracts from the prefill load. Two knobs shift that balance; set them as Frontend `args` (or the `DYN_*` env equivalents). Start with the defaults and adjust only if you have a measured TTFT or ITL problem.
+With `--router-mode kv`, the Frontend defaults to `dynamo-two-tier-cost-fn`, which balances active-request load against device and weighted host-pinned KV overlap. To tune its thresholds, see [Tune a Policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy).
+
+When using `dynamo-default-cost-fn`, the KV router scores each worker as `prefill_load_scale * adjusted_prefill_blocks + decode_blocks`, where cache-overlap credit subtracts from the prefill load. Two knobs shift that balance; set them as Frontend `args` (or the `DYN_*` env equivalents). Start with the defaults and adjust only if you have a measured TTFT or ITL problem.
 
 For the flag/env/default reference, see the [Frontend Configuration Reference](../../reference/components/frontend-configuration.mdx#router); for the full cost-model detail and every related flag, see [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tuning-guidelines).
 
@@ -113,7 +115,7 @@ metadata:
 data:
   worker-selection.yaml: |
     worker_selection:
-      aggregated: dynamo-two-tier-cost-fn
+      aggregated: dynamo-default-cost-fn
 ```
 
 Mount it on the Frontend and point `--router-policy-config` at the mounted file:
