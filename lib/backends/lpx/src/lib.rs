@@ -15,10 +15,12 @@
 //!
 //! [`DraftSessionEngine`] serves a different role and uses no OpenEngine
 //! server: it is the session adapter of a draft decoder in disaggregated
-//! speculative decoding.
+//! speculative decoding. [`DraftPrefillEngine`] registers a draft prefill
+//! server of the same deployment as a prefill worker, and serves no request.
 
 mod client;
 mod convert;
+mod draft_prefill;
 mod draft_session;
 mod engine;
 mod handoff;
@@ -35,6 +37,7 @@ mod quasar;
 /// without conversions.
 pub(crate) use dynamo_trtllm::proto as pb;
 
+pub use draft_prefill::{DraftPrefillEngine, DraftPrefillOptions};
 pub use draft_session::{DraftSessionEngine, DraftSessionOptions};
 /// The transport types of [`LpxEngineOptions`].
 pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
