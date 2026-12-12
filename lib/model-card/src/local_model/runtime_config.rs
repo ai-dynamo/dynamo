@@ -502,15 +502,16 @@ impl ModelRuntimeConfig {
             return enabled;
         }
 
-        // Legacy deployment profiles without an explicit policy use the reasoning
-        // parser when configured. A tool parser cannot override that channel.
-        matches!(
-            self.reasoning_parser
-                .as_deref()
-                .or(self.tool_call_parser.as_deref())
-                .and_then(canonical_family),
-            Some(KIMI_K3_UNIFIED_FAMILY | GLM47_UNIFIED_FAMILY)
-        )
+        // Without an explicit policy, a configured reasoning parser returns its
+        // reasoning, as the Responses servers of `vllm serve` and
+        // `python -m sglang.launch_server` do. Kimi K3 and
+        // GLM-4.7 tool parsers also carry the reasoning channel, so they count
+        // when no reasoning parser is set.
+        self.reasoning_parser.is_some()
+            || matches!(
+                self.tool_call_parser.as_deref().and_then(canonical_family),
+                Some(KIMI_K3_UNIFIED_FAMILY | GLM47_UNIFIED_FAMILY)
+            )
     }
 
     /// The tool-call and reasoning parsers this worker is configured with.
@@ -957,11 +958,30 @@ mod tests {
 
     #[test]
     fn responses_reasoning_default_follows_deployment_policy() {
+        assert!(!ModelRuntimeConfig::default().responses_emit_raw_reasoning());
+        for (tool_call_parser, expected) in [("hermes", false), ("kimi_k3", true), ("glm47", true)]
+        {
+            let config = ModelRuntimeConfig {
+                tool_call_parser: Some(tool_call_parser.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                config.responses_emit_raw_reasoning(),
+                expected,
+                "{tool_call_parser}"
+            );
+        }
+
         let mut config = ModelRuntimeConfig {
-            tool_call_parser: Some("glm47".into()),
+            tool_call_parser: Some("hermes".into()),
             reasoning_parser: Some("qwen3".into()),
             ..Default::default()
         };
+        assert!(config.responses_emit_raw_reasoning());
+        config.runtime_data.insert(
+            RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
+            serde_json::Value::Bool(false),
+        );
         assert!(!config.responses_emit_raw_reasoning());
         config.runtime_data.insert(
             RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
