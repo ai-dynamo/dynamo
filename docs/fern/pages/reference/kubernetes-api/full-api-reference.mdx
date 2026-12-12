@@ -6924,9 +6924,9 @@ Frontend components receive the following HTTP GET probes on port `http` (8000):
 | --- | --- | --- | --- | --- | --- |
 | Liveness | `/live` | 15 seconds | 10 seconds | 1 second | 3 |
 | Readiness | `/health` | 10 seconds | 10 seconds | 3 seconds | 3 |
-| Startup (runtime 1.6.0 and later) | `/live` | 0 seconds | 10 seconds | 1 second | 30 |
+| Startup (runtime 1.6.0 and later, operator origin 1.7.0 and later) | `/live` | 0 seconds | 10 seconds | 1 second | 30 |
 
-The startup probe allows five minutes for the sequential NATS and etcd connection waits and initialization. It also applies to colocated frontends. Older runtimes and images whose runtime version cannot be resolved do not receive a default startup probe. User-specified probes replace these defaults. If you raise `NATS_STARTUP_CONNECT_TIMEOUT_SECONDS` or `ETCD_STARTUP_CONNECT_TIMEOUT_SECONDS`, raise the startup probe allowance to cover the combined connection windows and initialization.
+The startup probe allows five minutes for the sequential NATS and etcd connection waits and initialization. It also applies to colocated frontends. The operator generates it only when the frontend runtime is 1.6.0 or later and the workload was created by operator 1.7.0 or later, as recorded in the `nvidia.com/dynamo-operator-origin-version` annotation. Older runtimes, images whose runtime version cannot be resolved, and workloads with a missing, invalid, or pre-1.7.0 origin do not receive a default startup probe; to add startup protection to them, configure a complete `startupProbe`. User-specified probes replace these defaults. If you raise `NATS_STARTUP_CONNECT_TIMEOUT_SECONDS` or `ETCD_STARTUP_CONNECT_TIMEOUT_SECONDS`, raise the startup probe allowance to cover the combined connection windows and initialization.
 
 #### Worker Components
 
