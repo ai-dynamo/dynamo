@@ -168,13 +168,21 @@ impl<
                 self.reject_due_time_passed(class_index, &mut queued.request);
                 return Insertion::Refused { exposed };
             }
-            let (rejection, rejected) = match self.pending.enqueue_with_due_at(
+            let score = self
+                .dispatch_gate
+                .get()
+                .and_then(|gate| gate.queue_snapshot())
+                .and_then(|snapshot| {
+                    snapshot.score(&queued.dispatch_head(&self.profile.class(class_index).name))
+                });
+            let (rejection, rejected) = match self.pending.enqueue_scored_with_due_at(
                 queue_metadata,
                 worker_count,
                 priority_jump,
                 strict_priority,
                 placement,
                 queued,
+                score,
             ) {
                 Ok(()) => return Insertion::Queued,
                 Err(rejected) => rejected,

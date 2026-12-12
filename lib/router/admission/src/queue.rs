@@ -1429,6 +1429,31 @@ impl<T> PolicyQueue<T> {
         self.classes.iter().flat_map(PolicyClassQueue::entries)
     }
 
+    /// Refresh plugin scores without changing deadlines, DRR charges, or enqueue tie order.
+    /// The caller supplies one immutable generation, not a live score lookup per comparison.
+    pub fn refresh_scores(&mut self, mut score: impl FnMut(&str, &T) -> Option<f64>) {
+        for class in &mut self.classes {
+            if class.config.queue_policy == RouterQueuePolicy::Edf {
+                continue;
+            }
+            for heap in std::iter::once(&mut class.pending).chain(class.ready_by_lane.values_mut())
+            {
+                let mut entries = std::mem::take(heap).into_vec();
+                for entry in &mut entries {
+                    if let Some(value) =
+                        score(&class.config.name, &entry.payload).filter(|v| v.is_finite())
+                    {
+                        entry.priority.policy_score = OrderedFloat(value);
+                    }
+                }
+                *heap = BinaryHeap::from(entries);
+            }
+            class.rebuild_lane_heads();
+            class.rebuild_expiring_roots();
+            class.recheck.all = true;
+        }
+    }
+
     /// Remove queued entries that no longer satisfy `keep`, rebuilding queue
     /// accounting while preserving each retained entry's scheduling key.
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
@@ -1449,6 +1474,32 @@ impl<T> PolicyQueue<T> {
         strict_priority: u32,
         lane: QueueLane,
         payload: T,
+    ) -> Result<(), (QueueRejection, T)> {
+        self.enqueue_scored_with_due_at(
+            metadata,
+            worker_count,
+            priority_jump,
+            strict_priority,
+            lane,
+            payload,
+            None,
+        )
+    }
+
+    /// Enqueue with an optional plugin score; EDF still orders only by due time.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "extends the existing enqueue contract with an optional snapshot score"
+    )]
+    pub fn enqueue_scored_with_due_at(
+        &mut self,
+        metadata: QueueMetadata,
+        worker_count: usize,
+        priority_jump: f64,
+        strict_priority: u32,
+        lane: QueueLane,
+        payload: T,
+        score: Option<f64>,
     ) -> Result<(), (QueueRejection, T)> {
         let QueueMetadata {
             class_index,
@@ -1493,12 +1544,18 @@ impl<T> PolicyQueue<T> {
                 strict_priority,
                 due_low: due.low | if expires { EXPIRES } else { 0 },
                 due_high: due.high,
-                policy_score: OrderedFloat(queue_policy_score(
-                    queue_policy,
-                    snapshot,
-                    arrival_offset_secs,
-                    priority_jump,
-                )),
+                policy_score: OrderedFloat(if queue_policy == RouterQueuePolicy::Edf {
+                    0.0
+                } else {
+                    score.filter(|v| v.is_finite()).unwrap_or_else(|| {
+                        queue_policy_score(
+                            queue_policy,
+                            snapshot,
+                            arrival_offset_secs,
+                            priority_jump,
+                        )
+                    })
+                }),
             },
             enqueue_seq,
             snapshot,
@@ -2004,6 +2061,45 @@ impl<T> PolicyQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_scores_reorder_blocked_lanes_without_preventing_backfill() {
+        let mut queue = PolicyQueue::new(&PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs));
+        for (index, name) in ["large", "small", "third"].into_iter().enumerate() {
+            queue
+                .enqueue_with_due_at(
+                    QueueMetadata {
+                        class_index: 0,
+                        snapshot: QueueSnapshot::new(1, 0),
+                        due_at: None,
+                        class_due_at: None,
+                        arrival_offset_secs: index as f64,
+                        lane_key: Some(LaneKey::new(name)),
+                    },
+                    1,
+                    0.0,
+                    0,
+                    QueueLane::Keyed(LaneKey::new(name)),
+                    name,
+                )
+                .unwrap();
+        }
+        queue.refresh_scores(|_, name| {
+            Some(match *name {
+                "large" => 3.0,
+                "small" => 2.0,
+                _ => 1.0,
+            })
+        });
+        let (entry, charge) = queue.extract_next(|_, _, name| *name != "large").unwrap();
+        assert_eq!(entry.into_payload(), "small");
+        queue.settle(charge, true);
+        queue.refresh_scores(|_, name| Some(if *name == "third" { 5.0 } else { 3.0 }));
+        let (entry, charge) = queue.extract_next(|_, _, _| true).unwrap();
+        assert_eq!(entry.into_payload(), "third");
+        queue.settle(charge, true);
+        queue.assert_indexes_match_entries();
+    }
 
     #[test]
     fn queue_entry_stays_compact() {
