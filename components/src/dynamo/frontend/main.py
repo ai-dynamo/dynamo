@@ -19,6 +19,7 @@
 import argparse
 import asyncio
 import importlib.metadata
+import json
 import logging
 import os
 import signal
@@ -28,7 +29,11 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import uvloop
 
-from dynamo._core import get_reasoning_parser_names, get_tool_parser_names
+from dynamo._core import (
+    get_parser_registry_json,
+    get_reasoning_parser_names,
+    get_tool_parser_names,
+)
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
 from dynamo.common.configuration.utils import add_argument
@@ -296,8 +301,18 @@ def parse_args() -> (
     )
 
     FrontendArgGroup().add_arguments(parser)
+    parser.add_argument(
+        "--list-parsers",
+        action="store_true",
+        help="Print the linked parser registry as JSON and exit.",
+    )
 
     args, unknown = parser.parse_known_args()
+    if args.list_parsers:
+        if unknown:
+            parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+        print(json.dumps(json.loads(get_parser_registry_json()), indent=2))
+        sys.exit(0)
 
     config = FrontendConfig.from_cli_args(args)
     config.validate()

@@ -43,6 +43,8 @@ gpt-oss before the harmony/gpt_oss whitelist landed.
 
 **Function:** `OpenAIPreprocessor::is_reasoning_disabled_by_request`
 
+The unified route reads reasoning policy and parser startup from the linked registry. The preprocessor still normalizes renderer arguments, and the HTTP handlers keep their existing reasoning gates.
+
 Some parsers should be turned **off** based on `chat_template_args` in
 the request. The exact arg name and value varies per family:
 

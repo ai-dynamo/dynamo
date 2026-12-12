@@ -20,8 +20,17 @@ pub(crate) struct StructuralTagBuilder(&'static InnerBuilder);
 
 impl StructuralTagBuilder {
     pub(super) fn for_parser(parser_name: &str) -> Option<Self> {
-        let family = dynamo_model_card::parser_family::canonical_family(parser_name)?;
-        dynamo_parsers_v2::structural_tag_builder_for_family(family).map(Self)
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+        let family = unified_parser::canonical_family(parser_name)?;
+        let selector = if family == "harmony_text" {
+            "gpt_oss"
+        } else {
+            family
+        };
+        unified_parser::registration(selector)?
+            .descriptor
+            .structural_tag_builder
+            .map(Self)
     }
 
     pub(super) fn build(

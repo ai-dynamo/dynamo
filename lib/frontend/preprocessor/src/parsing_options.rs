@@ -179,6 +179,8 @@ mod tests {
 
     #[test]
     fn unified_request_controls_use_canonical_family_for_each_selector_shape() {
+        use dynamo_parsers_v2::unified::{ReasoningWhenOff, Thinking};
+
         if crate::test_utils::run_isolated(
             concat!(
                 module_path!(),
@@ -191,8 +193,10 @@ mod tests {
         ) {
             return;
         }
-        for selector in dynamo_model_card::parser_family::FAMILY_NAMES.iter() {
+        for selector in dynamo_model_card::parser_family::family_names().iter() {
             let family = dynamo_model_card::parser_family::canonical_family(selector).unwrap();
+            let registration = dynamo_model_card::parser_family::registration(family).unwrap();
+            let declaration = &registration.descriptor.thinking;
             for (tool, reasoning) in [
                 (Some(*selector), None),
                 (None, Some(*selector)),
@@ -207,18 +211,19 @@ mod tests {
                     let result = apply_request_tool_call_parsing_options(options, &req).unwrap();
                     assert_eq!(
                         result.reasoning_disabled,
-                        match family {
-                            "gpt_oss" => false,
-                            "glm47" => false,
-                            "beam" => false,
-                            // Kept on with the Gemma 4 tool-call parser.
-                            "gemma4" => thinking != Some(true) && tool.is_none(),
-                            // Spark's template has no reasoning-off mode; keep parsing
-                            // its private channel even when thinking=false is requested.
-                            "muse_spark" => false,
-                            "mistral_4" => false,
-                            _ => thinking == Some(false),
-                        },
+                        declaration.disables_reasoning(
+                            match thinking {
+                                Some(true) => Thinking::On,
+                                Some(false) => Thinking::Off,
+                                None if declaration.reasoning_when_off
+                                    == ReasoningWhenOff::WithMatchingTool =>
+                                {
+                                    Thinking::Off
+                                }
+                                None => Thinking::ModelDecides,
+                            },
+                            tool.is_some_and(|selector| registration.descriptor.accepts(selector)),
+                        ),
                         "{selector} {tool:?} {reasoning:?} {thinking:?}"
                     );
                 }

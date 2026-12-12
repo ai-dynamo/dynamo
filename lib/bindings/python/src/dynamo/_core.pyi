@@ -79,6 +79,10 @@ def get_structural_tag_parser_names() -> list[str]:
     """Get selectable parser names with registered structural-tag builders."""
     ...
 
+def get_parser_registry_json() -> str:
+    """The effective linked parser registry as JSON."""
+    ...
+
 def run_kv_indexer(args: List[str]) -> None:
     """Run the KV indexer with the given arguments."""
     ...

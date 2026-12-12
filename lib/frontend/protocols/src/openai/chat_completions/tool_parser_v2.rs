@@ -80,7 +80,9 @@ pub fn validate_tool_request_mode(
 
 /// Whether a parser selector names the Beam family.
 pub fn is_beam_parser(parser_name: Option<&str>) -> bool {
-    parser_name == Some("beam")
+    parser_name
+        .and_then(super::unified_parser::registration)
+        .is_some_and(|entry| entry.descriptor.guidance.whole_turn)
 }
 
 fn validate_parser_version_for_mode(
@@ -96,17 +98,6 @@ fn validate_parser_version_for_mode(
         parser.map_or_else(|| "unset".to_string(), |name| format!("{name:?}"))
     };
 
-    if version == ParserVersion::Auto {
-        // Beam needs both selectors for its rendering, stop-token and reasoning handling.
-        if is_beam_parser(tool_call_parser) != is_beam_parser(reasoning_parser) {
-            anyhow::bail!(
-                "{}=auto routes Beam only when both --dyn-tool-call-parser and --dyn-reasoning-parser are \"beam\" (got {tool_call_parser} / {reasoning_parser})",
-                env_llm::DYN_PARSER_VERSION,
-                tool_call_parser = selector_value(tool_call_parser),
-                reasoning_parser = selector_value(reasoning_parser),
-            );
-        }
-    }
     match version {
         ParserVersion::Auto
             if super::unified_parser::selected_family_for_selection(
@@ -116,7 +107,20 @@ fn validate_parser_version_for_mode(
             )
             .is_some() =>
         {
-            Ok(())
+            // V2 restrictions apply after selection; supported V1 pairs keep their legacy path.
+            dynamo_parsers_v2::validate_auto_unified_pair_in(
+                &super::unified_parser::PARSER_REGISTRY,
+                tool_call_parser,
+                reasoning_parser,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "{}=auto: {error}; got {} / {}",
+                    env_llm::DYN_PARSER_VERSION,
+                    selector_value(tool_call_parser),
+                    selector_value(reasoning_parser),
+                )
+            })
         }
         ParserVersion::Auto | ParserVersion::V1 => {
             let mut unavailable = Vec::new();
@@ -173,6 +177,29 @@ pub(crate) fn supports_family(family: &str) -> bool {
     v2_family(family).is_some()
 }
 
+/// Selectable names in the linked unified parser registry.
+pub fn unified_family_names() -> &'static [&'static str] {
+    super::unified_parser::family_names()
+}
+
+/// Describe the active parser registry without constructing parser state.
+pub fn parser_registry_json() -> serde_json::Result<String> {
+    let parsers = super::unified_parser::PARSER_REGISTRY
+        .iter()
+        .map(|entry| {
+            let mut descriptor = serde_json::to_value(&entry.descriptor)?;
+            descriptor["source"] = if entry.is_vendor() {
+                "vendor"
+            } else {
+                "builtin"
+            }
+            .into();
+            Ok(descriptor)
+        })
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    serde_json::to_string(&serde_json::json!({ "parsers": parsers }))
+}
+
 use super::unified_parser::to_v2_tools;
 
 /// Batch (non-streaming) path: run the whole response text through the `family` v2
@@ -185,8 +212,11 @@ pub(crate) fn parse_complete(
     family: &str,
 ) -> anyhow::Result<(Vec<ToolCallResponse>, String)> {
     let family = canonical_family(family);
-    let content = if family == dynamo_model_card_types::parser_family::GLM47_UNIFIED_FAMILY {
+    let content = if super::unified_parser::registration(family).is_some_and(|entry| {
+        entry.descriptor.native_grammar == dynamo_parsers_v2::unified::NativeGrammar::GlmXml
+    }) {
         let incomplete_start = super::unified_parser::glm_unfinished_call(
+            family,
             content,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,
         )?;

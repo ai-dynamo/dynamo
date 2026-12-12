@@ -160,7 +160,7 @@ dynamo-parsers = { version = "=12.0.2" }
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { version = "=0.10.20" }
+dynamo-parsers-v2 = { version = "=0.11.0" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
 dynamo-engine-plugins = { path = "lib/backends/plugins/builtin", version = "1.9.0" }
 dynamo-engine-catalog = { path = "lib/backends/plugins/catalog", version = "1.9.0" }
