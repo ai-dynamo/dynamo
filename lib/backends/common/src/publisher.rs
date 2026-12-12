@@ -86,6 +86,9 @@ fn setup_kv_publishers(
                     liveness: heartbeat_timeout.map(|timeout| (dp_rank, timeout)),
                     engine_owned_mm_identity: false,
                     idempotent_stores,
+                    // The registration names only `enable_eagle`, which cannot
+                    // describe a wider lookahead, so nothing is checked here.
+                    hash_lookahead_tokens: None,
                     recovery: None,
                 }),
                 None,

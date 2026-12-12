@@ -97,6 +97,10 @@ pub enum KvEventSourceConfig {
         /// stores on any tier. Otherwise stores are refcounted, because vLLM
         /// emits a remove per store.
         idempotent_stores: bool,
+        /// Tokens after each block that the worker's registered block hashes
+        /// cover. Stores whose lookahead differs are dropped with a warning,
+        /// because the router cannot match them. `None` checks nothing.
+        hash_lookahead_tokens: Option<u32>,
         /// Opt-in replay recovery that gates readiness on verified continuity.
         /// Cannot be combined with `liveness`.
         recovery: Option<ZmqRecoveryConfig>,
@@ -162,6 +166,7 @@ impl KvEventSource {
                 liveness,
                 engine_owned_mm_identity,
                 idempotent_stores: _,
+                hash_lookahead_tokens,
                 recovery,
             } => {
                 anyhow::ensure!(
@@ -186,6 +191,7 @@ impl KvEventSource {
                             expected_rank,
                             liveness,
                             engine_owned_mm_identity,
+                            hash_lookahead_tokens,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();

@@ -213,7 +213,6 @@ class DistributedRuntime:
         """
         ...
 
-
 class Endpoint:
     """
     An Endpoint is a single API endpoint
@@ -221,9 +220,18 @@ class Endpoint:
 
     ...
 
-    async def first_token_source(self, worker_type: WorkerType) -> Optional[FirstTokenSource]: ...
-
-    async def serve_endpoint(self, handler: RequestHandler, graceful_shutdown: bool = True, metrics_labels: Optional[List[Tuple[str, str]]] = None, health_check_payload: Optional[Dict[str, Any]] = None, *, track_response_completion: bool = False) -> None:
+    async def first_token_source(
+        self, worker_type: WorkerType
+    ) -> Optional[FirstTokenSource]: ...
+    async def serve_endpoint(
+        self,
+        handler: RequestHandler,
+        graceful_shutdown: bool = True,
+        metrics_labels: Optional[List[Tuple[str, str]]] = None,
+        health_check_payload: Optional[Dict[str, Any]] = None,
+        *,
+        track_response_completion: bool = False,
+    ) -> None:
         """
         Serve an endpoint discoverable by all connected clients at
         `{{ namespace }}/components/{{ component_name }}/endpoints/{{ endpoint_name }}`
@@ -405,23 +413,23 @@ class Client:
         ...
 
     async def wait_for_instance_by_runtime_data(
-            self,
-            key: str,
-            value: str,
-            timeout_s: float | None = None,
-        ) -> int:
+        self,
+        key: str,
+        value: str,
+        timeout_s: float | None = None,
+    ) -> int:
         """
         Wait for exactly one instance whose MDC runtime_data contains the given string value.
         """
         ...
 
     async def wait_for_instances_by_runtime_data(
-            self,
-            key: str,
-            value: str,
-            min_count: int,
-            timeout_s: float | None = None,
-        ) -> List[int]:
+        self,
+        key: str,
+        value: str,
+        min_count: int,
+        timeout_s: float | None = None,
+    ) -> List[int]:
         """
         Wait until at least min_count instances have MDC runtime_data containing the
         given string value, and return their sorted instance IDs.
@@ -429,50 +437,49 @@ class Client:
         ...
 
     async def random(
-            self,
-            request: JsonLike,
-            annotated: bool | None = True,
-            context: Context | None = None,
-        ) -> AsyncIterator[JsonLike]:
+        self,
+        request: JsonLike,
+        annotated: bool | None = True,
+        context: Context | None = None,
+    ) -> AsyncIterator[JsonLike]:
         """
         Pick a random instance of the endpoint and issue the request
         """
         ...
 
     async def round_robin(
-            self,
-            request: JsonLike,
-            annotated: bool | None = True,
-            context: Context | None = None,
-        ) -> AsyncIterator[JsonLike]:
+        self,
+        request: JsonLike,
+        annotated: bool | None = True,
+        context: Context | None = None,
+    ) -> AsyncIterator[JsonLike]:
         """
         Pick the next instance of the endpoint in a round-robin fashion
         """
         ...
 
     async def direct(
-            self,
-            request: JsonLike,
-            instance_id: int,
-            annotated: bool | None = True,
-            context: Context | None = None,
-        ) -> AsyncIterator[JsonLike]:
+        self,
+        request: JsonLike,
+        instance_id: int,
+        annotated: bool | None = True,
+        context: Context | None = None,
+    ) -> AsyncIterator[JsonLike]:
         """
         Pick a specific instance of the endpoint
         """
         ...
 
     async def generate(
-            self,
-            request: JsonLike,
-            annotated: bool | None = True,
-            context: Context | None = None,
-        ) -> AsyncIterator[JsonLike]:
+        self,
+        request: JsonLike,
+        annotated: bool | None = True,
+        context: Context | None = None,
+    ) -> AsyncIterator[JsonLike]:
         """
         Generate a response from the endpoint
         """
         ...
-
 
 class ModelCardInstanceId:
     """
@@ -485,7 +492,6 @@ class ModelCardInstanceId:
         """
         ...
 
-
 def compute_block_hash_for_seq(
     tokens: List[int],
     kv_block_size: int,
@@ -493,6 +499,7 @@ def compute_block_hash_for_seq(
     lora_name: Optional[str] = None,
     is_eagle: Optional[bool] = None,
     cache_namespace: Optional[str] = None,
+    lookahead_tokens: Optional[int] = None,
 ) -> List[int]:
     """
     Compute block hashes for a sequence of tokens, optionally including multimodal metadata.
@@ -516,6 +523,11 @@ def compute_block_hash_for_seq(
         lora_name: Optional LoRA adapter name for adapter-aware block hashing.
         is_eagle: Optional Eagle mode flag. When true, hashes use overlapping
                   `kv_block_size + 1` token windows with `kv_block_size` stride.
+                  Equivalent to `lookahead_tokens=1`.
+        lookahead_tokens: Optional number of tokens after each block that its hash
+                  also covers, using overlapping `kv_block_size + lookahead_tokens`
+                  token windows with `kv_block_size` stride. Takes precedence over
+                  `is_eagle`.
 
     Returns:
         List of block hashes (one per block)
@@ -554,7 +566,6 @@ class FirstTokenSource:
     """Endpoint-scoped worker prefill-completion source."""
 
     def bind(self, context: Context, dp_rank: Optional[int] = None) -> None: ...
-
 
 class Context:
     """
@@ -655,7 +666,6 @@ class Context:
 
     @metadata.setter
     def metadata(self, metadata: Dict[str, str]) -> None: ...
-
     @property
     def trace_id(self) -> Optional[str]:
         """
@@ -1004,22 +1014,15 @@ class WorkerSequenceEventPublisher:
         worker_id: int,
         dp_rank: int = 0,
         bind_endpoint: str = "tcp://*:*",
-    ) -> None:
-        ...
-
+    ) -> None: ...
     @property
     def endpoint(self) -> str:
         """Bound endpoint, including the port selected by ZMQ."""
         ...
 
-    def mark_prefill_completed(self, request_id: str) -> None:
-        ...
-
-    def free(self, request_id: str) -> None:
-        ...
-
-    def close(self) -> None:
-        ...
+    def mark_prefill_completed(self, request_id: str) -> None: ...
+    def free(self, request_id: str) -> None: ...
+    def close(self) -> None: ...
 
 class ModelDeploymentCard:
     """
@@ -1078,6 +1081,7 @@ class ModelRuntimeConfig:
     kv_event_source_mode: str | None
     kv_state_endpoint: str | None
     enable_eagle: bool
+    hash_lookahead_tokens: int
     taints: Set[str]
     stable_routing_id: str | None
     runtime_data: dict[str, Any]
@@ -1089,7 +1093,6 @@ class ModelRuntimeConfig:
     bootstrap_port: int | None
 
     def __init__(self) -> None: ...
-
     def set_engine_specific(self, key: str, value: Any) -> None:
         """Set an engine-specific runtime configuration value"""
         ...
@@ -1103,10 +1106,10 @@ class ModelRuntimeConfig:
         ...
 
     def set_disaggregated_endpoint(
-            self,
-            bootstrap_host: str | None = None,
-            bootstrap_port: int | None = None,
-        ) -> None:
+        self,
+        bootstrap_host: str | None = None,
+        bootstrap_port: int | None = None,
+    ) -> None:
         """Set the disaggregated endpoint for the model"""
         ...
 
@@ -1121,6 +1124,7 @@ class RoutingConstraints:
     ``tanh``, so opposite preferences cancel before Dynamo converts the
     bounded bias into a strictly positive score multiplier.
     """
+
     required_taints: Set[str]
     preferred_taints: Dict[str, float]
 
@@ -1251,7 +1255,10 @@ class KvIndexer:
         ...
 
     def find_matches_for_request(
-        self, token_ids: List[int], lora_name: Optional[str] = None, is_eagle: Optional[bool] = None
+        self,
+        token_ids: List[int],
+        lora_name: Optional[str] = None,
+        is_eagle: Optional[bool] = None,
     ) -> OverlapScores:
         """
         Return the overlapping scores of workers for the given token ids.
@@ -1295,7 +1302,10 @@ class ApproxKvIndexer:
         ...
 
     def find_matches_for_request(
-        self, token_ids: List[int], lora_name: Optional[str] = None, is_eagle: Optional[bool] = None
+        self,
+        token_ids: List[int],
+        lora_name: Optional[str] = None,
+        is_eagle: Optional[bool] = None,
     ) -> OverlapScores:
         """
         Return the overlapping scores of workers for the given token ids.
@@ -1334,7 +1344,6 @@ class ApproxKvIndexer:
         """
         ...
 
-
 class KvStoredEventInput(TypedDict):
     type: Literal["stored"]
     token_ids: List[int]
@@ -1345,12 +1354,11 @@ class KvStoredEventInput(TypedDict):
     lora_name: NotRequired[Optional[str]]
     is_eagle: NotRequired[Optional[bool]]
     cache_salt: NotRequired[Optional[str]]
-
+    lookahead_tokens: NotRequired[Optional[int]]
 
 class KvRemovedEventInput(TypedDict):
     type: Literal["removed"]
     block_hashes: List[int]
-
 
 class KvEventPublisher:
     """
@@ -1374,6 +1382,7 @@ class KvEventPublisher:
         video_token_id: Optional[int] = None,
         engine_owned_mm_identity: bool = False,
         idempotent_stores: bool = False,
+        hash_lookahead_tokens: Optional[int] = None,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1402,6 +1411,10 @@ class KvEventPublisher:
                 so every event token at or above 1,000,000 is excluded from the index.
                 Otherwise only values that do not fit in 32 bits are.
             idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+            hash_lookahead_tokens: Tokens after each block that the worker's
+                registered block hashes cover. KV events whose lookahead differs are
+                dropped with a warning, because the router cannot match them. When
+                None, nothing is checked.
         """
 
     def publish_stored(
@@ -1414,6 +1427,7 @@ class KvEventPublisher:
         lora_name: Optional[str] = None,
         is_eagle: Optional[bool] = None,
         cache_salt: Optional[str] = None,
+        lookahead_tokens: Optional[int] = None,
     ) -> None:
         """
         Publish a KV stored event.
@@ -1431,6 +1445,10 @@ class KvEventPublisher:
             lora_name: Optional LoRA adapter name for adapter-aware block hashing.
             is_eagle: Optional Eagle mode flag. When true, stored blocks are
                 reconstructed using overlapping `kv_block_size + 1` token windows.
+            lookahead_tokens: Optional number of tokens after each block that its
+                hash also covers; stored blocks are reconstructed using overlapping
+                `kv_block_size + lookahead_tokens` token windows. Takes precedence
+                over `is_eagle`.
         """
         ...
 
@@ -1463,7 +1481,6 @@ class KvEventPublisher:
         """
         ...
 
-
 class FpmEventRelay:
     """
     Relay that bridges ForwardPassMetrics from a local raw ZMQ PUB socket
@@ -1489,7 +1506,6 @@ class FpmEventRelay:
     def shutdown(self) -> None:
         """Shut down the relay task."""
         ...
-
 
 class FpmDirectPublisher:
     """
@@ -1570,7 +1586,6 @@ class FpmDirectPublisher:
         """Shut down the publisher and its per-rank serialization tasks."""
         ...
 
-
 class FpmHealthSnapshot:
     @property
     def snapshot(self) -> dict[tuple[str, int], bytes]: ...
@@ -1580,7 +1595,6 @@ class FpmHealthSnapshot:
     def stale_rank_count(self) -> int: ...
     @property
     def missing_rank_count(self) -> int: ...
-
 
 class FpmEventSubscriber:
     """
@@ -1708,7 +1722,6 @@ class FpmEventSubscriber:
         """Shut down the subscriber (all background tasks)."""
         ...
 
-
 class HttpService:
     """
     A HTTP service for dynamo applications.
@@ -1765,8 +1778,6 @@ class PythonAsyncEngine:
     def __init__(self, generator: Any, event_loop: Any) -> None:
         """Wrap a Python generator and event loop for use with Dynamo services."""
         ...
-
-
 
 class HttpAsyncEngine:
     """
@@ -1917,10 +1928,10 @@ class KserveGrpcService:
 
 class ModelInput:
     """What type of request this model needs: Text, Tokens or Tensor"""
+
     Text: ModelInput
     Tokens: ModelInput
     Tensor: ModelInput
-
 
 class ModelType:
     """OpenAI-style surfaces supported by a model.
@@ -1929,6 +1940,7 @@ class ModelType:
     TensorBased, Images, Audios, Transcriptions, Videos, Realtime, and Empty
     (no OpenAI surface).
     """
+
     # No OpenAI surface — used by prefill / encode workers whose role is
     # carried by WorkerType. Symmetric with the other ModelType.Foo members.
     Empty: ModelType
@@ -1953,9 +1965,7 @@ class ModelType:
     # Cross-encoder relevance scoring served on /v1/rerank.
     Rerank: ModelType
 
-    def __or__(self, other: ModelType) -> ModelType:
-        ...
-
+    def __or__(self, other: ModelType) -> ModelType: ...
     def supports_chat(self) -> bool:
         """Return True if this model type supports chat."""
         ...
@@ -1978,6 +1988,7 @@ class ModelType:
 
 class RouterMode:
     """Router mode for load balancing requests across workers"""
+
     RoundRobin: "RouterMode"
     Random: "RouterMode"
     KV: "RouterMode"
@@ -1988,6 +1999,7 @@ class RouterMode:
 
 class RouterConfig:
     """How to route the request"""
+
     router_mode: RouterMode
     kv_router_config: KvRouterConfig
 
@@ -2030,14 +2042,14 @@ class LoadThresholdConfig:
         active_decode_blocks_threshold: Optional[float] = None,
         active_prefill_tokens_threshold: Optional[int] = None,
         active_prefill_tokens_threshold_frac: Optional[float] = None,
-    ) -> None:
-        ...
+    ) -> None: ...
 
 class AisPerfConfig:
     """Canonical AISimulate estimator identity and controls."""
 
-    def __init__(self, config: Mapping[str, Any] | ForwardPassPerfModelConfig) -> None: ...
-
+    def __init__(
+        self, config: Mapping[str, Any] | ForwardPassPerfModelConfig
+    ) -> None: ...
     def to_dict(self) -> Dict[str, Any]: ...
 
 class KvRouterConfig:
@@ -2081,7 +2093,9 @@ class KvRouterConfig:
         router_policy_config: Optional[str] = None,
         router_prefill_policy: Optional[str] = None,
         router_decode_policy: Optional[str] = None,
-        router_tracking_hash: Literal["public-xxh3-v1", "keyed-xxh3-v1"] = "public-xxh3-v1",
+        router_tracking_hash: Literal[
+            "public-xxh3-v1", "keyed-xxh3-v1"
+        ] = "public-xxh3-v1",
         router_tracking_key_file: Optional[str | os.PathLike[str]] = None,
         router_tracking_key_id: Optional[str] = None,
     ) -> None:
@@ -2161,11 +2175,8 @@ class KvRouterConfig:
         ...
 
     @staticmethod
-    def from_json(config_json: str) -> "KvRouterConfig":
-        ...
-
+    def from_json(config_json: str) -> "KvRouterConfig": ...
     def copy(self) -> "KvRouterConfig": ...
-
     def to_json(self) -> str:
         """
         Serialize this configuration as JSON that `from_json` accepts.
@@ -2204,17 +2215,14 @@ class KvRouterConfig:
 
     @property
     def overlap_score_credit(self) -> float: ...
-
     @overlap_score_credit.setter
     def overlap_score_credit(self, value: float) -> None: ...
     @property
     def overlap_score_credit_decay(self) -> float: ...
-
     @overlap_score_credit_decay.setter
     def overlap_score_credit_decay(self, value: float) -> None: ...
     @property
     def overlap_score_weight(self) -> float: ...
-
     @overlap_score_weight.setter
     def overlap_score_weight(self, value: float) -> None: ...
     @property
@@ -2225,7 +2233,6 @@ class KvRouterConfig:
     def decode_active_request_weight(self) -> float: ...
     @decode_active_request_weight.setter
     def decode_active_request_weight(self, value: float) -> None: ...
-
     def with_overrides(
         self,
         overlap_score_weight: Optional[float] = None,
@@ -2242,8 +2249,7 @@ class ReasoningConfig:
         start_thinking_token_id: int,
         end_thinking_token_id: int,
         thinking_ratio: float,
-    ) -> None:
-        ...
+    ) -> None: ...
 
 def _normalize_mocker_config(config: Mapping[str, Any] | str) -> Dict[str, Any]:
     """Validate canonical AISimulate config and materialize Dynamo runtime options."""
@@ -2262,7 +2268,6 @@ def _raise_routed_http_error(
     `HttpError(code, message)`: a `RoutedEngine`'s stream by default, any other
     with `routed_engine=False`."""
     ...
-
 
 class WorkerType:
     """
@@ -2369,7 +2374,6 @@ async def update_model_taints(
     ...
 
 def _is_kimi_k3_prompt_hint(hint: str) -> bool: ...
-
 def lora_name_to_id(lora_name: str) -> int:
     """Generate a deterministic integer ID from a LoRA name using blake3 hash."""
     ...
@@ -2390,10 +2394,8 @@ class LoRADownloader:
     def get_cache_path(self, cache_key: str) -> str: ...
     def is_cached(self, lora_uri: str) -> bool: ...
     def validate_cached(self, cache_key: str) -> bool: ...
-
     @staticmethod
     def uri_to_cache_key(uri: str) -> str: ...
-
 
 class MediaDecoder:
     """Media decoder for image and video preprocessing."""
@@ -2402,7 +2404,6 @@ class MediaDecoder:
 
     def __init__(self) -> None: ...
     def enable_image(self, decoder_options: Dict[str, Any]) -> None: ...
-
 
 class MediaFetcher:
     """Media fetcher for loading remote image/video URLs."""
@@ -2429,9 +2430,12 @@ unregister_llm = unregister_model
 
 class EngineConfig:
     """Holds internal configuration for a Dynamo engine."""
+
     ...
 
-async def make_engine(distributed_runtime: DistributedRuntime, args: EntrypointArgs) -> EngineConfig:
+async def make_engine(
+    distributed_runtime: DistributedRuntime, args: EntrypointArgs
+) -> EngineConfig:
     """Make an engine matching the args"""
     ...
 
@@ -2615,7 +2619,6 @@ def run_mocker_trace_replay(
     replay_mode: Literal["offline"] = "offline",
     **kwargs: Any,
 ) -> _OfflineReplayResult: ...
-
 @overload
 def run_mocker_trace_replay(
     trace_files: Sequence[str | os.PathLike[str]],
@@ -2623,7 +2626,6 @@ def run_mocker_trace_replay(
     replay_mode: Literal["online"],
     **kwargs: Any,
 ) -> Dict[str, Any]: ...
-
 @overload
 def run_mocker_trace_replay(
     trace_files: Sequence[str | os.PathLike[str]],
@@ -2663,7 +2665,9 @@ def run_mocker_trace_replay(
     scaling_policy: Optional[Any] = None,
     agentic_lanes: Optional[int] = None,
     execution_model: Optional[str] = None,
-    weka_nested_timestamp_basis: Optional[Literal["auto", "absolute", "relative"]] = None,
+    weka_nested_timestamp_basis: Optional[
+        Literal["auto", "absolute", "relative"]
+    ] = None,
     capture_telemetry: bool = False,
     telemetry_sample_interval_ms: float = 1_000.0,
     telemetry_callback: Optional[ReplayTelemetryCallback] = None,
@@ -2751,7 +2755,6 @@ def run_mocker_synthetic_trace_replay(
     replay_mode: Literal["offline"] = "offline",
     **kwargs: Any,
 ) -> _OfflineReplayResult: ...
-
 @overload
 def run_mocker_synthetic_trace_replay(
     input_tokens: int,
@@ -2761,7 +2764,6 @@ def run_mocker_synthetic_trace_replay(
     replay_mode: Literal["online"],
     **kwargs: Any,
 ) -> Dict[str, Any]: ...
-
 @overload
 def run_mocker_synthetic_trace_replay(
     input_tokens: int,
@@ -2843,15 +2845,9 @@ class PoolRelay:
         routing_pool: Optional[str] = None,
         routing_pool_region: Optional[str] = None,
         routing_pool_frontends: Optional[List[str]] = None,
-    ) -> None:
-        ...
-
-    async def start(self) -> None:
-        ...
-
-    async def health(self) -> Dict[str, Any]:
-        ...
-
+    ) -> None: ...
+    async def start(self) -> None: ...
+    async def health(self) -> Dict[str, Any]: ...
     async def stats(self) -> Dict[str, Any]:
         """Available only in builds with the ckf-diagnostics Cargo feature."""
         ...
@@ -2860,12 +2856,8 @@ class PoolRelay:
         """Available only in builds with the ckf-diagnostics Cargo feature."""
         ...
 
-    async def flush(self) -> None:
-        ...
-
-    async def shutdown(self) -> None:
-        ...
-
+    async def flush(self) -> None: ...
+    async def shutdown(self) -> None: ...
     async def wait_for_shutdown(self) -> None:
         """Resolve once the relay has stopped, whether by shutdown() or a terminal host failure."""
         ...
@@ -2873,32 +2865,18 @@ class PoolRelay:
 class KvStateAgentHost:
     def __init__(
         self, endpoint: Endpoint, max_slots: int = 8, slots_per_socket: int = 1
-    ) -> None:
-        ...
-
-    async def start(self) -> None:
-        ...
-
-    async def status(self) -> Dict[str, Any]:
-        ...
-
-    async def shutdown(self) -> None:
-        ...
-
-    async def wait_terminated(self) -> None:
-        ...
+    ) -> None: ...
+    async def start(self) -> None: ...
+    async def status(self) -> Dict[str, Any]: ...
+    async def shutdown(self) -> None: ...
+    async def wait_terminated(self) -> None: ...
 
 class KvStateAttachmentOwner:
     def __init__(
         self, endpoint: Endpoint, worker_id: int, descriptors: List[Dict[str, Any]]
-    ) -> None:
-        ...
-
-    async def start(self) -> None:
-        ...
-
-    async def close(self) -> None:
-        ...
+    ) -> None: ...
+    async def start(self) -> None: ...
+    async def close(self) -> None: ...
 
 class KvRouter:
     """
@@ -3154,6 +3132,7 @@ class KvRouter:
 
 class EngineType:
     """Engine type for Dynamo workers"""
+
     Echo: "EngineType"
     Dynamic: "EngineType"
     Mocker: "EngineType"
@@ -3268,6 +3247,7 @@ class PlannerDecision:
             -1 in any of those fields mean not set, usually because planner hasn't decided anything yet.
     Call VirtualConnectorClient.complete(event) when action is completed.
     """
+
     num_prefill_workers: int
     num_decode_workers: int
     ...
@@ -3275,9 +3255,14 @@ class PlannerDecision:
 class VirtualConnectorCoordinator:
     """Internal planner virtual connector component"""
 
-    def __init__(self, runtime: DistributedRuntime, dynamo_namespace: str, check_interval_secs: int, max_wait_time_secs: int, max_retries: int) -> None:
-        ...
-
+    def __init__(
+        self,
+        runtime: DistributedRuntime,
+        dynamo_namespace: str,
+        check_interval_secs: int,
+        max_wait_time_secs: int,
+        max_retries: int,
+    ) -> None: ...
     async def async_init(self) -> None:
         """Call this before using the object"""
         ...
@@ -3286,12 +3271,10 @@ class VirtualConnectorCoordinator:
         """Get the current values. Most for test / debug."""
         ...
 
-    async def update_scaling_decision(self, num_prefill: Optional[int] = None, num_decode: Optional[int] = None) -> None:
-        ...
-
-    async def wait_for_scaling_completion(self) -> None:
-        ...
-
+    async def update_scaling_decision(
+        self, num_prefill: Optional[int] = None, num_decode: Optional[int] = None
+    ) -> None: ...
+    async def wait_for_scaling_completion(self) -> None: ...
     async def is_scaling_ready(self) -> bool:
         """Return whether the client acknowledged the current scaling decision."""
         ...
@@ -3299,22 +3282,15 @@ class VirtualConnectorCoordinator:
 class VirtualConnectorClient:
     """How a client discovers planner requests and marks them complete"""
 
-    def __init__(self, runtime: DistributedRuntime, dynamo_namespace: str) -> None:
-        ...
-
-    async def get(self) -> PlannerDecision:
-        ...
-
-    async def complete(self, decision: PlannerDecision) -> None:
-        ...
-
+    def __init__(self, runtime: DistributedRuntime, dynamo_namespace: str) -> None: ...
+    async def get(self) -> PlannerDecision: ...
+    async def complete(self, decision: PlannerDecision) -> None: ...
     async def wait(self) -> None:
         """Wait for an unacknowledged decision, including one already published.
 
         Use get() to fetch the decision.
         """
         ...
-
 
 # =============================================================================
 # Dynamo Exception Types
@@ -3434,7 +3410,6 @@ class backend:
         def register_prometheus_expfmt_callback(
             self, callback: Callable[[], str]
         ) -> None: ...
-
         def register_prometheus_typed_callback(
             self,
             callback: Callable[
@@ -3450,7 +3425,6 @@ class backend:
                 ],
             ],
         ) -> None: ...
-
         @property
         def auto_labels(self) -> Dict[str, str]: ...
 

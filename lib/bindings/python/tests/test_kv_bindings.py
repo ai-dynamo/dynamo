@@ -515,10 +515,10 @@ async def test_selection_service_malformed_payload_raises_value_error(
             if inspect.isawaitable(result):
                 await result
         # Prompt booleans are not coerced by truthiness.
-        with pytest.raises(ValueError, match="boolean"):
+        with pytest.raises(ValueError, match="integer"):
             await service.select({"token_ids": [1, 2, 3, 4], "is_eagle": "false"})
 
-        for field in ("is_eagle", "engine_owned_mm_identity", "idempotent_stores"):
+        for field in ("engine_owned_mm_identity", "idempotent_stores"):
             with pytest.raises(ValueError, match="boolean"):
                 await service.upsert_worker({"worker_id": 1, field: "false"})
             with pytest.raises(ValueError, match="boolean"):
