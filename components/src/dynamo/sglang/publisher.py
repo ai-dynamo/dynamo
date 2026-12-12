@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from prometheus_client import CollectorRegistry
 
 from dynamo.common.utils.prometheus import (
+    DEFAULT_MULTIPROC_METRICS_CACHE_TTL_S,
     LLMBackendMetrics,
     get_extra_metric_prefixes,
     register_engine_metrics_callback,
@@ -547,6 +548,7 @@ def setup_prometheus_registry(
         component_name=config.dynamo_args.component,
         endpoint_name=config.dynamo_args.endpoint,
         model_name=engine.server_args.served_model_name,
+        cache_ttl_s=DEFAULT_MULTIPROC_METRICS_CACHE_TTL_S,
     )
 
     return registry

@@ -13,10 +13,12 @@ while Dynamo runtime metrics are available immediately after component creation.
 
 import enum
 import logging
+import math
 import os
 import re
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from typing import TYPE_CHECKING, Optional, Pattern
 
@@ -102,6 +104,112 @@ def get_extra_metric_prefixes() -> list[str]:
     return [prefix.strip() for prefix in raw.split(",") if prefix.strip()]
 
 
+# Optional TTL (seconds) for caching rendered /metrics exposition text in
+# register_engine_metrics_callback(). Set to 0 to disable caching.
+ENGINE_METRICS_CACHE_TTL_ENV_VAR = "DYN_ENGINE_METRICS_CACHE_TTL_S"
+# Default short TTL for MultiProcessCollector /metrics exposition callbacks
+# (e.g. SGLang), preventing high-rate scrapes from saturating the Python GIL
+# while reading multiprocess mmap files.
+DEFAULT_MULTIPROC_METRICS_CACHE_TTL_S = 1.0
+
+
+def get_engine_metrics_cache_ttl(default_ttl_s: float = 0.0) -> float:
+    """Resolve /metrics exposition cache TTL in seconds.
+
+    ``DYN_ENGINE_METRICS_CACHE_TTL_S`` overrides ``default_ttl_s`` when set.
+    Non-positive values disable caching and return ``0.0``.
+    """
+    fallback = max(0.0, float(default_ttl_s)) if math.isfinite(default_ttl_s) else 0.0
+    raw = os.environ.get(ENGINE_METRICS_CACHE_TTL_ENV_VAR)
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        logging.warning(
+            "Invalid %s=%r; falling back to %.3fs",
+            ENGINE_METRICS_CACHE_TTL_ENV_VAR,
+            raw,
+            fallback,
+        )
+        return fallback
+    if not math.isfinite(parsed):
+        logging.warning(
+            "Non-finite %s=%r; falling back to %.3fs",
+            ENGINE_METRICS_CACHE_TTL_ENV_VAR,
+            raw,
+            fallback,
+        )
+        return fallback
+    return max(0.0, parsed)
+
+
+class _InFlightScrape:
+    """Singleflight state shared by threads waiting on an active scrape."""
+
+    __slots__ = ("done", "result", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: Optional[str] = None
+        self.error: Optional[BaseException] = None
+
+
+class _ExpositionCache:
+    """Thread-safe short-TTL cache with singleflight coalescing for /metrics."""
+
+    def __init__(
+        self,
+        collect_fn: Callable[[], str],
+        ttl_s: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._collect_fn = collect_fn
+        self._ttl_s = ttl_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._cached_value: Optional[str] = None
+        self._cached_at: float = float("-inf")
+        self._in_flight: Optional[_InFlightScrape] = None
+
+    def get(self) -> str:
+        with self._lock:
+            now = self._clock()
+            if self._cached_value is not None and (now - self._cached_at) < self._ttl_s:
+                return self._cached_value
+            if self._in_flight is not None:
+                flight = self._in_flight
+                is_leader = False
+            else:
+                flight = _InFlightScrape()
+                self._in_flight = flight
+                is_leader = True
+
+        if not is_leader:
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.result or ""
+
+        try:
+            result = self._collect_fn()
+        except BaseException as exc:
+            flight.error = exc
+            with self._lock:
+                self._in_flight = None
+            flight.done.set()
+            raise
+
+        flight.result = result
+        with self._lock:
+            if result:
+                self._cached_value = result
+                self._cached_at = self._clock()
+            self._in_flight = None
+        flight.done.set()
+        return result
+
+
 def register_engine_metrics_callback(
     endpoint: Endpoint,
     registry: "CollectorRegistry",
@@ -112,6 +220,7 @@ def register_engine_metrics_callback(
     component_name: Optional[str] = None,
     endpoint_name: Optional[str] = None,
     model_name: Optional[str] = None,
+    cache_ttl_s: Optional[float] = None,
 ) -> None:
     """
     Register a callback to expose engine Prometheus metrics via Dynamo's metrics endpoint.
@@ -144,6 +253,8 @@ def register_engine_metrics_callback(
         component_name: Explicit component name for auto-labels (from config.component)
         endpoint_name: Explicit endpoint name for auto-labels (from config.endpoint, defaults to "generate")
         model_name: Model name/path for auto-labels (from config.model, injected as both 'model' and 'model_name')
+        cache_ttl_s: Optional short-TTL cache duration in seconds for /metrics exposition text
+            (coalescing concurrent scrapes). Overridden by DYN_ENGINE_METRICS_CACHE_TTL_S when set.
 
     Example:
         from prometheus_client import REGISTRY
@@ -205,9 +316,9 @@ def register_engine_metrics_callback(
         # Add model labels if model_name is provided
         if model_name:
             auto_labels[labels.MODEL] = model_name  # "model" (OpenAI standard)
-            auto_labels[
-                labels.MODEL_NAME
-            ] = model_name  # "model_name" (engine-native compatibility)
+            auto_labels[labels.MODEL_NAME] = (
+                model_name  # "model_name" (engine-native compatibility)
+            )
 
         # Validate that user didn't provide conflicting auto-labels
         # Warn but don't error - custom labels have lower precedence than auto-labels
@@ -230,15 +341,26 @@ def register_engine_metrics_callback(
             f"namespace={namespace_name}, component={component_name}, endpoint={endpoint_name_final}, model={model_name}"
         )
 
-    def get_expfmt() -> str:
-        """Callback to return engine Prometheus metrics in exposition format"""
-        result = get_prometheus_expfmt(
+    effective_cache_ttl_s = get_engine_metrics_cache_ttl(
+        0.0 if cache_ttl_s is None else cache_ttl_s
+    )
+
+    def _collect_expfmt() -> str:
+        return get_prometheus_expfmt(
             registry,
             metric_prefix_filters=metric_prefix_filters,
             exclude_prefixes=exclude_prefixes,
             inject_custom_labels=final_inject_labels if final_inject_labels else None,
         )
-        return result
+
+    if effective_cache_ttl_s > 0.0:
+        expfmt_cache = _ExpositionCache(_collect_expfmt, ttl_s=effective_cache_ttl_s)
+        get_expfmt: Callable[[], str] = expfmt_cache.get
+    else:
+
+        def get_expfmt() -> str:
+            """Callback to return engine Prometheus metrics in exposition format"""
+            return _collect_expfmt()
 
     def get_typed() -> list:
         """Callback returning engine metrics as a typed structure."""
