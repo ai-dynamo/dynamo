@@ -189,6 +189,11 @@ impl ModelRuntimeConfig {
     }
 
     #[setter]
+    fn set_decode_first(&mut self, decode_first: bool) {
+        self.inner.decode_first = decode_first;
+    }
+
+    #[setter]
     fn set_taints(&mut self, taints: HashSet<String>) {
         self.inner.taints = taints;
     }
@@ -373,6 +378,11 @@ impl ModelRuntimeConfig {
     #[getter]
     fn enable_eagle(&self) -> bool {
         self.inner.enable_eagle
+    }
+
+    #[getter]
+    fn decode_first(&self) -> bool {
+        self.inner.decode_first
     }
 
     #[getter]

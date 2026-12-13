@@ -28,6 +28,9 @@ pub struct MockerRuntimeOptions {
     pub zmq_kv_events_port: Option<u16>,
     pub zmq_replay_port: Option<u16>,
     pub router_queue_policy: Option<RouterQueuePolicy>,
+    /// Decode-first disaggregation: a decode worker's first output admits the
+    /// request, and a prefill worker refuses a request without that admission.
+    pub decode_first: bool,
 }
 
 impl Default for MockerRuntimeOptions {
@@ -41,6 +44,7 @@ impl Default for MockerRuntimeOptions {
             zmq_kv_events_port: None,
             zmq_replay_port: None,
             router_queue_policy: None,
+            decode_first: false,
         }
     }
 }

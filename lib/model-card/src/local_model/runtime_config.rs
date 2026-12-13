@@ -374,6 +374,13 @@ pub struct ModelRuntimeConfig {
     #[serde(default = "default_eagle")]
     pub enable_eagle: bool,
 
+    /// This decode worker admits each request before its prefill can run: the
+    /// frontend routes decode first and, when decode's first output carries
+    /// `disaggregated_params`, passes them to the prefill request as its
+    /// `decode_admission`. For KV pushed to blocks decode allocates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decode_first: bool,
+
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub taints: HashSet<String>,
 
@@ -468,6 +475,7 @@ impl Default for ModelRuntimeConfig {
             runtime_data: HashMap::new(),
             disaggregated_endpoint: None,
             enable_eagle: false,
+            decode_first: false,
             taints: HashSet::new(),
             stable_routing_id: None,
             topology_domains: HashMap::new(),
@@ -1634,5 +1642,20 @@ mod tests {
         let error = validate("not_registered").unwrap_err();
         assert!(error.contains("not_registered"));
         assert!(error.contains("muse_glimmer"));
+    }
+
+    #[test]
+    fn decode_first_defaults_off_and_reaches_the_wire_only_when_set() {
+        let wire = serde_json::to_value(ModelRuntimeConfig::default()).unwrap();
+        assert!(wire.get("decode_first").is_none());
+
+        let config = ModelRuntimeConfig {
+            decode_first: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&config).unwrap();
+        assert_eq!(wire["decode_first"], true);
+        let back: ModelRuntimeConfig = serde_json::from_value(wire).unwrap();
+        assert!(back.decode_first);
     }
 }

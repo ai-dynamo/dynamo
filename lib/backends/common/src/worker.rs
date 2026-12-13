@@ -2319,6 +2319,7 @@ pub(crate) async fn build_local_model(
         data_parallel_size: llm.data_parallel_size.unwrap_or(1),
         data_parallel_start_rank: llm.data_parallel_start_rank.unwrap_or(0),
         enable_eagle: llm.enable_eagle,
+        decode_first: llm.decode_first,
         tool_call_parser: config.tool_call_parser.clone(),
         reasoning_parser: config.reasoning_parser.clone(),
         exclude_tools_when_tool_choice_none: config.exclude_tools_when_tool_choice_none,
@@ -3180,6 +3181,27 @@ mod tests {
             .expect("disaggregated_endpoint must be published");
         assert_eq!(endpoint.bootstrap_host.as_deref(), Some("10.0.0.5"));
         assert_eq!(endpoint.bootstrap_port, Some(12345));
+    }
+
+    #[tokio::test]
+    async fn build_local_model_publishes_decode_first() {
+        let config = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Decode,
+            ..WorkerConfig::default()
+        };
+        let engine_config = EngineConfig {
+            model: "test/model".to_string(),
+            llm: Some(crate::engine::LlmRegistration {
+                decode_first: true,
+                ..Default::default()
+            }),
+            ..EngineConfig::default()
+        };
+
+        let local_model = build_local_model(&config, &engine_config, false, None)
+            .await
+            .unwrap();
+        assert!(local_model.runtime_config().decode_first);
     }
 
     #[tokio::test]

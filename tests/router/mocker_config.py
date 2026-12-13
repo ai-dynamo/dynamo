@@ -36,6 +36,7 @@ class MockerConfig:
     response_replay_trace_path: str | Path | None = None
     router_mode: str | None = None
     router_session_affinity_ttl_secs: int | None = None
+    decode_first: bool = False
 
     def __post_init__(self) -> None:
         if self.dp_size is not None and self.dp_size <= 0:
@@ -98,6 +99,8 @@ class MockerConfig:
             if enabled is not None:
                 args.append(positive_flag if enabled else negative_flag)
 
+        if self.decode_first:
+            args.append("--decode-first")
         if self.ais_perf_model is True:
             args.append("--ais-perf-model")
         elif isinstance(self.ais_perf_model, Mapping):

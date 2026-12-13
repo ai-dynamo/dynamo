@@ -39,8 +39,10 @@ class GenerateRequest(TypedDict, total=False):
     defensively with ``.get(key, {})``.
 
     Disaggregated-serving keys (``prefill_result``, ``bootstrap_info``)
-    are set by the frontend's PrefillRouter on decode requests; engines
-    read them via ``dynamo.common.backend.disagg`` helpers.
+    are set by the frontend's PrefillRouter on decode requests, and
+    ``decode_admission`` on the prefill request of a ``decode_first``
+    decode peer; engines read them via ``dynamo.common.backend.disagg``
+    helpers.
 
     Multimodal keys (``multi_modal_data``, ``mm_processor_kwargs``,
     ``mm_routing_info``) are populated by the frontend preprocessor when
@@ -65,6 +67,7 @@ class GenerateRequest(TypedDict, total=False):
     require_reasoning: bool
     prefill_result: dict[str, Any]
     bootstrap_info: dict[str, Any]
+    decode_admission: dict[str, Any]
     multi_modal_data: dict[str, Any]
     mm_processor_kwargs: dict[str, Any]
     mm_routing_info: dict[str, Any]
@@ -135,6 +138,10 @@ class LlmRegistration:
     bootstrap_port: Optional[int] = None
     enable_eagle: bool = False
     max_gpu_lora_count: Optional[int] = None
+    # A decode engine that admits each request before its prefill can run:
+    # its first output carries the prefill's ``disaggregated_params``, which
+    # the frontend sends the prefill as ``decode_admission``.
+    decode_first: bool = False
 
 
 @dataclass

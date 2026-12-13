@@ -858,6 +858,7 @@ impl ModelWatcher {
                     load_thresholds.clone(),
                     cancellation.child_token(),
                     Some(allocator_trim.clone()),
+                    card.runtime_config.decode_first,
                 ))
             } else {
                 None

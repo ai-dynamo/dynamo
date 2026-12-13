@@ -16,6 +16,9 @@ multiple engines so we don't reinvent them per backend:
   out of the request.  Returns ``None`` when the request didn't pass through
   the frontend's prefill router (e.g. aggregated mode).
 
+* :func:`extract_decode_admission` — the prefill side's counterpart, for a
+  ``decode_first`` decode peer.
+
 These are utilities, not abstractions. Backends are free to inline the
 behavior if their generate path is shaped differently.
 """
@@ -47,6 +50,18 @@ def extract_prefill_result(request: GenerateRequest) -> Optional[dict[str, Any]]
     prefill peer already populated.
     """
     return request.get("prefill_result")  # type: ignore[return-value]
+
+
+def extract_decode_admission(
+    request: GenerateRequest,
+) -> Optional[dict[str, Any]]:
+    """Return the request's ``decode_admission`` dict, or ``None`` if absent.
+
+    The frontend's prefill router sets this on the prefill request of a
+    ``decode_first`` decode peer; its ``disaggregated_params`` are what that
+    peer returned on admitting the request, such as where to push the KV.
+    """
+    return request.get("decode_admission")  # type: ignore[return-value]
 
 
 def require_prefill_result(

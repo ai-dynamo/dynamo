@@ -237,6 +237,7 @@ impl LlmRegistration {
         bootstrap_port = None,
         enable_eagle = false,
         max_gpu_lora_count = None,
+        decode_first = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -251,6 +252,7 @@ impl LlmRegistration {
         bootstrap_port: Option<u16>,
         enable_eagle: bool,
         max_gpu_lora_count: Option<u32>,
+        decode_first: bool,
     ) -> Self {
         Self {
             inner: RsLlmRegistration {
@@ -265,6 +267,7 @@ impl LlmRegistration {
                 enable_eagle,
                 bootstrap_host,
                 bootstrap_port,
+                decode_first,
             },
         }
     }
@@ -313,6 +316,11 @@ impl LlmRegistration {
     #[getter]
     fn enable_eagle(&self) -> bool {
         self.inner.enable_eagle
+    }
+
+    #[getter]
+    fn decode_first(&self) -> bool {
+        self.inner.decode_first
     }
 }
 
@@ -912,6 +920,7 @@ impl PyEngineCore {
                     enable_eagle: opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false),
                     bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
                     bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
+                    decode_first: opt_attr::<bool>(&v, "decode_first")?.unwrap_or(false),
                 }),
                 Ok(_) => None,
                 Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => None,

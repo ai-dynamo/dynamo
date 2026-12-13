@@ -919,6 +919,18 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             ));
         }
         let is_prefill = self.engine_args.is_prefill();
+        let decode_first = self.engine_args.runtime.decode_first;
+        if decode_first && is_prefill && request.decode_admission.is_none() {
+            let message = "a decode-first prefill needs a decode admission";
+            return Ok(error_stream(&ctx, invalid_argument(message, message)));
+        }
+        // A decode-first decode admits a request no prefill has run for: its
+        // first output names the prefill's target, and the prompt's KV counts
+        // as pushed without waiting for that prefill.
+        let admits = decode_first
+            && self.engine_args.is_decode()
+            && request.prefill_result.is_none()
+            && request.bootstrap_info.is_none();
         let requested_max_output_tokens = if is_prefill {
             1
         } else {
@@ -1021,6 +1033,13 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         };
 
         let (stream_tx, stream_rx) = mpsc::unbounded_channel::<LLMEngineOutput>();
+        if admits {
+            let admission = serde_json::json!({"mocker_decode_first": {"request_id": ctx.id()}});
+            let _ = stream_tx.send(LLMEngineOutput {
+                disaggregated_params: Some(Box::new(admission)),
+                ..Default::default()
+            });
+        }
 
         let handoff_id = request
             .bootstrap_info
@@ -1031,7 +1050,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // sequentially with a prefill result) as cached, which is not local reuse, so it does
         // not report a cache hit. A decode worker with neither prefilled locally and reports.
         let is_local_prefill = !(self.engine_args.is_decode()
-            && (has_handoff_session || request.prefill_result.is_some()));
+            && (has_handoff_session || request.prefill_result.is_some() || admits));
         if request.bootstrap_info.is_some()
             && (self.engine_args.is_prefill() || self.engine_args.is_decode())
             && handoff_id.is_none()
@@ -1154,7 +1173,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                     "aggregated mocker request cannot carry handoff metadata",
                 ));
             }
-        } else if self.engine_args.is_decode() && request.prefill_result.is_some() {
+        } else if self.engine_args.is_decode() && (request.prefill_result.is_some() || admits) {
             // Sequential handoff (vLLM, TRT-LLM): the prompt KV arrives from prefill, and the
             // prefill worker already waited out the modeled transfer.
             live_request = engine
@@ -1583,6 +1602,88 @@ mod tests {
             .annotations(vec![])
             .build()
             .unwrap()
+    }
+
+    /// A started engine of one worker of WORKER_TYPE with the decode-first options.
+    fn decode_first_engine(worker_type: WorkerType) -> MockerExecutionContext {
+        let args = MockerConfig::from_value(serde_json::json!({
+            "engine": {
+                "worker_type": worker_type,
+                "block_size": 4,
+                "num_gpu_blocks": 256,
+                "speedup_ratio": 1000.0
+            },
+            "dynamo": { "decode_first": true }
+        }))
+        .unwrap();
+        let live = LiveEngine::start_with_config(
+            args.clone(),
+            0,
+            dynamo_mocker::live::LiveEngineConfig::default(),
+        )
+        .unwrap();
+        let engine = MockerExecutionContext::new(args);
+        assert!(engine.engines.set(vec![live]).is_ok());
+        engine
+    }
+
+    #[tokio::test]
+    async fn a_decode_first_decode_admits_the_request_then_decodes() {
+        let engine = decode_first_engine(WorkerType::Decode);
+        let mut stream = engine
+            .generate(SingleIn::new(decode_request(8, 3)))
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap().data.unwrap();
+        assert!(first.token_ids.is_empty());
+        assert!(
+            first
+                .disaggregated_params
+                .as_deref()
+                .is_some_and(|params| params.get("mocker_decode_first").is_some())
+        );
+        let mut tokens = 0;
+        while let Some(item) = stream.next().await {
+            let output = item.data.unwrap();
+            assert!(output.disaggregated_params.is_none());
+            tokens += output.token_ids.len();
+        }
+        assert_eq!(tokens, 3);
+    }
+
+    #[tokio::test]
+    async fn a_decode_first_prefill_needs_an_admission() {
+        use dynamo_frontend_protocols::worker::preprocessor::DecodeAdmission;
+
+        let engine = decode_first_engine(WorkerType::Prefill);
+        let first_error = |stream: ManyOut<Annotated<LLMEngineOutput>>| async move {
+            let items: Vec<_> = stream.collect().await;
+            items.into_iter().find_map(|item| item.err())
+        };
+
+        let error = first_error(
+            engine
+                .generate(SingleIn::new(prefill_request()))
+                .await
+                .unwrap(),
+        )
+        .await
+        .expect("a prefill without an admission was served");
+        assert!(
+            error.to_string().contains("needs a decode admission"),
+            "{error}"
+        );
+
+        let mut admitted = prefill_request();
+        admitted.decode_admission = Some(DecodeAdmission {
+            disaggregated_params: serde_json::json!({"mocker_decode_first": {}}),
+        });
+        assert!(
+            first_error(engine.generate(SingleIn::new(admitted)).await.unwrap())
+                .await
+                .is_none(),
+            "an admitted prefill failed"
+        );
     }
 
     fn dp_rank_engine(

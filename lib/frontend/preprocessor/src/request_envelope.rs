@@ -374,6 +374,7 @@ impl RequestScope {
             migration_link: _,
             jail_seed: _,
             bootstrap_info: _,
+            decode_admission: _,
             kv_hint: _,
             elapsed_since_arrival_ms: _,
             is_probe: _,

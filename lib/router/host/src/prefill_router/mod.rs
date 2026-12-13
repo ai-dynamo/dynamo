@@ -47,6 +47,7 @@ mod activation;
 mod admission;
 mod cancellation;
 mod conditional_bypass;
+mod decode_first;
 mod handoff;
 mod provider;
 mod query;
@@ -256,6 +257,8 @@ pub(crate) const BYPASS_REMOTE_PREFILL_ANNOTATION: &str = "x-bypass-remote-prefi
 /// - Query-only: KV routing with `query_instance_id` → returns worker IDs without execution
 /// - Pre-routed: `prefill_worker_id`/`decode_worker_id` set → routes to specified workers
 /// - Normal: Worker IDs determined by router based on KV cache state
+/// - Decode-first: the decode set publishes `decode_first` → decode is routed
+///   first, and its first output's `disaggregated_params` go to the prefill
 ///
 /// # Future SGLang input-token logprobs
 ///
@@ -285,6 +288,8 @@ pub struct PrefillRouter {
     /// decisions, and is the fallback for the prefill hop -- not its mode. That
     /// lives on [`PrefillBinding::prefill_router_mode`].
     decode_router_mode: RouterMode,
+    /// The decode set publishes `decode_first`: route decode before prefill.
+    decode_first: bool,
     session_affinity_ttl: Option<std::time::Duration>,
     decode_supports_prefill_cancellation: bool,
 
@@ -464,10 +469,19 @@ impl
         req.annotations
             .retain(|annotation| annotation != BYPASS_REMOTE_PREFILL_ANNOTATION);
         let client_requested_bypass_marker = req.annotations.len() != annotations_before;
+        // Only the prefill leg of a decode-first request carries a decode
+        // admission.
+        req.decode_admission = None;
 
         // Worker lookups never execute Prefill or consume an encoder export.
         if self.is_query_only(&req) {
             return next.generate(context.map(|_| req)).await;
+        }
+        if self.decode_first && req.get_annotation_value("query_instance_id").is_none() {
+            let session_affinity = disaggregated_preflight(&req, &context)?;
+            return self
+                .generate_decode_first(req, context, next, session_affinity)
+                .await;
         }
         handoff.check_cancellation(engine_ctx.as_ref())?;
         if self.lifecycle_state() != PrefillLifecycleState::Active
@@ -477,11 +491,7 @@ impl
             return next.generate(context.map(|_| req)).await;
         }
 
-        crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
-
-        let session_affinity = context
-            .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
-            .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))?;
+        let session_affinity = disaggregated_preflight(&req, &context)?;
 
         let passthrough_phase = req.phase();
         if self.conditional_disagg_policy.is_enabled()
@@ -578,6 +588,19 @@ fn prefill_changed_error() -> anyhow::Error {
         .message("Prefill target changed during conditional decode planning")
         .build()
         .into()
+}
+
+/// Checks a request that will run a remote prefill, and returns the session
+/// affinity its prefill leg carries. A runtime LoRA is refused: a remote
+/// prefill can't apply it.
+fn disaggregated_preflight(
+    request: &PreprocessedRequest,
+    context: &Context<()>,
+) -> Result<Option<Arc<SessionAffinityId>>> {
+    crate::lora_routing::check_stage(request, dynamo_lora::policy::Stage::Prefill)?;
+    context
+        .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+        .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))
 }
 
 impl PrefillRouter {

@@ -260,6 +260,15 @@ pub struct PrefillResult {
     pub prompt_tokens_details: Option<dynamo_protocols::types::PromptTokensDetails>,
 }
 
+/// What a decode-first decode worker returned on admitting a request, set on
+/// the request's prefill leg (see `ModelRuntimeConfig::decode_first`).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DecodeAdmission {
+    /// Disaggregated execution parameters. Engine-owned; the framework
+    /// passes them to the prefill engine without interpretation.
+    pub disaggregated_params: serde_json::Value,
+}
+
 /// Optional multimodal routing-only data.
 /// This is used by the router to compute overlaps on an alternate token sequence
 /// (for example, MM-expanded tokens) without changing execution token_ids.
@@ -501,6 +510,11 @@ pub struct PreprocessedRequest {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_result: Option<PrefillResult>,
+
+    /// Decode's admission, on the prefill leg of a decode-first request
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_admission: Option<DecodeAdmission>,
 
     /// Multimodal encoder handoff payload, set by the frontend when
     /// forwarding a request from an Encode worker to a downstream
@@ -1546,5 +1560,28 @@ mod tests {
         let legacy: LegacyAgentContext = serde_json::from_value(wire).unwrap();
         assert_eq!(legacy.session_id, "root");
         assert!(legacy.compaction.is_none());
+    }
+
+    #[test]
+    fn decode_admission_reaches_the_wire_only_when_set() {
+        let mut request = PreprocessedRequest::builder()
+            .model("test".to_string())
+            .token_ids(vec![1])
+            .stop_conditions(Default::default())
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .build()
+            .unwrap();
+        let wire = serde_json::to_value(&request).unwrap();
+        assert!(wire.get("decode_admission").is_none());
+
+        request.decode_admission = Some(DecodeAdmission {
+            disaggregated_params: serde_json::json!({"kv_transfer_params": {"to": "d"}}),
+        });
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            wire["decode_admission"]["disaggregated_params"]["kv_transfer_params"]["to"],
+            "d"
+        );
     }
 }

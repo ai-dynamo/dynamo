@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 import uuid
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Tuple, Type
+from typing import Any, Dict, Mapping, Optional, Tuple, Type
 
 
 class KvConnectorProtocol(ABC):
@@ -43,6 +43,16 @@ class KvConnectorProtocol(ABC):
         """``kv_transfer_params`` for the decode worker, derived from the
         prefill response. Return ``None`` if the protocol doesn't produce
         one."""
+
+    def decode_admission_kv_transfer_params(
+        self, disaggregated_params: Mapping[str, Any]
+    ) -> Dict[str, Any]:
+        """``kv_transfer_params`` for the prefill request to vLLM, derived
+        from a ``decode_first`` decode peer's admission: the
+        ``disaggregated_params`` it returned on admitting the request.
+        Ignored by default. Where both set a key,
+        :meth:`prefill_request_kv_transfer_params` wins."""
+        return {}
 
 
 class NixlConnectorProtocol(KvConnectorProtocol):

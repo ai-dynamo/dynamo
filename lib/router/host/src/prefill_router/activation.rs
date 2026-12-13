@@ -158,6 +158,7 @@ impl PrefillRouter {
             load_thresholds,
             parent_token,
             None,
+            false,
         )
     }
 }
@@ -180,6 +181,7 @@ impl PrefillRouter {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
             decode_supports_prefill_cancellation: false,
+            decode_first: false,
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy: make_conditional_disagg_policy(None),
@@ -212,6 +214,7 @@ impl PrefillRouter {
         load_thresholds: LoadThresholdHandle,
         parent_token: tokio_util::sync::CancellationToken,
         task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+        decode_first: bool,
     ) -> Arc<Self> {
         let cancel_token = parent_token.child_token();
         let (target_tx, target_rx) = watch::channel(None);
@@ -240,6 +243,7 @@ impl PrefillRouter {
             cancel_token: cancel_token.clone(),
             decode_router_mode,
             decode_supports_prefill_cancellation,
+            decode_first,
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy,
@@ -1039,6 +1043,7 @@ mod tests {
             LoadThresholdHandle::new(Default::default()),
             drt.child_token(),
             None,
+            false,
         );
         let (admissions, admitted_ids) = watch::channel(vec![ids[0]]);
         router.set_target(Some(target(1, 64, admitted_ids)));
@@ -1383,6 +1388,7 @@ mod tests {
             LoadThresholdHandle::new(Default::default()),
             frontend_runtime.child_token(),
             None,
+            false,
         );
         let (_admissions, admitted_ids) = watch::channel(vec![worker.instance().id()]);
         router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
@@ -1730,6 +1736,7 @@ mod tests {
             LoadThresholdHandle::new(Default::default()),
             frontend_runtime.child_token(),
             None,
+            false,
         );
         let (_admissions, admitted_ids) = watch::channel(vec![worker.instance().id()]);
         router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
@@ -2067,6 +2074,7 @@ mod tests {
             LoadThresholdHandle::new(Default::default()),
             frontend_runtime.child_token(),
             None,
+            false,
         );
         let (_admissions, admitted_ids) = watch::channel(
             prefill_workers
@@ -2400,6 +2408,7 @@ mod tests {
                 LoadThresholdHandle::new(Default::default()),
                 drt.child_token(),
                 None,
+                false,
             );
             router.set_target(Some(target));
             tokio::time::timeout(Duration::from_secs(5), async {
