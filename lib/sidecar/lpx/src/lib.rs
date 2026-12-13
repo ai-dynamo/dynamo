@@ -64,8 +64,9 @@ pub fn run(mut argv: Vec<String>) -> anyhow::Result<()> {
     dynamo_sidecar_common::run((options.worker.runtime.clone(), LpxEngine::connect(options)))
 }
 
-/// Runs the session adapter of a draft decoder. The adapter waits until the
-/// draft decoder accepts sessions, then registers.
+/// Runs the session adapter of a draft decoder. A nonzero `--node-rank`
+/// stands by. On rank 0, the adapter waits until the draft decoder in its Pod
+/// accepts sessions, then registers.
 fn run_draft_session(argv: Vec<String>) -> anyhow::Result<()> {
     let args = <DraftSessionArgs as clap::Parser>::try_parse_from(argv)
         .map_err(SidecarStartupError::from)?;
