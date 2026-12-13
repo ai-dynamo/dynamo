@@ -19,7 +19,7 @@ for the variant to reproduce its published result.
 |---|---|---|---|
 | `agg-h200-agentx` | `dsv41-flash-h200-agg` | 4 | 111 |
 | `disagg-h200-agentx` | `dsv41-flash-h200-disagg` | 16 | 600 |
-| `agg-b200-agentx` | `dsv41-flash-b200-agg` | 4 | 860 |
+| `agg-b200-agentx` | `dsv41-flash-b200-agg` | 4 | 890 |
 | `disagg-b200-agentx` | `dsv41-flash-b200-disagg` | 28 | 6800 |
 | `agg-gb300-agentx` | `dsv41-flash-gb300-agg` | 4 | 1350 |
 | `disagg-gb300-agentx` | `dsv41-flash-gb300-disagg` | 4 | 1450 |

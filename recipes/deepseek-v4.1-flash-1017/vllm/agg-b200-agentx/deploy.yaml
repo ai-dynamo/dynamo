@@ -143,9 +143,9 @@ spec:
           - deepseek_v41
           - --distributed-executor-backend
           - mp
-          # Per DP rank: 4 x 64 = 256 sequences per worker.
+          # Per DP rank: 4 x 80 = 320 sequences per worker.
           - --max-num-seqs
-          - '64'
+          - '80'
           - --enable-multimodal
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557","enable_kv_cache_events":true}'
