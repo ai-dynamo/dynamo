@@ -87,10 +87,10 @@ impl Prompt {
         })
     }
 
-    /// The line that opens a session. `producer_index` is the draft prefill
-    /// server that Dynamo selected. With it, Quasar also returns the mirror ID
-    /// of the session.
-    fn open_frame(&self, producer_index: Option<u32>) -> String {
+    /// The line that opens a session. `producer_url` is the base URL of the
+    /// draft prefill server that Dynamo selected. With it, Quasar also
+    /// returns the mirror ID of the session.
+    fn open_frame(&self, producer_url: Option<&str>) -> String {
         let mut frame = format!(
             r#"{{"version":2,"token_ids":{},"temperature":{},"top_p":{},"top_k":{},"seed":{},"max_output_tokens":{}"#,
             self.token_ids,
@@ -100,11 +100,10 @@ impl Prompt {
             self.seed,
             self.max_output_tokens,
         );
-        if let Some(index) = producer_index {
-            let _ = write!(
-                frame,
-                r#","include_mirror_id":true,"producer_index":{index}"#
-            );
+        if let Some(url) = producer_url {
+            // `Value` writes the URL as a JSON string.
+            let url = Value::from(url);
+            let _ = write!(frame, r#","include_mirror_id":true,"producer_url":{url}"#);
         }
         frame.push_str("}\n");
         frame
@@ -277,12 +276,12 @@ impl Session {
     pub(crate) async fn open(
         socket: TcpStream,
         prompt: &Prompt,
-        producer_index: Option<u32>,
+        producer_url: Option<&str>,
     ) -> Result<Self, DynamoError> {
         socket.set_nodelay(true).map_err(disconnected)?;
         let (reader, mut writer) = socket.into_split();
         writer
-            .write_all(prompt.open_frame(producer_index).as_bytes())
+            .write_all(prompt.open_frame(producer_url).as_bytes())
             .await
             .map_err(disconnected)?;
         let mut replies = Replies {

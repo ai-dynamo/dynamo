@@ -173,9 +173,11 @@ session. The prefill workers of the draft model stand for the draft prefill serv
 2. Wait for a free session of an adapter that has a paired target decoder. Each adapter has
    at most `sessions` open requests. This is the only wait.
 3. Select a prefill worker of the draft model (`reserve_prefill_worker`, no request) and read
-   `producer_index` from its card.
+   `url` from the `disagg_spec_decode` block of its card: the base URL of its draft prefill
+   server.
 4. Run the stock prefill leg and the adapter request at the same time. The adapter request is
-   the same request with `extra_args.disagg_spec_decode = {"version": 1, "producer_index": I}`.
+   the same request with
+   `extra_args.disagg_spec_decode = {"version": 1, "draft_prefill_url": "<url>"}`.
    It goes directly to the selected adapter.
 5. When the prefill result and the first frame of the adapter are there, send the decode
    request with `extra_args.disagg_spec_decode = {"version": 1, "descriptor": D}`.

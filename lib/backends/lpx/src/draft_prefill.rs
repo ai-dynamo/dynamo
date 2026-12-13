@@ -10,10 +10,15 @@
 //! routing in the KV index of the draft model.
 //!
 //! [`DraftPrefillEngine`] makes that selection possible. It registers one
-//! server as a prefill worker of the draft model, and publishes the position
-//! of the server in the producer list of the draft decoder. The `Worker`
-//! reads the KV events of the server from its ZMQ endpoint and publishes them
-//! for this worker, as it does for each engine that has a ZMQ source.
+//! server as a prefill worker of the draft model, and publishes the base URL
+//! of the server in the model card. The frontend gives the URL of the
+//! selected server to the session adapter, and the session adapter gives it
+//! to the draft decoder. The `Worker` reads the KV events of the server from
+//! its ZMQ endpoint and publishes them for this worker, as it does for each
+//! engine that has a ZMQ source.
+//!
+//! The engine runs in the Pod of its server. The URL thus has the address of
+//! the Pod, and the ZMQ endpoint is on the loopback address.
 
 use std::collections::HashMap;
 
@@ -39,9 +44,9 @@ pub struct DraftPrefillOptions {
     /// Hugging Face model ID or local path for the tokenizer and the chat
     /// template of the model card. Without it, the card has the name only.
     pub model_path: Option<String>,
-    /// The index of the server in the producer list of the draft decoder,
-    /// from 0.
-    pub producer_index: u32,
+    /// The base URL of the server: scheme, address and port, no path. The
+    /// draft decoder and the session adapter must reach the address.
+    pub server_url: String,
     /// The ZMQ endpoint on which the server publishes its KV events.
     pub kv_events_endpoint: String,
     /// The ZMQ topic of the KV events. An empty topic gets all events.
@@ -78,7 +83,7 @@ impl DraftPrefillEngine {
         }
         let block = json!({
             "version": BLOCK_VERSION,
-            "producer_index": options.producer_index,
+            "url": options.server_url,
         });
         let engine_config = EngineConfig {
             model: name.clone(),
@@ -164,7 +169,7 @@ mod tests {
         let options = DraftPrefillOptions {
             served_model_name: "target-draft".to_string(),
             model_path: None,
-            producer_index: 2,
+            server_url: "http://192.0.2.7:18481".to_string(),
             kv_events_endpoint: "tcp://127.0.0.1:5557".to_string(),
             kv_events_topic: String::new(),
             kv_cache_block_size: 32,
@@ -187,7 +192,7 @@ mod tests {
             json!(config.runtime_data),
             json!({
                 "model_role": "draft",
-                "disagg_spec_decode": {"version": 1, "producer_index": 2},
+                "disagg_spec_decode": {"version": 1, "url": "http://192.0.2.7:18481"},
             })
         );
 
