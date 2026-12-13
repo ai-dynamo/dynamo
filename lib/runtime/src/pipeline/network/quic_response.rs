@@ -923,6 +923,8 @@ impl Drop for QuicResponseServer {
     }
 }
 
+// Only Linux joins a reuse-port group.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 fn bind_server_udp(address: SocketAddr, join_reuseport: bool) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
