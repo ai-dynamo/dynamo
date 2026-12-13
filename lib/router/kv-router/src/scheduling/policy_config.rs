@@ -511,8 +511,7 @@ worker_selection:
         )
         .unwrap_err()
         .to_string();
-        println!("{error}");
-        assert!(error.contains("instances"), "{error}");
+        assert!(error.contains("unknown field `instances`"), "{error}");
     }
 
     #[test]

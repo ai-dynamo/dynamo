@@ -122,6 +122,6 @@ def test_policy_parameters_rejects_a_selected_policy_instance(tmp_path, monkeypa
         "prefill"
     )
 
-    monkeypatch.setenv("DYN_ROUTER_WORKER_SELECTION_POLICY", "tuned")
+    monkeypatch.setenv("DYN_ROUTER_WORKER_SELECTION_POLICY", "dynamo-default-cost-fn")
     with pytest.raises(ValueError, match="selects worker-selection policy instance"):
         KvRouterConfig().policy_parameters("decode")

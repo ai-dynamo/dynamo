@@ -552,13 +552,13 @@ pub struct KvRouterConfig {
     /// Optional startup-only YAML configuration for policy-class queues and custom worker selection.
     pub router_policy_config: Option<String>,
 
-    /// Optional prefill worker-selection instance override.
+    /// Optional prefill worker-selection policy override: a registered policy type, or `default`.
     ///
     /// This process-local value is not serialized into worker model cards.
     #[serde(skip)]
     pub router_prefill_policy: Option<String>,
 
-    /// Optional decode worker-selection instance override.
+    /// Optional decode worker-selection policy override: a registered policy type, or `default`.
     ///
     /// This process-local value is not serialized into worker model cards.
     #[serde(skip)]
