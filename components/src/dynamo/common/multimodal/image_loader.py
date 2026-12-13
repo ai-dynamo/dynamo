@@ -482,14 +482,48 @@ class ImageLoader:
             )
             raise
 
-    async def _fetch_and_cache(self, key: str, image_url: str) -> Image.Image:
-        """Shared task: fetch, cache, then remove from _inflight."""
-        try:
-            image = await self._fetch_and_process(key, image_url)
+    async def _load_once(
+        self,
+        image_url: str,
+        key: str | None,
+        load: Callable[[], Coroutine[Any, Any, Image.Image]],
+        max_pixels: int | None,
+        private_fetch: bool,
+    ) -> Image.Image:
+        """Use the LRU and share cold loads only for identical decode policies."""
+        if key is None:
+            return await load()
+
+        cached = self._cached_image(key, max_pixels)
+        if cached is not None:
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Image found in cache for URL: %s",
+                    describe_media_source(image_url),
+                )
+            return cached
+
+        async def load_and_cache() -> Image.Image:
+            image = await load()
             self._cache_put(key, image)
             return image
-        finally:
+
+        if private_fetch:
+            return await load_and_cache()
+
+        def done(completed: asyncio.Task[Image.Image]) -> None:
             self._inflight.pop(key, None)
+            # Observe errors even when all waiters cancelled.
+            if not completed.cancelled():
+                completed.exception()
+
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(load_and_cache())
+            self._inflight[key] = task
+            task.add_done_callback(done)
+
+        return await asyncio.shield(task)
 
     async def _read_and_convert_nixl_image(
         self, metadata: Dict[str, Any]
@@ -541,103 +575,88 @@ class ImageLoader:
 
         if scheme in ("http", "https"):
             key = self._cache_key(normalized_url, cache_scope)
-
-            if key is None or to_rgb is not None:
-                return await self._fetch_and_process(
+            # Per-request conversion can still use the shared encoded bytes.
+            return await self._load_once(
+                image_url,
+                key if to_rgb is None else None,
+                lambda: self._fetch_and_process(
                     key, normalized_url, max_pixels, to_rgb
-                )
-
-            cached = self._cached_image(key, max_pixels)
-            if cached is not None:
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        "Image found in cache for URL: %s",
-                        describe_media_source(image_url),
-                    )
-                return cached
-
-            if private_fetch:
-                image = await self._fetch_and_process(key, normalized_url, max_pixels)
-                self._cache_put(key, image)
-                return image
-
-            if key not in self._inflight:
-                task = asyncio.create_task(self._fetch_and_cache(key, normalized_url))
-                # Suppress "exception was never retrieved" if all waiters cancel
-                task.add_done_callback(
-                    lambda t: t.exception() if not t.cancelled() else None
-                )
-                self._inflight[key] = task
-
-            return await asyncio.shield(self._inflight[key])
+                ),
+                max_pixels,
+                private_fetch,
+            )
 
         if scheme == "data":
-            # Inline images repeat across the turns of a conversation, so key
-            # them by content and skip decoding on a hit. The key also includes
-            # the byte limit at insert time, so a new limit checks them again.
             max_bytes = self._max_bytes()
-            digest = await off_loop_if_large(sha256_hex, normalized_url)
-            key = scope_image_cache_key(
-                f"data:{max_bytes}:sha256:{digest}",
-                cache_scope,
-                session_scoped_cache=self._session_scoped_cache,
+            key = None
+            if to_rgb is None and self._cache_size > 0:
+                # Include the byte limit so changing it forces fresh validation.
+                digest = await off_loop_if_large(sha256_hex, normalized_url)
+                key = scope_image_cache_key(
+                    f"data:{max_bytes}:sha256:{digest}",
+                    cache_scope,
+                    session_scoped_cache=self._session_scoped_cache,
+                )
+            return await self._load_once(
+                image_url,
+                key,
+                lambda: self._decode_inline(
+                    normalized_url, max_bytes, max_pixels, to_rgb or self._to_rgb
+                ),
+                max_pixels,
+                private_fetch,
             )
-            if to_rgb is not None:
-                # Cached images were converted with the loader's own to_rgb.
-                key = None
-            if key is not None:
-                cached = self._cached_image(key, max_pixels)
-                if cached is not None:
-                    return cached
-            try:
-                with _nvtx.annotate("mm:img:base64_decode_wait", color="lime"):
-                    # startswith at an offset: a slice would copy the payload.
-                    if not normalized_url.startswith(
-                        "image/", normalized_url.find(":") + 1
-                    ):
-                        raise ValueError("Data URL must be an image type")
 
-                    image_bytes = await off_loop_if_large(
-                        decode_data_uri, normalized_url, max_bytes=max_bytes
-                    )
-                    image_data = BytesIO(image_bytes)
-                image = await self._open_image(
-                    image_data, max_pixels, to_rgb or self._to_rgb
-                )
-            except Image.UnidentifiedImageError as e:
-                logger.error(
-                    "Unsupported image format decoding: '%s'",
-                    describe_media_source(image_url),
-                )
-                raise HttpStatusError(415, "Unsupported Media Type", image_url) from e
-            except MediaSizeError:
-                raise
-            except UrlValidationError as e:
-                raise ValueError(f"Failed to decode image: {e}") from e
-            except ValueError as e:
-                source = describe_media_source(image_url)
-                logger.error("%s decoding image: '%s': %s", type(e).__name__, source, e)
-                raise ValueError(f"Failed to decoding image: '{source}': {e}") from e
-            except (OSError, SyntaxError) as e:
-                logger.error(
-                    "Invalid or truncated image data: '%s'",
-                    describe_media_source(image_url),
-                )
-                raise HttpStatusError(
-                    400, "Invalid or truncated image data", image_url
-                ) from e
-            except Exception:
-                logger.error(
-                    "Unexpected error decoding image: '%s'",
-                    describe_media_source(image_url),
-                )
-                raise
-            if key is not None:
-                self._cache_put(key, image)
-            return image
-
-        # It's not file:, http:, https:, or data:
         raise ValueError(f"Invalid image source scheme: {scheme}")
+
+    async def _decode_inline(
+        self,
+        normalized_url: str,
+        max_bytes: int,
+        max_pixels: int | None,
+        to_rgb: Callable[[Image.Image], Image.Image],
+    ) -> Image.Image:
+        try:
+            with _nvtx.annotate("mm:img:base64_decode_wait", color="lime"):
+                # startswith at an offset: a slice would copy the payload.
+                if not normalized_url.startswith(
+                    "image/", normalized_url.find(":") + 1
+                ):
+                    raise ValueError("Data URL must be an image type")
+
+                image_bytes = await off_loop_if_large(
+                    decode_data_uri, normalized_url, max_bytes=max_bytes
+                )
+                image_data = BytesIO(image_bytes)
+            return await self._open_image(image_data, max_pixels, to_rgb)
+        except Image.UnidentifiedImageError as e:
+            logger.error(
+                "Unsupported image format decoding: '%s'",
+                describe_media_source(normalized_url),
+            )
+            raise HttpStatusError(415, "Unsupported Media Type", normalized_url) from e
+        except MediaSizeError:
+            raise
+        except UrlValidationError as e:
+            raise ValueError(f"Failed to decode image: {e}") from e
+        except ValueError as e:
+            source = describe_media_source(normalized_url)
+            logger.error("%s decoding image: '%s': %s", type(e).__name__, source, e)
+            raise ValueError(f"Failed to decoding image: '{source}': {e}") from e
+        except (OSError, SyntaxError) as e:
+            logger.error(
+                "Invalid or truncated image data: '%s'",
+                describe_media_source(normalized_url),
+            )
+            raise HttpStatusError(
+                400, "Invalid or truncated image data", normalized_url
+            ) from e
+        except Exception:
+            logger.error(
+                "Unexpected error decoding image: '%s'",
+                describe_media_source(normalized_url),
+            )
+            raise
 
     @overload
     async def load_image_batch(
