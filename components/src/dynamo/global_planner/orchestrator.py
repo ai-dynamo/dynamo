@@ -26,7 +26,7 @@ import logging
 import math
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterator, Optional
 
 from dynamo.global_planner.capacity_manager import (
@@ -354,9 +354,9 @@ class Orchestrator:
         # Apply: request + selected partners (may be empty), grouped by
         # participant with at most one scale call per participant.
         # Direction-aware order: scale-down participants first (most negative net
-        # delta). Under a ceiling, scale-up participants wait until the
-        # scale-down Pods have exited, because a terminating Pod still holds
-        # its GPUs.
+        # delta). Under a ceiling, scale-up participants wait while the GPUs
+        # still held (terminating Pods included) plus the scale-up would
+        # exceed it.
         grouped_targets: dict[str, list[TargetReplica]] = defaultdict(list)
         grouped_targets[participant_id].extend(targets)
         for partner in result.selected_partners:
@@ -399,13 +399,32 @@ class Orchestrator:
             if self.max_total_gpus >= 0 and net_deltas[pid] > 0:
                 # Also runs for a standalone scale-up: the snapshot counts
                 # spec replicas, so an earlier scale-down can still be
-                # holding GPUs that the snapshot reports as free. The scale lock
-                # stays held so a concurrent request cannot spend those GPUs.
+                # holding GPUs that the snapshot reports as free. Wait only
+                # while held GPUs plus every scale-up's increase would pass the
+                # ceiling. The scale lock stays held so a concurrent request
+                # cannot spend those GPUs.
                 if not release_checked:
                     release_checked = True
+                    # Count scale-down participants at their new targets and
+                    # scale-up participants at their current ones; the
+                    # scale-up increase is subtracted from the ceiling instead.
+                    planned_pools = {p: dict(pools) for p, pools in all_pools.items()}
+                    for down_pid, down_net in net_deltas.items():
+                        if down_net > 0:
+                            continue
+                        for t in grouped_targets[down_pid]:
+                            sub_type = t.sub_component_type.value
+                            spec = planned_pools.get(down_pid, {}).get(sub_type)
+                            if spec is not None:
+                                planned_pools[down_pid][sub_type] = replace(
+                                    spec, current_replicas=t.desired_replicas
+                                )
+                    scale_up_gpus = sum(d for d in net_deltas.values() if d > 0)
                     capacity_released = (
                         await self.capacity_manager.wait_for_capacity_release(
-                            all_pools, self.capacity_release_timeout_s
+                            planned_pools,
+                            self.max_total_gpus - scale_up_gpus,
+                            self.capacity_release_timeout_s,
                         )
                     )
                 if not capacity_released:

@@ -344,9 +344,9 @@ class KubernetesCapacityManager(CapacityManager):
         await connector.set_component_replicas(targets, blocking=blocking)
 
     async def wait_for_capacity_release(
-        self, pools: PoolSnapshot, timeout_s: float
+        self, pools: PoolSnapshot, max_held_gpus: int, timeout_s: float
     ) -> bool:
-        """Poll until no GPU pool has more live worker Pods than its target.
+        """Poll until the GPUs held by ``pools`` are at most ``max_held_gpus``.
 
         A scaled-down Pod keeps its GPUs through its termination grace period,
         and the DGD ``Ready`` condition can be true during that time, so only
@@ -358,21 +358,24 @@ class KubernetesCapacityManager(CapacityManager):
         waiting = False
         while True:
             try:
-                held = await asyncio.to_thread(self._capacity_still_held, pools)
+                held = await asyncio.to_thread(self._held_gpus, pools)
+                detail = f"{held} GPUs held, at most {max_held_gpus} allowed"
             except Exception as e:
-                held = [f"capacity read failed: {e}"]
-            if not held:
+                held = None
+                detail = f"capacity read failed: {e}"
+            if held is not None and held <= max_held_gpus:
                 if waiting:
                     logger.info(
-                        "Scale-down capacity released after %.1fs",
+                        "Scale-down capacity released after %.1fs: %s",
                         time.monotonic() - started,
+                        detail,
                     )
                 return True
             if time.monotonic() >= deadline:
                 logger.warning(
                     "Scale-down capacity still held after %.1fs: %s",
                     timeout_s,
-                    "; ".join(held),
+                    detail,
                 )
                 return False
             if not waiting:
@@ -380,27 +383,27 @@ class KubernetesCapacityManager(CapacityManager):
                     "Waiting up to %.1fs for scale-down capacity release "
                     "before scale-up: %s",
                     timeout_s,
-                    "; ".join(held),
+                    detail,
                 )
                 waiting = True
             await asyncio.sleep(self.capacity_release_poll_interval_s)
 
-    def _capacity_still_held(self, pools: PoolSnapshot) -> list[str]:
-        """Describe each GPU pool component with more live Pods than its target.
+    def _held_gpus(self, pools: PoolSnapshot) -> int:
+        """Count the GPUs held by every GPU pool in ``pools``.
 
-        Every present Pod counts, including terminating ones, until it reaches
-        phase ``Succeeded`` or ``Failed``. A replica of a multinode component
-        has one Pod per node.
+        A pool holds ``max(live replicas, current_replicas) * gpu_per_replica``:
+        terminating Pods still hold their GPUs until they exit. A Pod is live
+        until it reaches phase ``Succeeded`` or ``Failed``. A replica of a
+        multinode component has one Pod per node.
         """
-        held: list[str] = []
+        total = 0
         for participant_id, participant_pools in pools.items():
+            gpu_pools = [
+                spec for spec in participant_pools.values() if spec.gpu_per_replica > 0
+            ]
+            total += sum(s.current_replicas * s.gpu_per_replica for s in gpu_pools)
             connector = self.connectors.get(participant_id)
-            component_names = {
-                spec.component_name
-                for spec in participant_pools.values()
-                if spec.gpu_per_replica > 0 and spec.component_name
-            }
-            if connector is None or not component_names:
+            if connector is None or not gpu_pools:
                 continue
             dgd_name = connector.parent_dgd_name
             try:
@@ -411,8 +414,9 @@ class KubernetesCapacityManager(CapacityManager):
                 if participant_id not in self._pod_list_forbidden:
                     self._pod_list_forbidden.add(participant_id)
                     logger.warning(
-                        "Pod list forbidden for %s; scale-ups will not wait for "
-                        "its scale-down Pods to exit until pods/list is granted",
+                        "Pod list forbidden for %s; scale-ups count only its "
+                        "replica targets, not its terminating Pods, until "
+                        "pods/list is granted",
                         participant_id,
                     )
                 continue
@@ -420,34 +424,27 @@ class KubernetesCapacityManager(CapacityManager):
             pods_by_component = KubernetesAPI.partition_pods_by_component(
                 KubernetesAPI.exclude_checkpoint_capture_pods(pods)
             )
-            live_pods = {
-                name: sum(
+            components = None
+            for spec in gpu_pools:
+                live_pods = sum(
                     1
-                    for pod in pods_by_component.get(name, [])
+                    for pod in pods_by_component.get(spec.component_name, [])
                     if pod.status is None
                     or pod.status.phase not in ("Succeeded", "Failed")
                 )
-                for name in component_names
-            }
-            if not any(live_pods.values()):
-                continue
-            components = get_components_by_name(
-                connector.kube_api.fetch_authoritative_replica_targets(
-                    connector.kube_api.get_graph_deployment(dgd_name)
-                )
-            )
-            for name in sorted(component_names):
-                component = components.get(name, {})
-                node_count = (component.get("multinode") or {}).get("nodeCount", 1)
-                allowed = (
-                    Service(name=name, service=component).number_replicas() * node_count
-                )
-                if live_pods[name] > allowed:
-                    held.append(
-                        f"{participant_id} component {name!r} has "
-                        f"{live_pods[name]} live Pods for {allowed} target Pods"
+                if live_pods <= spec.current_replicas:
+                    continue
+                if components is None:
+                    components = get_components_by_name(
+                        connector.kube_api.get_graph_deployment(dgd_name)
                     )
-        return held
+                component = components.get(spec.component_name, {})
+                node_count = (component.get("multinode") or {}).get("nodeCount", 1)
+                live_replicas = -(-live_pods // node_count)
+                total += (
+                    max(live_replicas - spec.current_replicas, 0) * spec.gpu_per_replica
+                )
+        return total
 
     def current_replicas(self, participant_id: str) -> dict[str, int]:
         connector = self.connectors[participant_id]

@@ -103,15 +103,18 @@ class CapacityManager:
         raise NotImplementedError
 
     async def wait_for_capacity_release(
-        self, pools: PoolSnapshot, timeout_s: float
+        self, pools: PoolSnapshot, max_held_gpus: int, timeout_s: float
     ) -> bool:
-        """Wait until no pool in ``pools`` holds more capacity than its target.
+        """Wait until the GPUs held by ``pools`` are at most ``max_held_gpus``.
 
-        The orchestrator calls this after scale-down patches and before any
-        scale-up patch, so a scale-up cannot start while removed workers still
-        hold GPUs. Returns ``False`` if capacity is still held after
-        ``timeout_s``. The default returns ``True`` at once, for backends whose
-        scale-down frees capacity as soon as ``scale`` returns.
+        ``pools`` carries the replica targets the orchestrator has applied so
+        far. Held GPUs also include capacity that scaled-down workers have not
+        released yet. The orchestrator calls this after scale-down patches and
+        before any scale-up patch under a ceiling, with ``max_held_gpus`` set
+        to the ceiling minus the scale-up's GPU increase. Returns ``False`` if
+        more is still held after ``timeout_s``. The default returns ``True`` at
+        once, for backends whose scale-down frees capacity as soon as ``scale``
+        returns.
         """
         return True
 

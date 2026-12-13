@@ -443,7 +443,7 @@ def test_current_replicas():
 
 
 # ---------------------------------------------------------------------------- #
-# Capacity release (live Pods vs replica targets)                              #
+# Capacity release (held GPUs vs the allowed total)                            #
 # ---------------------------------------------------------------------------- #
 
 
@@ -493,16 +493,13 @@ def _pod(component="prefill-svc", phase="Running", terminating=False, capture=Fa
 async def test_wait_for_capacity_release_counts_live_pods(
     extra_prefill_pod, node_count, released
 ):
-    """One prefill replica is the target; a second present prefill Pod holds
-    capacity unless it is terminal, a capture Pod, or a multinode peer."""
+    """With no headroom past the replica targets, a second present prefill Pod
+    holds capacity unless it is terminal, a capture Pod, or a multinode peer."""
     cm = KubernetesCapacityManager("default")
     connector = _install_connector(
         cm,
         "default/my-dgd",
         _dgd_spec(prefill_replicas=1, decode_replicas=1, prefill_node_count=node_count),
-    )
-    connector.kube_api.fetch_authoritative_replica_targets.side_effect = (
-        lambda deployment: deployment
     )
     if isinstance(extra_prefill_pod, Exception):
         connector.kube_api.list_pods_for_graph.side_effect = extra_prefill_pod
@@ -513,4 +510,11 @@ async def test_wait_for_capacity_release_counts_live_pods(
             _pod("decode-svc"),
         ]
 
-    assert (await cm.wait_for_capacity_release(cm.observe(), timeout_s=0)) is released
+    pools = cm.observe()
+    target_gpus = sum(
+        spec.current_replicas * spec.gpu_per_replica
+        for spec in pools["default/my-dgd"].values()
+    )
+    assert (
+        await cm.wait_for_capacity_release(pools, target_gpus, timeout_s=0)
+    ) is released
