@@ -27,6 +27,11 @@
 //! draft state of the prompt and keeps a mirror of the prompt for the session.
 //! The adapter releases the mirror when the session is gone.
 //!
+//! The frontend selects the draft prefill server of each session and puts
+//! the base URL of that server in the request. The adapter gives the URL to
+//! the draft decoder and uses it for the release of the mirror. The adapter
+//! thus has no list of draft prefill servers.
+//!
 //! The descriptor goes out at "ready", thus the target decoder can have it
 //! before "prefilled". The descriptor names the relay of the adapter, where
 //! the target decoder waits for "prefilled".
@@ -100,9 +105,6 @@ pub struct DraftSessionOptions {
     /// The pairing tag. A target decoder works only with the adapter that
     /// publishes the same tag.
     pub pairing: String,
-    /// The URLs of the draft prefill servers, in the producer order of the
-    /// draft decoder.
-    pub draft_prefill_urls: Vec<String>,
     /// The API key of the draft prefill servers.
     pub api_key: Option<String>,
     /// The address of the Pod of the adapter. The target decoders reach the
@@ -215,11 +217,6 @@ impl DraftSessionEngine {
             quasar,
             draft_api,
             http,
-            draft_prefill_urls: options
-                .draft_prefill_urls
-                .iter()
-                .map(|url| url.trim_end_matches('/').to_owned())
-                .collect(),
             api_key: options.api_key,
             timeout: options.timeout,
             relay,
@@ -275,7 +272,6 @@ struct Sessions {
     /// `<address>:<port>` of the DraftAPI listener of the draft decoder.
     draft_api: String,
     http: reqwest::Client,
-    draft_prefill_urls: Vec<String>,
     api_key: Option<String>,
     timeout: Duration,
     relay: PrefilledRelay,
@@ -310,18 +306,11 @@ impl Sessions {
         output: &mpsc::Sender<Frame>,
     ) -> Result<(), DynamoError> {
         let prompt = Prompt::of(request)?;
-        let producer_index = producer_index(request);
-        let draft_prefill_url = producer_index
-            .map(|index| {
-                self.draft_prefill_urls.get(index as usize).ok_or_else(|| {
-                    invalid_argument(format!("no draft prefill server has the index {index}"))
-                })
-            })
-            .transpose()?;
+        let draft_prefill_url = draft_prefill_url(request);
 
         let open = async {
             let socket = self.quasar.connect().await?;
-            Session::open(socket, &prompt, producer_index).await
+            Session::open(socket, &prompt, draft_prefill_url).await
         };
         let mut session = timeout(self.timeout, open).await.map_err(|_| {
             connection_timeout("the draft decoder did not open the session in time")
@@ -330,7 +319,7 @@ impl Sessions {
             request_id = ctx.id(),
             session = session.request_id,
             mirror = session.mirror_id,
-            producer_index,
+            draft_prefill_url,
             "Draft session is open"
         );
 
@@ -401,7 +390,7 @@ impl Sessions {
     async fn close(
         &self,
         session: Session,
-        draft_prefill_url: Option<&String>,
+        draft_prefill_url: Option<&str>,
     ) -> Result<(), DynamoError> {
         let mirror_id = session.mirror_id;
         let released = match timeout(self.timeout, session.close()).await {
@@ -450,15 +439,15 @@ impl Sessions {
     }
 }
 
-/// The draft prefill server that the frontend selected for the request.
-fn producer_index(request: &PreprocessedRequest) -> Option<u32> {
-    let index = request
+/// The base URL of the draft prefill server that the frontend selected for
+/// the request.
+fn draft_prefill_url(request: &PreprocessedRequest) -> Option<&str> {
+    request
         .extra_args
         .as_ref()?
         .get(BLOCK_KEY)?
-        .get("producer_index")?
-        .as_u64()?;
-    u32::try_from(index).ok()
+        .get("draft_prefill_url")?
+        .as_str()
 }
 
 /// The first frame of a session: the descriptor and no token.
@@ -551,7 +540,6 @@ mod tests {
             draft_api_port: 49120,
             sessions: 24,
             pairing: "group-0".to_string(),
-            draft_prefill_urls: Vec::new(),
             api_key: Some("test-key".to_string()),
             pod_address: "127.0.0.1".to_string(),
             prefilled_relay_port: 0,
@@ -563,7 +551,9 @@ mod tests {
         }
     }
 
-    fn request() -> PreprocessedRequest {
+    /// A session request for which the frontend selected the draft prefill
+    /// server at `draft_prefill_url`.
+    fn request(draft_prefill_url: &str) -> PreprocessedRequest {
         PreprocessedRequest::builder()
             .model("target-draft".to_string())
             .token_ids(vec![5, 0, 200008])
@@ -579,9 +569,9 @@ mod tests {
                 ..Default::default()
             })
             .output_options(Default::default())
-            .extra_args(Some(
-                json!({BLOCK_KEY: {"version": 1, "producer_index": 1}}),
-            ))
+            .extra_args(Some(json!({
+                BLOCK_KEY: {"version": 1, "draft_prefill_url": draft_prefill_url},
+            })))
             .build()
             .expect("request")
     }
@@ -593,13 +583,8 @@ mod tests {
         let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
         let (draft_prefill_port, mut releases) = http_server(r#"{"released":4097}"#).await;
-        let options = DraftSessionOptions {
-            draft_prefill_urls: vec![
-                "http://127.0.0.1:9".to_string(),
-                format!("http://127.0.0.1:{draft_prefill_port}/"),
-            ],
-            ..options(quasar.local_addr().unwrap().port(), status_port)
-        };
+        let draft_prefill_url = format!("http://127.0.0.1:{draft_prefill_port}");
+        let options = options(quasar.local_addr().unwrap().port(), status_port);
         let (engine, worker) = DraftSessionEngine::connect(options).await.unwrap();
 
         // The registration.
@@ -621,7 +606,10 @@ mod tests {
         // The open and the first frame.
         let ctx = dynamo_backend_common::testing::mock_context();
         let mut stream = engine
-            .generate(request(), GenerateContext::new(ctx.clone(), None))
+            .generate(
+                request(&draft_prefill_url),
+                GenerateContext::new(ctx.clone(), None),
+            )
             .await
             .unwrap();
         let (mut replies, mut session, open) = accept_session(&quasar).await;
@@ -630,7 +618,7 @@ mod tests {
             json!({
                 "version": 2, "token_ids": [5, 0, 200008], "temperature": 1.0, "top_p": 0.5,
                 "top_k": 0, "seed": 7, "max_output_tokens": 9,
-                "include_mirror_id": true, "producer_index": 1,
+                "include_mirror_id": true, "producer_url": draft_prefill_url,
             })
         );
         session
@@ -709,7 +697,7 @@ mod tests {
         // A draft decoder that is full refuses the session.
         let ctx = dynamo_backend_common::testing::mock_context();
         let mut stream = engine
-            .generate(request(), GenerateContext::new(ctx, None))
+            .generate(request(&draft_prefill_url), GenerateContext::new(ctx, None))
             .await
             .unwrap();
         let (_replies, mut session, _open) = accept_session(&quasar).await;

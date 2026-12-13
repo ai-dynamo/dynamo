@@ -78,6 +78,11 @@ impl Args {
 /// The adapter runs in each Pod of the draft decoder, with the same
 /// arguments. Only the adapter of rank 0 registers and serves sessions. Its
 /// draft decoder is in its Pod.
+///
+/// The adapter has no list of draft prefill servers. Each request names the
+/// server that the frontend selected for the session. When the session ends,
+/// the adapter releases the mirror of its prompt at that server. The API key
+/// of the servers comes from the environment.
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
     name = "dynamo-lpx-sidecar draft-session",
@@ -132,14 +137,6 @@ pub struct DraftSessionArgs {
     #[arg(long)]
     pub pairing: String,
 
-    /// The URL of a draft prefill server. Give the argument one time for each
-    /// server, in the producer order of the draft decoder. When a session
-    /// ends, the adapter releases the mirror of its prompt at the server that
-    /// the frontend selected for the session. The API key of the servers
-    /// comes from the environment variable `LPU_RIFT_API_KEY`.
-    #[arg(long = "draft-prefill-url")]
-    pub draft_prefill_urls: Vec<String>,
-
     /// The address of the Pod of the adapter, at which the target decoders
     /// reach the adapter and the draft decoder. It goes into each session
     /// descriptor, with the port of the relay and with the DraftAPI port.
@@ -179,7 +176,6 @@ impl DraftSessionArgs {
             draft_api_port: self.quasar_draft_api_port,
             sessions: self.sessions,
             pairing: self.pairing,
-            draft_prefill_urls: self.draft_prefill_urls,
             api_key: std::env::var(DRAFT_PREFILL_API_KEY_ENV)
                 .ok()
                 .filter(|key| !key.is_empty()),
@@ -197,6 +193,8 @@ impl DraftSessionArgs {
 /// The mode uses no OpenEngine server. It registers a prefill worker of the
 /// draft model, thus `--disaggregation-mode` has no effect. The worker
 /// serves no request.
+///
+/// The sidecar runs in the Pod of its draft prefill server.
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
     name = "dynamo-lpx-sidecar draft-prefill",
@@ -217,15 +215,18 @@ pub struct DraftPrefillArgs {
     #[arg(long)]
     pub model_path: Option<String>,
 
-    /// The index of the server in the producer list of the draft decoder,
-    /// from 0. The frontend gives it to the session adapter when it selects
-    /// this server for a session.
+    /// The base URL of the server: scheme, address and port, no path, for
+    /// example `http://$(POD_IP):18481`. The address is the address of the
+    /// Pod. The sidecar publishes the URL in its model card. The frontend
+    /// gives it to the session adapter when it selects this server for a
+    /// session, and the session adapter gives it to the draft decoder.
     #[arg(long)]
-    pub producer_index: u32,
+    pub server_url: String,
 
     /// The ZMQ endpoint on which the server publishes its KV events, for
-    /// example `tcp://127.0.0.1:5557`. The sidecar connects to it and
-    /// publishes the events for this worker.
+    /// example `tcp://127.0.0.1:5557`. The server is in the Pod of the
+    /// sidecar, thus the endpoint is on the loopback address. The sidecar
+    /// connects to it and publishes the events for this worker.
     #[arg(long)]
     pub kv_events_endpoint: String,
 
@@ -248,7 +249,7 @@ impl DraftPrefillArgs {
         DraftPrefillOptions {
             served_model_name: self.served_model_name,
             model_path: self.model_path,
-            producer_index: self.producer_index,
+            server_url: self.server_url,
             kv_events_endpoint: self.kv_events_endpoint,
             kv_events_topic: self.kv_events_topic,
             kv_cache_block_size: self.kv_cache_block_size,
@@ -280,10 +281,6 @@ mod tests {
             "24",
             "--pairing",
             "group-0",
-            "--draft-prefill-url",
-            "http://prefill-0.example:8000",
-            "--draft-prefill-url",
-            "http://prefill-1.example:8000",
             "--pod-address",
             "adapter.example",
         ])
@@ -297,13 +294,6 @@ mod tests {
         assert_eq!(options.draft_api_port, 49120);
         assert_eq!(options.sessions, 24);
         assert_eq!(options.pairing, "group-0");
-        assert_eq!(
-            options.draft_prefill_urls,
-            [
-                "http://prefill-0.example:8000",
-                "http://prefill-1.example:8000"
-            ]
-        );
         assert_eq!(options.pod_address, "adapter.example");
         assert_eq!(options.prefilled_relay_port, 0);
         assert_eq!(options.timeout, Duration::from_secs(30));
@@ -316,8 +306,8 @@ mod tests {
             "sidecar",
             "--served-model-name",
             "target-draft",
-            "--producer-index",
-            "2",
+            "--server-url",
+            "http://192.0.2.7:18481",
             "--kv-events-endpoint",
             "tcp://127.0.0.1:5557",
         ])
@@ -325,7 +315,7 @@ mod tests {
         .options();
         assert_eq!(options.served_model_name, "target-draft");
         assert_eq!(options.model_path, None);
-        assert_eq!(options.producer_index, 2);
+        assert_eq!(options.server_url, "http://192.0.2.7:18481");
         assert_eq!(options.kv_events_endpoint, "tcp://127.0.0.1:5557");
         assert_eq!(options.kv_events_topic, "");
         assert_eq!(options.kv_cache_block_size, 32);

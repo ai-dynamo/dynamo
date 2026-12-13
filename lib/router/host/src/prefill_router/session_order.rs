@@ -12,7 +12,7 @@
 //!
 //! 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
 //! 2. Wait for a free session of an adapter. This is the only wait.
-//! 3. Select the draft prefill server and read its `producer_index`. No request goes to it.
+//! 3. Select the draft prefill server and read its `url`. No request goes to it.
 //! 4. Run the stock prefill leg and the adapter request at the same time.
 //! 5. Send the decode request with the descriptor of the adapter, only to a target decoder
 //!    that has the pairing tag of the adapter.
@@ -267,7 +267,7 @@ impl SessionOrder {
             _ = client.stopped() => return Err(cancelled_error(client.id())),
         };
 
-        let (reservation, producer_index) = match &pools.prefill {
+        let (reservation, draft_prefill_url) = match &pools.prefill {
             Some(prefill) => {
                 prefill
                     .reserve_producer(source.id(), &request.token_ids)
@@ -276,8 +276,8 @@ impl SessionOrder {
             None => (None, None),
         };
         let mut block = json!({"version": VERSION});
-        if let Some(producer_index) = producer_index {
-            block["producer_index"] = json!(producer_index);
+        if let Some(url) = &draft_prefill_url {
+            block["draft_prefill_url"] = json!(url);
         }
         let mut adapter_request = request.clone();
         set_block(&mut adapter_request, block);
@@ -285,7 +285,7 @@ impl SessionOrder {
             request_id = source.id(),
             adapter_id,
             pairing,
-            ?producer_index,
+            ?draft_prefill_url,
             "Session order selected an adapter"
         );
         Ok(Session {
@@ -305,13 +305,13 @@ impl SessionOrder {
 
 impl PrefillRouter {
     /// Select a prefill worker of this model for the tokens: the KV-aware choice. No request
-    /// goes to the worker. Return the booking and the `producer_index` of the card of the
-    /// worker.
+    /// goes to the worker. Return the booking and the `url` of the card of the worker: the
+    /// base URL of its draft prefill server.
     async fn reserve_producer(
         &self,
         request_id: &str,
         token_ids: &[u32],
-    ) -> (Option<PrefillReservation>, Option<u64>) {
+    ) -> (Option<PrefillReservation>, Option<String>) {
         let reservation = match self
             .reserve_prefill_worker(
                 request_id,
@@ -350,7 +350,7 @@ impl PrefillRouter {
                 tracing::warn!(request_id, %error, "Session order did not record the draft prefill choice");
             }
         }
-        let producer_index = self
+        let url = self
             .binding()
             .and_then(|binding| {
                 self.provider.worker_runtime_data(
@@ -359,8 +359,8 @@ impl PrefillRouter {
                     DISAGG_SPEC_DECODE,
                 )
             })
-            .and_then(|block| block.get("producer_index")?.as_u64());
-        (Some(reservation), producer_index)
+            .and_then(|block| Some(block.get("url")?.as_str()?.to_string()));
+        (Some(reservation), url)
     }
 }
 

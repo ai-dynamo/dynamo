@@ -220,7 +220,7 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     )]));
     let (_draft_prefill_cards, draft_prefill_cards) = watch::channel(HashMap::from([(
         draft_prefill_id,
-        card_block(json!({"version": 1, "producer_index": 3})),
+        card_block(json!({"version": 1, "url": "http://192.0.2.7:18481"})),
     )]));
     provider.configs.lock().extend([
         (adapter_endpoint.id(), adapter_cards),
@@ -242,6 +242,7 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
         "request_id": 41,
         "prompt_sha256": "00ff",
         "prefilled_relay": "adapter:9000",
+        "draft_api": "adapter:49120",
     });
     let prefill_worker = MockWorker::new(prefill_params.clone(), false);
     let adapter = MockWorker::new(
@@ -304,7 +305,10 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     assert_eq!(adapter_instance, Some(adapter_id));
     assert_eq!(
         adapter_request.extra_args,
-        Some(json!({"disagg_spec_decode": {"version": 1, "producer_index": 3}}))
+        Some(json!({"disagg_spec_decode": {
+            "version": 1,
+            "draft_prefill_url": "http://192.0.2.7:18481",
+        }}))
     );
     let seed = adapter_request.sampling_options.seed.unwrap();
     assert!((0..=i64::from(i32::MAX)).contains(&seed));
