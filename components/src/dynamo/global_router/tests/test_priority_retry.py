@@ -366,7 +366,7 @@ async def test_concurrent_requests_do_not_share_retry_progress(tmp_path, caplog)
                 raise RuntimeError("slow failed")
             if self.name == "mid" and seq == 1:
                 reached_mid.set()
-                await release_mid.wait()
+                await asyncio.wait_for(release_mid.wait(), timeout=10)
                 raise RuntimeError("mid failed")
 
             async def stream():
@@ -383,12 +383,13 @@ async def test_concurrent_requests_do_not_share_retry_progress(tmp_path, caplog)
     )
     try:
         await asyncio.wait_for(reached_mid.wait(), timeout=5)
-        second = await _collect_outputs(
-            handler.handle_prefill({"token_ids": [2], "seq": 2})
+        second = await asyncio.wait_for(
+            _collect_outputs(handler.handle_prefill({"token_ids": [2], "seq": 2})),
+            timeout=5,
         )
     finally:
         release_mid.set()
-        result = await first
+        result = await asyncio.wait_for(first, timeout=5)
 
     assert result == [{"pool": "fast"}]
     assert second == [{"pool": "mid"}]
