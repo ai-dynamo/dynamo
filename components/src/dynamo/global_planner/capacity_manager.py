@@ -8,8 +8,8 @@
 current pool state and **scale** replicas. It defines a neutral,
 infrastructure-agnostic surface (``observe`` / ``scale`` / ``discover`` /
 ``ensure_participant`` / ``participant_exists`` / ``remember_roles`` /
-``current_replicas``) keyed by opaque ``participant_id``; the orchestrator never
-sees Kubernetes concepts.
+``wait_for_capacity_release`` / ``current_replicas``) keyed by opaque
+``participant_id``; the orchestrator never sees Kubernetes concepts.
 
 The concrete Kubernetes backend is
 :class:`~dynamo.global_planner.kubernetes_capacity_manager.KubernetesCapacityManager`.
@@ -101,6 +101,19 @@ class CapacityManager:
     ) -> None:
         """Apply desired replica targets to one participant."""
         raise NotImplementedError
+
+    async def wait_for_capacity_release(
+        self, pools: PoolSnapshot, timeout_s: float
+    ) -> bool:
+        """Wait until no pool in ``pools`` holds more capacity than its target.
+
+        The orchestrator calls this after scale-down patches and before any
+        scale-up patch, so a scale-up cannot start while removed workers still
+        hold GPUs. Returns ``False`` if capacity is still held after
+        ``timeout_s``. The default returns ``True`` at once, for backends whose
+        scale-down frees capacity as soon as ``scale`` returns.
+        """
+        return True
 
     def current_replicas(self, participant_id: str) -> dict[str, int]:
         """Read back current replica counts as ``{sub_type: replicas}``."""

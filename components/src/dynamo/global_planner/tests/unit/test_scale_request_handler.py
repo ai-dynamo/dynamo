@@ -4,6 +4,7 @@
 """Unit tests for ScaleRequestHandler."""
 
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1618,6 +1619,142 @@ async def test_pair_packing_direction_aware_order_multi_dgd(mock_runtime):
     assert results[0]["status"] == "success"
     # Down DGD must apply before up DGD.
     assert call_order == ["down", "up"]
+
+
+def _pod(component, terminating=False):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            labels={"nvidia.com/dynamo-component": component},
+            owner_references=[],
+            deletion_timestamp="2026-12-13T09:00:00Z" if terminating else None,
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+
+
+def _handoff_handler(mock_runtime, donor_prefill):
+    """Ticket shape: max 5 GPUs, donor pool-a (prefill N + decode 1) and
+    recipient pool-b (prefill 1 + decode 1), one GPU per worker."""
+    handler = ScaleRequestHandler(
+        runtime=mock_runtime,
+        managed_namespaces=["default-pool-a", "default-pool-b"],
+        k8s_namespace="default",
+        max_total_gpus=5,
+        min_total_gpus=-1,
+    )
+    handler.orchestrator.capacity_manager.capacity_release_poll_interval_s = 0
+    donor = _install_connector(
+        handler,
+        "default/pool-a",
+        _dgd_spec(prefill_replicas=donor_prefill, decode_replicas=1),
+        parent_dgd_name="pool-a",
+    )
+    recipient = _install_connector(
+        handler,
+        "default/pool-b",
+        _dgd_spec(prefill_replicas=1, decode_replicas=1),
+        parent_dgd_name="pool-b",
+    )
+    for connector in (donor, recipient):
+        connector.kube_api.fetch_authoritative_replica_targets.side_effect = (
+            lambda deployment: deployment
+        )
+    recipient.kube_api.list_pods_for_graph.return_value = [
+        _pod("prefill-svc"),
+        _pod("decode-svc"),
+    ]
+    return handler, donor, recipient
+
+
+@pytest.mark.asyncio
+async def test_cross_dgd_handoff_waits_for_donor_pod_exit(mock_runtime):
+    """The recipient scale-up is patched only after the donor's removed Pod
+    has exited, so live GPU Pods never exceed max_total_gpus."""
+    handler, donor, recipient = _handoff_handler(mock_runtime, donor_prefill=2)
+    handler.orchestrator._intent_cache["default/pool-a/prefill"] = PoolIntent(
+        last_desired=1, last_seen_at=time.time()
+    )
+    donor_spec = donor.kube_api.get_graph_deployment.return_value
+    events: list[str] = []
+    live_donor_pods: list[int] = []
+
+    def patch_donor(targets, blocking):
+        events.append("donor")
+        for target in targets:
+            for component in donor_spec["spec"]["components"]:
+                if component["type"] == target.sub_component_type.value:
+                    component["replicas"] = target.desired_replicas
+
+    # The removed prefill Pod stays terminating for two polls, then exits.
+    terminating = [
+        _pod("prefill-svc"),
+        _pod("prefill-svc", terminating=True),
+        _pod("decode-svc"),
+    ]
+    exited = [_pod("prefill-svc"), _pod("decode-svc")]
+    donor_pod_lists = [terminating, terminating, exited]
+
+    def list_donor_pods(_dgd_name):
+        pods = (
+            donor_pod_lists.pop(0) if len(donor_pod_lists) > 1 else donor_pod_lists[0]
+        )
+        events.append(f"poll:{len(pods)}")
+        live_donor_pods.append(len(pods))
+        return pods
+
+    def patch_recipient(targets, blocking):
+        events.append("recipient")
+        desired = {t.sub_component_type.value: t.desired_replicas for t in targets}
+        # Live donor Pods + recipient prefill target + recipient decode Pod.
+        assert live_donor_pods[-1] + desired["prefill"] + 1 <= 5
+
+    donor.set_component_replicas.side_effect = patch_donor
+    donor.kube_api.list_pods_for_graph.side_effect = list_donor_pods
+    recipient.set_component_replicas.side_effect = patch_recipient
+
+    req = _scale_req(dgd="pool-b", caller_ns="default-pool-b", prefill=2)
+    results = await _run(handler, req)
+
+    assert results[0]["status"] == "success"
+    assert events == ["donor", "poll:3", "poll:3", "poll:2", "recipient"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paired", [True, False], ids=["paired", "standalone"])
+async def test_cross_dgd_handoff_rejects_scale_up_when_donor_never_exits(
+    mock_runtime, paired
+):
+    """If the donor's removed Pod never exits, the recipient scale-up is not
+    patched and its intent stays pending for the next tick. A standalone
+    retry (donor already patched to 1) is held back the same way."""
+    handler, donor, recipient = _handoff_handler(
+        mock_runtime, donor_prefill=2 if paired else 1
+    )
+    handler.orchestrator.capacity_release_timeout_s = 0
+    if paired:
+        handler.orchestrator._intent_cache["default/pool-a/prefill"] = PoolIntent(
+            last_desired=1, last_seen_at=time.time()
+        )
+        donor_spec = donor.kube_api.get_graph_deployment.return_value
+        donor.set_component_replicas.side_effect = lambda targets, blocking: donor_spec[
+            "spec"
+        ]["components"][0].update(replicas=1)
+    donor.kube_api.list_pods_for_graph.return_value = [
+        _pod("prefill-svc"),
+        _pod("prefill-svc", terminating=True),
+        _pod("decode-svc"),
+    ]
+
+    req = _scale_req(dgd="pool-b", caller_ns="default-pool-b", prefill=2)
+    results = await _run(handler, req)
+
+    assert results[0]["status"] == "rejected"
+    assert "not released" in results[0]["message"]
+    assert donor.set_component_replicas.call_count == (1 if paired else 0)
+    recipient.set_component_replicas.assert_not_called()
+    assert (
+        handler.orchestrator._intent_cache["default/pool-b/prefill"].last_desired == 2
+    )
 
 
 # ---------------------------------------------------------------------------- #

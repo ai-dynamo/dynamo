@@ -16,8 +16,12 @@ a generic ``worker`` — the role hinted by its Planner's
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Optional
+
+from kubernetes.client import ApiException
 
 from dynamo.global_planner.capacity_manager import (
     CapacityManager,
@@ -49,8 +53,10 @@ class KubernetesCapacityManager(CapacityManager):
         self,
         namespace: str,
         gpu_cost: Optional[GpuCostResolver] = None,
+        capacity_release_poll_interval_s: float = 2.0,
     ):
         self.namespace = namespace
+        self.capacity_release_poll_interval_s = capacity_release_poll_interval_s
         # Declared GPU costs for pools whose DGD requests no GPUs. Defaulting to
         # an empty resolver preserves the previous behavior exactly: an
         # unpriced pool still fails the read.
@@ -61,6 +67,8 @@ class KubernetesCapacityManager(CapacityManager):
         # components need the role supplied by their Planner's TargetReplica;
         # specialized prefill/decode components do not need a hint.
         self._component_roles: dict[str, dict[str, str]] = {}
+        # Participants whose Pod list returned 403; warn once until it succeeds.
+        self._pod_list_forbidden: set[str] = set()
 
     # ------------------------------------------------------------------ #
     # Discovery / registration                                           #
@@ -334,6 +342,112 @@ class KubernetesCapacityManager(CapacityManager):
         """
         connector = self.connectors[participant_id]
         await connector.set_component_replicas(targets, blocking=blocking)
+
+    async def wait_for_capacity_release(
+        self, pools: PoolSnapshot, timeout_s: float
+    ) -> bool:
+        """Poll until no GPU pool has more live worker Pods than its target.
+
+        A scaled-down Pod keeps its GPUs through its termination grace period,
+        and the DGD ``Ready`` condition can be true during that time, so only
+        the Pod list shows when the GPUs are free. Read failures count as not
+        released, so the caller fails closed after ``timeout_s``.
+        """
+        started = time.monotonic()
+        deadline = started + timeout_s
+        waiting = False
+        while True:
+            try:
+                held = await asyncio.to_thread(self._capacity_still_held, pools)
+            except Exception as e:
+                held = [f"capacity read failed: {e}"]
+            if not held:
+                if waiting:
+                    logger.info(
+                        "Scale-down capacity released after %.1fs",
+                        time.monotonic() - started,
+                    )
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Scale-down capacity still held after %.1fs: %s",
+                    timeout_s,
+                    "; ".join(held),
+                )
+                return False
+            if not waiting:
+                logger.info(
+                    "Waiting up to %.1fs for scale-down capacity release "
+                    "before scale-up: %s",
+                    timeout_s,
+                    "; ".join(held),
+                )
+                waiting = True
+            await asyncio.sleep(self.capacity_release_poll_interval_s)
+
+    def _capacity_still_held(self, pools: PoolSnapshot) -> list[str]:
+        """Describe each GPU pool component with more live Pods than its target.
+
+        Every present Pod counts, including terminating ones, until it reaches
+        phase ``Succeeded`` or ``Failed``. A replica of a multinode component
+        has one Pod per node.
+        """
+        held: list[str] = []
+        for participant_id, participant_pools in pools.items():
+            connector = self.connectors.get(participant_id)
+            component_names = {
+                spec.component_name
+                for spec in participant_pools.values()
+                if spec.gpu_per_replica > 0 and spec.component_name
+            }
+            if connector is None or not component_names:
+                continue
+            dgd_name = connector.parent_dgd_name
+            try:
+                pods = connector.kube_api.list_pods_for_graph(dgd_name)
+            except ApiException as exc:
+                if exc.status != 403:
+                    raise
+                if participant_id not in self._pod_list_forbidden:
+                    self._pod_list_forbidden.add(participant_id)
+                    logger.warning(
+                        "Pod list forbidden for %s; scale-ups will not wait for "
+                        "its scale-down Pods to exit until pods/list is granted",
+                        participant_id,
+                    )
+                continue
+            self._pod_list_forbidden.discard(participant_id)
+            pods_by_component = KubernetesAPI.partition_pods_by_component(
+                KubernetesAPI.exclude_checkpoint_capture_pods(pods)
+            )
+            live_pods = {
+                name: sum(
+                    1
+                    for pod in pods_by_component.get(name, [])
+                    if pod.status is None
+                    or pod.status.phase not in ("Succeeded", "Failed")
+                )
+                for name in component_names
+            }
+            if not any(live_pods.values()):
+                continue
+            components = get_components_by_name(
+                connector.kube_api.fetch_authoritative_replica_targets(
+                    connector.kube_api.get_graph_deployment(dgd_name)
+                )
+            )
+            for name in sorted(component_names):
+                component = components.get(name, {})
+                node_count = (component.get("multinode") or {}).get("nodeCount", 1)
+                allowed = (
+                    Service(name=name, service=component).number_replicas() * node_count
+                )
+                if live_pods[name] > allowed:
+                    held.append(
+                        f"{participant_id} component {name!r} has "
+                        f"{live_pods[name]} live Pods for {allowed} target Pods"
+                    )
+        return held
 
     def current_replicas(self, participant_id: str) -> dict[str, int]:
         connector = self.connectors[participant_id]

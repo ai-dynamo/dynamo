@@ -131,8 +131,12 @@ class Orchestrator:
         now: Callable[[], float] = time.time,
         use_lock: bool = True,
         priority_resolver: Optional[PriorityResolver] = None,
+        capacity_release_timeout_s: float = 180.0,
     ):
         self.capacity_manager = capacity_manager
+        # How long scale-ups wait for scale-down capacity to be released. The
+        # default is above the operator's 60 s worker termination grace period.
+        self.capacity_release_timeout_s = capacity_release_timeout_s
 
         # Pool priorities order partner selection under contention. Defaulting
         # to an empty resolver gives every pool the same priority, which makes
@@ -344,13 +348,15 @@ class Orchestrator:
             )
 
         # TODO(global-planner): Make an approved plan equivalent to execution:
-        # apply same-DGD targets transactionally and confirm downscale capacity is
-        # released before dependent upscales (especially with blocking=False),
-        # so intermediate or partial state cannot exceed the hard ceiling.
+        # apply same-DGD targets transactionally. A participant whose own
+        # targets mix directions (intra-DGD pair) is one patch, so its
+        # scale-up is not held back until its own scale-down Pods exit.
         # Apply: request + selected partners (may be empty), grouped by
         # participant with at most one scale call per participant.
         # Direction-aware order: scale-down participants first (most negative net
-        # delta), so GPUs are freed before scale-up participants submit new pods.
+        # delta). Under a ceiling, scale-up participants wait until the
+        # scale-down Pods have exited, because a terminating Pod still holds
+        # its GPUs.
         grouped_targets: dict[str, list[TargetReplica]] = defaultdict(list)
         grouped_targets[participant_id].extend(targets)
         for partner in result.selected_partners:
@@ -385,8 +391,26 @@ class Orchestrator:
         # patches, report a non-success outcome, and persist enough state to
         # repair or roll back the partially applied transfer.
         applied: list[str] = []
+        held_back: list[str] = []
+        release_checked = False
+        capacity_released = True
         for i, pid in enumerate(ordered_participants):
             tgts = grouped_targets[pid]
+            if self.max_total_gpus >= 0 and net_deltas[pid] > 0:
+                # Also runs for a standalone scale-up: the snapshot counts
+                # spec replicas, so an earlier scale-down can still be
+                # holding GPUs that the snapshot reports as free. The scale lock
+                # stays held so a concurrent request cannot spend those GPUs.
+                if not release_checked:
+                    release_checked = True
+                    capacity_released = (
+                        await self.capacity_manager.wait_for_capacity_release(
+                            all_pools, self.capacity_release_timeout_s
+                        )
+                    )
+                if not capacity_released:
+                    held_back.append(pid)
+                    continue
             if not self.capacity_manager.participant_exists(pid):
                 if i == 0:
                     # First patch: missing participant is unrecoverable since
@@ -430,6 +454,23 @@ class Orchestrator:
                     f"{patch_err}; will self-correct on next tick"
                 )
 
+        if held_back:
+            logger.warning(
+                "Scale-up held back for %s after applying %s: scale-down "
+                "capacity was not released within %.1fs; will retry on next tick",
+                held_back,
+                applied,
+                self.capacity_release_timeout_s,
+            )
+        if participant_id in held_back:
+            return ScaleOutcome(
+                status=ScaleStatus.REJECTED,
+                message=(
+                    f"Scale-up of {deployment_name} held back: scale-down capacity "
+                    f"was not released within {self.capacity_release_timeout_s:.1f}s"
+                ),
+                current_replicas={},
+            )
         return None
 
     # ------------------------------------------------------------------ #

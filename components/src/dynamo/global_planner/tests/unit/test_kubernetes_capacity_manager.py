@@ -6,9 +6,11 @@
 Pool state is read from the v1beta1 DGD component model (``spec.components[]``).
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from kubernetes.client import ApiException
 
 from dynamo.global_planner.capacity_manager import PoolSpec
 from dynamo.global_planner.gpu_cost import GpuCostConfig, GpuCostResolver
@@ -438,3 +440,77 @@ def test_current_replicas():
         cm, "default/my-dgd", _dgd_spec(prefill_replicas=2, decode_replicas=5)
     )
     assert cm.current_replicas("default/my-dgd") == {"prefill": 2, "decode": 5}
+
+
+# ---------------------------------------------------------------------------- #
+# Capacity release (live Pods vs replica targets)                              #
+# ---------------------------------------------------------------------------- #
+
+
+def _pod(component="prefill-svc", phase="Running", terminating=False, capture=False):
+    labels = {"nvidia.com/dynamo-component": component}
+    owners = []
+    if capture:
+        labels["nvidia.com/snapshot-job-uid"] = "uid"
+        labels["nvidia.com/snapshot-job"] = "capture"
+        owners = [
+            SimpleNamespace(
+                controller=True, api_version="batch/v1", kind="Job", name="capture"
+            )
+        ]
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            labels=labels,
+            owner_references=owners,
+            deletion_timestamp="2026-12-13T09:00:00Z" if terminating else None,
+        ),
+        status=SimpleNamespace(phase=phase),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra_prefill_pod, node_count, released",
+    [
+        (_pod(terminating=True), None, False),
+        (_pod(phase="Pending"), None, False),
+        (_pod(phase="Succeeded", terminating=True), None, True),
+        (_pod(phase="Failed"), None, True),
+        (_pod(capture=True), None, True),
+        (_pod(), 2, True),
+        (ApiException(status=403), None, True),
+    ],
+    ids=[
+        "terminating",
+        "pending",
+        "succeeded",
+        "failed",
+        "checkpoint-capture",
+        "multinode",
+        "pods-forbidden",
+    ],
+)
+async def test_wait_for_capacity_release_counts_live_pods(
+    extra_prefill_pod, node_count, released
+):
+    """One prefill replica is the target; a second present prefill Pod holds
+    capacity unless it is terminal, a capture Pod, or a multinode peer."""
+    cm = KubernetesCapacityManager("default")
+    connector = _install_connector(
+        cm,
+        "default/my-dgd",
+        _dgd_spec(prefill_replicas=1, decode_replicas=1, prefill_node_count=node_count),
+    )
+    connector.kube_api.fetch_authoritative_replica_targets.side_effect = (
+        lambda deployment: deployment
+    )
+    if isinstance(extra_prefill_pod, Exception):
+        connector.kube_api.list_pods_for_graph.side_effect = extra_prefill_pod
+    else:
+        connector.kube_api.list_pods_for_graph.return_value = [
+            _pod(),
+            extra_prefill_pod,
+            _pod("decode-svc"),
+        ]
+
+    assert (await cm.wait_for_capacity_release(cm.observe(), timeout_s=0)) is released
