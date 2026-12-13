@@ -154,10 +154,12 @@ Example 4: Multiple component in a pipeline.
 
 In the P/D disaggregated setup you would have `deepseek-distill-llama8b.prefill.generate` (possibly multiple instances of this) and `deepseek-distill-llama8b.decode.generate`.
 
-## Send binary data between Python components
+## Send Binary Data Between Python Components
 
 A Python client can send a `bytes` field directly to a worker that advertises
-the default MessagePack codec. For example, serve an echo endpoint in the
+the default MessagePack codec. In both snippets below, `runtime` is the
+`DistributedRuntime` that `@dynamo_worker()` passes to your function, as in the
+example at the top of this page. For example, serve an echo endpoint in the
 worker process:
 
 ```python
@@ -183,15 +185,15 @@ async def round_trip(runtime, payload: bytes):
 ```
 
 With MessagePack the worker receives `bytes` and the client receives `bytes`
-back. A worker advertising the legacy JSON codec receives a list of integers for
-the same field.
+back. A worker started with `DYN_REQUEST_PLANE_CODEC=json`, or an older worker
+that advertises no codec, receives a list of integers for the same field.
 
-For larger payloads, allow room for the **encoded frame** on both TCP peers.
-The default frame limit is 32 MiB. To send a 50 MiB `bytes` field with
-MessagePack, for example, set `DYN_TCP_MAX_MESSAGE_SIZE=67108864` (64 MiB) in
-both processes before starting them. With JSON, even 50 MiB of zero bytes takes
-over 100 MiB as an array of integers. Size the limit for the encoded values
-and the rest of the message. See [Runtime Configuration](../../../reference/components/runtime-configuration.mdx)
+`DYN_TCP_MAX_MESSAGE_SIZE` limits the encoded frame, which includes the rest of
+the message as well as your payload, and the default is 32 MiB. For larger
+payloads, raise it in both processes before starting them. For example, to send
+a 50 MiB `bytes` field with MessagePack, set `DYN_TCP_MAX_MESSAGE_SIZE=67108864`
+(64 MiB). JSON encodes bytes as an array of integers, so the same 50 MiB of zero
+bytes takes over 100 MiB. See [Runtime Configuration](../../../reference/components/runtime-configuration.mdx)
 for frame limits and codec negotiation.
 
 ## Migrate Ongoing Requests
