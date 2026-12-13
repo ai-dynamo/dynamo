@@ -1705,13 +1705,13 @@ where
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
     Python::attach(|py| {
         if let Some((backend, message)) = py_exception_to_backend_error(py, &err) {
-            let mut builder = DynamoError::builder()
-                .error_type(ErrorType::Backend(backend))
-                .message(message.clone());
             if backend == BackendError::InvalidArgument {
-                builder = builder.public_message(message);
+                return crate::errors::invalid_argument_builder(py, &err, message).build();
             }
-            return builder.build();
+            return DynamoError::builder()
+                .error_type(ErrorType::Backend(backend))
+                .message(message)
+                .build();
         }
 
         if let Some(error) = http_like_error_to_dynamo(py, &err) {

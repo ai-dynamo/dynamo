@@ -7,10 +7,10 @@
 //! The classifier owns program state; the stateless selector executes its preferred placement.
 
 mod config;
-mod request_classifier;
+pub(crate) mod request_classifier;
 mod worker_selection;
 
-use config::{ConfigError, ThunderAgentConfig};
+pub(crate) use config::{ConfigError, ThunderAgentConfig};
 
 use dynamo_kv_router::plugins::*;
 
