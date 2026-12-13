@@ -3,6 +3,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
+#[cfg(debug_assertions)]
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::pipeline::error::TwoPartCodecError;
@@ -23,6 +24,19 @@ impl TwoPartCodec {
         let mut codec = self.clone();
         codec.encode(msg, &mut buf)?;
         Ok(buf.freeze())
+    }
+
+    /// Builds an unlimited frame by appending its serialized body directly after the header.
+    pub(crate) fn encode_unbounded_with_body<E>(
+        header: &[u8],
+        append_body: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<Bytes, E> {
+        let mut frame = Vec::with_capacity(24 + header.len());
+        frame.resize(24, 0);
+        frame.extend_from_slice(header);
+        append_body(&mut frame)?;
+        write_frame_prefix(&mut frame, header.len());
+        Ok(frame.into())
     }
 
     /// Decodes a `TwoPartMessage` from `Bytes`, enforcing `max_message_size`.
@@ -130,32 +144,27 @@ impl Encoder<TwoPartMessage> for TwoPartCodec {
             return Err(TwoPartCodecError::MessageTooLarge(total_len, max_size));
         }
 
-        dst.put_u64(header_len as u64);
-        dst.put_u64(body_len as u64);
-
-        // Only compute the checksum in debug mode.
-        // If we're in release mode, put a dummy value.
-        #[cfg(debug_assertions)]
-        {
-            // Compute checksum of the data
-            let mut data_to_hash = BytesMut::with_capacity(header_len + body_len);
-            data_to_hash.extend_from_slice(&item.header);
-            data_to_hash.extend_from_slice(&item.data);
-            let checksum = xxh3_64(&data_to_hash);
-
-            dst.put_u64(checksum);
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            dst.put_u64(0);
-        }
-
-        // Write header and body
+        let start = dst.len();
+        dst.reserve(total_len);
+        dst.put_bytes(0, 24);
         dst.put_slice(&item.header);
         dst.put_slice(&item.data);
+        write_frame_prefix(&mut dst[start..], header_len);
 
         Ok(())
     }
+}
+
+fn write_frame_prefix(frame: &mut [u8], header_len: usize) {
+    let body_len = frame.len() - 24 - header_len;
+    #[cfg(debug_assertions)]
+    let checksum = xxh3_64(&frame[24..]);
+    #[cfg(not(debug_assertions))]
+    let checksum = 0;
+    let mut prefix = &mut frame[..24];
+    prefix.put_u64(header_len as u64);
+    prefix.put_u64(body_len as u64);
+    prefix.put_u64(checksum);
 }
 
 pub enum TwoPartMessageType {
