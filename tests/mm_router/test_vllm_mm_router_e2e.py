@@ -166,7 +166,19 @@ class FrontendProcess(ManagedProcess):
         )
 
 
-@pytest.fixture(scope="module", params=["shm", "nixl", "disabled"])
+@pytest.fixture(
+    scope="module",
+    params=[
+        "shm",
+        "nixl",
+        pytest.param(
+            "disabled",
+            marks=pytest.mark.skip(
+                reason="Nemotron-only release: native multimodal UUID cache routing is not qualified"
+            ),
+        ),
+    ],
+)
 def start_vllm_mm_services(
     request, mm_runtime_services
 ) -> Generator[tuple[int, ManagedProcess], None, None]:
