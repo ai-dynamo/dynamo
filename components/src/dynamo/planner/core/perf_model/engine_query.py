@@ -679,12 +679,16 @@ class AISCoreEnginePerfModel:
         return best
 
     def _prefill_time_for_tokens(self, tokens: int) -> Optional[float]:
-        return self._prefill_chunk_time(
-            tokens,
-            lambda chunk: self._estimate_forward_pass_seconds(
+        # Check each chunk: many clamped chunks can sum above the bound.
+        def estimate_chunk(chunk: int) -> Optional[float]:
+            duration_s = self._estimate_forward_pass_seconds(
                 _synthetic_prefill_by_rank(chunk, self._attention_dp_size)
-            ),
-        )
+            )
+            if duration_s is None or duration_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
+                return None
+            return duration_s
+
+        return self._prefill_chunk_time(tokens, estimate_chunk)
 
     def _decode_time_for_batch(
         self, batch_size: int, context_length: int

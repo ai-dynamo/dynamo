@@ -534,3 +534,16 @@ def test_capacity_search_returns_none_until_estimates_are_reliable(
 
     assert capacity is not None
     assert capacity.rps == pytest.approx(expected_rps)
+
+
+def test_prefill_capacity_rejects_many_chunks_at_the_floor():
+    # 2000 chunks of 1 ns sum to 2 us, which would pass a check on the total.
+    model, _forward_pass_model = _model(
+        worker_type="prefill", estimate=lambda _metrics: _AIS_FLOOR_MS
+    )
+
+    capacity = model.find_engine_capacity_rps(
+        EngineCapacityRequest(isl=200_000, osl=10)
+    )
+
+    assert capacity is None
