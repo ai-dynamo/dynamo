@@ -4698,7 +4698,7 @@ async fn chat_completions(
             "Received runtime LoRA chat completions request"
         );
     } else {
-        tracing::trace!("Received chat completions request: {:?}", request.content());
+        tracing::trace!(model = %model, streaming, "Received chat completions request");
     }
 
     // Create inflight_guard early to ensure all errors (including validation) are counted
@@ -5569,8 +5569,6 @@ async fn responses(
             request.inner.max_output_tokens = Some(template.max_completion_tokens);
         }
     }
-    tracing::trace!("Received responses request: {:?}", request.inner);
-
     // Resolve an alias to its primary served name and rewrite the request so
     // engine routing, metrics, and the response model all use the canonical
     // primary. The Responses API wraps model in Option<String>, so re-wrap
@@ -5583,6 +5581,8 @@ async fn responses(
     let model = canonical;
     let streaming = request.inner.stream.unwrap_or(false);
     let metric_model = state.manager().metric_model_for(&model).to_string();
+
+    tracing::trace!(model = %model, streaming, "Received responses request");
 
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);

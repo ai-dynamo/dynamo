@@ -502,6 +502,25 @@ async def test_http_batch_logs_redact_reference(
     assert all(len(record.getMessage()) < 512 for record in caplog.records)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "gs://user:synthetic-secret@bucket/image.png?sig=synthetic-secret",
+        "file:///image.png?sig=synthetic-secret",
+        "data:synthetic-secret",
+        "data:synthetic-secret;base64,AAAA",
+    ],
+)
+async def test_rejected_image_batch_logs_redact_reference(
+    loader: ImageLoader, caplog, url
+) -> None:
+    with pytest.raises(ValueError):
+        await loader.load_image_batch([{URL_VARIANT_KEY: url}])
+
+    assert "Failed to load image from" in caplog.text
+    assert "synthetic-secret" not in caplog.text
+
+
 # --- Cache behavior ---
 
 
