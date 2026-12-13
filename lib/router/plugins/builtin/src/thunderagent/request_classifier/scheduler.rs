@@ -10,7 +10,9 @@
 //! settle the ledger. Every path that can release a held head reports `true` so the caller can
 //! wake the queue, and a path that cannot reports `false` so it does not.
 
+use super::policy::AdmissionPolicy;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
@@ -138,6 +140,7 @@ struct PauseCandidates {
 
 pub(crate) struct State {
     config: ThunderAgentConfig,
+    policy: Option<Arc<dyn AdmissionPolicy>>,
     pub(crate) programs: HashMap<String, Program>,
     paused_programs: HashSet<String>,
     marked_for_pause: usize,
@@ -151,6 +154,7 @@ pub(crate) struct State {
     in_flight: HashMap<String, String>,
     /// Queued requests per session, so retention and eviction skip sessions with work waiting.
     queued: HashMap<String, usize>,
+    established_waiters: HashSet<String>,
     next_retention_expiry: Option<Instant>,
     capacity_snapshot_id: Option<u64>,
     /// Bumped by every change to a rank's charge, so a cached room answer knows it is stale.
@@ -174,8 +178,16 @@ struct RoomCache {
 
 impl State {
     pub(crate) fn new(config: ThunderAgentConfig) -> Self {
+        Self::with_policy(config, None)
+    }
+
+    pub(crate) fn with_policy(
+        config: ThunderAgentConfig,
+        policy: Option<Arc<dyn AdmissionPolicy>>,
+    ) -> Self {
         Self {
             config,
+            policy,
             programs: HashMap::new(),
             paused_programs: HashSet::new(),
             marked_for_pause: 0,
@@ -184,6 +196,7 @@ impl State {
             requests: HashMap::new(),
             in_flight: HashMap::new(),
             queued: HashMap::new(),
+            established_waiters: HashSet::new(),
             next_retention_expiry: None,
             capacity_snapshot_id: None,
             usage_version: 0,
@@ -214,6 +227,9 @@ impl State {
             });
         }
         *self.queued.entry(session_id.clone()).or_default() += 1;
+        if self.policy.is_some() && self.programs.contains_key(&session_id) {
+            self.established_waiters.insert(session_id.clone());
+        }
         self.requests.insert(
             request_id,
             RequestState {
@@ -262,14 +278,22 @@ impl State {
                 .filter(|worker| capacities.is_live(*worker)));
         }
         let forced_at = request.registered_at + self.config.resume_timeout();
-        let forced = now >= forced_at;
+        let policy = self.policy.as_ref().map(|policy| policy.snapshot());
+        let forced = policy.as_ref().map_or(now >= forced_at, |policy| {
+            policy.allow_exception(request_id)
+        });
         let input_tokens = request.input_tokens;
         let request_pin = request.pinned_worker;
         // A hold wakes at the next retention expiry: room can come from one with no turn
         // starting or ending.
         let next_expiry = self.next_retention_expiry;
+        let custom_policy = self.policy.is_some();
         let hold = || DispatchDecision::Hold {
-            until: Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at))),
+            until: if custom_policy {
+                next_expiry
+            } else {
+                Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at)))
+            },
         };
 
         if let Some(program) = program
@@ -311,7 +335,7 @@ impl State {
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
         };
-        let ceiling = if resume {
+        let ceiling = if resume || (self.policy.is_some() && !self.established_waiters.is_empty()) {
             (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
         } else {
             1.0
@@ -540,6 +564,9 @@ impl State {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.queued.remove(session_id);
+                if self.policy.is_some() {
+                    self.established_waiters.remove(session_id);
+                }
             }
         }
     }
@@ -621,8 +648,11 @@ impl State {
                     .into_iter()
                     .flatten()
                     .map(|session_id| {
-                        self.program_tokens(&self.programs[session_id], true, now)
-                            .saturating_add(self.config.buffer_per_program)
+                        self.config.charge(self.program_tokens(
+                            &self.programs[session_id],
+                            true,
+                            now,
+                        ))
                     })
                     .fold(0usize, usize::saturating_add);
                 (
@@ -796,6 +826,9 @@ impl State {
         debug_assert!(!self.programs.contains_key(&session_id));
         self.marked_for_pause += usize::from(program.marked_for_pause);
         self.index(indexed, &session_id);
+        if self.policy.is_some() && self.queued.contains_key(&session_id) {
+            self.established_waiters.insert(session_id.clone());
+        }
         self.programs.insert(session_id.clone(), program);
         self.add_charge(charge);
         if paused {
@@ -805,6 +838,9 @@ impl State {
 
     fn remove_program(&mut self, session_id: &str) -> Option<Program> {
         let mut program = self.programs.remove(session_id)?;
+        if self.policy.is_some() {
+            self.established_waiters.remove(session_id);
+        }
         self.marked_for_pause -= usize::from(program.marked_for_pause);
         let charge = program.booked_charge.take();
         self.subtract_charge(charge);
@@ -835,7 +871,7 @@ impl State {
             .filter_map(|(worker, capacity)| {
                 let limit = scale_tokens(capacity, ceiling);
                 let available = limit.saturating_sub(usage.get(&worker).copied().unwrap_or(0));
-                (available > self.config.buffer_per_program).then_some((worker, available))
+                (available > self.config.charge(0)).then_some((worker, available))
             })
             .collect();
         sort_capacities(&mut remaining);
@@ -858,6 +894,38 @@ impl State {
             .filter(|session_id| self.programs.contains_key(*session_id))
             .cloned()
             .collect();
+        if let Some(policy) = &self.policy {
+            let snapshot = policy.snapshot();
+            let mut ranked = paused
+                .into_iter()
+                .filter_map(|session| {
+                    snapshot
+                        .resume_priority(&session)
+                        .filter(|(score, arrival)| {
+                            score.is_finite() && *score >= 0.0 && arrival.is_finite()
+                        })
+                        .map(|(score, arrival)| (session, score, arrival))
+                })
+                .collect::<Vec<_>>();
+            ranked.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let mut changed = false;
+            for (session, _, _) in ranked {
+                let required = self.buffered_program_tokens(&self.programs[&session]);
+                if let Some(position) = remaining.iter().position(|(_, room)| required <= *room) {
+                    let worker = remaining[position].0;
+                    reserve_capacity(&mut remaining, position, required, self.config.charge(0));
+                    if self.resume_program(&session, Some(worker)) {
+                        *usage.entry(worker).or_default() += required;
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        }
         paused.sort_unstable_by(|left, right| {
             self.resume_group(left)
                 .cmp(&self.resume_group(right))
@@ -904,7 +972,7 @@ impl State {
                 &mut packed_capacity,
                 position,
                 *required,
-                self.config.buffer_per_program,
+                self.config.charge(0),
             );
         }
 
@@ -934,7 +1002,7 @@ impl State {
     }
 
     fn buffered_program_tokens(&self, program: &Program) -> usize {
-        current_token_total(program).saturating_add(self.config.buffer_per_program)
+        self.config.charge(current_token_total(program))
     }
 
     fn resume_program(&mut self, session_id: &str, worker: Option<WorkerWithDpRank>) -> bool {
@@ -971,6 +1039,9 @@ impl State {
             } = self.pause_candidates(worker);
             let target = scale_tokens(capacity, self.config.pause_target);
             acting.sort_unstable();
+            if self.policy.is_some() {
+                reasoning.clear();
+            }
             reasoning.sort_unstable();
 
             for (_, session_id) in acting {
@@ -1141,7 +1212,7 @@ impl State {
     }
 
     fn request_cost(&self, input_tokens: usize) -> usize {
-        input_tokens.saturating_add(self.config.buffer_per_program)
+        self.config.charge(input_tokens)
     }
 
     fn set_assignment(&mut self, session_id: &str, worker: Option<WorkerWithDpRank>) {
@@ -1164,7 +1235,7 @@ fn program_charge(
     } else {
         current_token_total(program)
     };
-    let charge = tokens.saturating_add(config.buffer_per_program);
+    let charge = config.charge(tokens);
     (charge > 0).then_some((worker, charge))
 }
 

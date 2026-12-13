@@ -23,6 +23,12 @@ logger = logging.getLogger(__name__)
 _MAX_MESSAGE_LENGTH = 8192
 
 
+class RequestRejectedBeforeExecution(InvalidArgument):
+    """The worker rejected these inputs before submitting any engine work."""
+
+    _dynamo_rejected_before_execution = True
+
+
 class HttpError(Exception):
     def __init__(self, code: int, message: str):
         # These ValueErrors are easier to trace to here than the TypeErrors that
