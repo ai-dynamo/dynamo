@@ -17,7 +17,7 @@ The Dynamo Frontend is the API gateway for serving LLM inference requests. It pr
 | OpenAI Responses API (`/v1/responses`) | ✅ Supported |
 | OpenAI Models API (`/v1/models`) | ✅ Supported |
 | Image Generation (`/v1/images/generations`) | ✅ Supported |
-| Video Generation (`/v1/videos/generations`) | ✅ Supported |
+| Video Generation (`/v1/videos`, `/v1/videos/sync`) | ✅ Supported (synchronous-only) |
 | Anthropic Messages API (`/v1/messages`) | ✅ Supported |
 | KServe gRPC v2 API | ✅ Supported |
 | Streaming responses (SSE) | ✅ Supported |

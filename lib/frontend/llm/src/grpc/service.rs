@@ -5,7 +5,7 @@ pub mod kserve;
 pub mod openai;
 pub mod tensor;
 
-use std::sync::Arc;
+use std::{borrow::BorrowMut, sync::Arc};
 
 use dynamo_runtime::engine::AsyncEngineContext;
 use futures::{Stream, StreamExt};
@@ -44,7 +44,7 @@ pub(crate) fn dispatch_error_status(
 pub fn grpc_monitor_for_disconnects<T>(
     stream: impl Stream<Item = Annotated<T>>,
     context: Arc<dyn AsyncEngineContext>,
-    mut inflight_guard: InflightGuard,
+    mut inflight_guard: impl BorrowMut<InflightGuard> + Send,
     mut stream_handle: ConnectionHandle,
 ) -> impl Stream<Item = Annotated<T>> {
     stream_handle.arm();
@@ -59,7 +59,7 @@ pub fn grpc_monitor_for_disconnects<T>(
                         }
                         None => {
                             // Stream ended normally
-                            inflight_guard.mark_ok();
+                            inflight_guard.borrow_mut().mark_ok();
                             stream_handle.disarm();
                             break;
                         }
