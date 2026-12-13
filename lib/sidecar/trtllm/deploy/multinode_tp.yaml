@@ -4,7 +4,7 @@
 # Multinode TensorRT-LLM tensor parallelism (TP) with explicit leader and worker templates.
 # Each engine group spans two Pods. The leader launches every MPI rank with
 # mpirun over SSH and runs the only Dynamo sidecar. The worker runs sshd.
-# See docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes.
+# See https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/tensor-rt-llm/sidecar#deploy-on-kubernetes.
 # For a DGD created before operator 1.6.0, see docs/fern/pages/kubernetes/installation/multinode-orchestration.md#use-the-variables-in-a-dgd-created-before-160.
 
 apiVersion: v1

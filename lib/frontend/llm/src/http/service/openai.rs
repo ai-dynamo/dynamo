@@ -5607,12 +5607,23 @@ async fn responses(
         return Err(err_response);
     }
 
-    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+    let auto_truncation_requested = matches!(
+        request.inner.truncation,
+        Some(dynamo_protocols::types::responses::Truncation::Auto)
+    );
+    let media_content_type = if auto_truncation_requested || state.media_rejection().enabled() {
         responses_media_content_type(&request)
+    } else {
+        None
+    };
+    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+        media_content_type
     })) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
+    // Image omission and conversion can turn multimodal input into text.
+    let auto_truncate = auto_truncation_requested && media_content_type.is_none();
     let engine_selection = state.manager().get_chat_completions_selection(&model);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
@@ -5754,6 +5765,12 @@ async fn responses(
         parsing_options.responses_preserve_bare_tool_spelling();
 
     let mut request = context.map(|mut _req| chat_request);
+    if auto_truncate {
+        request.insert(
+            dynamo_preprocessor::responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+            true,
+        );
+    }
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
