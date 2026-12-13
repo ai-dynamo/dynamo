@@ -399,11 +399,12 @@ class Orchestrator:
                 # still hold GPUs. Wait under the scale lock so no request spends them.
                 if not release_checked:
                     release_checked = True
-                    # Scale-downs count at their new targets, scale-ups at current
-                    # ones; the scale-up increase comes off the ceiling instead.
+                    # Applied scale-downs count at their new targets; skipped ones
+                    # and scale-ups at current ones. The scale-up increase comes
+                    # off the ceiling instead.
                     planned_pools = {p: dict(pools) for p, pools in all_pools.items()}
                     for down_pid, down_net in net_deltas.items():
-                        if down_net > 0:
+                        if down_net > 0 or down_pid not in applied:
                             continue
                         for t in grouped_targets[down_pid]:
                             sub_type = t.sub_component_type.value

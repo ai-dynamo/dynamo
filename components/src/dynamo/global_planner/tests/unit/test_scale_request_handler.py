@@ -1681,7 +1681,7 @@ async def test_cross_dgd_handoff_waits_for_donor_pod_exit(mock_runtime):
     exited = [_pod("prefill-svc"), _pod("decode-svc")]
     donor_pod_lists = [terminating, terminating, exited]
 
-    def list_donor_pods(_dgd_name):
+    def list_donor_pods(_dgd_name, **_kwargs):
         pods = (
             donor_pod_lists.pop(0) if len(donor_pod_lists) > 1 else donor_pod_lists[0]
         )
@@ -1745,6 +1745,66 @@ async def test_cross_dgd_handoff_rejects_scale_up_when_donor_never_exits(
     assert (
         handler.orchestrator._intent_cache["default/pool-b/prefill"].last_desired == 2
     )
+
+
+@pytest.mark.asyncio
+async def test_cross_dgd_handoff_counts_skipped_donor_at_its_current_target(
+    mock_runtime,
+):
+    """A donor whose patch was skipped keeps its old target, so the release
+    gate counts it there. Here p0 still targets 3 decode replicas with only
+    1 live Pod; counting it at its desired 1 would let p2 grow to 8 and
+    leave targets at 1 + 3 + 8 = 12 under a 10-GPU ceiling."""
+    handler = ScaleRequestHandler(
+        runtime=mock_runtime,
+        managed_namespaces=["default-p0", "default-p1", "default-p2"],
+        k8s_namespace="default",
+        min_total_gpus=10,
+        max_total_gpus=10,
+    )
+    handler.orchestrator.capacity_release_timeout_s = 0
+    p0 = _install_connector(
+        handler,
+        "default/p0",
+        _dgd_spec(prefill_replicas=0, decode_replicas=3),
+        parent_dgd_name="p0",
+    )
+    p1 = _install_connector(
+        handler,
+        "default/p1",
+        _dgd_spec(prefill_replicas=0, decode_replicas=5),
+        parent_dgd_name="p1",
+    )
+    p2 = _install_connector(
+        handler,
+        "default/p2",
+        _dgd_spec(prefill_replicas=0, decode_replicas=2),
+        parent_dgd_name="p2",
+    )
+    handler.orchestrator._intent_cache["default/p0/decode"] = PoolIntent(
+        last_desired=1, last_seen_at=time.time()
+    )
+    handler.orchestrator._intent_cache["default/p1/decode"] = PoolIntent(
+        last_desired=1, last_seen_at=time.time()
+    )
+    p0.set_component_replicas.side_effect = DynamoGraphDeploymentNotReadyError(
+        "p0", "default"
+    )
+    p0.kube_api.list_pods_for_graph.return_value = [_pod("decode-svc")]
+    p1.kube_api.list_pods_for_graph.return_value = [_pod("decode-svc")]
+    p2.kube_api.list_pods_for_graph.return_value = [
+        _pod("decode-svc"),
+        _pod("decode-svc"),
+    ]
+
+    req = _scale_req(dgd="p2", caller_ns="default-p2", decode=8)
+    results = await _run(handler, req)
+
+    p1.set_component_replicas.assert_called_once()
+    p0.set_component_replicas.assert_called_once()
+    p2.set_component_replicas.assert_not_called()
+    assert results[0]["status"] == "rejected"
+    assert "not released" in results[0]["message"]
 
 
 # ---------------------------------------------------------------------------- #

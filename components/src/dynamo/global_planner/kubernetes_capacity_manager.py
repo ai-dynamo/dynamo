@@ -22,6 +22,7 @@ import time
 from typing import Optional
 
 from kubernetes.client import ApiException
+from urllib3.exceptions import HTTPError
 
 from dynamo.global_planner.capacity_manager import (
     CapacityManager,
@@ -31,6 +32,7 @@ from dynamo.global_planner.capacity_manager import (
 from dynamo.global_planner.gpu_cost import GpuCostResolver
 from dynamo.planner import KubernetesConnector, TargetReplica
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
+from dynamo.planner.errors import DynamoGraphDeploymentNotFoundError
 from dynamo.planner.monitoring.dgd_services import (
     V1BETA1_GENERIC_WORKER_COMPONENT_TYPE,
     Service,
@@ -40,6 +42,19 @@ from dynamo.planner.monitoring.dgd_services import (
 )
 
 logger = logging.getLogger(__name__)
+
+# (connect, read) seconds for each Kubernetes read in the capacity-release wait.
+_HTTP_TIMEOUT = (3, 10)
+# The last read before the deadline still gets this long to finish.
+_MIN_READ_WAIT_S = 1.0
+# Read failures that the capacity-release wait retries until its deadline.
+_RETRYABLE_READ_ERRORS = (
+    ApiException,
+    DynamoGraphDeploymentNotFoundError,
+    HTTPError,
+    OSError,
+    TimeoutError,
+)
 
 
 class KubernetesCapacityManager(CapacityManager):
@@ -350,17 +365,21 @@ class KubernetesCapacityManager(CapacityManager):
 
         A scaled-down Pod keeps its GPUs through its termination grace period,
         and the DGD ``Ready`` condition can be true during that time, so only
-        the Pod list shows when the GPUs are free. Read failures count as not
-        released, so the caller fails closed after ``timeout_s``.
+        the Pod list shows when the GPUs are free. Kubernetes read failures and
+        reads still running at the deadline count as not released, so the caller
+        fails closed after ``timeout_s``. Other exceptions propagate.
         """
         started = time.monotonic()
         deadline = started + timeout_s
         waiting = False
         while True:
             try:
-                held = await asyncio.to_thread(self._held_gpus, pools)
+                held = await asyncio.wait_for(
+                    asyncio.to_thread(self._held_gpus, pools),
+                    timeout=max(deadline - time.monotonic(), _MIN_READ_WAIT_S),
+                )
                 detail = f"{held} GPUs held, at most {max_held_gpus} allowed"
-            except Exception as e:
+            except _RETRYABLE_READ_ERRORS as e:
                 held = None
                 detail = f"capacity read failed: {e}"
             if held is not None and held <= max_held_gpus:
@@ -407,7 +426,9 @@ class KubernetesCapacityManager(CapacityManager):
                 continue
             dgd_name = connector.parent_dgd_name
             try:
-                pods = connector.kube_api.list_pods_for_graph(dgd_name)
+                pods = connector.kube_api.list_pods_for_graph(
+                    dgd_name, request_timeout=_HTTP_TIMEOUT
+                )
             except ApiException as exc:
                 if exc.status != 403:
                     raise
@@ -436,7 +457,9 @@ class KubernetesCapacityManager(CapacityManager):
                     continue
                 if components is None:
                     components = get_components_by_name(
-                        connector.kube_api.get_graph_deployment(dgd_name)
+                        connector.kube_api.get_graph_deployment(
+                            dgd_name, request_timeout=_HTTP_TIMEOUT
+                        )
                     )
                 component = components.get(spec.component_name, {})
                 node_count = (component.get("multinode") or {}).get("nodeCount", 1)
