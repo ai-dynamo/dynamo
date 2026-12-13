@@ -33,11 +33,8 @@ MAX_CAPACITY_SEARCH_CANDIDATES = 128
 MAX_KV_HIT_RATE_DISCOUNT = 0.95
 _U32_MAX = (1 << 32) - 1
 _DURATION_EXCLUSIVE_MAX_SECONDS = float(1 << 64)
-# AISimulate clamps a fit that extrapolates to zero or below to 1e-6 ms, and
-# correction or speculative scaling can move that value slightly. No real
-# forward pass is this fast. When a capacity search sees such an estimate, the
-# fit crosses zero inside the searched range, and the candidates just above the
-# crossing are near zero too, so the search returns no capacity.
+# AISimulate clamps a fit that extrapolates to zero or below to 1e-6 ms. No real
+# forward pass is this fast, so a smaller estimate means the fit crosses zero.
 _MIN_RELIABLE_FORWARD_PASS_SECONDS = 1e-6
 
 WorkerType = Literal["prefill", "decode", "aggregated"]

@@ -500,9 +500,8 @@ _AIS_FLOOR_MS = 1e-6
 
 @pytest.mark.parametrize("accept_length", [1.0, 2.0])
 def test_capacity_search_returns_none_when_fit_crosses_zero(accept_length):
-    # Like the DYN-6097 cold-start fit: linear in prefill tokens, crossing zero
-    # at 8 tokens, so smaller mixed batches get the floor and the next ones get
-    # a near-zero estimate that would size from an inflated RPS.
+    # Linear in prefill tokens and crossing zero at 8 tokens: smaller batches get
+    # the floor, and the next ones get a near-zero estimate.
     def estimate(metrics):
         return max(_AIS_FLOOR_MS, _sum_prefill_ms(metrics) - 8.0)
 
