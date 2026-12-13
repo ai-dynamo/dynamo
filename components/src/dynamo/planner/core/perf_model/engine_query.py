@@ -34,8 +34,10 @@ MAX_KV_HIT_RATE_DISCOUNT = 0.95
 _U32_MAX = (1 << 32) - 1
 _DURATION_EXCLUSIVE_MAX_SECONDS = float(1 << 64)
 # AISimulate clamps a fit that extrapolates to zero or below to 1e-6 ms, and
-# correction or speculative scaling can move that value slightly. Capacity
-# searches skip candidates faster than this, since no real forward pass is.
+# correction or speculative scaling can move that value slightly. No real
+# forward pass is this fast. When a capacity search sees such an estimate, the
+# fit crosses zero inside the searched range, and the candidates just above the
+# crossing are near zero too, so the search returns no capacity.
 _MIN_RELIABLE_FORWARD_PASS_SECONDS = 1e-6
 
 WorkerType = Literal["prefill", "decode", "aggregated"]
@@ -561,7 +563,7 @@ class AISCoreEnginePerfModel:
             if ttft_s is None:
                 return None
             if ttft_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
-                continue
+                return None
             capacity = EngineCapacity(
                 rps=self._attention_dp_size * batch_size / ttft_s,
                 ttft_s=ttft_s,
@@ -592,7 +594,7 @@ class AISCoreEnginePerfModel:
             if forward_s is None:
                 return None
             if forward_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
-                continue
+                return None
             itl_s = forward_s / accept_length
             capacity = EngineCapacity(
                 rps=self._attention_dp_size * batch_size / (request.osl * itl_s),
@@ -647,7 +649,7 @@ class AISCoreEnginePerfModel:
             if forward_s is None:
                 return None
             if forward_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
-                continue
+                return None
             itl_s = forward_s / accept_length
 
             ttft_s = self._aggregated_ttft(

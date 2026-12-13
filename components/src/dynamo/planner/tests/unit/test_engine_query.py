@@ -499,12 +499,12 @@ _AIS_FLOOR_MS = 1e-6
 
 
 @pytest.mark.parametrize("accept_length", [1.0, 2.0])
-def test_capacity_search_skips_floor_estimates(accept_length):
-    # Like the DYN-6097 sweep: smaller mixed batches hit the floor, larger
-    # ones get a real estimate.
+def test_capacity_search_returns_none_when_fit_crosses_zero(accept_length):
+    # Like the DYN-6097 cold-start fit: linear in prefill tokens, crossing zero
+    # at 8 tokens, so smaller mixed batches get the floor and the next ones get
+    # a near-zero estimate that would size from an inflated RPS.
     def estimate(metrics):
-        prefill_tokens = _sum_prefill_ms(metrics)
-        return _AIS_FLOOR_MS if prefill_tokens < 8 else 10.0 + prefill_tokens
+        return max(_AIS_FLOOR_MS, _sum_prefill_ms(metrics) - 8.0)
 
     model, _forward_pass_model = _model(worker_type="aggregated", estimate=estimate)
 
@@ -512,12 +512,7 @@ def test_capacity_search_skips_floor_estimates(accept_length):
         EngineCapacityRequest(isl=10, osl=10, accept_length=accept_length)
     )
 
-    # The best reliable candidate is the largest batch: 16 requests, each
-    # iteration prefilling 16 * accept_length tokens.
-    assert capacity is not None
-    forward_s = (10.0 + 16 * accept_length) / 1000.0
-    assert capacity.itl_s == pytest.approx(forward_s / accept_length)
-    assert capacity.rps == pytest.approx(16 * accept_length / (10 * forward_s))
+    assert capacity is None
 
 
 @pytest.mark.parametrize(
