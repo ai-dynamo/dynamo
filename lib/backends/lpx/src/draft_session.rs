@@ -30,6 +30,13 @@
 //! The descriptor goes out at "ready", thus the target decoder can have it
 //! before "prefilled". The descriptor names the relay of the adapter, where
 //! the target decoder waits for "prefilled".
+//!
+//! The adapter runs in each Pod of the draft decoder, and only the adapter in
+//! the Pod of rank 0 uses this engine. Its draft decoder is thus in its Pod,
+//! on the loopback address. The descriptor also names the DraftAPI listener
+//! of rank 0, at the address of the Pod. A target decoder connects to it for
+//! the draft tokens, thus a target decoder needs no address of a draft
+//! decoder in its settings.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,7 +58,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::prefilled_relay::{PrefilledRelay, RelayedSession};
-use crate::quasar::{Head, Prompt, Session};
+use crate::quasar::{Prompt, Quasar, Session};
 
 /// The key of the speculative decoding block in a model card, in the
 /// `extra_args` of a request, and in the first frame of the adapter.
@@ -75,13 +82,17 @@ pub struct DraftSessionOptions {
     /// Hugging Face model ID or local path for the tokenizer and the chat
     /// template of the model card. Without it, the card has the name only.
     pub model_path: Option<String>,
-    /// The hosts of the draft decoder. The adapter finds the host that
-    /// accepts sessions.
-    pub quasar_hosts: Vec<String>,
+    /// The address at which the adapter reaches the draft decoder. The draft
+    /// decoder is in the Pod of the adapter, thus the usual value is the
+    /// loopback address.
+    pub quasar_host: String,
     /// The session port of the draft decoder.
     pub session_port: u16,
     /// The status port of the draft decoder.
     pub status_port: u16,
+    /// The DraftAPI port of the draft decoder. With `pod_address`, it is
+    /// `draft_api` in the session descriptor.
+    pub draft_api_port: u16,
     /// The number of sessions that the draft decoder can have open at one
     /// time. The adapter publishes it; the frontend sends no more requests
     /// than this.
@@ -94,9 +105,11 @@ pub struct DraftSessionOptions {
     pub draft_prefill_urls: Vec<String>,
     /// The API key of the draft prefill servers.
     pub api_key: Option<String>,
-    /// The address at which the target decoders reach this adapter. It is
-    /// the host part of `prefilled_relay` in the session descriptor.
-    pub prefilled_relay_host: String,
+    /// The address of the Pod of the adapter. The target decoders reach the
+    /// relay of the adapter and the DraftAPI listener of the draft decoder
+    /// at this address. It is the host part of `prefilled_relay` and of
+    /// `draft_api` in the session descriptor.
+    pub pod_address: String,
     /// The port on which the adapter relays "prefilled" to the target
     /// decoders. With port 0 the system selects a free port.
     pub prefilled_relay_port: u16,
@@ -119,6 +132,10 @@ pub struct DraftSessionEngine {
 impl DraftSessionEngine {
     /// Waits until the draft decoder accepts sessions, then builds the engine
     /// and the worker configuration that registers it.
+    ///
+    /// If the draft decoder in the Pod is not rank 0, this function logs an
+    /// error and does not return. The adapter then registers nothing and
+    /// stays alive.
     pub async fn connect(
         options: DraftSessionOptions,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
@@ -128,14 +145,10 @@ impl DraftSessionEngine {
                 "the session adapter needs the name of the draft model",
             ));
         }
-        if options.quasar_hosts.is_empty() {
+        let pod_address = options.pod_address.trim();
+        if pod_address.is_empty() {
             return Err(invalid_argument(
-                "the session adapter needs a host of the draft decoder",
-            ));
-        }
-        if options.prefilled_relay_host.trim().is_empty() {
-            return Err(invalid_argument(
-                "the session adapter needs the address at which the target decoders reach it",
+                "the session adapter needs the address of its Pod",
             ));
         }
         // The draft decoder and the draft prefill servers are peers in the
@@ -147,19 +160,22 @@ impl DraftSessionEngine {
                 invalid_argument(format!("could not configure the HTTP client: {error}"))
             })?;
         let cancel = CancellationToken::new();
-        let relay = PrefilledRelay::bind(
-            &options.prefilled_relay_host,
-            options.prefilled_relay_port,
-            cancel.clone(),
-        )
-        .await?;
-        let head = Head::new(
-            options.quasar_hosts,
+        let relay =
+            PrefilledRelay::bind(pod_address, options.prefilled_relay_port, cancel.clone()).await?;
+        let draft_api = format!("{pod_address}:{}", options.draft_api_port);
+        let quasar = Quasar::new(
+            options.quasar_host,
             options.session_port,
             options.status_port,
             http.clone(),
         );
-        head.wait().await;
+        if !quasar.wait_ready().await {
+            tracing::error!(
+                "The draft decoder in this Pod is not rank 0, thus the rank of the adapter is \
+                 wrong. The adapter does not register."
+            );
+            return std::future::pending().await;
+        }
 
         let block = json!({
             "version": BLOCK_VERSION,
@@ -196,7 +212,8 @@ impl DraftSessionEngine {
             ..worker
         };
         let sessions = Sessions {
-            head,
+            quasar,
+            draft_api,
             http,
             draft_prefill_urls: options
                 .draft_prefill_urls
@@ -254,7 +271,9 @@ impl LLMEngine for DraftSessionEngine {
 
 /// What each session of the adapter uses.
 struct Sessions {
-    head: Head,
+    quasar: Quasar,
+    /// `<address>:<port>` of the DraftAPI listener of the draft decoder.
+    draft_api: String,
     http: reqwest::Client,
     draft_prefill_urls: Vec<String>,
     api_key: Option<String>,
@@ -301,7 +320,7 @@ impl Sessions {
             .transpose()?;
 
         let open = async {
-            let socket = self.head.connect().await?;
+            let socket = self.quasar.connect().await?;
             Session::open(socket, &prompt, producer_index).await
         };
         let mut session = timeout(self.timeout, open).await.map_err(|_| {
@@ -322,6 +341,7 @@ impl Sessions {
             "request_id": session.request_id,
             "prompt_sha256": prompt.sha256(),
             "prefilled_relay": self.relay.endpoint(),
+            "draft_api": self.draft_api,
         });
         drop(prompt);
         // The send fails when the frontend dropped the stream. The session
@@ -512,15 +532,34 @@ mod tests {
     async fn accept_session(
         listener: &TcpListener,
     ) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf, Value) {
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (reader, writer) = socket.into_split();
-            let mut reader = BufReader::new(reader);
-            let mut line = String::new();
-            // The search for the head connects and sends nothing.
-            if reader.read_line(&mut line).await.unwrap() > 0 {
-                return (reader, writer, serde_json::from_str(&line).unwrap());
-            }
+        let (socket, _) = listener.accept().await.unwrap();
+        let (reader, writer) = socket.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        (reader, writer, serde_json::from_str(&line).unwrap())
+    }
+
+    /// The options of an adapter whose draft decoder has the two local ports.
+    fn options(session_port: u16, status_port: u16) -> DraftSessionOptions {
+        DraftSessionOptions {
+            served_model_name: "target-draft".to_string(),
+            model_path: None,
+            quasar_host: "127.0.0.1".to_string(),
+            session_port,
+            status_port,
+            draft_api_port: 49120,
+            sessions: 24,
+            pairing: "group-0".to_string(),
+            draft_prefill_urls: Vec::new(),
+            api_key: Some("test-key".to_string()),
+            pod_address: "127.0.0.1".to_string(),
+            prefilled_relay_port: 0,
+            timeout: Duration::from_secs(5),
+            worker: WorkerConfig {
+                namespace: "test-namespace".to_string(),
+                ..Default::default()
+            },
         }
     }
 
@@ -555,26 +594,11 @@ mod tests {
         let (status_port, _status) = http_server("ready\n").await;
         let (draft_prefill_port, mut releases) = http_server(r#"{"released":4097}"#).await;
         let options = DraftSessionOptions {
-            served_model_name: "target-draft".to_string(),
-            model_path: None,
-            // The first host has no draft decoder: it is not the head.
-            quasar_hosts: vec!["127.0.0.2".to_string(), "127.0.0.1".to_string()],
-            session_port: quasar.local_addr().unwrap().port(),
-            status_port,
-            sessions: 24,
-            pairing: "group-0".to_string(),
             draft_prefill_urls: vec![
                 "http://127.0.0.1:9".to_string(),
                 format!("http://127.0.0.1:{draft_prefill_port}/"),
             ],
-            api_key: Some("test-key".to_string()),
-            prefilled_relay_host: "127.0.0.1".to_string(),
-            prefilled_relay_port: 0,
-            timeout: Duration::from_secs(5),
-            worker: WorkerConfig {
-                namespace: "test-namespace".to_string(),
-                ..Default::default()
-            },
+            ..options(quasar.local_addr().unwrap().port(), status_port)
         };
         let (engine, worker) = DraftSessionEngine::connect(options).await.unwrap();
 
@@ -630,6 +654,7 @@ mod tests {
                     "prompt_sha256":
                         "9030b73c19c7f5352d399b7d5ce7586c56a4fe7d3d1061ec9686fa45cec85935",
                     "prefilled_relay": relay,
+                    "draft_api": "127.0.0.1:49120",
                 }}},
             })
         );
@@ -699,5 +724,19 @@ mod tests {
             "{refusal}"
         );
         assert!(stream.next().await.is_none());
+    }
+
+    /// A draft decoder that is not rank 0 answers `rank`. The adapter then
+    /// does not register.
+    #[tokio::test]
+    async fn adapter_does_not_register_with_a_draft_decoder_of_a_different_rank() {
+        let (status_port, mut status) = http_server("rank\n").await;
+        let connect = DraftSessionEngine::connect(options(9, status_port));
+        let registered = timeout(Duration::from_millis(500), connect).await;
+        assert!(registered.is_err(), "the adapter must not register");
+        let request = status.recv().await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /readyz http/1.1\r\n"), "{request}");
+        // The adapter does not ask again.
+        assert!(status.try_recv().is_err());
     }
 }

@@ -30,8 +30,8 @@ const FULL: &str = "draft session capacity is occupied";
 const GREEDY_TEMPERATURE: f64 = 1e-5;
 /// The limit of one status request and of one connect attempt.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The time between two searches for the head.
-const HEAD_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// The time between two status requests.
+const READY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The prompt and the sampling values of one session.
 ///
@@ -339,98 +339,76 @@ impl Session {
     }
 }
 
-/// Finds the Quasar rank that owns the session listener.
+/// The Quasar rank in the Pod of the adapter.
 ///
-/// One Quasar draft decoder has a rank on each host, and only rank 0, the
-/// head, accepts sessions. The head is the host whose status port answers
-/// `/readyz` with `ready` and whose session port accepts a connection.
-pub(crate) struct Head {
-    hosts: Vec<String>,
+/// One Quasar draft decoder has a rank in each Pod, and only rank 0 accepts
+/// sessions. The adapter that serves is in the Pod of rank 0, thus it has no
+/// list of hosts and looks for no rank.
+pub(crate) struct Quasar {
+    host: String,
     session_port: u16,
     status_port: u16,
     http: reqwest::Client,
-    current: tokio::sync::Mutex<Option<String>>,
 }
 
-impl Head {
+impl Quasar {
     pub(crate) fn new(
-        hosts: Vec<String>,
+        host: String,
         session_port: u16,
         status_port: u16,
         http: reqwest::Client,
     ) -> Self {
         Self {
-            hosts,
+            host,
             session_port,
             status_port,
             http,
-            current: tokio::sync::Mutex::new(None),
         }
     }
 
-    async fn is_ready(&self, host: &str) -> bool {
-        let url = format!("http://{host}:{}/readyz", self.status_port);
+    /// The text that the status port gives for `/readyz`, if it answers.
+    async fn readyz(&self) -> Option<String> {
+        let url = format!("http://{}:{}/readyz", self.host, self.status_port);
         let status = async {
             let response = self.http.get(url).send().await.ok()?;
-            let is_success = response.status().is_success();
-            let body = response.text().await.ok()?;
-            Some(is_success && body.trim() == "ready")
+            Some(response.text().await.ok()?.trim().to_owned())
         };
-        matches!(timeout(PROBE_TIMEOUT, status).await, Ok(Some(true)))
+        timeout(PROBE_TIMEOUT, status).await.ok().flatten()
     }
 
-    async fn connect_to(&self, host: &str) -> std::io::Result<TcpStream> {
-        match timeout(PROBE_TIMEOUT, TcpStream::connect((host, self.session_port))).await {
-            Ok(result) => result,
-            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
-        }
-    }
-
-    /// Looks at each host one time.
-    async fn find(&self) -> Option<String> {
-        for host in &self.hosts {
-            if self.is_ready(host).await && self.connect_to(host).await.is_ok() {
-                return Some(host.clone());
-            }
-        }
-        None
-    }
-
-    /// Waits until a host is the head.
-    pub(crate) async fn wait(&self) -> String {
+    /// Waits until Quasar accepts sessions: the status port answers `/readyz`
+    /// with `ready`. Returns false when the answer is `rank`. That Quasar is
+    /// not rank 0 and accepts no session at all.
+    pub(crate) async fn wait_ready(&self) -> bool {
         loop {
-            if let Some(host) = self.find().await {
-                tracing::info!(host, "Found the head of the draft decoder");
-                *self.current.lock().await = Some(host.clone());
-                return host;
+            let state = self.readyz().await;
+            match state.as_deref() {
+                Some("ready") => return true,
+                Some("rank") => return false,
+                _ => {}
             }
-            tracing::info!(hosts = ?self.hosts, "Waiting for the head of the draft decoder");
-            sleep(HEAD_RETRY_INTERVAL).await;
+            tracing::info!(
+                host = self.host,
+                port = self.status_port,
+                ?state,
+                "Waiting for the draft decoder"
+            );
+            sleep(READY_RETRY_INTERVAL).await;
         }
     }
 
-    /// Connects to the session port of the head. If the connection fails,
-    /// this function finds the head again and tries one more time.
+    /// Connects to the session port.
     pub(crate) async fn connect(&self) -> Result<TcpStream, DynamoError> {
-        let known = self.current.lock().await.clone();
-        if let Some(host) = &known
-            && let Ok(socket) = self.connect_to(host).await
-        {
-            return Ok(socket);
+        let address = (self.host.as_str(), self.session_port);
+        match timeout(PROBE_TIMEOUT, TcpStream::connect(address)).await {
+            Ok(Ok(socket)) => Ok(socket),
+            Ok(Err(error)) => Err(cannot_connect(format!(
+                "the draft decoder refused the session connection: {error}"
+            ))),
+            Err(_) => Err(cannot_connect(
+                "the draft decoder did not accept the session connection in time",
+            )),
         }
-        let mut current = self.current.lock().await;
-        *current = self.find().await;
-        let Some(host) = current.as_deref() else {
-            return Err(cannot_connect(
-                "no host of the draft decoder accepts sessions",
-            ));
-        };
-        tracing::info!(host, "Found the head of the draft decoder again");
-        self.connect_to(host).await.map_err(|error| {
-            cannot_connect(format!(
-                "the head of the draft decoder refused the session connection: {error}"
-            ))
-        })
     }
 }
 

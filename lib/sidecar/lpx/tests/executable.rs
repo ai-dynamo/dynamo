@@ -229,6 +229,67 @@ fn a_nonzero_node_rank_stands_by() {
     assert!(status.success(), "standby shutdown failed: {status}");
 }
 
+/// The session adapter runs in each Pod of a draft decoder with the same
+/// arguments. On a rank that is not 0, it stands by as the serving mode does:
+/// it answers the default health and live paths on the system port, and it
+/// dials neither the draft decoder nor a Dynamo dependency.
+#[test]
+fn a_nonzero_node_rank_of_the_session_adapter_stands_by() {
+    // The draft decoder and etcd point at one listener that no one may dial.
+    let peer = TcpListener::bind("127.0.0.1:0").expect("bind the peer listener");
+    peer.set_nonblocking(true)
+        .expect("nonblocking peer listener");
+    let peer_address = peer.local_addr().expect("peer address");
+    let peer_port = peer_address.port().to_string();
+    let logs = tempfile::NamedTempFile::new().expect("log file");
+    let mut child = Sidecar(
+        sidecar()
+            .args([
+                "draft-session",
+                "--node-rank",
+                "1",
+                "--served-model-name",
+                "target-draft",
+                "--quasar-session-port",
+                &peer_port,
+                "--quasar-status-port",
+                &peer_port,
+                "--sessions",
+                "24",
+                "--pairing",
+                "group-0",
+                "--discovery-backend",
+                "etcd",
+            ])
+            .env("POD_IP", "127.0.0.1")
+            .env("ETCD_ENDPOINTS", format!("http://{peer_address}"))
+            .env("DYN_SYSTEM_HOST", "127.0.0.1")
+            .env("DYN_SYSTEM_PORT", "0")
+            .env("DYN_LOG", "info")
+            .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
+            .stderr(logs.reopen().expect("reopen the log file"))
+            .spawn()
+            .expect("start the sidecar"),
+    );
+
+    let event = wait_for_log(
+        &mut child,
+        logs.path(),
+        "Sidecar standing by; only rank 0 serves",
+    );
+    let address: SocketAddr = event["address"]
+        .as_str()
+        .and_then(|address| address.parse().ok())
+        .unwrap_or_else(|| panic!("no bound address in {event}"));
+    for path in ["/health", "/live"] {
+        assert_eq!(get(address, path).0, 200, "{path}");
+    }
+    match peer.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        accepted => panic!("a standby dialed out: {accepted:?}"),
+    }
+}
+
 /// Kubernetes resolves a rank bound to a missing Pod label to an empty value.
 /// That must fail at startup, not serve as a second rank 0.
 #[test]

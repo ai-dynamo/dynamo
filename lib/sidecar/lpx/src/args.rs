@@ -74,6 +74,10 @@ impl Args {
 ///
 /// The adapter uses no OpenEngine server. It registers as a decode worker of
 /// the draft model, thus `--disaggregation-mode` has no effect.
+///
+/// The adapter runs in each Pod of the draft decoder, with the same
+/// arguments. Only the adapter of rank 0 registers and serves sessions. Its
+/// draft decoder is in its Pod.
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
     name = "dynamo-lpx-sidecar draft-session",
@@ -94,20 +98,28 @@ pub struct DraftSessionArgs {
     #[arg(long)]
     pub model_path: Option<String>,
 
-    /// A host of the draft decoder. Give the argument one time for each host.
-    /// The adapter finds the host that accepts sessions: its status port
-    /// answers `/readyz` with `ready`, and its session port accepts a
-    /// connection.
-    #[arg(long = "quasar-host", required = true)]
-    pub quasar_hosts: Vec<String>,
+    /// The address at which the adapter reaches the draft decoder. The draft
+    /// decoder is in the Pod of the adapter, thus the default is the loopback
+    /// address.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub quasar_host: String,
 
     /// The session port of the draft decoder.
     #[arg(long)]
     pub quasar_session_port: u16,
 
-    /// The status port of the draft decoder.
+    /// The status port of the draft decoder. The adapter registers when this
+    /// port answers `/readyz` with `ready`. The answer `rank` shows that the
+    /// draft decoder in the Pod is not rank 0. The adapter then logs an error
+    /// and does not register.
     #[arg(long, default_value_t = 18091)]
     pub quasar_status_port: u16,
+
+    /// The DraftAPI port of the draft decoder. With the address of the Pod,
+    /// it goes into each session descriptor. A target decoder connects to it
+    /// for the draft tokens.
+    #[arg(long, default_value_t = 49120)]
+    pub quasar_draft_api_port: u16,
 
     /// The number of sessions that the draft decoder can have open at one
     /// time. The adapter publishes it; the frontend sends no more requests
@@ -128,11 +140,11 @@ pub struct DraftSessionArgs {
     #[arg(long = "draft-prefill-url")]
     pub draft_prefill_urls: Vec<String>,
 
-    /// The address at which the target decoders reach this adapter. With the
-    /// port of the relay, it goes into each session descriptor. A target
-    /// decoder connects to it to wait for "prefilled".
+    /// The address of the Pod of the adapter, at which the target decoders
+    /// reach the adapter and the draft decoder. It goes into each session
+    /// descriptor, with the port of the relay and with the DraftAPI port.
     #[arg(long, env = "POD_IP")]
-    pub prefilled_relay_host: String,
+    pub pod_address: String,
 
     /// The port on which the adapter relays "prefilled" to the target
     /// decoders. With 0, the system selects a free port.
@@ -148,8 +160,9 @@ pub struct DraftSessionArgs {
     )]
     pub session_timeout_secs: u64,
 
-    /// Rank of this Pod in a multi-Pod engine. On a rank that is not 0, the
-    /// sidecar stands by as the serving mode does.
+    /// Rank of this Pod in the draft decoder. On a rank that is not 0, the
+    /// sidecar stands by as the serving mode does: it answers only the system
+    /// health and live probes, registers nothing and serves no session.
     #[arg(long = "node-rank", env = "DYNAMO_RANK", default_value_t = 0)]
     pub node_rank: u32,
 }
@@ -160,16 +173,17 @@ impl DraftSessionArgs {
         DraftSessionOptions {
             served_model_name: self.served_model_name,
             model_path: self.model_path,
-            quasar_hosts: self.quasar_hosts,
+            quasar_host: self.quasar_host,
             session_port: self.quasar_session_port,
             status_port: self.quasar_status_port,
+            draft_api_port: self.quasar_draft_api_port,
             sessions: self.sessions,
             pairing: self.pairing,
             draft_prefill_urls: self.draft_prefill_urls,
             api_key: std::env::var(DRAFT_PREFILL_API_KEY_ENV)
                 .ok()
                 .filter(|key| !key.is_empty()),
-            prefilled_relay_host: self.prefilled_relay_host,
+            pod_address: self.pod_address,
             prefilled_relay_port: self.prefilled_relay_port,
             timeout: Duration::from_secs(self.session_timeout_secs),
             worker: self.common.worker_config(),
@@ -260,10 +274,6 @@ mod tests {
             "target-draft",
             "--namespace",
             "test-namespace",
-            "--quasar-host",
-            "draft-0.example",
-            "--quasar-host",
-            "draft-1.example",
             "--quasar-session-port",
             "49121",
             "--sessions",
@@ -274,16 +284,17 @@ mod tests {
             "http://prefill-0.example:8000",
             "--draft-prefill-url",
             "http://prefill-1.example:8000",
-            "--prefilled-relay-host",
+            "--pod-address",
             "adapter.example",
         ])
         .unwrap()
         .options();
         assert_eq!(options.served_model_name, "target-draft");
         assert_eq!(options.model_path, None);
-        assert_eq!(options.quasar_hosts, ["draft-0.example", "draft-1.example"]);
+        assert_eq!(options.quasar_host, "127.0.0.1");
         assert_eq!(options.session_port, 49121);
         assert_eq!(options.status_port, 18091);
+        assert_eq!(options.draft_api_port, 49120);
         assert_eq!(options.sessions, 24);
         assert_eq!(options.pairing, "group-0");
         assert_eq!(
@@ -293,7 +304,7 @@ mod tests {
                 "http://prefill-1.example:8000"
             ]
         );
-        assert_eq!(options.prefilled_relay_host, "adapter.example");
+        assert_eq!(options.pod_address, "adapter.example");
         assert_eq!(options.prefilled_relay_port, 0);
         assert_eq!(options.timeout, Duration::from_secs(30));
         assert!(options.worker.namespace.starts_with("test-namespace"));
