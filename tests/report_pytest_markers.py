@@ -282,6 +282,8 @@ STUB_MODULES = [
     "vllm.entrypoints.pooling.embed",
     "vllm.entrypoints.pooling.embed.protocol",
     "vllm.entrypoints.serve",
+    "vllm.entrypoints.serve.profile",
+    "vllm.entrypoints.serve.profile.api_router",
     "vllm.entrypoints.serve.utils",
     "vllm.entrypoints.serve.utils.api_utils",
     "vllm.envs",
