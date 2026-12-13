@@ -6,9 +6,9 @@ subtitle: Run two SGLang workers on one GPU server that share KV cache through K
 ---
 
 > [!WARNING]
-> Preview. Needs SGLang with the KVCR HiCache backend ([#45647](https://github.com/sgl-project/sglang/pull/45647), not merged) and KVCR v0.2.0. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)). HiCache mode on one node only.
+> Preview. Needs an SGLang build with the KVCR HiCache backend, which is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet, and KVCR v0.2.0. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)). HiCache mode on one node only.
 
-KVCR runs inside SGLang as a HiCache storage backend. SGLang stages KV in HiCache host memory; KVCR keeps it in its own KVCR pool and sends it to another worker when the Dynamo KV router attaches a source hint. To load KV straight into GPU memory instead, or to use Guard, see [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md).
+KVCR runs inside SGLang as a HiCache storage backend. SGLang stages KV in HiCache host memory; KVCR keeps it in its own KVCR pool and sends it to another worker when the Dynamo KV router attaches a source hint. HiCache mode is the main way to run KVCR with SGLang. To load KV straight into GPU memory instead, see [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md). SGLang does not support Guard yet, so the KVCR pool is lost when a worker restarts.
 
 ## Before You Begin
 

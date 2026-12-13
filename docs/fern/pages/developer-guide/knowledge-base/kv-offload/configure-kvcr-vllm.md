@@ -7,8 +7,8 @@ subtitle: Run the Dynamo KV router and a KVCR-enabled vLLM worker on one GPU ser
 
 These commands run the Dynamo frontend and a vLLM worker with a KVCR tier on one host with two GPUs. Pick a variant:
 
-- **KVCR pool** (recommended): KVCR keeps its own pool of shareable blocks, sized separately from vLLM's CPU cache.
-- **Guard**: the pool lives in a separate Guard service and survives a worker crash.
+- **Guard** (recommended): the KVCR pool lives in a separate Guard service and survives a worker crash.
+- **KVCR pool**: KVCR keeps its own pool of shareable blocks in the worker, sized separately from vLLM's CPU cache. The pool is lost when the worker crashes.
 - **Peer-only** (testing only): workers fetch from each other's vLLM CPU cache.
 
 ## Before You Begin

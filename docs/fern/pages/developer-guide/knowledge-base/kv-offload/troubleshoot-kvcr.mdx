@@ -83,7 +83,7 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 
 **Cause.** Without Guard, the KVCR pool lives in the worker process and goes away with it.
 
-**Fix.** Use Guard so the pool survives an engine crash: [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md) or [with SGLang](kvcr-guard-kubernetes-sglang.md). For how Guard and the KV state agent work, see [KV Cache Runner (KVCR)](kvcr.md#in-process-vs-guard-sidecar).
+**Fix.** With vLLM, use Guard so the pool survives an engine crash: [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md). SGLang does not support Guard yet. For how Guard and the KV state agent work, see [KV Cache Runner (KVCR)](kvcr.md#in-process-vs-guard-sidecar).
 
 ## Peers Cannot Read a Crashed Worker's Guard
 
@@ -91,7 +91,7 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 
 **Fix.**
 
-- Run the KV state agent (`dynamo.kv_state_agent`), one per Dynamo namespace, and set `dynamo_state_agent` on each vLLM worker (`"publish_inventory": true` on SGLang). Without the state agent, peers stop finding a crashed worker's blocks once the router removes that worker.
+- Run the KV state agent (`dynamo.kv_state_agent`), one per Dynamo namespace, and set `dynamo_state_agent` on each vLLM worker. Without the state agent, peers stop finding a crashed worker's blocks once the router removes that worker.
 - Keep each worker's `cache_owner_ids` unique and the same across restarts.
 - Keep `compatibility_digest` the same on the worker and the Guard service. Change it when the model, dtype, or block layout changes.
 - If the Guard service itself restarted, recovery no longer works for its ranks. Restart their workers with it; on Kubernetes, replace the whole Pod.
@@ -110,12 +110,12 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 
 ## SGLang (Preview)
 
-SGLang support needs SGLang changes that are not merged yet, so it runs on a custom image: HiCache mode needs [#45647](https://github.com/sgl-project/sglang/pull/45647), and Linker mode needs [#45650](https://github.com/sgl-project/sglang/pull/45650).
+SGLang support runs on a custom image: HiCache mode needs SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)), which no SGLang release includes yet, and Linker mode needs the unmerged [#45650](https://github.com/sgl-project/sglang/pull/45650). SGLang does not support Guard yet.
 
 | Symptom | Fix |
 |---|---|
 | The worker restarts during its first request | SGLang builds a kernel on the first request, which can take a minute. The Kubernetes examples give the liveness probe 10 minutes; keep that if you write your own manifest. |
-| The worker logs `KVCR-Service is unreachable` | The worker looked for a Guard at `/run/kvcr/memory.sock` and fell back to an in-process pool. Set `"kvcr_service_socket_path": null` for an in-process pool, or start the Guard service first. |
+| The worker logs `KVCR-Service is unreachable` | In Linker mode, the worker looked for a KVCR service at `/run/kvcr/memory.sock` and fell back to an in-process pool. Set `"kvcr_service_socket_path": null`. |
 
 ## Expected Log Lines
 

@@ -255,9 +255,6 @@ navigation:
                   - page: Deploy KVCR with SGLang
                     path: pages/developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md
                     slug: kvcr-sg-lang
-                  - page: Deploy KVCR Guard with SGLang
-                    path: pages/developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-sglang.md
-                    slug: kvcr-guard-sg-lang
                   - page: LMCache, FlexKV, or HiCache
                     path: pages/kubernetes/kv-cache-offloading/other-integrations.mdx
                     slug: other-integrations

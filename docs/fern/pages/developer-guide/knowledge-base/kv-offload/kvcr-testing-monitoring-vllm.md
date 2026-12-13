@@ -107,8 +107,6 @@ SGLang workers do not export KVCR metrics to `/metrics`. KVCR reports to the wor
 | `"enable_telemetry": true` | Linker | `KVCR telemetry` every 5 seconds, with `kvcr_transfer_blocks[source_write]` on the source and the same `kvcr_transfer_blocks[remote_deliver]` count on the target. Linker mode counts one block per page per layer. |
 | `"diagnostic_telemetry": true` | HiCache | `KVCR L3 operation` for each transfer, with `"direction":"deliver"` and `"failed_keys":[]` on the target. |
 
-With Guard, the Guard service logs `guard_promoted ... recovered_blocks=<n>` when it takes over a crashed worker's blocks.
-
 </Tab>
 </Tabs>
 

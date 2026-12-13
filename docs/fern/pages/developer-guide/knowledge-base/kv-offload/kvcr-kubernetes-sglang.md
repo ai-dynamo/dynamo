@@ -10,11 +10,11 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 <DeploymentPathSwitch />
 
 > [!WARNING]
-> Preview. Needs SGLang with the KVCR HiCache backend ([#45647](https://github.com/sgl-project/sglang/pull/45647), not merged) and KVCR v0.2.0. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)).
+> Preview. Needs an SGLang build with the KVCR HiCache backend, which is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet, and KVCR v0.2.0. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)).
 
 The worker's liveness probe allows 10 minutes, because SGLang builds a kernel on its first request and the default probe restarts the worker before it finishes.
 
-The [`sglang-agg-hicache.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/sglang/deploy/kvcr/sglang-agg-hicache.yaml) example deploys a frontend with the KV router and two SGLang workers on two nodes. Each worker runs KVCR as its HiCache storage backend with its own KVCR pool (`local_dram_bytes`, 8 GiB in the example). The cache is lost when a worker restarts; for crash recovery, see [Deploy KVCR Guard with SGLang](kvcr-guard-kubernetes-sglang.md).
+The [`sglang-agg-hicache.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/sglang/deploy/kvcr/sglang-agg-hicache.yaml) example deploys a frontend with the KV router and two SGLang workers on two nodes. Each worker runs KVCR as its HiCache storage backend with its own KVCR pool (`local_dram_bytes`, 8 GiB in the example). The cache is lost when a worker restarts. SGLang does not support Guard yet, so there is no crash recovery for this pool.
 
 This example uses Kubernetes discovery; it does not need etcd.
 
@@ -92,5 +92,4 @@ To change the pool size, edit `local_dram_bytes` in the worker's `--hicache-stor
 ## Related Topics
 
 - [Configure KVCR for SGLang](configure-kvcr-sglang.md)
-- [Deploy KVCR Guard with SGLang](kvcr-guard-kubernetes-sglang.md)
 - [KV Cache Runner (KVCR)](kvcr.md)

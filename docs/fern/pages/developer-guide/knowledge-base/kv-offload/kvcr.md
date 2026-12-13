@@ -31,12 +31,12 @@ Events alone let the router credit a worker for blocks it already holds. Hints l
 
 ## In-Process vs. Guard Sidecar
 
-KVCR always runs in the worker process for serving, so cache access needs no extra hop. **Guard** owns the KVCR memory pool outside the worker, and the worker maps the pool directly. A Guard service (`kvcr.service.server`) is a separate process that hosts one Guard per rank. Because the pool lives outside the worker, it survives an engine crash: the restarted worker reattaches to its blocks, and peers can fetch them while it is down. Guard adds to the in-process KVCR; it does not replace it. For peers to keep using a crashed worker's Guard, also run the [KV state agent](#the-kv-state-agent).
+KVCR always runs in the worker process for serving, so cache access needs no extra hop. **Guard** owns the KVCR memory pool outside the worker, and the worker maps the pool directly. A Guard service (`kvcr.service.server`) is a separate process that hosts one Guard per rank. Because the pool lives outside the worker, it survives an engine crash: the restarted worker reattaches to its blocks, and peers can fetch them while it is down. Guard adds to the in-process KVCR; it does not replace it. For peers to keep using a crashed worker's Guard, also run the [KV state agent](#the-kv-state-agent). Guard is available with vLLM only; SGLang does not support it yet.
 
 ### Guard Limits
 
 - One Guard per rank: several ranks cannot share one Guard yet. A Guard service hosts as many Guards as `--guard-count`, one per rank.
-- vLLM picks the Guard whose index matches the local data-parallel rank, so separate vLLM worker processes need separate Guard services. SGLang ranks choose their Guard with `guard_index`, so several SGLang workers can share one service.
+- vLLM picks the Guard whose index matches the local data-parallel rank, so separate vLLM worker processes need separate Guard services.
 - If the Guard service itself restarts, recovery no longer works for its ranks; restart their workers with it.
 
 ## The KV State Agent
@@ -54,12 +54,12 @@ Run one state agent per Dynamo namespace, which on Kubernetes means one per Dyna
 
 ## Memory Options
 
-Use a KVCR pool, and add Guard when cached blocks must survive an engine crash. Peer-only is for functional testing:
+Use Guard where your engine supports it, so cached blocks survive an engine crash. Use a KVCR pool without Guard where it does not, such as SGLang. Peer-only is for functional testing:
 
 | Option | Where cached blocks live | Survives an engine crash | Use |
 |---|---|---|---|
-| KVCR pool | A KVCR-owned host-memory pool in the worker process, sized separately from the engine's CPU cache | No | Recommended |
-| Guard | A KVCR pool owned by the Guard process | Yes | When the cache must survive a crash; also needs the [KV state agent](#the-kv-state-agent) |
+| KVCR pool | A KVCR-owned host-memory pool in the worker process, sized separately from the engine's CPU cache | No | When Guard is not available, such as with SGLang |
+| Guard | A KVCR pool owned by the Guard process | Yes | Recommended with vLLM; also needs the [KV state agent](#the-kv-state-agent) |
 | Peer-only | Each worker's engine-managed CPU cache | No | Testing only |
 
 A KVCR pool is faster than peer-only: KVCR registers the pool once at startup, so transfers do not wait for the engine to pin its CPU cache memory. With vLLM and SGLang HiCache, the engine keeps a small CPU cache that stages blocks between the GPU and KVCR. Some modes do not need an engine-managed CPU cache at all: in SGLang Linker mode, KVCR manages all of the host memory and delivers blocks straight into the GPU.
@@ -95,7 +95,7 @@ Local disk (`g3`) extends capacity beyond host memory and is experimental; see t
 | Framework | Status |
 |---|---|
 | vLLM | Supported with KVCR v0.2.0 and a vLLM build with the KVCR adapter. |
-| SGLang | Preview. The Dynamo side is merged; SGLang support needs unmerged SGLang changes. HiCache mode ([#45647](https://github.com/sgl-project/sglang/pull/45647)), one node: see [Configure KVCR for SGLang](configure-kvcr-sglang.md). Linker mode ([#45650](https://github.com/sgl-project/sglang/pull/45650)): see [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md). |
+| SGLang | Preview. The Dynamo side is merged. HiCache mode is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet; one node: see [Configure KVCR for SGLang](configure-kvcr-sglang.md). Linker mode needs an unmerged SGLang change ([#45650](https://github.com/sgl-project/sglang/pull/45650)): see [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md). Neither mode supports Guard yet. |
 | TensorRT-LLM | Planned. |
 
 See the [KVCR framework support list](https://github.com/ai-dynamo/kvcr#framework-support) for the work in progress.
@@ -105,9 +105,9 @@ See the [KVCR framework support list](https://github.com/ai-dynamo/kvcr#framewor
 | | vLLM | SGLang (preview) |
 |---|---|---|
 | Configure on one server | [Configure KVCR for vLLM](configure-kvcr-vllm.md) | [Configure KVCR for SGLang](configure-kvcr-sglang.md) |
-| Linker mode, with Guard | Not applicable | [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md) |
+| Linker mode | Not applicable | [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md) |
 | Kubernetes | [Deploy KVCR with vLLM](kvcr-kubernetes-vllm.md) | [Deploy KVCR with SGLang](kvcr-kubernetes-sglang.md) |
-| Kubernetes with Guard | [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md) | [Deploy KVCR Guard with SGLang](kvcr-guard-kubernetes-sglang.md) |
+| Kubernetes with Guard | [Deploy KVCR Guard with vLLM](kvcr-guard-kubernetes-vllm.md) | Not available yet |
 | Verify and monitor | [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md) | [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md) (SGLang tab) |
 | Troubleshoot | [Troubleshoot KVCR](troubleshoot-kvcr.mdx) | [Troubleshoot KVCR](troubleshoot-kvcr.mdx#sglang-preview) |
 
