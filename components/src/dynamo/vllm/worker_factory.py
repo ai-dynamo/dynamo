@@ -156,6 +156,15 @@ def _snapshot_uses_instrumented_scheduler(vllm_config: VllmConfig) -> bool:
 _ENGINE_CLEANUP_WINDOW_S = 15.0
 
 
+def _profiler_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether the engine was started with a profiler (``--profiler-config``).
+
+    ``vllm serve`` mounts ``/start_profile`` and ``/stop_profile`` only in this
+    case; without a profiler the engine rejects every profiling call.
+    """
+    return vllm_config.profiler_config.profiler is not None
+
+
 def _engine_shutdown_timeout(vllm_config: VllmConfig) -> float:
     """Seconds EngineCore gets to exit before vLLM force-kills it."""
     if vllm_config.shutdown_timeout > 0:
@@ -2651,6 +2660,7 @@ class WorkerFactory:
             generate_endpoint,
             handler,
             lora_enabled=lora_enabled,
+            profiler_enabled=_profiler_enabled(vllm_config),
         )
 
         # Parse endpoint types from --endpoint-types flag
@@ -2936,6 +2946,7 @@ class WorkerFactory:
             generate_endpoint,
             handler,
             lora_enabled=config.engine_args.enable_lora,
+            profiler_enabled=_profiler_enabled(vllm_config),
         )
 
         was_failover = False
@@ -3084,16 +3095,23 @@ class WorkerFactory:
         generate_endpoint: Endpoint,
         handler: BaseWorkerHandler,
         lora_enabled: bool = False,
+        profiler_enabled: bool = False,
     ) -> None:
         """Register all engine routes for this handler.
 
         Args:
             runtime: The DistributedRuntime instance to register routes on.
             generate_endpoint: Worker endpoint whose model taints can be updated.
+            profiler_enabled: Register ``control/start_profile`` and
+                ``control/stop_profile``, as ``vllm serve`` does only when the
+                engine has a profiler configured.
         """
         register_model_taint_route(runtime, generate_endpoint)
-        runtime.register_engine_route("control/start_profile", handler.start_profile)
-        runtime.register_engine_route("control/stop_profile", handler.stop_profile)
+        if profiler_enabled:
+            runtime.register_engine_route(
+                "control/start_profile", handler.start_profile
+            )
+            runtime.register_engine_route("control/stop_profile", handler.stop_profile)
         runtime.register_engine_route("control/sleep", handler.sleep)
         runtime.register_engine_route("control/wake_up", handler.wake_up)
         runtime.register_engine_route(
@@ -3137,8 +3155,8 @@ class WorkerFactory:
         logger.info(
             "Registered engine routes: control/sleep, control/wake_up, "
             "control/scale_elastic_ep, control/ep_capacity, "
-            "control/start_profile, control/stop_profile, "
-            "and RL admin routes: %s%s",
+            "%sand RL admin routes: %s%s",
+            "control/start_profile, control/stop_profile, " if profiler_enabled else "",
             ", ".join(sorted(rl_routes)),
             " (LoRA routes: load_lora, unload_lora)" if lora_enabled else "",
         )
