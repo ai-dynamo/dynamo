@@ -480,9 +480,6 @@ pub mod llm {
     /// Enable base64 Responses reasoning replay for legacy TensorRT-LLM clients.
     pub const DYN_RESPONSES_LEGACY_REASONING_REPLAY: &str = "DYN_RESPONSES_LEGACY_REASONING_REPLAY";
 
-    /// Number of recent KV events each worker rank retains for router recovery.
-    pub const DYN_KV_WORKER_EVENT_BUFFER_SIZE: &str = "DYN_KV_WORKER_EVENT_BUFFER_SIZE";
-
     /// Bounded startup wait, in seconds, for the KV state-agent host
     /// advertisement before an opted-in worker gives up on KV routing.
     /// `0` fails after a single discovery snapshot; invalid values use the
@@ -1182,7 +1179,6 @@ mod tests {
             llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
             llm::DYN_ENABLE_GUIDED_TOOL_STREAMING,
             llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
-            llm::DYN_KV_WORKER_EVENT_BUFFER_SIZE,
             llm::DYN_KV_STATE_AGENT_HOST_DISCOVERY_TIMEOUT_SECS,
             llm::DYN_MM_NIXL_PROGRESS_DELAY_US,
             llm::DYN_TOKEN_ECHO_DELAY_MS,

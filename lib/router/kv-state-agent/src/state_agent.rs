@@ -55,8 +55,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use dynamo_backend_common::kv_publisher::{
-    KvStateAgentStatusCell, metrics::kv_publisher_metrics,
-    start_worker_kv_query_endpoint_with_status, worker_kv_indexer_buffer_size,
+    KvStateAgentStatusCell, WORKER_KV_INDEXER_BUFFER_SIZE, metrics::kv_publisher_metrics,
+    start_worker_kv_query_endpoint_with_status,
 };
 use dynamo_runtime::transports::zmq::{
     MultipartMessage,
@@ -879,7 +879,7 @@ impl KvStateAgent {
             cancel.child_token(),
             config.kv_block_size,
             Arc::new(KvIndexerMetrics::new_unregistered()),
-            worker_kv_indexer_buffer_size(),
+            WORKER_KV_INDEXER_BUFFER_SIZE,
         ));
 
         if !config.ingress_protocol.supports_owned_residency() {

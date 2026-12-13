@@ -306,16 +306,6 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   `@/path/to/payload.json` and takes precedence over the backend's default payload.
 </ParamField>
 
-## Worker KV event recovery
-
-<ParamField path="DYN_KV_WORKER_EVENT_BUFFER_SIZE" type="integer" default="4096">
-  Number of recent KV events each rank retains for router recovery. Set this on the
-  worker, or on the standalone KV state agent when it hosts the index. The process
-  reads the value when it creates its first local index. Restart that process to apply
-  changes. Larger windows retain more event data in host memory. Zero and invalid
-  values log a warning and use the default.
-</ParamField>
-
 ## Forward Pass Metrics publication
 
 <ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="on_change">
