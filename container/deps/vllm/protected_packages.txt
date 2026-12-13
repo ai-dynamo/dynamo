@@ -10,6 +10,7 @@ triton
 vllm
 transformers
 tokenizers
+kernels
 # Omni may require a newer safetensors than the upstream image; leave it unfrozen.
 # safetensors
 msgspec

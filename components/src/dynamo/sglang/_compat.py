@@ -29,10 +29,13 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from types import ModuleType
 from typing import Any
 
+from sglang.srt.disaggregation.kv_events import BlockStored
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
 from dynamo.llm.exceptions import InvalidArgument
@@ -366,19 +369,15 @@ async def mm_encode(
 
 
 def import_qwen_vl_media_module() -> ModuleType | None:
-    """Return SGLang's Qwen VL media-processing module, or None if absent."""
+    """Load the Qwen video constants without importing GPU code until needed."""
     try:
-        from sglang.srt.multimodal import qwen_vl_media_processing
-
-        return qwen_vl_media_processing
+        return importlib.import_module("sglang.srt.multimodal.qwen_vl_media_processing")
     except ImportError:
         pass
     try:
         # Fallback for SGLang 0.5.23, before sglang#46413 moved the Qwen VL
         # media constants. Remove when min supported version is 1.0.0+.
-        from sglang.srt.multimodal.processors import qwen_vl
-
-        return qwen_vl
+        return importlib.import_module("sglang.srt.multimodal.processors.qwen_vl")
     except ImportError:
         return None
 
@@ -508,10 +507,15 @@ def sglang_has_wide_mm_pad_values() -> bool:
     # probe stays while callers keep the scalar-pad hash-forwarding path;
     # remove both together.
     try:
-        # Deferred: schedule_batch imports torch and other SGLang runtime modules.
-        from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        # Deferred: these modules import torch and other SGLang runtime modules.
+        from sglang.srt.managers.req_types import MultimodalDataItem
     except ImportError:
-        return False
+        # Fallback for SGLang <= 0.5.23. Remove when all supported pins
+        # include the req_types move from sglang#48087.
+        try:
+            from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        except ImportError:
+            return False
     return "pad_values" in MultimodalDataItem.__struct_fields__
 
 
@@ -523,6 +527,95 @@ def sglang_uses_engine_owned_mm_identity(mm_processor: Any = None) -> bool:
     return mm_processor is None or bool(
         getattr(mm_processor, "uses_wide_image_identity", False)
     )
+
+
+def supports_mm_routing_labels(engine: Any) -> bool:
+    """Whether async_generate accepts per-item routing labels.
+
+    Labels are routing metadata only: SGLang reports them as spans on its KV
+    events and never uses them for cache identity.
+    """
+    if getattr(engine, "async_generate", None) is None:
+        return False
+    return "mm_routing_labels" in filter_supported_async_generate_kwargs(
+        engine, {"mm_routing_labels": None}
+    )
+
+
+def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
+    """Whether the normalizer can translate this worker's routing-label spans.
+
+    SGLang must echo labels and the caller's ``request_cache_salt``; every
+    block of the source then gets a Dynamo canonical ID.
+    """
+    return _supports_mm_request_cache_scope(
+        engine, server_args, routing_labels=supports_mm_routing_labels(engine)
+    )
+
+
+def _supports_mm_request_cache_scope(
+    engine: Any, server_args: Any, *, routing_labels: bool
+) -> bool:
+    kv_events_config = getattr(server_args, "kv_events_config", None)
+    if not kv_events_config or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+        return False
+    config = json.loads(kv_events_config)
+    # SGLang 0.5.23 lacks the request namespace metadata from sglang#52712.
+    # Remove the field probe once every supported engine includes that change.
+    if not (
+        config.get("format") == "dynamo"
+        and "request_cache_salt" in BlockStored.__struct_fields__
+        and routing_labels
+    ):
+        return False
+    manager = getattr(engine, "tokenizer_manager", None)
+    if manager is not None:
+        return getattr(manager, "mm_processor", None) is not None
+    # Non-leader nodes publish their local attention-DP ranks under the leader's
+    # worker ID. They have no tokenizer manager, so use the same conditions
+    # SGLang's TokenizerManager uses to initialize the shared model's processor.
+    return (
+        getattr(server_args, "node_rank", 0) > 0
+        and not getattr(server_args, "language_model_only", False)
+        and get_sglang_model_config(server_args).is_multimodal
+    )
+
+
+@dataclass(frozen=True)
+class MmRoutingMode:
+    """How Dynamo routes an engine's media, resolved once per engine.
+
+    The fields stay independent on the wire: a wide-pad build without request
+    scope excludes media blocks but keeps native IDs for text.
+    """
+
+    # Events carry SGLang's wide pad values; unlabeled media blocks are excluded.
+    engine_owned_mm_identity: bool
+    # ``async_generate`` accepts ``mm_routing_labels``.
+    routing_labels: bool
+    # Labeled spans are translated and every block gets a canonical ID.
+    request_cache_scope: bool
+
+
+_MM_ROUTING_MODE_ATTR = "_dynamo_mm_routing_mode"
+
+
+def sglang_mm_routing_mode(engine: Any, server_args: Any) -> MmRoutingMode:
+    """The engine's ``MmRoutingMode``, resolved on first use and kept on the engine
+    so registration, KV publishing and request handling agree."""
+    mode = getattr(engine, _MM_ROUTING_MODE_ATTR, None)
+    if isinstance(mode, MmRoutingMode):
+        return mode
+    routing_labels = supports_mm_routing_labels(engine)
+    mode = MmRoutingMode(
+        engine_owned_mm_identity=sglang_has_wide_mm_pad_values(),
+        routing_labels=routing_labels,
+        request_cache_scope=_supports_mm_request_cache_scope(
+            engine, server_args, routing_labels=routing_labels
+        ),
+    )
+    setattr(engine, _MM_ROUTING_MODE_ATTR, mode)
+    return mode
 
 
 def supports_external_mm_hashes(engine: Any) -> bool:
@@ -791,6 +884,10 @@ __all__ = [
     "supports_full_assistant_ebnf",
     "template_always_reasons",
     "supports_external_mm_hashes",
+    "MmRoutingMode",
+    "sglang_mm_routing_mode",
+    "supports_mm_routing_labels",
+    "supports_mm_request_cache_scope",
     "sglang_uses_engine_owned_mm_identity",
     "sglang_has_wide_mm_pad_values",
 ]

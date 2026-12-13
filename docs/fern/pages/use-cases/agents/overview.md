@@ -56,4 +56,4 @@ The response is a normal chat completion. The session ID labels the request for 
 4. Add [priority](priority-scheduling.mdx) once interactive and background requests compete for the same workers.
 5. Use [tracing](agent-tracing.md) to measure each change before you keep it.
 
-For SGLang engine flags and subagent KV isolation, see [Agents on SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/agents-on-sglang.md).
+For SGLang engine flags for priority scheduling and KV cache eviction, see [Agents on SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/agents-on-sglang.md).

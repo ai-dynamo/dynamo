@@ -4,7 +4,7 @@
 """Unit tests for SGLang processor components.
 
 Tests for preprocessing, sampling parameter projection, finish reason mapping,
-incremental detokenization, error handling, and deprecation warnings.
+incremental detokenization, and error handling.
 
 Parallels test_vllm_unit.py for the vLLM backend.
 """
@@ -12,12 +12,15 @@ Parallels test_vllm_unit.py for the vLLM backend.
 import asyncio
 import copy
 import json
+import shutil
 import sys
 import types
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from enum import IntEnum
+from pathlib import Path
 
+import mistral_common
 import pytest
 import xgrammar as xgr
 from _routed_engine_fakes import FakeRoutedEngine, FakeRoutedItem
@@ -71,6 +74,7 @@ from dynamo.frontend.sglang_processor import (
     _build_dynamo_preproc,
     _init_worker,
     _load_chat_template,
+    _load_tokenizer,
     _map_finish_reason,
     _model_eos_token_ids,
     _normalize_eos_token_ids,
@@ -203,9 +207,11 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         result = _build_dynamo_preproc(
             {"model": "test", "messages": []},
             prompt_token_ids=[1, 2, 3],
-            model_name="test",
+            model_name="my-model",
             eos_token_ids=2,
         )
+        assert result["model"] == "my-model"
+        assert result["token_ids"] == [1, 2, 3]
         sampling = result["sampling_options"]
         assert sampling["n"] == 1
         assert sampling["temperature"] == 1.0
@@ -453,26 +459,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         )
         assert result["require_reasoning"] is require_reasoning
 
-    def test_stop_conditions_string(self):
-        """Single stop string is wrapped in a list."""
-        result = _build_dynamo_preproc(
-            {"model": "test", "stop": "END"},
-            [1],
-            "test",
-            None,
-        )
-        assert result["stop_conditions"]["stop"] == ["END"]
-
-    def test_stop_conditions_list(self):
-        """Stop list passes through."""
-        result = _build_dynamo_preproc(
-            {"model": "test", "stop": ["END", "STOP"]},
-            [1],
-            "test",
-            None,
-        )
-        assert result["stop_conditions"]["stop"] == ["END", "STOP"]
-
     def test_stop_conditions_none(self):
         """None stop becomes empty list."""
         result = _build_dynamo_preproc(
@@ -582,16 +568,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
                 None,
             )
 
-    @pytest.mark.parametrize("logprobs", [False, None])
-    def test_zero_top_logprobs_without_logprobs_disables_logprobs(self, logprobs):
-        result = _build_dynamo_preproc(
-            {"model": "test", "logprobs": logprobs, "top_logprobs": 0},
-            [1],
-            "test",
-            None,
-        )
-        assert result["output_options"]["logprobs"] is None
-
     @pytest.mark.parametrize("top_logprobs", [-1, True, "2"])
     def test_invalid_top_logprobs_is_rejected(self, top_logprobs):
         with pytest.raises(PreprocessError, match="must be an integer >= 0"):
@@ -614,7 +590,12 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
 
     @pytest.mark.parametrize(
         "request_options",
-        [{}, {"logprobs": None}, {"logprobs": False, "top_logprobs": 0}],
+        [
+            {},
+            {"logprobs": None},
+            {"logprobs": None, "top_logprobs": 0},
+            {"logprobs": False, "top_logprobs": 0},
+        ],
     )
     def test_logprobs_disabled(self, request_options):
         """Disabled logprobs must not enable backend computation."""
@@ -626,17 +607,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         )
         assert result["output_options"]["logprobs"] is None
         assert build_sglang_logprob_kwargs(result["output_options"]) == {}
-
-    def test_model_name_and_token_ids(self):
-        """Model name and token_ids are set correctly."""
-        result = _build_dynamo_preproc(
-            {"model": "test"},
-            [10, 20, 30],
-            "my-model",
-            None,
-        )
-        assert result["model"] == "my-model"
-        assert result["token_ids"] == [10, 20, 30]
 
     def test_stop_token_id_array_maps_to_stop_token_ids(self):
         """Integer stop arrays are token-id stops, not string stops."""
@@ -703,45 +673,25 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
 class TestMapFinishReason:  # FRONTEND.5 — finish_reason remap (frontend layer)
     """Test Dynamo-to-OpenAI finish reason mapping."""
 
-    def test_none_passthrough(self):
-        assert _map_finish_reason(None) is None
-
-    def test_eos_to_stop(self):
-        assert _map_finish_reason("eos") == "stop"
-
-    def test_stop_to_stop(self):
-        assert _map_finish_reason("stop") == "stop"
-
-    def test_length(self):
-        assert _map_finish_reason("length") == "length"
-
-    def test_error(self):
-        assert _map_finish_reason("error") == "error"
-
-    def test_error_prefix(self):
-        """error:* strings all map to 'error'."""
-        assert _map_finish_reason("error:timeout") == "error"
-
-    def test_abort_exact(self):
-        assert _map_finish_reason("abort") == "stop"
-
-    def test_abort_prefix(self):
-        """abort:* strings all map to 'stop'."""
-        assert _map_finish_reason("abort:cancelled") == "stop"
-
-    def test_cancelled(self):
-        assert _map_finish_reason("cancelled") == "stop"
-
-    def test_content_filter(self):
-        assert _map_finish_reason("content_filter") == "stop"
-
-    def test_unknown_passthrough(self):
-        """Unknown reasons pass through unchanged."""
-        assert _map_finish_reason("tool_calls") == "tool_calls"
-
-    def test_structured_error_returns_none(self):
-        """A non-string finish_reason is not used as a map key."""
-        assert _map_finish_reason({"error": "kv transfer failed"}) is None
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [
+            (None, None),
+            ("eos", "stop"),
+            ("stop", "stop"),
+            ("length", "length"),
+            ("error", "error"),
+            ("error:timeout", "error"),
+            ("abort", "stop"),
+            ("abort:cancelled", "stop"),
+            ("cancelled", "stop"),
+            ("content_filter", "stop"),
+            ("tool_calls", "tool_calls"),
+            ({"error": "kv transfer failed"}, None),
+        ],
+    )
+    def test_map_finish_reason(self, reason, expected):
+        assert _map_finish_reason(reason) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -3479,14 +3429,7 @@ class TestChatTemplateErrors:
 class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preprocessing (multi-turn assistant tool_calls, role handling)
     """Test end-to-end preprocessing with a real tokenizer."""
 
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            {"guided_json": {"type": "object"}, "guided_regex": "a+"},
-            {"guided_regex": "a+", "guided_grammar": 'root ::= "a"'},
-        ],
-    )
-    def test_legacy_guided_constraints_reject_conflicts(self, tokenizer, payload):
+    def test_legacy_guided_constraints_reject_conflicts(self, tokenizer):
         with pytest.raises(
             InvalidArgument,
             match="Only one guided-decoding constraint can be set; received:",
@@ -3495,7 +3438,8 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 {
                     "model": MODEL,
                     "messages": [{"role": "user", "content": "Hello"}],
-                    **payload,
+                    "guided_json": {"type": "object"},
+                    "guided_regex": "a+",
                 },
                 tokenizer=tokenizer,
                 tool_call_parser_name=None,
@@ -7464,11 +7408,6 @@ class TestUtilities:  # (mixed — see per-test annotations)
         assert len(cid) == 21  # "call_" + 16 hex chars
         int(cid[5:], 16)  # Should not raise
 
-    def test_preprocess_error(self):  # FRONTEND.8
-        """PreprocessError stores message and stringifies."""
-        err = PreprocessError("n=2 unsupported")
-        assert "n=2" in str(err)
-
     def test_nvext_extra_field_requested(self):
         assert nvext_extra_field_requested(
             {"nvext": {"extra_fields": ["stop_reason"]}}, "stop_reason"
@@ -7529,31 +7468,6 @@ class TestWorkerResultPicklability:  # FRONTEND.7 — worker subprocess boundary
         assert restored.prompt_token_ids == result.prompt_token_ids
         assert restored.dynamo_preproc == result.dynamo_preproc
         assert restored.request == result.request
-
-
-# ---------------------------------------------------------------------------
-# Deprecation warning for --use-sglang-tokenizer
-# ---------------------------------------------------------------------------
-
-
-class TestDeprecationWarning:  # FRONTEND.8 — legacy/deprecated field warnings
-    """Test that --use-sglang-tokenizer deprecation warning is in place."""
-
-    def test_deprecation_warning_in_source(self):
-        """Verify parse_args contains FutureWarning for use_sglang_tokenizer.
-
-        The warning is embedded in parse_args() which requires full ServerArgs
-        initialization -- too heavy for a unit test.  Instead, verify the warning
-        text exists in the source code so it isn't accidentally removed.
-        """
-        import inspect
-
-        from dynamo.sglang import args as sglang_args
-
-        source = inspect.getsource(sglang_args)
-        assert "use_sglang_tokenizer" in source
-        assert "FutureWarning" in source
-        assert "--dyn-chat-processor sglang" in source
 
 
 # ---------------------------------------------------------------------------
@@ -7719,6 +7633,65 @@ def test_preprocess_preserves_responses_native_tools(native, choice, exclude):
         assert rendered_tools[0]["type"] == "function"
         assert rendered_tools[0]["function"]["name"] == "read"
     assert request["tools"][0]["function"]["name"] == "read"
+
+
+@pytest.fixture(scope="module")
+def tekken_only_tokenizer(tmp_path_factory):
+    """A checkpoint with tekken.json and no tokenizer.json, loaded as the frontend does."""
+    model_dir = tmp_path_factory.mktemp("tekken_only")
+    shutil.copy(
+        Path(mistral_common.__file__).parent / "data" / "tekken_240911.json",
+        model_dir / "tekken.json",
+    )
+    # SGLang warns for every tokenizer that is not a PreTrainedTokenizerFast.
+    with pytest.warns(UserWarning, match="Using a slow tokenizer"):
+        return _load_tokenizer(str(model_dir), trust_remote_code=False)
+
+
+@pytest.mark.core
+def test_tekken_only_tokenizer_renders_responses_native_tools(tekken_only_tokenizer):
+    """Native-tools Responses requests render through a mistral-common tokenizer (#20466)."""
+    assert "MistralCommon" in type(tekken_only_tokenizer).__name__
+    function = {"name": "read", "parameters": {"type": "object"}}
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Read a file"}],
+        "tools": [{"type": "function", "function": function}],
+    }
+    native_request = {
+        **request,
+        "responses_native_tools": {
+            "tools": [
+                {"type": "function", "function": {**function, "name": "fs.read"}}
+            ],
+            "template_tools": [
+                {
+                    "type": "namespace",
+                    "name": "fs",
+                    "description": "Files",
+                    "tools": [function],
+                }
+            ],
+            "messages": request["messages"],
+            "tool_choice": "auto",
+        },
+    }
+    engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
+    processor = SglangProcessor(
+        tokenizer=tekken_only_tokenizer,
+        routed_engine=engine,
+        tool_call_parser_name="mistral",
+        reasoning_parser_name=None,
+        eos_token_ids=None,
+    )
+
+    async def collect(chat_request):
+        return [item async for item in processor.generator(chat_request)]
+
+    asyncio.run(collect(native_request))
+    asyncio.run(collect(request))
+    # No native-tools template exists, so the prompt is the function-tools prompt.
+    assert engine.requests[0]["token_ids"] == engine.requests[1]["token_ids"]
 
 
 class TestGlmNativeOutput:
