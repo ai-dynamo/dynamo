@@ -89,9 +89,6 @@ request_classifier:
   parameters:{parameters_yaml}
 worker_selection:
   aggregated: thunderagent
-  instances:
-    - name: thunderagent
-      type: thunderagent
 "#
         ),
     )

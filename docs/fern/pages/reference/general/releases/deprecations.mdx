@@ -45,6 +45,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate:** Upgrade workers that publish these tuples to a supported release. Supported vLLM, SGLang, and TensorRT-LLM workers publish named-map events.
 
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed `worker_selection.instances` from the router policy YAML**, deprecated since v1.7.0. A role (`aggregated`, `prefill`, `decode`, `encode`) can no longer name an entry of an `instances` list. A policy file that still has `instances` fails at startup with an unknown-field error. `DYN_ROUTER_WORKER_SELECTION_POLICY`, `DYN_ROUTER_PREFILL_POLICY`, `DYN_ROUTER_DECODE_POLICY`, `--router-prefill-policy`, and `--router-decode-policy` accept `default` or a registered policy type; a value that named an instance now fails at startup as an unknown policy type.
+
+  > **Migrate:** Replace `aggregated: my-instance` plus its `instances` entry with `aggregated: {type: <type>, parameters: {...}}`, or just `aggregated: <type>` when the type needs no parameters, and delete the `instances` list. An environment variable or flag that named a tuned instance cannot carry its parameters: unset it and write the tuned policy inline for that role. See [Worker Selection Policies](../../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#worker-selection-policies).
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming

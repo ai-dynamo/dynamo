@@ -11,9 +11,7 @@ use thiserror::Error;
 use super::{HintHost, HintPolicyConstructor, HintPolicyEntry, HintPolicyFactory};
 use crate::WorkerType;
 use crate::config::KvRouterConfig;
-use crate::plugins::worker_selection::config::{
-    WorkerSelectionConfig, WorkerSelectionInstance, WorkerSelectionPolicySelection,
-};
+use crate::plugins::worker_selection::config::WorkerSelectionPolicySelection;
 
 /// Parses one entry's YAML parameters and returns its constructor.
 pub type HintPolicyProvider = Arc<
@@ -190,16 +188,6 @@ impl HintPolicyRegistry {
             .map_err(|source| HintPolicyRegistryError::Config {
                 source: Box::new(source),
             })?;
-        let worker_selection =
-            config
-                .worker_selection_config()
-                .map_err(|source| HintPolicyRegistryError::Config {
-                    source: Box::new(
-                        crate::scheduling::config::WorkerSelectionPolicyConfigError::Config {
-                            source,
-                        },
-                    ),
-                })?;
         let mut roles = Vec::with_capacity(WORKER_TYPES.len());
         for worker_type in WORKER_TYPES {
             let selection = match worker_type {
@@ -208,7 +196,7 @@ impl HintPolicyRegistry {
                 WorkerType::Decode => &selected.decode,
                 WorkerType::Encode => &selected.encode,
             };
-            let host = host_type(worker_selection, selection.as_ref());
+            let host = host_type(selection.as_ref());
             roles.push(
                 match selection
                     .as_ref()
@@ -272,16 +260,11 @@ impl HintPolicyRegistry {
 }
 
 /// The worker-selection type a role's hints run under: `default`, the built-in selector, when
-/// the role selects no policy, and a deprecated instance's type for that instance's name.
-fn host_type<'a>(
-    config: Option<&'a WorkerSelectionConfig>,
-    selection: Option<&'a WorkerSelectionPolicySelection>,
-) -> &'a str {
+/// the role selects no policy.
+fn host_type(selection: Option<&WorkerSelectionPolicySelection>) -> &str {
     match selection {
         None => "default",
-        Some(WorkerSelectionPolicySelection::Named(name)) => config
-            .and_then(|config| config.instance(name))
-            .map_or(name.as_str(), WorkerSelectionInstance::policy_type),
+        Some(WorkerSelectionPolicySelection::Named(name)) => name,
         Some(WorkerSelectionPolicySelection::Inline(instance)) => instance.policy_type(),
     }
 }
