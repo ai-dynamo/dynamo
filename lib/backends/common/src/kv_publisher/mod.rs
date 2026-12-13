@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
@@ -28,6 +29,7 @@ use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_kv_indexer::host::{KvIndexerMetrics, LocalKvIndexer};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use dynamo_runtime::component::{Component, Endpoint};
+use dynamo_runtime::config::environment_names::llm::DYN_KV_WORKER_EVENT_BUFFER_SIZE;
 use dynamo_runtime::discovery::{DiscoverySpec, EventScope};
 use dynamo_runtime::protocols::EndpointId;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
@@ -62,8 +64,32 @@ pub use worker_query_endpoint::{
 };
 use zmq_listener::start_zmq_listener;
 
-/// Events the worker-local KV indexer keeps for router queries (the most recent ones).
+/// Default number of recent events a worker rank keeps for router queries.
 pub const WORKER_KV_INDEXER_BUFFER_SIZE: usize = 4_096;
+/// Replay capacity per rank, read once by the process hosting the local KV index.
+pub fn worker_kv_indexer_buffer_size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let Some(raw) = std::env::var_os(DYN_KV_WORKER_EVENT_BUFFER_SIZE) else {
+            return WORKER_KV_INDEXER_BUFFER_SIZE;
+        };
+        match raw
+            .to_str()
+            .and_then(|s| s.trim().parse::<NonZeroUsize>().ok())
+        {
+            Some(size) => size.get(),
+            None => {
+                tracing::warn!(
+                    variable = DYN_KV_WORKER_EVENT_BUFFER_SIZE,
+                    default = WORKER_KV_INDEXER_BUFFER_SIZE,
+                    "Invalid worker KV replay capacity; expected a positive integer"
+                );
+                WORKER_KV_INDEXER_BUFFER_SIZE
+            }
+        }
+    })
+}
+
 const MAX_BATCHING_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_BATCHING_TIMEOUT_MS: Option<u64> = None;
 pub const DEFAULT_MAX_BATCH_BLOCKS: usize = 128;
@@ -514,7 +540,7 @@ impl KvEventPublisher {
                 cancellation_token.clone(),
                 kv_block_size,
                 metrics,
-                WORKER_KV_INDEXER_BUFFER_SIZE,
+                worker_kv_indexer_buffer_size(),
             )))
         } else {
             None
