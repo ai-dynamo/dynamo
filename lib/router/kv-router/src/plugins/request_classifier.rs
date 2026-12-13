@@ -19,7 +19,7 @@ pub(crate) mod registry;
 // reads are the shared `WorkerCandidates`, below.
 pub use dynamo_admission::{
     AbortCause, ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierContext,
-    RequestClassifierError, RequestProgress,
+    RequestClassifierError, RequestProgress, TokenHistoryDomain,
 };
 
 // The router-wide busy thresholds a classifier reads from `ClassifyRequest::reject_thresholds`;
