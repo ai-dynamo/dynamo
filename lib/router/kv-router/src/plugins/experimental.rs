@@ -24,3 +24,6 @@ pub use dynamo_worker_selection::experimental::resident_blocks;
 
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;
+
+/// Keyed engine-reported scalar worker metrics, read by a hosted worker-selection picker.
+pub use dynamo_worker_selection::experimental::worker_metrics;

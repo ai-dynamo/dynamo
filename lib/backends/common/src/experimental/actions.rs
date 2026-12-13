@@ -4,6 +4,8 @@
 //! Engines that serve robot action policies: one bidirectional stream of opaque frames per
 //! client session.
 
+use std::sync::{Arc, atomic::AtomicU64};
+
 use async_trait::async_trait;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
@@ -66,6 +68,15 @@ pub trait ActionEngine: Send + Sync + 'static {
     /// [`LLMEngine::engine_lost`](crate::LLMEngine::engine_lost).
     async fn engine_lost(&self) -> DynamoError {
         std::future::pending().await
+    }
+
+    /// Optional lock-free scalar metrics (name, atomic reading) exported by this engine (for
+    /// example, `("estimated_finish_ms", ...)`). Direct hosts register them on the endpoint's
+    /// [`WorkerMetricsStore`](dynamo_runtime::pipeline::experimental::WorkerMetricsStore) while
+    /// the engine serves (when `DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS` is enabled) so hosted
+    /// pickers can read them by key in O(1) without probing.
+    fn worker_metrics(&self) -> Vec<(&'static str, Arc<AtomicU64>)> {
+        Vec::new()
     }
 
     /// Release all engine resources. Called exactly once; must be null-safe against

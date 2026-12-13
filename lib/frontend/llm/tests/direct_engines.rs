@@ -968,6 +968,209 @@ async fn the_router_keeps_routing_to_a_hosted_policy_that_cancels_a_session() {
     assert!(sent > 0, "the policy must stay in rotation");
 }
 
+struct MetricEchoPolicy {
+    label: &'static str,
+    load: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[async_trait]
+impl ActionEngine for MetricEchoPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: "policy".to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(
+        &self,
+        frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        let context = frames.context();
+        let (frames, _) = frames.into_parts();
+        let frames = frames.take().expect("a session's frames are taken once");
+        let label = self.label;
+        let out = futures::stream::once(futures::future::ready(ActionResponse::from_data(
+            ActionFrame::text(label),
+        )))
+        .chain(frames.map(ActionResponse::from_data));
+        Ok(ResponseStream::new(Box::pin(out), context))
+    }
+
+    fn worker_metrics(&self) -> Vec<(&'static str, Arc<std::sync::atomic::AtomicU64>)> {
+        vec![("estimated_finish_ms", self.load.clone())]
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn metric_load_plugin_routes_by_engine_reported_worker_metric() {
+    use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
+    use dynamo_router_host::plugins::RouterPluginBuilder;
+
+    let policy_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        policy_file.path(),
+        r#"
+worker_selection:
+  aggregated:
+    type: dynamo-metric-load
+    parameters:
+      metric: estimated_finish_ms
+"#,
+    )
+    .unwrap();
+    let mut router_config = RouterConfig {
+        router_mode: dynamo_runtime::pipeline::RouterMode::RoundRobin,
+        ..RouterConfig::default()
+    };
+    router_config.kv_router_config.router_policy_config =
+        Some(policy_file.path().display().to_string());
+
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let plugins = registry
+        .resolve_plugins(&router_config.kv_router_config)
+        .unwrap();
+
+    // Without the opt-in env var, a policy declaring WORKER_METRICS must be rejected.
+    let err =
+        dynamo_router_host::plugins::push_router_options_for_policy::<ActionFrame, ActionResponse>(
+            &RouterPluginBuilder::new(plugins.clone()),
+            dynamo_router_protocol::WorkerType::Aggregated,
+            &router_config.kv_router_config,
+            "policy",
+            "direct-action-worker-metric",
+        )
+        .err()
+        .expect("WORKER_METRICS policy must require DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS=1");
+    assert!(
+        err.to_string()
+            .contains("DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS"),
+        "unexpected error: {err}"
+    );
+
+    // SAFETY: only this test in the `direct_engines` binary touches this env var.
+    unsafe {
+        std::env::set_var(
+            dynamo_runtime::config::environment_names::router::DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS,
+            "1",
+        );
+    }
+
+    let load_a = Arc::new(std::sync::atomic::AtomicU64::new(250));
+    let load_b = Arc::new(std::sync::atomic::AtomicU64::new(15));
+    let load_a_for_factory = load_a.clone();
+    let load_b_for_factory = load_b.clone();
+
+    let runtime = Runtime::from_current().unwrap();
+    let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let namespace = "direct-action-worker-metric";
+    let config = WorkerConfig {
+        namespace: namespace.to_string(),
+        ..WorkerConfig::default()
+    };
+    let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
+        let engine: Arc<dyn ActionEngine> = if spec.url == A {
+            Arc::new(MetricEchoPolicy {
+                label: "A",
+                load: load_a_for_factory.clone(),
+            })
+        } else {
+            Arc::new(MetricEchoPolicy {
+                label: "B",
+                load: load_b_for_factory.clone(),
+            })
+        };
+        futures::future::ready(Ok(EngineBuild::one(
+            EngineKind::Action(engine),
+            config.clone(),
+        )))
+        .boxed()
+    });
+    let specs = [A, B]
+        .map(|url| DirectEngineSpec {
+            url: url.to_string(),
+        })
+        .to_vec();
+    serve_direct_engines_with_shutdown_drain(&drt, specs, factory, SHUTDOWN_DRAIN)
+        .await
+        .unwrap();
+
+    let manager = Arc::new(ModelManager::new());
+    let watcher = Arc::new(ModelWatcher::new_with_plugins(
+        drt.clone(),
+        manager.clone(),
+        router_config,
+        0,
+        None,
+        None,
+        None,
+        Arc::new(Metrics::new()),
+        RouterPluginBuilder::new(plugins),
+    ));
+    let filter = NamespaceFilter::Exact(namespace.to_string());
+    let models = drt
+        .discovery()
+        .list_and_watch(filter.model_query(), Some(drt.primary_token()))
+        .await
+        .unwrap();
+    tokio::spawn(watcher.clone().watch(models, filter));
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if drt
+                .discovery()
+                .list(DiscoveryQuery::Endpoint {
+                    namespace: namespace.to_string(),
+                    component: "backend".to_string(),
+                    endpoint: "generate".to_string(),
+                })
+                .await
+                .unwrap()
+                .len()
+                == 2
+                && manager.select_action_engine(None).is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both action policies must register");
+
+    let pick_label = |manager: &Arc<ModelManager>| {
+        let manager = manager.clone();
+        async move {
+            let policy = manager.select_action_engine(None).unwrap();
+            let input = Context::new(RequestStream::new(Box::pin(futures::stream::empty())));
+            let mut stream = policy.generate(input).await.unwrap();
+            let hello = stream.next().await.unwrap().0.data.unwrap();
+            String::from_utf8(hello.data.to_vec()).unwrap()
+        }
+    };
+
+    // B has lower estimated_finish_ms (15 vs 250).
+    for _ in 0..4 {
+        assert_eq!(pick_label(&manager).await, "B");
+    }
+
+    // Flip worker metric: A is now 10 ms, B is 300 ms.
+    load_a.store(10, Ordering::Relaxed);
+    load_b.store(300, Ordering::Relaxed);
+    for _ in 0..4 {
+        assert_eq!(pick_label(&manager).await, "A");
+    }
+
+    drt.shutdown();
+}
+
 struct NamedEchoPolicy {
     label: &'static str,
 }

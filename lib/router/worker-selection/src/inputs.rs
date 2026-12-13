@@ -418,6 +418,9 @@ pub enum WorkerDevice {
 /// A host's per-worker device lookup for the hosted path.
 pub(crate) type WorkerDeviceLookup<'a> = &'a dyn Fn(WorkerId) -> Option<WorkerDevice>;
 
+/// A host's keyed per-worker scalar metric lookup for the hosted path.
+pub type WorkerMetricLookup<'a> = &'a dyn Fn(WorkerId, &str) -> Option<u64>;
+
 /// A worker's KV copy offer, read through [`WorkerCandidate::kv_copy`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkerCopyInput {
@@ -462,6 +465,8 @@ enum PickerRows<'a> {
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
         // Keyed by worker ID; set when the host knows its workers' devices.
         devices: Option<WorkerDeviceLookup<'a>>,
+        // Keyed by (worker ID, metric name); set only for a picker that declared WORKER_METRICS.
+        worker_metrics: Option<WorkerMetricLookup<'a>>,
     },
 }
 
@@ -676,6 +681,7 @@ impl<'a> WorkerInputView<'a> {
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
         devices: Option<WorkerDeviceLookup<'a>>,
+        worker_metrics: Option<WorkerMetricLookup<'a>>,
     ) -> Self {
         Self {
             rows: PickerRows::Hosted {
@@ -683,12 +689,26 @@ impl<'a> WorkerInputView<'a> {
                 rows,
                 active_requests,
                 devices,
+                worker_metrics,
             },
             cache: None,
             load: None,
             resident_blocks: None,
             decode_progress: None,
         }
+    }
+
+    pub(crate) fn worker_metric_for_row(self, row: usize, key: &str) -> Option<u64> {
+        let PickerRows::Hosted {
+            worker_ids,
+            worker_metrics,
+            ..
+        } = self.rows
+        else {
+            return None;
+        };
+        let worker_metrics = worker_metrics?;
+        worker_metrics(*worker_ids.get(row)?, key)
     }
 
     pub(crate) fn with_decode_progress(

@@ -33,6 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 type EndpointDiscoverySourceMap = HashMap<Endpoint, Weak<EndpointDiscoverySource>>;
 type RoutingOccupancyMap = HashMap<Endpoint, Weak<RoutingOccupancyState>>;
+type WorkerMetricsMap =
+    HashMap<Endpoint, Weak<crate::routing_policy::experimental::WorkerMetricsStore>>;
 /// A registered direct dispatch without its request and response types. A
 /// lookup downcasts it to its [`TypedDirectDispatch`]. The instance hooks need
 /// no types: an endpoint's one instance watcher runs through a router of one
@@ -192,6 +194,7 @@ pub struct DistributedRuntime {
 
     endpoint_discovery_sources: Arc<tokio::sync::Mutex<EndpointDiscoverySourceMap>>,
     routing_occupancy_states: Arc<tokio::sync::Mutex<RoutingOccupancyMap>>,
+    worker_metrics_stores: Arc<tokio::sync::Mutex<WorkerMetricsMap>>,
     /// Final hops for `TransportType::Direct` instances, one per request and response
     /// type; see [`Self::register_direct_dispatch`].
     direct_dispatches:
@@ -371,6 +374,7 @@ impl DistributedRuntime {
             component_registry,
             endpoint_discovery_sources: Arc::new(Mutex::new(HashMap::new())),
             routing_occupancy_states: Arc::new(Mutex::new(HashMap::new())),
+            worker_metrics_stores: Arc::new(Mutex::new(HashMap::new())),
             direct_dispatches: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             metrics_registry: crate::MetricsRegistry::new(),
             system_health,
@@ -838,6 +842,10 @@ impl DistributedRuntime {
 
     pub(crate) fn routing_occupancy_states(&self) -> Arc<Mutex<RoutingOccupancyMap>> {
         self.routing_occupancy_states.clone()
+    }
+
+    pub(crate) fn worker_metrics_stores(&self) -> Arc<Mutex<WorkerMetricsMap>> {
+        self.worker_metrics_stores.clone()
     }
 
     /// TODO: This is a temporary KV router measure for component/component.rs EventPublisher impl for

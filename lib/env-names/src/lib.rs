@@ -791,6 +791,12 @@ pub mod router {
     /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
     /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
     pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
+
+    /// Opt-in flag enabling the experimental per-endpoint `WorkerMetricsStore` and hosted
+    /// pickers that declare `WorkerInputs::WORKER_METRICS` (such as `dynamo-metric-load` with
+    /// a `metric` parameter). Defaults to `false`.
+    pub const DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS: &str =
+        "DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS";
 }
 
 /// Request plane transport environment variables
@@ -899,6 +905,21 @@ pub mod tcp_response_stream {
     /// once at startup. A loopback fallback persists until restart, and an
     /// enumeration error fails server startup.
     pub const DYN_TCP_RESPONSE_STREAM_HOST: &str = "DYN_TCP_RESPONSE_STREAM_HOST";
+
+    /// Idle seconds before the TCP response stream server sends the first
+    /// keepalive probe on an accepted call-home connection (default: 30).
+    /// Set to `0` to disable keepalive and the derived `TCP_USER_TIMEOUT`.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS";
+
+    /// Seconds between unanswered keepalive probes (default: 10).
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS";
+
+    /// Unanswered keepalive probes before the connection is closed (default: 3).
+    /// On Linux, response streams also get `TCP_USER_TIMEOUT` = idle + interval * retries.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES";
 
     /// TCP request-plane TLS configuration
     pub mod tls {
@@ -1225,6 +1246,7 @@ mod tests {
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
             router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
+            router::DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,
@@ -1241,6 +1263,9 @@ mod tests {
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_PORT,
             tcp_response_stream::DYN_TCP_LISTEN_BACKLOG,
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_HOST,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES,
             tcp_response_stream::tls::DYN_TCP_TLS_CERT_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_KEY_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_CA_CERT_PATH,

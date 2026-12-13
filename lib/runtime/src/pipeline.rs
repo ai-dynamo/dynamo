@@ -18,6 +18,13 @@ pub use crate::routing_policy::{
     InstanceSelector, ModeSelectors, OccupancyReservation, OccupancySelection, RouteTarget,
     RoutingOccupancyState,
 };
+
+/// Experimental pipeline extensions with no compatibility guarantee.
+pub mod experimental {
+    pub use crate::routing_policy::experimental::{
+        WorkerMetricsStore, get_or_create_worker_metrics_store, worker_metrics_enabled,
+    };
+}
 pub use network::egress::addressed_router::{
     AddressedPushRouter, AddressedRequest, StreamingDispatch, attach_first_response_guard,
     propagate_first_response_guard,

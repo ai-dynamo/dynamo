@@ -1098,23 +1098,13 @@ pub fn run_input<'p>(
         distributed_runtime.clone().into_any().unbind(),
     )?;
     let distributed_runtime = distributed_runtime.borrow().clone();
-    let plugins = crate::router_plugins(
-        &engine_config
-            .inner
-            .local_model()
-            .router_config()
-            .kv_router_config,
-    )
-    .map_err(to_pyerr)?;
+    let router_cfg = engine_config.inner.local_model().router_config();
+    let plugins = crate::router_plugins(&router_cfg.kv_router_config).map_err(to_pyerr)?;
     validate_router_plugin_input(
         &plugins,
         &input_enum,
-        engine_config
-            .inner
-            .local_model()
-            .router_config()
-            .router_mode
-            .is_kv_routing(),
+        router_cfg.router_mode,
+        &router_cfg.kv_router_config,
     )
     .map_err(PyValueError::new_err)?;
     crate::future_into_py(py, async move {
@@ -1134,11 +1124,21 @@ pub fn run_input<'p>(
 fn validate_router_plugin_input(
     plugins: &dynamo_kv_router::plugins::host::RouterPlugins,
     input: &Input,
-    is_kv_routing: bool,
+    router_mode: dynamo_runtime::pipeline::RouterMode,
+    kv_config: &RsKvRouterConfig,
 ) -> Result<(), &'static str> {
     if plugins.has_custom_plugins() {
-        if !is_kv_routing {
-            return Err("linked router plugins require --router-mode kv");
+        if !router_mode.is_kv_routing() {
+            if !router_mode.supports_bidirectional() {
+                return Err("linked router plugins require --router-mode kv");
+            }
+            dynamo_router_host::plugins::resolve_hosted_picker(
+                plugins,
+                dynamo_router_protocol::WorkerType::Aggregated,
+                kv_config,
+                "",
+                "",
+            )?;
         }
         if matches!(input, Input::Endpoint(_)) {
             return Err("linked router plugins require a frontend input");
@@ -1235,30 +1235,67 @@ mod plugin_input_tests {
 
     #[test]
     fn resolved_builtin_supports_stock_inputs_and_routing_modes() {
-        let plugins = crate::router_plugins(&RsKvRouterConfig::default()).unwrap();
+        let cfg = RsKvRouterConfig::default();
+        let plugins = crate::router_plugins(&cfg).unwrap();
         assert!(plugins.worker_selection().is_some());
         for input in [Input::Http, Input::Grpc, Input::Stdin, Input::Text] {
-            for is_kv in [false, true] {
-                assert!(validate_router_plugin_input(&plugins, &input, is_kv).is_ok());
+            for mode in [
+                dynamo_runtime::pipeline::RouterMode::RoundRobin,
+                dynamo_runtime::pipeline::RouterMode::LeastLoaded,
+                dynamo_runtime::pipeline::RouterMode::KV,
+            ] {
+                assert!(validate_router_plugin_input(&plugins, &input, mode, &cfg).is_ok());
             }
         }
     }
 
     #[test]
     fn explicit_policy_retains_frontend_restrictions() {
+        let cfg = RsKvRouterConfig::default();
         let plugins = RouterPlugins::default()
             .with_worker_selection(dynamo_router_policies::default_factory());
-        assert!(validate_router_plugin_input(&plugins, &Input::Http, true).is_ok());
-        assert!(validate_router_plugin_input(&plugins, &Input::Grpc, true).is_ok());
+        assert!(
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Http,
+                dynamo_runtime::pipeline::RouterMode::KV,
+                &cfg,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Grpc,
+                dynamo_runtime::pipeline::RouterMode::KV,
+                &cfg,
+            )
+            .is_ok()
+        );
         assert_eq!(
-            validate_router_plugin_input(&plugins, &Input::Http, false),
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Http,
+                dynamo_runtime::pipeline::RouterMode::RoundRobin,
+                &cfg,
+            ),
+            Err("linked router plugins require --router-mode kv")
+        );
+        assert_eq!(
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Http,
+                dynamo_runtime::pipeline::RouterMode::LeastLoaded,
+                &cfg,
+            ),
             Err("linked router plugins require --router-mode kv")
         );
         assert_eq!(
             validate_router_plugin_input(
                 &plugins,
                 &Input::Endpoint("dyn://ns.comp.ep".to_string()),
-                true,
+                dynamo_runtime::pipeline::RouterMode::KV,
+                &cfg,
             ),
             Err("linked router plugins require a frontend input")
         );
