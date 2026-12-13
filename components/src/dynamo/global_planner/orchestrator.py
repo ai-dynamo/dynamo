@@ -348,15 +348,13 @@ class Orchestrator:
             )
 
         # TODO(global-planner): Make an approved plan equivalent to execution:
-        # apply same-DGD targets transactionally. A participant whose own
-        # targets mix directions (intra-DGD pair) is one patch, so its
-        # scale-up is not held back until its own scale-down Pods exit.
+        # apply same-DGD targets transactionally. An intra-DGD pair is one
+        # patch, so its scale-up does not wait for its own scale-down Pods.
         # Apply: request + selected partners (may be empty), grouped by
         # participant with at most one scale call per participant.
         # Direction-aware order: scale-down participants first (most negative net
-        # delta). Under a ceiling, scale-up participants wait while the GPUs
-        # still held (terminating Pods included) plus the scale-up would
-        # exceed it.
+        # delta). Under a ceiling, scale-ups wait while held GPUs (terminating
+        # Pods included) plus the scale-up would exceed it.
         grouped_targets: dict[str, list[TargetReplica]] = defaultdict(list)
         grouped_targets[participant_id].extend(targets)
         for partner in result.selected_partners:
@@ -397,17 +395,12 @@ class Orchestrator:
         for i, pid in enumerate(ordered_participants):
             tgts = grouped_targets[pid]
             if self.max_total_gpus >= 0 and net_deltas[pid] > 0:
-                # Also runs for a standalone scale-up: the snapshot counts
-                # spec replicas, so an earlier scale-down can still be
-                # holding GPUs that the snapshot reports as free. Wait only
-                # while held GPUs plus every scale-up's increase would pass the
-                # ceiling. The scale lock stays held so a concurrent request
-                # cannot spend those GPUs.
+                # The snapshot counts spec replicas, so an earlier scale-down may
+                # still hold GPUs. Wait under the scale lock so no request spends them.
                 if not release_checked:
                     release_checked = True
-                    # Count scale-down participants at their new targets and
-                    # scale-up participants at their current ones; the
-                    # scale-up increase is subtracted from the ceiling instead.
+                    # Scale-downs count at their new targets, scale-ups at current
+                    # ones; the scale-up increase comes off the ceiling instead.
                     planned_pools = {p: dict(pools) for p, pools in all_pools.items()}
                     for down_pid, down_net in net_deltas.items():
                         if down_net > 0:

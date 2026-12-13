@@ -442,9 +442,7 @@ def test_current_replicas():
     assert cm.current_replicas("default/my-dgd") == {"prefill": 2, "decode": 5}
 
 
-# ---------------------------------------------------------------------------- #
-# Capacity release (held GPUs vs the allowed total)                            #
-# ---------------------------------------------------------------------------- #
+# Capacity release (held GPUs vs the allowed total)
 
 
 def _pod(component="prefill-svc", phase="Running", terminating=False, capture=False):
