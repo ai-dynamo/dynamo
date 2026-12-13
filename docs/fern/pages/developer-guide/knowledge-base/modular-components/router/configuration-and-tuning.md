@@ -275,11 +275,12 @@ largest weighted overlap when that overlap covers more than 50% of the request's
 `dynamo-sticky-min-load` accepts two parameters:
 
 ```yaml
-    - name: dynamo-sticky-min-load
-      type: dynamo-sticky-min-load
-      parameters:
-        max_idle_secs: 14400
-        eviction_interval_secs: 60
+worker_selection:
+  aggregated:
+    type: dynamo-sticky-min-load
+    parameters:
+      max_idle_secs: 14400
+      eviction_interval_secs: 60
 ```
 
 | Parameter | Default | Meaning |
