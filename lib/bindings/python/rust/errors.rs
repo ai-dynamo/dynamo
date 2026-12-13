@@ -360,6 +360,7 @@ pub fn _raise_routed_http_error(code: u16, message: String, routed_engine: bool)
 /// Read `(code, message)` off a Python exception carrying an HTTP-style
 /// status. Accepts `.code` (matches [`HttpError`] in `http.rs`) or `.status`
 /// (matches `dynamo.common.http.HttpStatusError`) plus `.message`.
+/// Also accepts `.http_status` (matches vLLM's `GracefulHTTPError`, such as its 503).
 ///
 /// SECURITY: `.message` is diagnostic-only unless its exact value is listed in
 /// `PUBLIC_HTTP_MESSAGES`. HTTP-like exceptions can wrap remote fetch failures
@@ -378,6 +379,12 @@ pub fn extract_http_like_error(py: Python<'_>, err: &PyErr) -> Option<(u16, Stri
         .or_else(|| {
             value
                 .getattr("status")
+                .ok()
+                .and_then(|a| a.extract::<u16>().ok())
+        })
+        .or_else(|| {
+            value
+                .getattr("http_status")
                 .ok()
                 .and_then(|a| a.extract::<u16>().ok())
         })?;

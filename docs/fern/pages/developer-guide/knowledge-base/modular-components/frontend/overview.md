@@ -28,7 +28,7 @@ For how the frontend fits with the other components, see [How Components Connect
 | OpenAI Responses API (`/v1/responses`) | ✅ Supported |
 | OpenAI Models API (`/v1/models`) | ✅ Supported |
 | Image Generation (`/v1/images/generations`) | ✅ Supported |
-| Video Generation (`/v1/videos/generations`) | ✅ Supported |
+| Video Generation (`/v1/videos`, `/v1/videos/sync`) | ✅ Supported (synchronous-only) |
 | Anthropic Messages API (`/v1/messages`) | ✅ Supported |
 | KServe gRPC v2 API | ✅ Supported |
 | Streaming responses (SSE) | ✅ Supported |

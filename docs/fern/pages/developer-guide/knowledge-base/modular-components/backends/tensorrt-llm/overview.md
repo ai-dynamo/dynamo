@@ -40,7 +40,7 @@ Which features combine with which is in the [Feature Support Matrix](#feature-su
 
 ## Run as a Sidecar
 
-**Experimental.** The sidecar path runs the Dynamo worker outside TensorRT-LLM and
+The sidecar path runs the Dynamo worker outside TensorRT-LLM and
 connects through TensorRT-LLM's native gRPC API. It keeps TensorRT-LLM's native
 server and argument surface while separating Dynamo and engine dependencies.
 See [In-Process and Sidecar Engines](../../../concepts/system-architecture/sidecar-backends.mdx) for current readiness and a launch

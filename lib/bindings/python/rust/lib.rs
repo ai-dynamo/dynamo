@@ -86,6 +86,7 @@ pub mod errors;
 mod http;
 mod kserve_grpc;
 mod llm;
+mod media;
 mod parsers;
 mod planner;
 mod prometheus_metrics;
@@ -429,6 +430,8 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(llm::kv::compute_block_hash_for_seq_py, m)?)?;
     m.add_function(wrap_pyfunction!(lora_name_to_id, m)?)?;
+    m.add_function(wrap_pyfunction!(media::b64decode, m)?)?;
+    m.add_function(wrap_pyfunction!(media::sha256_hex, m)?)?;
     m.add_function(wrap_pyfunction!(
         llm::preprocessor::_is_kimi_k3_prompt_hint,
         m
