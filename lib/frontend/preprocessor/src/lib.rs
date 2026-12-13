@@ -4283,6 +4283,18 @@ impl OpenAIPreprocessor {
                 "thinking_token_budget is not supported with GPT-OSS structured output on SGLang",
             ));
         }
+        // kimi_k3 emits its reasoning channel inline, so a stop string quoted inside
+        // reasoning must not terminate
+        // generation. Tell the frontend decoder to ignore user stop strings until the
+        // reasoning-closer marker has passed.
+        if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
+            self.tool_call_parser.as_deref(),
+            self.runtime_config.reasoning_parser.as_deref(),
+        ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
+        {
+            stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
+        }
+
         builder.stop_conditions(stop_conditions);
         builder.sampling_options(request.extract_sampling_options()?);
 

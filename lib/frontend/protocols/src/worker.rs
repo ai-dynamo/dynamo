@@ -374,6 +374,12 @@ pub struct StopConditions {
     /// Maximum number of thinking tokens allowed.
     /// vLLM maps this to `SamplingParams.thinking_token_budget` (vLLM >= 0.20)
     pub max_thinking_tokens: Option<u32>,
+
+    /// Frontend-only: user stop strings are not matched until this marker has appeared in the decoded output. Used by parsers that
+    /// emit reasoning inline so a stop string
+    /// quoted inside reasoning does not truncate the response. Workers ignore it.
+    #[serde(default)]
+    pub stop_exempt_until: Option<String>,
 }
 
 impl StopConditions {
