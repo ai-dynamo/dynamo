@@ -144,7 +144,7 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=6000: 3,324.9 system tok/s/GPU @ decode p50 67.0 tok/s/user, TTFT p50 543 ms (synthetic DSpark acceptance 3.4).'
+    summary: 'C=6800: 3,554.6 system tok/s/GPU @ decode p50 57.0 tok/s/user, TTFT p50 641 ms (synthetic DSpark acceptance 3.4).'
 - id: agg-gb300-agentx
   recommended: false
   badge: optimized
