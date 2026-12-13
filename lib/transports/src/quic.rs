@@ -19,6 +19,8 @@ use std::{
 
 pub const ALPN: &[u8] = b"dynamo-response-v2";
 
+// Only Linux joins a reuse-port group.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn bind_server_udp(address: SocketAddr, join_reuseport: bool) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
