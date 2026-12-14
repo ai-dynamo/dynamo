@@ -45,8 +45,8 @@ pub const DEFAULT_MAX_BATCHED_TOKENS: u64 = 10_000_000;
 /// tracker, worker selection, and admission all name the type, so it lives in the wire crate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkerCapacity {
-    /// Each field uses `NonZeroU64` (zero means unreported) so four optional capacities fit in
-    /// 32 bytes instead of 64: classifier rows copy one `WorkerCapacity` per rank.
+    // Every field is a `NonZeroU64` (zero means unreported), so the four optional capacities
+    // fit in 32 bytes instead of 64: classifier rows copy one `WorkerCapacity` per rank.
     max_num_batched_tokens: Option<NonZeroU64>,
     total_kv_blocks: Option<NonZeroU64>,
     max_num_seqs: Option<NonZeroU64>,
