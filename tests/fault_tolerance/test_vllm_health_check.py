@@ -3,12 +3,19 @@
 
 import logging
 import os
+import subprocess
+import threading
 import time
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import pytest
 import requests
 
-from dynamo.common.engine_monitor import ENGINE_HEALTH_CHECK_INTERVAL
+from dynamo.common.engine_monitor import (
+    ENGINE_HEALTH_CHECK_INTERVAL,
+    ENGINE_HEALTH_CHECK_INTERVAL_ENV,
+)
 from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME
 from tests.utils.device import get_default_vllm_block_size
 from tests.utils.http_checks import check_health_ready, check_models_api
@@ -59,6 +66,8 @@ class DynamoWorkerProcess(ManagedProcess):
 
         # Set debug logging environment
         env = os.environ.copy()
+        # The passive test's deadline is derived from this interval.
+        env[ENGINE_HEALTH_CHECK_INTERVAL_ENV] = str(ENGINE_HEALTH_CHECK_INTERVAL)
         env["DYN_LOG"] = "debug"
         env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = '["generate"]'
         env["DYN_SYSTEM_PORT"] = str(system_port)
@@ -124,18 +133,35 @@ def seconds_until_unready(health_url: str, since: float, timeout_s: float) -> fl
     """Poll a worker's /health until it stops reporting ready.
 
     Returns the seconds elapsed since the monotonic time ``since``. A refused
-    connection counts as not ready: the worker may already have exited.
+    or dropped connection counts as not ready: the worker may already have
+    exited. A request that times out does not count; polling continues.
     """
     deadline = since + timeout_s
     while time.monotonic() < deadline:
         try:
             response = requests.get(health_url, timeout=1)
-        except requests.exceptions.RequestException:
+        except requests.exceptions.Timeout:
+            continue
+        except requests.exceptions.ConnectionError:
             return time.monotonic() - since
         if not check_health_ready(response):
             return time.monotonic() - since
         time.sleep(0.1)
     pytest.fail(f"{health_url} still reported ready after {timeout_s} s")
+
+
+def watch_exit(proc: subprocess.Popen) -> Future[float]:
+    """Return a future that a background thread resolves to the monotonic
+    time ``proc`` exits, so a slow request cannot hide a late exit."""
+    exited: Future[float] = Future()
+
+    def poll() -> None:
+        while proc.poll() is None:
+            time.sleep(0.05)
+        exited.set_result(time.monotonic())
+
+    threading.Thread(target=poll, daemon=True).start()
+    return exited
 
 
 @pytest.mark.gpu_1
@@ -269,6 +295,7 @@ def test_vllm_health_check_passive(
                     killed_at = time.monotonic()
                     break
             assert killed_at is not None, "worker has no VLLM::EngineCore child"
+            worker_exit = watch_exit(worker.proc)
 
             # Step 5: /health stops reporting ready within two health-check intervals.
             unready_after = seconds_until_unready(
@@ -296,14 +323,18 @@ def test_vllm_health_check_passive(
                 f"{response.text[:200]}"
             )
 
-            # Step 7: The worker exits on its own.
-            while (
-                worker.is_running()
-                and time.monotonic() - killed_at < WORKER_EXIT_DEADLINE_S
-            ):
-                time.sleep(0.1)
-            if worker.is_running():
+            # Step 7: The worker exits on its own, timed from the kill.
+            remaining = killed_at + WORKER_EXIT_DEADLINE_S - time.monotonic()
+            try:
+                exited_at = worker_exit.result(timeout=max(remaining, 0))
+            except FutureTimeoutError:
                 pytest.fail(
                     f"Worker still running {WORKER_EXIT_DEADLINE_S} s after its "
                     "vLLM engine core was killed."
                 )
+            exit_after = exited_at - killed_at
+            logger.info("Worker exited %.2f s after the kill", exit_after)
+            assert exit_after <= WORKER_EXIT_DEADLINE_S, (
+                f"Worker exited {exit_after:.2f} s after its vLLM engine core was "
+                f"killed; the limit is {WORKER_EXIT_DEADLINE_S} s"
+            )
