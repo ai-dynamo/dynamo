@@ -361,11 +361,8 @@ class AudioGenerationHandler:
         if req.ref_audio is not None:
             wav_list, sr = await self._resolve_ref_audio(req.ref_audio)
             tts_params["ref_audio"] = [[wav_list, sr]]
-            # Base in-context cloning sizes its prompt from the reference's
-            # codec frame count, as vLLM-Omni's Qwen3TTSAdapter does. Set
-            # before the passthrough merge so a client value cannot replace it.
-            # An empty clip gets no length, so the estimator refuses it, as
-            # the adapter does.
+            # Set before the passthrough merge so a client value cannot replace it.
+            # An empty clip gets no length, so the estimator refuses it.
             codec_frame_rate = self._codec_frame_rate()
             if codec_frame_rate is not None and wav_list:
                 tts_params["ref_code_length"] = [
