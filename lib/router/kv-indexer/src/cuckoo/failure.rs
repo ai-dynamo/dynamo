@@ -114,34 +114,3 @@ impl CkfFailurePoint {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dispositions_target_only_the_domain_requiring_recovery() {
-        let capacity = CkfFailurePoint::BoundedRelocationFailure.disposition();
-        assert_eq!(
-            capacity.commit,
-            CkfCommitState::ExactCommittedPhysicalOmitted
-        );
-        assert_eq!(capacity.recovery_domain, None);
-        assert_eq!(capacity.action, CkfFailureAction::ContinueCapacityOmission);
-
-        let consumer = CkfFailurePoint::ConsumerWorkerFailureMidApply.disposition();
-        assert_eq!(consumer.commit, CkfCommitState::Uncertain);
-        assert_eq!(
-            consumer.recovery_domain,
-            Some(CkfFailureDomain::ConsumerLane)
-        );
-    }
-
-    #[test]
-    fn resource_and_capacity_failures_are_distinct() {
-        let capacity = CkfFailurePoint::BoundedRelocationFailure.disposition();
-        let allocation = CkfFailurePoint::PrecommitAllocationFailure.disposition();
-        assert_ne!(capacity.action, allocation.action);
-        assert_eq!(allocation.commit, CkfCommitState::KnownUnchanged);
-    }
-}

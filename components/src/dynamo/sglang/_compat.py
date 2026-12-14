@@ -29,13 +29,24 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from types import ModuleType
 from typing import Any
 
+from sglang.srt.disaggregation.kv_events import BlockStored
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
 from dynamo.llm.exceptions import InvalidArgument
+
+try:
+    from sglang.srt.parser.template_detection import detect_reasoning_pattern
+except ModuleNotFoundError as exc:
+    if exc.name != "sglang.srt.parser.template_detection":
+        raise
+    # XPU SGLang 0.5.11 predates template detection. Remove after its pin is upgraded.
+    detect_reasoning_pattern = None
 
 try:
     from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
@@ -104,6 +115,20 @@ def supports_disagg_prefill_cancel_anytime(engine: Any) -> bool:
         return False
     fields = getattr(APIServerReqTimeStats, "__dataclass_fields__", {})
     return "api_server_dispatch_finish_time" in fields
+
+
+def sglang_request_token_limit(tokenizer_manager: Any) -> int:
+    """Return the token limit SGLang checks one request's prompt plus output against.
+
+    SGLang #53454 replaced ``TokenizerManager.context_len`` with ``max_req_len``, the
+    scheduler's request length limit (the context length capped by the KV-cache
+    capacity), which the engine sets once the scheduler is up. Remove the legacy
+    branch when the minimum supported SGLang release contains that change.
+    """
+    max_req_len = getattr(tokenizer_manager, "max_req_len", None)
+    if max_req_len is not None:
+        return max_req_len
+    return tokenizer_manager.context_len
 
 
 def get_sglang_model_config(server_args: Any) -> Any:
@@ -181,8 +206,8 @@ _SGLANG_DSA_SHARDED_DCP_MODULE = "sglang.srt.layers.attention.dsa.dsa_dcp_sharde
 
 @lru_cache(maxsize=2)
 def _sglang_has_dsa_dcp_module(module_name: str) -> bool:
-    # The SGLang 0.5.19 XPU pin predates DSA DCP. Remove this probe when
-    # every supported build includes the DSA DCP implementation.
+    # SGLang 0.5.23 lacks the sharded DSA DCP module. Remove this probe when
+    # min supported version is 1.0.0+.
     try:
         return importlib.util.find_spec(module_name) is not None
     except (ImportError, ValueError):
@@ -197,13 +222,13 @@ def sglang_dsa_supports_decode_context_parallel(server_args: Any) -> bool | None
     prefill = getattr(resolved, "dsa_prefill_backend", None)
     decode = getattr(resolved, "dsa_decode_backend", None)
     if any(
-        kernel is not None and kernel not in {"trtllm", "flashmla_kv"}
+        kernel is not None and kernel not in {"trtllm", "flashmla_kv", "prims_ts"}
         for kernel in (prefill, decode)
     ):
         return False
     if prefill is not None and decode is not None and prefill != decode:
         return False
-    # K3.1's sharded DCP path adds FlashMLA and Rubin TRT-LLM support.
+    # K3.1's sharded DCP path adds FlashMLA, Prims-TS and Rubin TRT-LLM support.
     model_config = get_sglang_model_config(server_args)
     hf_config = getattr(model_config, "hf_config", None)
     kimi_k31 = "KimiK31ForConditionalGeneration" in (
@@ -211,10 +236,17 @@ def sglang_dsa_supports_decode_context_parallel(server_args: Any) -> bool | None
     )
     sharded = kimi_k31 and _sglang_has_dsa_dcp_module(_SGLANG_DSA_SHARDED_DCP_MODULE)
     if not sharded:
-        if "flashmla_kv" in (prefill, decode):
+        if {"flashmla_kv", "prims_ts"} & {prefill, decode}:
             return False
         if sglang_get_platform().device_sm not in (100, 103):
             return False
+    elif "prims_ts" in (prefill, decode) and sglang_get_platform().device_sm not in (
+        100,
+        103,
+        107,
+    ):
+        # SGLang checks the Prims-TS GPU only at backend init.
+        return False
     # K3.1's native validator owns its model-specific platform constraints.
     if prefill is None or decode is None:
         return None
@@ -336,6 +368,38 @@ async def mm_encode(
     )
 
 
+def import_qwen_vl_media_module() -> ModuleType | None:
+    """Load the Qwen video constants without importing GPU code until needed."""
+    try:
+        return importlib.import_module("sglang.srt.multimodal.qwen_vl_media_processing")
+    except ImportError:
+        pass
+    try:
+        # Fallback for SGLang 0.5.23, before sglang#46413 moved the Qwen VL
+        # media constants. Remove when min supported version is 1.0.0+.
+        return importlib.import_module("sglang.srt.multimodal.processors.qwen_vl")
+    except ImportError:
+        return None
+
+
+def get_tokenizer_worker_class(server_args: Any) -> type[Any]:
+    """Return the tokenizer class a gateway child registers with the router.
+
+    Deferred: the tokenizer manager imports SGLang's runtime stack.
+    """
+    try:
+        from sglang.srt.managers.tokenizer_manager import (
+            get_tokenizer_worker_class as _get_class,
+        )
+    except ImportError:
+        # Fallback for SGLang 0.5.23, before sglang#48119 folded TokenizerWorker
+        # into TokenizerManager. Remove when min supported version is 1.0.0+.
+        from sglang.srt.managers.multi_tokenizer_mixin import (
+            get_tokenizer_worker_class as _get_class,
+        )
+    return _get_class(server_args)
+
+
 @lru_cache(maxsize=1)
 def _warn_require_reasoning_unsupported() -> None:
     logger.warning(
@@ -439,13 +503,19 @@ def sglang_has_wide_mm_pad_values() -> bool:
 
     Both caller hashes and engine-owned identities produce wide values.
     """
-    # Compatibility with SGLang <= 0.5.22. Remove the probe once the minimum
-    # supported CUDA and XPU SGLang versions are both 0.5.23+.
+    # Every supported pin (CUDA 1.0.0/0.5.23, XPU 0.5.23) has wide pads. The
+    # probe stays while callers keep the scalar-pad hash-forwarding path;
+    # remove both together.
     try:
-        # Deferred: schedule_batch imports torch and other SGLang runtime modules.
-        from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        # Deferred: these modules import torch and other SGLang runtime modules.
+        from sglang.srt.managers.req_types import MultimodalDataItem
     except ImportError:
-        return False
+        # Fallback for SGLang <= 0.5.23. Remove when all supported pins
+        # include the req_types move from sglang#48087.
+        try:
+            from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        except ImportError:
+            return False
     return "pad_values" in MultimodalDataItem.__struct_fields__
 
 
@@ -457,6 +527,95 @@ def sglang_uses_engine_owned_mm_identity(mm_processor: Any = None) -> bool:
     return mm_processor is None or bool(
         getattr(mm_processor, "uses_wide_image_identity", False)
     )
+
+
+def supports_mm_routing_labels(engine: Any) -> bool:
+    """Whether async_generate accepts per-item routing labels.
+
+    Labels are routing metadata only: SGLang reports them as spans on its KV
+    events and never uses them for cache identity.
+    """
+    if getattr(engine, "async_generate", None) is None:
+        return False
+    return "mm_routing_labels" in filter_supported_async_generate_kwargs(
+        engine, {"mm_routing_labels": None}
+    )
+
+
+def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
+    """Whether the normalizer can translate this worker's routing-label spans.
+
+    SGLang must echo labels and the caller's ``request_cache_salt``; every
+    block of the source then gets a Dynamo canonical ID.
+    """
+    return _supports_mm_request_cache_scope(
+        engine, server_args, routing_labels=supports_mm_routing_labels(engine)
+    )
+
+
+def _supports_mm_request_cache_scope(
+    engine: Any, server_args: Any, *, routing_labels: bool
+) -> bool:
+    kv_events_config = getattr(server_args, "kv_events_config", None)
+    if not kv_events_config or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+        return False
+    config = json.loads(kv_events_config)
+    # SGLang 0.5.23 lacks the request namespace metadata from sglang#52712.
+    # Remove the field probe once every supported engine includes that change.
+    if not (
+        config.get("format") == "dynamo"
+        and "request_cache_salt" in BlockStored.__struct_fields__
+        and routing_labels
+    ):
+        return False
+    manager = getattr(engine, "tokenizer_manager", None)
+    if manager is not None:
+        return getattr(manager, "mm_processor", None) is not None
+    # Non-leader nodes publish their local attention-DP ranks under the leader's
+    # worker ID. They have no tokenizer manager, so use the same conditions
+    # SGLang's TokenizerManager uses to initialize the shared model's processor.
+    return (
+        getattr(server_args, "node_rank", 0) > 0
+        and not getattr(server_args, "language_model_only", False)
+        and get_sglang_model_config(server_args).is_multimodal
+    )
+
+
+@dataclass(frozen=True)
+class MmRoutingMode:
+    """How Dynamo routes an engine's media, resolved once per engine.
+
+    The fields stay independent on the wire: a wide-pad build without request
+    scope excludes media blocks but keeps native IDs for text.
+    """
+
+    # Events carry SGLang's wide pad values; unlabeled media blocks are excluded.
+    engine_owned_mm_identity: bool
+    # ``async_generate`` accepts ``mm_routing_labels``.
+    routing_labels: bool
+    # Labeled spans are translated and every block gets a canonical ID.
+    request_cache_scope: bool
+
+
+_MM_ROUTING_MODE_ATTR = "_dynamo_mm_routing_mode"
+
+
+def sglang_mm_routing_mode(engine: Any, server_args: Any) -> MmRoutingMode:
+    """The engine's ``MmRoutingMode``, resolved on first use and kept on the engine
+    so registration, KV publishing and request handling agree."""
+    mode = getattr(engine, _MM_ROUTING_MODE_ATTR, None)
+    if isinstance(mode, MmRoutingMode):
+        return mode
+    routing_labels = supports_mm_routing_labels(engine)
+    mode = MmRoutingMode(
+        engine_owned_mm_identity=sglang_has_wide_mm_pad_values(),
+        routing_labels=routing_labels,
+        request_cache_scope=_supports_mm_request_cache_scope(
+            engine, server_args, routing_labels=routing_labels
+        ),
+    )
+    setattr(engine, _MM_ROUTING_MODE_ATTR, mode)
+    return mode
 
 
 def supports_external_mm_hashes(engine: Any) -> bool:
@@ -486,10 +645,11 @@ def supports_external_mm_hashes(engine: Any) -> bool:
 
     # Deferred: these modules import torch and other SGLang runtime modules.
     # SGLang moved this class to req_types and dropped the schedule_batch
-    # re-export (sglang#48087); keep the old location for older releases.
+    # re-export (sglang#48087).
     try:
         from sglang.srt.managers.req_types import MultimodalProcessorOutput
     except ImportError:
+        # Fallback for SGLang 0.5.23. Remove when min supported version is 1.0.0+.
         from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 
     async def tokenize_with_consistent_mm_padding(obj):
@@ -558,6 +718,35 @@ def kv_events_config_with_dynamo_format(kv_events_config: str | None) -> str | N
     return json.dumps(config)
 
 
+@lru_cache(maxsize=32)
+def _dp_rank_keyword(async_generate: Any) -> str:
+    try:
+        param = inspect.signature(async_generate).parameters.get("routed_dp_rank")
+    except (TypeError, ValueError):
+        param = None
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return "routed_dp_rank"
+    # Compatibility with engines predating SGLang #19268 and opaque wrappers.
+    # Remove this adapter when all supported engines accept routed_dp_rank.
+    return "data_parallel_rank"
+
+
+def routed_dp_rank_kwargs(engine: Any, dp_rank: int | None) -> dict[str, int]:
+    """Pass a selected DP rank using the engine's keyword spelling."""
+    if dp_rank is None:
+        return {}
+    method = engine.async_generate
+    signature_source = getattr(method, "__func__", method)
+    try:
+        keyword = _dp_rank_keyword(signature_source)
+    except TypeError:  # Unhashable callable: inspect it without caching.
+        keyword = _dp_rank_keyword.__wrapped__(signature_source)
+    return {keyword: dp_rank}
+
+
 def prefill_dp_rank_kwargs(engine: Any, prefill_dp_rank: Any) -> dict[str, Any]:
     """Hand SGLang's decode the prefill DP rank the router already chose.
 
@@ -607,6 +796,25 @@ def supports_require_reasoning(engine: Any) -> bool:
     )
 
 
+@lru_cache(maxsize=16)
+def template_always_reasons(template: str) -> bool:
+    if detect_reasoning_pattern is None:
+        return False
+    _, config = detect_reasoning_pattern(template)
+    return config is not None and config.special_case == "always"
+
+
+def supports_full_assistant_ebnf() -> bool:
+    """Return whether SGLang applies EBNF to the complete assistant turn."""
+    try:
+        sampling_params = importlib.import_module(
+            "sglang.srt.sampling.sampling_params"
+        ).SamplingParams
+        return "ebnf_full_assistant" in inspect.signature(sampling_params).parameters
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
+
+
 _TEXT_ENCODER_COMPONENT = re.compile(r"text_encoder(?:_(\d+))?")
 
 
@@ -619,18 +827,13 @@ def diffusers_text_encoder_precision_kwargs(kwargs: dict[str, Any]) -> dict[str,
     longer reproduces the error in the unpatched auto-tuner.
     Dynamo's diffusion callers do not pass component precision overrides.
     """
-    try:
-        # Keep multimodal imports out of LLM workers, which also use this module.
-        from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-        from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
-            DiffusersGenericPipelineConfig,
-        )
-        from sglang.multimodal_gen.runtime.loader.utils import (
-            checkpoint_component_sizes,
-        )
-    except ImportError:
-        # SGLang 0.5.22 has no sizing helper. Remove when minimum is 0.5.23+.
-        return kwargs
+    # Keep multimodal imports out of LLM workers, which also use this module.
+    from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+    from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
+        DiffusersGenericPipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.loader.utils import checkpoint_component_sizes
+
     # Config resolution can fetch model_index.json for already cached weights.
     pipeline_config = PipelineConfig.from_kwargs(dict(kwargs))
     if not isinstance(pipeline_config, DiffusersGenericPipelineConfig):
@@ -668,6 +871,8 @@ __all__ = [
     "get_encoder_preprocessor_modules",
     "get_mm_encoder_class",
     "get_sglang_model_config",
+    "get_tokenizer_worker_class",
+    "import_qwen_vl_media_module",
     "mm_encode",
     "override_server_args",
     "publish_server_args",
@@ -676,7 +881,50 @@ __all__ = [
     "sglang_default_mla_attention_backend",
     "sglang_uses_mla_backend",
     "supports_require_reasoning",
+    "supports_full_assistant_ebnf",
+    "template_always_reasons",
     "supports_external_mm_hashes",
+    "MmRoutingMode",
+    "sglang_mm_routing_mode",
+    "supports_mm_routing_labels",
+    "supports_mm_request_cache_scope",
     "sglang_uses_engine_owned_mm_identity",
     "sglang_has_wide_mm_pad_values",
 ]
+
+
+def keep_dynamo_root_logging() -> None:
+    """Keep Dynamo's root logging when SGLang 1.0.0 configures the engine.
+
+    SGLang 1.0.0 runs without SGLANG_LOGGING_CONFIG_PATH (see
+    ``dynamo.runtime.logging.sglang_logging_config_is_broken``), so the
+    engine's main-process ``configure_logger`` falls back to
+    ``logging.basicConfig(force=True)``, which replaces the worker's Dynamo
+    root handler and level. Restore them after that call. Engine subprocesses
+    import their own ``configure_logger`` and keep SGLang's default format.
+    Remove together with that check once Dynamo pins an SGLang release that
+    includes sgl-project/sglang#50803.
+    """
+    from dynamo.runtime.logging import get_bool_env_var, sglang_logging_config_is_broken
+
+    # DYN_SKIP_SGLANG_LOG_FORMATTING leaves logging to SGLang's --log-level.
+    if (
+        get_bool_env_var("DYN_SKIP_SGLANG_LOG_FORMATTING")
+        or not sglang_logging_config_is_broken()
+    ):
+        return
+    from sglang.srt.entrypoints import engine
+
+    sglang_configure_logger = engine.configure_logger
+
+    def configure_logger(server_args, prefix: str = "") -> None:
+        root = logging.getLogger()
+        handlers, level = list(root.handlers), root.level
+        sglang_configure_logger(server_args, prefix)
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in handlers:
+            root.addHandler(handler)
+        root.setLevel(level)
+
+    engine.configure_logger = configure_logger

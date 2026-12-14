@@ -43,10 +43,10 @@ fn test_config(use_kv_events: bool) -> KvRouterConfig {
 }
 
 fn reference_factory() -> dynamo_scheduler::WorkerSelectionPolicyFactory {
-    Arc::new(|config, role, _| {
+    Arc::new(|context| {
         dynamo_worker_selection::WorkerSelectionPolicy::reference(
-            config.clone(),
-            role.default_selector_label(),
+            context.selection_config().clone(),
+            context.worker_type().default_selector_label(),
         )
     })
 }
@@ -101,16 +101,19 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         total_kv_blocks: None,
         cache_owner_capacity_blocks: None,
         stable_routing_id: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         taints: HashSet::new(),
         topology_domains: HashMap::new(),
         kv_transfer_domain: None,
         kv_transfer_enforcement: None,
         kv_transfer_preferred_weight: None,
         router_hint_worker_type: None,
+        router_hint_native_ids_worker_type: None,
         router_hint_source_control_endpoints: HashMap::new(),
         kv_event_source_mode: None,
         engine_owned_mm_identity: None,
+        mm_request_cache_scope: None,
+        idempotent_stores: None,
     }
 }
 
@@ -178,7 +181,7 @@ fn prompt() -> PromptRequest {
         isl_tokens: None,
         lora_name: None,
         cache_namespace: None,
-        is_eagle: None,
+        lookahead_tokens: None,
     }
 }
 
@@ -341,6 +344,7 @@ async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
     let (core, ingress) = local_core_with_ingress(test_config(true), 1, CancellationToken::new());
     core.upsert_worker(WorkerRequest {
         engine_owned_mm_identity: Some(true),
+        mm_request_cache_scope: Some(true),
         ..worker_with_kv_events(1)
     })
     .await
@@ -351,6 +355,81 @@ async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
         listed[0]["listeners"]["0"]["engine_owned_mm_identity"],
         true
     );
+    assert_eq!(listed[0]["listeners"]["0"]["mm_request_cache_scope"], true);
+    core.patch_worker(
+        1,
+        serde_json::from_value(serde_json::json!({
+            "mm_request_cache_scope": false
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let listed = serde_json::to_value(ingress.listeners().expect("attached").list()).unwrap();
+    assert_eq!(
+        listed[0]["listeners"]["0"]["engine_owned_mm_identity"],
+        true
+    );
+    assert_eq!(listed[0]["listeners"]["0"]["mm_request_cache_scope"], false);
+    core.shutdown();
+}
+
+#[tokio::test]
+async fn upsert_and_patch_carry_idempotent_stores_to_the_listener() {
+    let (core, ingress) = local_core_with_ingress(test_config(true), 1, CancellationToken::new());
+    let listener = || {
+        let listed = serde_json::to_value(ingress.listeners().expect("attached").list()).unwrap();
+        listed[0]["listeners"]["0"].clone()
+    };
+    core.upsert_worker(WorkerRequest {
+        idempotent_stores: Some(true),
+        ..worker_with_kv_events(1)
+    })
+    .await
+    .expect("worker upsert");
+    assert_eq!(listener()["idempotent_stores"], true);
+    assert_eq!(listener()["engine_owned_mm_identity"], false);
+
+    let patch = serde_json::from_value(serde_json::json!({"idempotent_stores": false}))
+        .expect("worker patch");
+    core.patch_worker(1, patch).await.expect("patch worker");
+    assert_eq!(listener()["idempotent_stores"], false);
+    core.shutdown();
+}
+
+#[tokio::test]
+async fn equivalent_idempotent_stores_defaults_preserve_cached_overlap() {
+    let (core, ingress) = local_core_with_ingress(test_config(true), 1, CancellationToken::new());
+    core.upsert_worker(worker_with_kv_events(1)).await.unwrap();
+    let indexer = ingress
+        .listeners()
+        .expect("attached")
+        .get_indexer(&default_key())
+        .unwrap()
+        .indexer
+        .clone();
+    indexer
+        .apply_event_routed(store_event(1, 0, 1, &[], &[11], StorageTier::Device))
+        .await
+        .unwrap();
+    indexer.dump_events().await.expect("flush indexer");
+    for (setting, expected_overlap) in [(Some(false), 4), (None, 4), (Some(true), 0)] {
+        core.upsert_worker(WorkerRequest {
+            idempotent_stores: setting,
+            ..worker_with_kv_events(1)
+        })
+        .await
+        .unwrap();
+        let mut request = select_request();
+        request.prompt.token_ids = None;
+        request.prompt.block_hashes = Some(vec![11]);
+        request.prompt.sequence_hashes = Some(vec![101]);
+        request.prompt.isl_tokens = Some(4);
+        assert_eq!(
+            core.select(request).await.unwrap().overlap.gpu,
+            expected_overlap
+        );
+    }
     core.shutdown();
 }
 
@@ -373,6 +452,7 @@ async fn equivalent_mm_identity_defaults_preserve_cached_overlap() {
     for (capability, expected_overlap) in [(Some(false), 4), (None, 4), (Some(true), 0)] {
         core.upsert_worker(WorkerRequest {
             engine_owned_mm_identity: capability,
+            mm_request_cache_scope: capability,
             ..worker_with_kv_events(1)
         })
         .await

@@ -4,7 +4,7 @@
 //! Publication of neutral generalized-engine effects through Dynamo sinks.
 
 use super::*;
-use aisim_core::engine::PassStartEffects;
+use aisim_core::engine::{KvEventTier, PassStartEffects};
 use dynamo_kv_events::residency::StorageTier;
 
 #[derive(Clone)]
@@ -128,6 +128,7 @@ async fn dispatch_pass_completion(
     let dispatch_result = async {
         let mut publications = Vec::with_capacity(completed.effects.by_rank.len());
         let mut delivery_failures = Vec::new();
+        let iteration_id = (ranks.len() > 1).then_some(completed.pass_id.get());
         for rank in completed.effects.by_rank {
             let dispatch = rank_dispatch(ranks, rank.dp_rank)?;
             let effects = rank.effects;
@@ -139,6 +140,7 @@ async fn dispatch_pass_completion(
                     .context("deferred command effect rank is out of range")?
                     .kv,
                 effects.forward_pass_metrics,
+                iteration_id,
             );
             let outputs = effects
                 .outputs
@@ -290,10 +292,11 @@ pub(super) fn publish_pass_router_effects(
     completion_kv: Vec<KvEvent>,
     deferred_command_kv: &mut Vec<KvEvent>,
     fpm: ForwardPassMetrics,
+    iteration_id: Option<u64>,
 ) {
     dispatch.publish_kv(completion_kv);
     dispatch.publish_kv(std::mem::take(deferred_command_kv));
-    dispatch.publish_fpm(fpm);
+    dispatch.publish_fpm(fpm, iteration_id);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -476,6 +479,13 @@ impl RankDispatch {
                 );
                 continue;
             }
+            // The live mocker has no KV state agent, so it publishes worker-owned
+            // residency only. KVCR-owned memory is dropped: as G2 residency it would
+            // make the worker a fetch source for blocks its G2 does not hold. KVCR
+            // disk is kept as the worker's disk residency, which is never a source.
+            if event.tier == KvEventTier::HostPinned && cache_owned(&event) {
+                continue;
+            }
             let storage_tier = dynamo_storage_tier(event.tier);
             let (event, block_token_ids, session_id) = dynamo_kv_event(event);
             raw_events.push(RawKvEvent {
@@ -495,7 +505,7 @@ impl RankDispatch {
             })
             .collect();
         // The vLLM wire format needs each block's token IDs, which AISimulate
-        // does not carry for G2 residency; those events use only the event sink.
+        // does not carry for G2 or G3 residency; those events use only the event sink.
         raw_events.retain(|event| {
             event.storage_tier == StorageTier::Device || event.block_token_ids.is_some()
         });
@@ -510,9 +520,13 @@ impl RankDispatch {
         }
     }
 
-    fn publish_fpm(&self, metrics: ForwardPassMetrics) {
+    fn publish_fpm(&self, metrics: ForwardPassMetrics, iteration_id: Option<u64>) {
         let snapshot = dynamo_forward_pass_snapshot(self.external_dp_rank, metrics);
-        if let Err(error) = self.fpm_publisher.publish(snapshot) {
+        let iteration_id = iteration_id.filter(|_| snapshot.wall_time_secs > 0.0);
+        if let Err(error) = self
+            .fpm_publisher
+            .publish_with_iteration_id(snapshot, iteration_id)
+        {
             tracing::warn!(dp_rank = self.external_dp_rank, error = ?error, "failed to publish grouped forward-pass metrics");
         }
     }

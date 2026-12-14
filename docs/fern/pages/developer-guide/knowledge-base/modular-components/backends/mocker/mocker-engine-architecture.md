@@ -61,14 +61,7 @@ Releasing the last request reference makes a cached slot inactive. Eviction remo
 returns the physical slot to the free pool, and emits a router-visible removal event. SGLang uses its
 own token-pool and radix-cache model instead of this block pool.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Active : allocate or reuse
-    Active --> Inactive : last reference released
-    Inactive --> Active : cached-prefix reuse
-    Inactive --> Freed : least-recently-used eviction
-    Freed --> [*]
-```
+![A new request allocates a free slot or reuses a cached one, and the block becomes active. When the last request reference is released, the block becomes inactive but stays cached. A later request with the same prefix makes it active again. Least-recently-used eviction frees an inactive block, returns the slot to the free pool, and emits a Removed KV event.](../../../../../../assets/img/mocker-block-states.svg)
 
 Fresh completed blocks emit `Stored` KV events. Reusing a visible cached block does not emit a second
 store event because the router already tracks it.
@@ -91,8 +84,8 @@ The unified AISimulate configuration exposes three timing modes under
 - **`polynomial`** uses hardcoded polynomial formulas. Prefill time scales quadratically with token
   count, while decode time depends on the total active KV cache size.
 
-The live Mocker CLI flags, including `--ais-perf-model`, are separate from the inputs to
-`aisimulate predict` and `aisimulate recommend`.
+The live Mocker CLI flags, including `--ais-perf-model VALUE` (a perf model config as a file path
+or inline JSON), are separate from the inputs to `aisimulate predict` and `aisimulate recommend`.
 
 ## Bootstrap Rendezvous (Disaggregated Serving)
 

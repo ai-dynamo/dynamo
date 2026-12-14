@@ -111,13 +111,6 @@ impl<'a> WorkerCandidate<'a> {
         }
     }
 
-    /// Previous name of [`Self::kv_copy`].
-    // TODO(v1.9): Remove this alias.
-    #[deprecated(since = "1.7.0", note = "use `WorkerCandidate::kv_copy`")]
-    pub fn kv_transfer(self) -> Option<WorkerCopyInput> {
-        self.kv_copy()
-    }
-
     /// Preferred-taint cost multiplier, only when this component declared PREFERRED_TAINT.
     /// None means no preference was supplied, access was not requested, or the host pinned the worker.
     #[inline]
@@ -313,6 +306,13 @@ impl WorkerInputRows {
     }
 }
 
+// A classification future borrows the rows across the await on the classifier lock, so the
+// rows must stay `Send + Sync` for that future to be spawned.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<WorkerInputRows>();
+};
+
 impl std::fmt::Debug for WorkerInputRows {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -387,11 +387,11 @@ impl<'a> WorkerCacheInputs<'a> {
 #[derive(Clone, Copy, Default)]
 pub struct WorkerLoadInput {
     /// Whether the host observed a projection for this rank; false flags a default row.
-    pub available: bool,
-    pub active_prefill_tokens: usize,
-    pub active_decode_blocks: usize,
-    pub decode_cost_blocks: f64,
-    pub active_requests: usize,
+    pub(crate) available: bool,
+    pub(crate) active_prefill_tokens: usize,
+    pub(crate) active_decode_blocks: usize,
+    pub(crate) decode_cost_blocks: f64,
+    pub(crate) active_requests: usize,
 }
 
 // Every policy copies these rows per candidate per selection. `active_decode_blocks` took the
@@ -404,18 +404,27 @@ const _: () = assert!(size_of::<WorkerLoadInput>() == 40);
 pub use dynamo_router_protocol::columns::{WorkerInfo, WorkerInputs};
 pub use dynamo_router_protocol::worker::WorkerCapacity;
 
+/// The kind of device a worker runs on, as its registration reports it. Read through
+/// [`WorkerInputView::device`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkerDevice {
+    /// The worker runs on the host CPU.
+    Cpu,
+    /// The worker runs on an accelerator, such as a GPU.
+    Accelerator,
+}
+
+/// A host's per-worker device lookup for the hosted path.
+pub(crate) type WorkerDeviceLookup<'a> = &'a dyn Fn(WorkerId) -> Option<WorkerDevice>;
+
 /// A worker's KV copy offer, read through [`WorkerCandidate::kv_copy`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkerCopyInput {
     /// Blocks of the prompt a copy source holds beyond this rank's local prefix, when one
     /// was chosen for the rank.
-    pub source_prefix_blocks: Option<u32>,
+    pub(crate) source_prefix_blocks: Option<u32>,
 }
-
-/// Previous name of [`WorkerCopyInput`].
-// TODO(v1.9): Remove this alias.
-#[deprecated(since = "1.7.0", note = "use `WorkerCopyInput`")]
-pub type WorkerTransferInput = WorkerCopyInput;
 
 /// Borrowed, index-aligned view of one custom picker's requested worker inputs.
 ///
@@ -430,6 +439,7 @@ pub struct WorkerInputView<'a> {
     load: Option<&'a [WorkerLoadInput]>,
     // Set only on the KV path, for a picker that declared RESIDENT_BLOCKS.
     resident_blocks: Option<&'a dyn ResidentBlockSource>,
+    decode_progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
 }
 
 /// Where a picker's rows come from.
@@ -450,6 +460,8 @@ enum PickerRows<'a> {
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
         // Keyed by worker ID; set only for a picker that declared ACTIVE_REQUESTS.
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
+        // Keyed by worker ID; set when the host knows its workers' devices.
+        devices: Option<WorkerDeviceLookup<'a>>,
     },
 }
 
@@ -520,7 +532,8 @@ impl ScoredWorkerCandidate {
 impl<'a> WorkerCacheInput<'a> {
     /// Unweighted shared-cache ranges in KV block positions, or None if no result was supplied.
     /// The host owns this snapshot. It does not change during the callback, and may lag engine state.
-    /// Use `hits_beyond(prefix)` to exclude hits already covered by the policy's chosen prefix.
+    /// Use `loadable_beyond(prefix)` for the blocks the engine can load after a worker's local
+    /// prefix; `hits_beyond(prefix)` also counts hits after a gap, which the engine cannot load.
     #[inline]
     pub fn shared_hits(self) -> Option<&'a SharedCacheHits> {
         self.snapshot.shared_hits
@@ -652,6 +665,7 @@ impl<'a> WorkerInputView<'a> {
             cache,
             load,
             resident_blocks,
+            decode_progress: None,
         }
     }
 
@@ -661,17 +675,39 @@ impl<'a> WorkerInputView<'a> {
         worker_ids: &'a [WorkerId],
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
+        devices: Option<WorkerDeviceLookup<'a>>,
     ) -> Self {
         Self {
             rows: PickerRows::Hosted {
                 worker_ids,
                 rows,
                 active_requests,
+                devices,
             },
             cache: None,
             load: None,
             resident_blocks: None,
+            decode_progress: None,
         }
+    }
+
+    pub(crate) fn with_decode_progress(
+        mut self,
+        progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
+    ) -> Self {
+        self.decode_progress = progress;
+        self
+    }
+
+    pub(crate) fn decode_progress_for_row(
+        self,
+        row: usize,
+    ) -> Option<dynamo_slot_tracker::host::DecodeProgress> {
+        let lookup = self.decode_progress?;
+        let PickerRows::Materialized { candidates, .. } = self.rows else {
+            return None;
+        };
+        lookup(candidates.get(row)?.worker)
     }
 
     /// Number of rows, equal to the length of [`Self::candidates`].
@@ -766,6 +802,24 @@ impl<'a> WorkerInputView<'a> {
                 worker_ids
                     .get(row)
                     .map(|&worker_id| active_requests(worker_id))
+            }
+        }
+    }
+
+    /// Return the device the worker at `row` runs on, as its registration reports it. Always
+    /// available, with no input group to declare; the host looks it up on each call. None when
+    /// `row` is out of range, the worker reports no device, or the host supplies no devices,
+    /// as the KV path never does.
+    pub fn device(self, row: usize) -> Option<WorkerDevice> {
+        match self.rows {
+            PickerRows::Materialized { .. } => None,
+            PickerRows::Hosted {
+                worker_ids,
+                devices,
+                ..
+            } => {
+                let devices = devices?;
+                devices(*worker_ids.get(row)?)
             }
         }
     }
