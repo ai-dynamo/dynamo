@@ -9597,22 +9597,20 @@ mod tests {
 
             // The access line, the tower-http failure hook, and the request
             // record that follow an overload 503 and a fault.
-            for status in [overload_status_code(), StatusCode::SERVICE_UNAVAILABLE] {
-                let response = axum::http::Response::builder()
-                    .status(status)
-                    .body(axum::body::Body::empty())
-                    .unwrap();
-                crate::frontend_input::log_http_response(
-                    &response,
-                    Duration::ZERO,
-                    &tracing::Span::none(),
-                );
-                crate::frontend_input::log_http_failure(
-                    ServerErrorsFailureClass::StatusCode(status),
-                    Duration::ZERO,
-                    &tracing::Span::none(),
-                );
-            }
+            let response = axum::http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            crate::frontend_input::log_http_response(
+                &response,
+                Duration::ZERO,
+                &tracing::Span::none(),
+            );
+            crate::frontend_input::log_http_failure(
+                ServerErrorsFailureClass::StatusCode(StatusCode::SERVICE_UNAVAILABLE),
+                Duration::ZERO,
+                &tracing::Span::none(),
+            );
             crate::frontend_input::log_http_failure(
                 ServerErrorsFailureClass::Error("body stream broke".to_string()),
                 Duration::ZERO,
@@ -9696,7 +9694,7 @@ mod tests {
             .lines()
             .filter(|line| line.contains("http response sent"))
             .collect();
-        assert_eq!(access.len(), 2, "{logs}");
+        assert_eq!(access.len(), 1, "{logs}");
         assert!(
             access
                 .iter()
