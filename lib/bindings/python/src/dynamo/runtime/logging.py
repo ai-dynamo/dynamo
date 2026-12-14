@@ -35,7 +35,6 @@ _CONSOLE_QUEUE_LINES_ENV = "DYN_LOGGING_CONSOLE_QUEUE_LINES"
 _DEFAULT_CONSOLE_QUEUE_LINES = 65536
 _DROP_REPORT_INTERVAL_S = 10.0
 _EXIT_FLUSH_TIMEOUT_S = 2.0
-# Most lines the writer thread joins into one write.
 _WRITE_BATCH_LINES = 256
 
 # Incremented in the child of every fork(): the writer thread stays in the
@@ -254,8 +253,10 @@ class NonBlockingStreamHandler(logging.StreamHandler):
             if lines:
                 try:
                     self._write("".join(lines))
-                except Exception:
-                    # Nothing useful can be done if the stream itself fails.
+                except (OSError, ValueError):
+                    # A closed or broken stream. The only place to report it is the
+                    # stream that just failed; the Rust console writer ignores these
+                    # errors too.
                     pass
             for done in flushes:
                 done.set()
