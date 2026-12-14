@@ -376,6 +376,7 @@ async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
     stage.model_stage = "qwen3_tts"
     handler.engine_client.stage_list = [stage]
     handler.engine_client.model_config.model = str(tmp_path)
+    handler.engine_client.model_config.revision = None
     handler.engine_client.model_config.hf_config = SimpleNamespace(
         tts_model_type="base"
     )
@@ -409,6 +410,9 @@ async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
         len(long_prompt["prompt_token_ids"]) - len(short_prompt["prompt_token_ids"])
         == 53
     )
+    # An empty clip gets no length, so the estimator refuses it as upstream does.
+    with pytest.raises(ValueError, match="requires either .voice_clone_prompt"):
+        await build(0)
 
 
 class TestEngineInputsFromAudio:

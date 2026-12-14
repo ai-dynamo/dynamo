@@ -364,8 +364,10 @@ class AudioGenerationHandler:
             # Base in-context cloning sizes its prompt from the reference's
             # codec frame count, as vLLM-Omni's Qwen3TTSAdapter does. Set
             # before the passthrough merge so a client value cannot replace it.
+            # An empty clip gets no length, so the estimator refuses it, as
+            # the adapter does.
             codec_frame_rate = self._codec_frame_rate()
-            if codec_frame_rate is not None:
+            if codec_frame_rate is not None and wav_list:
                 tts_params["ref_code_length"] = [
                     math.ceil(len(wav_list) / sr * codec_frame_rate)
                 ]
@@ -555,7 +557,9 @@ class AudioGenerationHandler:
         rate = None
         try:
             config_path = cached_file(
-                model_config.model, "speech_tokenizer/config.json"
+                model_config.model,
+                "speech_tokenizer/config.json",
+                revision=getattr(model_config, "revision", None),
             )
             with open(config_path) as f:
                 codec_config = json.load(f)
