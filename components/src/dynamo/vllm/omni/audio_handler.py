@@ -7,11 +7,14 @@ Extracted from omni_handler.py to keep modality-specific logic separate.
 OmniHandler holds an instance as ``self.audio`` (composition).
 """
 
+import json
 import logging
+import math
 import re
 from typing import Any, Dict, Union
 
 from transformers import AutoTokenizer
+from transformers.utils import cached_file
 from vllm_omni.inputs.data import OmniTextPrompt
 
 try:
@@ -101,6 +104,9 @@ class AudioGenerationHandler:
         self.media_output_fs = media_output_fs
         self.media_output_http_url = media_output_http_url
         self._tts_tokenizer: Any = None
+        # Loaded on the first request with ref_audio (see _codec_frame_rate).
+        self._tts_codec_frame_rate_loaded = False
+        self._tts_codec_frame_rate: float | None = None
         self.audex = AudexRequestAdapter(config, engine_client)
         # The DYN_MM_* media URL policy, which ImageLoader applies too.
         self._url_policy = UrlValidationPolicy.from_env()
@@ -355,6 +361,14 @@ class AudioGenerationHandler:
         if req.ref_audio is not None:
             wav_list, sr = await self._resolve_ref_audio(req.ref_audio)
             tts_params["ref_audio"] = [[wav_list, sr]]
+            # Base in-context cloning sizes its prompt from the reference's
+            # codec frame count, as vLLM-Omni's Qwen3TTSAdapter does. Set
+            # before the passthrough merge so a client value cannot replace it.
+            codec_frame_rate = self._codec_frame_rate()
+            if codec_frame_rate is not None:
+                tts_params["ref_code_length"] = [
+                    math.ceil(len(wav_list) / sr * codec_frame_rate)
+                ]
         if req.ref_text is not None:
             tts_params["ref_text"] = [req.ref_text]
 
@@ -524,6 +538,46 @@ class AudioGenerationHandler:
         # engine process; a NumPy array nested in the prompt arrives there as a
         # bare descriptor.
         return wav_data.mean(axis=1).tolist(), int(sr)
+
+    def _codec_frame_rate(self) -> float | None:
+        """Qwen3-TTS codec frames per second, or None if the model does not say.
+
+        Mirrors vLLM-Omni's ``load_codec_frame_rate``: the speech tokenizer's
+        ``output_sample_rate / encode_downsample_rate``, else
+        ``hf_config.codec_frame_rate_hz``. That helper is not imported because
+        its package pulls in vLLM-Omni's whole OpenAI API server.
+        """
+        if self._tts_codec_frame_rate_loaded:
+            return self._tts_codec_frame_rate
+        self._tts_codec_frame_rate_loaded = True
+
+        model_config = self.engine_client.model_config
+        rate = None
+        try:
+            config_path = cached_file(
+                model_config.model, "speech_tokenizer/config.json"
+            )
+            with open(config_path) as f:
+                codec_config = json.load(f)
+            rate = float(codec_config["output_sample_rate"]) / float(
+                codec_config["encode_downsample_rate"]
+            )
+        except (OSError, KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+            logger.warning(
+                "Could not read the Qwen3-TTS speech tokenizer config: %s", exc
+            )
+        if rate is None:
+            rate = getattr(model_config.hf_config, "codec_frame_rate_hz", None)
+
+        if rate is not None and rate > 0:
+            self._tts_codec_frame_rate = float(rate)
+            logger.info("Qwen3-TTS codec frame rate: %s Hz", self._tts_codec_frame_rate)
+        else:
+            logger.warning(
+                "Could not load the Qwen3-TTS codec frame rate; Base voice "
+                "cloning from ref_audio will be refused"
+            )
+        return self._tts_codec_frame_rate
 
     def _estimate_tts_prompt_len(self, tts_params: Dict[str, Any]) -> int:
         """Estimate Qwen3-TTS prompt length using its tokenizer.

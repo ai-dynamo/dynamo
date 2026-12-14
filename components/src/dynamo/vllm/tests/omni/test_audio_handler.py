@@ -24,6 +24,7 @@ try:
         HttpConnectionError,
     )
     from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+    from dynamo.common.protocols import MEDIA_PASSTHROUGH_KEY
     from dynamo.common.protocols.audio_protocol import (
         AudioNvExt,
         NvCreateAudioSpeechRequest,
@@ -359,6 +360,55 @@ def test_tts_prompt_len_propagates_estimator_errors(monkeypatch):
 
     with pytest.raises(RuntimeError, match="estimator failed"):
         handler._estimate_tts_prompt_len({})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_codec_config", [True, False])
+async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
+    """Base cloning runs vLLM-Omni's real estimator, which needs the ref code length."""
+    if has_codec_config:
+        (tmp_path / "speech_tokenizer").mkdir()
+        (tmp_path / "speech_tokenizer" / "config.json").write_text(
+            '{"output_sample_rate": 24000, "encode_downsample_rate": 1920}'
+        )
+    handler = _make_audio_handler()
+    stage = MagicMock()
+    stage.model_stage = "qwen3_tts"
+    handler.engine_client.stage_list = [stage]
+    handler.engine_client.model_config.model = str(tmp_path)
+    handler.engine_client.model_config.hf_config = SimpleNamespace(
+        tts_model_type="base"
+    )
+    handler._tts_tokenizer = MagicMock(return_value={"input_ids": list(range(8))})
+
+    async def build(samples, extra_args=None):
+        wav = TestResolveRefAudio._wav_bytes(samples=samples, rate=24000)
+        req = NvCreateAudioSpeechRequest(
+            input="A new sentence rendered from the reference voice.",
+            task_type="Base",
+            ref_audio=TestResolveRefAudio._data_uri(wav),
+            ref_text="This recording supplies a reference voice.",
+            language="English",
+            extra_args=extra_args,
+        )
+        return (await handler.build_engine_inputs(req)).prompt
+
+    if not has_codec_config:
+        # An unknown frame rate is still a client error, never a made-up length.
+        with pytest.raises(ValueError, match="requires either .voice_clone_prompt"):
+            await build(103680)
+        return
+
+    # 12.5 Hz codec: 4.32 s is ceil(4.32 * 12.5) = 54 frames; the client's 1 loses.
+    client_override = {MEDIA_PASSTHROUGH_KEY: {"ref_code_length": 1}}
+    long_prompt = await build(103680, client_override)
+    short_prompt = await build(1920)
+    assert long_prompt["additional_information"]["ref_code_length"] == [54]
+    assert short_prompt["additional_information"]["ref_code_length"] == [1]
+    assert (
+        len(long_prompt["prompt_token_ids"]) - len(short_prompt["prompt_token_ids"])
+        == 53
+    )
 
 
 class TestEngineInputsFromAudio:
