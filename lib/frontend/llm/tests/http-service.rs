@@ -9,6 +9,7 @@ use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStre
 use dynamo_error::http::HttpError;
 use dynamo_frontend_protocols::{
     Annotated,
+    annotations::LLMMetricAnnotation,
     codec::SseLineCodec,
     convert_sse_stream,
     nvext::NvExt,
@@ -1497,6 +1498,109 @@ async fn test_completion_line_keeps_model_under_handler_span() {
             .get("model")
             .or_else(|| event.span_fields.get("model"));
         assert_eq!(model.map(String::as_str), Some("spanned"), "{event:?}");
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Completions engine whose stream ends with the router timing a worker reports.
+struct TimedCompletionEngine {}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateCompletionRequest>,
+        ManyOut<Annotated<NvCreateCompletionResponse>>,
+        Error,
+    > for TimedCompletionEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let generator = request.response_generator(ctx.id().to_string());
+        let choice = generator.create_choice(
+            0,
+            Some("done".to_string()),
+            Some(dynamo_protocols::types::CompletionFinishReason::Stop),
+            None,
+        );
+        let metrics = LLMMetricAnnotation {
+            output_tokens: 1,
+            timing: Some(serde_json::from_value(serde_json::json!({
+                "request_received_ms": 0,
+                "prefill_time_ms": 12.5,
+            }))?),
+            ..Default::default()
+        }
+        .to_annotation::<NvCreateCompletionResponse>()?;
+        let stream = stream! {
+            yield Annotated::from_data(choice);
+            yield metrics;
+        };
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+/// A batch routes each prompt on its own, so no one prompt's router timing is reported as
+/// the request's.
+#[tokio::test]
+async fn test_batch_completion_line_omits_prompt_timing() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_cmpl_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let card = ModelDeploymentCard::with_name_only("timed");
+    state
+        .manager()
+        .add_completions_model("timed", card.mdcsum(), Arc::new(TimedCompletionEngine {}))
+        .unwrap();
+
+    let (captured, guard) = request_log::capture();
+    let client = reqwest::Client::new();
+    for prompt in [serde_json::json!("a"), serde_json::json!(["a", "b"])] {
+        let response = client
+            .post(format!("http://localhost:{port}/v1/completions"))
+            .json(&serde_json::json!({"model": "timed", "prompt": prompt, "max_tokens": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.unwrap();
+    }
+    captured.wait_for_completed(2).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 2, "{events:#?}");
+        let (single, batch) = (&completed[0].span_fields, &completed[1].span_fields);
+        for span in [single, batch] {
+            assert_eq!(span.get("model").map(String::as_str), Some("timed"));
+            assert_eq!(span.get("http_status").map(String::as_str), Some("200"));
+        }
+        assert_eq!(
+            single.get("prefill_ms").map(String::as_str),
+            Some("12.50"),
+            "{single:?}"
+        );
+        assert!(!batch.contains_key("prefill_ms"), "{batch:?}");
     }
 
     cancel_token.cancel();

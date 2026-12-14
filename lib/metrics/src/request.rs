@@ -936,6 +936,7 @@ pub struct ResponseMetricCollector {
     decode_worker_type: Option<String>,
     // Latest router-side timing and cached-token count, recorded on the span in `Drop`.
     timing: Option<RouterPhaseTiming>,
+    timing_disabled: bool,
     cached_tokens_val: Option<usize>,
     // Cached per-worker ITL gauge handle. The decode-worker labels are latched once at
     // routing time (`set_worker_info` only sets when unset), so this GaugeVec handle is
@@ -2354,6 +2355,7 @@ impl ResponseMetricCollector {
             decode_dp_rank: None,
             decode_worker_type: None,
             timing: None,
+            timing_disabled: false,
             cached_tokens_val: None,
             decode_itl_gauge: None,
         }
@@ -2460,7 +2462,16 @@ impl ResponseMetricCollector {
 
     /// Keep the latest router-side timing snapshot; later chunks carry more complete values.
     pub fn observe_timing(&mut self, timing: RouterPhaseTiming) {
-        self.timing = Some(timing);
+        if !self.timing_disabled {
+            self.timing = Some(timing);
+        }
+    }
+
+    /// Ignore router timing for a request that routes several prompts separately, where
+    /// no one prompt's timing describes the whole request.
+    pub fn disable_timing(&mut self) {
+        self.timing_disabled = true;
+        self.timing = None;
     }
 
     /// Observe per-request multimodal content-part counts, latched to run

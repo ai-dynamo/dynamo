@@ -2103,6 +2103,7 @@ async fn completions_batch(
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
+    response_collector.disable_timing();
 
     // prepare to process any annotations
     let annotations = request.annotations();
