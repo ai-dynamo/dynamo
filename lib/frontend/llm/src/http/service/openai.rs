@@ -1035,7 +1035,7 @@ impl ErrorMessage {
             let code = overload_status_code();
             record_local_failure(ErrorClass::CapacityExhausted);
             tracing::warn!(
-                status = %code,
+                status = %code.as_u16(),
                 policy_class = %rejection.policy_class,
                 limit_kind = ?rejection.limit_kind,
                 current = rejection.current,
@@ -9724,6 +9724,15 @@ mod tests {
                 .build();
             let response = ErrorMessage::from_semantic_error(&error).unwrap();
             log_pre_commit_error("json-first-event", &response);
+            ErrorMessage::from_anyhow(
+                anyhow::Error::new(QueueRejection {
+                    policy_class: "latency".to_string(),
+                    limit_kind: QueueLimitKind::Requests,
+                    current: 9,
+                    limit: 8,
+                }),
+                BACKUP_ERROR_MESSAGE,
+            );
         });
         output.seek(SeekFrom::Start(0)).unwrap();
         let mut logs = String::new();
@@ -9732,7 +9741,11 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        for message in ["Semantic request failure", "Backend error detected"] {
+        for message in [
+            "Semantic request failure",
+            "Backend error detected",
+            "Admission queue rejected request",
+        ] {
             let record = records
                 .iter()
                 .find(|record| record["fields"]["message"] == message)

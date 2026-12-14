@@ -183,6 +183,9 @@ fn remove_hop_headers(headers: &mut HeaderMap) {
 }
 
 fn proxy_error(status: StatusCode, message: &'static str) -> Response {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        tracing::warn!(status = %status.as_u16(), error_message = %message, "Batch proxy unavailable");
+    }
     (
         status,
         Json(serde_json::json!({"error": {
