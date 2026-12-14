@@ -434,8 +434,9 @@ pub(super) struct BuiltinRoutePlan {
     explicit: Option<AffinityTarget>,
     /// The selected worker. The send can still move to another instance.
     initial_worker: u64,
-    /// The exact worker and DP rank the send is held to, from an explicit pin
-    /// or a session-affinity hit.
+    /// The worker and DP rank the request is pinned to: an explicit pin, or a
+    /// session-affinity hit that binds (hard mode, or soft mode under Direct).
+    /// `dispatch_exact` holds the send to it; the `direct` arm can still fall back.
     target_constraint: Option<AffinityTarget>,
     /// How many workers the occupancy picker chose from, for the selection log.
     candidate_count: usize,
