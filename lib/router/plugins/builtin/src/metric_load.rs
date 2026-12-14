@@ -19,16 +19,19 @@ struct MetricLoadParameters {
     metric: String,
     #[serde(default)]
     active_weight: u64,
+    #[serde(default)]
+    active_metric: Option<String>,
 }
 
 struct MetricLoadPicker {
     metric: String,
     active_weight: u64,
+    active_metric: Option<String>,
 }
 
 impl WorkerPicker for MetricLoadPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
-        if self.active_weight > 0 {
+        if self.active_weight > 0 || self.active_metric.is_some() {
             WorkerInputs::ACTIVE_REQUESTS | WORKER_METRICS
         } else {
             WORKER_METRICS
@@ -43,11 +46,16 @@ impl WorkerPicker for MetricLoadPicker {
         let mut best: Option<(usize, (bool, u64))> = None;
         let mut ties = 0usize;
         for row in 0..input.len() {
-            let active_term = if self.active_weight > 0 {
+            let per_active = self
+                .active_metric
+                .as_deref()
+                .and_then(|key| input.worker_metric(row, key))
+                .unwrap_or(self.active_weight);
+            let active_term = if per_active > 0 {
                 input
                     .active_requests(row)
                     .unwrap_or(0)
-                    .saturating_mul(self.active_weight)
+                    .saturating_mul(per_active)
             } else {
                 0
             };
@@ -100,6 +108,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
                         Box::new(MetricLoadPicker {
                             metric: params.metric.clone(),
                             active_weight: params.active_weight,
+                            active_metric: params.active_metric.clone(),
                         }),
                     )
                 },

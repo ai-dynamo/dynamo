@@ -129,3 +129,57 @@ fn rejects_missing_empty_or_unknown_parameters() {
         assert!(resolve_yaml(yaml).is_err(), "{yaml}");
     }
 }
+
+#[test]
+fn active_metric_scales_load_proportionally_across_heterogeneous_workers() {
+    let picker = resolve_yaml(
+        "worker_selection:\n  aggregated:\n    type: dynamo-metric-load\n    parameters:\n      metric: base_e2e_ms\n      active_metric: service_ms\n",
+    )
+    .unwrap();
+    let metrics = |id: WorkerId, key: &str| match (id, key) {
+        (1, "base_e2e_ms") => Some(63),
+        (1, "service_ms") => Some(61),
+        (2, "base_e2e_ms") => Some(95),
+        (2, "service_ms") => Some(21),
+        _ => None,
+    };
+    let active_idle = |_: WorkerId| 0u64;
+    assert_eq!(
+        picker
+            .select_with_worker_metrics(
+                &[1, 2],
+                Some(&active_idle),
+                None,
+                Some(&metrics),
+                &HostedSelectionRequest::new(0),
+            )
+            .unwrap(),
+        1
+    );
+    let active_1_1 = |_: WorkerId| 1u64;
+    assert_eq!(
+        picker
+            .select_with_worker_metrics(
+                &[1, 2],
+                Some(&active_1_1),
+                None,
+                Some(&metrics),
+                &HostedSelectionRequest::new(0),
+            )
+            .unwrap(),
+        2
+    );
+    let active_1_2 = |id: WorkerId| if id == 1 { 1 } else { 2 };
+    assert_eq!(
+        picker
+            .select_with_worker_metrics(
+                &[1, 2],
+                Some(&active_1_2),
+                None,
+                Some(&metrics),
+                &HostedSelectionRequest::new(0),
+            )
+            .unwrap(),
+        1
+    );
+}
