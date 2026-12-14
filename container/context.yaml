@@ -35,10 +35,10 @@ dynamo:
   planner_build_image: python
   planner_build_image_tag: 3.13.18-slim
   planner_runtime_image: nvcr.io/nvidia/distroless/python
-  planner_runtime_image_tag: 3.13-v4.2.1
+  planner_runtime_image_tag: 3.13-v4.2.5
   # Self-baseline of the distroless-python runtime; the licenses stage subtracts
   # it so planner NOTICES attribute only what the builder adds on top.
-  planner_baseline_sbom: python@794a5902
+  planner_baseline_sbom: python@97ab2afa
   # Planner-scoped interpreter. The planner uses a separate, newer CPython line
   # from the global python_version below because it is the only stage whose
   # interpreter is decoupled from the framework/runtime bases: the build stage
@@ -83,12 +83,14 @@ dynamo:
   efa_version: 1.51.0
 
 vllm:
-  cuda13.0:
+  cuda13.2:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: vllm/vllm-openai
-    base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.34.0
-    vllm_omni_ref: "v0.34.0"
+    base_image_tag: 26.05-cuda13.2-devel-ubuntu24.04
+    runtime_image_tag: v0.35.0
+    python_version: "3.14"
+    # Temporary pin to vLLM-Omni #11936 (includes #11874 vLLM 0.35 rebase + Python 3.14 / dep alignment); replace with v0.35.0 once published.
+    vllm_omni_ref: "1f5a4c31fbbc1b83397f7463212e0a735ddfb968"
     # Baseline is vllm-openai's TRUE base, nvidia/cuda:13.0.2-base-ubuntu24.04
     # (Docker Hub), NOT a self-baseline of the third-party vllm/vllm-openai image.
     # vllm-openai is built FROM nvidia/cuda, so this attributes everything vLLM
@@ -100,21 +102,14 @@ vllm:
   # CUDA 13.5 (Rubin) runtime on upstream vLLM's cu135 nightly. Pinned to an
   # immutable per-commit tag (cu135-nightly-<vllm commit>), never the floating
   # cu135-nightly tag, so builds are reproducible. Bump deliberately.
-  # No baseline_sbom: built for internal ECR only and skips the compliance stages.
+  # No baseline_sbom: the license check attributes the whole base image.
   cuda13.5:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: vllm/vllm-openai
     base_image_tag: 26.11-cuda13.5-devel-ubuntu24.04
-    runtime_image_tag: cu135-nightly-2ef14f90f01ff9db39141c957f6935e6480ea898
-    # The cu135 nightly base runs Python 3.14, which no vLLM-Omni release
-    # supports. An empty ref leaves the Omni layer out of the runtime.
-    vllm_omni_ref: ""
-    # The GPU Memory Service wheel is built for dynamo.python_version and does
-    # not install on Python 3.14.
-    enable_gpu_memory_service: "false"
-    # Keep the base's LMCache: the pinned 0.5.6 has no cp314 wheel and its
-    # vLLM 0.34 patch does not apply to the nightly.
-    lmcache_from_base: true
+    runtime_image_tag: cu135-nightly-44d15cc43dd72c1ef9eca8e37ff08704897eb7b8
+    python_version: "3.14"
+    vllm_omni_ref: "1f5a4c31fbbc1b83397f7463212e0a735ddfb968"
   # Opt-in runtime variants (render.py --variant <name>). Each entry overlays the
   # matching device block above; keys not set here keep the default values.
   variants:
@@ -123,9 +118,12 @@ vllm:
     # self-baseline subtracts the whole base so compliance only attributes what
     # the Dynamo build adds.
     enterprise:
-      cuda13.0:
+      cuda13.2:
+        # The enterprise base still ships CUDA 13.0, so its build base stays on 13.0.
+        base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
         runtime_image_tag: 20261110-90f0ff8
+        python_version: "3.12"
         baseline_sbom: vllm-base-enterprise-nightly@6622ab1d
         # vLLM 0.33 base: Omni v0.33.0rc1 caps Transformers below 5.20. Remove
         # these three once the base ships 0.34.

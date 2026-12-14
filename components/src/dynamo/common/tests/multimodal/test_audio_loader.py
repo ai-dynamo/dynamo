@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import errno
 import logging
 from unittest.mock import AsyncMock
@@ -368,6 +369,52 @@ async def test_load_audio_missing_decoder_is_actionable(carrier_imports):
     assert VALIDATED_SPECS["av"] in msg
     assert "install_media_decoders vllm" in msg
     assert "NVDEC does not decode audio" in msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["https", "data"])
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        # The ticket's corrupt.wav: not audio, so a client error (400).
+        pytest.param(
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16, ValueError, id="not-audio"
+        ),
+        # Audio the image may lack a decoder for stays a server error.
+        pytest.param(b"ID3\x04\x00" + b"\x00" * 32, MissingMediaDecoderError, id="mp3"),
+        pytest.param(
+            b"\x0b\x77" + b"\x00" * 32, MissingMediaDecoderError, id="raw-ac3"
+        ),
+    ],
+)
+async def test_load_audio_missing_decoder_splits_on_signature(
+    scheme, content, expected, monkeypatch, carrier_imports
+):
+    carrier_imports()
+    loader = AudioLoader(url_policy=_permissive_http_policy())
+    missing = ImportError("Please install vllm[audio] for audio support")
+
+    class _MediaIO:
+        def load_bytes(self, content):
+            raise missing
+
+    connector = AsyncMock()
+    connector.load_from_url_async.side_effect = missing
+    monkeypatch.setattr(
+        audio_loader_module, "fetch_bytes", AsyncMock(return_value=content)
+    )
+    monkeypatch.setattr(loader, "_create_vllm_audio_io", lambda: _MediaIO())
+    monkeypatch.setattr(loader, "_get_vllm_media_connector", lambda: connector)
+    if scheme == "data":
+        url = "data:audio/wav;base64," + base64.b64encode(content).decode()
+    else:
+        url = "https://example.com/corrupt.wav"
+
+    with pytest.raises(expected) as exc_info:
+        await loader.load_audio(url)
+
+    if expected is ValueError:
+        assert "Invalid or unsupported audio file." in str(exc_info.value)
 
 
 @pytest.mark.asyncio
