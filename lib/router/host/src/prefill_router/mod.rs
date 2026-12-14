@@ -503,12 +503,19 @@ impl
         // Fail before any routing work: under a Direct prefill binding the
         // external router picks both workers, so conditional disaggregation
         // does not apply. `prefill_and_decode` checks again, since a replaced
-        // target can change the mode.
+        // target can change the mode. Only a request that names no prefill
+        // worker can fail, so the binding is read for those alone.
         // TODO(gluo): honor the EPP's `x-dynamo-routing-mode: aggregated`
         // pick here, by skipping prefill handling and continuing as the
         // conditional-disaggregation branch below does; see "Handoff to the
         // frontend" in README.md.
-        if let Some(binding) = self.binding.load().as_ref() {
+        if req
+            .routing
+            .as_ref()
+            .and_then(|r| r.prefill_worker_id)
+            .is_none()
+            && let Some(binding) = self.binding.load().as_ref()
+        {
             require_direct_prefill_worker(binding, req.routing.as_ref())?;
         }
 

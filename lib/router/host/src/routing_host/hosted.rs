@@ -478,8 +478,9 @@ pub(super) struct HostedBooking {
     explicit: Option<AffinityTarget>,
     /// The selected worker. The send can still move to another instance.
     initial_worker: u64,
-    /// The exact worker and DP rank the send is held to, from an explicit pin
-    /// or a session-affinity hit.
+    /// The worker and DP rank the request is pinned to: an explicit pin, or a
+    /// session-affinity hit that binds (hard mode, or soft mode under Direct).
+    /// `dispatch_exact` holds the send to it; the `direct` arm can still fall back.
     target_constraint: Option<AffinityTarget>,
     /// The load-based picker's occupancy reservation, released when the
     /// booking is dropped or handed to the request guard at dispatch.
