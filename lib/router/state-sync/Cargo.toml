@@ -21,6 +21,7 @@ testing = []
 
 [dependencies]
 # repo
+dynamo-env-names = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }

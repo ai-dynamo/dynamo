@@ -786,6 +786,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         # own meta_info, so only the prefill attempt reports cache reuse.
         return self.serving_mode != DisaggregationMode.DECODE
 
+    def _validate_request_token_ids(
+        self, request: Dict[str, Any], request_input: Any
+    ) -> None:
+        # The prefill worker already validated these prompt IDs, and disaggregated
+        # decode never embeds them: it receives their KV from prefill.
+        if self.serving_mode == DisaggregationMode.DECODE:
+            return
+        super()._validate_request_token_ids(request, request_input)
+
     async def generate(
         self, request: Dict[str, Any], context: Context
     ) -> AsyncGenerator[Dict[str, Any], None]:

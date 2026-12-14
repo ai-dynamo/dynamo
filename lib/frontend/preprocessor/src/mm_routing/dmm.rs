@@ -214,7 +214,7 @@ impl ImageRoutingProcessor {
     }
 
     /// Return the backend-exact prompt shape of the planner's family.
-    pub fn routing_prompt_kind(&self) -> ImagePromptKind {
+    pub(crate) fn routing_prompt_kind(&self) -> ImagePromptKind {
         match self.planner {
             Planner::KimiK3(_) => ImagePromptKind::KimiK3,
             _ => ImagePromptKind::Planner,

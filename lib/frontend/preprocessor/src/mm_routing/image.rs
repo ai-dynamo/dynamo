@@ -11,7 +11,7 @@ use std::path::Path;
 use dynamo_frontend_protocols::TokenIdType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImagePromptKind {
+pub(crate) enum ImagePromptKind {
     /// The planner's token layout replaces each image placeholder.
     Planner,
     /// Kimi-K3's renderer emits one structural `<|media_pad|>` per image, but
@@ -34,22 +34,22 @@ pub(crate) enum ImageRoutingRuntime {
 ///
 /// Built by [`resolve_routing_tokens`]; reads `tokenizer_config.json` at
 /// most once.
-pub struct RoutingTokens {
+pub(crate) struct RoutingTokens {
     /// Image-placeholder token id the chat template emits per image, from the
     /// counter's planner. `None` disables MM-aware routing.
-    pub image_token_id: Option<TokenIdType>,
+    pub(crate) image_token_id: Option<TokenIdType>,
     /// `bos_token` string from `tokenizer_config.json` when
     /// `add_bos_token: true`. Caller encodes via its model tokenizer to
     /// produce the routing-side prepend id. `None` for models that don't
     /// prepend BOS.
-    pub bos_token_string: Option<String>,
+    pub(crate) bos_token_string: Option<String>,
 }
 
 impl RoutingTokens {
     /// Return the placeholder id when the static model prerequisites for exact
     /// MM routing are available. The frontend applies runtime tokenizer and
     /// prompt-validation gates separately.
-    pub fn exact_routing_image_token_id(
+    pub(crate) fn exact_routing_image_token_id(
         &self,
         image_token_counter_available: bool,
     ) -> Option<TokenIdType> {
@@ -65,7 +65,7 @@ impl RoutingTokens {
 /// the rest of the MM-routing token resolution. `counter` is the processor
 /// already selected for image-token counting, so counting and layout
 /// classification share one model-family selection.
-pub fn resolve_routing_tokens(
+pub(crate) fn resolve_routing_tokens(
     model_id: &str,
     model_dir: &Path,
     counter: Option<&ImageRoutingProcessor>,
