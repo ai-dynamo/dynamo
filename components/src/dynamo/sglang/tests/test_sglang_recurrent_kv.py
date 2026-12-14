@@ -121,6 +121,30 @@ def test_layout_accepts_hf_layer_types_for_unlisted_architectures(hybrid_model):
     assert sglang_recurrent_kv_layout(_server_args(), enabled=True) is not None
 
 
+def test_layout_honors_a_resolved_mamba_cache_for_unlisted_architectures(hybrid_model):
+    hybrid_model.hf_config.architectures = ["InklingForConditionalGeneration"]
+
+    layout = sglang_recurrent_kv_layout(
+        _server_args(uses_mamba_radix_cache=True), enabled=True
+    )
+
+    assert layout is not None
+    assert layout.recurrent_groups == [MAMBA_GROUP_IDX]
+
+
+@pytest.mark.parametrize("uses_mamba", [False, True])
+def test_layout_checks_the_registered_cache_type(hybrid_model, uses_mamba):
+    hybrid_model.hf_config.architectures = ["CustomForCausalLM"]
+    hybrid_model.linear_attn_registry_result = (
+        SimpleNamespace(uses_mamba_radix_cache=uses_mamba),
+        object(),
+    )
+
+    layout = sglang_recurrent_kv_layout(_server_args(), enabled=True)
+
+    assert (layout is not None) is uses_mamba
+
+
 def test_layout_rejects_disabled_radix_cache(hybrid_model):
     with pytest.raises(ValueError, match="radix cache"):
         sglang_recurrent_kv_layout(_server_args(disable_radix_cache=True), enabled=True)
@@ -195,7 +219,14 @@ def test_kv_events_config_is_untouched_on_an_old_sglang(monkeypatch):
     )
 
 
-def _publisher(monkeypatch, calls, *, enable_local_indexer=True, inventory=False):
+def _publisher(
+    monkeypatch,
+    calls,
+    *,
+    enable_local_indexer=True,
+    inventory=False,
+    kv_config=ZMQ_CONFIG,
+):
     class FakeKvEventPublisher:
         def __init__(self, **kwargs):
             calls.append(kwargs)
@@ -223,7 +254,7 @@ def _publisher(monkeypatch, calls, *, enable_local_indexer=True, inventory=False
     # A non-leader DP-attention node owns one local rank and opens no metrics
     # sockets, so the publisher needs no live engine (as in test_sglang_publisher).
     server_args = SimpleNamespace(
-        kv_events_config=ZMQ_CONFIG,
+        kv_events_config=kv_config,
         page_size=16,
         dcp_size=1,
         dp_size=2,
@@ -237,7 +268,8 @@ def _publisher(monkeypatch, calls, *, enable_local_indexer=True, inventory=False
         dynamo_args=SimpleNamespace(
             enable_local_indexer=enable_local_indexer,
             kv_state_endpoint=None,
-            use_kv_events=True,
+            use_kv_events=kv_config is not None
+            and json.loads(kv_config)["publisher"] != "null",
             recurrent_kv_layout=None,
         ),
     )
@@ -248,6 +280,25 @@ def _publisher(monkeypatch, calls, *, enable_local_indexer=True, inventory=False
         component_gauges=SimpleNamespace(),
         kv_worker_id=1234,
     )
+
+
+@pytest.mark.parametrize("kv_config", [None, '{"publisher": "null"}'])
+def test_opted_in_hybrid_requires_events_even_when_setup_skips_kv_init(
+    hybrid_model, monkeypatch, kv_config
+):
+    monkeypatch.setenv(RECURRENT_KV_EVENTS_ENV, "1")
+
+    with pytest.raises(ValueError, match="kv-events-config"):
+        _publisher(monkeypatch, [], kv_config=kv_config)
+
+
+def test_dense_worker_can_start_without_events_when_opted_in(hybrid_model, monkeypatch):
+    monkeypatch.setenv(RECURRENT_KV_EVENTS_ENV, "1")
+    hybrid_model.hf_config.architectures = ["Qwen3ForCausalLM"]
+
+    publisher = _publisher(monkeypatch, [], kv_config=None)
+
+    assert publisher.dynamo_args.recurrent_kv_layout is None
 
 
 def test_init_kv_event_publish_passes_the_recurrent_groups_and_records_the_layout(
