@@ -620,7 +620,15 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
 
         if let Some(lookup) = self.worker_block_index.get(&worker) {
             for &block_hash in &remove_data.block_hashes {
-                let Some(entry) = lookup.get(&block_hash).map(|entry| entry.clone()) else {
+                // Clear router-node liveness inside `remove_if` before dropping the reverse-index
+                // entry so concurrent readers/removers never observe a missing lookup while the
+                // worker is still live on the routing node.
+                let Some((_, entry)) = lookup.remove_if(&block_hash, |_, entry| {
+                    if entry.affects_router_node {
+                        entry.routing_node.live_workers.remove(&worker);
+                    }
+                    true
+                }) else {
                     #[cfg(feature = "bench")]
                     self.metrics
                         .counters
@@ -630,12 +638,8 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                     continue;
                 };
 
-                if entry.affects_router_node {
-                    entry.routing_node.live_workers.remove(&worker);
-                    lookup.remove(&block_hash);
-                } else {
+                if !entry.affects_router_node {
                     shard_blocks[entry.shard_idx].push(block_hash);
-                    lookup.remove(&block_hash);
                 }
             }
         } else {
@@ -1719,5 +1723,56 @@ mod tests {
                 "dump replay changed scores for query {query:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn apply_removed_mixed_batch_clears_prefix_routes_suffix_and_broadcasts_misses() {
+        let index = make_indexer(4, 2);
+        let blocks = stored_blocks(&[10, 20, 30, 40]);
+        let prefix_hash = blocks[1].block_hash;
+        let suffix_hash = blocks[3].block_hash;
+        let unknown_hash = ExternalSequenceBlockHash(999_999);
+
+        index.apply_event(store_event(0, &[10, 20, 30, 40])).await;
+        index.flush().await;
+        assert_eq!(
+            index
+                .find_matches(local_hashes(&[10, 20, 30, 40]))
+                .await
+                .unwrap()
+                .scores
+                .get(&worker(0))
+                .copied(),
+            Some(4)
+        );
+
+        // One batch mixing a router-owned prefix, a shard-routed suffix, a duplicate of that
+        // suffix (hits missing after the first removal), and an unknown hash.
+        index
+            .apply_event(remove_event(
+                0,
+                2,
+                0,
+                vec![prefix_hash, suffix_hash, suffix_hash, unknown_hash],
+            ))
+            .await;
+        index.flush().await;
+
+        let lookup = index.worker_block_index.get(&worker(0)).unwrap();
+        assert!(!lookup.contains_key(&prefix_hash));
+        assert!(!lookup.contains_key(&suffix_hash));
+        drop(lookup);
+
+        // Prefix block 20 is dead, so reads stop after block 10 (depth 1).
+        assert_eq!(
+            index
+                .find_matches(local_hashes(&[10, 20, 30, 40]))
+                .await
+                .unwrap()
+                .scores
+                .get(&worker(0))
+                .copied(),
+            Some(1)
+        );
     }
 }
