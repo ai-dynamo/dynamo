@@ -1225,6 +1225,10 @@ mod request_log {
         let guard = tracing::subscriber::set_default(
             tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
         );
+        // Callsite interest is process-global. A callsite first hit on another test's
+        // thread while this subscriber was being registered can keep the interest
+        // computed without it, which disables the span or event here.
+        tracing::callsite::rebuild_interest_cache();
         (captured, guard)
     }
 }
