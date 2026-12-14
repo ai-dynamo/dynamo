@@ -533,10 +533,10 @@ pub fn create_stored_blocks(
     let append = lookahead_tokens.unwrap_or(0) as usize;
     let mut published = 0;
     for num_tokens_it in num_block_tokens.iter().take(block_hashes.len()) {
-        if *num_tokens_it != kv_block_size as u64 {
+        if stride == 0 || *num_tokens_it != kv_block_size as u64 {
             if warning_count.fetch_add(1, Ordering::Relaxed) < 3 {
                 tracing::warn!(
-                    "Block not published. Block size must be {} tokens to be published. Block size is: {}",
+                    "Block not published. Expected a positive block size matching kv_block_size={}, got {}",
                     kv_block_size,
                     *num_tokens_it
                 );
@@ -560,11 +560,7 @@ pub fn create_stored_blocks(
     }
 
     let block_hashes = &block_hashes[..published];
-    if published > 1
-        && stride != 0
-        && block_mm_infos.is_none()
-        && !tracing::enabled!(tracing::Level::TRACE)
-    {
+    if published > 1 && block_mm_infos.is_none() && !tracing::enabled!(tracing::Level::TRACE) {
         let local_hashes = compute_block_hash_for_seq(
             &token_ids[..published * stride + append],
             kv_block_size,
@@ -619,6 +615,26 @@ mod normalize_tests {
     use super::*;
     use dynamo_kv_hashing::multimodal::BlockMmObjectInfo;
     use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+    #[test]
+    fn zero_block_size_stops_publication_before_hashing() {
+        let warnings = Arc::new(AtomicU32::new(0));
+        let blocks = create_stored_blocks(
+            0,
+            &[],
+            &[0, 0],
+            &[11, 12],
+            None,
+            None,
+            &warnings,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(blocks.is_empty());
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn metadata_free_store_preserves_salted_lookahead_hashes_and_prefix() {
