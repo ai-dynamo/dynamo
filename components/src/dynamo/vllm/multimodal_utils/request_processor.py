@@ -23,6 +23,7 @@ import torch
 from vllm.config import ModelConfig
 from vllm.inputs import TokensPrompt
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import LruKeyReplicatedSenderCache
 from vllm.multimodal.inputs import MultiModalKwargsItem, PlaceholderRange
 from vllm.multimodal.media.image import ImageMediaIO
 
@@ -73,6 +74,10 @@ MmUuids = dict[str, list[str | None]]
 # Dedicated so that a burst of image hashes cannot occupy asyncio's default
 # executor, which media loading and other to_thread callers share.
 _MM_UUID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mm-uuid")
+
+# Size at which the record of injected sender-cache hashes drops the hashes
+# vLLM has already evicted.
+_INJECTED_MM_HASHES_PRUNE_AT = 4096
 
 
 def mark_forwarded_mm_hashes_for_routing(
@@ -452,6 +457,10 @@ class VllmMultimodalRequestProcessor:
         self._inkling2_placeholders_cached = False
         self._mistral_placeholders: Optional[MistralImagePlaceholders] = None
         self._mistral_placeholders_cached = False
+        # Hashes a transfer injected with empty prompt_updates, mapped to whether
+        # each is vLLM's native hash. Raw-media renders must not read them.
+        self._injected_mm_hashes: dict[str, bool] = {}
+        self._injected_mm_hashes_prune_at = _INJECTED_MM_HASHES_PRUNE_AT
 
         if use_unified_vision_chunk is None:
             use_unified_vision_chunk = bool(
@@ -1051,7 +1060,18 @@ class VllmMultimodalRequestProcessor:
             }
 
             input_processor = getattr(self.engine_client, "input_processor", None)
-            if input_processor is not None:
+            cache = getattr(
+                getattr(self.engine_client, "renderer", None),
+                "mm_processor_cache",
+                None,
+            )
+            # LRU injection keeps the sender cache in sync with the engine's
+            # receiver cache, which stores every transferred item. Skipping it
+            # lets the caches drift and can cause MultiModalCacheMissError.
+            # Entries injected into shm or processor_only cannot be invalidated.
+            if input_processor is not None and isinstance(
+                cache, LruKeyReplicatedSenderCache
+            ):
                 try:
                     input_processor.inject_into_mm_cache(mm_hashes_dict, mm_kwargs_dict)
                 except Exception:
@@ -1059,6 +1079,28 @@ class VllmMultimodalRequestProcessor:
                         "Failed to inject transferred mm_kwargs into vLLM cache",
                         exc_info=True,
                     )
+                else:
+                    # vLLM replaces a hit with None in place. A remaining item
+                    # was a miss, now cached with empty prompt_updates.
+                    native = not forwarded_mm_hashes
+                    self._injected_mm_hashes.update(
+                        (mm_hash, native)
+                        for mm_hash, item in zip(feature_hashes, kwargs_items)
+                        if item is not None and mm_hash is not None
+                    )
+                    if (
+                        len(self._injected_mm_hashes)
+                        > self._injected_mm_hashes_prune_at
+                    ):
+                        self._injected_mm_hashes = {
+                            mm_hash: native
+                            for mm_hash, native in self._injected_mm_hashes.items()
+                            if cache.is_cached_item(mm_hash)
+                        }
+                        self._injected_mm_hashes_prune_at = max(
+                            _INJECTED_MM_HASHES_PRUNE_AT,
+                            2 * len(self._injected_mm_hashes),
+                        )
             return engine_input
         except MultimodalTransferError:
             raise
@@ -1069,6 +1111,47 @@ class VllmMultimodalRequestProcessor:
             ) from exc
         finally:
             _nvtx.end_range(rng)
+
+    def _invalidate_injected_mm_hashes(
+        self,
+        multi_modal_data: Optional[dict[str, Any]],
+        mm_uuids: Optional[MmUuids],
+    ) -> None:
+        """Make vLLM drop injected sender-cache entries this raw render could hit.
+
+        An injected entry has empty prompt_updates, so vLLM cannot expand the
+        placeholders of a raw-media request that hits it. vLLM drains the queue
+        before this request's render, which then misses, runs the HF processor,
+        and caches the real prompt_updates.
+
+        Concurrent transfers can still inject after this check, including while
+        the raw request waits for vLLM's executor. See follow-up #20550.
+        """
+        if not self._injected_mm_hashes or not multi_modal_data:
+            return
+        uuids = mm_uuids or {}
+        stale = {
+            mm_hash
+            for hashes in uuids.values()
+            for mm_hash in hashes
+            if mm_hash in self._injected_mm_hashes
+        }
+        if any(
+            modality not in uuids or None in uuids[modality]
+            for modality in multi_modal_data
+        ):
+            # vLLM hashes these items itself, so they can only hit a native-hash
+            # entry, and that hash is not known here.
+            stale.update(
+                mm_hash
+                for mm_hash, native in self._injected_mm_hashes.items()
+                if native
+            )
+        if not stale:
+            return
+        for mm_hash in stale:
+            del self._injected_mm_hashes[mm_hash]
+        self.engine_client.renderer.queue_mm_cache_invalidations(list(stale))
 
     async def resolve_mm_uuids(
         self,
@@ -1307,6 +1390,7 @@ class VllmMultimodalRequestProcessor:
             mm_uuids = await self.resolve_mm_uuids(
                 request_for_prompt, multi_modal_data, mm_processor_kwargs
             )
+            self._invalidate_injected_mm_hashes(multi_modal_data, mm_uuids)
 
         return PreparedMultimodalInput(
             request=request_for_prompt,

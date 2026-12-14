@@ -330,7 +330,7 @@ def expand_router_domain(
     ``startup_load_model`` and ``zero_startup_credit`` need the startup
     ``KvRouterConfig``, so the retune controller passes them:
     a written ``prefill_load_model.type`` must equal the startup model (the
-    serde form ``"aic"`` reads as ``"ais"``), and a zero startup credit
+    older serde form ``"aic"`` reads as ``"ais"``), and a zero startup credit
     collapses an omitted ``overlap_score_credit`` to ``[0.0]``, since a live
     router rejects a positive credit then. A written positive credit is left
     for the caller to reject per candidate.
