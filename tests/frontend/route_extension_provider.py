@@ -57,6 +57,8 @@ async def _echo_async(ctx: Any) -> dict:
     await asyncio.sleep(0)
     return {
         "body": json.loads(ctx.body),
+        "query_string": ctx.query_string,
+        "namespaces": ctx.model_namespaces("unknown"),
         "authorization": ctx.headers.get("authorization"),
         "runtime": type(ctx.runtime).__name__,
     }
