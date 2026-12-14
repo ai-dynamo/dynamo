@@ -752,7 +752,7 @@ python -m dynamo.vllm --model Qwen/Qwen3-0.6B \
   --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/tmp/vllm-profile"}'
 ```
 
-Then start and stop profiling:
+For SGLang:
 
 ```bash
 # Start profiling
