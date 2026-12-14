@@ -684,7 +684,7 @@ impl ErrorMessage {
     pub fn _service_unavailable() -> ErrorResponse {
         let code = StatusCode::SERVICE_UNAVAILABLE;
         record_local_failure(ErrorClass::Unavailable);
-        tracing::warn!(status = code.as_u16(), "Service is not ready");
+        tracing::warn!(status = %code.as_u16(), "Service is not ready");
         (
             code,
             Json(ErrorMessage {
@@ -707,7 +707,7 @@ impl ErrorMessage {
     pub fn service_unavailable_with_body(message: String) -> ErrorResponse {
         let code = StatusCode::SERVICE_UNAVAILABLE;
         record_local_failure(ErrorClass::Unavailable);
-        tracing::warn!(status = code.as_u16(), error_message = %message, "Service unavailable");
+        tracing::warn!(status = %code.as_u16(), error_message = %message, "Service unavailable");
         (
             code,
             Json(ErrorMessage {
@@ -9581,6 +9581,10 @@ mod tests {
             assert_eq!(response.0, overload_status_code());
             log_pre_commit_error("first-event-overload", &response);
 
+            let response =
+                ErrorMessage::service_unavailable_with_body("model-not-ready-probe".to_string());
+            assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+
             // The access line, the tower-http failure hook, and the request
             // record that follow an overload 503 and a fault.
             for status in [overload_status_code(), StatusCode::SERVICE_UNAVAILABLE] {
@@ -9663,6 +9667,11 @@ mod tests {
         );
         // A field named `message` would replace this line's message in JSONL logs.
         assert!(first_event.contains("error_message="), "{first_event}");
+
+        let not_ready = line("model-not-ready-probe");
+        assert!(not_ready.trim_start().starts_with("WARN"), "{not_ready}");
+        assert!(not_ready.contains("status=503"), "{not_ready}");
+        assert!(not_ready.contains("error_message="), "{not_ready}");
 
         let access: Vec<_> = logs
             .lines()

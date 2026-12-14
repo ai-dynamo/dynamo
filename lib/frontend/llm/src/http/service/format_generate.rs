@@ -623,7 +623,7 @@ impl Dispatch {
                     );
                     if error_type == ErrorType::Internal {
                         tracing::error!(%request_id, %error, "generate stream failed");
-                    } else if error_type != ErrorType::Cancelled {
+                    } else if status.is_server_error() {
                         tracing::warn!(%request_id, %status, %error, "generate stream failed");
                     }
                     inflight_guard.mark_error(error_type);
