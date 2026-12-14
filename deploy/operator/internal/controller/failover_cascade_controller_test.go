@@ -59,9 +59,8 @@ func newCascadeClique(name, replicaIdx string, pcsgUID types.UID) *grovev1alpha1
 	}
 }
 
-// newCascadeGroveChain builds the DGD -> PodCliqueSet -> PodCliqueScalingGroup
-// chain and one PodClique per replica ("pclq-0", "pclq-1") that owns the Pods
-// newFailoverPod creates.
+// newCascadeGroveChain builds the DGD -> PodCliqueSet -> PodCliqueScalingGroup chain
+// and the PodCliques "pclq-0" and "pclq-1" that own the Pods newFailoverPod creates.
 func newCascadeGroveChain() []client.Object {
 	dgd := &nvidiacomv1beta1.DynamoGraphDeployment{Name: "dgd", Namespace: cascadeTestNamespace, UID: "dgd-uid"}
 	pcs := &grovev1alpha1.PodCliqueSet{

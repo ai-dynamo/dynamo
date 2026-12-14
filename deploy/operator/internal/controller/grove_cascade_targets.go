@@ -5,9 +5,8 @@
 
 package controller
 
-// Grove ownership verification and frozen per-Pod deletion shared by the Pod
-// cascade controllers. Labels are only a lookup key; the controller owner
-// chain decides which Pods a cascade may delete.
+// Grove ownership checks and frozen per-Pod deletion for the Pod cascade controllers.
+// Labels are only a lookup key; the controller owner chain decides what may be deleted.
 
 import (
 	"context"
@@ -45,9 +44,8 @@ type grovePodReplica struct {
 	replicaIndex  string
 }
 
-// pendingCascades keeps the frozen targets of a partly deleted cascade, keyed
-// by the trigger Pod, so a retry never re-selects replacement Pods. In memory
-// only: an operator restart drops it.
+// pendingCascades keeps a partly deleted cascade's frozen targets, keyed by trigger Pod,
+// so a retry never re-selects replacements. In memory only: an operator restart drops it.
 type pendingCascades struct {
 	mu      sync.Mutex
 	pending map[types.NamespacedName]pendingCascade
@@ -77,9 +75,8 @@ func (p *pendingCascades) set(key types.NamespacedName, cascade *pendingCascade)
 	p.pending[key] = *cascade
 }
 
-// deleteFrozenTargets deletes each target with a UID precondition, in order.
-// On failure it returns the targets not yet deleted, starting with the one that
-// failed.
+// deleteFrozenTargets deletes each target in order with a UID precondition. On failure
+// it returns the targets not yet deleted, starting with the one that failed.
 func deleteFrozenTargets(ctx context.Context, c client.Client, namespace string, targets []podDeleteTarget, opts ...client.DeleteOption) ([]podDeleteTarget, error) {
 	for i, target := range targets {
 		uid := target.uid
@@ -109,9 +106,8 @@ func isTargetAlreadyGone(ctx context.Context, c client.Reader, namespace string,
 	return current.UID != target.uid || !current.DeletionTimestamp.IsZero(), nil
 }
 
-// freezeReplicaTargets keeps the candidates whose controller PodClique belongs
-// to the given scaling group UID and replica, with peers first and the trigger
-// last so a retry keeps the trigger alive until its peers are gone.
+// freezeReplicaTargets keeps candidates owned by the scaling group UID and replica, peers
+// first and the trigger last, so a retry keeps the trigger alive until its peers are gone.
 func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.Pod, candidates []corev1.Pod, pcsgUID types.UID, replicaIndex string) ([]podDeleteTarget, error) {
 	verifiedCliques := make(map[types.UID]bool)
 	peers := make([]podDeleteTarget, 0, len(candidates))
@@ -141,9 +137,8 @@ func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.
 	return peers, nil
 }
 
-// resolvePodReplica verifies the Pod -> PodClique -> PodCliqueScalingGroup ->
-// PodCliqueSet -> DynamoGraphDeployment controller-owner chain by UID. It
-// returns false when any link is missing or the DGD is being deleted.
+// resolvePodReplica verifies the Pod -> PodClique -> PCSG -> PodCliqueSet -> DGD owner chain
+// by UID. It returns false when a link is missing or the DGD is being deleted.
 func resolvePodReplica(ctx context.Context, c client.Reader, pod *corev1.Pod) (*grovePodReplica, bool, error) {
 	var clique grovev1alpha1.PodClique
 	if ok, err := getControllerOwner(ctx, c, pod, grovev1alpha1.SchemeGroupVersion.Group, "PodClique", &clique); err != nil || !ok {

@@ -52,12 +52,8 @@ type failoverCascadeReconciler struct {
 // Reconcile is called whenever a failover-eligible pod transitions to a
 // terminal phase (see failoverCascadePredicate).
 //
-// The trigger and every deletion target must be owned through Grove by the
-// same scaling group UID and replica; labels only narrow the lookup. The
-// verified targets are frozen on the first attempt and deleted one by one with
-// a UID precondition, so a retry after a partial failure never deletes a
-// replacement Pod. Concurrent reconciles for several pods in the same engine
-// group are harmless: Pods that are already gone or terminating are skipped.
+// Targets must be Grove-owned by the trigger's scaling group UID and replica; they are
+// frozen and deleted with a UID precondition, so a retry never deletes a replacement Pod.
 func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
@@ -111,8 +107,7 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return ctrl.Result{}, nil
 }
 
-// snapshotEngineGroup decides whether the trigger Pod starts a cascade and, if
-// so, returns the verified engine-group members to delete. It returns false
+// snapshotEngineGroup returns the verified engine-group members to delete, or false
 // when the trigger is not an eligible, Grove-owned, terminal group member.
 func (r *failoverCascadeReconciler) snapshotEngineGroup(ctx context.Context, pod *corev1.Pod) (pendingCascade, bool, error) {
 	logger := log.FromContext(ctx)
