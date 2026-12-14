@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -50,19 +51,18 @@ def _engine(
 
 @pytest.fixture
 def qwen_preprocessor(monkeypatch):
+    preprocessor = SimpleNamespace(
+        IMAGE_FACTOR=28,
+        VIDEO_MIN_PIXELS=100352,
+        VIDEO_MAX_PIXELS=602112,
+        VIDEO_TOTAL_PIXELS=90316800,
+        FRAME_FACTOR=2,
+        FPS=2.0,
+        FPS_MIN_FRAMES=4,
+        FPS_MAX_FRAMES=768,
+    )
     monkeypatch.setattr(
-        video_routing,
-        "sglang_qwen_vl",
-        SimpleNamespace(
-            IMAGE_FACTOR=28,
-            VIDEO_MIN_PIXELS=100352,
-            VIDEO_MAX_PIXELS=602112,
-            VIDEO_TOTAL_PIXELS=90316800,
-            FRAME_FACTOR=2,
-            FPS=2.0,
-            FPS_MIN_FRAMES=4,
-            FPS_MAX_FRAMES=768,
-        ),
+        video_routing, "import_qwen_vl_media_module", lambda: preprocessor
     )
     monkeypatch.setattr(
         video_routing,
@@ -114,6 +114,15 @@ def test_missing_processor_disables_exact_video_contract(qwen_preprocessor):
     engine.tokenizer_manager.mm_processor._processor = None
 
     assert video_routing._resolve_qwen_video_processor_contract(engine) is None
+
+
+def test_missing_sglang_video_preprocessor_disables_exact_video_contract(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.multimodal.qwen_vl_media_processing", None
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.multimodal.processors.qwen_vl", None)
+
+    assert video_routing._resolve_qwen_video_processor_contract(_engine()) is None
 
 
 def test_inherited_video_replacement_publishes_wrapped_target(qwen_preprocessor):

@@ -7,6 +7,8 @@ subtitle: Field reference for the Dynamo-specific CLI flags and environment vari
 
 `DynamoSGLangConfig` holds the Dynamo-specific configuration for the SGLang backend (`python -m dynamo.sglang`). Every field, type, default, and choice on this page comes from the [`DynamoSGLangArgGroup` and `DynamoSGLangConfig`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/sglang/backend_args.py) definitions. For features and operational details, see the [SGLang Reference Guide](../../developer-guide/knowledge-base/modular-components/backends/sglang/reference-guide.md).
 
+These flags configure the in-process worker. A sidecar worker runs a stock SGLang server and takes its own flags; see [SGLang Sidecar](../../developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md).
+
 <Note>
   These are **only** the Dynamo wrapper flags. The SGLang backend also accepts every native SGLang `ServerArgs` engine argument (`--model-path`, `--tp-size`, `--mem-fraction-static`, and so on) in the same command, plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers). This page covers neither — only the SGLang-specific `DYN_SGL_*` surface.
 </Note>

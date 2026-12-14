@@ -1230,6 +1230,77 @@ async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::
 }
 
 #[tokio::test]
+async fn sglang_stalled_server_info_does_not_hold_up_startup() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for (startup_secs, body_stalls, wait_secs) in [(1800, false, 7), (1, true, 3)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let socket = tokio::select! {
+                    _ = server_cancel.cancelled() => break,
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let connection_cancel = server_cancel.clone();
+                connections.spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    let is_health = line.starts_with("GET /health ");
+                    assert!(is_health || line.starts_with("GET /server_info "), "{line}");
+                    loop {
+                        line.clear();
+                        if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    if is_health {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    } else {
+                        if body_stalls {
+                            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+                        }
+                        connection_cancel.cancelled().await;
+                    }
+                });
+            }
+            while let Some(result) = connections.join_next().await {
+                result.unwrap();
+            }
+        });
+        let control = Controller::<sglang_fixture::Adapter>::default();
+        let mut fixture =
+            sglang_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
+        fixture.set_http_port(port);
+        let endpoint =
+            dynamo_backend_common::transport::GrpcEndpoint::parse(&fixture.endpoint(), "test")
+                .unwrap();
+        let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
+        options.transport.startup_deadline = Duration::from_secs(startup_secs);
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
+        let config = tokio::time::timeout(Duration::from_secs(wait_secs), engine.start(0))
+            .await
+            .expect("a stalled server-info probe must not consume the full startup deadline")
+            .unwrap();
+        assert_eq!(
+            config.runtime_data.get("sglang_generate"),
+            Some(&json!(true))
+        );
+        healthy(&fixture, &engine, &control).await;
+        cancel.cancel();
+        bounded("stalled HTTP server cleanup", server)
+            .await
+            .unwrap();
+        finish(&mut fixture, &engine).await;
+    }
+}
+
+#[tokio::test]
 async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
     bounded("HTTP cancellation phases and recovery", async {
         let control = Controller::<http::Adapter>::default();

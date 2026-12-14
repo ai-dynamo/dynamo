@@ -35,13 +35,14 @@ from dynamo.common.utils.prometheus import (
 )
 from dynamo.llm import KvEventPublisher, WorkerMetricsPublisher
 from dynamo.runtime import Endpoint
-from dynamo.sglang._compat import override_server_args, sglang_has_wide_mm_pad_values
+from dynamo.sglang._compat import override_server_args, sglang_mm_routing_mode
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import (
     kv_event_block_size,
     kv_metrics_block_values,
     local_dp_rank_bounds,
+    local_fpm_rank_groups,
     publishes_kv_events,
 )
 from dynamo.sglang.gateway import (
@@ -418,9 +419,10 @@ class DynamoSglangPublisher:
                 )
             connect_ip = kv_event_connect_ip(base_ep)
             # Event tokens carry SGLang's own multimodal pad values on builds
-            # with sgl-project/sglang#43043; the normalizer excludes them.
+            # with sgl-project/sglang#43043; the normalizer maps labeled spans
+            # and excludes the rest.
             # Accepted caller hashes also produce wide values on non-Kimi models.
-            engine_owned_mm_identity = sglang_has_wide_mm_pad_values()
+            mm_routing = sglang_mm_routing_mode(self.engine, self.server_args)
 
             # Determine DP attention configuration
             dp_ranks = get_local_dp_rank_range(self.server_args)
@@ -457,7 +459,8 @@ class DynamoSglangPublisher:
                     enable_local_indexer=self.dynamo_args.enable_local_indexer,
                     dp_rank=dp_rank,
                     kv_state_endpoint=self.dynamo_args.kv_state_endpoint,
-                    engine_owned_mm_identity=engine_owned_mm_identity,
+                    engine_owned_mm_identity=mm_routing.engine_owned_mm_identity,
+                    mm_request_cache_scope=mm_routing.request_cache_scope,
                     idempotent_stores=True,
                 )
                 self.kv_publishers.append(publisher)
@@ -490,20 +493,13 @@ class DynamoSglangPublisher:
             )
             return []
 
-        # FPM uses per-scheduler IPC endpoints suffixed by dp_rank.
-        # Unlike KV events (per-request, routed), every scheduler emits FPM
-        # independently — subscribe to all local DP ranks.
-        dp_ranks = range(*local_dp_rank_bounds(self.server_args))
-
         relays = []
-        for dp_rank in dp_ranks:
-            zmq_ep = f"{ipc_name}.{dp_rank}"
-            relay = FpmEventRelay(
-                endpoint=self.generate_endpoint,
-                zmq_endpoint=zmq_ep,
+        for ranks in local_fpm_rank_groups(self.server_args):
+            sockets = [f"{ipc_name}.{rank}" for rank in ranks]
+            relay = FpmEventRelay.for_ranks(
+                self.generate_endpoint, ranks.start, sockets
             )
             relays.append(relay)
-            logging.info(f"FPM relay for dp_rank={dp_rank} subscribing to {zmq_ep}")
         self.fpm_relays = relays
         return self.fpm_relays
 

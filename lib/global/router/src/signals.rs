@@ -34,6 +34,10 @@ pub struct LoadReport {
     /// How many requests the pool's workers can run at once, as they report
     /// it. `None` if any worker has not.
     pub max_concurrency: Option<u64>,
+    /// Uncached prompt tokens waiting for or undergoing prefill across every
+    /// model the pool serves, as reported by its schedulers. `None` when the
+    /// Relay has no complete scheduler view.
+    pub active_prefill_tokens: Option<u64>,
     /// How often the Relay reports.
     pub window: Duration,
 }
@@ -42,7 +46,7 @@ pub struct LoadReport {
 /// resource that can run out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PoolOccupancy {
-    /// The fuller of the two.
+    /// The fuller of `slots` and `kv`.
     pub load: f64,
     /// Requests in flight over the requests the pool can run at once.
     pub slots: f64,
@@ -50,6 +54,10 @@ pub struct PoolOccupancy {
     /// running request holds now, over the pool's KV blocks. `None` until
     /// the Relay has a complete KV view of the pool.
     pub kv: Option<f64>,
+    /// Uncached prompt tokens waiting for or undergoing prefill across every
+    /// model the pool serves, from the selected Relay report. `None` when the
+    /// Relay has no complete scheduler view.
+    pub active_prefill_tokens: Option<u64>,
 }
 
 /// What the load-aware selectors know about each pool besides the catalog:
@@ -233,6 +241,7 @@ impl PoolSignals {
             load: kv.map_or(slots, |kv| slots.max(kv)),
             slots,
             kv,
+            active_prefill_tokens: current.report.active_prefill_tokens,
         })
     }
 
@@ -272,6 +281,7 @@ mod tests {
             in_flight: 64,
             generating: 32,
             max_concurrency: Some(128),
+            active_prefill_tokens: None,
             window: Duration::from_secs(20),
         }
     }
@@ -350,7 +360,14 @@ mod tests {
             incarnation: 1,
         };
         let window = Duration::from_secs(20);
-        signals.record_load(&blue, RELAY, half_full());
+        signals.record_load(
+            &blue,
+            RELAY,
+            LoadReport {
+                active_prefill_tokens: Some(40_000),
+                ..half_full()
+            },
+        );
         signals.record_kv(&blue, RELAY, 8000, 16384, window);
         signals.record_load(&green, RELAY, half_full());
         signals.record_load(
@@ -359,6 +376,7 @@ mod tests {
             LoadReport {
                 in_flight: 16,
                 generating: 8,
+                active_prefill_tokens: Some(12_000),
                 ..half_full()
             },
         );
@@ -367,10 +385,19 @@ mod tests {
         let occupancy = signals.occupancy(&blue).unwrap();
         assert_eq!(occupancy.slots, 16.0 / 128.0);
         assert_eq!(occupancy.kv, Some(2000.0 / 16384.0));
+        assert_eq!(occupancy.active_prefill_tokens, Some(12_000));
         assert_eq!(signals.occupancy(&green).unwrap().slots, 0.5);
+        assert_eq!(
+            signals.occupancy(&green).unwrap().active_prefill_tokens,
+            None
+        );
 
         signals.record_load(&blue, other, half_full());
         assert_eq!(signals.occupancy(&blue).unwrap().slots, 0.5);
+        assert_eq!(
+            signals.occupancy(&blue).unwrap().active_prefill_tokens,
+            None
+        );
 
         signals.record_load(
             &blue,
@@ -380,11 +407,10 @@ mod tests {
                 ..half_full()
             },
         );
-        assert_eq!(signals.occupancy(&blue).unwrap().slots, 0.5);
-        assert_eq!(
-            signals.occupancy(&blue).unwrap().kv,
-            Some(16000.0 / 16384.0)
-        );
+        let occupancy = signals.occupancy(&blue).unwrap();
+        assert_eq!(occupancy.slots, 0.5);
+        assert_eq!(occupancy.kv, Some(16000.0 / 16384.0));
+        assert_eq!(occupancy.active_prefill_tokens, Some(40_000));
 
         let restarted = RelaySource {
             runtime_id: RELAY.runtime_id,

@@ -95,7 +95,7 @@ Readiness follows Dynamo's namespace-wide worker dependencies:
 - `UNAVAILABLE`: availability is authoritative but a required role or live worker is missing.
 - `UNKNOWN`: a participating endpoint has not yet produced an authoritative availability snapshot.
 
-Legacy cards expose weaker fallback gating. Duplicate roles are facts, not a failure verdict.
+Once availability is authoritative, a card without a `worker_type` keeps its topology `UNAVAILABLE`. Duplicate roles are facts, not a failure verdict.
 LoRA readiness also checks adapter membership. A ready model does not identify an inference ingress.
 
 ## Pool Load

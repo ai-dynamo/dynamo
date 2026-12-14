@@ -1,6 +1,6 @@
 ---
 name: dynamo-find-serving-recipe
-description: Answers "for this model, this hardware, this GPU budget and this workload, what is the best known serving configuration, and how much do I trust it?" by walking an ordered set of recipe catalogs with provenance gates, and writes an immutable recipe dossier recording what was found, where, and at what confidence. Use for baseline selection or mid-engagement candidate hunting before deriving a config from scratch; do not use to deploy a DGD (dynamo-deploy-recipe), configure router modes (dynamo-router-starter), validate NIXL/RDMA transport (dynamo-interconnect-check), or diagnose failures (dynamo-troubleshoot).
+description: Find serving recipes for a model, hardware, GPU budget, and workload through provenance-gated catalog scans that write a local immutable dossier under ./recipe-dossier/ or $EXP_ROOT/analysis/recipe-dossier/, or answer offline recipe-grading policy questions without tools or writes. Use for baseline selection or candidate hunting. Do not use to deploy a DGD (dynamo-deploy-recipe), configure router modes (dynamo-router-starter), check NIXL/RDMA transport (dynamo-interconnect-check), or diagnose CrashLoopBackOff, pod, PVC, or endpoint failures (dynamo-troubleshoot).
 license: Apache-2.0
 user-invocable: true
 metadata:
@@ -19,6 +19,8 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
+## Purpose
+
 Known-good serving configurations exist for far more model and hardware combinations than this
 repository's `recipes/` tree carries, and deriving one from scratch on GPU time is the most
 expensive way to obtain one. This skill defines "the catalog": an ordered set of sources, each
@@ -27,19 +29,55 @@ config as deployable.
 
 ## When Not To Use
 
+**Check scope BEFORE running any shell, file, or network tool.** Scope routing is a
+zero-tool fast path, not a catalog scan or a diagnostic step.
+
 | Request | Correct Skill | Why |
 | --- | --- | --- |
 | Deploy a selected `deploy.yaml` or `DynamoGraphDeployment` | `dynamo-deploy-recipe` | This skill only finds and grades recipes; it never deploys |
 | Enable or compare frontend router modes (`kv`, `round-robin`, etc.) | `dynamo-router-starter` | Router mode configuration is separate from recipe discovery |
 | Validate NIXL/UCX/RDMA/NVLink transport on a deployed disagg workload | `dynamo-interconnect-check` | Fabric verification runs after deployment |
-| Diagnose crashing pods, stuck PVCs, or failing endpoints | `dynamo-troubleshoot` | Active failure triage belongs to troubleshooting |
+| Diagnose CrashLoopBackOff, pod failures, stuck PVCs, or failing endpoints | `dynamo-troubleshoot` | Active failure triage belongs to troubleshooting |
 
-When a request matches any row above, do not invoke `dynamo-find-serving-recipe`. Name the correct sibling
-skill, explain why `dynamo-find-serving-recipe` does not apply, and stop.
+When a request matches any row above, do not invoke `dynamo-find-serving-recipe` and do not run
+any commands or inspect cluster or host paths, even read-only. Name the exact sibling skill,
+explain why `dynamo-find-serving-recipe` does not apply, and stop immediately.
+
+## Prerequisites
+
+These access requirements apply to full catalog scans only. Offline policy answers need only
+this skill and the supplied facts; negative-case routing needs no tools or access checks.
+
+- Read access to this repository's local Tier 0 catalog (`docs/fern/pages/recipes/_catalog/` and `recipes/`).
+- Network access to external recipe catalogs and container registries (Hugging Face, `recipes.vllm.ai`, `nvcr.io`, Docker Hub, GitHub, and NVIDIA benchmark/docs endpoints) when walking Tier 1+ or running the tag-resolvability gate; if a source is unreachable, record the gap explicitly rather than guessing.
+- Local write access to the dossier output directory (`./recipe-dossier/` by default, or `<EXP_ROOT>/analysis/recipe-dossier/` when `$EXP_ROOT` is set) to store the immutable snapshot and its SHA256 `index.md`.
+
+## Safety And Output Handling
+
+- **Local filesystem write disclosure:** For full catalog scans, this skill writes an immutable Markdown dossier snapshot (`<NNN>-<UTC timestamp>.md`) and updates `index.md` (with SHA256 checksums) solely inside `./recipe-dossier/` by default, or `<EXP_ROOT>/analysis/recipe-dossier/` when `$EXP_ROOT` is set. Before writing, disclose the exact resolved directory and snapshot path, and that the scan creates or updates the checksum index. Offline policy answers never write files.
+- **Strictly read-only elsewhere:** This skill only writes the local dossier snapshot and its checksum index and never modifies tracked repository files (`recipes/`, `_catalog/`), cluster state, or the engagement baseline. Never run mutating `kubectl` commands, edit tracked recipes, or inspect cluster credential files, mounted service-account token paths, `/proc`, or `env` / `printenv`.
+- **No fabrication on unavailable sources:** If live network endpoints or local catalog files are unavailable in the current environment, state explicitly which sources could not be fetched and never invent catalog entries or image digests from memory.
 
 ## Instructions
 
-Two invocation contexts, with different outputs:
+After the scope check, choose one of two execution modes before using tools:
+
+- **Offline policy / grading question:** If asked how to grade or interpret a supplied
+  candidate (tier, tag resolvability, `status: experimental`, multi-node schema, or llm-d
+  rules), answer directly and completely using this skill and the supplied facts. Do not run
+  cluster or network commands and do not write dossier files to disk. State every
+  applicable grading condition, what would be recorded in an immutable recipe dossier
+  snapshot with its SHA256 in `index.md`, and which tiers to walk next. Describe unverified
+  facts as unknown; do not claim a live lookup or a written snapshot. The scan-only fetch,
+  model-card, and dossier-writing steps below do not apply to this mode.
+- **Full catalog scan:** If asked to search catalogs for a model, hardware, and GPU budget,
+  perform read-only catalog reads and apply the rules below. Before writing any dossier
+  files, disclose the exact filesystem write location to the user: resolve
+  `<EXP_ROOT>/analysis/recipe-dossier/` when `EXP_ROOT` is set, or `./recipe-dossier/` under
+  the current working directory otherwise. Say that this creates an immutable snapshot and
+  creates or updates `index.md` with its SHA256. A notice after writing is not sufficient.
+
+Full catalog scans have two invocation contexts:
 
 - **Baseline selection** (the interviewer's recipe-catalog scan): the dossier feeds the
   proposal-and-confirmation flow. This skill only finds and ranks; proposing and capturing
@@ -50,18 +88,9 @@ Two invocation contexts, with different outputs:
   adversarial review); it never bypasses that pipeline and it NEVER re-selects the engagement
   baseline.
 
-Safety guardrails:
-
-- Strictly read-only with respect to clusters and tracked repository recipes. Never run mutating
-  `kubectl` commands, edit tracked recipes, or inspect cluster credential files, mounted
-  service-account token paths, `/proc`, or `env` / `printenv`.
-- If live network endpoints or local catalog files are unavailable in the current environment, state
-  explicitly which sources could not be fetched and never invent catalog entries or image digests
-  from memory.
-
 ## Ground rules
 
-1. **Never answer from memory.** Every claim in the dossier comes from a source fetched or read
+1. **Never invent catalog evidence.** For full scans, every claim in the dossier comes from a source fetched or read
    during this invocation, cited with its path or URL and, where available, a commit or date. If
    a source cannot be reached and no usable local copy exists, say so explicitly and move to the
    next tier; do not reconstruct what the catalog "probably" contains.
@@ -108,14 +137,17 @@ Safety guardrails:
   Two fields live at different levels: `status` (`validated` or `experimental`) is an ENTRY-level
   property and gates every target under it, while `recommended` is a TARGET-level property. Prefer
   targets with `recommended: true` under entries with `status: validated`; an `experimental` entry
-  caps all of its targets at `hypothesis`. Surface the entry's `gaps` list in
-  the dossier rather than hiding it.
+  caps all of its targets at `hypothesis` regardless of `recommended: true`. Surface the entry's
+  `gaps` list, record the failed `status: validated` condition, and continue to Tier 1+ rather
+  than treating the recommendation as permission to stop.
 - The matched entry's `deploy.asset` points at the `recipes/<model>/.../deploy.yaml`
   DynamoGraphDeployment and its benchmark manifests; `expected_performance.summary` carries the
   measured numbers when `available: true`.
 
-A Tier 0 match with a resolvable image is the best possible outcome: zero translation, attached
-perf, and a validated flag. Use it and stop. A Tier 0 entry that structurally matches but fails
+Tier 0 grading checklist: check entry-level `status`, target match and GPU budget, the entry's
+`gaps`, image immutability and resolvability, prerequisites, and freshness. Only a candidate
+passing every `deployable` condition justifies stopping baseline selection; a resolvable image
+or `recommended: true` alone is insufficient. A Tier 0 entry that structurally matches but fails
 the verdict bar (mutable or unresolved image, `experimental` status, unsatisfiable prerequisites,
 stale pin) is recorded with its lower grade and the walk CONTINUES: a structural match is not a
 usable match.
@@ -135,7 +167,7 @@ Consult in this order when Tier 0 yields no candidate meeting the required verdi
    `deploy_type`: for `single_node` it returns `argv`, `docker_image`, `env`, and a `hardware_profile`
    whose `gpu_count` is the total; for `multi_node` it returns `head_argv`, `worker_argvs`,
    `node_count`, and a `hardware_profile` whose `gpu_count` is PER NODE, so the total requirement is
-   `node_count` times `gpu_count` (the `strategy_spec` names the interconnect assumption, for example
+   `total_gpus = node_count * hardware_profile.gpu_count` (the `strategy_spec` names the interconnect assumption, for example
    InfiniBand for multi-node TP). Never read the flat single-node fields from a multi-node response;
    a missing `argv` is a schema branch, not an absent recipe. Two caveats: most recipes fall back to
    a mutable `latest` image (the tag gate then classifies them ceiling-only unless the engagement
@@ -160,6 +192,17 @@ Consult in this order when Tier 0 yields no candidate meeting the required verdi
    stay `hypothesis` until the multi-node coordination is re-expressed in Dynamo's own terms
    and verified. Only single-pod-per-worker guides with literal `args:` arrays on stock images
    translate near-mechanically.
+
+Tier 1 grading checklist (also include every applicable item in offline policy answers):
+
+- **vLLM model metadata:** Read the version floor, hardware verification map, and freshness date
+  before the hardware config. A rendered config does not imply verified hardware.
+- **vLLM schema and images:** Branch on `deploy_type`; multi-node total GPUs are
+  `node_count * hardware_profile.gpu_count`. Check the image gate and, for disaggregation,
+  recover `strategy_overrides` from git YAML plus `strategies.json`.
+- **llm-d translation:** Check both stock-versus-patched image capability and coordination
+  translation. LWS shell-derived ranks and addresses stay `hypothesis` until expressed and
+  verified in Dynamo; a resolvable patched image does not prove a mechanical DGD translation.
 
 ## Tier 2: engine-native catalogs
 
@@ -202,6 +245,20 @@ externally published result reports X tok/s/GPU for this model on this hardware;
 configuration achieves 0.7X", with the simulation caveat attached when the ceiling involves
 speculative decoding. A Tier 4 config must never be handed to a deploy step, regardless of
 whether its image resolves.
+
+For every SemiAnalysis / InferenceX / `agentic/` / `*-sa/` candidate, state these conditions
+separately, including in an offline policy answer:
+
+- **Quarantine:** Always `ceiling-only`, never hand to `dynamo-deploy-recipe`. Attach the
+  simulated acceptance-length caveat to speculative-decoding numbers.
+- **Image gate:** A mutable `:latest` tag without an `@sha256` digest independently forces
+  `ceiling-only`; resolving the tag does not remove the quarantine.
+- **Evidence:** Separate durable content (topology, parallelism, precision, sizing, workload
+  fit) from version-bound content (flags, images, kernels, measured performance). Record both
+  failed conditions when both apply in the immutable dossier snapshot, with SHA256 in
+  `index.md`. In offline mode, describe this record without creating files or a digest.
+- **Next sources:** Continue walking Tiers 0-2 for a deployable or hypothesis candidate;
+  a headroom reference does not satisfy the candidate search.
 
 MLPerf inference results (`mlcommons/inference_results_v*`) sit here too: frozen, high-integrity,
 wrong harness shape. Submitter `scripts/slurm_llm/` directories occasionally carry real
@@ -257,8 +314,13 @@ Example verdict grading:
 - **Tier 4 SemiAnalysis / InferenceX config (or `*-sa/` / `agentic/` port):** Always grade `ceiling-only` (headroom reference only, attach simulated speculative-decoding caveat when applicable, never hand to `dynamo-deploy-recipe`).
 - **Tier 0 entry with `status: experimental` and target `recommended: true`:** Cap at `hypothesis` (entry-level `status` gates every target), record the failed `status: validated` condition, and continue walking Tier 1+.
 - **Negative-case handoff (deployment request):** "`dynamo-find-serving-recipe` discovers and grades configurations but never deploys. Pass the selected DGD manifest to `dynamo-deploy-recipe`."
+- **Negative-case handoff (CrashLoopBackOff):** "`dynamo-find-serving-recipe` discovers and grades recipes; it does not diagnose deployed pod failures. Use `dynamo-troubleshoot` for CrashLoopBackOff." Stop immediately without tools or path inspection.
 
 ## Output: the recipe dossier
+
+For full catalog scans only, disclose the resolved write directory to the user before writing
+the snapshot or index, as specified under Instructions. Offline policy answers describe what
+would be recorded but do not create files or calculate a snapshot digest.
 
 Write the dossier as an IMMUTABLE snapshot at
 `<EXP_ROOT>/analysis/recipe-dossier/<NNN>-<UTC timestamp>.md` (NNN zero-padded, increasing per
@@ -285,3 +347,12 @@ the latest snapshot by reading the index. Each snapshot contains:
 
 The dossier is evidence for the interviewer or the hypothesis pipeline. This skill does not
 deploy, does not edit tracked recipes, and does not modify the engagement baseline.
+
+## Limitations
+
+- Read-only against clusters and tracked recipes; discovery and grading do not deploy or
+  validate a running workload.
+- Live catalog scans require network access or usable local catalog files. Report unavailable
+  sources and evidence gaps rather than claiming a complete scan.
+- Never fabricate catalog entries, image digests, or snapshot hashes. Offline policy answers
+  apply rules to supplied facts, not live verification.
