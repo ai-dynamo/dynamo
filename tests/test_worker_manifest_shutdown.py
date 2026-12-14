@@ -69,6 +69,22 @@ def test_recipe_and_gaie_workers_replace_the_shell():
     assert not violations, "Worker commands need exec: " + ", ".join(violations)
 
 
+def test_planner_frontends_replace_the_shell():
+    planner = REPO_ROOT / "components/src/dynamo/planner/tests"
+    paths = sorted((planner / "manual/perf_test_configs").glob("*.yaml"))
+    paths += sorted((planner / "data/profiling_results").rglob("*.yaml"))
+    frontend = re.compile(r"\bpython3? -m dynamo\.frontend\b")
+    violations = []
+    for path in paths:
+        for resource in yaml.safe_load_all(path.read_text(encoding="utf-8")):
+            for container in worker_containers(resource):
+                for arg in container["args"]:
+                    for match in frontend.finditer(arg):
+                        if not arg[: match.start()].rstrip().endswith("exec"):
+                            violations.append(str(path.relative_to(REPO_ROOT)))
+    assert not violations, "Frontend commands need exec: " + ", ".join(violations)
+
+
 @pytest.mark.parametrize(
     "manifest",
     [

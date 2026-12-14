@@ -43,7 +43,7 @@ spec:
             - /bin/sh
             - -c
           args:
-            - "python3 -m dynamo.frontend --http-port 8000"
+            - "exec python3 -m dynamo.frontend --http-port 8000"
     worker:
       envFromSecret: hf-token-secret
       componentType: worker
