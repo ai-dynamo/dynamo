@@ -638,7 +638,7 @@ impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Valu
         &self,
         input: SingleIn<serde_json::Value>,
     ) -> Result<ManyOut<Annotated<serde_json::Value>>, Error> {
-        self.generate_with(input, Ok).await
+        self.generate_with(input, None, Ok).await
     }
 }
 
@@ -648,6 +648,7 @@ impl RawEngineAdapter {
     pub(crate) async fn generate_with<U>(
         &self,
         input: SingleIn<serde_json::Value>,
+        endpoint: Option<crate::EndpointType>,
         decode: fn(serde_json::Value) -> Result<U, DynamoError>,
     ) -> Result<ManyOut<Annotated<U>>, Error>
     where
@@ -667,7 +668,9 @@ impl RawEngineAdapter {
 
         // No first-token signal: raw media engines are aggregated-only, never
         // a disagg decode peer.
-        let gen_ctx = GenerateContext::with_metadata(ctx.clone(), None, handle.metadata().clone());
+        let mut gen_ctx =
+            GenerateContext::with_metadata(ctx.clone(), None, handle.metadata().clone());
+        gen_ctx.endpoint = endpoint;
         let chunks = self
             .engine
             .generate(request, gen_ctx)

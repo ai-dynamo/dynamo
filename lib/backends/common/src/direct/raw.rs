@@ -11,9 +11,9 @@ use dynamo_frontend_protocols::openai::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
-use crate::RawEngine;
 use crate::adapter::RawEngineAdapter;
 use crate::error::{invalid_argument, stream_incomplete};
+use crate::{EndpointType, RawEngine};
 
 const SUPPORTED: ModelType = ModelType::Chat
     .union(ModelType::Completions)
@@ -47,33 +47,40 @@ pub(super) struct RawDispatch {
     pub(super) engines: parking_lot::RwLock<HashMap<u64, Arc<dyn RawEngine>>>,
 }
 
+pub(super) trait RawRequest: Data + Serialize {
+    const ENDPOINT: EndpointType;
+    type Response: Data + DeserializeOwned;
+}
+
+impl RawRequest for NvCreateChatCompletionRequest {
+    const ENDPOINT: EndpointType = EndpointType::Chat;
+    type Response = NvCreateChatCompletionStreamResponse;
+}
+
+impl RawRequest for NvCreateCompletionRequest {
+    const ENDPOINT: EndpointType = EndpointType::Completion;
+    type Response = NvCreateCompletionResponse;
+}
+
+impl RawRequest for NvCreateAudioSpeechRequest {
+    const ENDPOINT: EndpointType = EndpointType::Audios;
+    type Response = NvAudioSpeechResponse;
+}
+
 impl RawDispatch {
     pub(super) fn register(self: &Arc<Self>, drt: &DistributedRuntime) -> Result<(), Error> {
-        drt.register_direct_dispatch::<
-            NvCreateChatCompletionRequest,
-            Annotated<NvCreateChatCompletionStreamResponse>,
-        >(self.clone())?;
-        drt.register_direct_dispatch::<
-            NvCreateCompletionRequest,
-            Annotated<NvCreateCompletionResponse>,
-        >(self.clone())?;
-        drt.register_direct_dispatch::<
-            NvCreateAudioSpeechRequest,
-            Annotated<NvAudioSpeechResponse>,
-        >(self.clone())
+        drt.register_direct_dispatch::<NvCreateChatCompletionRequest, _>(self.clone())?;
+        drt.register_direct_dispatch::<NvCreateCompletionRequest, _>(self.clone())?;
+        drt.register_direct_dispatch::<NvCreateAudioSpeechRequest, _>(self.clone())
     }
 }
 
 #[async_trait]
-impl<T, U> StreamingDispatch<T, Annotated<U>> for RawDispatch
-where
-    T: Data + Serialize,
-    U: Data + DeserializeOwned,
-{
+impl<T: RawRequest> StreamingDispatch<T, Annotated<T::Response>> for RawDispatch {
     async fn generate(
         &self,
         request: SingleIn<AddressedRequest<T>>,
-    ) -> Result<ManyOut<Annotated<U>>, Error> {
+    ) -> Result<ManyOut<Annotated<T::Response>>, Error> {
         let (addressed, context) = request.into_parts();
         let timeout = addressed.establish_timeout();
         let (request, _, instance) = addressed.into_parts();
@@ -83,11 +90,15 @@ where
             let value = serde_json::to_value(request)
                 .map_err(|_| invalid_argument("cannot encode raw request"))?;
             RawEngineAdapter::new(engine)
-                .generate_with(Context::rejoin(value, context), |value| {
-                    // Serde errors can include the entire offending payload.
-                    serde_json::from_value(value)
-                        .map_err(|_| stream_incomplete("invalid raw response"))
-                })
+                .generate_with(
+                    Context::rejoin(value, context),
+                    Some(T::ENDPOINT),
+                    |value| {
+                        // Serde errors can include the entire offending payload.
+                        serde_json::from_value(value)
+                            .map_err(|_| stream_incomplete("invalid raw response"))
+                    },
+                )
                 .await
         };
         // The adapter starts its cancellation monitor once the engine returns a stream.
@@ -103,7 +114,7 @@ where
         _instance: Instance,
         _address: String,
         _input: ManyIn<T>,
-    ) -> Result<ManyOut<Annotated<U>>, Error> {
+    ) -> Result<ManyOut<Annotated<T::Response>>, Error> {
         Err(invalid_argument("this endpoint accepts unary requests only").into())
     }
 }

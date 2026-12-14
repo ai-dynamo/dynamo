@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 
+use crate::EndpointType;
 use crate::error::DynamoError;
 
 pub use crate::first_token::FirstTokenNotifier;
@@ -40,6 +41,7 @@ pub use dynamo_runtime::engine::AsyncEngineContext;
 /// Per-request handle wrapping the runtime context. `Deref`s to
 /// `dyn AsyncEngineContext` so engine code uses it transparently.
 pub struct GenerateContext {
+    pub(crate) endpoint: Option<EndpointType>,
     inner: Arc<dyn AsyncEngineContext>,
     first_token: Option<FirstTokenNotifier>,
     metadata: BTreeMap<String, String>,
@@ -51,6 +53,7 @@ impl GenerateContext {
         first_token: Option<watch::Sender<bool>>,
     ) -> Self {
         Self {
+            endpoint: None,
             inner,
             first_token: FirstTokenNotifier::for_request(first_token, None, "", None),
             metadata: BTreeMap::new(),
@@ -63,6 +66,7 @@ impl GenerateContext {
         metadata: BTreeMap<String, String>,
     ) -> Self {
         Self {
+            endpoint: None,
             inner,
             first_token: FirstTokenNotifier::for_request(first_token, None, "", None),
             metadata,
@@ -76,10 +80,16 @@ impl GenerateContext {
         metadata: BTreeMap<String, String>,
     ) -> Self {
         Self {
+            endpoint: None,
             inner,
             first_token,
             metadata,
         }
+    }
+
+    /// The typed route selected by direct raw dispatch, before JSON serialization.
+    pub fn endpoint(&self) -> Option<EndpointType> {
+        self.endpoint
     }
 
     /// Clone the underlying runtime context Arc — for spawned tasks

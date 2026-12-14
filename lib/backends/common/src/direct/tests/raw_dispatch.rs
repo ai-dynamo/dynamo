@@ -34,12 +34,14 @@ impl crate::RawEngine for FakeRaw {
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<Value, DynamoError>>, DynamoError> {
         if let Some(prompt) = request.get("prompt") {
+            assert_eq!(ctx.endpoint(), Some(crate::EndpointType::Completion));
             let response = json!({
                 "id": ctx.id(), "created": 1, "object": "text_completion", "model": "speech",
                 "choices": [{"index": 0, "text": prompt, "finish_reason": "stop", "logprobs": null}]
             });
             return Ok(futures::stream::iter([Ok(response)]).boxed());
         }
+        assert_eq!(ctx.endpoint(), Some(crate::EndpointType::Audios));
         if request["input"] == "stall" {
             return std::future::pending().await;
         }
