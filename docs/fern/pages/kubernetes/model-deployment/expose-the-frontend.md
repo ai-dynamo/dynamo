@@ -50,19 +50,25 @@ The operator creates the Ingress object; the controller provisions the actual ad
 
 ## Option 2: A LoadBalancer Service
 
-To skip an Ingress and use a cloud load balancer directly, expose the Frontend Service as `type: LoadBalancer`:
+To skip an Ingress and use a cloud load balancer directly, create a second Service of `type: LoadBalancer` next to the operator-created `<name>-frontend` Service. `kubectl expose service` copies the selector and port 8000 from that Service:
 
 ```bash
-kubectl expose deployment <name>-frontend \
-  --type=LoadBalancer --port=8000 --target-port=8000 \
+kubectl expose service <name>-frontend \
+  --name=<name>-frontend-lb --type=LoadBalancer \
+  --labels=app.kubernetes.io/name=<name>-frontend-lb \
   -n <namespace>
 ```
 
+`--labels` replaces the labels that would otherwise be copied from `<name>-frontend`, so the new Service does not carry the operator's Dynamo discovery labels.
+
 ```bash
-kubectl get svc <name>-frontend -n <namespace> -w   # wait for EXTERNAL-IP
+kubectl get svc <name>-frontend-lb -n <namespace> -w   # wait for EXTERNAL-IP
 ```
 
 Send requests to the external IP on port 8000.
+
+> [!NOTE]
+> Do not change the type of `<name>-frontend` itself (for example with `kubectl patch svc`). The operator manages that Service and resets it to `ClusterIP`, and the `nvidia.com/v1beta1` API has no field that sets its type. The DGD does not own `<name>-frontend-lb`: put any cloud load-balancer annotations on it, and delete it with `kubectl delete svc <name>-frontend-lb -n <namespace>` when you delete the deployment.
 
 ## Option 3: The Inference Gateway (GAIE)
 
