@@ -222,7 +222,7 @@ Use `dynamo_kv_router::plugins::testing` from the classifier crate's test module
 
 ## Hold Queued Requests With a Dispatch Gate
 
-`classify` cannot wait: it runs under the router-wide classifier lock. To hold a request until another finishes or a paused session resumes, return a dispatch gate. The queue keeps the request's order, class budget, expiry and wakeups; the gate only answers whether a lane's head may go now. The gate API is experimental, in `plugins::experimental::dispatch_gate`.
+`classify` cannot wait: it runs under the router-wide classifier lock. To hold a request until another finishes or a paused session resumes, return a dispatch gate. The queue keeps the request's order, class budget, expiry and wakeups; the gate can rank lane heads and decide which may dispatch. The gate API (`DispatchGate`, `DispatchDecision`, `DispatchHead`, `DispatchRecheck`, and `LaneKey`) is experimental, in `plugins::experimental::dispatch_gate`.
 
 Give every request the gate may hold a lane key, so a hold blocks only that lane:
 
@@ -254,10 +254,10 @@ impl DispatchGate for SessionGate {
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
         let info = head.info();
         match self.room_for(info.session_context(), info.isl_tokens()) {
-            Some(worker) => DispatchDecision::Go { target: Some(worker) },
+            Some(worker) => DispatchDecision::go(Some(worker)),
             // Held long enough: let it go and leave placement to the selector.
             None if Instant::now() >= head.queued_at() + self.max_hold => {
-                DispatchDecision::Go { target: None }
+                DispatchDecision::go(None)
             }
             None => DispatchDecision::Hold { until: Some(head.queued_at() + self.max_hold) },
         }
@@ -273,7 +273,9 @@ impl DispatchGate for SessionGate {
 }
 ```
 
+- If the gate ranks requests across lanes, implement the optional `prepare` method. Call `can_dispatch(lane_key, request_id, target)` in preference order, using a `LaneKey` derived from the same value passed to `set_lane_key`. The callback returns true when the request heads that lane and passes the router's capacity check for the proposed target. Stop at the first match. The router can call `prepare` to check readiness and wakes the selected lane only when draining the queue. Record reservations in `dispatched`.
 - Keep `check` a read with no waiting; Dynamo may ask it more than once about one head.
+- Use `DispatchDecision::Go { target, backend_priority: Some(priority) }` to override the backend priority set during classification; `DispatchDecision::go(target)` preserves that priority.
 - Call `notify` on the handle from `attach` when what the gate waits for changes. Freed worker capacity alone does not re-ask a held request.
 - Release state from `on_event` on `Completed` and `Aborted`, including when a client cancels.
 
