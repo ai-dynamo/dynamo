@@ -34,8 +34,7 @@ ChatCompletionFactory = Callable[
 #: return the engine request holding that prefix once updates end. Cancellation
 #: must complete engine cleanup before returning. Takes the same tool options as
 #: ``ChatCompletionFactory`` so both render one prefix. The last argument reports
-#: whether the turn was committed; once it is, the prefill must not feed more
-#: text, because the final answer sends whatever the held request lacks.
+#: a commit; after it, feed nothing: the answer sends what the held request lacks.
 TextPrefillFactory = Callable[
     [
         list[dict[str, Any]],
@@ -494,11 +493,8 @@ def build_realtime_text_factories(
                     [*messages, {"role": "user", "content": text}],
                     tool_options,
                 )
-                # A commit during the render handed the turn to the answer. A
-                # chunk fed now would run as its own engine step that the answer
-                # waits for, so keep the held prefix and let the answer send the
-                # rest. Check again after any await before feed(), so commit()
-                # cannot land between the check and the feed.
+                # Once committed, the answer sends the rest; feeding now adds an engine
+                # step it waits on. Recheck after every await before feed().
                 if committed():
                     break
                 if held is not None and not held.extends(token_ids):
