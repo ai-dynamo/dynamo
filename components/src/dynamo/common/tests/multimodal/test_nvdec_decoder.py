@@ -386,8 +386,37 @@ def test_mp4_index_incomplete(data, incomplete):
         _box(b"mdat"),
         _box(b"uuid", bytes(16)),
         (1).to_bytes(4, "big") + b"free" + (16).to_bytes(8, "big"),
+        *[
+            _box(box)
+            for box in (
+                b"junk",
+                b"pdin",
+                b"PICT",
+                b"pnot",
+                b"styp",
+                b"sidx",
+                b"meta",
+                b"prfl",
+                b"emsg",
+            )
+        ],
     ],
-    ids=["free", "wide", "mdat", "uuid", "extended-free"],
+    ids=[
+        "free",
+        "wide",
+        "mdat",
+        "uuid",
+        "extended-free",
+        "junk",
+        "pdin",
+        "PICT",
+        "pnot",
+        "styp",
+        "sidx",
+        "meta",
+        "prfl",
+        "emsg",
+    ],
 )
 @pytest.mark.parametrize("ftyp", [_FTYP, b""], ids=["ftyp", "no-ftyp"])
 def test_mp4_index_incomplete_with_leading_boxes(prefix, ftyp):
@@ -396,6 +425,19 @@ def test_mp4_index_incomplete_with_leading_boxes(prefix, ftyp):
     assert not nd._mp4_index_incomplete(
         prefix + ftyp + _FRAGMENTED_MOOV + _box(b"moof") + _box(b"mdat", b"x")
     )
+
+
+@pytest.mark.parametrize(
+    "brand", [b"avif", b"avis", b"mif1", b"msf1", b"heic", b"heix", b"hevc", b"hevx"]
+)
+def test_mp4_index_incomplete_with_image_brand(brand):
+    ftyp = _box(b"ftyp", brand + bytes(4))
+    assert nd._mp4_index_incomplete(ftyp + _FRAGMENTED_MOOV)
+    assert nd._mp4_index_incomplete(ftyp + _FRAGMENTED_MOOV[:-2])
+    assert not nd._mp4_index_incomplete(
+        ftyp + _FRAGMENTED_MOOV + _box(b"moof") + _box(b"mdat", b"x")
+    )
+    assert not nd._mp4_index_incomplete(ftyp + _box(b"meta"))
 
 
 def test_decode_rejects_mp4_without_a_complete_index(monkeypatch):

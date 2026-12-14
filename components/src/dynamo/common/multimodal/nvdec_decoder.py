@@ -136,20 +136,23 @@ def _moov_indexes_a_sample(moov: memoryview) -> bool:
 
 
 def _is_mp4_video(data: bytes) -> bool:
-    """Recognize MP4 headers after padding or media boxes, excluding images."""
+    """Recognize video boxes or a non-image brand after complete leading boxes."""
     offset = 0
+    video_ftyp = False
     while offset + 8 <= len(data):
         size, box = struct.unpack_from(">I4s", data, offset)
+        if box in (b"moov", b"moof"):
+            return True
         header = 8
         if size == 1:
             if offset + 16 > len(data):
-                return box in (b"ftyp", b"moov", b"moof")
+                return video_ftyp or box == b"ftyp"
             (size,) = struct.unpack_from(">Q", data, offset + 8)
             header = 16
         elif size == 0:
             size = len(data) - offset
         if box == b"ftyp":
-            return data[offset + header : offset + header + 4] not in (
+            video_ftyp = data[offset + header : offset + header + 4] not in (
                 b"avif",
                 b"avis",
                 b"mif1",
@@ -159,14 +162,10 @@ def _is_mp4_video(data: bytes) -> bool:
                 b"hevc",
                 b"hevx",
             )
-        if box in (b"moov", b"moof"):
-            return True
-        if box not in (b"free", b"wide", b"mdat", b"uuid", b"skip"):
-            return False
         if size < header or offset + size > len(data):
-            return False
+            break
         offset += size
-    return False
+    return video_ftyp
 
 
 def _mp4_index_incomplete(data: bytes) -> bool:
