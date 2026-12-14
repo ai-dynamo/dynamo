@@ -8,6 +8,7 @@ import re
 import selectors
 import signal
 import subprocess
+import time
 from pathlib import Path
 from string import Template
 
@@ -98,6 +99,7 @@ def test_planner_frontends_replace_the_shell():
         "benchmarks/frontend/dgd/templates/mocker.yaml",
         "benchmarks/frontend/dgd/templates/vllm.yaml",
         "benchmarks/frontend/dgd/templates/vllm-gpt-oss-20b.yaml",
+        "examples/deployments/ECS/task_definition_prefillworker.json",
     ],
 )
 def test_manifest_worker_receives_sigterm(manifest, tmp_path):
@@ -121,10 +123,18 @@ def test_manifest_worker_receives_sigterm(manifest, tmp_path):
                 for name in template.get_identifiers()
             }
         )
-    resources = yaml.safe_load_all(text)
-    containers = [
-        container for resource in resources for container in worker_containers(resource)
-    ]
+    if manifest.endswith(".json"):
+        containers = [
+            {"command": container["entryPoint"], "args": container["command"]}
+            for container in json.loads(text)["containerDefinitions"]
+        ]
+    else:
+        resources = yaml.safe_load_all(text)
+        containers = [
+            container
+            for resource in resources
+            for container in worker_containers(resource)
+        ]
     assert containers, f"No shell-wrapped workers found in {manifest}"
     for container in containers:
         process = subprocess.Popen(
@@ -162,3 +172,81 @@ def test_manifest_worker_receives_sigterm(manifest, tmp_path):
             except ProcessLookupError:
                 pass
             process.communicate(timeout=5)
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGINT, "worker_exit"])
+def test_ecs_frontend_reaps_both_children(stop, tmp_path):
+    package = tmp_path / "dynamo"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    stub = (
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "backend = Path(__file__).stem\n"
+        "root = Path(os.environ['ECS_SHUTDOWN_TEST_DIR'])\n"
+        "def shutdown(*_):\n"
+        "    time.sleep(0.1)\n"
+        "    (root / (backend + '.stopped')).write_text('done')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, shutdown)\n"
+        "ready = root / (backend + '.ready')\n"
+        "pending = ready.with_suffix('.tmp')\n"
+        "pending.write_text(json.dumps({'pid': os.getpid()}))\n"
+        "pending.replace(ready)\n"
+        "while True:\n"
+        "    if backend == 'vllm' and (root / 'worker_exit').exists():\n"
+        "        sys.exit(7)\n"
+        "    time.sleep(0.01)\n"
+    )
+    for backend in ("frontend", "vllm"):
+        (package / f"{backend}.py").write_text(stub, encoding="utf-8")
+    (tmp_path / "examples/backends/vllm").mkdir(parents=True)
+    task = json.loads(
+        (
+            REPO_ROOT / "examples/deployments/ECS/task_definition_frontend.json"
+        ).read_text(encoding="utf-8")
+    )
+    container = task["containerDefinitions"][0]
+    process = subprocess.Popen(
+        [*container["entryPoint"], *container["command"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "ECS_SHUTDOWN_TEST_DIR": str(tmp_path),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        ready = [tmp_path / f"{backend}.ready" for backend in ("frontend", "vllm")]
+        deadline = time.monotonic() + 5
+        while not all(path.exists() for path in ready):
+            assert (
+                process.poll() is None
+            ), "ECS command exited before both children started"
+            assert time.monotonic() < deadline, "ECS children did not start"
+            time.sleep(0.025)
+        pids = [json.loads(path.read_text(encoding="utf-8"))["pid"] for path in ready]
+        if stop == "worker_exit":
+            (tmp_path / "worker_exit").touch()
+            expected_status = 7
+        else:
+            process.send_signal(stop)
+            expected_status = 0
+        _, stderr = process.communicate(timeout=5)
+        assert process.returncode == expected_status, stderr
+        assert (tmp_path / "frontend.stopped").exists()
+        if stop != "worker_exit":
+            assert (tmp_path / "vllm.stopped").exists()
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate(timeout=5)

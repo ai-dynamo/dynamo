@@ -23,7 +23,7 @@
                 "-c"
             ],
             "command": [
-                "cd examples/backends/vllm && python -m dynamo.frontend --router-mode kv & python3 -m dynamo.vllm --model Qwen/Qwen3-0.6B --enforce-eager"
+                "cd examples/backends/vllm || exit\nfrontend_pid=\nworker_pid=\nshutdown() {\n    trap '' TERM INT\n    for pid in \"$frontend_pid\" \"$worker_pid\"; do\n        [ -n \"$pid\" ] || continue\n        kill -TERM \"$pid\" 2>/dev/null || true\n    done\n    for pid in \"$frontend_pid\" \"$worker_pid\"; do\n        [ -n \"$pid\" ] || continue\n        wait \"$pid\" || true\n    done\n}\ntrap 'shutdown; exit 0' TERM INT\npython -m dynamo.frontend --router-mode kv &\nfrontend_pid=$!\npython3 -m dynamo.vllm --model Qwen/Qwen3-0.6B --enforce-eager &\nworker_pid=$!\nwait \"$worker_pid\"\nstatus=$?\nworker_pid=\nshutdown\nexit \"$status\""
             ],
             "environment": [
                 {
