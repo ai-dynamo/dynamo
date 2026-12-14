@@ -7,9 +7,13 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
+	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/events"
@@ -17,8 +21,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // Grove labels that together uniquely identify an "engine group" — the set of
@@ -83,6 +89,9 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, nil
 		}
 		frozen, ok, err := r.snapshotEngineGroup(ctx, &pod)
+		if errors.Is(err, errCascadeOwnerPending) {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 		if err != nil || !ok {
 			return ctrl.Result{}, err
 		}
@@ -176,7 +185,7 @@ func (r *failoverCascadeReconciler) snapshotEngineGroup(ctx context.Context, pod
 
 	// The labels must name the scaling group and replica the owner chain proves;
 	// a Pod with copied labels and no Grove owner never starts a cascade.
-	replica, ok, err := resolvePodReplica(ctx, r.Client, pod)
+	replica, ok, err := resolvePodReplica(ctx, r.Client, pod, true)
 	if err != nil {
 		return pendingCascade{}, false, err
 	}
@@ -202,7 +211,7 @@ func (r *failoverCascadeReconciler) snapshotEngineGroup(ctx context.Context, pod
 	}
 	// Peers already terminating with a positive grace period stay targets, so the
 	// zero-grace delete in Reconcile shortens their grace period.
-	targets, err := freezeReplicaTargets(ctx, r.Client, pod, candidates.Items, replica.pcsg.UID, replica.replicaIndex, true)
+	targets, err := freezeReplicaTargets(ctx, r.Client, pod, candidates.Items, replica.pcsg.UID, replica.replicaIndex, true, true)
 	if err != nil || len(targets) == 0 {
 		return pendingCascade{}, false, err
 	}
@@ -217,7 +226,32 @@ func (r *failoverCascadeReconciler) setupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("gms-failover-cascade").
 		For(&corev1.Pod{}, builder.WithPredicates(failoverCascadePredicate())).
+		Watches(&grovev1alpha1.PodClique{}, handler.EnqueueRequestsFromMapFunc(r.enqueueFailoverPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&grovev1alpha1.PodCliqueScalingGroup{}, handler.EnqueueRequestsFromMapFunc(r.enqueueFailoverPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&grovev1alpha1.PodCliqueSet{}, handler.EnqueueRequestsFromMapFunc(r.enqueueFailoverPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&nvidiacomv1beta1.DynamoGraphDeployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueueFailoverPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Complete(r)
+}
+
+// enqueueFailoverPods retries terminal members when an owner becomes visible or changes.
+func (r *failoverCascadeReconciler) enqueueFailoverPods(ctx context.Context, owner client.Object) []reconcile.Request {
+	// Owner chains may still be incomplete, so select members within the owner namespace.
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(owner.GetNamespace()), client.MatchingLabels{
+		commonconsts.KubeLabelDynamoFailoverEngineGroupMember: commonconsts.KubeLabelValueTrue,
+	}); err != nil {
+		log.FromContext(ctx).Error(err, "list failover pods for owner change")
+		return nil
+	}
+
+	// Running members cannot start a cascade.
+	requests := make([]reconcile.Request, 0, len(pods.Items))
+	for i := range pods.Items {
+		if isTerminalPhase(pods.Items[i].Status.Phase) {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&pods.Items[i])})
+		}
+	}
+	return requests
 }
 
 func isTerminalPhase(phase corev1.PodPhase) bool {

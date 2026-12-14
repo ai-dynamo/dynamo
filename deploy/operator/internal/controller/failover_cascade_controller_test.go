@@ -287,6 +287,70 @@ func TestFailoverCascade_UnverifiedTriggerIsNoop(t *testing.T) {
 	}
 }
 
+func TestFailoverCascade_MissingOwnerRequeues(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		owner     client.Object
+		peerOwner bool
+	}{
+		{name: "trigger PodClique", owner: &grovev1alpha1.PodClique{Name: "pclq-0", Namespace: cascadeTestNamespace}},
+		{name: "scaling group", owner: &grovev1alpha1.PodCliqueScalingGroup{Name: cascadeTestPCSG, Namespace: cascadeTestNamespace}},
+		{name: "clique set", owner: &grovev1alpha1.PodCliqueSet{Name: "dgd-0", Namespace: cascadeTestNamespace}},
+		{name: "deployment", owner: &nvidiacomv1beta1.DynamoGraphDeployment{Name: "dgd", Namespace: cascadeTestNamespace}},
+		{name: "peer PodClique", owner: newCascadeClique("peer-clique", "0", cascadeTestPCSGUID), peerOwner: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Build an owned failed trigger and a running peer")
+			trigger := newFailoverPod("ldr-0", corev1.PodFailed, "0", "0")
+			peer := newFailoverPod("wkr-0", corev1.PodRunning, "0", "0")
+			r, c := newCascadeReconciler(trigger, peer)
+			if tc.peerOwner {
+				require.NoError(t, c.Create(t.Context(), tc.owner))
+				peer.OwnerReferences = groveOwner(grovev1alpha1.SchemeGroupVersion.String(), "PodClique", tc.owner.GetName(), tc.owner.GetUID())
+				require.NoError(t, c.Update(t.Context(), peer))
+			}
+
+			t.Log("Hide one referenced owner as if it had not reached the cache")
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(tc.owner), tc.owner))
+			require.NoError(t, c.Delete(t.Context(), tc.owner))
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(trigger)})
+			require.NoError(t, err)
+			assert.Positive(t, result.RequeueAfter)
+			assert.Equal(t, []string{"ldr-0", "wkr-0"}, remainingPodNames(t, c, cascadeTestNamespace))
+			_, frozen := r.pending.lookup(client.ObjectKeyFromObject(trigger))
+			assert.False(t, frozen, "no targets are frozen before every owner is verified")
+
+			t.Log("Expose the owner and retry without another Pod phase transition")
+			tc.owner.SetResourceVersion("")
+			require.NoError(t, c.Create(t.Context(), tc.owner))
+			result, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(trigger)})
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, result)
+			assert.Empty(t, remainingPodNames(t, c, cascadeTestNamespace))
+		})
+	}
+}
+
+func TestFailoverCascade_OwnerChangesQueueTerminalMembers(t *testing.T) {
+	t.Log("Build terminal members beside running, unlabeled, and other-namespace Pods")
+	failed := newFailoverPod("failed", corev1.PodFailed, "0", "0")
+	succeeded := newFailoverPod("succeeded", corev1.PodSucceeded, "0", "0")
+	running := newFailoverPod("running", corev1.PodRunning, "0", "0")
+	unlabeled := newFailoverPod("unlabeled", corev1.PodFailed, "0", "0")
+	delete(unlabeled.Labels, commonconsts.KubeLabelDynamoFailoverEngineGroupMember)
+	otherNamespace := newFailoverPod("other", corev1.PodFailed, "0", "0")
+	otherNamespace.Namespace = "other-ns"
+	r, _ := newCascadeReconciler(failed, succeeded, running, unlabeled, otherNamespace)
+
+	t.Log("Each owner kind queues only terminal failover members in its namespace")
+	for _, owner := range newCascadeGroveChain() {
+		assert.ElementsMatch(t, []ctrl.Request{
+			{NamespacedName: client.ObjectKeyFromObject(failed)},
+			{NamespacedName: client.ObjectKeyFromObject(succeeded)},
+		}, r.enqueueFailoverPods(t.Context(), owner))
+	}
+}
+
 func TestFailoverCascade_PartialDeleteRetriesSpareReplacement(t *testing.T) {
 	t.Log("Build a failed trigger and two peers, and deny the second peer's delete once")
 	trigger := newFailoverPod("ldr-0", corev1.PodFailed, "0", "0")

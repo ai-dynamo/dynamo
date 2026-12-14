@@ -10,6 +10,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+var errCascadeOwnerPending = errors.New("cascade owner has not appeared in the cache")
 
 type podDeleteTarget struct {
 	name string
@@ -125,8 +128,9 @@ func isTargetAlreadyGone(ctx context.Context, c client.Reader, namespace string,
 // freezeReplicaTargets keeps candidates owned by the scaling group UID and replica, peers
 // first and the trigger last, so a retry keeps the trigger alive until its peers are gone.
 // Terminating candidates are skipped, unless keepGraceful is set and their deletion grace
-// period is positive, so that a zero-grace delete can shorten it.
-func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.Pod, candidates []corev1.Pod, pcsgUID types.UID, replicaIndex string, keepGraceful bool) ([]podDeleteTarget, error) {
+// period is positive, so that a zero-grace delete can shorten it. With waitForOwner,
+// an unresolved peer blocks the whole snapshot until its owner can be checked.
+func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.Pod, candidates []corev1.Pod, pcsgUID types.UID, replicaIndex string, keepGraceful, waitForOwner bool) ([]podDeleteTarget, error) {
 	verifiedCliques := make(map[types.UID]bool)
 	peers := make([]podDeleteTarget, 0, len(candidates))
 	var triggerTarget *podDeleteTarget
@@ -135,7 +139,7 @@ func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.
 		if !member.DeletionTimestamp.IsZero() && (!keepGraceful || !hasPositiveDeletionGrace(member)) {
 			continue
 		}
-		belongs, err := podBelongsToReplica(ctx, c, member, pcsgUID, replicaIndex, verifiedCliques)
+		belongs, err := podBelongsToReplica(ctx, c, member, pcsgUID, replicaIndex, verifiedCliques, waitForOwner)
 		if err != nil {
 			return nil, err
 		}
@@ -160,10 +164,11 @@ func hasPositiveDeletionGrace(pod *corev1.Pod) bool {
 }
 
 // resolvePodReplica verifies the Pod -> PodClique -> PCSG -> PodCliqueSet -> DGD owner chain
-// by UID. It returns false when a link is missing or the DGD is being deleted.
-func resolvePodReplica(ctx context.Context, c client.Reader, pod *corev1.Pod) (*grovePodReplica, bool, error) {
+// by UID. With waitForOwner, a referenced owner missing from the cache is pending;
+// an absent reference, mismatched UID, or deleting DGD is not a member.
+func resolvePodReplica(ctx context.Context, c client.Reader, pod *corev1.Pod, waitForOwner bool) (*grovePodReplica, bool, error) {
 	var clique grovev1alpha1.PodClique
-	if ok, err := getControllerOwner(ctx, c, pod, grovev1alpha1.SchemeGroupVersion.Group, "PodClique", &clique); err != nil || !ok {
+	if ok, err := getControllerOwner(ctx, c, pod, grovev1alpha1.SchemeGroupVersion.Group, "PodClique", &clique, waitForOwner); err != nil || !ok {
 		return nil, false, err
 	}
 	componentName, replicaIndex := clique.Labels[commonconsts.KubeLabelDynamoComponent], clique.Labels[groveLabelPCSGReplicaIndex]
@@ -171,15 +176,15 @@ func resolvePodReplica(ctx context.Context, c client.Reader, pod *corev1.Pod) (*
 		return nil, false, nil
 	}
 	var pcsg grovev1alpha1.PodCliqueScalingGroup
-	if ok, err := getControllerOwner(ctx, c, &clique, grovev1alpha1.SchemeGroupVersion.Group, "PodCliqueScalingGroup", &pcsg); err != nil || !ok {
+	if ok, err := getControllerOwner(ctx, c, &clique, grovev1alpha1.SchemeGroupVersion.Group, "PodCliqueScalingGroup", &pcsg, waitForOwner); err != nil || !ok {
 		return nil, false, err
 	}
 	var pcs grovev1alpha1.PodCliqueSet
-	if ok, err := getControllerOwner(ctx, c, &pcsg, grovev1alpha1.SchemeGroupVersion.Group, "PodCliqueSet", &pcs); err != nil || !ok {
+	if ok, err := getControllerOwner(ctx, c, &pcsg, grovev1alpha1.SchemeGroupVersion.Group, "PodCliqueSet", &pcs, waitForOwner); err != nil || !ok {
 		return nil, false, err
 	}
 	var dgd nvidiacomv1beta1.DynamoGraphDeployment
-	if ok, err := getControllerOwner(ctx, c, &pcs, nvidiacomv1beta1.GroupVersion.Group, "DynamoGraphDeployment", &dgd); err != nil || !ok || !dgd.DeletionTimestamp.IsZero() {
+	if ok, err := getControllerOwner(ctx, c, &pcs, nvidiacomv1beta1.GroupVersion.Group, "DynamoGraphDeployment", &dgd, waitForOwner); err != nil || !ok || !dgd.DeletionTimestamp.IsZero() {
 		return nil, false, err
 	}
 	return &grovePodReplica{dgd: &dgd, pcsg: &pcsg, componentName: componentName, replicaIndex: replicaIndex}, true, nil
@@ -192,6 +197,7 @@ func podBelongsToReplica(
 	pcsgUID types.UID,
 	replicaIndex string,
 	verifiedCliques map[types.UID]bool,
+	waitForOwner bool,
 ) (bool, error) {
 	cliqueRef := metav1.GetControllerOf(pod)
 	if !hasControllerOwner(cliqueRef, grovev1alpha1.SchemeGroupVersion.Group, "PodClique") {
@@ -201,7 +207,7 @@ func podBelongsToReplica(
 		return ok, nil
 	}
 	var clique grovev1alpha1.PodClique
-	ok, err := getControllerOwner(ctx, c, pod, grovev1alpha1.SchemeGroupVersion.Group, "PodClique", &clique)
+	ok, err := getControllerOwner(ctx, c, pod, grovev1alpha1.SchemeGroupVersion.Group, "PodClique", &clique, waitForOwner)
 	if err != nil {
 		return false, err
 	}
@@ -213,13 +219,16 @@ func podBelongsToReplica(
 	return belongs, nil
 }
 
-func getControllerOwner(ctx context.Context, c client.Reader, child client.Object, group, kind string, dst client.Object) (bool, error) {
+func getControllerOwner(ctx context.Context, c client.Reader, child client.Object, group, kind string, dst client.Object, waitForOwner bool) (bool, error) {
 	ref := metav1.GetControllerOf(child)
 	if !hasControllerOwner(ref, group, kind) {
 		return false, nil
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: child.GetNamespace(), Name: ref.Name}, dst); err != nil {
 		if apierrors.IsNotFound(err) {
+			if waitForOwner {
+				return false, fmt.Errorf("%w: %s %s/%s", errCascadeOwnerPending, kind, child.GetNamespace(), ref.Name)
+			}
 			return false, nil
 		}
 		return false, fmt.Errorf("get %s %s/%s: %w", kind, child.GetNamespace(), ref.Name, err)

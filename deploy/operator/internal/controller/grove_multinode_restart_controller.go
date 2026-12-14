@@ -60,7 +60,7 @@ func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctr
 		if !isGroveMultinodeRestartCandidate(&pod) || totalRestartCount(&pod) == 0 {
 			return ctrl.Result{}, nil
 		}
-		replica, ok, err := resolvePodReplica(ctx, r.Client, &pod)
+		replica, ok, err := resolvePodReplica(ctx, r.Client, &pod, false)
 		if err != nil || !ok || !isOptedInMultinodeComponent(replica) {
 			return ctrl.Result{}, err
 		}
@@ -100,7 +100,7 @@ func (r *groveMultinodeRestartReconciler) snapshotReplicaTargets(ctx context.Con
 		return nil, fmt.Errorf("list Grove multinode group pods: %w", err)
 	}
 
-	return freezeReplicaTargets(ctx, r.Client, trigger, componentPods, replica.pcsg.UID, replica.replicaIndex, false)
+	return freezeReplicaTargets(ctx, r.Client, trigger, componentPods, replica.pcsg.UID, replica.replicaIndex, false, false)
 }
 
 func isOptedInMultinodeComponent(replica *grovePodReplica) bool {
