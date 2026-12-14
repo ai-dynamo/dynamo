@@ -684,7 +684,7 @@ impl ErrorMessage {
     pub fn _service_unavailable() -> ErrorResponse {
         let code = StatusCode::SERVICE_UNAVAILABLE;
         record_local_failure(ErrorClass::Unavailable);
-        tracing::warn!(status = %code, "Service is not ready");
+        tracing::warn!(status = code.as_u16(), "Service is not ready");
         (
             code,
             Json(ErrorMessage {
@@ -707,7 +707,7 @@ impl ErrorMessage {
     pub fn service_unavailable_with_body(message: String) -> ErrorResponse {
         let code = StatusCode::SERVICE_UNAVAILABLE;
         record_local_failure(ErrorClass::Unavailable);
-        tracing::warn!(status = %code, %message, "Service unavailable");
+        tracing::warn!(status = code.as_u16(), error_message = %message, "Service unavailable");
         (
             code,
             Json(ErrorMessage {
@@ -3908,7 +3908,7 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
             request_id,
             status = %error_response.0,
             error_type = %error_response.1.error_type,
-            message = %error_response.1.message,
+            error_message = %error_response.1.message,
             "Backend error detected"
         );
     } else {
@@ -3916,7 +3916,7 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
             request_id,
             status = %error_response.0,
             error_type = %error_response.1.error_type,
-            message = %error_response.1.message,
+            error_message = %error_response.1.message,
             "Backend error detected"
         );
     }
@@ -9661,6 +9661,8 @@ mod tests {
             first_event.contains("first-event-overload"),
             "{first_event}"
         );
+        // A field named `message` would replace this line's message in JSONL logs.
+        assert!(first_event.contains("error_message="), "{first_event}");
 
         let access: Vec<_> = logs
             .lines()
