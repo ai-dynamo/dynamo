@@ -7,11 +7,12 @@ worker_selection:
     parameters:
       default:
         group: normal-p
-        busy_threshold: 0.80
       buckets:
         - name: long-cold
           group: long-p
           match:
             min_input_tokens: 32768
             cache_hit_ratio_below: 0.25
-          allow_default_borrow: true
+          borrow_by_default:
+            enabled: true
+            default_busy_threshold: 0.80

@@ -17,14 +17,15 @@ use dynamo_slot_tracker::WorkerLoadProjection;
 const POLICY: &str = r#"
 default:
   group: normal
-  busy_threshold: 0.8
 buckets:
   - name: long-cold
     group: long
     match:
       min_input_tokens: 512
       cache_hit_ratio_below: 0.25
-    allow_default_borrow: true
+    borrow_by_default:
+      enabled: true
+      default_busy_threshold: 0.8
 "#;
 
 struct TestWorker {
@@ -179,4 +180,37 @@ fn borrow_requires_every_compatible_default_rank_and_falls_back_when_long_cannot
         select(&policy, &workers, &request, None).unwrap(),
         1 | 2
     ));
+}
+
+#[test]
+fn each_dedicated_bucket_applies_its_own_default_busy_threshold() {
+    let (mut workers, mut request) = case(128);
+    workers.insert(
+        4,
+        TestWorker {
+            taints: HashSet::from(["prefill-group=extra-long".to_string()]),
+        },
+    );
+    let extra_bucket = r#"
+  - name: extra-long-cold
+    group: extra-long
+    match:
+      min_input_tokens: 2048
+    borrow_by_default:
+      enabled: true
+      default_busy_threshold: 0.875
+"#;
+    let configured = policy(&format!("{POLICY}{extra_bucket}"));
+    set_load(&mut request, 1, 896);
+    set_load(&mut request, 2, 970);
+    set_load(&mut request, 3, 250);
+    set_load(&mut request, 4, 0);
+
+    assert_eq!(select(&configured, &workers, &request, None).unwrap(), 3);
+    set_load(&mut request, 1, 897);
+    assert_eq!(select(&configured, &workers, &request, None).unwrap(), 4);
+
+    let disabled = extra_bucket.replace("enabled: true", "enabled: false");
+    let configured = policy(&format!("{POLICY}{disabled}"));
+    assert_eq!(select(&configured, &workers, &request, None).unwrap(), 3);
 }

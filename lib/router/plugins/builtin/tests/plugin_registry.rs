@@ -141,4 +141,12 @@ fn prefill_bucket_config_only_enables_the_prefill_picker() {
 
     let (_file, invalid) = config(&yaml.replace("0.25", "1.25"));
     assert!(registry.resolve(&invalid).is_err());
+
+    let missing_threshold = yaml.replace("default_busy_threshold: 0.80", "# Threshold omitted");
+    let (_file, invalid) = config(&missing_threshold);
+    assert!(registry.resolve(&invalid).is_err());
+    let (_file, disabled) = config(&missing_threshold.replace("enabled: true", "enabled: false"));
+    assert!(registry.resolve(&disabled).is_ok());
+    let (_file, invalid) = config(&yaml.replace("0.80", "-0.80"));
+    assert!(registry.resolve(&invalid).is_err());
 }

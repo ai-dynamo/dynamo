@@ -22,7 +22,6 @@ struct Parameters {
 #[serde(deny_unknown_fields)]
 struct DefaultGroup {
     group: String,
-    busy_threshold: f64,
 }
 
 #[derive(Deserialize)]
@@ -33,7 +32,15 @@ struct Bucket {
     #[serde(rename = "match")]
     criteria: Criteria,
     #[serde(default)]
-    allow_default_borrow: bool,
+    borrow_by_default: BorrowByDefault,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BorrowByDefault {
+    #[serde(default)]
+    enabled: bool,
+    default_busy_threshold: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -49,11 +56,6 @@ impl Parameters {
         let valid_name = |name: &str| !name.is_empty() && name.trim() == name;
         if !valid_name(&self.default.group) {
             return Err(invalid("default.group must be a nonempty group name"));
-        }
-        if !self.default.busy_threshold.is_finite() || self.default.busy_threshold < 0.0 {
-            return Err(invalid(
-                "default.busy_threshold must be finite and nonnegative",
-            ));
         }
         let mut names = HashSet::new();
         for bucket in &self.buckets {
@@ -79,6 +81,22 @@ impl Parameters {
                 .is_some_and(|ratio| !(0.0..=1.0).contains(&ratio))
             {
                 return Err(invalid("cache_hit_ratio_below must be in [0, 1]"));
+            }
+            let borrow = &bucket.borrow_by_default;
+            if borrow.enabled && borrow.default_busy_threshold.is_none() {
+                return Err(WorkerSelectionPolicyProviderError::new(format!(
+                    "bucket '{}': borrow_by_default.default_busy_threshold is required when borrowing is enabled",
+                    bucket.name
+                )));
+            }
+            if borrow
+                .default_busy_threshold
+                .is_some_and(|threshold| !threshold.is_finite() || threshold < 0.0)
+            {
+                return Err(WorkerSelectionPolicyProviderError::new(format!(
+                    "bucket '{}': borrow_by_default.default_busy_threshold must be finite and nonnegative",
+                    bucket.name
+                )));
             }
         }
         Ok(())
@@ -154,12 +172,17 @@ impl WorkerPicker for PrefillBucketPicker {
             .map(|tokens| tokens.min(prompt_tokens) as f64 / prompt_tokens.max(1) as f64);
         let home = parameters.home_group(prompt_tokens, cache_hit_ratio);
 
-        let may_borrow = request.tracks_prefill_tokens()
+        // A bucket can lend only when all compatible default ranks exceed its threshold.
+        let least_default_busy = if request.tracks_prefill_tokens()
             && home == parameters.default.group
             && best_gpu_hit.is_some()
-            && regular_ranks.all(|rank| {
-                busy(rank).is_some_and(|busy| busy > parameters.default.busy_threshold)
-            });
+        {
+            regular_ranks.try_fold(f64::INFINITY, |least, rank| {
+                busy(rank).map(|busy| least.min(busy))
+            })
+        } else {
+            None
+        };
         let mut best = None::<(usize, f64)>;
         let mut borrowed = None::<(usize, f64)>;
         for (row, candidate) in input.candidates().iter().enumerate() {
@@ -171,12 +194,16 @@ impl WorkerPicker for PrefillBucketPicker {
             };
             let slot = if group == home {
                 &mut best
-            } else if may_borrow
-                && parameters
-                    .buckets
-                    .iter()
-                    .any(|bucket| bucket.allow_default_borrow && bucket.group == group)
-                && fits_borrowed_prefill(rank, prompt_tokens)
+            } else if least_default_busy.is_some_and(|busy| {
+                parameters.buckets.iter().any(|bucket| {
+                    bucket.group == group
+                        && bucket.borrow_by_default.enabled
+                        && bucket
+                            .borrow_by_default
+                            .default_busy_threshold
+                            .is_some_and(|threshold| busy > threshold)
+                })
+            }) && fits_borrowed_prefill(rank, prompt_tokens)
             {
                 &mut borrowed
             } else {

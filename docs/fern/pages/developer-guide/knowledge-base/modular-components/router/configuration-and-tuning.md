@@ -63,16 +63,17 @@ same Prefill endpoint for all groups. The worker publishes the group as a
 
 The picker evaluates buckets in configuration order. A bucket can match input
 length, the best GPU prefix hit ratio in the default group, or both. Unmatched
-requests use the default group. Dedicated buckets specify their worker group.
-The picker estimates cache reuse at selection time.
+requests use the default group. For length-only matching, omit
+`cache_hit_ratio_below` or set it to `null`.
 
-When every compatible default rank has a known active Prefill token estimate
-strictly above `default.busy_threshold * max_num_batched_tokens`, default
-requests can use opted-in groups. A borrowed rank must fit the request's
-estimated uncached tokens within its advertised Prefill token budget. If
-borrowing yields no candidate, the picker tries the default group. The picker
-selects the lowest default cost among the permitted rows. This policy makes its
-decisions at worker selection and uses the router's existing queue ordering.
+To let the default group borrow from a dedicated bucket, set
+`borrow_by_default.enabled: true` and specify its `default_busy_threshold`.
+Every compatible default rank must have a known active Prefill token estimate
+strictly above the bucket's threshold times that rank's `max_num_batched_tokens`.
+A borrowed rank must fit the request's estimated uncached tokens within its
+advertised Prefill token budget. If borrowing yields no candidate, the picker
+tries the default group. The picker selects the lowest default cost among the
+permitted rows and uses the router's existing queue ordering.
 
 ## Tune KV-Aware Scoring
 
