@@ -64,7 +64,14 @@ impl DynamicSubscriber {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(100_000);
-        let (event_tx, event_rx) = mpsc::channel::<Bytes>(channel_cap);
+        self.start_zmq_with_channel_capacity(channel_cap).await
+    }
+
+    async fn start_zmq_with_channel_capacity(
+        self: Arc<Self>,
+        channel_cap: usize,
+    ) -> Result<WireStream> {
+        let (event_tx, event_rx) = mpsc::channel::<Bytes>(channel_cap.max(1));
 
         // Track active endpoint connections with instance ID to endpoint mapping
         let active_endpoints: Arc<
@@ -660,6 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn single_consumer_delivers_burst_without_broadcast_lag() {
+        const BURST: usize = 4096;
         let topic = "kv-events";
         let (publisher, ep) = ZmqPubTransport::bind("tcp://127.0.0.1:0", topic)
             .await
@@ -673,7 +681,7 @@ mod tests {
             topic,
         ));
         let mut stream = Arc::new(DynamicSubscriber::new(discovery, query, topic.to_string()))
-            .start_zmq()
+            .start_zmq_with_channel_capacity(BURST)
             .await
             .unwrap();
         tx.send(Ok(DiscoveryEvent::Added(event_channel(
@@ -691,7 +699,6 @@ mod tests {
             .expect("handshake");
         while let Ok(Some(_)) = timeout(Duration::from_millis(20), stream.next()).await {}
 
-        const BURST: usize = 4096;
         let payload = codec
             .encode_envelope_parts(7, 2, 2, topic, b"burst")
             .unwrap();
