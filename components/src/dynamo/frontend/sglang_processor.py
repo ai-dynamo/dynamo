@@ -6,13 +6,18 @@
 #
 
 import asyncio
+import collections
 import json
 import logging
 import os
+import sys
+import threading
 import time
-from collections.abc import AsyncGenerator
-from concurrent.futures import ProcessPoolExecutor
+import zlib
+from collections.abc import AsyncGenerator, Mapping
+from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import wait as _futures_wait
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import Any
 
@@ -397,6 +402,367 @@ _w_structural_tag_scope: str = "auto"
 _w_structural_tag_schema: str = "auto"
 _w_full_assistant_ebnf_supported: bool = False
 _w_prompt_renderer: PromptRenderer | None = None
+_w_segment_memo: "_SegmentMemo | None" = None
+
+
+# ---------------------------------------------------------------------------
+# Segment token-id cache (DYN_SGLANG_SEGMENT_CACHE=1; off by default)
+#
+# An agent session's next turn re-renders and re-encodes its whole history
+# before routing. Tokenizers that encode a chat prompt segment by segment
+# (``_encode_chat_segments`` calling ``_encode_text_piece(text,
+# allow_special_tokens)`` once per segment, as the tiktoken-based Kimi
+# tokenizers do) re-encode every earlier segment unchanged. Each preprocess
+# worker memoizes ``_encode_text_piece`` by (text, allow_special_tokens) in an
+# LRU bounded by an estimate of its memory, and the pool sends every request of
+# a session to the same worker, so the next turn finds the session's segments.
+# A hit returns a copy of the ids the uncached call returned for that text, so
+# the prompt ids are the uncached ones by construction. Tokenizers without a
+# segment encoder are left as they are.
+# ---------------------------------------------------------------------------
+SEGMENT_CACHE_ENV = "DYN_SGLANG_SEGMENT_CACHE"
+SEGMENT_CACHE_MB_ENV = "DYN_SGLANG_SEGMENT_CACHE_MB"
+SEGMENT_CACHE_VERIFY_ENV = "DYN_SGLANG_SEGMENT_CACHE_VERIFY"
+SEGMENT_CACHE_WORKERS_ENV = "DYN_SGLANG_SEGMENT_CACHE_WORKERS"
+SEGMENT_CACHE_LOG_EVERY_ENV = "DYN_SGLANG_SEGMENT_CACHE_LOG_EVERY"
+# Request metadata key of the session id: the ``x-dynamo-meta-session-id``
+# header with the default metadata prefix.
+SESSION_ID_METADATA_KEY = "session-id"
+# Memory estimate per cached id (a tuple slot plus a Python int above 256) and
+# per entry (the OrderedDict node, the key tuple and the value tuple header).
+_SEGMENT_ID_BYTES = 36
+_SEGMENT_ENTRY_BYTES = 240
+
+
+def _env_int(environ: Mapping[str, str], name: str, default: int, minimum: int) -> int:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r}: expected an integer") from None
+    if value < minimum:
+        raise ValueError(f"{name}={raw!r}: must be >= {minimum}")
+    return value
+
+
+@dataclass(frozen=True)
+class SegmentCacheConfig:
+    """Settings of the preprocess workers' segment token-id cache.
+
+    ``budget_mb`` bounds each worker's cache. ``verify`` re-encodes the first N
+    cache hits of each worker without the cache and compares; a difference is
+    logged, turns the cache off in that worker and returns the uncached ids.
+    ``cached_workers`` caches in workers ``0..K-1`` only (``None``: all), for an
+    A/B in one deployment. ``log_every`` is the per-worker and per-pool log
+    period, in requests.
+    """
+
+    enabled: bool = False
+    budget_mb: int = 2048
+    verify: int = 0
+    cached_workers: int | None = None
+    log_every: int = 500
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "SegmentCacheConfig":
+        """Read the DYN_SGLANG_SEGMENT_CACHE* knobs; a bad value raises at start."""
+        env = os.environ if environ is None else environ
+        workers = _env_int(env, SEGMENT_CACHE_WORKERS_ENV, -1, 0)
+        return cls(
+            enabled=env.get(SEGMENT_CACHE_ENV, "").strip() == "1",
+            budget_mb=_env_int(env, SEGMENT_CACHE_MB_ENV, 2048, 1),
+            verify=_env_int(env, SEGMENT_CACHE_VERIFY_ENV, 0, 0),
+            cached_workers=None if workers < 0 else workers,
+            log_every=_env_int(env, SEGMENT_CACHE_LOG_EVERY_ENV, 500, 1),
+        )
+
+    def caches_worker(self, index: int) -> bool:
+        return self.enabled and (
+            self.cached_workers is None or index < self.cached_workers
+        )
+
+
+class _SegmentIdCache:
+    """(text, allow_special_tokens) -> tuple of ids; least recently used out
+    first once the estimated size exceeds the budget."""
+
+    def __init__(self, budget_bytes: int):
+        self.budget = int(budget_bytes)
+        self.items: collections.OrderedDict[
+            tuple[str, bool], tuple[tuple[int, ...], int]
+        ] = collections.OrderedDict()
+        self.bytes = 0
+        self.evictions = 0
+
+    @staticmethod
+    def cost(text: str, n_ids: int) -> int:
+        return sys.getsizeof(text) + _SEGMENT_ID_BYTES * n_ids + _SEGMENT_ENTRY_BYTES
+
+    def get(self, key: tuple[str, bool]) -> tuple[int, ...] | None:
+        entry = self.items.get(key)
+        if entry is None:
+            return None
+        self.items.move_to_end(key)
+        return entry[0]
+
+    def put(self, key: tuple[str, bool], ids: tuple[int, ...]) -> bool:
+        cost = self.cost(key[0], len(ids))
+        if cost > self.budget:
+            return False
+        old = self.items.pop(key, None)
+        if old is not None:
+            self.bytes -= old[1]
+        self.items[key] = (ids, cost)
+        self.bytes += cost
+        while self.bytes > self.budget:
+            _, (_, freed) = self.items.popitem(last=False)
+            self.bytes -= freed
+            self.evictions += 1
+        return True
+
+    def clear(self) -> None:
+        self.items.clear()
+        self.bytes = 0
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+
+def _has_segment_encoder(tokenizer: Any) -> bool:
+    return callable(getattr(tokenizer, "_encode_text_piece", None)) and callable(
+        getattr(tokenizer, "_encode_chat_segments", None)
+    )
+
+
+class _SegmentMemo:
+    """One worker's memoized ``_encode_text_piece``, installed on its tokenizer."""
+
+    def __init__(self, tokenizer: Any, index: int, config: SegmentCacheConfig):
+        self.index = index
+        self.log_every = max(1, config.log_every)
+        self.piece = tokenizer._encode_text_piece  # the tokenizer's own, bound
+        self.cache = _SegmentIdCache(config.budget_mb << 20)
+        self.verify_left = config.verify
+        self.off = False
+        self.counts = dict.fromkeys(
+            (
+                "requests",
+                "hits",
+                "misses",
+                "hit_tokens",
+                "miss_tokens",
+                "verified",
+                "mismatches",
+            ),
+            0,
+        )
+        tokenizer._encode_text_piece = self.encode_piece
+
+    def encode_piece(self, text: Any, allow_special_tokens: bool = True) -> Any:
+        if self.off or type(text) is not str:
+            return self.piece(text, allow_special_tokens)
+        key = (text, bool(allow_special_tokens))
+        hit = self.cache.get(key)
+        if hit is not None:
+            self.counts["hits"] += 1
+            self.counts["hit_tokens"] += len(hit)
+            ids = list(hit)  # a copy: the caller may change it
+            return self._verify(key, ids) if self.verify_left > 0 else ids
+        ids = self.piece(text, allow_special_tokens)
+        self.counts["misses"] += 1
+        self.counts["miss_tokens"] += len(ids)
+        self.cache.put(key, tuple(ids))
+        return ids
+
+    def _verify(self, key: tuple[str, bool], ids: list[int]) -> list[int]:
+        """The uncached ids for a hit; a difference turns the cache off here."""
+        self.verify_left -= 1
+        self.counts["verified"] += 1
+        ref = self.piece(*key)
+        if list(ref) == ids:
+            return ids
+        self.counts["mismatches"] += 1
+        logger.error(
+            "SGLang segment cache worker=%d mismatch: %d chars, allow_special=%s, "
+            "uncached %d ids, cached %d; cache off in this worker",
+            self.index,
+            len(key[0]),
+            key[1],
+            len(ref),
+            len(ids),
+        )
+        self.off = True
+        self.cache.clear()
+        return ref
+
+    def note_request(self) -> None:
+        self.counts["requests"] += 1
+        if self.counts["requests"] % self.log_every == 0:
+            logger.info("%s", self.summary())
+
+    def summary(self) -> str:
+        c = self.counts
+        return (
+            f"SGLang segment cache worker={self.index} pid={os.getpid()} "
+            f"cache={'off' if self.off else 'on'} requests={c['requests']} "
+            f"hits={c['hits']} misses={c['misses']} hit_tokens={c['hit_tokens']} "
+            f"miss_tokens={c['miss_tokens']} entries={len(self.cache)} "
+            f"mb={self.cache.bytes / 2**20:.1f} evictions={self.cache.evictions} "
+            f"verified={c['verified']} mismatches={c['mismatches']}"
+        )
+
+
+def _install_segment_memo(
+    tokenizer: Any, index: int, config: SegmentCacheConfig
+) -> _SegmentMemo | None:
+    """Memoize the tokenizer's segment encoder; ``None`` (tokenizer unchanged)
+    when it has none."""
+    if not _has_segment_encoder(tokenizer):
+        logger.warning(
+            "SGLang segment cache worker=%d not engaged: tokenizer %s has no "
+            "segment encoder (_encode_text_piece and _encode_chat_segments)",
+            index,
+            type(tokenizer).__name__,
+        )
+        return None
+    memo = _SegmentMemo(tokenizer, index, config)
+    logger.info(
+        "SGLang segment cache worker=%d pid=%d engaged: budget_mb=%d verify=%d",
+        index,
+        os.getpid(),
+        config.budget_mb,
+        config.verify,
+    )
+    return memo
+
+
+def _init_sticky_worker(index: int, config: SegmentCacheConfig, *initargs: Any) -> None:
+    """Initializer of a sticky pool worker: ``_init_worker``, then the cache."""
+    global _w_segment_memo
+    if not logging.getLogger().handlers:  # a spawned worker has no logging set up
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
+    _init_worker(*initargs)
+    _w_segment_memo = (
+        _install_segment_memo(_w_tokenizer, index, config)
+        if config.caches_worker(index)
+        else None
+    )
+
+
+class StickyPreprocessPool:
+    """N single-process executors in place of one ``ProcessPoolExecutor(N)``.
+
+    A request with a session id goes to the worker its id hashes to, so that
+    worker's segment cache holds the session's earlier turns; a request without
+    one goes to the least busy worker. A worker that died is replaced at its
+    next submit (with an empty cache).
+    """
+
+    def __init__(
+        self,
+        max_workers: int,
+        initargs: tuple[Any, ...],
+        config: SegmentCacheConfig,
+        executor: Any = ProcessPoolExecutor,
+    ):
+        self.n = int(max_workers)
+        self._executor = executor
+        self._initargs = tuple(initargs)
+        self._config = config
+        self.log_every = max(1, config.log_every)
+        self.executors = [self._make(i) for i in range(self.n)]
+        self.inflight = [0] * self.n
+        self.counts = dict.fromkeys(("submits", "sticky", "unkeyed", "restarts"), 0)
+        self._lock = threading.Lock()
+        self._next = 0
+
+    def _make(self, index: int) -> Any:
+        return self._executor(
+            max_workers=1,
+            initializer=_init_sticky_worker,
+            initargs=(index, self._config, *self._initargs),
+        )
+
+    def pick(self, session_id: str | None) -> int:
+        if session_id:
+            self.counts["sticky"] += 1
+            return zlib.crc32(session_id.encode("utf-8", "surrogatepass")) % self.n
+        self.counts["unkeyed"] += 1
+        with self._lock:
+            order = [(self._next + k) % self.n for k in range(self.n)]
+            index = min(order, key=lambda i: self.inflight[i])
+            self._next = (index + 1) % self.n
+        return index
+
+    def _done(self, index: int, _future: Future) -> None:
+        with self._lock:
+            self.inflight[index] -= 1
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Future:
+        return self.submit_for_session(None, fn, *args, **kwargs)
+
+    def submit_for_session(
+        self, session_id: str | None, fn: Any, /, *args: Any, **kwargs: Any
+    ) -> Future:
+        index = self.pick(session_id)
+        with self._lock:
+            self.inflight[index] += 1
+        try:
+            try:
+                future = self.executors[index].submit(fn, *args, **kwargs)
+            except BrokenProcessPool:
+                logger.warning(
+                    "SGLang preprocess worker %d died; starting a new one", index
+                )
+                self.counts["restarts"] += 1
+                self.executors[index].shutdown(wait=False, cancel_futures=True)
+                self.executors[index] = self._make(index)
+                future = self.executors[index].submit(fn, *args, **kwargs)
+        except BaseException:
+            with self._lock:
+                self.inflight[index] -= 1
+            raise
+        future.add_done_callback(lambda f, i=index: self._done(i, f))
+        self.counts["submits"] += 1
+        if self.counts["submits"] % self.log_every == 0:
+            logger.info("%s", self.summary())
+        return future
+
+    def summary(self) -> str:
+        c = self.counts
+        return (
+            f"SGLang segment cache pool: submits={c['submits']} sticky={c['sticky']} "
+            f"unkeyed={c['unkeyed']} restarts={c['restarts']} "
+            f"inflight={','.join(map(str, self.inflight))}"
+        )
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        for executor in self.executors:
+            executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+
+def _request_session_id(request: dict[str, Any], context: Any | None) -> str | None:
+    """The request's session id: request metadata ``session-id``, else the
+    body's ``nvext.agent_context.session_id``."""
+    value = None
+    metadata = getattr(context, "metadata", None) if context is not None else None
+    if metadata is not None:
+        try:
+            value = metadata.get(SESSION_ID_METADATA_KEY)
+        except Exception:  # noqa: BLE001  (a context without metadata)
+            value = None
+    if not value:
+        nvext = request.get("nvext")
+        agent_context = nvext.get("agent_context") if isinstance(nvext, dict) else None
+        if isinstance(agent_context, dict):
+            value = agent_context.get("session_id")
+    value = value.strip() if isinstance(value, str) else None
+    return value or None
 
 
 def _load_chat_template(chat_template: str | None) -> str | None:
@@ -528,6 +894,8 @@ def _preprocess_worker(
     effective_reasoning_parser_name = _effective_reasoning_parser_name(
         request, _w_reasoning_parser_name, pre.force_reasoning
     )
+    if _w_segment_memo is not None:
+        _w_segment_memo.note_request()
 
     return SglangPreprocessWorkerResult(
         prompt_token_ids=pre.prompt_token_ids,
@@ -660,7 +1028,7 @@ class SglangProcessor:
         reasoning_parser_name: str | None,
         eos_token_ids: list[int] | None,
         debug_perf: bool = False,
-        preprocess_pool: ProcessPoolExecutor | None = None,
+        preprocess_pool: ProcessPoolExecutor | StickyPreprocessPool | None = None,
         preprocess_workers: int = 0,
         stream_interval: int = 1,
         default_thinking_mode: str | None = None,
@@ -905,12 +1273,18 @@ class SglangProcessor:
         assert self.preprocess_pool is not None
         try:
             async with self._worker_semaphore:
-                future = self.preprocess_pool.submit(
+                work = (
                     _preprocess_worker,
                     request,
                     request["model"],
                     self.eos_token_ids,
                 )
+                if isinstance(self.preprocess_pool, StickyPreprocessPool):
+                    future = self.preprocess_pool.submit_for_session(
+                        _request_session_id(request, context), *work
+                    )
+                else:
+                    future = self.preprocess_pool.submit(*work)
                 preproc_result: SglangPreprocessWorkerResult = (
                     await asyncio.wrap_future(future)
                 )
@@ -1329,6 +1703,7 @@ class SglangEngineFactory:
                     raw_stream_interval,
                     self.stream_interval,
                 )
+        self.segment_cache = SegmentCacheConfig.from_env()
 
     async def chat_engine_factory(
         self,
@@ -1409,7 +1784,7 @@ class SglangEngineFactory:
             reasoning_parser_name=reasoning_parser_name,
             isolate_tool_call_markers=self.config.isolate_tool_call_markers,
         )
-        preprocess_pool = None
+        preprocess_pool: ProcessPoolExecutor | StickyPreprocessPool | None = None
         preprocess_workers = self.config.preprocess_workers
         assert preprocess_workers is not None  # Resolved by FrontendConfig.validate().
         if preprocess_workers > 0:
@@ -1418,28 +1793,45 @@ class SglangEngineFactory:
                 preprocess_workers,
                 local_dir,
             )
-            preprocess_pool = ProcessPoolExecutor(
-                max_workers=preprocess_workers,
-                initializer=_init_worker,
-                initargs=(
-                    local_dir,
-                    tool_call_parser_name,
-                    reasoning_parser_name,
-                    self.config.exclude_tools_when_tool_choice_none,
-                    self.trust_remote_code,
-                    template_force_reasoning,
-                    chat_template,
-                    default_thinking_mode,
-                    structural_tag_mode,
-                    structural_tag_scope,
-                    structural_tag_schema,
-                    full_assistant_ebnf_supported,
-                    self.config.isolate_tool_call_markers,
-                    # The main process's result, so workers skip a failed backend.
-                    tokenizer_backend,
-                    self.tokenizer_fallback,
-                ),
+            initargs = (
+                local_dir,
+                tool_call_parser_name,
+                reasoning_parser_name,
+                self.config.exclude_tools_when_tool_choice_none,
+                self.trust_remote_code,
+                template_force_reasoning,
+                chat_template,
+                default_thinking_mode,
+                structural_tag_mode,
+                structural_tag_scope,
+                structural_tag_schema,
+                full_assistant_ebnf_supported,
+                self.config.isolate_tool_call_markers,
+                # The main process's result, so workers skip a failed backend.
+                tokenizer_backend,
+                self.tokenizer_fallback,
             )
+            if self.segment_cache.enabled:
+                c = self.segment_cache
+                logger.info(
+                    "SGLang segment cache on: segment ids memoized per preprocess "
+                    "worker (budget_mb=%d, verify=%d, cached_workers=%s, "
+                    "log_every=%d); sessions sticky by %r",
+                    c.budget_mb,
+                    c.verify,
+                    "all" if c.cached_workers is None else c.cached_workers,
+                    c.log_every,
+                    SESSION_ID_METADATA_KEY,
+                )
+                preprocess_pool = StickyPreprocessPool(
+                    preprocess_workers, initargs, self.segment_cache
+                )
+            else:
+                preprocess_pool = ProcessPoolExecutor(
+                    max_workers=preprocess_workers,
+                    initializer=_init_worker,
+                    initargs=initargs,
+                )
             futures = [
                 preprocess_pool.submit(worker_warmup) for _ in range(preprocess_workers)
             ]
@@ -1459,6 +1851,11 @@ class SglangEngineFactory:
                 raise
             logger.info(
                 "SGLang preprocess worker pool ready (%d workers)", preprocess_workers
+            )
+        elif self.segment_cache.enabled:
+            logger.warning(
+                "%s=1 needs --dyn-preprocess-workers > 0; the segment cache is off",
+                SEGMENT_CACHE_ENV,
             )
 
         logger.info("SGLang processor stream_interval=%d", self.stream_interval)
