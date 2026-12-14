@@ -4887,7 +4887,7 @@ async fn test_check_for_backend_error_replays_leading_annotation_frames() {
 /// annotations it has already taken off the stream. Dropping them there
 /// loses the request-id frame silently, behind an HTTP 200 that still
 /// looks healthy.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_check_for_backend_error_bounded_replays_annotations_after_window() {
     use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
     use futures::stream::StreamExt;
@@ -4933,7 +4933,7 @@ async fn test_check_for_backend_error_bounded_replays_annotations_after_window()
     assert_eq!(returned[1].id.as_deref(), Some("msg-1"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bounded_precommit_preserves_late_backend_error_for_sse() {
     use futures::StreamExt;
 
