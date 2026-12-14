@@ -154,7 +154,7 @@ def resolve_request_force_reasoning(
         reasoning parser unless ``chat_template_kwargs.thinking_mode`` is
         explicitly ``"disabled"``.
       * Mistral is enabled only when ``reasoning_effort`` is present and not
-        ``"none"``.
+        ``"none"``, or ``"off"`` as a nested kwarg spells it.
       * opt-in families (``deepseek-v3``/``gemma4``): off by default,
         enabled by ``chat_template_kwargs.{thinking,enable_thinking}=True``.
       * anything else: follow the statically-detected template default.
@@ -183,7 +183,7 @@ def resolve_request_force_reasoning(
         reasoning_effort = request.get("reasoning_effort")
         if reasoning_effort is None:
             reasoning_effort = kwargs.get("reasoning_effort")
-        return reasoning_effort is not None and reasoning_effort != "none"
+        return reasoning_effort is not None and reasoning_effort not in ("none", "off")
 
     if (
         reasoning_parser_name == "glm45"

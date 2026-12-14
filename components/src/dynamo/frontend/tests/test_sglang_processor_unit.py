@@ -1028,6 +1028,7 @@ def test_minimax_m3_force_reasoning_uses_thinking_mode():
     [
         ({}, False),
         ({"reasoning_effort": "none"}, False),
+        ({"chat_template_kwargs": {"reasoning_effort": "off"}}, False),
         ({"reasoning_effort": "high"}, True),
         ({"chat_template_kwargs": {"reasoning_effort": "medium"}}, True),
     ],

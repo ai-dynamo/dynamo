@@ -60,7 +60,15 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
     }
 
     fn raw_tools(&self) -> Option<Value> {
-        self.inner.tools.as_ref().map(Value::from_serialize)
+        // Same catalog as `tools()`, without the template schema repair.
+        // `allowed_tools` narrows only the backend view (`inner.tools`).
+        if let Some(tools) = self.declared_template_tools() {
+            return Some(Value::from_serialize(tools));
+        }
+        self.chat_template_tools
+            .as_deref()
+            .or(self.inner.tools.as_deref())
+            .map(Value::from_serialize)
     }
 
     fn tool_choice(&self) -> Option<Value> {
