@@ -55,7 +55,7 @@ pub(crate) fn softmax_sample_index<T>(
     weights: &mut Vec<f64>,
 ) -> usize {
     assert!(!entries.is_empty(), "Empty entries for softmax sampling");
-    debug_assert!(temperature.is_finite() && temperature > 0.0);
+    debug_assert!(!is_greedy(temperature));
 
     // Keep this scan free of an early return: one costs 4-6 ns per candidate on a sampled pick.
     let (min_cost, max_cost, all_finite) = entries.iter().map(&cost).fold(
