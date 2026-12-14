@@ -164,6 +164,15 @@ impl RequestPlan {
     }
 }
 
+/// Whether `extra_args.sampling_options` carries a nonempty `key`, which the
+/// frontend uses for token constraints `SamplingOptions` has no field for.
+fn token_constraint(request: &PreprocessedRequest, key: &str) -> bool {
+    (request.extra_args.as_ref())
+        .and_then(|extra| extra.get("sampling_options"))
+        .and_then(|options| options.get(key))
+        .is_some_and(|value| !value.is_null() && value.as_array().is_none_or(|ids| !ids.is_empty()))
+}
+
 /// The first request setting that no TileRT decode server honours, if any.
 fn unsupported(request: &PreprocessedRequest) -> Option<&'static str> {
     let sampling = &request.sampling_options;
@@ -208,6 +217,14 @@ fn unsupported(request: &PreprocessedRequest) -> Option<&'static str> {
                 .as_ref()
                 .is_some_and(|bias| !bias.is_empty()),
             "logit_bias",
+        ),
+        (
+            token_constraint(request, "allowed_token_ids"),
+            "allowed_token_ids",
+        ),
+        (
+            token_constraint(request, "bad_words_token_ids"),
+            "bad_words_token_ids",
         ),
         (
             stop.min_tokens.is_some_and(|min_tokens| min_tokens > 0),

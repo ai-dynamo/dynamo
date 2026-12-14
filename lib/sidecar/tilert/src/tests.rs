@@ -997,10 +997,17 @@ fn plan_refuses_settings_the_decode_stage_cannot_honour() {
         ignore_eos: false,
     };
     type Edit = fn(&mut PreprocessedRequest);
-    // One row for each way a request is refused: a sampling option, structured
-    // output, and an option the decode server's capabilities rule out.
-    let edits: [(&str, Edit); 3] = [
+    // One row for each way a request is refused: a sampling option, a token
+    // constraint, structured output, and an option the decode server's
+    // capabilities rule out.
+    let edits: [(&str, Edit); 5] = [
         ("top_p", |r| r.sampling_options.top_p = Some(0.9)),
+        ("allowed_token_ids", |r| {
+            r.extra_args = Some(json!({"sampling_options": {"allowed_token_ids": [7]}}))
+        }),
+        ("bad_words_token_ids", |r| {
+            r.extra_args = Some(json!({"sampling_options": {"bad_words_token_ids": [[42]]}}))
+        }),
         ("structured output", |r| {
             r.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
                 regex: Some("a+".to_string()),
@@ -1024,6 +1031,10 @@ fn plan_refuses_settings_the_decode_stage_cannot_honour() {
 
     // Clients often spell out the neutral values.
     let mut neutral = request(8);
+    neutral.extra_args = Some(json!({"sampling_options": {
+        "allowed_token_ids": null,
+        "bad_words_token_ids": [],
+    }}));
     neutral.sampling_options.top_p = Some(1.0);
     neutral.sampling_options.top_k = Some(-1);
     neutral.sampling_options.repetition_penalty = Some(1.0);
