@@ -189,53 +189,26 @@ impl SoftmaxPicker {
         self
     }
 
-    /// The configured baseline temperature.
-    pub fn temperature(&self) -> f64 {
-        self.temperature
-    }
-
     /// Pick one row index from `candidates` using `temperature` and the lock-free thread-local RNG.
     ///
     /// Returns `None` when `candidates` is empty. Useful inside custom pickers that add affinity
-    /// checks or compute a per-request temperature before delegating final selection.
+    /// checks or compute a per-request temperature before delegating final selection. The draw
+    /// always comes from the thread-local RNG, so it does not replay: a custom picker that must
+    /// replay in its tests delegates to the [`WorkerPicker::pick`] of a [`Self::with_seed`] picker.
     pub fn pick_index(candidates: &[ScoredWorkerCandidate], temperature: f64) -> Option<usize> {
-        if candidates.is_empty() {
-            return None;
-        }
-        if is_greedy(temperature) {
-            return Some(pick_greedy_unseeded(candidates));
-        }
-        let mut buffers = SAMPLING_BUFFERS.take();
-        let row = softmax_sample_index(
-            candidates,
-            |candidate| candidate.cost(),
-            temperature,
-            fastrand::f64(),
-            &mut buffers.probabilities,
-        );
-        SAMPLING_BUFFERS.set(buffers);
-        Some(row)
+        (!candidates.is_empty()).then(|| pick_unseeded(candidates, temperature))
     }
 
-    /// Pick one row index from `candidates` using `temperature` and this picker's RNG (thread-local
-    /// when unseeded, or canonical seeded when created with [`Self::with_seed`]).
-    ///
-    /// Returns `None` when `candidates` is empty.
-    pub fn sample_index(
-        &self,
-        candidates: &[ScoredWorkerCandidate],
-        temperature: f64,
-    ) -> Option<usize> {
-        if candidates.is_empty() {
-            return None;
-        }
+    /// One row of `candidates`, which is not empty, at `temperature`: drawn from the seeded RNG
+    /// when this picker has one, otherwise from the thread-local RNG.
+    fn pick_row(&self, candidates: &[ScoredWorkerCandidate], temperature: f64) -> usize {
         let Some(rng) = &self.rng else {
-            return Self::pick_index(candidates, temperature);
+            return pick_unseeded(candidates, temperature);
         };
         let mut buffers = SAMPLING_BUFFERS.take();
         let row = sample_seeded(candidates, temperature, rng, &mut buffers);
         SAMPLING_BUFFERS.set(buffers);
-        Some(row)
+        row
     }
 }
 
@@ -259,9 +232,25 @@ impl WorkerPicker for SoftmaxPicker {
         } else {
             self.temperature
         };
-        self.sample_index(candidates, temperature)
-            .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
+        Ok(self.pick_row(candidates, temperature))
     }
+}
+
+/// One row of `candidates`, which is not empty, drawn from the thread-local RNG.
+fn pick_unseeded(candidates: &[ScoredWorkerCandidate], temperature: f64) -> usize {
+    if is_greedy(temperature) {
+        return pick_greedy_unseeded(candidates);
+    }
+    let mut buffers = SAMPLING_BUFFERS.take();
+    let row = softmax_sample_index(
+        candidates,
+        |candidate| candidate.cost(),
+        temperature,
+        fastrand::f64(),
+        &mut buffers.probabilities,
+    );
+    SAMPLING_BUFFERS.set(buffers);
+    row
 }
 
 fn pick_greedy_unseeded(candidates: &[ScoredWorkerCandidate]) -> usize {
@@ -352,13 +341,19 @@ mod tests {
     }
 
     #[test]
-    fn empty_candidates_return_none() {
+    fn empty_candidates_return_none_and_pick_fails() {
         assert_eq!(SoftmaxPicker::pick_index(&[], 0.0), None);
         assert_eq!(SoftmaxPicker::pick_index(&[], 1.0), None);
-        assert_eq!(
-            SoftmaxPicker::with_seed(0.5, 7).sample_index(&[], 0.5),
-            None
-        );
+
+        let candidates: [ScoredWorkerCandidate; 0] = [];
+        let info =
+            |row: usize| WorkerInfo::new(candidates[row].worker(), WorkerCapacity::default());
+        let view = WorkerInputView::materialized(&candidates, None, None, None, &info, None);
+        let request =
+            WorkerSelectionRequest::new(request_info(None, 16, None, None, &CallerHints::NONE), 16);
+        for picker in [SoftmaxPicker::new(0.0), SoftmaxPicker::with_seed(0.5, 7)] {
+            assert!(picker.pick(&request, view).is_err());
+        }
     }
 
     #[test]
@@ -392,7 +387,7 @@ mod tests {
         let picker = SoftmaxPicker::with_seed(0.0, 42);
         let mut counts = [0usize; 5];
         for _ in 0..300 {
-            let row = picker.sample_index(&candidates, 0.0).unwrap();
+            let row = picker.pick_row(&candidates, 0.0);
             counts[row] += 1;
         }
         assert_eq!(counts[0], 0);
@@ -522,8 +517,8 @@ mod tests {
             let picker_a = SoftmaxPicker::with_seed(temperature, 123);
             let picker_b = SoftmaxPicker::with_seed(temperature, 123);
             for _ in 0..20 {
-                let row_a = picker_a.sample_index(&forward, temperature).unwrap();
-                let row_b = picker_b.sample_index(&reversed, temperature).unwrap();
+                let row_a = picker_a.pick_row(&forward, temperature);
+                let row_b = picker_b.pick_row(&reversed, temperature);
                 assert_eq!(forward[row_a].worker(), reversed[row_b].worker());
             }
         }
