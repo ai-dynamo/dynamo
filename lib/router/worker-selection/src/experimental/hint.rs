@@ -42,6 +42,9 @@ pub trait SelectionHint: Send + Sync + 'static {
     /// The action payload. It must serialize to a JSON object.
     type Payload: Serialize;
 
+    // TODO: a hint that carries data its rule decided returns `Some(self.clone())` here. That is
+    // one clone per booking, small next to the JSON serialization that follows. If it ever
+    // matters, a borrowed payload (`type Payload<'a>`) avoids it.
     /// The payload for the booked worker, or `None` to send nothing. Called once per booking,
     /// never for a preview. It runs on shared router tasks, so it must be bounded: no I/O, no
     /// awaits.
