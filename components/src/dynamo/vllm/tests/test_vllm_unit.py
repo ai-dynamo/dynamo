@@ -1059,9 +1059,7 @@ async def test_state_agent_setup_warns_when_offloaded_kv_is_invisible(
     )
 
     with caplog.at_level(logging.WARNING, logger=vllm_main.logger.name):
-        await vllm_main.setup_kv_state_attachment_owner(
-            config, endpoint, vllm_config
-        )
+        await vllm_main.setup_kv_state_attachment_owner(config, endpoint, vllm_config)
 
     assert ("self_describing_kv_events" in caplog.text) is not self_describing
 
