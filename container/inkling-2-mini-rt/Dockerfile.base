@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# BASE image for the Inkling 2 Mini model (looped checkpoint): the stock SGLang engine image plus public SGLang
+# (sgl-project/sglang, Inkling-2-Mini support, PR #51926) as a Python overlay. It carries NO Dynamo. container/context.yaml
+# points sglang.<cuda>.runtime_image at the published copy of this image, and the standard sglang_runtime.Dockerfile
+# then adds Dynamo on top (and purges the codec-bearing wheels).
+# SGLang implements the model natively (inkling2, NVFP4 routed experts through DeepGEMM MegaMoE).
+#
+# Build once and publish (SGLang is fetched from the pinned public commit and hash-checked, not stored in git):
+#   docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/sglang-inkling-2-mini-base:<tag> .
+# Drop the overlay once a public SGLang release contains PR #51926.
+#
+# Stack: stock lmsysorg/sglang v0.5.23-cu130-runtime (torch 2.14.1) + sglang-kernel 0.4.11 + sgl-deep-gemm 0.2.9 +
+# tml-renderers 0.4.2 (the pins in SGLang's python/pyproject.toml at SGLANG_REF). The routed NVFP4 kernel requires
+# expert parallelism: run workers with --tp N --ep-size N, N >= 2.
+ARG BASE_IMAGE=lmsysorg/sglang@sha256:3ce6da3e5ea0fee2dac6a23b528cb294fedd31ca74a55a4511f709c5e01e8652
+# Public SGLang at the merge commit of PR #51926 (Inkling-2-Mini support), first on main to carry it; no release does yet.
+ARG SGLANG_REF=48177212585eeaabca4db7e434c00a9c8a7ae604
+
+# The source is platform independent, hence the fixed --platform (no emulation for the arm64 build).
+FROM --platform=linux/amd64 ${BASE_IMAGE} AS sglang_src
+USER root
+ARG SGLANG_REF
+ADD --checksum=sha256:7454a2cdbb5126536748a462b86436fed5d9e162b937624d7849541a61a40d33 \
+    https://github.com/sgl-project/sglang/archive/${SGLANG_REF}.tar.gz /tmp/sglang.tar.gz
+RUN set -eux; \
+    mkdir -p /sglang-src; \
+    tar -xzf /tmp/sglang.tar.gz -C /sglang-src --strip-components=1 \
+        "sglang-${SGLANG_REF}/python" "sglang-${SGLANG_REF}/LICENSE"; \
+    printf '%s\n' "${SGLANG_REF}" > /sglang-src/REVISION
+
+FROM ${BASE_IMAGE}
+
+# The overlay and the toolkit install need root.
+USER root
+
+ARG BASE_IMAGE
+ARG SGLANG_REF
+ARG SGLANG_KERNEL_VERSION=0.4.11
+ARG SGL_DEEP_GEMM_VERSION=0.2.9
+ARG TML_RENDERERS_VERSION=0.4.2
+ARG BLAKE3_VERSION=1.0.12
+
+LABEL org.opencontainers.image.title="sglang-inkling-2-mini-base" \
+      org.opencontainers.image.revision="${SGLANG_REF}" \
+      com.nvidia.inkling-2-mini.sglang-revision="${SGLANG_REF}" \
+      com.nvidia.inkling-2-mini.base-image="${BASE_IMAGE}"
+
+# Dependencies SGLang pins and the stock image does not ship (blake3 is imported by the OpenAI server path).
+RUN pip install --quiet sglang-kernel==${SGLANG_KERNEL_VERSION} sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION} \
+        tml-renderers==${TML_RENDERERS_VERSION} blake3==${BLAKE3_VERSION}
+
+COPY --from=sglang_src --chmod=a+rX,u+w /sglang-src/python /opt/inkling-2-mini/sglang/python
+COPY --from=sglang_src --chmod=a+rX /sglang-src/REVISION /sglang-src/LICENSE /opt/inkling-2-mini/sglang/
+
+RUN set -eux; \
+    # The SGLang tree is not pip-installed, so it has no generated _version.py.
+    SHORT=$(printf '%s' "${SGLANG_REF}" | cut -c1-8); \
+    printf '__version__ = "0.5.24.dev0+g%s"\n__version_tuple__ = (0, 5, 24, "dev0", "g%s")\n' "${SHORT}" "${SHORT}" \
+        > /opt/inkling-2-mini/sglang/python/sglang/_version.py; \
+    python3 -m compileall -q -j0 /opt/inkling-2-mini/sglang/python/sglang
+
+# Vera Rubin (arm64, sm_107): the image's CUDA 13.0 ptxas/nvcc do not know sm_107a, which Triton and the JIT kernels
+# target. Assemble a consistent CUDA 13.4 toolkit under /opt/cuda134-home. arm64 only; B200 (amd64) keeps the image
+# toolchain. Mixing a 13.4 nvcc with 13.0 headers does not work, hence the merged include tree. VR recipes set at run time:
+#   CUDA_HOME=/opt/cuda134-home  TRITON_PTXAS_BLACKWELL_PATH=/opt/cuda134/nvcc/nvidia/cu13/bin/ptxas
+ARG TARGETARCH
+RUN set -eux; \
+    if [ "${TARGETARCH}" = "arm64" ]; then \
+        pip install --quiet --no-deps --target /opt/cuda134/nvcc nvidia-cuda-nvcc==13.4.*; \
+        pip install --quiet --no-deps --target /opt/cuda134/nvvm nvidia-nvvm==13.4.*; \
+        pip install --quiet --no-deps --target /opt/cuda134/dev nvidia-cuda-crt==13.4.* nvidia-cuda-runtime==13.4.* nvidia-cuda-cccl; \
+        H=/opt/cuda134-home; W=/opt/cuda134/nvcc/nvidia/cu13; V=/opt/cuda134/nvvm/nvidia/cu13; D=/opt/cuda134/dev/nvidia/cu13; \
+        mkdir -p $H/bin $H/include $H/lib64; \
+        for f in $W/bin/*; do ln -s $f $H/bin/$(basename $f); done; \
+        ln -s $V/nvvm/bin/cicc $H/bin/cicc; ln -s $V/nvvm $H/nvvm; \
+        for T in $D/include $W/include; do [ -d $T ] || continue; for f in $T/*; do b=$(basename $f); [ -e $H/include/$b ] || ln -s $f $H/include/$b; done; done; \
+        for f in /usr/local/cuda-13.0/lib64/*; do ln -s $f $H/lib64/$(basename $f) 2>/dev/null || true; done; \
+        ln -s /usr/local/cuda-13.0/targets $H/targets 2>/dev/null || true; \
+    fi
+
+# The pinned SGLang tree shadows the image's sglang.
+ENV PYTHONPATH=/opt/inkling-2-mini/sglang/python

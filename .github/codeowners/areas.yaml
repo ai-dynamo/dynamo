@@ -384,6 +384,7 @@ areas:
   - container/context.yaml
   - container/deps/
   - container/dev/
+  - container/inkling-2-mini-rt/
   - container/launch_message/
   - container/render.py
   - container/run.sh

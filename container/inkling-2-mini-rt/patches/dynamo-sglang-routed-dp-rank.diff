@@ -1,0 +1,31 @@
+--- a/dynamo/sglang/request_handlers/llm/decode_handler.py	2026-11-19 17:15:42
++++ b/dynamo/sglang/request_handlers/llm/decode_handler.py	2026-11-19 17:15:42
+@@ -936,7 +936,7 @@
+                 **prefill_dp_rank_kwargs(self.engine, routing.get("prefill_dp_rank")),
+                 external_trace_header=trace_header,
+                 rid=sglang_request_id,
+-                data_parallel_rank=dp_rank,
++                routed_dp_rank=dp_rank,
+                 lora_path=lora_path,
+                 **logprob_kwargs,
+                 **priority_kwargs,
+@@ -1039,7 +1039,7 @@
+                 **mm_hashes_kwargs,
+                 external_trace_header=trace_header,
+                 rid=sglang_request_id,
+-                data_parallel_rank=dp_rank,
++                routed_dp_rank=dp_rank,
+                 lora_path=lora_path,
+                 **logprob_kwargs,
+                 **priority_kwargs,
+--- a/dynamo/sglang/request_handlers/llm/prefill_handler.py	2026-11-19 17:15:44
++++ b/dynamo/sglang/request_handlers/llm/prefill_handler.py	2026-11-19 17:15:44
+@@ -274,7 +274,7 @@
+                 bootstrap_room=bootstrap_room,
+                 external_trace_header=trace_header,
+                 rid=sglang_request_id,
+-                data_parallel_rank=dp_rank,
++                routed_dp_rank=dp_rank,
+                 lora_path=lora_path,
+                 **priority_kwargs,
+                 **agent_session_kwargs(self.engine, inner_request),

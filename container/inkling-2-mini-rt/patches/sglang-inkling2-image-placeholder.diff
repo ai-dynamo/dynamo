@@ -1,0 +1,24 @@
+--- a/sglang/srt/multimodal/inkling2/processor.py
++++ b/sglang/srt/multimodal/inkling2/processor.py
+@@ -68,6 +68,9 @@
+     )
+ 
+ 
++IMAGE_PLACEHOLDER_TOKEN_ID = 200054  # <|unused_200054|>, emitted by the checkpoint's chat template for an image part
++
++
+ class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
+     gpu_image_decode = False
+     prefer_tokenized_input = True
+@@ -81,6 +84,11 @@
+ 
+     def assemble(self, input_ids: list[int], image_data=None):
+         images = list(image_data or [])
++        if self.IMAGE_TOKEN_ID not in input_ids:
++            # A prompt rendered outside the SGLang renderer (the Dynamo frontend, via the checkpoint's chat template) carries the
++            # real placeholder token <|unused_200054|> where the renderer would put the -101 sentinel, which cannot cross Dynamo's
++            # u32 token transport.
++            input_ids = [self.IMAGE_TOKEN_ID if t == IMAGE_PLACEHOLDER_TOKEN_ID else t for t in input_ids]
+         count = input_ids.count(self.IMAGE_TOKEN_ID)
+         if count != len(images):
+             raise ValueError(
