@@ -1067,8 +1067,9 @@ async fn anthropic_messages(
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
-                    inflight_guard.mark_error(error_type);
-                    anthropic_non_streaming_aggregation_error(error)
+                    let response = anthropic_non_streaming_aggregation_error(error);
+                    inflight_guard.mark_error_with_status(error_type, response.status().as_u16());
+                    response
                 })?;
 
         let response = chat_completion_to_anthropic_response(

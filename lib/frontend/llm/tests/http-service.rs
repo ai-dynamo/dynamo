@@ -3195,6 +3195,75 @@ async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
     task.await.unwrap();
 }
 
+/// Sends one token and then fails, so a non-streaming request passes the first-event
+/// check and fails while its response is aggregated.
+struct FailAfterFirstTokenEngine {}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+        Error,
+    > for FailAfterFirstTokenEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateChatCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let mut generator = request.response_generator(ctx.id().to_string());
+        let stream = stream! {
+            let output = generator.create_choice(0, Some("choice 0".to_string()), None, None);
+            yield Annotated::from_data(output);
+            yield invalid_argument_error_frame();
+        };
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+/// The completion line of a non-streaming request that fails during aggregation carries
+/// the status the client received.
+#[tokio::test]
+async fn test_anthropic_unary_aggregation_error_records_http_status() {
+    let (port, _metrics, cancel_token, task) =
+        start_anthropic_first_event_service(Arc::new(FailAfterFirstTokenEngine {})).await;
+
+    let mut body = anthropic_stream_body();
+    body["stream"] = serde_json::json!(false);
+    let (captured, guard) = request_log::capture();
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/messages"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    captured.wait_for_completed(1).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 1, "{events:#?}");
+        assert_eq!(
+            completed[0]
+                .span_fields
+                .get("http_status")
+                .map(String::as_str),
+            Some("400"),
+            "{events:#?}"
+        );
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap();
+}
+
 /// A disconnect during the pre-commit wait is one disconnect, metered as a
 /// cancellation, whatever the backend does with the kill.
 ///
