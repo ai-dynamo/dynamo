@@ -16,8 +16,8 @@ pub mod pending;
 pub mod types;
 
 pub use core::{
-    HostCache, HostEligibility, HostLoad, HostReplication, HostTelemetry, KvIndexSource,
-    SelectionCore, SelectionHost, SelectionPartition, SelectionScheduler,
+    HostCache, HostLoad, HostReplication, HostTelemetry, KvIndexSource, SelectionCore,
+    SelectionHost, SelectionPartition, SelectionScheduler,
 };
 pub use error::SelectionError;
 pub use ingress::KvEventIngress;
@@ -25,9 +25,9 @@ pub use input::{PromptRequest, PromptView};
 pub use membership::{CatalogReconciler, WorkerCatalogSource};
 pub use pending::SelectionCacheConfig;
 pub use types::{
-    DEFAULT_MODEL_NAME, ModelLoadResponse, OutputBlockRequest, OverlapScoresRequest,
-    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
-    SelectAndReserveRequest, SelectRequest, SelectResponse, SelectionInputTrigger,
-    SelectionSessionContext, SelectionWorkerConfig, SelectionWorkerLoad, WorkerCatalogRecord,
-    WorkerLifecycle, WorkerPatchRequest, WorkerRequest,
+    DEFAULT_MODEL_NAME, ModelLoadInspection, ModelLoadResponse, OutputBlockRequest,
+    OverlapScoresRequest, PotentialLoadsRequest, ReadyResponse, ReservationRequest,
+    ReservationResponse, SelectAndReserveRequest, SelectRequest, SelectResponse,
+    SelectionInputTrigger, SelectionSessionContext, SelectionWorkerConfig, SelectionWorkerLoad,
+    WorkerCatalogRecord, WorkerLifecycle, WorkerLoadInspection, WorkerPatchRequest, WorkerRequest,
 };

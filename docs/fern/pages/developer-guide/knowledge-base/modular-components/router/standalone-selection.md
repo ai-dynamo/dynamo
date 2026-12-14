@@ -136,7 +136,7 @@ Content-Type: application/json
 `data_parallel_size` is 1; a multi-rank worker that sets it stays `incomplete`
 because the replay protocol carries no rank.
 
-For raw sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set the boolean `engine_owned_mm_identity` to `true` in the worker record on each selector replica. It applies to all of that worker's DP ranks and defaults to `false`. To update an already registered SGLang worker:
+For raw sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set the boolean `engine_owned_mm_identity` to `true` in the worker record on each selector replica. It applies to all of that worker's DP ranks and defaults to `false`. It enables exclusion of media blocks. For sources meeting the complete [routing-label and request-namespace contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true`. This independent boolean defaults to `false` and enables canonical routing IDs and span translation; wide-pad exclusion alone preserves native text IDs. Leave it disabled for text-only models. When scoped registration succeeds, the selector retires recovered native ranks in that partition with no local listener. Drain registered native listeners with indexed blocks, including blocks restored from a peer, or assign scoped workers a separate routing group. The [indexer recovery rules](./standalone-indexer.md#consistency) also cover independently owned cache entries. To update an already registered SGLang worker:
 
 ```http
 PATCH /workers/1
@@ -145,7 +145,7 @@ Content-Type: application/json
 {"engine_owned_mm_identity": true}
 ```
 
-Omitting the field in a patch leaves its value unchanged; pass `false` to disable it. Changing its effective value resets the worker's listeners and indexed cache state, as described under [Worker Restarts](#worker-restarts).
+Omitting either field in a patch leaves its value unchanged; pass `false` to disable it. Changing an effective value resets the worker's listeners and indexed cache state, as described under [Worker Restarts](#worker-restarts).
 
 Custom discovery sources must include the setting in their worker records. The Kubernetes EPP adapter does not detect the SGLang build and currently leaves this setting unset, which uses `false`.
 
@@ -171,6 +171,13 @@ rank:
 }
 ```
 
+A worker that publishes canonical SGLang block IDs (`mm_request_cache_scope: true`)
+registers its role in `router_hint_native_ids_worker_type` and uses the same
+per-rank endpoint map. Older selectors can schedule that worker and skip its
+transfer hints. When updating an existing registration with `PATCH`, send both
+`"router_hint_native_ids_worker_type": "decode"` (or the worker's role) and
+`"router_hint_worker_type": ""` to withdraw the previous role on older selectors.
+
 A worker whose KV events come from a state agent sets
 `"kv_event_source_mode": "state_agent_v2"`; it can receive hints but is never
 chosen as a hint source.
@@ -191,10 +198,10 @@ sequence watermark or invalidate old cache ownership.
 
 With KV events enabled, `POST /workers` or `PATCH /workers/{worker_id}` for an
 existing schedulable worker reconciles its indexer registration rank by rank: a rank
-whose event endpoint, replay endpoint, and effective `engine_owned_mm_identity`
-and `idempotent_stores` values are unchanged keeps its listener, its
+whose event endpoint, replay endpoint, and effective `engine_owned_mm_identity`,
+`mm_request_cache_scope`, and `idempotent_stores` values are unchanged keeps its listener, its
 sequence watermark, and its indexed blocks, so capacity or topology updates do not
-drain the cache view. For either setting, omitting it and explicit `false` are equivalent.
+drain the cache view. For these settings, omitting a value and explicit `false` are equivalent.
 A changed endpoint or effective setting clears that rank's indexed blocks
 and creates a listener with a fresh watermark. Because an unchanged update keeps
 the old watermark, it does not recover a
@@ -283,7 +290,7 @@ blocks. `decode_busy` compares it against the worker's `total_kv_blocks` at
 threshold or the capacity is unknown.
 
 A booking response may also carry a `kv_hint` when another worker of the same
-`router_hint_worker_type` (the worker capability key is `router_hint`) holds a
+backend role holds a
 longer cached prefix than the chosen worker and advertises a source control
 endpoint for the matching DP rank. The hint is a versioned action envelope
 whose `message_id` is the `selection_id`:
@@ -497,6 +504,84 @@ receiving selector's local decode-block accounting and accepts an optional
 They can occur at high frequency, and broadcasting them would consume
 disproportionate network bandwidth.
 
+## Lifecycle And Recovery Example
+
+This example follows one request through two selector replicas, then shows what a lost update looks like and how it clears. It needs no engine: the selector only accounts for load.
+
+Start two selectors that synchronize with each other:
+
+```bash
+.venv/bin/python -m dynamo.select_service --port 8092 \
+  --replica-sync-port 9092 --replica-sync-peers tcp://127.0.0.1:9093 &
+.venv/bin/python -m dynamo.select_service --port 8093 \
+  --replica-sync-port 9093 --replica-sync-peers tcp://127.0.0.1:9092 &
+```
+
+Register the same worker on both, as [Worker Registration](#worker-registration) requires:
+
+```bash
+for port in 8092 8093; do
+  curl -s -X POST localhost:$port/workers -H 'Content-Type: application/json' -d '{
+    "worker_id": 1, "model_name": "model", "endpoint": "http://worker:8000",
+    "block_size": 16, "kv_events_endpoints": {"0": "tcp://worker:5557"}}'
+done
+```
+
+Track one request on the first selector. Send the model request to the returned `endpoint` yourself, between the first and second call:
+
+```bash
+curl -s -X POST localhost:8092/select_and_reserve -H 'Content-Type: application/json' \
+  -d '{"selection_id": "req-1", "model_name": "model", "token_ids": [1, 2, 3, 4]}'
+curl -s -X POST localhost:8092/reservations/req-1/prefill_complete   # first token arrived
+curl -s -X DELETE localhost:8092/reservations/req-1                  # request finished
+```
+
+While the request is active, `GET /loads` on either selector counts it in the worker row. Before `prefill_complete`, the row looks like this; after the `DELETE`, both selectors return to zero:
+
+```json
+{"worker_id": 1, "dp_rank": 0, "potential_prefill_tokens": 4, "potential_decode_blocks": 0, "active_requests": 1, "oldest_request_age_secs": 1}
+```
+
+### When an update is lost
+
+Replica synchronization is best effort (see [Consistency Invariants](#consistency-invariants)). If the second selector misses the `DELETE`, because it was disconnected or restarted its subscription at that moment, it keeps counting the request and steers new selections away from that worker. `GET /ready` stays `200`, because readiness reports only that a worker is schedulable.
+
+`GET /loads` on the second selector shows the leftover request. Its age keeps growing while the first selector reports zero:
+
+```json
+[{"model_name": "model", "routing_group": "default",
+  "loads": [{"worker_id": 1, "dp_rank": 0, "potential_prefill_tokens": 0, "potential_decode_blocks": 0,
+             "active_requests": 1, "oldest_request_age_secs": 48}],
+  "pending_count": 0, "pending_isl_tokens": 0, "expired_requests": 0}]
+```
+
+The selector recovers in one of two ways:
+
+- **Expiry.** The selector removes any request older than `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300`), checking once a minute, and adds one to `expired_requests`. With the default, a leftover request clears five to six minutes after it was admitted.
+- **Repeat the `DELETE`.** `DELETE /reservations/{selection_id}` on the selector that holds the leftover request frees it at once. A `DELETE` for a request the selector no longer holds returns `404`, so a client that wants fast recovery can send the `DELETE` to every replica and ignore `404`.
+
+To monitor for lost updates, poll `GET /loads` on each replica every few seconds. Each call reads every active request to find the oldest one on each worker, so its cost grows with the number of active requests: do not call it once per request.
+
+| Field | Where | Meaning |
+|---|---|---|
+| `oldest_request_age_secs` | Each worker row with an active request. Treat it as optional: the age is read after the counts, so a request that finishes in between leaves a row with `active_requests` above `0` and no age | Seconds since the oldest request still counted on that worker was admitted. A value well above your longest real request means the load is left over. |
+| `expired_requests` | Each model and routing group | Requests removed by expiry since the selector started. With the expiry set above your longest request, each one is a request whose `DELETE` never arrived, so a rising count means updates are being lost. A count that rises on one replica only suggests that replica is missing updates; a count that rises on every replica suggests the caller is not sending the `DELETE`. The counts are totals, so they point to a cause without proving it. |
+
+Set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above your longest expected request. Expiry measures age from admission, so a lower value also removes requests that are still running.
+
+## Existing vLLM Deployment Or Full Dynamo Runtime
+
+The selection service needs no other Dynamo component. What the caller must supply differs:
+
+| | Existing vLLM deployment with the selection service | Full Dynamo runtime (frontend with the built-in router) |
+|---|---|---|
+| KV cache events | vLLM publishes them over ZMQ when started with `--kv-events-config` and `"enable_kv_cache_events": true`; register each endpoint in `kv_events_endpoints` | Dynamo workers publish them; no registration step |
+| Worker catalog | You give every replica the same catalog, with `POST /workers` or from a discovery source (see [Worker Registration](#worker-registration)) | Workers are discovered automatically |
+| Forwarding the request | You send it to the selected `endpoint` | The frontend forwards it |
+| Request tracking | You call `prefill_complete` and `DELETE`; a lost or skipped `DELETE` leaves load until expiry | The router tracks the response stream and frees the request when the stream ends |
+| Tokenization | You send `token_ids`, or precomputed hashes | The frontend tokenizes |
+| Leftover load | Removed by absolute age from admission | Removed one to two lease intervals after the request last made progress (five to ten minutes by default) |
+
 ## Peer Planes
 
 The selector has two independent peer configurations:
@@ -518,7 +603,9 @@ Example:
 
 Configure the reverse peer direction on selector B for bidirectional lifecycle
 synchronization. `GET /dump` exposes the selector's current indexer snapshot in
-the same recovery format as the standalone indexer.
+the same recovery format as the standalone indexer, including normalization
+state and raw-event cursors for translated SGLang ZMQ sources. See
+[peer recovery consistency](standalone-indexer.md#consistency).
 
 Replica-sync peers may also be changed without restarting the selector:
 
@@ -567,7 +654,10 @@ replica-sync peers. They do not alter the HTTP indexer-recovery peers.
 ## Inspection APIs
 
 - `GET /loads` returns active-load snapshots, optionally filtered by
-  `model_name` and `routing_group`.
+  `model_name` and `routing_group`. A worker row with an active request can
+  carry `oldest_request_age_secs` (treat it as optional) and each partition
+  carries `expired_requests`; see
+  [When an update is lost](#when-an-update-is-lost).
 - `POST /potential_loads` estimates worker load for a prompt without selection.
 - `POST /overlap_scores` returns per-worker/per-rank tiered overlap rows.
 - `GET /dump` returns the compatible indexer recovery snapshot.

@@ -51,7 +51,7 @@ MULTIMODAL_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/llm-graphic.png"
 # assertion below needs a word a vision model reliably reaches for.
 #
 # The three encodings come from ONE set of raw frames (see
-# lib/llm/tests/data/media/make_triangle_fixture.py), so VP9, H.264 and H.265 carry identical
+# lib/frontend/llm/tests/data/media/make_triangle_fixture.py), so VP9, H.264 and H.265 carry identical
 # content. That means every codec path can assert the same word, and a difference
 # in output points at decode rather than at phrasing. Measured round-trip against
 # the source: 1.59 / 1.68 / 1.63 mean absolute per-pixel difference -- within 0.1
@@ -66,7 +66,7 @@ MULTIMODAL_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/llm-graphic.png"
 # the response text. Cross-codec frame comparison is the check to build on for
 # that, not the model's wording.
 MULTIMODAL_VIDEO_PATH = os.path.join(
-    WORKSPACE_DIR, "lib/llm/tests/data/media/triangle_240p_10.mp4"
+    WORKSPACE_DIR, "lib/frontend/llm/tests/data/media/triangle_240p_10.mp4"
 )
 # The H.264/H.265 clips exercise the NVDEC hardware-decode path, served over http
 # by the image_server fixture.
@@ -79,7 +79,7 @@ MULTIMODAL_VIDEO_PATH = os.path.join(
 # do not ship. TensorRT-LLM is the exception -- it has its own
 # allowed_local_media_path handling and no NVDEC routing for local paths.
 # MULTIMODAL_VIDEO_H264_FILE_URI below covers the local path.
-_MEDIA_DIR = os.path.join(WORKSPACE_DIR, "lib/llm/tests/data/media")
+_MEDIA_DIR = os.path.join(WORKSPACE_DIR, "lib/frontend/llm/tests/data/media")
 _HTTP_SERVED_VIDEOS = (
     "triangle_240p_10.mp4",
     "triangle_240p_10_h264.mp4",

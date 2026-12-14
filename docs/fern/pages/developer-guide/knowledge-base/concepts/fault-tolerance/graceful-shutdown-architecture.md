@@ -97,6 +97,8 @@ The Frontend uses a separate HTTP drain state before it cancels the distributed 
 5. Continue tracking accepted `/v1/realtime` WebSocket sessions until their tasks exit, even though the HTTP upgrade response has completed.
 6. After `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` expires (default `5` seconds), enter the stopping state and cancel runtime state.
 
+The KServe gRPC frontend drains through the same sequence and timeout. While it drains it reports not ready, rejects new inference RPCs with `UNAVAILABLE`, and ends open streams that are idle. It waits for the RPCs in flight, and cancels the ones still running when the timeout expires.
+
 This separates readiness from liveness: traffic is removed promptly without turning an intentional
 drain into a restart loop.
 

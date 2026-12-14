@@ -516,7 +516,7 @@ by the worker.
 
 Rust backends use the equivalent `LLMEngine::kv_event_sources()` trait method;
 see [Rust Step 4](#rust-step-4-implement-the-llmengine-trait) and the
-[`LLMEngine` trait](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/engine.rs).
+[`LLMEngine` trait](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs).
 
 Use `ZmqSource` when the engine already emits Dynamo-compatible KV events on a
 ZMQ socket:
@@ -689,7 +689,7 @@ Cover the happy path, cancellation, and any backend-specific edge
 cases (stop tokens, max-tokens cap, empty prompt). Three to five
 focused tests is plenty — the framework already pins the lifecycle
 state machine and cancellation contract with Rust-side tests in
-`lib/backend-common`.
+`lib/backends/common`.
 
 ### Python Step 8: Run it locally
 
@@ -788,7 +788,7 @@ Before shipping:
 > The unified backend API is experimental and may change between releases.
 
 This guide covers the unified backend infrastructure in
-[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backend-common):
+[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common):
 a shared `LLMEngine` contract, a runtime-owned `Worker`, and a mocker
 implementation.
 
@@ -796,8 +796,8 @@ This guide walks through building a Rust unified backend for an
 inference engine that plugs into Dynamo's distributed runtime. A
 unified backend is a standalone Rust binary that owns its engine and
 serves requests via the shared
-[`LLMEngine`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/engine.rs) contract in
-[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backend-common) — no Python
+[`LLMEngine`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs) contract in
+[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common) — no Python
 worker runtime required. For the Python version of the same contract
 use the Python tab on this page.
 
@@ -812,7 +812,7 @@ registration and request handling directly, use
 [Writing Python Workers](writing-python-workers.md).
 
 The reference example is the **mocker backend** at
-[`lib/backend-common/examples/mocker`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backend-common/examples/mocker)
+[`lib/backends/common/examples/mocker`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/examples/mocker)
 — a small, complete, pure-Rust implementation. Read it alongside this
 guide.
 
@@ -820,12 +820,12 @@ guide.
 
 - This guide — step-by-step walkthrough for someone starting a new
   backend from scratch.
-- [`LLMEngine` trait doc comments](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/engine.rs)
+- [`LLMEngine` trait doc comments](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs)
   — authoritative method-by-method contract.
-- [Crate README](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/README.md) — in-tree
+- [Crate README](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/README.md) — in-tree
   reference: architecture, file index, disaggregation contract,
   error taxonomy, conformance kit.
-- [`backend-common` design notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/CLAUDE.md)
+- [`backend-common` design notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/CLAUDE.md)
   — rationale and invariants.
 
 ### Rust: What you are building
@@ -957,10 +957,7 @@ inside `dynamo-runtime`:
 
    Older toolchains fail with `feature edition2024 is required`.
 
-> **Tip — local development**: while iterating against an unreleased
-> change in `dynamo-backend-common`, point the dep at a local clone:
-> `dynamo-backend-common = { path = "/path/to/dynamo/lib/backend-common" }`.
-> Switch back to the git dep before publishing your crate.
+> **Tip — local development**: while iterating against an unreleased change in `dynamo-backend-common`, point every Dynamo dependency at the same local clone, the `[dev-dependencies]` entry included: `dynamo-backend-common = { path = "/path/to/dynamo/lib/backends/common" }`. A git dependency beside a local one builds a second copy of `dynamo-backend-common`, and the two copies' types do not match. Switch back to the git deps before publishing your crate.
 
 If you'd rather develop *inside* the dynamo workspace as a new
 sub-crate, drop your crate under `dynamo/lib/` and use
@@ -978,10 +975,10 @@ owns whatever state your engine needs. Anything you allocate inside
 ```rust
 use async_trait::async_trait;
 use dynamo_backend_common::engine::GenerateContext;
+use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{
-    BackendError, CommonArgs, DynamoError, EngineConfig, ErrorType, FinishReason, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig,
-    chunk, usage,
+    CommonArgs, DynamoError, EngineConfig, FinishReason, LLMEngine, LLMEngineOutput,
+    LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk, usage,
 };
 use futures::stream::BoxStream;
 use tokio::sync::RwLock;
@@ -1006,8 +1003,8 @@ also works — pick whichever fits your shutdown semantics.
 
 ### Rust Step 3: Wire up CLI arguments
 
-Every backend's CLI shares a common base (`--namespace`, `--component`,
-`--endpoint`, etc.) provided by `CommonArgs`. Flatten that into your
+The shared worker flags (`--namespace`, `--component`, `--endpoint`, etc.)
+are in `dynamo_backend_common::CommonArgs`. Flatten that into your
 engine's `Args` struct and add your engine-specific flags.
 
 ```rust
@@ -1037,10 +1034,10 @@ returns both the engine and a `WorkerConfig`. **`from_args` is not on
 the trait** — it stays inherent so the trait can remain object-safe
 (`Arc<dyn LLMEngine>` must work).
 
-The snippet below calls a tiny `invalid_arg` helper that builds a
-typed `BackendError::InvalidArgument`. Its full definition lives in
-Step 6 — for now, mentally substitute "any function that returns a
-`DynamoError` with category `InvalidArgument`."
+The snippet below calls `invalid_argument` from
+`dynamo_backend_common::error`, which builds a `DynamoError` with
+category `BackendError::InvalidArgument`. Step 6 lists the other
+constructors.
 
 ```rust
 impl MyBackend {
@@ -1049,7 +1046,7 @@ impl MyBackend {
             Some(a) => <Args as clap::Parser>::try_parse_from(a),
             None => <Args as clap::Parser>::try_parse(),
         }
-        .map_err(|e| invalid_arg(e.to_string()))?;
+        .map_err(|e| invalid_argument(e.to_string()))?;
 
         let engine = Self {
             model: args.model.clone(),
@@ -1151,7 +1148,7 @@ additionally exposes `notify_first_token()` for decode-mode requests
 — most engines can ignore it; the framework auto-fires on the first
 non-empty chunk.
 
-**Contract** (the [debug-mode validator](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/validate.rs)
+**Contract** (the [debug-mode validator](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/validate.rs)
 panics on violations):
 
 - Exactly one **terminal item** must be the last item yielded. A
@@ -1241,7 +1238,7 @@ async fn generate(
 2. During cleanup the stream sees both `ctx.stopped()` and
    `rx.recv() -> None` simultaneously; `biased` picks the clean
    cancellation path instead of erroring on a closed channel. The
-   mocker's [stream body](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/examples/mocker/src/engine.rs)
+   mocker's [stream body](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/examples/mocker/src/engine.rs)
    spells this out.
 
 If your engine doesn't have a receiver — e.g. you're computing tokens
@@ -1286,10 +1283,7 @@ recommended for consistency.
 
 ```rust
 // Typed (preferred): preserves BackendError variant end-to-end.
-yield Err(DynamoError::builder()
-    .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-    .message("bad request")
-    .build());
+yield Err(invalid_argument("bad request"));
 
 // String: convenient, loses the typed variant.
 yield Ok(LLMEngineOutput::error("something went wrong".into()));
@@ -1374,15 +1368,17 @@ frontend's perspective, anything bubbling up through the backend has
 distinguished. Top-level `ErrorType::X` variants are reserved for
 non-backend paths.
 
-A small helper module per backend keeps the call sites clean:
+Build errors with the constructors in `dynamo_backend_common::error`:
+`invalid_argument`, `engine_shutdown`, `cannot_connect`,
+`connection_timeout` and `stream_incomplete`, or `backend_error` for a
+category that has none:
 
 ```rust
-pub(crate) fn invalid_arg(msg: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-        .message(msg)
-        .build()
-}
+use dynamo_backend_common::BackendError;
+use dynamo_backend_common::error::{backend_error, invalid_argument};
+
+return Err(invalid_argument(format!("bad param: {reason}")));
+return Err(backend_error(BackendError::Unknown, "engine returned no output"));
 ```
 
 Common nested categories: `InvalidArgument`, `CannotConnect`,
@@ -1446,8 +1442,8 @@ event/request planes), the Dynamo Python frontend (HTTP → backend
 discovery), and your backend.
 
 The fastest path is to copy the **mocker example's
-[`docker-compose.yml`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/examples/mocker/docker-compose.yml)
-and [`Dockerfile.frontend`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/examples/mocker/Dockerfile.frontend)**,
+[`docker-compose.yml`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/examples/mocker/docker-compose.yml)
+and [`Dockerfile.frontend`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/examples/mocker/Dockerfile.frontend)**,
 swap in your image, and run `docker compose up --build`. That brings
 up NATS + etcd + the Python frontend (built from the dynamo workspace
 at the same SHA as your backend) + your backend, all on one network.
@@ -1490,7 +1486,7 @@ is not honored — `DYN_LOG` replaces it.
 
 ### Rust reference: mocker backend
 
-[`lib/backend-common/examples/mocker`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backend-common/examples/mocker)
+[`lib/backends/common/examples/mocker`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/examples/mocker)
 is the canonical small-but-complete reference. Lift these patterns:
 
 - Single shared scheduler driving many concurrent streams via a
@@ -1517,15 +1513,15 @@ Before shipping:
 
 ### Rust see also
 
-- [Crate README](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/README.md) — in-tree
+- [Crate README](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/README.md) — in-tree
   reference (architecture, file index, contracts at a glance).
-- [`LLMEngine` trait](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/engine.rs) — authoritative contract.
-- [Design notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/CLAUDE.md) — rationale and
+- [`LLMEngine` trait](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs) — authoritative contract.
+- [Design notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/CLAUDE.md) — rationale and
   invariants.
-- [`Worker`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/worker.rs) — runtime
+- [`Worker`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/worker.rs) — runtime
   lifecycle internals (signal handling, graceful shutdown, model
   registration).
-- [Conformance kit](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/testing.rs) —
+- [Conformance kit](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/testing.rs) —
   `run_conformance`, `mock_context`, `cancelling_context`.
 - [Mocker backend](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/mocker/rust-backend.md) — example user guide.
 - [Python sibling](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/README.md)

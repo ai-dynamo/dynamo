@@ -329,6 +329,12 @@ RUN mkdir -p /opt/dynamo/venv && \
     cp -r /opt/sglang/lib/python${PYTHON_VERSION}/site-packages/. \
           /opt/dynamo/venv/lib/python${PYTHON_VERSION}/site-packages/ && \
     chmod -R g+w /opt/dynamo/venv/lib/python${PYTHON_VERSION}/site-packages/ && \
+    # The copy replaces the venv's pip package with the runtime's pinned pip,
+    # whose version can differ from the bin/pip launcher `venv` wrote (SGLang
+    # 1.0.0's Python bundles pip 26.3; the runtime pins 26.2.2, which has no
+    # `cli` entry point). Reinstall the copied version to rewrite the launcher.
+    /opt/dynamo/venv/bin/python -m pip install --no-deps --force-reinstall \
+        "pip==$(/opt/dynamo/venv/bin/python -c 'import pip; print(pip.__version__)')" && \
     cp /tmp/uv-binary /opt/dynamo/venv/bin/uv && \
     chmod +x /opt/dynamo/venv/bin/uv && \
     pip install --ignore-installed maturin[patchelf]
@@ -371,13 +377,18 @@ RUN if [ ! -d /opt/dynamo/venv ]; then \
 ARG FRAMEWORK
 RUN --mount=type=bind,source=./container/deps/requirements.dev.txt,target=/tmp/requirements.dev.txt \
     --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/requirements.test.txt \
+    --mount=type=tmpfs,target=/tmp/image-constraints \
     # Cache uv downloads; uv handles its own locking for this cache.
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv \
     export UV_CACHE_DIR=/root/.cache/uv UV_GIT_LFS=1 UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     # Git LFS init (needed for requirements with lfs=true); folded in to save a layer.
     git lfs install && \
+    # Keep the runtime's huggingface-hub and protobuf, as container/Dockerfile.test does.
+    "${VIRTUAL_ENV}/bin/python" -c 'import importlib.metadata as m, sys; have = {(d.metadata.get("Name") or "").lower().replace("_", "-") for d in m.distributions()}; print("\n".join(f"{p}=={m.version(p)}" for p in sys.argv[1:] if p in have))' \
+        huggingface-hub protobuf > /tmp/image-constraints/constraints.txt && \
+    CONSTRAINT_ARGS="--constraint /tmp/image-constraints/constraints.txt" && \
 {% if device == "xpu" and framework == "sglang" %}
-    uv pip install \
+    uv pip install ${CONSTRAINT_ARGS} \
         --python ${VIRTUAL_ENV}/bin/python \
         --index-strategy unsafe-best-match \
         --extra-index-url https://download.pytorch.org/whl/xpu \
@@ -385,7 +396,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.dev.txt,target=/tmp/r
         --requirement /tmp/requirements.test.txt && \
     uv pip install --python ${VIRTUAL_ENV}/bin/python --force-reinstall --no-deps pytest
 {% else %}
-    uv pip install \
+    uv pip install ${CONSTRAINT_ARGS} \
         --index-strategy unsafe-best-match \
         --extra-index-url https://download.pytorch.org/whl/cu130 \
         --requirement /tmp/requirements.dev.txt \

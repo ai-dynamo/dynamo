@@ -6,7 +6,7 @@ intent: >-
   Turn an immutable user-provided or challenger-approved DGD into a live endpoint and test it with one
   OpenAI-compatible smoke request. Benchmarking and optimization are owned by other agents.
 skills:
-  - deploy-dynamo-recipe
+  - dynamo-deploy-recipe
   - report-skillpack-issue
 "Required Readings: Docs":
   - agent-docs/guides/deployment/kubernetes-recipe-workflow.md
@@ -45,7 +45,7 @@ Input ownership:
 - Recompute the assigned DGD SHA256 and require it to match the handoff before creating run-scoped copies.
 - At iteration 0, require the assigned DGD path and SHA256 to equal `deployment.dgd_path` and
   `deployment.dgd_sha256` in `user_workload.yaml`.
-- Use the `deploy-dynamo-recipe` skill for validation, apply, readiness, and smoke-test workflow.
+- Use the `dynamo-deploy-recipe` skill for validation, apply, readiness, and smoke-test workflow.
 - Create one deployment directory for the assigned iteration under the experiment root.
 - Copy every manifest used into `${DEPLOY_ROOT}/applied_manifests/`; never modify the handed-off source files.
 - Make only required cluster-compatibility patches in those run-scoped copies and record each reason.
