@@ -144,7 +144,7 @@ The operator automatically applies distributed execution configuration based on 
 - Install with `pip install "ray>=2.55.0"` and configure `--distributed-executor-backend ray`
 - The `ray` CLI must be on `PATH` in the container. A non-root `pip install` puts it in `~/.local/bin`, so install Ray into the image or add that directory to `PATH`
 - Ray 2.61.0 and later turn on token authentication by default, and a Ray head started without a token exits at once. For DGDs created by operator 1.8.0 or later, the operator sets `RAY_AUTH_MODE=disabled` on the Ray leader and worker pods it launches. This matches the behavior of Ray releases before 2.61.0
-- To use token authentication instead, set `RAY_AUTH_MODE=token` and the same `RAY_AUTH_TOKEN` (for example from a Secret with `valueFrom.secretKeyRef`) on every Ray pod. Values you set take precedence over the operator default
+- To use token authentication instead, set `RAY_AUTH_MODE=token` and the same `RAY_AUTH_TOKEN` (for example from a Secret with `valueFrom.secretKeyRef`) on every Ray pod. Set `RAY_AUTH_MODE` as an `env` entry, not through `envFrom`: an `env` entry you set takes precedence over the operator default, but the operator default takes precedence over a value from an `envFrom` Secret or ConfigMap
 - For DGDs created by an operator older than 1.8.0, set `RAY_AUTH_MODE=disabled` on the Ray pods yourself, or install `"ray>=2.55.0,<2.61"`
 
 **Data Parallel Mode** (when `world_size × data_parallel_size > GPUs_per_node`):

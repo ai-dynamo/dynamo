@@ -129,7 +129,8 @@ func (b *VLLMBackend) UpdateContainer(container *corev1.Container, numberOfNodes
 	}
 
 	// Ray 2.61+ makes a tokenless head exit. Container env, not a `ray start` prefix:
-	// the leader's ray.init reads it too. A default, so a user's token mode wins.
+	// the leader's ray.init reads it too. A default, so a user's `env` entry wins;
+	// an `envFrom` value does not, because explicit `env` takes precedence over it.
 	if rayLaunch && compatibility.RayAuthModeDisabled.Enabled(annotations) {
 		b.environment.appendDefaults(container, []corev1.EnvVar{{Name: commonconsts.RayAuthModeEnvVar, Value: "disabled"}})
 	}
