@@ -39,7 +39,7 @@ def test_epd_aiperf_version_gate_matches_release() -> None:
             for target in node.targets
         )
     ]
-    assert versions == ["0.14.0"]
+    assert versions == ["0.15.0"]
 
 
 def test_aiperf_install_pins_match() -> None:
@@ -57,7 +57,7 @@ def test_aiperf_install_pins_match() -> None:
         if line.startswith("aiperf==")
     )
     assert (
-        benchmark_pin.specifier == container_pin.specifier == SpecifierSet("==0.14.0")
+        benchmark_pin.specifier == container_pin.specifier == SpecifierSet("==0.15.0")
     )
 
 
@@ -93,7 +93,7 @@ def test_pillow_floor_accepts_aiperf_requirement() -> None:
     assert len(floors) == 1, "Expected one inclusive Pillow minimum version"
     assert floors[0] in SpecifierSet(
         "~=13.0.0"
-    ), f"Pillow floor {floors[0]} is outside AIPerf 0.14.0's ~=13.0.0 range"
+    ), f"Pillow floor {floors[0]} is outside AIPerf 0.15.0's ~=13.0.0 range"
 
 
 def _pillow_requirements() -> dict[str, SpecifierSet]:
