@@ -237,6 +237,7 @@ Each entry returned by `workers()` is the same `WorkerInfo` that [worker-selecti
 | `worker()` | Worker ID and data-parallel rank, returned as `WorkerWithDpRank` |
 | `max_num_batched_tokens()` | Advertised prefill tokens per engine step for this rank, or `None` when unavailable |
 | `total_kv_blocks()` | Advertised total KV-block capacity for this rank, or `None` when unavailable; this is not the number of free blocks |
+| `max_num_seqs()` | Advertised maximum concurrent sequences (requests) for this rank, or `None` when unavailable; this is not the number of free slots |
 
 ### Worker Inputs
 
