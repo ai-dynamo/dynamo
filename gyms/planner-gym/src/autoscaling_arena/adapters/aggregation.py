@@ -129,7 +129,7 @@ def aggregate_queued_prefill_tokens(
 def _pool_capacity(
     capabilities: Optional["WorkerCapabilities"], pool: Role
 ) -> Optional[int]:
-    """Per-worker ``max_kv_tokens`` for one engine pool, if known."""
+    """Per-rank ``max_kv_tokens`` for one engine pool, if known."""
     if capabilities is None:
         return None
     eng = capabilities.prefill if pool == "prefill" else capabilities.decode
@@ -146,8 +146,8 @@ def aggregate_kv_util(
     """Mean KV-cache utilization (fraction in ``[0, 1]``) across ``pool``.
 
     Sum each worker's rank-level KV token usage, divide by that pool's
-    per-worker ``max_kv_tokens`` (which already includes every DP rank), then
-    average over the workers that reported. Decode KV residency
+    ``max_kv_tokens`` (the limit of one DP rank) times the number of ranks the
+    worker reported, then average over the workers that reported. Decode KV residency
     (``sum_decode_kv_tokens``) is the memory-pressure signal; prefill workers are scored on their in-flight
     prefill KV (``sum_prefill_kv_tokens``). This is the simulator analogue of
     vLLM's ``gpu_cache_usage_perc``.
@@ -156,6 +156,7 @@ def aggregate_kv_util(
     can distinguish "no datapoint" from a genuine ``0.0``.
     """
     used_by_worker: dict[tuple[Role, str], int] = {}
+    ranks_by_worker: dict[tuple[Role, str], int] = {}
     for role, worker_id, metric in _iter_pool(fpm, pool):
         scheduled = metric.scheduled_requests
         # Worker IDs belong to a pool: do not combine prefill and decode rows
@@ -166,15 +167,16 @@ def aggregate_kv_util(
             + scheduled.sum_decode_kv_tokens
             + scheduled.sum_prefill_kv_tokens
         )
+        ranks_by_worker[key] = ranks_by_worker.get(key, 0) + 1
 
     if not used_by_worker:
         return None
     fractions: list[float] = []
-    for (role, _worker_id), in_use in used_by_worker.items():
-        capacity = _pool_capacity(capabilities, role)
+    for key, in_use in used_by_worker.items():
+        capacity = _pool_capacity(capabilities, key[0])
         if capacity is None:
             return None
-        fractions.append(in_use / capacity)
+        fractions.append(in_use / (capacity * ranks_by_worker[key]))
     return sum(fractions) / len(fractions)
 
 

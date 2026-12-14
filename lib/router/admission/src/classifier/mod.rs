@@ -23,7 +23,7 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::BusyThresholds;
 use dynamo_tokens::SequenceHash;
-use dynamo_worker_selection::host::request_info;
+use dynamo_worker_selection::host::{CallerHints, request_info};
 use dynamo_worker_selection::{RequestInfo, WorkerCandidates};
 
 use crate::lane_key::LaneKey;
@@ -42,6 +42,7 @@ pub struct ClassifyRequest {
     progress: RequestProgress,
     session_context: Option<SessionContext>,
     pinned_worker: Option<WorkerWithDpRank>,
+    caller_hints: CallerHints,
     reject_thresholds: BusyThresholds,
 }
 
@@ -64,13 +65,16 @@ impl ClassifyRequest {
     }
 
     /// The request facts every stage reads: the request id, the input length, the session,
-    /// and the pinned worker. A view over this request's own fields; nothing is copied.
+    /// the pinned worker, and the caller's expected output length and priorities. A view over
+    /// this request's own fields; nothing is copied.
+    #[inline]
     pub fn info(&self) -> RequestInfo<'_> {
         request_info(
             self.request_id.as_deref(),
             self.input_tokens,
             self.session_context.as_ref(),
             self.pinned_worker,
+            &self.caller_hints,
         )
     }
 
@@ -111,7 +115,8 @@ impl ClassifyRequest {
     /// Live context high-water mark, initialized from `input_tokens()` and raised
     /// by host observations of prompt plus generated tokens. This is not physical
     /// KV occupancy. The host alone updates this request's counter. The same handle later
-    /// reports how the reply ended ([`RequestProgress::reply_tool_call`]).
+    /// reports how the reply ended ([`RequestProgress::reply_tool_call`] and
+    /// [`RequestProgress::reply_single_choice_stop`]).
     pub fn progress(&self) -> &RequestProgress {
         &self.progress
     }
@@ -186,6 +191,7 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
             progress: RequestProgress::new(input_tokens).0,
             session_context: None,
             pinned_worker: None,
+            caller_hints: CallerHints::default(),
             reject_thresholds: BusyThresholds::default(),
         }
     }
@@ -210,6 +216,11 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
         self
     }
 
+    fn with_caller_hints(mut self, caller_hints: CallerHints) -> Self {
+        self.caller_hints = caller_hints;
+        self
+    }
+
     fn with_sequence_hashes(mut self, hashes: Option<&[SequenceHash]>) -> Self {
         self.sequence_hashes = hashes.map(<[SequenceHash]>::to_vec);
         self
@@ -230,11 +241,53 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
 }
 
 /// Error returned by [`RequestClassifier::classify`].
-pub type ClassifierError = dyn Error + Send + Sync + 'static;
+pub type RequestClassifierError = dyn Error + Send + Sync + 'static;
 
 /// Cause delivered to the classifier when a request aborts. Produced by the
 /// router or the worker path, not by the classifier.
 pub type AbortCause = dyn Error + Send + Sync + 'static;
+
+/// Optional per-request inputs a [`RequestClassifier`] declares.
+///
+/// The host reads [`RequestClassifier::required_request_inputs`] once at install and
+/// collects only the declared inputs, so classifiers that leave them unset pay zero
+/// overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestInputs(u8);
+
+impl RequestInputs {
+    /// Request no optional per-request inputs.
+    pub const NONE: Self = Self(0);
+    /// Request stable content hashes for complete prompt blocks and streamed output blocks
+    /// of choice 0. [`RequestProgress::prompt_sequence_hashes`] and
+    /// [`RequestProgress::output_sequence_hashes`] share the configured public or keyed
+    /// domain even when active-sequence load tracking is disabled or randomized.
+    pub const OUTPUT_HASHES: Self = Self(1 << 0);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl std::ops::BitOr for RequestInputs {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
 
 /// Request lifecycle events, delivered to [`RequestClassifier::on_event`] one
 /// at a time in lifecycle order. A terminal event can arrive without a prior
@@ -310,11 +363,19 @@ pub trait RequestClassifier: Send + 'static {
         &mut self,
         request: ClassifyRequest,
         _workers: WorkerCandidates<'_>,
-    ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
         Ok(request)
     }
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
+
+    /// Declare optional per-request inputs the host should capture for this classifier.
+    ///
+    /// Read once at install. Defaults to [`RequestInputs::NONE`] so deployments pay zero
+    /// overhead when the active classifier does not request them.
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::NONE
+    }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router
     /// asks it about each queue head before dispatch and keeps a held head queued. Key the lane
@@ -338,7 +399,10 @@ pub struct DispatchHead<'a> {
 }
 
 impl<'a> DispatchHead<'a> {
-    /// Builds a head view. Hosts build one per queue head; plugin tests build them directly.
+    /// Builds a head view for a plugin's tests, with no expected output length and no
+    /// priority from the caller. To set them, build the head from a described request with
+    /// `SelectionCase::dispatch_head` in `dynamo_kv_router::plugins::testing`. The router
+    /// builds each head from the queued request through `host::dispatch_head`.
     pub fn new(
         request_id: Option<&'a str>,
         session_context: Option<&'a SessionContext>,
@@ -348,14 +412,34 @@ impl<'a> DispatchHead<'a> {
         queued_at: Instant,
     ) -> Self {
         Self {
-            info: request_info(request_id, isl_tokens, session_context, pinned_worker),
+            info: request_info(
+                request_id,
+                isl_tokens,
+                session_context,
+                pinned_worker,
+                &CallerHints::NONE,
+            ),
+            policy_class,
+            queued_at,
+        }
+    }
+
+    pub(crate) fn from_info(
+        info: RequestInfo<'a>,
+        policy_class: &'a str,
+        queued_at: Instant,
+    ) -> Self {
+        Self {
+            info,
             policy_class,
             queued_at,
         }
     }
 
     /// The request facts every stage reads: the request id, the input length, the session,
-    /// and the pinned worker, which a `Go` target cannot override.
+    /// the pinned worker, which a `Go` target cannot override, and the caller's expected
+    /// output length and priorities.
+    #[inline]
     pub fn info(&self) -> RequestInfo<'a> {
         self.info
     }
@@ -376,14 +460,28 @@ impl<'a> DispatchHead<'a> {
 pub enum DispatchDecision {
     /// Dispatch now. `target` replaces the request's soft affinity target unless the request
     /// carries a hard pin; a custom selector may still pick another eligible worker, and
-    /// `Sent` reports the result.
-    Go { target: Option<WorkerWithDpRank> },
+    /// `Sent` reports the result. `backend_priority`, when `Some`, overrides the request's
+    /// engine-facing priority at dispatch time (after queue wait).
+    Go {
+        target: Option<WorkerWithDpRank>,
+        backend_priority: Option<i32>,
+    },
     /// Keep the head queued. The host asks again when [`DispatchRecheck::notify`] is called,
     /// when the worker set changes, and no later than `until` when it is set. A worker freeing
     /// capacity does not re-ask a held head: the gate knows what it waits for and must `notify`
     /// when that happens. An `until` that is not in the future arms no timer: the head waits for
     /// a `notify`.
     Hold { until: Option<Instant> },
+}
+
+impl DispatchDecision {
+    /// Convenience constructor for a `Go` decision without a dispatch-time backend priority.
+    pub const fn go(target: Option<WorkerWithDpRank>) -> Self {
+        Self::Go {
+            target,
+            backend_priority: None,
+        }
+    }
 }
 
 /// Wakes the router queue to ask the gate about its held heads again. Cheap to clone and to
@@ -425,6 +523,16 @@ impl std::fmt::Debug for DispatchRecheck {
 /// the host takes the head out of the queue to admit it; admission can still fail, and the
 /// request's lifecycle then ends with [`ClassifyEvent::Aborted`] as for any other failure.
 pub trait DispatchGate: Send + Sync + 'static {
+    /// Before a dispatch pass, a gate that ranks keyed lanes can probe candidates in
+    /// preference order. The host accepts only the current head with room on its target.
+    /// Pass the key used to classify the request and stop at the first accepted candidate.
+    /// A readiness probe can run this hook too. Only a dispatch pass wakes the chosen lane.
+    fn prepare(
+        &self,
+        _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+    ) {
+    }
+
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision;
 
     /// The host took `head` out of the queue for admission with `target`, the `Go` target

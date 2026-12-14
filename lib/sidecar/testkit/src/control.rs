@@ -189,6 +189,11 @@ impl<P: Protocol> Controller<P> {
         handle
     }
 
+    /// How many requests this engine has opened.
+    pub fn opened(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
     /// Bind `plan` to the next request whose id was not registered with [`Self::request`].
     ///
     /// HTTP ingress mints the worker request id on the server, so a test driving the frontend
@@ -197,6 +202,15 @@ impl<P: Protocol> Controller<P> {
         let handle = RequestHandle::new(plan);
         self.unbound.lock().unwrap().push_back(handle.clone());
         handle
+    }
+
+    pub fn received_count(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|handle| handle.reached(Event::Received))
+            .count()
     }
 
     pub async fn open(&self, request: &P::Request) -> Result<OpenedRequest<P>, P::Error> {
@@ -257,6 +271,14 @@ pub struct OpenedRequest<P: Protocol> {
 }
 
 impl<P: Protocol> OpenedRequest<P> {
+    /// Record a unary response and finish its request guard.
+    pub fn finish(self, response: P::Response) -> P::Response {
+        let mut observed = self.handle.0.observed.lock().unwrap();
+        observed.responses.push(response.clone());
+        P::record_tokens(&response, &mut observed.tokens);
+        response
+    }
+
     pub fn wrap(
         self,
         mut source: BoxStream<'static, Result<P::Response, P::Error>>,

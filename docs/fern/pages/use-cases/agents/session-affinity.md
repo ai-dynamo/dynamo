@@ -84,9 +84,9 @@ A request that carries a parent session ID binds under a key derived from that p
 - Siblings share one binding, so when several subagents start at once, the others wait for the first sibling's dispatch to finish before they are placed.
 - With TensorRT-LLM attention data parallelism and `kv_cache_routing_conversation_affinity` enabled, set `--conversation-affinity-dp-rank-source dynamo` so the rank Dynamo selects is the one the engine records.
 
-## SGLang Session Control
+## SGLang Session IDs
 
-On SGLang, session control (`nvext.session_control`) also keeps a subagent's KV cache isolated from other sessions. See [Agents on SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/agents-on-sglang.md#session-control-for-subagent-kv-isolation-experimental).
+On SGLang, the worker also forwards the session and parent session IDs to the engine, which can use them in its radix cache. See [Agents on SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/agents-on-sglang.md#session-identity).
 
 ## Notes
 

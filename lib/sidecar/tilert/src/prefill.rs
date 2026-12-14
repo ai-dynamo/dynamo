@@ -9,12 +9,14 @@
 
 use std::time::Duration;
 
-use dynamo_backend_common::{BackendError, DynamoError};
-use dynamo_sidecar_common::v14::{GrpcChannelPool, status_to_dynamo, stream_status_to_dynamo};
-use dynamo_sidecar_common::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig, cannot_connect,
-    connection_timeout, json_to_struct_v14, stream_incomplete,
+use dynamo_backend_common::error::{cannot_connect, connection_timeout, stream_incomplete};
+use dynamo_backend_common::transport::v14::{
+    GrpcChannelPool, status_to_dynamo, stream_status_to_dynamo,
 };
+use dynamo_backend_common::transport::{
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig, json_to_struct_v14,
+};
+use dynamo_backend_common::{BackendError, DynamoError};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic_health_v14::pb::health_check_response::ServingStatus;
 use tonic_health_v14::pb::{HealthCheckRequest, health_client::HealthClient};

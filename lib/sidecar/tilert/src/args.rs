@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_backend_common::transport::{HttpEndpoint, startup_deadline};
 use dynamo_backend_common::{DisaggregationMode, DynamoError};
-use dynamo_sidecar_common::{HttpEndpoint, SidecarArgs, invalid_argument, startup_deadline};
+use dynamo_sidecar_common::SidecarArgs;
 
 fn parse_decode_endpoint(raw: &str) -> Result<HttpEndpoint, String> {
     let endpoint =

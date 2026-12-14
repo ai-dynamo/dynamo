@@ -18,12 +18,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use dynamo_backend_common::testing::{mock_context, run_conformance};
+use dynamo_backend_common::transport::HttpEndpoint;
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, DynamoError, FinishReason, GenerateContext,
     GuidedDecodingOptions, LLMEngine, LLMEngineOutput, PreprocessedRequest, SamplingOptions,
     StopConditions,
 };
-use dynamo_sidecar_common::HttpEndpoint;
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -492,7 +492,7 @@ async fn request_runs_prefill_then_streams_decode() {
     // The decode stage samples without top-k or top-p, so the prefill must too.
     let sampling = prefill.sampling.as_ref().unwrap();
     assert_eq!((sampling.top_k, sampling.top_p), (Some(0), Some(1.0)));
-    let kv = dynamo_sidecar_common::struct_to_json_v14(
+    let kv = dynamo_backend_common::transport::struct_to_json_v14(
         prefill.kv.clone().unwrap().kv_transfer_params.unwrap(),
         "test",
         "kv_transfer_params",

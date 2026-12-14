@@ -11,10 +11,9 @@
 // `set_status` operations mirror the OTel `Span` API.
 
 use dynamo_backend_common::FirstTokenNotifier;
+use dynamo_frontend_protocols::nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
 use dynamo_llm::http::service::response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders};
-use dynamo_llm::protocols::common::extensions::{
-    AGENT_CONTEXT_CONTEXT_KEY, AgentContext, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId,
-};
+use dynamo_preprocessor::request_envelope::RequestScope;
 use dynamo_runtime::logging::DistributedTraceContext;
 pub use dynamo_runtime::pipeline::AsyncEngineContext;
 use dynamo_runtime::pipeline::Context as PipelineContext;
@@ -45,7 +44,8 @@ fn warn_bridge_missing_once(method: &str) {
         tracing::warn!(
             method,
             "telemetry call is a no-op: OTel bridge layer not installed \
-             (enable OTEL_EXPORT_ENABLED=1, DYN_LOGGING_CONSOLE_FORMAT=jsonl, \
+             (enable OTEL_EXPORT_ENABLED=1, OTEL_TRACES_EXPORTER=otlp, \
+             OTEL_LOGS_EXPORTER=otlp, DYN_LOGGING_CONSOLE_FORMAT=jsonl, \
              or the legacy DYN_LOGGING_JSONL=1 switch). \
              Engine telemetry attributes / events / child spans are NOT \
              being recorded. Further no-ops in this process are silent."
@@ -69,7 +69,9 @@ pub struct Context {
     first_token: Option<FirstTokenNotifier>,
     metadata: Arc<Mutex<BTreeMap<String, String>>>,
     session_affinity: Option<SessionAffinityId>,
-    agent_context: Option<Arc<AgentContext>>,
+    /// What a chat request and its HTTP context say about the request to route. `None`
+    /// outside a frontend chat engine.
+    request_scope: Option<RequestScope>,
     /// Where a frontend chat engine sets HTTP response headers. `None` when
     /// the request's response cannot carry them.
     response_headers: Option<ResponseHeaders>,
@@ -193,7 +195,7 @@ impl Context {
             first_token,
             metadata: Arc::new(Mutex::new(metadata)),
             session_affinity: None,
-            agent_context: None,
+            request_scope: None,
             response_headers: None,
             span: None,
         }
@@ -209,13 +211,10 @@ impl Context {
         Ok(self)
     }
 
-    /// Keep the request's [`AgentContext`], for a request routed from Python to inherit.
-    pub fn with_agent_context_from<T: Send + Sync + 'static>(
-        mut self,
-        context: &PipelineContext<T>,
-    ) -> Result<Self, String> {
-        self.agent_context = context.get_optional::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)?;
-        Ok(self)
+    /// Keep a chat request's [`RequestScope`], to complete the request routed from Python.
+    pub fn with_request_scope(mut self, request_scope: Option<RequestScope>) -> Self {
+        self.request_scope = request_scope;
+        self
     }
 
     /// Share the [`ResponseHeaders`] the chat completions handler put on the
@@ -257,7 +256,7 @@ impl Context {
 
     pub(crate) fn bind_first_token_source(
         &mut self,
-        source: &dynamo_llm::first_token::FirstTokenSource,
+        source: &dynamo_backend_common::first_token::FirstTokenSource,
         dp_rank: Option<u32>,
     ) {
         let Some(dp_rank) = dp_rank else {
@@ -275,8 +274,8 @@ impl Context {
         self.session_affinity.as_ref()
     }
 
-    pub fn agent_context(&self) -> Option<&AgentContext> {
-        self.agent_context.as_deref()
+    pub fn request_scope(&self) -> Option<&RequestScope> {
+        self.request_scope.as_ref()
     }
 
     /// Build the `traceparent` header value. Prefers the engine.generate
@@ -327,7 +326,7 @@ impl Context {
             first_token: None,
             metadata: Arc::new(Mutex::new(metadata.unwrap_or_default())),
             session_affinity: None,
-            agent_context: None,
+            request_scope: None,
             response_headers: None,
             span: None,
         }
@@ -347,7 +346,7 @@ impl Context {
             first_token: None,
             metadata: Arc::new(Mutex::new(self.metadata_snapshot())),
             session_affinity: self.session_affinity.clone(),
-            agent_context: self.agent_context.clone(),
+            request_scope: self.request_scope.clone(),
             response_headers: None,
             span: self.span.clone(),
         }

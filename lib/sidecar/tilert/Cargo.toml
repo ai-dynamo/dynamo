@@ -22,8 +22,8 @@ default = ["jemalloc"]
 jemalloc = ["dynamo-sidecar-common/jemalloc"]
 
 [dependencies]
-dynamo-backend-common = { workspace = true }
-dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
+dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
+dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }

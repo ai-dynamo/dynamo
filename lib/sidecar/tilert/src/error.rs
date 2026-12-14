@@ -3,7 +3,7 @@
 
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 
-/// For the kinds `dynamo_sidecar_common` has no constructor for.
+/// For the kinds `dynamo_backend_common::error` has no constructor for.
 pub(crate) fn backend_error(kind: BackendError, message: impl Into<String>) -> DynamoError {
     DynamoError::builder()
         .error_type(ErrorType::Backend(kind))

@@ -9,8 +9,9 @@
 
 use std::time::Duration;
 
+use dynamo_backend_common::error::{cannot_connect, connection_timeout, invalid_argument};
+use dynamo_backend_common::transport::HttpEndpoint;
 use dynamo_backend_common::{BackendError, DynamoError};
-use dynamo_sidecar_common::{HttpEndpoint, cannot_connect, connection_timeout, invalid_argument};
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;

@@ -16,15 +16,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dynamo_backend_common::error::{
+    connection_timeout, engine_shutdown, invalid_argument, stream_incomplete,
+};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, CompletionUsage, DisaggregationMode, DynamoError,
     EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
     PreprocessedRequest, PromptTokensDetails, RuntimeConfig, WorkerConfig, usage,
 };
-use dynamo_sidecar_common::{
-    EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, connection_timeout, engine_shutdown,
-    invalid_argument, startup_deadline, stream_incomplete,
-};
+use dynamo_sidecar_common::EngineBootstrapResult;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
