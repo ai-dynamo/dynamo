@@ -1615,7 +1615,6 @@ fn load_replay_prefill_load_estimator(
     }
 
     let Some(ais_perf_config) = ais_perf_config else {
-        // Without a router perf model, price prefill as the replayed engines do.
         return dynamo_mocker::replay::engine_prefill_load_estimator(prefill_args)
             .map(Some)
             .map_err(to_pyerr);
