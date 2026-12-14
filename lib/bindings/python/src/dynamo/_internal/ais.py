@@ -70,8 +70,28 @@ def op_data_errors() -> tuple[type[Exception], ...]:
     return tuple(errors)
 
 
+_EXPLICIT_DATASET_PIN_ENV_VARS = (
+    "AISIM_DATASET",
+    "AISIM_DATA_LOCAL",
+    "AISIM_OP_LATENCY_DATASET",
+    "AISIM_OP_LATENCY_LOCAL",
+)
+
+
+def _has_explicit_dataset_pin() -> bool:
+    """Whether the environment explicitly pins a dataset or the default op-latency root.
+
+    ``AISIM_DATASET`` and ``AISIM_DATA_LOCAL`` pin every estimator (including
+    ``fpm_regression``); ``AISIM_OP_LATENCY_DATASET`` and ``AISIM_OP_LATENCY_LOCAL``
+    pin the ``"default"`` op-latency root. In either case, failing to resolve
+    ``"default"`` must propagate rather than silently falling back to another
+    directory in ``systems_paths``.
+    """
+    return any(os.environ.get(name) for name in _EXPLICIT_DATASET_PIN_ENV_VARS)
+
+
 def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve native roots once, allowing local roots when a default is unavailable."""
+    """Resolve native roots once, allowing local fallback unless an explicit pin is set."""
     roots = config.get("systems_paths", ())
     if not any(
         isinstance(entry, str) and entry.lower() == "default" for entry in roots
@@ -92,7 +112,11 @@ def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
             )
             resolved.extend(payload["systems_paths"])
         except op_data_errors() as error:
-            if not isinstance(entry, str) or entry.lower() != "default":
+            if (
+                not isinstance(entry, str)
+                or entry.lower() != "default"
+                or _has_explicit_dataset_pin()
+            ):
                 raise
             missing_default = error
     if not resolved and missing_default is not None:
@@ -128,11 +152,7 @@ def create_perf_model(config, *, best_available=None):
     try:
         return construct(request)
     except op_data_errors():
-        if (
-            os.environ.get("AISIM_DATASET")
-            or os.environ.get("AISIM_DATA_LOCAL")
-            or not local_roots
-        ):
+        if _has_explicit_dataset_pin() or not local_roots:
             raise
         return construct(replace(request, systems_paths=tuple(local_roots)))
 

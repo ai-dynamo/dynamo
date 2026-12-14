@@ -264,6 +264,120 @@ def test_explicit_default_replay_ignores_environment_override(
     assert report["mean_tpot_ms"] > 0
 
 
+@pytest.mark.parametrize(
+    ("pin_env", "pin_value"),
+    [
+        ("AISIM_DATA_LOCAL", "missing"),
+        (
+            "AISIM_DATASET",
+            "ai-dynamo/aisim-data@03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+        ),
+        ("AISIM_OP_LATENCY_LOCAL", "missing"),
+        (
+            "AISIM_OP_LATENCY_DATASET",
+            "ai-dynamo/aisim-data@03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+        ),
+    ],
+)
+def test_explicit_dataset_pin_fails_native_replay_instead_of_falling_back(
+    monkeypatch, tmp_path, pin_env, pin_value
+) -> None:
+    from aisim_core.data.default_systems import default_systems_path
+    from aisim_core.data.ensure import MissingDataError
+    from aisim_core.sdk import perf_database
+
+    from dynamo._core import (
+        AisPerfConfig,
+        KvRouterConfig,
+        run_mocker_synthetic_trace_replay,
+    )
+    from dynamo.mocker.config import normalize_mocker_config
+
+    for name in (
+        "AICONFIGURATOR_SYSTEMS_PATH",
+        "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
+        "AISIM_OP_LATENCY_DATASET",
+        "AISIM_OP_LATENCY_LOCAL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    valid_local_root = default_systems_path()
+    previous = perf_database.explicit_systems_paths()
+    try:
+        perf_database.restore_systems_paths(None)
+        monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+
+        payload = {
+            "model": AIS_MODEL,
+            "system": AIS_SYSTEM,
+            "backend": "vllm",
+            "backend_version": AIS_BACKEND_VERSION,
+            "worker_type": "aggregated",
+            "estimation_mode": "op_level",
+            "fallback_policy": "deny",
+            "systems_paths": ["default", valid_local_root],
+        }
+        raw = {
+            "engine": {
+                "num_gpu_blocks": 1000,
+                "timing_model": {
+                    "type": "external",
+                    "provider": "ais",
+                    "config": payload,
+                },
+            }
+        }
+        router_kwargs = {
+            "router_mode": "kv_router",
+            "router_config": KvRouterConfig(router_prefill_load_model="ais"),
+            "ais_perf_config": AisPerfConfig(payload),
+        }
+
+        normalized = normalize_mocker_config(raw)
+        assert normalized["engine"]["timing_model"]["config"]["systems_paths"] == [
+            valid_local_root
+        ]
+        report = run_mocker_synthetic_trace_replay(
+            128,
+            2,
+            1,
+            extra_engine_args=raw,
+            replay_concurrency=1,
+            **router_kwargs,
+        ).summary
+        assert report["num_requests"] == 1
+        assert report["mean_tpot_ms"] > 0
+
+        value = (
+            str(tmp_path / "missing-dataset") if pin_value == "missing" else pin_value
+        )
+        monkeypatch.setenv(pin_env, value)
+
+        with pytest.raises(MissingDataError):
+            normalize_mocker_config(raw)
+        with pytest.raises(MissingDataError):
+            run_mocker_synthetic_trace_replay(
+                128,
+                2,
+                1,
+                extra_engine_args=raw,
+                replay_concurrency=1,
+            )
+        # normalized already resolved engine roots, so this isolates ais_callback.rs:build_model.
+        with pytest.raises(MissingDataError):
+            run_mocker_synthetic_trace_replay(
+                128,
+                2,
+                1,
+                extra_engine_args=normalized,
+                replay_concurrency=1,
+                **router_kwargs,
+            )
+    finally:
+        perf_database.restore_systems_paths(previous)
+
+
 @pytest.mark.asyncio
 @pytest.mark.forked
 @pytest.mark.timeout(30)
