@@ -358,14 +358,20 @@ impl RoutingHost {
             affinity,
             budget,
         } = plan;
-        let PlanBooking::Kv {
-            mut selection,
-            cleanup,
-        } = booking
-        else {
-            return Err(anyhow::anyhow!(
-                "a built-in route plan cannot be dispatched as a KV route"
-            ));
+        let (mut selection, cleanup) = match booking {
+            PlanBooking::Kv { selection, cleanup } => (selection, cleanup),
+            booking @ PlanBooking::Hosted(_) => {
+                let error =
+                    anyhow::anyhow!("a built-in route plan cannot be dispatched as a KV route");
+                let plan = RoutePlan {
+                    phase,
+                    booking,
+                    affinity,
+                    budget,
+                };
+                plan.abort(Some(&error)).await;
+                return Err(error);
+            }
         };
         let mut guard = self
             .track_planned_selection(&request, &mut selection, phase, cleanup, &budget)

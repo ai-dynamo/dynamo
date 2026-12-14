@@ -508,8 +508,8 @@ impl
         // pick here, by skipping prefill handling and continuing as the
         // conditional-disaggregation branch below does; see "Handoff to the
         // frontend" in README.md.
-        if let Some(binding) = self.binding() {
-            require_direct_prefill_worker(&binding, req.routing.as_ref())?;
+        if let Some(binding) = self.binding.load().as_ref() {
+            require_direct_prefill_worker(binding, req.routing.as_ref())?;
         }
 
         let session_affinity = context

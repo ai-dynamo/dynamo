@@ -786,20 +786,8 @@ impl RoutingHost {
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
-        let RoutePlan {
-            phase,
-            booking,
-            affinity,
-            budget,
-        } = plan;
-        match booking {
-            booking @ PlanBooking::Kv { .. } => {
-                let plan = RoutePlan {
-                    phase,
-                    booking,
-                    affinity,
-                    budget,
-                };
+        match &plan.booking {
+            PlanBooking::Kv { .. } => {
                 let metadata = match prepare(&mut request, plan.target()) {
                     Ok(metadata) => metadata,
                     Err(error) => {
@@ -810,10 +798,7 @@ impl RoutingHost {
                 let stream = self.dispatch_kv_plan(request, plan).await?;
                 Ok((metadata, stream))
             }
-            PlanBooking::Hosted(booking) => {
-                self.dispatch_builtin_plan(request, phase, booking, affinity, budget, prepare)
-                    .await
-            }
+            PlanBooking::Hosted(_) => self.dispatch_builtin_plan(request, plan, prepare).await,
         }
     }
 }
@@ -849,8 +834,6 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         &self,
         request: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-        // One cleanup budget for this request's whole route through the host.
-        let budget = CleanupBudget::default();
         if !matches!(&self.policy, RoutingPolicy::Kv(_)) {
             let plan = self.plan_builtin_route(&request, request.phase()).await?;
             return self
@@ -859,6 +842,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 .map(|(_, stream)| stream);
         }
 
+        // One cleanup budget for this request's whole route through the KV
+        // path. A built-in route carries its own, from `plan_builtin_route`.
+        let budget = CleanupBudget::default();
         let is_query_only = request.get_annotation_value("query_instance_id").is_some();
         let phase = request.phase();
         if is_query_only {

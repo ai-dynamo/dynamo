@@ -119,8 +119,7 @@ impl RoutingHost {
         request: &dyn RouteRequest,
         phase: RequestPhase,
     ) -> Result<RoutePlan, Error> {
-        let phase_label = phase.to_string();
-        let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
+        let route_guard = StageGuard::new(STAGE_ROUTE, phase.as_str());
         let routing = request.routing_hints();
         let explicit = explicit_routing_target(routing, phase)?;
         let has_affinity_session =
@@ -207,13 +206,24 @@ impl RoutingHost {
         } else {
             None
         };
+        let HostedSelection {
+            initial_worker,
+            target_constraint,
+            occupancy_reservation,
+            candidate_count,
+            selected_occupancy,
+        } = selection;
         drop(route_guard);
         Ok(RoutePlan {
             phase,
             booking: PlanBooking::Hosted(HostedBooking {
                 direct: is_direct && !has_affinity_session,
                 explicit,
-                selection,
+                initial_worker,
+                target_constraint,
+                occupancy_reservation,
+                candidate_count,
+                selected_occupancy,
                 candidate_fallback,
                 attempt_lease,
                 soft_affinity_target,
@@ -232,27 +242,41 @@ impl RoutingHost {
     pub(super) async fn dispatch_builtin_plan<M, F>(
         &self,
         mut request: SingleIn<PreprocessedRequest>,
-        phase: RequestPhase,
-        booking: HostedBooking,
-        mut affinity: Option<Hold>,
-        budget: CleanupBudget,
+        plan: RoutePlan,
         prepare: F,
     ) -> Result<(M, ManyOut<Annotated<LLMEngineOutput>>), Error>
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
+        let RoutePlan {
+            phase,
+            booking,
+            mut affinity,
+            budget,
+        } = plan;
+        let booking = match booking {
+            PlanBooking::Hosted(booking) => booking,
+            booking @ PlanBooking::Kv { .. } => {
+                let error =
+                    anyhow::anyhow!("a KV route plan cannot be dispatched as a built-in route");
+                let plan = RoutePlan {
+                    phase,
+                    booking,
+                    affinity,
+                    budget,
+                };
+                plan.abort(Some(&error)).await;
+                return Err(error);
+            }
+        };
         let HostedBooking {
             direct,
             explicit,
-            selection:
-                HostedSelection {
-                    initial_worker,
-                    target_constraint,
-                    occupancy_reservation,
-                    candidate_count,
-                    selected_occupancy,
-                    ..
-                },
+            initial_worker,
+            target_constraint,
+            occupancy_reservation,
+            candidate_count,
+            selected_occupancy,
             candidate_fallback,
             attempt_lease,
             soft_affinity_target,
@@ -271,22 +295,14 @@ impl RoutingHost {
             .input_sequence_tokens
             .with_label_values(&[request.phase().as_str(), &request.model])
             .observe(request.token_ids.len() as f64);
-        let phase_label = phase.to_string();
         let staged_kv = StagedKv::for_request(request.content());
-        let target_for_worker = |worker_id| {
-            AffinityTarget::new(
-                worker_id,
-                soft_affinity_target
-                    .filter(|target| target.worker_id == worker_id)
-                    .and_then(|target| target.dp_rank),
-            )
-        };
+        let target_for_worker = |worker_id| hosted_target(worker_id, soft_affinity_target);
         let tracker = request.tracker.clone();
         let request_context = request.context().clone();
 
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
-        guard.begin_dispatch(&phase_label, request.content());
+        guard.begin_dispatch(phase.as_str(), request.content());
         let dispatch_result = if direct {
             let target = target_constraint.expect("Direct routing requires an explicit target");
             await_with_cleanup_policy(
@@ -460,8 +476,18 @@ pub(super) struct HostedBooking {
     /// The request's explicit worker pin, for the candidate policy's check of
     /// the worker the send lands on.
     explicit: Option<AffinityTarget>,
-    /// The selection, with its occupancy reservation.
-    selection: HostedSelection,
+    /// The selected worker. The send can still move to another instance.
+    initial_worker: u64,
+    /// The exact worker and DP rank the send is held to, from an explicit pin
+    /// or a session-affinity hit.
+    target_constraint: Option<AffinityTarget>,
+    /// The load-based picker's occupancy reservation, released when the
+    /// booking is dropped or handed to the request guard at dispatch.
+    occupancy_reservation: Option<dynamo_runtime::pipeline::OccupancyReservation>,
+    /// How many workers the occupancy picker chose from, for the selection log.
+    candidate_count: usize,
+    /// The selected worker's occupancy at selection, for the selection log.
+    selected_occupancy: Option<u64>,
     candidate_fallback: Option<HashSet<u64>>,
     attempt_lease: Option<crate::lora_demand::LoraDemandLease>,
     soft_affinity_target: Option<AffinityTarget>,
@@ -471,16 +497,21 @@ pub(super) struct HostedBooking {
 impl HostedBooking {
     /// The selected worker. The send can still move to another instance.
     pub(super) fn target(&self) -> AffinityTarget {
-        self.selection.target_constraint.unwrap_or_else(|| {
-            let worker_id = self.selection.initial_worker;
-            AffinityTarget::new(
-                worker_id,
-                self.soft_affinity_target
-                    .filter(|target| target.worker_id == worker_id)
-                    .and_then(|target| target.dp_rank),
-            )
-        })
+        self.target_constraint
+            .unwrap_or_else(|| hosted_target(self.initial_worker, self.soft_affinity_target))
     }
+}
+
+/// The target of a built-in route sent to `worker_id` with no exact target
+/// constraint. The soft session-affinity DP rank applies only on the
+/// affinity worker; any other worker gets no rank.
+fn hosted_target(worker_id: u64, soft_affinity_target: Option<AffinityTarget>) -> AffinityTarget {
+    AffinityTarget::new(
+        worker_id,
+        soft_affinity_target
+            .filter(|target| target.worker_id == worker_id)
+            .and_then(|target| target.dp_rank),
+    )
 }
 
 #[cfg(test)]
