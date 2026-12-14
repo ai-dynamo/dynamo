@@ -185,8 +185,6 @@ on:
     secrets:
       AWS_DEFAULT_REGION:
         required: true
-      AWS_ACCOUNT_ID:
-        required: true
       AZURE_ACR_HOSTNAME:
         required: true
       AZURE_ACR_USER:
