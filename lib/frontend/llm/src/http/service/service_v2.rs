@@ -20,8 +20,8 @@ use super::frontend_extension::{
 };
 use crate::frontend_input::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
-    default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
-    spawn_admin_listener, spawn_rl_listener, system_trace_layer,
+    default_admin_host, default_admin_port, default_rl_port, log_http_failure, log_http_response,
+    rl_routes, spawn_admin_listener, spawn_rl_listener, system_trace_layer,
 };
 use anyhow::Result;
 use derive_builder::Builder;
@@ -1679,7 +1679,8 @@ impl HttpServiceConfigBuilder {
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_inference_request_span)
-                .on_response(log_http_response),
+                .on_response(log_http_response)
+                .on_failure(log_http_failure),
         );
         inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
             Arc::new(InferenceReadinessState {
@@ -1721,7 +1722,8 @@ impl HttpServiceConfigBuilder {
                 // at the default log level.
                 TraceLayer::new_for_http()
                     .make_span_with(make_inference_request_span)
-                    .on_response(log_http_response),
+                    .on_response(log_http_response)
+                    .on_failure(log_http_failure),
             );
         let router = router.fallback_service(unmatched_router);
 

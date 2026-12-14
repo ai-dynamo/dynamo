@@ -323,8 +323,10 @@ impl AnthropicHandlerError {
         };
         if err.log_as_error() {
             tracing::error!(status = %status, "Anthropic {err}: {details}");
-        } else {
+        } else if matches!(err, SanitizedError::Cancelled) {
             tracing::debug!(status = %status, "Anthropic {err}: {details}");
+        } else {
+            tracing::warn!(status = %status, "Anthropic {err}: {details}");
         }
         Self::new(
             class,
@@ -1436,8 +1438,10 @@ fn anthropic_sanitized_error_with_details_unrecorded(
     let status = err.status();
     if err.log_as_error() {
         tracing::error!(status = %status, "Anthropic {err}: {details}");
-    } else {
+    } else if matches!(err, SanitizedError::Cancelled) {
         tracing::debug!(status = %status, "Anthropic {err}: {details}");
+    } else {
+        tracing::warn!(status = %status, "Anthropic {err}: {details}");
     }
     (
         status,
@@ -1507,9 +1511,11 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
         dynamo_runtime::error::ErrorClass::Internal
             | dynamo_runtime::error::ErrorClass::BackendProtocol
     ) {
-        tracing::error!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), "Semantic request failure");
+        tracing::error!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status, "Semantic request failure");
+    } else if status.is_server_error() {
+        tracing::warn!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status, "Semantic request failure");
     } else {
-        tracing::debug!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), "Semantic request failure");
+        tracing::debug!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status, "Semantic request failure");
     }
     let rendered_message = public_message_for(error, Protocol::Anthropic)
         .unwrap_or_else(|| public_message.to_string());

@@ -836,8 +836,10 @@ impl ErrorMessage {
         }
         if err.log_as_error() {
             tracing::error!(status = %status, "{err}: {details}");
-        } else {
+        } else if matches!(err, SanitizedError::Cancelled) {
             tracing::debug!(status = %status, "{err}: {details}");
+        } else {
+            tracing::warn!(status = %status, "{err}: {details}");
         }
         // SanitizedError::Unavailable/Internal and SanitizedError::Overloaded
         // can carry the same StatusCode once an operator points
@@ -976,6 +978,15 @@ impl ErrorMessage {
                 class = %error.class(),
                 reason = %error.reason(),
                 diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
+                status = %status,
+                "Semantic request failure"
+            );
+        } else if status.is_server_error() {
+            tracing::warn!(
+                class = %error.class(),
+                reason = %error.reason(),
+                diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
+                status = %status,
                 "Semantic request failure"
             );
         } else {
@@ -983,6 +994,7 @@ impl ErrorMessage {
                 class = %error.class(),
                 reason = %error.reason(),
                 diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
+                status = %status,
                 "Semantic request failure"
             );
         }
@@ -1020,6 +1032,14 @@ impl ErrorMessage {
         if let Some(rejection) = find_queue_rejection_in_chain(err.as_ref()) {
             let code = overload_status_code();
             record_local_failure(ErrorClass::CapacityExhausted);
+            tracing::warn!(
+                status = %code,
+                policy_class = %rejection.policy_class,
+                limit_kind = ?rejection.limit_kind,
+                current = rejection.current,
+                limit = rejection.limit,
+                "Admission queue rejected request"
+            );
             return (
                 code,
                 Json(ErrorMessage {
@@ -9470,6 +9490,94 @@ mod tests {
         output.read_to_string(&mut logs).unwrap();
         assert!(logs.contains("tokenizer detail"), "{logs}");
         assert!(!logs.contains("private adapter diagnostic"), "{logs}");
+    }
+
+    /// Every server-error response logs its cause at the default level:
+    /// capacity rejections at WARN, faults at ERROR, client errors below WARN.
+    #[test]
+    fn server_error_responses_log_their_cause() {
+        use dynamo_admission::host::{QueueLimitKind, QueueRejection};
+        use dynamo_runtime::error::ErrorType as DynamoErrorType;
+        use std::io::{Read, Seek, SeekFrom};
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for (error, status) in [
+                (
+                    DynamoError::builder()
+                        .error_type(DynamoErrorType::WorkerOverloaded)
+                        .message("Server overloaded: worker at capacity")
+                        .build()
+                        .into(),
+                    overload_status_code(),
+                ),
+                (
+                    anyhow::Error::new(QueueRejection {
+                        policy_class: "latency".to_string(),
+                        limit_kind: QueueLimitKind::Requests,
+                        current: 9,
+                        limit: 8,
+                    }),
+                    overload_status_code(),
+                ),
+                (
+                    DynamoError::builder()
+                        .class(ErrorClass::Internal)
+                        .diagnostic("engine fault")
+                        .build()
+                        .into(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ),
+                (
+                    DynamoError::builder()
+                        .class(ErrorClass::InvalidRequest)
+                        .diagnostic("bad sampling parameter")
+                        .build()
+                        .into(),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                let response = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
+                assert_eq!(response.0, status);
+            }
+        });
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let line = |needle: &str| {
+            logs.lines()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no log line contains {needle:?}:\n{logs}"))
+        };
+
+        let overloaded = line("Server overloaded: worker at capacity");
+        assert!(overloaded.trim_start().starts_with("WARN"), "{overloaded}");
+        assert!(
+            overloaded.contains("class=CapacityExhausted"),
+            "{overloaded}"
+        );
+        assert!(
+            overloaded.contains(&format!("status={}", overload_status_code())),
+            "{overloaded}"
+        );
+
+        let queued = line("Admission queue rejected request");
+        assert!(queued.trim_start().starts_with("WARN"), "{queued}");
+        for field in ["policy_class=latency", "current=9", "limit=8"] {
+            assert!(queued.contains(field), "{queued}");
+        }
+
+        let fault = line("engine fault");
+        assert!(fault.trim_start().starts_with("ERROR"), "{fault}");
+        assert!(fault.contains("status=500"), "{fault}");
+
+        assert!(!logs.contains("bad sampling parameter"), "{logs}");
     }
 
     #[test]

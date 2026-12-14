@@ -36,6 +36,7 @@ use dynamo_runtime::metrics::{
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
+use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::trace::TraceLayer;
 
 use super::busy_threshold;
@@ -483,11 +484,25 @@ pub(crate) fn log_http_response(
     }
 }
 
+/// Logs body and stream failures. A 5xx status is already on the
+/// [`log_http_response`] line, so the default `response failed` ERROR line for
+/// it would be a duplicate.
+pub(crate) fn log_http_failure(
+    failure: ServerErrorsFailureClass,
+    latency: Duration,
+    _span: &tracing::Span,
+) {
+    if let ServerErrorsFailureClass::Error(error) = failure {
+        tracing::error!(latency_ms = %latency.as_millis(), error = %error, "response failed");
+    }
+}
+
 pub(crate) fn system_trace_layer(router: Router) -> Router {
     router.layer(
         TraceLayer::new_for_http()
             .make_span_with(make_system_request_span)
-            .on_response(log_http_response),
+            .on_response(log_http_response)
+            .on_failure(log_http_failure),
     )
 }
 
