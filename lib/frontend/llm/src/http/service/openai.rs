@@ -9734,7 +9734,10 @@ mod tests {
                 BACKUP_ERROR_MESSAGE,
             );
             assert_eq!(response.0, overload_status_code());
-            assert_eq!(response.1.metric_error_type, Some(ErrorType::Overload));
+            assert_eq!(
+                extract_error_type_from_response(&response),
+                ErrorType::Overload
+            );
         });
         output.seek(SeekFrom::Start(0)).unwrap();
         let mut logs = String::new();
