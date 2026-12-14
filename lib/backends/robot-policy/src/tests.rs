@@ -4,18 +4,20 @@
 use super::*;
 use bytes::Bytes;
 use dynamo_runtime::pipeline::{Context, RequestStream};
-use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Endpoint;
 use tonic::{Request, Response, Status};
 use wire::{
-    Observation, Prediction,
+    Observation, PolicyInfo, Prediction,
     policy_scheduler_server::{PolicyScheduler, PolicySchedulerServer},
 };
 
 struct Scheduler {
     name: &'static [u8],
+    model: Arc<Mutex<String>>,
     estimate: Arc<AtomicU64>,
+    last_obs: Arc<Mutex<Option<Observation>>>,
 }
 #[tonic::async_trait]
 impl PolicyScheduler for Scheduler {
@@ -24,7 +26,7 @@ impl PolicyScheduler for Scheduler {
             return Err(Status::unavailable("down"));
         }
         Ok(Response::new(PolicyInfo {
-            model: "test".into(),
+            model: self.model.lock().unwrap().clone(),
             max_batch: 2,
             metadata: Bytes::from_static(self.name),
             estimated_finish_ms: self.estimate.load(Ordering::Relaxed),
@@ -33,6 +35,7 @@ impl PolicyScheduler for Scheduler {
     }
     async fn predict(&self, request: Request<Observation>) -> Result<Response<Prediction>, Status> {
         let request = request.into_inner();
+        *self.last_obs.lock().unwrap() = Some(request.clone());
         // A test scripts the scheduler with the last word of its observation.
         let script = request.observation;
         let ends = |word: &[u8]| script.ends_with(word);
@@ -96,36 +99,47 @@ const BUDGET: Duration = Duration::from_secs(5);
 /// An estimate that makes the test scheduler fail `Describe`.
 const DOWN: u64 = u64::MAX;
 
-async fn replica(name: &'static [u8], delay: u64) -> (Client, Arc<AtomicU64>) {
+struct TestServer {
+    url: String,
+    client: Client,
+    model: Arc<Mutex<String>>,
+    estimate: Arc<AtomicU64>,
+    last_obs: Arc<Mutex<Option<Observation>>>,
+}
+
+async fn spawn_server(name: &'static [u8], delay: u64) -> TestServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let model = Arc::new(Mutex::new("test".to_string()));
     let estimate = Arc::new(AtomicU64::new(delay));
+    let last_obs = Arc::new(Mutex::new(None));
     let scheduler = Scheduler {
         name,
+        model: model.clone(),
         estimate: estimate.clone(),
+        last_obs: last_obs.clone(),
     };
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(PolicySchedulerServer::new(scheduler))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    (
-        Client::connect(format!("http://{address}")).await.unwrap(),
+    let url = format!("http://{address}");
+    let client = Client::connect(url.clone()).await.unwrap();
+    TestServer {
+        url,
+        client,
+        model,
         estimate,
-    )
+        last_obs,
+    }
 }
 
-/// A pool of `clients` for `model`, with each replica's position as its URL.
-fn pool(model: &str, clients: Vec<Client>) -> Policy {
-    Policy {
-        replicas: (0..)
-            .zip(clients)
-            .map(|(position, client)| Replica::new(format!("replica-{position}"), client))
-            .collect(),
-        closed: CancellationToken::new(),
-        model: model.into(),
-        next: AtomicUsize::new(0),
-    }
+async fn started_replica(server: &TestServer) -> PolicyReplica {
+    let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
+    let cfg = replica.start(1).await.unwrap();
+    assert_eq!(cfg.model, *server.model.lock().unwrap());
+    replica
 }
 
 /// A client whose every connection attempt is refused: a call on it fails as unavailable.
@@ -137,93 +151,104 @@ fn down() -> Client {
     Client::new(Endpoint::from_static("http://replica").connect_with_connector_lazy(connector))
 }
 
-/// A probe that answers with `estimate` after `delay` milliseconds, or never answers.
-async fn scripted(order: usize, replica: &Replica, answer: Option<(u64, u64)>) -> Probe<'_> {
-    let Some((delay, estimate)) = answer else {
-        return std::future::pending().await;
+#[tokio::test]
+async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata() {
+    use dynamo_backend_common::{
+        EngineKind, ModelInput, WorkerConfig,
+        plugins::{
+            EngineBuild, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
+            host::EnginePluginRegistryHostExt,
+        },
     };
-    tokio::time::sleep(Duration::from_millis(delay)).await;
-    let info = PolicyInfo {
-        model: "test".into(),
-        max_batch: 2,
-        estimated_finish_ms: estimate,
-        // Tells a test which replica was selected.
-        queued: order as u64,
-        ..Default::default()
+
+    let mut registry = EnginePluginRegistry::default();
+    plugin::register(&mut registry).unwrap();
+    assert_eq!(
+        registry.hosts(plugin::ENGINE_TYPE),
+        Some(&[EngineHost::Direct][..])
+    );
+    // The engine type takes no parameters.
+    let parameters = EngineParameters::from_json(r#"{"model": "robot-policy"}"#).unwrap();
+    assert!(
+        registry
+            .resolve(EngineHost::Direct, plugin::ENGINE_TYPE, &parameters)
+            .is_err()
+    );
+
+    let server = spawn_server(b"meta-a", 12).await;
+    let factory = registry
+        .resolve(
+            EngineHost::Direct,
+            plugin::ENGINE_TYPE,
+            &EngineParameters::empty(),
+        )
+        .unwrap();
+    let build = factory(EngineTarget::new(
+        server.url.clone(),
+        EngineHost::Direct,
+        WorkerConfig {
+            namespace: "robotics".to_string(),
+            ..WorkerConfig::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let EngineBuild::Engines(mut engines) = build else {
+        panic!("policy-scheduler must build a single engine");
     };
-    (order, replica, Ok(info))
-}
+    assert_eq!(engines.len(), 1);
+    let (kind, config) = engines.pop().unwrap();
+    assert_eq!(config.namespace, "robotics");
+    assert_eq!(config.component, plugin::ENGINE_TYPE);
+    assert_eq!(config.model_input, ModelInput::Text);
+    let EngineKind::Action(engine) = kind else {
+        panic!("policy-scheduler must build an Action engine");
+    };
+    let engine_config = engine.start(42).await.unwrap();
+    assert_eq!(engine_config.model, "test");
 
-/// Which replica selection picks, by its place in the rotation, and how long it took, for
-/// probes that answer as `answers` scripts them: `(delay, estimate)` in milliseconds.
-async fn selected(answers: &[Option<(u64, u64)>]) -> (u64, Duration) {
-    // The probes are scripted, so no client is dialed.
-    let policy = pool("test", answers.iter().map(|_| down()).collect());
-    let probes = policy
-        .replicas
-        .iter()
-        .zip(answers)
-        .enumerate()
-        .map(|(order, (replica, answer))| scripted(order, replica, *answer))
-        .collect();
-    let started = tokio::time::Instant::now();
-    let (_, info) = policy.select_from(probes).await.unwrap();
-    (info.queued, started.elapsed())
-}
+    let frames = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
+        ActionFrame::binary(vec![0x80]),
+    ]))));
+    let mut stream = engine.generate(frames).await.unwrap();
+    let frame0 = stream.next().await.unwrap().0.data.unwrap();
+    assert_eq!(frame0.data.as_ref(), b"meta-a");
+    let action = stream.next().await.unwrap().0.data.unwrap();
+    assert_eq!(action.data.as_ref(), b"meta-a");
 
-#[tokio::test(start_paused = true)]
-async fn selection_takes_the_shortest_estimate_and_keeps_rotation_order_for_ties() {
-    assert_eq!(selected(&[Some((1, 1)), Some((1, 20))]).await.0, 0);
-    assert_eq!(selected(&[Some((1, 100)), Some((1, 20))]).await.0, 1);
-    // With equal estimates the first in rotation wins, whichever of them answers first.
-    assert_eq!(selected(&[Some((5, 7)), Some((1, 7))]).await.0, 0);
-    assert_eq!(selected(&[Some((1, 7)), Some((5, 7))]).await.0, 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn selection_waits_one_grace_period_after_the_first_answer() {
-    let grace = SELECT_GRACE.as_millis() as u64;
-    let after_first = Duration::from_millis(5) + SELECT_GRACE;
-    // The first replica never answers. Selection ends one grace period after the second
-    // answers, and takes the third, which answered inside it with a shorter estimate.
-    let stalled = [None, Some((5, 20)), Some((40, 3))];
-    assert_eq!(selected(&stalled).await, (2, after_first));
-    // An answer after the grace period is not considered, however short its estimate.
-    let late = [Some((5, 20)), Some((5 + grace + 1, 3))];
-    assert_eq!(selected(&late).await, (0, after_first));
+    engine.cleanup().await.unwrap();
+    let after_cleanup = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
+        ActionFrame::binary(vec![0x80]),
+    ]))));
+    assert!(engine.generate(after_cleanup).await.is_err());
 }
 
 #[tokio::test]
-async fn open_sessions_stay_on_their_replica_until_the_pool_is_withdrawn() {
-    let (a, estimate) = replica(b"a", 1).await;
-    let (b, _) = replica(b"b", 20).await;
-    let policy = pool("test", vec![a, b]);
+async fn open_sessions_end_with_1012_when_replica_is_cleaned_up() {
+    let server = spawn_server(b"a", 1).await;
+    let replica = started_replica(&server).await;
     let input = || {
         Context::new(RequestStream::new(Box::pin(futures::stream::iter([
             ActionFrame::binary(vec![0x80]),
         ]))))
     };
-    // The metadata and each action name the replica that sent them. Which replica a
-    // session opens on is the selection tests' subject; here it only has to stay there.
-    let mut existing = policy.generate(input()).await.unwrap();
-    let replica = existing.next().await.unwrap().0.data.unwrap().data;
-    estimate.store(100, Ordering::Relaxed);
-    let mut next = policy.generate(input()).await.unwrap();
-    assert!(next.next().await.is_some());
-    assert_eq!(existing.next().await.unwrap().0.data.unwrap().data, replica);
-    policy.cleanup().await.unwrap();
-    let stopped = next.next().await.unwrap().0.data.unwrap();
+    let mut active = replica.generate(input()).await.unwrap();
+    assert_eq!(
+        active.next().await.unwrap().0.data.unwrap().data.as_ref(),
+        b"a"
+    );
+    replica.cleanup().await.unwrap();
+    let stopped = active.next().await.unwrap().0.data.unwrap();
     assert_eq!(
         (stopped.kind, stopped.code),
         (ActionFrameKind::Close, Some(1012))
     );
-    assert!(next.next().await.is_none());
-    assert!(policy.generate(input()).await.is_err());
+    assert!(active.next().await.is_none());
+    assert!(replica.generate(input()).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_pool_is_lost_after_consecutive_failed_health_rounds_only() {
-    // One failed round, two served rounds, then failed rounds only.
+async fn the_replica_is_lost_after_consecutive_failed_health_rounds_only() {
     let mut served = [false, true, true]
         .into_iter()
         .chain(std::iter::repeat(false));
@@ -233,64 +258,140 @@ async fn the_pool_is_lost_after_consecutive_failed_health_rounds_only() {
         async move {
             match served {
                 true => Ok(()),
-                false => Err(cannot_connect("no scheduler serves")),
+                false => Err(cannot_connect("scheduler down")),
             }
         }
     })
     .await;
-    // Rounds four to six are the first three failed rounds in a row. The pool would be
-    // lost in round one without the count, and in round five if a served round did not
-    // reset it.
-    assert_eq!(started.elapsed(), HEALTH_CHECK_INTERVAL * 6);
-}
-
-#[tokio::test]
-async fn a_health_round_fails_only_when_no_replica_serves() {
-    let (serving, estimate) = replica(b"a", 1).await;
-    let policy = pool("test", vec![down(), serving]);
-    policy.check().await.unwrap();
-
-    estimate.store(DOWN, Ordering::Relaxed);
-    let error = policy.check().await.unwrap_err().to_string();
-    assert!(error.contains("replica-0: Unavailable"), "{error}");
-    assert!(error.contains("replica-1: Unavailable: down"), "{error}");
-}
-
-#[tokio::test]
-async fn a_pool_that_cannot_serve_says_why_for_each_replica() {
-    let (other_model, _) = replica(b"a", 1).await;
-    let error = pool("robot-policy", vec![other_model, down()])
-        .select(0)
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(
-        error.contains(r#"replica-0: serves model "test""#),
-        "{error}"
+    assert_eq!(
+        started.elapsed(),
+        HEALTH_CHECK_INTERVAL * (3 + LOST_AFTER_FAILED_ROUNDS)
     );
-    assert!(error.contains("replica-1: Unavailable"), "{error}");
 }
 
 #[tokio::test]
-async fn tagged_predict_preserves_request_id_and_packed_action() {
-    let (client, _) = replica(b"packed action", 0).await;
-    let envelope = (
+async fn a_scheduler_that_reports_no_model_does_not_start() {
+    let server = spawn_server(b"a", 1).await;
+    server.model.lock().unwrap().clear();
+    let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
+    let err = replica.start(1).await.unwrap_err().to_string();
+    assert!(err.contains("reports empty model name"), "{err}");
+}
+
+#[tokio::test]
+async fn a_replica_that_is_not_serving_refuses_new_sessions() {
+    use dynamo_backend_common::error::{BackendError, ErrorType};
+
+    let server = spawn_server(b"a", 1).await;
+    let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
+    let open = || {
+        replica.generate(Context::new(RequestStream::new(Box::pin(
+            futures::stream::iter([ActionFrame::binary(vec![0x80])]),
+        ))))
+    };
+    // Before `start`, the replica has no metadata to open a session with.
+    assert!(open().await.is_err());
+    replica.start(1).await.unwrap();
+    assert!(open().await.is_ok());
+
+    // One failed health round is enough, although the replica is withdrawn only after three:
+    // this error type makes the router inhibit the replica for its inhibition period.
+    for (failing, reported) in [
+        ("down", "Unavailable: down"),
+        ("another model", "other-model"),
+    ] {
+        match failing {
+            "down" => server.estimate.store(DOWN, Ordering::Relaxed),
+            _ => *server.model.lock().unwrap() = "other-model".to_string(),
+        }
+        let failed = replica.check().await.unwrap_err().to_string();
+        assert!(failed.contains(reported), "{failed}");
+        let Err(refused) = open().await else {
+            panic!("a replica whose scheduler is {failing} must refuse a new session");
+        };
+        assert_eq!(
+            refused.error_type(),
+            ErrorType::Backend(BackendError::CannotConnect),
+            "{failing}"
+        );
+
+        // The next round that succeeds puts the replica back in service.
+        server.estimate.store(1, Ordering::Relaxed);
+        *server.model.lock().unwrap() = "test".to_string();
+        replica.check().await.unwrap();
+        assert!(open().await.is_ok(), "{failing}");
+    }
+}
+
+#[tokio::test]
+async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action() {
+    let server = spawn_server(b"packed action", 0).await;
+    // 7-element predict/1 (backward compatible).
+    let envelope7 = (
         "predict/1",
         "request-9",
         "arm",
         "episode",
         7,
-        Some(5000),
+        Some(5000u32),
         serde_bytes::Bytes::new(b"packed observation"),
     );
-    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope).unwrap());
+    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope7).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 0).unwrap();
-    let reply = request.predict(client, BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET).await;
     let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
         rmp_serde::from_slice(&reply.data).unwrap();
     assert_eq!((version, id, status), ("result/1", "request-9", "ok"));
     assert_eq!(action.as_ref(), b"packed action");
+    let obs = server.last_obs.lock().unwrap().clone().unwrap();
+    assert_eq!((obs.client_rtt_ms, obs.replan_interval_ms), (None, None));
+
+    // 9-element predict/1 with optional client_rtt_ms and replan_interval_ms.
+    let envelope9 = (
+        "predict/1",
+        "request-10",
+        "arm",
+        "episode",
+        8,
+        Some(400u32),
+        serde_bytes::Bytes::new(b"packed observation"),
+        Some(12u32),
+        Some(250u32),
+    );
+    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope9).unwrap());
+    let request = PolicyRequest::decode(frame, "stock-session", 1).unwrap();
+    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
+        rmp_serde::from_slice(&reply.data).unwrap();
+    assert_eq!((version, id, status), ("result/1", "request-10", "ok"));
+    let obs = server.last_obs.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (obs.client_rtt_ms, obs.replan_interval_ms),
+        (Some(12), Some(250))
+    );
+
+    // 8-element predict/1: client_rtt_ms with no replan_interval_ms after it.
+    let envelope8 = (
+        "predict/1",
+        "request-11",
+        "arm",
+        "episode",
+        9,
+        Some(400u32),
+        serde_bytes::Bytes::new(b"packed observation"),
+        Some(12u32),
+    );
+    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope8).unwrap());
+    let request = PolicyRequest::decode(frame, "stock-session", 2).unwrap();
+    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
+        rmp_serde::from_slice(&reply.data).unwrap();
+    assert_eq!((version, id, status), ("result/1", "request-11", "ok"));
+    let obs = server.last_obs.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (obs.client_rtt_ms, obs.replan_interval_ms),
+        (Some(12), None)
+    );
 }
 
 #[tokio::test]
@@ -303,22 +404,24 @@ async fn stock_scheduler_errors_are_text_frames() {
 
 #[tokio::test]
 async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
-    let (client, _) = replica(b"silent", 0).await;
+    let server = spawn_server(b"silent", 0).await;
     let request = PolicyRequest::decode(stock("hang"), "session", 0).unwrap();
-    let reply = tokio::time::timeout(BUDGET, request.predict(client, Duration::from_millis(100)))
-        .await
-        .expect("a Predict call with no budget must still end");
+    let reply = tokio::time::timeout(
+        BUDGET,
+        request.predict(server.client.clone(), Duration::from_millis(100)),
+    )
+    .await
+    .expect("a Predict call with no budget must still end");
     assert_eq!(reply.kind, ActionFrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: deadline_exceeded");
 }
 
 #[tokio::test]
 async fn pipelined_stock_observations_are_answered_in_order() {
-    let (client, _) = replica(b"a", 1).await;
-    let policy = pool("test", vec![client]);
-    // The scheduler answers the second observation first.
+    let server = spawn_server(b"a", 1).await;
+    let replica = started_replica(&server).await;
     let frames = futures::stream::iter([stock("slow"), stock("fast")]);
-    let mut session = policy
+    let mut session = replica
         .generate(Context::new(RequestStream::new(Box::pin(frames))))
         .await
         .unwrap();
@@ -333,9 +436,9 @@ async fn pipelined_stock_observations_are_answered_in_order() {
 }
 
 /// A session over `frames`, past its metadata frame.
-async fn session(policy: &Policy, frames: [ActionFrame; 2]) -> ManyOut<ActionResponse> {
+async fn session(replica: &PolicyReplica, frames: [ActionFrame; 2]) -> ManyOut<ActionResponse> {
     let frames = futures::stream::iter(frames);
-    let mut session = policy
+    let mut session = replica
         .generate(Context::new(RequestStream::new(Box::pin(frames))))
         .await
         .unwrap();
@@ -346,10 +449,10 @@ async fn session(policy: &Policy, frames: [ActionFrame; 2]) -> ManyOut<ActionRes
 
 #[tokio::test]
 async fn a_rejected_frame_waits_for_earlier_stock_replies() {
-    let (client, _) = replica(b"a", 1).await;
-    let policy = pool("test", vec![client]);
+    let server = spawn_server(b"a", 1).await;
+    let replica = started_replica(&server).await;
     let rejected = ActionFrame::text("not MessagePack");
-    let mut session = session(&policy, [stock("slow"), rejected]).await;
+    let mut session = session(&replica, [stock("slow"), rejected]).await;
     let mut reply = async || session.next().await.unwrap().0.data.unwrap();
     assert!(
         reply().await.data.ends_with(b"slow"),
@@ -364,11 +467,10 @@ async fn a_rejected_frame_waits_for_earlier_stock_replies() {
 
 #[tokio::test]
 async fn a_client_close_ends_the_session_at_once() {
-    let (client, _) = replica(b"a", 1).await;
-    let policy = pool("test", vec![client]);
-    // The scheduler never answers the observation; its reply could not be sent anyway.
+    let server = spawn_server(b"a", 1).await;
+    let replica = started_replica(&server).await;
     let close = ActionFrame::close(Some(1000), None);
-    let mut session = session(&policy, [stock("hang"), close]).await;
+    let mut session = session(&replica, [stock("hang"), close]).await;
     let ended = tokio::time::timeout(Duration::from_secs(1), session.next())
         .await
         .expect("a client Close must not wait for a stock reply");
@@ -378,19 +480,18 @@ async fn a_client_close_ends_the_session_at_once() {
 
 #[tokio::test]
 async fn tagged_replies_carry_the_scheduler_status() {
-    let (client, _) = replica(b"a", 1).await;
+    let server = spawn_server(b"a", 1).await;
     for (script, remaining_ms, expected) in [
         ("busy", None, "busy"),
         ("superseded", None, "superseded"),
         ("invalid", None, "invalid_argument"),
         ("late", None, "deadline_exceeded"),
         ("broken", None, "unavailable"),
-        // The request's own budget runs out, which tonic can report as Cancelled.
         ("hang", Some(50), "deadline_exceeded"),
     ] {
         let frame = tagged("request-1", remaining_ms, script);
         let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-        let reply = request.predict(client.clone(), BUDGET).await;
+        let reply = request.predict(server.client.clone(), BUDGET).await;
         let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
             rmp_serde::from_slice(&reply.data).unwrap();
         assert_eq!(
@@ -404,8 +505,6 @@ async fn tagged_replies_carry_the_scheduler_status() {
 
 #[tokio::test]
 async fn a_tagged_budget_covers_a_connection_that_is_not_ready() {
-    // A connector that never connects, as while a replica that restarted is dialed again.
-    // Tonic starts the gRPC deadline only once the connection is ready.
     let never = tower::service_fn(|_: tonic::transport::Uri| {
         std::future::pending::<std::io::Result<hyper_util::rt::TokioIo<tokio::net::TcpStream>>>()
     });
@@ -422,10 +521,10 @@ async fn a_tagged_budget_covers_a_connection_that_is_not_ready() {
 
 #[tokio::test]
 async fn a_reply_for_another_request_closes_the_session() {
-    let (client, _) = replica(b"a", 1).await;
+    let server = spawn_server(b"a", 1).await;
     let frame = tagged("request-1", None, "wrong-id");
     let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-    let reply = request.predict(client, BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET).await;
     assert_eq!(
         (reply.kind, reply.code),
         (ActionFrameKind::Close, Some(1011))
@@ -442,26 +541,6 @@ fn a_text_frame_is_unsupported_data() {
         (reply.kind, reply.code),
         (ActionFrameKind::Close, Some(1003))
     );
-}
-
-#[tokio::test]
-async fn a_pool_needs_distinct_schedulers_and_a_model_name() {
-    let build = |urls: &[&str], model: &str| {
-        let specs = urls
-            .iter()
-            .map(|url| DirectEngineSpec {
-                url: url.to_string(),
-            })
-            .collect();
-        direct_pool(specs, "namespace".into(), Some(model.into()))
-    };
-    let (pools, _) = build(&["http://b:1", "http://a:1"], "test").ok().unwrap();
-    assert_eq!(pools[0].url, "policy-scheduler:http://a:1,http://b:1");
-    assert!(build(&["http://a:1", "http://a:1"], "test").is_err());
-    // Two spellings of one address.
-    assert!(build(&["http://a:1", "grpc://a:1"], "test").is_err());
-    assert!(build(&[], "test").is_err());
-    assert!(build(&["http://a:1"], "").is_err());
 }
 
 #[test]
