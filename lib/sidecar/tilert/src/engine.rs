@@ -183,6 +183,12 @@ fn unsupported(request: &PreprocessedRequest) -> Option<&'static str> {
             output.logprobs.is_some() || output.prompt_logprobs.is_some(),
             "logprobs",
         ),
+        // TileRT 0.1.8 strips the stop token from its output and does not say
+        // which one matched.
+        (
+            output.no_stop_trim == Some(true) || output.retain_model_stop_token_text == Some(true),
+            "keeping the matched stop token (no_stop_trim)",
+        ),
         (sampling.n.is_some_and(|n| n != 1), "n other than 1"),
         (
             sampling.best_of.is_some_and(|best_of| best_of != 1),

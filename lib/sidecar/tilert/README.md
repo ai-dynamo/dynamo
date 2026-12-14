@@ -66,6 +66,7 @@ The worker withdraws from Dynamo and the sidecar exits when vLLM stops serving o
 - Aggregated mode only, with no KV-aware routing.
 - One completion per request, without logprobs.
 - The decode stage samples by temperature only. Requests that set `top_p` below 1, `top_k`, `min_p`, `frequency_penalty`, `logit_bias`, `min_tokens`, a thinking token budget or structured output are refused. Repetition and presence penalties and `ignore_eos` are accepted when the decode server's `/capabilities` reports them.
+- Requests with `allowed_token_ids` or `bad_words_token_ids`, or that keep the matched stop token (`no_stop_trim`), are refused: TileRT 0.1.8 cannot enforce the constraints, and it strips the stop token without saying which one matched.
 - A request that omits `temperature` samples at 1.0; the model's generation defaults are not read.
 - Text prompts only.
 - CI runs the sidecar against in-process fakes of both engines. Runs against real engines are manual.

@@ -1019,11 +1019,17 @@ fn plan_refuses_settings_the_decode_stage_cannot_honour() {
         ignore_eos: false,
     };
     type Edit = fn(&mut PreprocessedRequest);
-    // One row for each way a request is refused: a sampling option, a token
-    // constraint, structured output, and an option the decode server's
-    // capabilities rule out.
-    let edits: [(&str, Edit); 5] = [
+    // One row for each way a request is refused: a sampling option, keeping the
+    // stop token, a token constraint, structured output, and an option the
+    // decode server's capabilities rule out.
+    let edits: [(&str, Edit); 7] = [
         ("top_p", |r| r.sampling_options.top_p = Some(0.9)),
+        ("no_stop_trim", |r| {
+            r.output_options.no_stop_trim = Some(true)
+        }),
+        ("no_stop_trim", |r| {
+            r.output_options.retain_model_stop_token_text = Some(true)
+        }),
         ("allowed_token_ids", |r| {
             r.extra_args = Some(json!({"sampling_options": {"allowed_token_ids": [7]}}))
         }),
@@ -1053,6 +1059,7 @@ fn plan_refuses_settings_the_decode_stage_cannot_honour() {
 
     // Clients often spell out the neutral values.
     let mut neutral = request(8);
+    neutral.output_options.no_stop_trim = Some(false);
     neutral.extra_args = Some(json!({"sampling_options": {
         "allowed_token_ids": null,
         "bad_words_token_ids": [],
