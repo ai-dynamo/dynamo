@@ -156,8 +156,8 @@ spec:
 > `--tls-key-path` encrypt the traffic (see
 > [Global Discovery Service Configuration](../../reference/components/global-discovery-service-configuration.md)).
 
-With `--pool-discovery mcs`, the service lists the pools that an MCS implementation, such as Karmada,
-imports, and keeps no registrations, so it takes none of these flags. The router Service's flags
+With `--pool-discovery mcs`, the service lists the pools that an MCS implementation imports, and
+keeps no registrations, so it takes none of these flags. The router Service's flags
 replace `--router`:
 
 ```yaml

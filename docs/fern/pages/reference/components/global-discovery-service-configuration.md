@@ -48,6 +48,35 @@ its default is never refused.
 | `--router-port-name <name>` | Required | The router Service's named port for state streams. |
 | `--cluster-region <cluster>=<region>` | None | A pool cluster's region, by the cluster's name in MCS, for a cluster whose imported slices give no region. The region has the format of a Kubernetes label value: 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Repeat for each cluster; each cluster once. |
 
+#### What MCS Must Provide
+
+This mode depends on the Multi-Cluster Services API (KEP-1645), not on one implementation of it, and
+no flag names one. It works with an implementation that does the following:
+
+1. Serves the `multicluster.x-k8s.io` `ServiceExport` API, at `v1beta1` or `v1alpha1`, in each pool
+   cluster and in the router Service's cluster.
+2. Imports each exported Service into the cluster that this service reads, as EndpointSlices with the
+   standard `multicluster.kubernetes.io/service-name` and `multicluster.kubernetes.io/source-cluster`
+   labels. The service also reads the slices that Karmada imports, which have neither label.
+3. Lists the pods' addresses in those slices, with their `ready` conditions: one address for each Pool
+   Relay, frontend and router replica, not one for each Service. It must do so for ClusterIP Services
+   too, such as the Pool Relay Services that the operator creates.
+4. Names each source cluster with one name, which each Pool Relay's `--cluster-id` must repeat: the
+   cluster's ID in its ClusterSet with an implementation that follows the About API, or the member
+   cluster name with Karmada.
+
+The network must also let pods reach each other's addresses between clusters, both ways: routers
+reach frontends, and Pool Relays reach routers. The `topology.kubernetes.io/region` label on imported
+slices is optional: `--cluster-region` gives the region of a cluster whose slices have none. The
+service reads only imported EndpointSlices, never `ServiceImport`s, so with an implementation that
+imports none, it lists no pools and no router replicas, and reports nothing about why. Where an
+implementation cannot meet these needs, as one with its own API group in place of
+`multicluster.x-k8s.io` cannot, use `--pool-discovery registrations`: Pool Relays register their pools
+over HTTP, and routers are listed with `--router` or register themselves with
+`--router-discovery registrations`.
+
+#### How This Mode Lists Pools
+
 This mode lists the pools whose Pool Relay Services MCS imports, and takes no registrations:
 `POST /pools` answers 501, and `GET /routers` tells Pool Relays not to call it. A pool is listed
 while MCS imports a Ready Pool Relay endpoint for it, so any number of replicas can run without shared

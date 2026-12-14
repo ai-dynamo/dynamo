@@ -475,7 +475,9 @@ for the PoolRelay Service, `<dgd>-pool-relay`, and for the Service of each front
 `<dgd>-<component name>` in lowercase with dots replaced by dashes. The same exports work with
 every MCS implementation that reads standard `ServiceExport`s, so no setting names the
 implementation. The Global Discovery Service reads the imported EndpointSlices of those Services to
-list the pool. It finds the frontends by a Service name suffix, `-frontend` by default, which matches
+list the pool, so the implementation must import them as
+[What MCS Must Provide](../../reference/components/global-discovery-service-configuration.md#what-mcs-must-provide)
+describes. It finds the frontends by a Service name suffix, `-frontend` by default, which matches
 a frontend component named `Frontend`. The operator does not know that suffix, so a frontend
 component with another name is exported but not found until the suffix matches it.
 
