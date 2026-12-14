@@ -3224,6 +3224,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-mocker",
  "dynamo-model-card",
+ "dynamo-openai",
  "dynamo-parsers",
  "dynamo-preprocessor",
  "dynamo-protocols 11.1.0",
@@ -3567,6 +3568,25 @@ dependencies = [
  "serde_json",
  "turbojpeg",
  "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-openai"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "dynamo-backend-common",
+ "dynamo-frontend-protocols",
+ "futures",
+ "http 1.4.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

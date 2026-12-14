@@ -131,6 +131,7 @@ image = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-openai.workspace = true
 dynamo-generate-format = { workspace = true, features = ["testing"] }
 dynamo-discovery = { workspace = true, features = ["testing"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
