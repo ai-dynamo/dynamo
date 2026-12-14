@@ -41,7 +41,7 @@ agentgateway install script, or `$NAMESPACE` with Istio or a Gateway in the DGD 
 
 ```bash
 export NAMESPACE=my-model
-export GATEWAY_NAMESPACE=agentgateway-system   # or $NAMESPACE for Istio or a colocated Gateway
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export DYNAMO_VERSION=1.5.0
 export DGD_NAME=qwen
 export DGD_MANIFEST=qwen-gateway.yaml
@@ -294,7 +294,7 @@ from the setup steps above.
 
 ```bash
 export NAMESPACE=my-model
-export GATEWAY_NAMESPACE=agentgateway-system   # or $NAMESPACE for Istio or a colocated Gateway
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export OLD_DGD_NAME=qwen
 export NEW_DGD_NAME=qwen-rust-epp
 export OLD_DGD_MANIFEST=qwen-gateway.yaml         # already applied for $OLD_DGD_NAME
@@ -551,6 +551,7 @@ Pod through a standard Kubernetes Deployment rolling update behind the existing 
 
 ```bash
 export NAMESPACE=my-model
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export DGD_NAME=qwen
 export DGD_MANIFEST=qwen-gateway.yaml
 export DYNAMO_VERSION=1.5.0
@@ -582,7 +583,7 @@ order:
 
 ```bash
 export NAMESPACE=my-model
-export GATEWAY_NAMESPACE=agentgateway-system   # or $NAMESPACE for Istio or a colocated Gateway
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export DGD_NAME=qwen
 export ROUTE_NAME=qwen
 
