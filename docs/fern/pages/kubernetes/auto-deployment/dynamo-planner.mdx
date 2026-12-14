@@ -5,7 +5,10 @@ title: Tune the Planner
 subtitle: Pick the right Planner optimization target and scaling knobs for your workload, and validate the choice before it scales GPUs.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<DeploymentPathSwitch />
 
 <TableCodeStyles />
 
@@ -332,3 +335,5 @@ This page covers the knobs most workloads touch. For everything it skips:
 | Multi-DGD coordination and shared GPU budgets | [Global Planner Guide](../../developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md) |
 | Type, range, and validation rules of every Planner field | [Planner Configuration reference](../../reference/components/planner-configuration.mdx) |
 | Architecture and algorithm internals | [Planner Design](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md) |
+| Check that scaling works, and the metrics to watch | [Verify and Monitor the Planner](../../developer-guide/knowledge-base/modular-components/planner/verify-and-monitor-the-planner.mdx) |
+| The Planner does not scale, or scales at the wrong load | [Troubleshoot the Planner](../../developer-guide/knowledge-base/modular-components/planner/troubleshoot-the-planner.mdx) |
