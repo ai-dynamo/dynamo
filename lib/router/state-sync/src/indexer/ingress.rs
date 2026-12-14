@@ -90,7 +90,7 @@ impl RuntimeIngress {
             Some(
                 start_subscriber(
                     endpoint.clone(),
-                    indexer.clone(),
+                    &indexer,
                     membership_watch,
                     block_size,
                     model_name.unwrap_or("unknown").to_string(),

@@ -1674,7 +1674,7 @@ async fn schedule_state_sources(
                 if fence.revision(&owner) != revision {
                     return None;
                 }
-                gate.register_source(
+                gate.register(
                     recognized_worker?,
                     Source {
                         publisher_id: source.publisher_id,
@@ -2970,7 +2970,7 @@ mod tests {
             publisher_id: 7,
             attachment_generation: Some(1),
         };
-        let old = gate.register_source(worker, source, Some(owner)).unwrap();
+        let old = gate.register(worker, source, Some(owner)).unwrap();
         old.finish();
         let cancel = CancellationToken::new();
         let wait = gate.wait(rx, &cancel);
@@ -2983,7 +2983,7 @@ mod tests {
         fence.invalidate(&Indexer::None, &Affected::Owners(HashSet::from([owner])));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(futures::poll!(&mut wait).is_pending());
-        let replacement = gate.register_source(worker, source, Some(owner)).unwrap();
+        let replacement = gate.register(worker, source, Some(owner)).unwrap();
         old.finish();
         assert!(
             tokio::time::timeout(Duration::from_secs(1), &mut wait)

@@ -149,11 +149,7 @@ impl StartupRecovery {
         self.0.changed.notify_one();
     }
 
-    pub(super) fn register(&self, worker: WorkerWithDpRank, source: Source) -> Option<Attempt> {
-        self.register_source(worker, source, None)
-    }
-
-    pub(super) fn register_source(
+    pub(super) fn register(
         &self,
         worker: WorkerWithDpRank,
         source: Source,
@@ -358,6 +354,7 @@ mod tests {
                 attachment_generation: None,
                 versioned: false,
             },
+            None,
         )
         .unwrap()
     }
@@ -517,6 +514,7 @@ mod tests {
                     attachment_generation: Some(1),
                     versioned: true,
                 },
+                None,
             )
             .unwrap();
         let replacement = gate
@@ -527,6 +525,7 @@ mod tests {
                     attachment_generation: Some(2),
                     versioned: true,
                 },
+                None,
             )
             .unwrap();
         old.finish();
