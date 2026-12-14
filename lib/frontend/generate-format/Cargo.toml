@@ -21,7 +21,6 @@ dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true, optional = true }
-dynamo-runtime = { workspace = true }
 
 # workspace
 anyhow = { workspace = true }

@@ -243,6 +243,7 @@ pub(super) async fn spawn_worker(
             flush_interval: Duration::from_millis(DEFAULT_JSONL_FLUSH_INTERVAL_MS),
             roll_uncompressed_bytes: policy.jsonl_gz_roll_bytes,
             roll_lines: None,
+            roll_interval: None,
             max_segments: Some(policy.max_segments),
         },
     )
@@ -533,6 +534,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: Some(4),
             },
         )

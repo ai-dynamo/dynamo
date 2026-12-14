@@ -48,8 +48,8 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
 - `migration.rs`, `migration/`: `Migration`, the pipeline operator that retries a failed
   request on another worker, and `migration/realtime/`, the replay journal of realtime sessions
   (called by the HTTP realtime service in `dynamo-llm`).
-- `lora_routing.rs`, `routing_policy.rs`: the hosted candidate policy and the KV admission
-  policy hooks, and their LoRA implementations.
+- `lora_routing.rs`: LoRA hosted candidate selection and KV admission policies.
+- `lora_demand.rs`: booking-owned LoRA demand leases and the endpoint-scoped frontend feed.
 
 Two neighbours live elsewhere: the worker-side KV event publisher lives in `dynamo-backend-common`
 (`lib/backends/common/src/kv_publisher/`), and `lib/frontend/discovery/src/shared_cache.rs` in

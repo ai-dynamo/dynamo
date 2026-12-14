@@ -3,35 +3,10 @@
 
 use dynamo_lora::LoadEstimator;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
-use dynamo_slot_tracker::host::{ActiveSequenceEvent, ActiveSequenceEventData};
 use std::{sync::Arc, time::Duration};
 
-fn lora_event(
-    request_id: &str,
-    lora_name: Option<&str>,
-    data: ActiveSequenceEventData,
-) -> ActiveSequenceEvent {
-    ActiveSequenceEvent {
-        request_id: request_id.to_string(),
-        worker: WorkerWithDpRank::new(1, 0),
-        data,
-        router_id: 7,
-        origin: Default::default(),
-        lora_name: lora_name.map(str::to_string),
-    }
-}
-
-fn add_request() -> ActiveSequenceEventData {
-    ActiveSequenceEventData::AddRequest {
-        token_sequence: None,
-        track_prefill_tokens: false,
-        expected_output_tokens: None,
-        prefill_load_hint: None,
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn excluded_sequence_events_do_not_allocate_or_publish_adapter_metrics() {
+async fn only_legacy_demand_allocates_and_publishes_adapter_metrics() {
     use dynamo_lora::{
         LoraAllocationConfig, LoraController, LoraInfo, LoraRoutingTable, LoraStateTracker,
     };
@@ -39,14 +14,16 @@ async fn excluded_sequence_events_do_not_allocate_or_publish_adapter_metrics() {
 
     let legacy = "dyn-lora-legacy-alias";
     let estimator = Arc::new(LoadEstimator::new());
-    for event in [
-        lora_event("runtime", None, add_request()),
-        lora_event("legacy", Some(legacy), add_request()),
-        lora_event("runtime", None, ActiveSequenceEventData::Free),
-        lora_event("runtime", None, add_request()),
-        lora_event("runtime", None, ActiveSequenceEventData::Free),
+    let runtime = dynamo_lora::policy::RequestPolicy::new(Some(2));
+    let registered = dynamo_lora::policy::RequestPolicy::new(None);
+    for (policy, name) in [
+        (runtime, "runtime"),
+        (registered, legacy),
+        (runtime, "runtime"),
     ] {
-        estimator.handle_event(event);
+        if policy.tracks_legacy_load() {
+            estimator.increment_load(name);
+        }
     }
     assert_eq!(
         estimator.get_inflight_counts(),
@@ -69,7 +46,7 @@ async fn excluded_sequence_events_do_not_allocate_or_publish_adapter_metrics() {
     let metrics = dynamo_lora::metrics::ControllerMetrics::default();
     let cancel = tokio_util::sync::CancellationToken::new();
     let controller = LoraController::start_for_endpoint_with_metrics(
-        dynamo_runtime::protocols::EndpointId::from("test.accounting.generate"),
+        dynamo_router_protocol::endpoint::EndpointId::from("test.accounting.generate"),
         LoraAllocationConfig::default(),
         routes.clone(),
         tracker,
@@ -105,10 +82,6 @@ async fn excluded_sequence_events_do_not_allocate_or_publish_adapter_metrics() {
             .collect::<Vec<_>>();
         assert_eq!(names, vec![legacy.to_string()]);
     }
-    estimator.handle_event(lora_event(
-        "legacy",
-        Some(legacy),
-        ActiveSequenceEventData::Free,
-    ));
+    estimator.decrement_load(legacy);
     assert!(estimator.get_inflight_counts().is_empty());
 }

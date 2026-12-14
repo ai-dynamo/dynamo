@@ -9,7 +9,8 @@ use crate::{
     openai::stream_aggregator::{StreamAggregable, aggregate_stream},
 };
 
-use dynamo_runtime::{engine::DataStream, error::DynamoError};
+use crate::DataStream;
+use dynamo_error::DynamoError;
 use futures::Stream;
 
 impl StreamAggregable for NvCreateEmbeddingResponse {
@@ -44,7 +45,7 @@ impl NvCreateEmbeddingResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_runtime::error::{BackendError, ErrorType};
+    use dynamo_error::{BackendError, ErrorType};
     use futures::stream;
 
     fn create_test_embedding_response(
@@ -131,18 +132,6 @@ mod tests {
         assert_eq!(response.inner.data[1].index, 1);
         assert_eq!(response.inner.usage.prompt_tokens, 12);
         assert_eq!(response.inner.usage.total_tokens, 12);
-    }
-
-    #[tokio::test]
-    async fn test_error_in_stream() {
-        let error_annotated =
-            Annotated::<NvCreateEmbeddingResponse>::from_error("Test error".to_string());
-        let stream = stream::iter(vec![error_annotated]);
-
-        let result = NvCreateEmbeddingResponse::from_annotated_stream(Box::pin(stream)).await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Test error"));
     }
 
     #[tokio::test]

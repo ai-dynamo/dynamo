@@ -902,6 +902,7 @@ mod tests {
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),
                     choices: vec![ChatChoiceStream {
+                        token_ids: None,
                         index: 0,
                         delta: ChatCompletionStreamResponseDelta {
                             content: None,
@@ -941,6 +942,7 @@ mod tests {
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),
                     choices: vec![ChatChoiceStream {
+                        token_ids: None,
                         index: 0,
                         delta: ChatCompletionStreamResponseDelta {
                             content: None,
@@ -1045,6 +1047,8 @@ mod tests {
                 model: "test-model".to_string(),
                 system_fingerprint: None,
                 choices: vec![Choice {
+                    prompt_token_ids: None,
+                    token_ids: None,
                     text: "".to_string(),
                     index: 0,
                     logprobs: None,

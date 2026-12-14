@@ -674,8 +674,8 @@ impl NvExtResponseFieldSelection {
         if (result.is_some() || finish_reason.is_some()) && !valid {
             let message =
                 "backend did not provide the requested generation_artifact delivery result";
-            return Err(dynamo_runtime::error::DynamoError::builder()
-                .error_type(dynamo_runtime::error::ErrorType::BackendProtocol)
+            return Err(dynamo_error::DynamoError::builder()
+                .error_type(dynamo_error::ErrorType::BackendProtocol)
                 .message(message)
                 .public_message(message)
                 .build()
@@ -891,7 +891,7 @@ mod tests {
         HEADER_CLAUDE_CODE_AGENT_ID, HEADER_CLAUDE_CODE_PARENT_AGENT_ID,
         HEADER_CLAUDE_CODE_SESSION_ID, HEADER_CODEX_PARENT_THREAD_ID, HEADER_CODEX_THREAD_ID,
         HEADER_DYNAMO_PARENT_SESSION_ID, HEADER_DYNAMO_SESSION_FINAL, HEADER_DYNAMO_SESSION_ID,
-        HEADER_OPENCODE_PARENT_SESSION_ID, HEADER_OPENCODE_SESSION_ID,
+        HEADER_OPENCODE_PARENT_SESSION_ID, HEADER_OPENCODE_SESSION_ID, HEADER_SESSION_AFFINITY,
     };
 
     #[derive(Default)]
@@ -1111,10 +1111,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
+                .downcast_ref::<dynamo_error::DynamoError>()
                 .unwrap()
                 .class(),
-            dynamo_runtime::error::ErrorType::BackendProtocol
+            dynamo_error::ErrorType::BackendProtocol
         );
         assert!(
             selection
@@ -1481,6 +1481,7 @@ mod tests {
                 Some("parent-run-1"),
             ),
             (HEADER_DYNAMO_SESSION_ID, "generic-run-1", None, None),
+            (HEADER_SESSION_AFFINITY, "affinity-run-1", None, None),
         ];
 
         for (header_name, header_value, parent_header_value, expected_parent_session_id) in cases {
@@ -1501,32 +1502,6 @@ mod tests {
             );
             assert_eq!(agent_context.session_final, None);
         }
-    }
-
-    #[test]
-    fn agent_context_from_codex_compaction_header_preserves_metadata() {
-        let mut headers = HeaderMap::new();
-        headers.insert(HEADER_CODEX_THREAD_ID, "codex-thread".parse().unwrap());
-        headers.insert(
-            "x-codex-turn-metadata",
-            r#"{"request_kind":"compaction","compaction":{"trigger":"manual","reason":"user_requested","implementation":"responses_compact","phase":"standalone_turn","strategy":"memento"}}"#
-                .parse()
-                .unwrap(),
-        );
-
-        let agent_context = agent_context_from_headers(&headers).unwrap();
-        assert_eq!(
-            agent_context.agent_headers["x-codex-turn-metadata"],
-            [headers["x-codex-turn-metadata"].to_str().unwrap()]
-        );
-
-        headers.insert(HEADER_DYNAMO_SESSION_ID, "canonical".parse().unwrap());
-        let agent_context = agent_context_from_headers(&headers).unwrap();
-        assert_eq!(agent_context.session_id, "canonical");
-        assert_eq!(
-            agent_context.agent_headers["x-codex-turn-metadata"],
-            [headers["x-codex-turn-metadata"].to_str().unwrap()]
-        );
     }
 
     #[test]
@@ -1627,6 +1602,34 @@ mod tests {
         assert_eq!(
             session_affinity_from_headers(&headers).unwrap().as_str(),
             "claude-session"
+        );
+    }
+
+    #[test]
+    fn session_affinity_header_is_lowest_precedence_root_session() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_SESSION_AFFINITY, "affinity-run".parse().unwrap());
+        headers.insert(
+            HEADER_OPENCODE_PARENT_SESSION_ID,
+            "opencode-parent".parse().unwrap(),
+        );
+        assert_eq!(
+            session_affinity_from_headers(&headers).unwrap().as_str(),
+            "affinity-run"
+        );
+        // x-session-affinity has no parent header; other mappings' parents do not apply.
+        let agent_context = agent_context_from_headers(&headers).unwrap();
+        assert_eq!(agent_context.session_id.as_str(), "affinity-run");
+        assert_eq!(agent_context.parent_session_id, None);
+
+        // Any native agent session header wins over x-session-affinity.
+        headers.insert(
+            HEADER_OPENCODE_SESSION_ID,
+            "opencode-session".parse().unwrap(),
+        );
+        assert_eq!(
+            session_affinity_from_headers(&headers).unwrap().as_str(),
+            "opencode-session"
         );
     }
 

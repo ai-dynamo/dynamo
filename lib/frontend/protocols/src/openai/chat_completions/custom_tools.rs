@@ -8,11 +8,11 @@ use super::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse,
 };
+use dynamo_error::annotated::Annotated;
 use dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, CustomToolCall, CustomToolCallStream, FinishReason,
     FunctionType,
 };
-use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, HashSet};
 
@@ -595,10 +595,7 @@ mod tests {
                 module_path!(),
                 "::chat_custom_stream_cut_off_keeps_only_mistral_confirmed_invalid_input"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -671,7 +668,7 @@ mod tests {
                     None,
                     false,
                     dynamo_parsers_v2::UnifiedParserStartingState::Response,
-                    dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY,
+                    dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY,
                 );
                 let out: Vec<_> = adapter.stream(parsed).collect().await;
                 assert!(out.iter().all(|item| !item.is_error()));

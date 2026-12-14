@@ -73,7 +73,7 @@ pub(crate) struct NodeMetadata {
 impl NodeMetadata {
     pub fn from_info(info: Option<&pb::ServerInfo>) -> Result<Option<Self>, DynamoError> {
         let Some(info) = info else { return Ok(None) };
-        let extra = dynamo_backend_common::transport::struct_to_json(
+        let extra = dynamo_backend_common::transport::struct_to_json_v14(
             info.extra.clone().unwrap_or_default(),
             "TensorRT-LLM",
             "server metadata",
@@ -217,7 +217,7 @@ mod tests {
         let mut node = node(false);
         let info = |node: &NodeMetadata| pb::ServerInfo {
             extra: Some(
-                dynamo_backend_common::transport::json_to_struct(
+                dynamo_backend_common::transport::json_to_struct_v14(
                     serde_json::json!({ NODE_METADATA_KEY: node }),
                     "node",
                 )

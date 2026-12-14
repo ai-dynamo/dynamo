@@ -25,6 +25,7 @@ one or more sinks. For the capture and replay workflow, see
 | `DYN_REQUEST_TRACE_FILE_FLUSH_INTERVAL_MS` | `1000` | Integer milliseconds | Periodic file flush interval. |
 | `DYN_REQUEST_TRACE_FILE_ROLL_BYTES` | `268435456` | Positive integer bytes | Gzip roll threshold in uncompressed bytes. |
 | `DYN_REQUEST_TRACE_FILE_ROLL_LINES` | unset | Positive integer records | Optional gzip roll threshold in records. |
+| `DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS` | unset | Positive integer seconds | Optional gzip roll threshold in seconds since the segment's first record. See [Segment rolls](#segment-rolls). |
 | `DYN_REQUEST_TRACE_S3_BUCKET` | unset | Bucket name | Destination bucket for the `s3` sink. Required when `DYN_REQUEST_TRACE_SINKS` includes `s3`. |
 | `DYN_REQUEST_TRACE_S3_REGION` | unset | Region name | Region override for the `s3` sink. When unset, the client uses `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`. |
 | `DYN_REQUEST_TRACE_S3_PREFIX` | unset | Object key prefix | Key prefix for the `s3` sink. When unset, records land at the bucket root. |
@@ -38,6 +39,28 @@ one or more sinks. For the capture and replay workflow, see
 Legacy `jsonl` and `jsonl_gz` sink values, `DYN_REQUEST_TRACE_OUTPUT_PATH`, and
 `DYN_REQUEST_TRACE_JSONL_*` remain migration aliases. `DYN_AUDIT_*` variables are migration shims,
 not wire-compatibility aliases. Prefer `DYN_REQUEST_TRACE_*` for new deployments.
+
+### Segment rolls
+
+The `jsonl_gz` format writes numbered segments such as `/tmp/dynamo-request-trace.000000.jsonl.gz`.
+A segment closes when it reaches `DYN_REQUEST_TRACE_FILE_ROLL_BYTES`,
+`DYN_REQUEST_TRACE_FILE_ROLL_LINES`, or `DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS`, whichever comes
+first. The size and line limits are checked only when a record arrives, so a segment that reached
+one of them stays open until the next record. The age limit is also checked on every flush tick.
+The plain `jsonl` format never rolls.
+
+Set `DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS` on low-traffic models so closed segments appear
+without waiting for the size or line limit. The age is measured from the segment's first record
+and checked once per `DYN_REQUEST_TRACE_FILE_FLUSH_INTERVAL_MS`, so a segment closes within one
+flush interval of its deadline even when no more records arrive. A segment with no records never
+rolls. Unset or `0` disables the age roll.
+
+After an idle age roll, the writer immediately opens the next numbered segment and writes an
+empty gzip member to it. Readers can identify the closed segment by checking that a
+higher-numbered segment exists, including from another container sharing the spool volume.
+The new segment decodes to zero JSONL lines until another record arrives. It never rolls while
+empty, so each idle period creates only one extra file. Size and line rolls create the next
+segment when the next record is flushed.
 
 ## Sink Behavior
 
