@@ -380,11 +380,14 @@ enable both controls for one release.
 
 In Dynamo Snapshot mode (`DYN_SNAPSHOT_CONTROL_DIR` set), the worker turns
 `--publish-metrics`, `--publish-per-request-metrics` and the forward-pass
-metrics opt-in off and logs
+metrics opt-in off. When `--publish-metrics` or the forward-pass metrics opt-in
+was on, it logs
 `Snapshot mode: disabling iteration, per-request and forward-pass metrics publishing for this TRT-LLM worker`.
-`enable_iter_perf_stats` stays off, so that worker publishes no `trtllm_*`
-metrics, no used-block count and no forward-pass metrics. KV-event
-publication with `--publish-kv-events` is not affected.
+`enable_iter_perf_stats` stays off unless `--extra-engine-args` or
+`--override-engine-args` sets it. The metrics publishers stay off either way,
+so that worker publishes no `trtllm_*` metrics, no used-block count and no
+forward-pass metrics. KV-event publication with `--publish-kv-events` is not
+affected.
 
 Wait for the TensorRT-LLM worker to start, then send requests and check metrics:
 
