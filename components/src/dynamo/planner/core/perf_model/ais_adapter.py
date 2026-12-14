@@ -185,6 +185,7 @@ class PlannerEnginePerfModel:
         # below does not advise a fallback_policy the config already has.
         fallback_refusal: Optional[ValueError] = None
         fallback_data_unavailable = False
+        ais_config: dict[str, Any] = {}
         try:
             ais_config = self._build_ais_config()
             try:
@@ -249,6 +250,26 @@ class PlannerEnginePerfModel:
                         "for every estimator; populate that dataset in AISIM_DATA_CACHE "
                         "or provide its local copy with AISIM_DATA_LOCAL"
                     )
+            roots = ais_config.get("systems_paths") or ()
+            has_default = any(
+                isinstance(r, str) and r.lower() == "default" for r in roots
+            )
+            has_other = any(
+                not isinstance(r, str) or r.lower() != "default" for r in roots
+            )
+            if has_default:
+                omit_advice = (
+                    ", or omit 'default' from systems_paths" if has_other else ""
+                )
+                for setting in (
+                    "AISIM_OP_LATENCY_DATASET",
+                    "AISIM_OP_LATENCY_LOCAL",
+                ):
+                    if os.environ.get(setting):
+                        fallback_advice += (
+                            f"; {setting}={os.environ[setting]} pins the default "
+                            f"op-latency root; fix or unset it{omit_advice}"
+                        )
             logger.error(
                 "Failed to initialize AIS engine perf model for %s: the AISimulate "
                 "op-latency data could not be loaded. The perf model stays "
