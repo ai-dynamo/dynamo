@@ -375,6 +375,222 @@ mod local_indexer_tests {
         }
     }
 
+    /// The session table on synthetic instants: `ms(n)` is `n` milliseconds after a fixed start.
+    fn session_table(
+        capacity: usize,
+    ) -> (
+        crate::local::WorkerSessionTable,
+        impl Fn(u64) -> std::time::Instant,
+    ) {
+        let start = std::time::Instant::now();
+        (
+            crate::local::WorkerSessionTable::with_capacity(capacity.try_into().unwrap()),
+            move |millis| start + Duration::from_millis(millis),
+        )
+    }
+
+    fn snapshot_rows(
+        table: &crate::local::WorkerSessionTable,
+        max_idle: Option<Duration>,
+        at: std::time::Instant,
+    ) -> (Vec<crate::local::WorkerSessionRow>, usize) {
+        let mut rows = Vec::new();
+        let read = table.snapshot(max_idle, at, &mut rows);
+        (rows, read)
+    }
+
+    fn snapshot_ids(
+        table: &crate::local::WorkerSessionTable,
+        max_idle: Option<Duration>,
+        at: std::time::Instant,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = snapshot_rows(table, max_idle, at)
+            .0
+            .into_iter()
+            .map(|row| row.session_id.to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn worker_session_idle_time_starts_when_its_last_request_ends() {
+        let (mut table, ms) = session_table(8);
+        let idle = |table: &crate::local::WorkerSessionTable, at| {
+            let (rows, _) = snapshot_rows(table, None, at);
+            assert_eq!(rows.len(), 1);
+            rows[0].idle
+        };
+
+        let generation = table.begin("s", Some(0), 10, 1, ms(0)).generation;
+        table.begin("s", Some(0), 10, 1, ms(0));
+        assert_eq!(idle(&table, ms(30)), Duration::ZERO);
+        table.end("s", generation, ms(30));
+        assert_eq!(idle(&table, ms(35)), Duration::ZERO);
+        table.end("s", generation, ms(40));
+        assert_eq!(idle(&table, ms(70)), Duration::from_millis(30));
+
+        // Older stamp keeps the newer binding and still counts as activity.
+        table.begin("s", Some(3), 5, 1, ms(80));
+        let row = snapshot_rows(&table, None, ms(85)).0.remove(0);
+        assert_eq!(
+            (row.sequence, row.dp_rank, row.idle),
+            (10, Some(0), Duration::ZERO)
+        );
+        table.end("s", generation, ms(90));
+        assert_eq!(idle(&table, ms(95)), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn worker_session_table_evicts_lru_and_ignores_stale_generation_end() {
+        let (mut table, ms) = session_table(2);
+        let first_s = table.begin("s", Some(0), 1, 1, ms(0));
+        assert!(first_s.evicted.is_none());
+        let a = table.begin("a", Some(0), 1, 1, ms(1));
+        table.end("a", a.generation, ms(1));
+        // Evicts the LRU entry (`s`, even while in flight) and returns its id for post-lock drop.
+        let b = table.begin("b", Some(0), 1, 1, ms(2));
+        assert_eq!(b.evicted.as_deref(), Some("s"));
+        table.end("b", b.generation, ms(2));
+        assert_eq!(snapshot_ids(&table, None, ms(3)), ["a", "b"]);
+
+        // Re-inserting `s` bumps `a` (LRU) and assigns a new generation so ending the old
+        // request does not decrement the new entry's in-flight count.
+        let second_s = table.begin("s", Some(0), 2, 1, ms(4));
+        assert_eq!(second_s.evicted.as_deref(), Some("a"));
+        assert_ne!(first_s.generation, second_s.generation);
+        table.end("s", first_s.generation, ms(10));
+        let idle_of_s = |table: &crate::local::WorkerSessionTable, at| {
+            snapshot_rows(table, None, at)
+                .0
+                .into_iter()
+                .find(|row| &*row.session_id == "s")
+                .map(|row| row.idle)
+        };
+        assert_eq!(idle_of_s(&table, ms(50)), Some(Duration::ZERO));
+        table.end("s", second_s.generation, ms(60));
+        assert_eq!(idle_of_s(&table, ms(100)), Some(Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn worker_session_snapshot_filters_and_stops_early() {
+        let limit = Some(Duration::from_secs(10));
+        let finished = |table: &mut crate::local::WorkerSessionTable, session: &str, at| {
+            let generation = table.begin(session, Some(0), 1, 1, at).generation;
+            table.end(session, generation, at);
+        };
+
+        // Exact idle boundary (`>=` excluded, `<` included) and in-flight never expired.
+        let (mut table, ms) = session_table(8);
+        finished(&mut table, "idle", ms(0));
+        table.begin("busy", Some(0), 2, 1, ms(0));
+        assert_eq!(snapshot_ids(&table, None, ms(20)), ["busy", "idle"]);
+        assert_eq!(
+            snapshot_ids(&table, Some(Duration::from_millis(20)), ms(20)),
+            ["busy"]
+        );
+        assert_eq!(
+            snapshot_ids(&table, Some(Duration::from_millis(21)), ms(20)),
+            ["busy", "idle"]
+        );
+
+        // Early-stop scans past expired entries while an older in-flight session remains,
+        // then stops at the first expired entry once all in-flight sessions are seen.
+        let (mut table, ms) = session_table(64);
+        let long = table.begin("long", Some(0), 1, 1, ms(0)).generation;
+        for i in 0..20 {
+            finished(&mut table, &format!("expired-{i}"), ms(i));
+        }
+        finished(&mut table, "live", ms(100_000));
+        table.begin("busy", Some(0), 1, 1, ms(100_001));
+        let (rows, read) = snapshot_rows(&table, limit, ms(105_000));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(read, table.len());
+
+        table.end("long", long, ms(105_000));
+        assert_eq!(
+            snapshot_ids(&table, limit, ms(106_000)),
+            ["busy", "live", "long"]
+        );
+        assert_eq!(snapshot_rows(&table, limit, ms(106_000)).1, 4);
+        assert_eq!(snapshot_rows(&table, None, ms(106_000)).1, table.len());
+
+        // An evicted in-flight session is no longer waited for by snapshot early-stop.
+        let (mut table, ms) = session_table(2);
+        table.begin("evicted", Some(0), 1, 1, ms(0));
+        finished(&mut table, "a", ms(1));
+        finished(&mut table, "b", ms(1));
+        let (rows, read) = snapshot_rows(&table, limit, ms(60_000));
+        assert!(rows.is_empty());
+        assert_eq!(read, 1);
+
+        // Clock slack: an out-of-order timestamp within SNAPSHOT_ORDER_SLACK does not hide a
+        // live session behind an expired one.
+        let (mut table, ms) = session_table(8);
+        let a = table.begin("a", Some(0), 1, 1, ms(0)).generation;
+        let b = table.begin("b", Some(0), 1, 1, ms(0)).generation;
+        table.end("b", b, ms(1_000));
+        table.end("a", a, ms(400));
+        assert_eq!(snapshot_ids(&table, limit, ms(10_500)), ["b"]);
+    }
+
+    #[test]
+    fn session_snapshot_query_does_not_decode_on_a_reader_without_the_kind() {
+        #[derive(serde::Deserialize, Default, Debug)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyKind {
+            #[default]
+            Recovery,
+            StateAgentRecovery,
+            Status,
+        }
+        #[derive(serde::Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct LegacyWorkerKvQueryRequest {
+            worker_id: WorkerId,
+            dp_rank: DpRank,
+            start_event_id: Option<u64>,
+            end_event_id: Option<u64>,
+            #[serde(default)]
+            supports_tree_dump_failed: bool,
+            #[serde(default)]
+            kind: LegacyKind,
+        }
+
+        let request = WorkerKvQueryRequest {
+            worker_id: 7,
+            dp_rank: 0,
+            start_event_id: None,
+            end_event_id: None,
+            supports_tree_dump_failed: true,
+            kind: WorkerKvQueryKind::SessionSnapshot {
+                max_idle_ms: Some(60_000),
+            },
+        };
+        let msgpack = rmp_serde::to_vec_named(&request).unwrap();
+        let json = serde_json::to_vec(&request).unwrap();
+        assert!(rmp_serde::from_slice::<LegacyWorkerKvQueryRequest>(&msgpack).is_err());
+        assert!(serde_json::from_slice::<LegacyWorkerKvQueryRequest>(&json).is_err());
+
+        for decoded in [
+            rmp_serde::from_slice::<WorkerKvQueryRequest>(&msgpack).unwrap(),
+            serde_json::from_slice::<WorkerKvQueryRequest>(&json).unwrap(),
+        ] {
+            assert!(matches!(
+                decoded.kind,
+                WorkerKvQueryKind::SessionSnapshot {
+                    max_idle_ms: Some(60_000)
+                }
+            ));
+        }
+        let unlimited: WorkerKvQueryKind =
+            serde_json::from_str(r#"{"session_snapshot":{}}"#).unwrap();
+        assert!(matches!(
+            unlimited,
+            WorkerKvQueryKind::SessionSnapshot { max_idle_ms: None }
+        ));
+    }
+
     #[test]
     fn legacy_named_messagepack_query_defaults_explicit_dump_failure_capability_off() {
         #[derive(serde::Serialize)]

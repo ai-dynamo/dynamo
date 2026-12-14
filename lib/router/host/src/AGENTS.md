@@ -43,8 +43,8 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
   binding is keyed on. Discovery chooses the target.
 - `plugins.rs`: installs the linked router plugin registry.
-- `session_affinity/`: `AffinityCoordinator`, which pins or prefers a session's worker, and its
-  replica sync between routers.
+- `session_affinity/`: `AffinityCoordinator`, which pins or prefers a session's worker, its
+  replica sync between routers, and its recovery of bindings from the workers at start.
 - `migration.rs`, `migration/`: `Migration`, the pipeline operator that retries a failed
   request on another worker, and `migration/realtime/`, the replay journal of realtime sessions
   (called by the HTTP realtime service in `dynamo-llm`).

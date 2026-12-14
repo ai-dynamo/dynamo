@@ -38,7 +38,6 @@ pub use self::event_source_requirement::KvEventSourceRequirement;
 use self::remote::RemoteIndexer;
 pub use self::remote::{ServedIndexerHandle, ServedIndexerMode, ensure_served_indexer_service};
 pub use self::reply::WorkerKvQueryReply;
-pub use recovery::WorkerQueryClient;
 #[cfg(feature = "ckf-diagnostics")]
 pub use recovery::WorkerQueryHealthSnapshot;
 #[cfg(any(test, feature = "testing"))]
@@ -48,6 +47,9 @@ pub use recovery::{
     TargetFaultDisposition, start_target_subscriber,
 };
 pub(crate) use recovery::{KvEventSubscriptionHandle, start_subscriber};
+pub use recovery::{
+    WorkerQueryClient, recover_worker_session_affinity, worker_kv_query_endpoint_name,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedApproximatePrimaryPolicy {

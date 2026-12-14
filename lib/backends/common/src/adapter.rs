@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_kv_indexer::host::LocalKvIndexer;
+use dynamo_router_protocol::worker::DpRank;
 use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
@@ -34,6 +36,9 @@ use crate::disagg::DisaggregationMode;
 use crate::engine::{FinishReason, FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
+
+/// The local KV indexer of each rank that has one, in rank order.
+pub(crate) type RankIndexers = Vec<(DpRank, Arc<LocalKvIndexer>)>;
 
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -146,6 +151,7 @@ pub(crate) struct EngineAdapter {
     engine: Arc<dyn LLMEngine>,
     mode: DisaggregationMode,
     first_token_source: Option<FirstTokenSource>,
+    local_indexers: RankIndexers,
     engine_cleanup: CancellationToken,
 }
 
@@ -155,6 +161,7 @@ impl EngineAdapter {
             engine,
             mode,
             first_token_source: None,
+            local_indexers: RankIndexers::new(),
             engine_cleanup: CancellationToken::new(),
         }
     }
@@ -162,6 +169,23 @@ impl EngineAdapter {
     pub(crate) fn with_first_token_source(mut self, source: FirstTokenSource) -> Self {
         self.first_token_source = Some(source);
         self
+    }
+
+    pub(crate) fn with_local_indexers(mut self, indexers: RankIndexers) -> Self {
+        self.local_indexers = indexers;
+        self
+    }
+
+    /// The local indexer that records a session served by `dp_rank`. A request without a
+    /// rank belongs to rank 0, and a rank without an indexer falls back to the lowest rank
+    /// that has one.
+    fn session_indexer(&self, dp_rank: Option<DpRank>) -> Option<&LocalKvIndexer> {
+        let rank = dp_rank.unwrap_or(0);
+        self.local_indexers
+            .iter()
+            .find(|(indexer_rank, _)| *indexer_rank == rank)
+            .or_else(|| self.local_indexers.first())
+            .map(|(_, indexer)| indexer.as_ref())
     }
 
     /// `token` is cancelled when the worker starts `engine.cleanup()`. A
@@ -254,7 +278,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         &self,
         input: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-        let (request, handle) = input.into_parts();
+        let (mut request, handle) = input.into_parts();
         let ctx: Arc<dyn AsyncEngineContext> = handle.context();
         let is_release = request
             .extra_args
@@ -360,6 +384,12 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         };
 
         let dp_rank = request.routing.as_ref().and_then(|routing| routing.dp_rank);
+        // Taken out of the request: no engine reads it, and it is recorded below, once the
+        // engine has accepted the request.
+        let session_stamp = request
+            .routing
+            .as_mut()
+            .and_then(|routing| routing.session_affinity.take());
         let first_token = FirstTokenNotifier::for_request(
             ft_tx.clone(),
             self.first_token_source.as_ref(),
@@ -389,6 +419,16 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 );
                 Error::from(e)
             })?;
+        // The router binds the session when this response stream opens, so a request the
+        // engine refused is not recorded. The hold lives as long as the stream.
+        let session_request = session_stamp.and_then(|stamp| {
+            Some(self.session_indexer(dp_rank)?.begin_session_request(
+                &stamp.session_id,
+                dp_rank,
+                stamp.sequence,
+                stamp.writer_id,
+            ))
+        });
         let request_start = Instant::now();
 
         let (drop_tx, mut drop_rx) = oneshot::channel();
@@ -479,6 +519,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let engine_cleanup = self.engine_cleanup.clone();
         let mapped = async_stream::stream! {
             let finalizer = StreamSpanFinalizer::new(finalizer_span);
+            let _session_request = session_request;
             let mut inner = guard;
             let mut chunk_count: usize = 0;
             let mut output_token_count: usize = 0;
@@ -981,6 +1022,99 @@ mod tests {
         let input = Context::new(make_request(vec![1]));
         let err = adapter.generate(input).await.unwrap_err();
         assert!(err.to_string().contains("init failed"));
+    }
+
+    #[tokio::test]
+    async fn adapter_records_a_stamped_session_for_the_life_of_its_stream() {
+        let local_indexer = || {
+            Arc::new(LocalKvIndexer::new(
+                CancellationToken::new(),
+                16,
+                Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
+                4,
+            ))
+        };
+        let stamped_request = |session_id: &str, dp_rank: Option<DpRank>| {
+            let mut request = make_request(vec![1]);
+            let routing = request.routing_mut();
+            routing.dp_rank = dp_rank;
+            routing.session_affinity = Some(
+                dynamo_frontend_protocols::worker::preprocessor::SessionAffinityStamp {
+                    session_id: session_id.to_string(),
+                    sequence: 7,
+                    writer_id: 1,
+                },
+            );
+            Context::new(request)
+        };
+        let sessions_in_flight = |indexer: &LocalKvIndexer| {
+            let mut ids: Vec<String> = indexer
+                .session_affinity_snapshot(Some(Duration::from_millis(1)))
+                .into_iter()
+                .map(|entry| entry.session_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let (engine, _) = MockEngine::new(vec![chunk::token(11), LLMEngineOutput::length()]);
+        let (rank0, rank1) = (local_indexer(), local_indexer());
+        let adapter = EngineAdapter::new(engine, DisaggregationMode::Aggregated)
+            .with_local_indexers(vec![(0, rank0.clone()), (1, rank1.clone())]);
+
+        let ranked = adapter
+            .generate(stamped_request("ranked", Some(1)))
+            .await
+            .unwrap();
+        let unranked = adapter
+            .generate(stamped_request("unranked", None))
+            .await
+            .unwrap();
+        let unknown_rank = adapter
+            .generate(stamped_request("unknown-rank", Some(9)))
+            .await
+            .unwrap();
+        assert_eq!(sessions_in_flight(&rank1), ["ranked"]);
+        assert_eq!(sessions_in_flight(&rank0), ["unknown-rank", "unranked"]);
+        let recorded = rank1.session_affinity_snapshot(None).remove(0);
+        assert_eq!(
+            (recorded.sequence, recorded.writer_id, recorded.dp_rank),
+            (7, 1, Some(1))
+        );
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(sessions_in_flight(&rank1), ["ranked"]);
+        assert_eq!(ranked.collect::<Vec<_>>().await.len(), 2);
+        drop((unranked, unknown_rank));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(sessions_in_flight(&rank1).is_empty());
+        assert!(sessions_in_flight(&rank0).is_empty());
+        assert_eq!(rank0.session_affinity_snapshot(None).len(), 2);
+
+        // A request the engine refuses must not leave a record.
+        let failing_engine = Arc::new(MockEngine {
+            chunks: vec![],
+            per_chunk_delay_ms: 0,
+            abort_calls: Arc::new(AtomicUsize::new(0)),
+            abort_calls_at_stream_drop: Arc::new(AtomicUsize::new(usize::MAX)),
+            pending_abort: None,
+            setup_err: Some(|| {
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Unknown))
+                    .message("init failed")
+                    .build()
+            }),
+        });
+        let refused_indexer = local_indexer();
+        let failing_adapter = EngineAdapter::new(failing_engine, DisaggregationMode::Aggregated)
+            .with_local_indexers(vec![(0, refused_indexer.clone())]);
+        assert!(
+            failing_adapter
+                .generate(stamped_request("refused", Some(0)))
+                .await
+                .is_err()
+        );
+        assert!(refused_indexer.session_affinity_snapshot(None).is_empty());
     }
 
     /// Engine that yields one regular chunk, then a terminal cancel chunk when

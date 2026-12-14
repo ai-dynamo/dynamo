@@ -22,6 +22,8 @@ The KV router keeps two kinds of state, and they behave differently:
 
 The design behind both is in [Router Design](router-design.md).
 
+With session affinity enabled, each router also keeps the session bindings. See [Session Affinity State](#session-affinity-state).
+
 ### Prefix Cache State
 
 Each router's KV indexer builds the prefix view. In event-driven mode, workers publish KV `Stored` and `Removed` events on the event plane, and every replica receives them, so replicas need no router-to-router sync for prefixes.
@@ -68,7 +70,32 @@ Replica sync is best effort:
 - To keep long streams alive on other replicas, the owning router re-sends a request's prefill-complete event every `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS / 2` seconds (150 by default) after prefill. A replica that missed the request's add event, or already reclaimed it, has no copy until the request ends.
 - **Set the same `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` on every replica.** A replica whose interval is less than half of another's can reclaim that router's long streams between two refreshes.
 
+### Session Affinity State
+
+Session affinity state is the table of session-to-worker bindings that a router keeps when `--router-session-affinity-ttl-secs` is set. It is separate from the two KV state families above, and has its own synchronization between replicas and its own recovery.
+
+#### Session Affinity Replica Synchronization
+
 Session-affinity bindings sync separately and start when `--router-session-affinity-ttl-secs` is set. Each replica owns its idle TTL, rejects targets outside its own workers, and keeps the first live binding it sees. The origin publishes a binding after dispatch and again when the request ends. Long requests and lost updates can put timers out of step for a while, so use ingress stickiness or an external store when affinity must be strict. Details are in [Session Affinity Synchronization](router-design.md#session-affinity-synchronization).
+
+#### Session Affinity Recovery on Router Start
+
+A router that starts after its peers does not receive the bindings they already hold, so it recovers them from the workers. Each router stamps an affinity-routed request with the session ID and the version of the binding. The worker records the stamp in the local indexer of the rank that serves the request, and counts the session's idle time from the end of its last response stream. When a router starts, and before it serves requests, it asks every worker for the sessions that have been idle for less than its TTL, and binds each session to the worker that reports the newest version, with the TTL that remains. The prefill hop of a disaggregated deployment recovers its own sessions the same way but in the background, each time its prefill worker set is activated, so that activation does not wait for the workers.
+
+Recovery is best effort and bounded:
+
+- A worker has two seconds to answer, and the router waits at most three seconds for all of them.
+- Each worker rank remembers at most 65,536 sessions and drops the least recently used one beyond that.
+- A session bound to a worker that does not answer is not recovered. Its next request binds it again as a new session.
+
+Recovery needs a worker that records the stamp and serves a local indexer:
+
+| Worker | Recovers sessions |
+|--------|-------------------|
+| `dynamo.mocker` | Yes, when the worker runs a local indexer: it is not a decode worker, and prefix caching is on (the default; `--no-enable-prefix-caching` turns it off). A mocker configured with `--extra-engine-args` must also set `"dynamo": {"enable_local_indexer": true}` in that configuration, where it is off by default; without `--extra-engine-args` the local indexer is on |
+| Rust engine sidecars and engines hosted by `dynamo.common.backend.Worker` | Yes, when the worker runs a local indexer: `enable_kv_routing` and `enable_local_indexer` are on (both are by default), the engine declares KV event sources and reports a KV cache block size, and the worker is not an encode worker |
+| `dynamo.vllm`, `dynamo.sglang`, and `dynamo.trtllm` Python workers | No. They do not record the stamp |
+| Workers from a release without the session snapshot query | No. They cannot decode the query, log a failed request, and never answer, so a starting router waits the two seconds for them |
 
 ## Dynamo-Native Remote Indexer
 

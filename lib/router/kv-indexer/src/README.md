@@ -18,7 +18,7 @@ The concurrent indexers achieve a combined throughput of over **10 million event
 | `concurrent_radix_tree_compressed/` | `ConcurrentRadixTreeCompressed` — thread-safe compressed trie; see its `README.md` |
 | `positional.rs` | `PositionalIndexer` — flat `DashMap<(pos, hash), SeqEntry>` with jump optimization |
 | `thread_pool.rs` | `ThreadPoolIndexer<T: SyncIndexer>` — N OS threads for sticky-routed writes, inline reads; wraps `ConcurrentRadixTreeCompressed` or `PositionalIndexer` |
-| `local.rs` | `LocalKvIndexer` — thin wrapper around `KvIndexer` with a circular event buffer for worker-side decentralized routing |
+| `local.rs` | `LocalKvIndexer` — thin wrapper around `KvIndexer` with a circular event buffer for worker-side decentralized routing, and the worker's table of session-affinity bindings stamped on its requests, for router recovery |
 | `pruning.rs` | `PruneManager` — TTL-based approximate expiration via 100ms buckets and per-worker pruning queues |
 | `kv_cache_groups.rs` | `KvCacheGroupResidency` — which worker holds which recurrent-state checkpoint, per storage tier; see [Hybrid workers](#hybrid-workers-recurrent-checkpoints) |
 | `match_observer.rs` | `MatchObserver` — query-local callbacks a tree runs during a match walk |

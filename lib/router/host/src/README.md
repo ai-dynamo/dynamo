@@ -65,10 +65,21 @@ What a KV request does in `RoutingHost::generate` (call order):
 5. track: RequestGuard takes ownership of the booking and records the routing decision
 6. PushRouter: dispatch to the worker, stamped with `elapsed_since_arrival_ms` (time since the
    frontend received the request, plus the time a gateway in front of it reports in
-   `x-dynamo-elapsed-since-arrival-ms`) so a backend can order admission by the original arrival
+   `x-dynamo-elapsed-since-arrival-ms`) so a backend can order admission by the original arrival,
+   and with `routing.session_affinity` (the session id and the version step 7 will bind) so the
+   worker can report the binding to a router that starts later
 7. affinity: bind the session to the worker once the stream starts
    (if dispatch fails under hard affinity and the worker is gone, invalidate the binding)
 ```
+
+The stamp in step 6 is written by `stamp_session_affinity`, once the dispatch has settled on its
+final worker. It is omitted when the dispatch leaves the session bound to another worker, and a
+stamp the request arrived with is cleared. The non-KV modes stamp the same way.
+`ReplicaSyncRuntime::start` reads the stamps back: it asks every worker for the sessions it
+recorded and applies them to the table (`session_affinity/replica_sync.rs`). The decode and
+aggregated table waits for that before the host serves (`WorkerRecovery::BeforeServing`). The
+prefill hop's table does it in the background (`WorkerRecovery::WhileServing`), because the hop
+fails closed until its binding is built.
 
 On the KV plane, a query-only request (`query_instance_id`) skips step 2, only looks up the session's target in
 step 3 without acquiring it, selects with `Query` admission in step 4 so nothing is booked, and

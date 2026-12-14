@@ -221,6 +221,12 @@ impl RoutingHost {
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
         guard.begin_dispatch(&phase_label, request.content());
+        // Each dispatch path below calls `prepare` once it has settled on a worker, which a
+        // transport fallback can change, so the stamp is for the worker that records it.
+        let prepare = |request: &mut PreprocessedRequest, target: AffinityTarget| {
+            stamp_session_affinity(request, operation.as_mut(), target);
+            prepare(request, target)
+        };
         let dispatch_result = if is_direct && !has_affinity_session {
             let target = target_constraint.expect("Direct routing requires an explicit target");
             await_with_cleanup_policy(

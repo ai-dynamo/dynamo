@@ -36,11 +36,11 @@ use crate::{
     request_lease::RequestAttemptRelease,
     session_affinity::{
         AffinityCoordinator, AffinityTarget, Hold, SessionAffinityMode, affinity_id,
-        explicit_target, from_table, invalid_argument, subagent_group_affinity_id,
+        explicit_target, from_table, invalid_argument, subagent_group_affinity_id, to_table,
     },
     to_worker_selection_session_context,
 };
-use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::preprocessor::{PreprocessedRequest, SessionAffinityStamp};
 use dynamo_frontend_protocols::{
     nvext::SessionAffinityId,
     request_state::{
@@ -140,6 +140,32 @@ fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Er
 
 fn route_target(worker: WorkerWithDpRank) -> AffinityTarget {
     AffinityTarget::new(worker.worker_id, Some(worker.dp_rank))
+}
+
+/// Stamp `request` with the session binding its dispatch to `target` will commit, so the
+/// worker can report that binding to a router that boots later. The field is always
+/// assigned: a request that arrives already stamped by a router upstream of this one must
+/// not carry that router's version to this router's worker.
+fn stamp_session_affinity(
+    request: &mut PreprocessedRequest,
+    hold: Option<&mut Hold>,
+    target: AffinityTarget,
+) {
+    let stamp = hold
+        .and_then(|hold| hold.stamp_version(to_table(target)))
+        .map(|(session_id, version)| SessionAffinityStamp {
+            session_id: session_id.to_string(),
+            sequence: version.sequence,
+            writer_id: version.writer_id,
+        });
+    match stamp {
+        Some(stamp) => request.routing_mut().session_affinity = Some(stamp),
+        None => {
+            if let Some(routing) = request.routing.as_mut() {
+                routing.session_affinity = None;
+            }
+        }
+    }
 }
 
 fn monitor_response_stream(

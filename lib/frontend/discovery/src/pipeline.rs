@@ -26,7 +26,7 @@ use dynamo_preprocessor::backend::Backend;
 use dynamo_router_host::{
     EncoderRouter, KvRouter, PrefillRouter, RoutingHost,
     migration::Migration,
-    session_affinity::{SessionAffinityMode, create_affinity_coordinator},
+    session_affinity::{SessionAffinityMode, WorkerRecovery, create_affinity_coordinator},
 };
 use dynamo_runtime::{
     component::Client,
@@ -221,10 +221,20 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
     let affinity = match (ttl, chooser.as_ref()) {
         (Some(ttl), Some(chooser)) => {
             let affinity = chooser.affinity_coordinator(ttl, session_affinity_mode)?;
-            affinity.enable_replica_sync(router_client.clone()).await?;
+            affinity
+                .enable_replica_sync(router_client.clone(), WorkerRecovery::BeforeServing)
+                .await?;
             Some(affinity)
         }
-        _ => create_affinity_coordinator(ttl, session_affinity_mode, router_client.clone()).await?,
+        _ => {
+            create_affinity_coordinator(
+                ttl,
+                session_affinity_mode,
+                router_client.clone(),
+                WorkerRecovery::BeforeServing,
+            )
+            .await?
+        }
     };
 
     let embedding_cache_indexer = if enable_multimodal_cache_indexer

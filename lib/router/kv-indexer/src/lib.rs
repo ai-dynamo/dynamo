@@ -168,7 +168,7 @@ pub use kv_hints::{
     KvTransferSourceInterval, label_key, topology_keys,
 };
 pub use kv_indexer::{KvEventSender, KvIndexer};
-pub use local::LocalKvIndexer;
+pub use local::{LocalKvIndexer, WorkerSessionRequest};
 pub use lookup::HashInput;
 pub(crate) use lower_tier::InlineLowerTierIndexer;
 pub use lower_tier::{

@@ -10,7 +10,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use super::{SessionAffinityMode, replica_sync::ReplicaSyncRuntime};
+use super::{
+    SessionAffinityMode,
+    replica_sync::{ReplicaSyncRuntime, WorkerRecovery},
+};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
@@ -102,14 +105,17 @@ impl AffinityCoordinator {
         }
     }
 
+    /// Start replicating this table's bindings with its peers, and take over the bindings
+    /// the workers recorded, as `recovery` says.
     pub async fn enable_replica_sync(
         &self,
         client: dynamo_runtime::component::Client,
+        recovery: WorkerRecovery,
     ) -> Result<(), Error> {
         self.inner
             .replica
             .get_or_try_init(|| async {
-                ReplicaSyncRuntime::start(client, &self.inner.table).await
+                ReplicaSyncRuntime::start(client, &self.inner.table, recovery).await
             })
             .await?;
         Ok(())

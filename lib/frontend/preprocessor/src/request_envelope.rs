@@ -158,6 +158,7 @@ pub(super) fn routing_hints<R: NvExtProvider>(
             .routing_constraints
             .clone()
             .map(routing_constraints_to_kv),
+        session_affinity: None,
     })
 }
 
@@ -438,7 +439,7 @@ impl RequestScope {
                     priority,
                     allowed_worker_ids,
                     routing_constraints,
-                } keep { runtime_lora }
+                } keep { runtime_lora, session_affinity }
             );
         }
 

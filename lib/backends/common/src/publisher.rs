@@ -20,6 +20,7 @@ use std::sync::Arc;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::protocols::EndpointId;
 
+use crate::adapter::RankIndexers;
 use crate::engine::KvEventSource;
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
@@ -30,7 +31,6 @@ use crate::snapshot_publisher::SnapshotPublisher;
 /// Live publisher handles owned by `Worker` for the lifetime of serving.
 /// They keep the underlying publishers alive; there is no task to join during cleanup.
 pub(crate) struct PublisherHandles {
-    #[allow(dead_code)]
     kv_publishers: Vec<Arc<KvEventPublisher>>,
     /// Stashed so the engine's `Arc<SnapshotPublisher>` reference stays
     /// valid for the worker's lifetime. Engines drop their copy when
@@ -44,6 +44,17 @@ pub(crate) struct PublisherHandles {
 impl PublisherHandles {
     pub(crate) fn first_token_source(&self) -> Option<FirstTokenSource> {
         self.first_token_source.clone()
+    }
+
+    /// The local indexer of each KV publisher that has one, in rank order.
+    pub(crate) fn local_indexers(&self) -> RankIndexers {
+        let mut indexers: RankIndexers = self
+            .kv_publishers
+            .iter()
+            .filter_map(|publisher| Some((publisher.dp_rank(), publisher.local_indexer()?)))
+            .collect();
+        indexers.sort_unstable_by_key(|(dp_rank, _)| *dp_rank);
+        indexers
     }
 
     pub(crate) fn lifecycle_only(first_token_source: Option<FirstTokenSource>) -> Self {

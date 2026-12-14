@@ -407,6 +407,7 @@ struct CompletedBuiltinDispatch {
     worker_ids: Mutex<Vec<u64>>,
     dp_ranks: Mutex<Vec<Option<u32>>>,
     elapsed_since_arrival_ms: Mutex<Vec<Option<f64>>>,
+    session_affinity: Mutex<Vec<Option<SessionAffinityStamp>>>,
     fails: AtomicBool,
     unfinished: AtomicBool,
 }
@@ -425,6 +426,12 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
             .lock()
             .unwrap()
             .push(content.routing.as_ref().and_then(|routing| routing.dp_rank));
+        self.session_affinity.lock().unwrap().push(
+            content
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.session_affinity.clone()),
+        );
         self.elapsed_since_arrival_ms
             .lock()
             .unwrap()
@@ -946,6 +953,12 @@ async fn builtin_affinity_uses_common_host_for_every_policy() {
             dispatch.worker_ids.lock().unwrap().as_slice(),
             &[worker_id; 2]
         );
+        // The request that binds the session and the one that reuses the binding carry the
+        // same stamp: the version reserved for the first is the one its commit bound.
+        let stamps = dispatch.session_affinity.lock().unwrap().clone();
+        let bound = stamps[0].as_ref().expect("first dispatch is stamped");
+        assert_eq!(bound.session_id, session_id);
+        assert_eq!(stamps[1].as_ref(), Some(bound), "{mode:?}");
     }
 
     runtime.shutdown();
@@ -1068,6 +1081,43 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
         while stream.next().await.is_some() {}
         assert_eq!(dispatch.worker_ids.lock().unwrap().last(), Some(&101));
         assert_eq!(dispatch.dp_ranks.lock().unwrap().last(), Some(&Some(1)));
+        // The session stayed bound to worker 101 throughout, so only the dispatches to 101
+        // are stamped: worker 202 served two fallbacks and must not report the session.
+        let stamps = dispatch.session_affinity.lock().unwrap().clone();
+        let bound = stamps[0].clone();
+        assert!(bound.is_some());
+        assert_eq!(
+            stamps,
+            [bound.clone(), bound.clone(), None, None, bound],
+            "stamps for {mode:?}, transport_fallback={transport_fallback}"
+        );
+        // A worker-only Soft binding follows overload to another worker and stamps the
+        // rebound version it commits.
+        if index == 0 {
+            let start = dispatch.session_affinity.lock().unwrap().len();
+            let dispatch_rebound = || async {
+                let mut stream = host
+                    .generate(affinity_request("rebound", None))
+                    .await
+                    .unwrap();
+                while stream.next().await.is_some() {}
+                *dispatch.worker_ids.lock().unwrap().last().unwrap()
+            };
+            let original = dispatch_rebound().await;
+            client.set_overloaded_instances(&[original]);
+            let rebound = dispatch_rebound().await;
+            assert_ne!(rebound, original);
+            assert_eq!(dispatch_rebound().await, rebound);
+            let rebound_stamps = dispatch.session_affinity.lock().unwrap()[start..].to_vec();
+            let [Some(first), Some(rebinding), Some(after)] = rebound_stamps.as_slice() else {
+                panic!("every dispatch is stamped: {rebound_stamps:?}");
+            };
+            assert!(
+                (rebinding.sequence, rebinding.writer_id) > (first.sequence, first.writer_id),
+                "{rebound_stamps:?}"
+            );
+            assert_eq!(after, rebinding);
+        }
         drop(host);
     }
     runtime.shutdown();
@@ -2542,6 +2592,7 @@ struct PendingThenCompletedDispatch {
     worker_ids: Mutex<Vec<u64>>,
     elapsed_since_arrival_ms: Mutex<Vec<Option<f64>>>,
     priorities: Mutex<Vec<Option<i32>>>,
+    session_affinity: Mutex<Vec<Option<SessionAffinityStamp>>>,
 }
 
 #[async_trait]
@@ -2568,6 +2619,12 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
                 .routing
                 .as_ref()
                 .and_then(|routing| routing.priority),
+        );
+        self.session_affinity.lock().unwrap().push(
+            content
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.session_affinity.clone()),
         );
         let output = Annotated::from_data(LLMEngineOutput {
             finish_reason: Some(FinishReason::Stop),
@@ -2684,6 +2741,43 @@ async fn kv_dispatch_adds_local_time_to_an_upstream_stamp() {
             "{stamps:?}, tracker age {age_ms} ms"
         );
     }
+    drop(router);
+    runtime.shutdown();
+}
+
+/// The worker records the stamp for a router that boots later, so the stamp must be the
+/// binding this router commits, and only this router's: a stamp the request arrived with,
+/// from a router upstream, is another table's version.
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_dispatch_stamps_the_session_binding_it_commits() {
+    let (router, dispatch, _, runtime) = router_with_recorded_dispatch_and_affinity(
+        "kv-session-affinity-stamp",
+        Some(Duration::from_secs(60)),
+    )
+    .await;
+    for _ in 0..2 {
+        let mut stream = router
+            .generate(affinity_request("stamped", None))
+            .await
+            .unwrap();
+        while stream.next().await.is_some() {}
+    }
+    let mut upstream = request();
+    upstream.routing_mut().session_affinity = Some(SessionAffinityStamp {
+        session_id: "upstream".to_string(),
+        sequence: 7,
+        writer_id: 9,
+    });
+    let mut stream = router.generate(Context::new(upstream)).await.unwrap();
+    while stream.next().await.is_some() {}
+
+    let stamps = dispatch.session_affinity.lock().unwrap().clone();
+    assert_eq!(stamps.len(), 3, "{stamps:?}");
+    let bound = stamps[0].as_ref().expect("first dispatch is stamped");
+    assert_eq!(bound.session_id, "stamped");
+    assert_eq!(stamps[1].as_ref(), Some(bound));
+    assert_eq!(stamps[2], None);
     drop(router);
     runtime.shutdown();
 }

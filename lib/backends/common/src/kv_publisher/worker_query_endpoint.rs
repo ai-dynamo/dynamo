@@ -99,7 +99,7 @@ pub async fn start_worker_kv_query_endpoint_with_status(
     let ingress = Ingress::for_engine(engine)?;
 
     let route_worker_id = component.drt().connection_id();
-    let endpoint_name = format!("worker_kv_query_source_{publisher_id:x}");
+    let endpoint_name = dynamo_state_sync::indexer::worker_kv_query_endpoint_name(publisher_id);
     tracing::info!(
         "WorkerKvQuery endpoint starting for worker {worker_id} dp_rank {dp_rank} \
          routed by instance {route_worker_id} on endpoint '{endpoint_name}'"
@@ -138,6 +138,18 @@ impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, an
             self.worker_id,
             request
         );
+
+        if let WorkerKvQueryKind::SessionSnapshot { max_idle_ms } = request.kind {
+            return Ok(single_response(
+                WorkerKvQueryResponse::SessionSnapshot {
+                    worker_id: self.worker_id,
+                    sessions: self.local_indexer.session_affinity_snapshot(
+                        max_idle_ms.map(std::time::Duration::from_millis),
+                    ),
+                },
+                ctx.context(),
+            ));
+        }
 
         if let WorkerKvQueryKind::Status {
             expected,
@@ -216,7 +228,9 @@ impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, an
                 }
                 Some((expected.clone(), *expected_attachment_generation))
             }
-            WorkerKvQueryKind::Recovery | WorkerKvQueryKind::Status { .. } => None,
+            WorkerKvQueryKind::Recovery
+            | WorkerKvQueryKind::Status { .. }
+            | WorkerKvQueryKind::SessionSnapshot { .. } => None,
         };
 
         let recovery_attachment = if let Some((expected, expected_generation)) =
@@ -686,5 +700,67 @@ mod tests {
             false,
         );
         assert!(matches!(incremental, WorkerKvQueryResponse::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn session_snapshot_query_returns_recorded_worker_sessions() {
+        let local_indexer = Arc::new(LocalKvIndexer::new(
+            tokio_util::sync::CancellationToken::new(),
+            16,
+            Arc::new(dynamo_kv_indexer::host::KvIndexerMetrics::new_unregistered()),
+            64,
+        ));
+        drop(local_indexer.begin_session_request("sess-a", Some(0), 10, 1));
+        drop(local_indexer.begin_session_request("sess-a", Some(0), 5, 1));
+        drop(local_indexer.begin_session_request("sess-b", Some(1), 20, 2));
+
+        let engine = WorkerKvQueryEngine {
+            worker_id: 42,
+            dp_rank: 0,
+            local_indexer,
+            status: None,
+            processing_semaphore: Arc::new(Semaphore::new(1)),
+        };
+        let query = |max_idle_ms| {
+            SingleIn::new(WorkerKvQueryRequest {
+                worker_id: 42,
+                dp_rank: 0,
+                start_event_id: None,
+                end_event_id: None,
+                supports_tree_dump_failed: true,
+                kind: WorkerKvQueryKind::SessionSnapshot { max_idle_ms },
+            })
+        };
+
+        let mut out = engine.generate(query(None)).await.unwrap();
+        let WorkerKvQueryResponse::SessionSnapshot {
+            worker_id,
+            mut sessions,
+        } = out.next().await.unwrap().0
+        else {
+            panic!("expected SessionSnapshot");
+        };
+        assert_eq!(worker_id, 42);
+        sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            (sessions[0].session_id.as_str(), sessions[0].sequence),
+            ("sess-a", 10)
+        );
+        assert_eq!(
+            (
+                sessions[1].session_id.as_str(),
+                sessions[1].dp_rank,
+                sessions[1].sequence
+            ),
+            ("sess-b", Some(1), 20)
+        );
+
+        let mut out = engine.generate(query(Some(0))).await.unwrap();
+        let WorkerKvQueryResponse::SessionSnapshot { sessions, .. } = out.next().await.unwrap().0
+        else {
+            panic!("expected SessionSnapshot");
+        };
+        assert!(sessions.is_empty(), "{sessions:?}");
     }
 }

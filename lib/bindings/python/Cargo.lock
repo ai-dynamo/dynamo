@@ -2509,6 +2509,7 @@ dependencies = [
  "dynamo-tokens",
  "fastrand",
  "flume",
+ "lru",
  "parking_lot",
  "prometheus",
  "rustc-hash 2.1.2",

@@ -213,7 +213,7 @@ Values you will see in the `dynamo_endpoint` label on backend workers.
 |-------|---------|
 | `generate` | Main inference RPC; one increment per request received. On a prefill worker this counts prefill-stage `generate` calls; on a decode worker this counts decode-stage `generate` calls. |
 | `clear_kv_blocks` | Admin RPC that flushes the worker's KV cache. Served by vLLM and SGLang prefill, decode, and aggregated workers. |
-| `worker_kv_query_source_{id}` | The router's queries to the worker's local KV indexer, used to recover the worker's KV index. One endpoint per KV event publisher; `{id}` is the publisher's event-plane ID in hex. Appears on workers that publish KV events. |
+| `worker_kv_query_source_{id}` | The router's queries to the worker's local KV indexer: the queries that recover the worker's KV index, and, with session affinity enabled, one session snapshot query for each session-affinity table a router starts, which recovers the session bindings the worker recorded. A router starts one table for each routing pipeline it builds on the worker's component, and one for the prefill hop each time a prefill worker set on that component is activated. A worker from a release without the session snapshot query counts each one as a `deserialization` error. One endpoint per KV event publisher; `{id}` is the publisher's event-plane ID in hex. Appears on workers that publish KV events. |
 
 ### Component error types
 

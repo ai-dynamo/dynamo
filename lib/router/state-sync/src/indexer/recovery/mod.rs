@@ -31,6 +31,7 @@ pub use worker_query::WorkerQueryHealthSnapshot;
 pub(crate) use worker_query_transport::RuntimeWorkerQueryTransport;
 #[cfg(any(test, feature = "testing"))]
 pub use worker_query_transport::WorkerQueryTransport;
+pub use worker_query_transport::{recover_worker_session_affinity, worker_kv_query_endpoint_name};
 
 /// Waits for `delay`, a membership change, or cancellation, whichever comes first.
 /// Returns `false` on cancellation or a closed membership channel.
