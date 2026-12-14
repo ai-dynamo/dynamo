@@ -761,11 +761,18 @@ class MultimodalRequestProcessor:
                     scheme = urlparse(normalized_url).scheme
                     if scheme in ("http", "https", "data"):
                         if scheme == "data":
-                            content = await off_loop_if_large(
-                                decode_data_uri,
-                                normalized_url,
-                                max_bytes=self.max_file_size_bytes,
-                            )
+                            try:
+                                content = await off_loop_if_large(
+                                    decode_data_uri,
+                                    normalized_url,
+                                    max_bytes=self.max_file_size_bytes,
+                                )
+                            except (RuntimeError, OSError, MemoryError) as exc:
+                                raise HttpStatusError(
+                                    500,
+                                    f"Failed to decode video ({source}): {exc}",
+                                    source,
+                                ) from exc
                         else:
                             content = await fetch_bytes(
                                 normalized_url,

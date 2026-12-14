@@ -1120,6 +1120,42 @@ async def test_video_data_uri_decode_thread_and_limits(size, monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("can't start new thread"),
+        RuntimeError("cannot schedule new futures after shutdown"),
+        OSError("Resource temporarily unavailable"),
+        MemoryError("Out of memory"),
+    ],
+    ids=["thread-start", "executor-shutdown", "os-resource", "memory"],
+)
+async def test_video_data_uri_executor_failure_is_a_server_error(error, monkeypatch):
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=1,
+        tokenizer=MagicMock(),
+    )
+    uri = "data:video/mp4;base64," + base64.b64encode(b"x" * (64 * 1024)).decode()
+    submit = MagicMock(side_effect=error)
+    monkeypatch.setattr(media_source._DATA_URL_EXECUTOR, "submit", submit)
+
+    with pytest.raises(HttpStatusError) as excinfo:
+        await processor.process_openai_request(
+            {"multi_modal_data": {"video_url": [{"Url": uri}]}, "token_ids": [1]},
+            embeddings=None,
+            ep_disaggregated_params=None,
+        )
+
+    submit.assert_called_once()
+    assert excinfo.value.status == 500
+    assert excinfo.value.__cause__ is error
+    assert str(error) in str(excinfo.value)
+    assert uri not in str(excinfo.value)
+
+
+@pytest.mark.asyncio
 async def test_malformed_video_data_uri_is_rejected() -> None:
     uri = "data:video/mp4;base64,AAAA!!!!"
     processor = MultimodalRequestProcessor(
