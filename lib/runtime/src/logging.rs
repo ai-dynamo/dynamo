@@ -2849,12 +2849,14 @@ pub mod tests {
             }
 
             let checked = Arc::new(AtomicUsize::new(0));
-            tracing::subscriber::set_global_default(DisableAll(checked.clone())).unwrap();
-            disabled_debug_call();
-            for format in [ConsoleLogFormat::Readable, ConsoleLogFormat::Jsonl] {
-                console_drop_notice(format, false, 1);
-            }
-            disabled_debug_call();
+            // A scoped default, so a rerun in the same process can install it again.
+            tracing::subscriber::with_default(DisableAll(checked.clone()), || {
+                disabled_debug_call();
+                for format in [ConsoleLogFormat::Readable, ConsoleLogFormat::Jsonl] {
+                    console_drop_notice(format, false, 1);
+                }
+                disabled_debug_call();
+            });
             assert_eq!(checked.load(Ordering::Relaxed), 0);
             return;
         }
