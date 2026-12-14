@@ -87,6 +87,32 @@ Input files are limited to 200 MiB in this profile; for larger workloads, split 
 
 File transfers also have a 600-second maximum lifetime (`DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS`). The frontend closes the connection when a transfer expires, even if the client stops consuming an HTTP/2 response. This also interrupts other HTTP/2 streams sharing that connection. Reconnect before retrying reads; for interrupted uploads or job creation, check whether the operation succeeded before resubmitting. Size the limit for your file sizes and network speed. Stalled socket writes have a separate 120-second limit (`DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS`).
 
+## Recover an accepted job
+
+Keep the batch ID returned by `POST /v1/batches`. `run_example.py` prints it as soon as the service accepts the job. If the submission client disconnects or stops, use that ID with the same endpoint and tenant to collect its results:
+
+```bash
+python3 run_example.py --base-url http://localhost:8000 \
+  --tenant dynamo-batch-example \
+  --job-id batch-REPLACE-WITH-ACCEPTED-ID \
+  --output-dir ./recovered-job --wait --timeout-seconds 600
+```
+
+Use a new output directory for each collection attempt. Recovery sends only GET requests. It does not upload input, submit another job, cancel work, or retry failed inference. The service must still retain the job and its files. The example uses the development credentials described above.
+
+The collector saves the job status and any available output and error files. The directory is private to your user, and the files have owner-only permissions. Keep the directory private because model outputs and diagnostics can contain input data. Without `--wait`, collection takes one status snapshot. With `--wait`, it polls until the job reaches a terminal state or the timeout expires. HTTP timeouts bound socket waits, so a response that keeps sending data can take longer than the polling timeout. Inspect the saved status even when collection fails.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The job reached `completed` and collection succeeded. Individual requests can still have errors. |
+| `1` | Collection failed, including a timeout or file download failure. Inspect any saved diagnostics. |
+| `2` | The job reached `failed`, `expired`, or `cancelled`, and collection succeeded. |
+| `3` | The job is still pending and `--wait` was not set. |
+
+A completed job alone does not prove that every page parsed successfully. Reconcile each submitted `custom_id` with its output or error, inspect response status and `finish_reason`, and account for empty and failed pages. Some Gateway versions return `errors: null` for rejected input. This collector preserves what the service returns but cannot reconstruct missing diagnostics.
+
+Recovery retrieves raw Batch results. The Curator client owns PDF preparation, parsing model responses, and writing Parquet. This command does not regenerate Parquet or resume those client-side stages. It also does not establish worker or Processor restart guarantees, exactly-once execution, or inference speedups.
+
 ## Tune concurrency and result delivery
 
 This example already dispatches requests concurrently. The profile's `asyncConcurrency` setting defaults to `64` per Async replica. The two-request demo checks that submission and retrieval work; its one-second status polling doesn't make inference run one request at a time.
