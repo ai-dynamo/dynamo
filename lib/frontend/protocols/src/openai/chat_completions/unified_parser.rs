@@ -1716,6 +1716,7 @@ pub(crate) fn fanout_llm_metrics_position(choices: &[ChatChoiceStream]) -> Optio
 pub fn empty_choice(index: u32) -> ChatChoiceStream {
     #[allow(deprecated)]
     ChatChoiceStream {
+        token_ids: None,
         index,
         delta: ChatCompletionStreamResponseDelta {
             role: None,
@@ -5285,6 +5286,7 @@ pub(crate) mod tests {
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         role: Some(Role::Assistant),
@@ -10443,6 +10445,7 @@ pub(crate) mod tests {
             index1: (&str, bool),
         ) -> Annotated<NvCreateChatCompletionStreamResponse> {
             let make = |index: u32, text: &str, finish: bool| ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -11677,6 +11680,7 @@ pub(crate) mod tests {
     async fn qwen_multi_choice_queued_reasoning_emits_source_metadata_once() {
         fn choice(index: u32, content: Option<&str>, reasoning: Option<&str>) -> ChatChoiceStream {
             ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -12037,6 +12041,7 @@ pub(crate) mod tests {
     async fn multi_choice_interleave_finishes_each_unfinished_index_once() {
         fn choice(index: u32, text: &str, finish: bool) -> ChatChoiceStream {
             ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),

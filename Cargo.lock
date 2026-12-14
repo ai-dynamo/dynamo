@@ -2389,7 +2389,7 @@ dependencies = [
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-model-card",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-rl",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2599,7 +2599,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-router-host",
  "dynamo-router-policies",
  "dynamo-router-protocol",
@@ -2697,7 +2697,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-router-host",
  "dynamo-router-policies",
  "dynamo-router-protocol",
@@ -2777,7 +2777,7 @@ dependencies = [
  "dynamo-model-card-types",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-scheduler",
@@ -3226,7 +3226,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-parsers",
  "dynamo-preprocessor",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-renderer",
  "dynamo-rl",
  "dynamo-router-host",
@@ -3475,7 +3475,7 @@ dependencies = [
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-mocker",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-router-host",
  "dynamo-runtime",
  "futures",
@@ -3571,14 +3571,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers"
-version = "12.0.2"
+version = "13.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "292d98b4dd61e6ff637e22d3105ee6e64ce7065eaf31413e8e203ea2bb331622"
+checksum = "dc4fec804e028eaf6adae1d435eefc6d7aa49e7d6e54da8bf2d6e74bc51603db"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "async-stream",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-structural-tag",
  "futures",
  "num-traits",
@@ -3682,7 +3682,7 @@ dependencies = [
  "dynamo-multimodal",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -3749,9 +3749,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-protocols"
-version = "11.1.0"
+version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ee96201f9bb54f5e27262c3ee39db01b719d64c9e7d7fe4fb8632e340ee48ca"
+checksum = "f18456d1047387742d53fadf82127b70e69d35c5b59573964141eae48441f1c2"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -3768,14 +3768,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "11.0.1"
+version = "11.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f49b454f5ac690e0ab0450fc0d9808171694cbc2566697e8e3105ee063b05ae"
+checksum = "c26b8629f5b49464b5e403f1cc29dd77ba9edbafa600fbd2ffae3fd2b140a4ca"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "chrono",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-tokenizers",
  "either",
  "memchr",
@@ -3852,7 +3852,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-router-policies",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -4085,7 +4085,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-runtime",
  "dynamo-sglang-mocker",
  "futures",
@@ -4307,7 +4307,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-hashing",
  "dynamo-model-card",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-runtime",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -4333,9 +4333,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokenizers"
-version = "4.3.2"
+version = "4.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fadd50afb636289cf15024f577011252837a4458a0bca26357deb91d6cbff8f1"
+checksum = "accd1e2812a185e51dd35de7971b9b4ede257178886b0a1fb1c80713ee546f96"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4345,8 +4345,10 @@ dependencies = [
  "fancy-regex 0.13.0",
  "fastokens",
  "moka",
+ "prost 0.14.6",
  "rayon",
  "rustc-hash 1.1.0",
+ "sentencepiece",
  "serde",
  "serde_json",
  "strum 0.27.2",
@@ -4384,7 +4386,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-llm",
  "dynamo-model-card",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-triton-mocker",
  "futures",
  "prost 0.13.5",
@@ -4521,7 +4523,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 11.1.0",
+ "dynamo-protocols 12.0.0",
  "dynamo-router-protocol",
  "dynamo-runtime",
  "futures",
@@ -6519,7 +6521,7 @@ dependencies = [
  "itoa",
  "jsonschema-regex",
  "jsonschema-value",
- "num-bigint 0.4.6",
+ "num-bigint 0.4.8",
  "num-cmp",
  "num-integer",
  "num-traits",
@@ -7541,7 +7543,7 @@ version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
 dependencies = [
- "num-bigint 0.4.6",
+ "num-bigint 0.4.8",
  "num-complex",
  "num-integer",
  "num-iter",
@@ -7551,9 +7553,9 @@ dependencies = [
 
 [[package]]
 name = "num-bigint"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -7627,7 +7629,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
- "num-bigint 0.4.6",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
 ]
@@ -8894,7 +8896,7 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "102df7a3d46db9d3891f178dcc826dc270a6746277a9ae6436f8d29fd490a8e1"
 dependencies = [
- "num-bigint 0.4.6",
+ "num-bigint 0.4.8",
  "num-complex",
  "num-traits",
  "pest",
@@ -9929,6 +9931,32 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
+name = "sentencepiece"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199cd424616675812f71a43866e2fb6e4725538dd7cee7d537fea81c0d66c102"
+dependencies = [
+ "libc",
+ "num-derive",
+ "num-traits",
+ "prost 0.14.6",
+ "prost-derive 0.14.6",
+ "sentencepiece-sys",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "sentencepiece-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f4f7b039e2b80f69283f56211f9457ea3f4a8d3045b9ba4282326b446fa3a9a"
+dependencies = [
+ "cc",
+ "cmake",
+ "pkg-config",
+]
 
 [[package]]
 name = "seq-macro"

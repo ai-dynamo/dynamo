@@ -195,6 +195,7 @@ impl DeltaGenerator {
         };
 
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,

@@ -217,6 +217,7 @@ mod tests {
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 role: Some(Role::Assistant),
@@ -263,6 +264,7 @@ mod tests {
     fn create_final_chunk(index: u32) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -311,6 +313,7 @@ mod tests {
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 role: Some(Role::Assistant),
@@ -359,6 +362,7 @@ mod tests {
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -714,6 +718,7 @@ mod tests {
                     choices: vec![{
                         #[allow(deprecated)]
                         ChatChoiceStream {
+                            token_ids: None,
                             index: 0,
                             delta: ChatCompletionStreamResponseDelta {
                                 role: Some(Role::Assistant),

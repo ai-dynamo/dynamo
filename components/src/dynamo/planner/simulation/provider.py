@@ -732,7 +732,7 @@ def _planner_optimization_target(goal: Mapping[str, JSONValue]) -> str:
         if objectives.intersection({"goodput", "goodput_per_gpu"}):
             return "sla"
         return "throughput"
-    return {
+    legacy = {
         "throughput": "throughput",
         "throughput_per_gpu": "throughput",
         "throughput_per_user": "throughput",
@@ -740,7 +740,19 @@ def _planner_optimization_target(goal: Mapping[str, JSONValue]) -> str:
         "e2e_latency": "latency",
         "goodput": "sla",
         "goodput_per_gpu": "sla",
-    }[target]
+    }
+    if target in legacy:
+        return legacy[target]
+
+    from aisim.aiperf_metrics import AIPerfMetric
+
+    try:
+        metric = AIPerfMetric(target)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported Planner optimization.target {target!r}; select a supported AISim objective"
+        ) from exc
+    return "throughput" if metric.maximize else "latency"
 
 
 def _policy_filter(

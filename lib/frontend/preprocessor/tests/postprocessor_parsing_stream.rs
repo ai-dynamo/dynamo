@@ -482,6 +482,7 @@ fn mock_content_chunk(content: &str) -> NvCreateChatCompletionStreamResponse {
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
@@ -528,6 +529,7 @@ fn mock_multi_choice_content_chunk(
     let choices = choices
         .iter()
         .map(|(index, content)| ChatChoiceStream {
+            token_ids: None,
             index: *index,
             delta: ChatCompletionStreamResponseDelta {
                 role: Some(Role::Assistant),
@@ -575,6 +577,7 @@ fn mock_reasoning_only_chunk(reasoning: &str) -> NvCreateChatCompletionStreamRes
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
@@ -615,6 +618,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: None,
@@ -692,6 +696,7 @@ fn mock_multi_choice_final_chunk(indices: &[u32]) -> NvCreateChatCompletionStrea
     let choices = indices
         .iter()
         .map(|index| ChatChoiceStream {
+            token_ids: None,
             index: *index,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
