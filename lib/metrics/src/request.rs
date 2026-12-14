@@ -2125,7 +2125,10 @@ impl Drop for InflightGuard {
                     ErrorType::None | ErrorType::Cancelled => "unknown error",
                 };
                 // Load shedding is expected under load; keep `error!` for faults.
-                if self.error_type == ErrorType::Overload {
+                if matches!(
+                    self.error_type,
+                    ErrorType::Overload | ErrorType::Unavailable
+                ) {
                     tracing::warn!(
                         request_id = %self.request_id,
                         model = %self.model,

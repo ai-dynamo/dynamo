@@ -242,6 +242,16 @@ impl Default for StreamMonitorOptions {
     }
 }
 
+fn log_stream_failure(error_type: &ErrorType, error: &impl std::fmt::Display) {
+    match error_type {
+        ErrorType::Cancelled => tracing::debug!(%error_type, %error, "Streaming failure"),
+        ErrorType::Overload | ErrorType::Unavailable => {
+            tracing::warn!(%error_type, %error, "Streaming failure");
+        }
+        _ => tracing::error!(%error_type, %error, "Streaming failure"),
+    }
+}
+
 fn openai_stream_error(_error: &(dyn std::error::Error + 'static)) -> (ErrorType, String) {
     let error = SanitizedError::Internal;
     let body = serde_json::json!({
@@ -552,10 +562,10 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                                         );
                                     }
                                 } else {
-                                    tracing::error!(%error_type, %err, "Streaming failure");
+                                    log_stream_failure(&error_type, &err);
                                 }
                             } else {
-                                tracing::error!(%error_type, %err, "Streaming failure");
+                                log_stream_failure(&error_type, &err);
                             }
                             yield Event::default().data(error_body);
                             if emit_done_sentinel {
@@ -1745,6 +1755,49 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn stream_rejections_log_below_error() {
+        use std::io::{Read, Seek, SeekFrom};
+        use tracing::instrument::WithSubscriber;
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        for (error_type, level) in [
+            (ErrorType::Overload, "WARN"),
+            (ErrorType::Cancelled, "DEBUG"),
+            (ErrorType::Internal, "ERROR"),
+        ] {
+            let (_, guard, ctx, handle) = setup_test("stream-log-model", "stream-log-request");
+            let stream = simulate_mid_stream_error(0, "stream-log-probe");
+            let expected_type = error_type.clone();
+            let monitored =
+                monitor_for_disconnects_with_error(stream, ctx, guard, handle, move |_| {
+                    (error_type.clone(), "stream error".to_string())
+                });
+            let mut output = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(output.try_clone().unwrap())
+                .finish();
+            let _body = tokio::time::timeout(
+                Duration::from_secs(5),
+                collect_sse_body(monitored).with_subscriber(subscriber),
+            )
+            .await
+            .expect("stream failure did not finish");
+            output.seek(SeekFrom::Start(0)).unwrap();
+            let mut logs = String::new();
+            output.read_to_string(&mut logs).unwrap();
+            let record = logs
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["fields"]["message"] == "Streaming failure")
+                .unwrap_or_else(|| panic!("missing stream cause: {logs}"));
+            assert_eq!(record["level"], level);
+            assert_eq!(record["fields"]["error_type"], expected_type.as_str());
+        }
     }
 
     /// A backend error carrying sensitive internals (file paths, panic text,

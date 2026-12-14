@@ -322,11 +322,11 @@ impl AnthropicHandlerError {
             }
         };
         if err.log_as_error() {
-            tracing::error!(status = %status, error = %err, details = %details, "Anthropic request failed");
+            tracing::error!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
         } else if matches!(err, SanitizedError::Cancelled) {
-            tracing::debug!(status = %status, error = %err, details = %details, "Anthropic request failed");
+            tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
         } else {
-            tracing::warn!(status = %status, error = %err, details = %details, "Anthropic request failed");
+            tracing::warn!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
         }
         Self::new(
             class,
@@ -642,14 +642,18 @@ async fn anthropic_messages(
         // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
         // canonical, customer-facing message so both APIs report the same
         // text. Anything else is a genuine missing model → 404.
-        dynamo_discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
-            ErrorClass::Unavailable,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            super::openai::model_not_ready_message(&model),
-            ErrorType::Unavailable,
-        )
-        .into_marked_response(&mut inflight_guard),
+        dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
+            let message = super::openai::model_not_ready_message(&model);
+            tracing::warn!(status = %StatusCode::SERVICE_UNAVAILABLE.as_u16(), error_message = %message, "Service unavailable");
+            AnthropicHandlerError::new(
+                ErrorClass::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                message,
+                ErrorType::Unavailable,
+            )
+            .into_marked_response(&mut inflight_guard)
+        },
         _ => AnthropicHandlerError::new(
             ErrorClass::NotFound,
             StatusCode::NOT_FOUND,
@@ -1437,11 +1441,11 @@ fn anthropic_sanitized_error_with_details_unrecorded(
 ) -> Response {
     let status = err.status();
     if err.log_as_error() {
-        tracing::error!(status = %status, error = %err, details = %details, "Anthropic request failed");
+        tracing::error!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
     } else if matches!(err, SanitizedError::Cancelled) {
-        tracing::debug!(status = %status, error = %err, details = %details, "Anthropic request failed");
+        tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
     } else {
-        tracing::warn!(status = %status, error = %err, details = %details, "Anthropic request failed");
+        tracing::warn!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
     }
     (
         status,
@@ -1511,11 +1515,11 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
         dynamo_runtime::error::ErrorClass::Internal
             | dynamo_runtime::error::ErrorClass::BackendProtocol
     ) {
-        tracing::error!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status, "Semantic request failure");
+        tracing::error!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status.as_u16(), "Semantic request failure");
     } else if status.is_server_error() {
-        tracing::warn!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status, "Semantic request failure");
+        tracing::warn!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status.as_u16(), "Semantic request failure");
     } else {
-        tracing::debug!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status, "Semantic request failure");
+        tracing::debug!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status.as_u16(), "Semantic request failure");
     }
     let rendered_message = public_message_for(error, Protocol::Anthropic)
         .unwrap_or_else(|| public_message.to_string());
@@ -1627,6 +1631,80 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 mod tests {
     use super::*;
     use dynamo_frontend_protocols::nvext::parse_nvext;
+
+    #[tokio::test]
+    async fn model_unavailable_logs_its_cause() {
+        use std::io::{Read, Seek, SeekFrom};
+        use tracing::instrument::WithSubscriber;
+
+        let service = service_v2::HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let request: AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
+            "model": "unready-model", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let request = Context::new(request);
+        let guard = state.metrics_clone().create_inflight_guard(
+            "unready-model",
+            Endpoint::AnthropicMessages,
+            false,
+            request.id(),
+        );
+        let (mut connection, stream) = create_connection_monitor(
+            request.context(),
+            None,
+            CancellationLabels {
+                model: "unready-model".to_string(),
+                endpoint: Endpoint::AnthropicMessages.to_string(),
+                request_type: "unary".to_string(),
+            },
+        )
+        .await;
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            anthropic_messages(
+                state,
+                None,
+                request,
+                HeaderMap::new(),
+                stream,
+                guard,
+                Err(dynamo_discovery::ModelManagerError::ModelUnavailable(
+                    "unready-model".to_string(),
+                )),
+            )
+            .with_subscriber(subscriber),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        connection.disarm();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = super::super::openai::model_not_ready_message("unready-model");
+        assert_eq!(body["error"]["message"], message);
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let record = logs
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| record["fields"]["message"] == "Service unavailable")
+            .unwrap_or_else(|| panic!("missing model readiness cause: {logs}"));
+        assert_eq!(record["level"], "WARN");
+        assert_eq!(record["fields"]["status"], "503");
+        assert_eq!(record["fields"]["error_message"], message);
+    }
 
     #[tokio::test]
     async fn anthropic_selection_keeps_canonical_model_after_alias_reassignment() {

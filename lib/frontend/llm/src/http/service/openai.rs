@@ -837,11 +837,11 @@ impl ErrorMessage {
             record_local_failure(sanitized_error_class(err));
         }
         if err.log_as_error() {
-            tracing::error!(status = %status, error = %err, details = %details, "Request failed");
+            tracing::error!(status = %status.as_u16(), error = %err, details = %details, "Request failed");
         } else if matches!(err, SanitizedError::Cancelled) {
-            tracing::debug!(status = %status, error = %err, details = %details, "Request failed");
+            tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Request failed");
         } else {
-            tracing::warn!(status = %status, error = %err, details = %details, "Request failed");
+            tracing::warn!(status = %status.as_u16(), error = %err, details = %details, "Request failed");
         }
         // SanitizedError::Unavailable/Internal and SanitizedError::Overloaded
         // can carry the same StatusCode once an operator points
@@ -980,7 +980,7 @@ impl ErrorMessage {
                 class = %error.class(),
                 reason = %error.reason(),
                 diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
-                status = %status,
+                status = %status.as_u16(),
                 "Semantic request failure"
             );
         } else if status.is_server_error() {
@@ -988,7 +988,7 @@ impl ErrorMessage {
                 class = %error.class(),
                 reason = %error.reason(),
                 diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
-                status = %status,
+                status = %status.as_u16(),
                 "Semantic request failure"
             );
         } else {
@@ -996,7 +996,7 @@ impl ErrorMessage {
                 class = %error.class(),
                 reason = %error.reason(),
                 diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
-                status = %status,
+                status = %status.as_u16(),
                 "Semantic request failure"
             );
         }
@@ -3906,7 +3906,7 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
     } else if error_response.1.is_overload() {
         tracing::warn!(
             request_id,
-            status = %error_response.0,
+            status = %error_response.0.as_u16(),
             error_type = %error_response.1.error_type,
             error_message = %error_response.1.message,
             "Backend error detected"
@@ -3914,7 +3914,7 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
     } else {
         tracing::error!(
             request_id,
-            status = %error_response.0,
+            status = %error_response.0.as_u16(),
             error_type = %error_response.1.error_type,
             error_message = %error_response.1.message,
             "Backend error detected"
@@ -9623,6 +9623,15 @@ mod tests {
                     )
                     .mark_error(error_type);
             }
+            metrics
+                .clone()
+                .create_inflight_guard(
+                    "model",
+                    dynamo_metrics::request::Endpoint::Generate,
+                    false,
+                    "generate-pre-stream-overload",
+                )
+                .mark_error(ErrorType::Unavailable);
         });
         output.seek(SeekFrom::Start(0)).unwrap();
         let mut logs = String::new();
@@ -9640,7 +9649,7 @@ mod tests {
             "{overloaded}"
         );
         assert!(
-            overloaded.contains(&format!("status={}", overload_status_code())),
+            overloaded.contains(&format!("status={}", overload_status_code().as_u16())),
             "{overloaded}"
         );
 
@@ -9693,13 +9702,47 @@ mod tests {
         assert!(overloaded.trim_start().starts_with("WARN"), "{overloaded}");
         let faulted = line("request completed request_id=faulted-request");
         assert!(faulted.trim_start().starts_with("ERROR"), "{faulted}");
+        let generate = line("request completed request_id=generate-pre-stream-overload");
+        assert!(generate.trim_start().starts_with("WARN"), "{generate}");
+        assert!(generate.contains("error_type=unavailable"), "{generate}");
 
-        // Only the faults log at ERROR.
         let errors: Vec<_> = logs
             .lines()
             .filter(|line| line.trim_start().starts_with("ERROR"))
             .collect();
         assert_eq!(errors, [fault, broken, faulted], "{logs}");
+
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = DynamoError::builder()
+                .class(ErrorClass::CapacityExhausted)
+                .diagnostic("json-overload")
+                .build();
+            let response = ErrorMessage::from_semantic_error(&error).unwrap();
+            log_pre_commit_error("json-first-event", &response);
+        });
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let records: Vec<serde_json::Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for message in ["Semantic request failure", "Backend error detected"] {
+            let record = records
+                .iter()
+                .find(|record| record["fields"]["message"] == message)
+                .unwrap_or_else(|| panic!("missing {message}: {logs}"));
+            assert_eq!(record["level"], "WARN");
+            assert_eq!(
+                record["fields"]["status"],
+                overload_status_code().as_u16().to_string()
+            );
+        }
     }
 
     #[test]
