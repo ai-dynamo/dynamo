@@ -592,8 +592,14 @@ mod tests {
 
     #[test]
     fn seeded_picker_is_canonical_regardless_of_candidate_order() {
-        let forward = [candidate(1, 1.0), candidate(2, 1.0), candidate(3, 1.0)];
-        let reversed = [candidate(3, 1.0), candidate(2, 1.0), candidate(1, 1.0)];
+        // Worker 2 has two ranks, so the canonical order has to compare `dp_rank` too.
+        let ranked = |worker_id, dp_rank| ScoredWorkerCandidate {
+            worker: WorkerWithDpRank::new(worker_id, dp_rank),
+            cost: 1.0,
+            preferred_taint_multiplier: None,
+        };
+        let forward = [ranked(1, 0), ranked(2, 0), ranked(2, 1), ranked(3, 0)];
+        let reversed = [ranked(3, 0), ranked(2, 1), ranked(2, 0), ranked(1, 0)];
 
         for temperature in [0.0, 0.5] {
             let picker_a = SoftmaxPicker::with_seed(temperature, 123);
