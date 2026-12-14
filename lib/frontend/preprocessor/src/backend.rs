@@ -1179,6 +1179,8 @@ impl Decoder {
 
         // stop conditions to not apply until the minimum number of tokens have been generated
         if below_min_tokens {
+            // Stops stay suppressed, but the exemption phase must still advance.
+            self.track_reasoning_exit(&decoded_text);
             return Ok(StepResult {
                 token: selected_token,
                 ..StepResult::ok(decoded_text)
@@ -1227,27 +1229,37 @@ impl Decoder {
         Ok(decoded)
     }
 
+    /// Updates the exemption phase from decoded markers, evaluating no stops. The
+    /// below-min_tokens path calls this too: a closer decoded there would otherwise be
+    /// missed, leaving stop strings disabled for the rest of the request.
+    fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) {
+        if !self.in_reasoning || self.stop_exempt_until.is_none() {
+            return;
+        }
+        if let Some(token_text) = decoded_text {
+            self.reasoning_tail.push_str(token_text);
+            let closer = self.stop_exempt_until.as_deref().unwrap_or("");
+            let reasoning_closed = !closer.is_empty() && self.reasoning_tail.contains(closer);
+            let content_opened = self.reasoning_tail.contains("<|open|>response");
+            if reasoning_closed || content_opened {
+                self.in_reasoning = false;
+                self.reasoning_tail.clear();
+            } else {
+                // Decoded text arrives in chunks and a marker may be split across
+                // them; keep the last 64 bytes (longer than either marker) so the
+                // whole marker sits in the tail once its final piece arrives.
+                Self::maybe_drain_to_max_bytes(&mut self.reasoning_tail, 64);
+            }
+        }
+    }
+
     fn process_decoded_text(&mut self, decoded_text: Option<String>) -> Result<StepResult> {
         // kimi_k3 emits reasoning inline, so a user stop string quoted in the reasoning
         // channel must not end generation. While `in_reasoning`, release text verbatim
         // and skip stop matching; resume once the reasoning closer (`stop_exempt_until`)
         // or the `<|open|>response` content opener (no-think fallback) appears.
         if self.in_reasoning && self.stop_exempt_until.is_some() {
-            if let Some(token_text) = &decoded_text {
-                self.reasoning_tail.push_str(token_text);
-                let closer = self.stop_exempt_until.as_deref().unwrap_or("");
-                let reasoning_closed = !closer.is_empty() && self.reasoning_tail.contains(closer);
-                let content_opened = self.reasoning_tail.contains("<|open|>response");
-                if reasoning_closed || content_opened {
-                    self.in_reasoning = false;
-                    self.reasoning_tail.clear();
-                } else {
-                    // Decoded text arrives in chunks and a marker may be split across
-                    // them; keep the last 64 bytes (longer than either marker) so the
-                    // whole marker sits in the tail once its final piece arrives.
-                    Self::maybe_drain_to_max_bytes(&mut self.reasoning_tail, 64);
-                }
-            }
+            self.track_reasoning_exit(&decoded_text);
             return Ok(StepResult::ok(decoded_text));
         }
 
@@ -1603,6 +1615,46 @@ mod tests {
     }
 
     impl traits::Tokenizer for CandidateDecoder {}
+
+    struct FragmentDecoder;
+
+    impl traits::Encoder for FragmentDecoder {
+        fn encode(&self, _input: &str) -> anyhow::Result<dynamo_tokenizers::Encoding> {
+            Ok(dynamo_tokenizers::Encoding::Sp(vec![]))
+        }
+
+        fn encode_batch(
+            &self,
+            _inputs: &[&str],
+        ) -> anyhow::Result<Vec<dynamo_tokenizers::Encoding>> {
+            Ok(vec![])
+        }
+    }
+
+    impl traits::Decoder for FragmentDecoder {
+        fn decode(
+            &self,
+            token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<traits::DecodeResult> {
+            let mut text = String::new();
+            for &id in token_ids {
+                text.push_str(match id {
+                    1 => "<|open|>think<|sep|>",
+                    2 => "still reasoning about ",
+                    3 => "</block>",
+                    4 => "<|close|>think",
+                    5 => "<|open|>response<|sep|>",
+                    6 => "the answer ",
+                    7 => "<|close|>th",
+                    other => anyhow::bail!("unexpected token id: {other}"),
+                });
+            }
+            Ok(traits::DecodeResult::Complete(text))
+        }
+    }
+
+    impl traits::Tokenizer for FragmentDecoder {}
 
     #[tokio::test]
     async fn backend_finalizes_byte_fallback_at_each_terminal_boundary() {
@@ -2777,6 +2829,35 @@ mod tests {
         let step = retry
             .process_decoded_text(Some("answer </block> tail".to_string()))
             .unwrap();
+        assert!(matches!(
+            step.stop_trigger,
+            Some(StopTrigger::HiddenStopSequenceDetected(_))
+        ));
+    }
+
+    #[test]
+    fn test_min_tokens_still_tracks_reasoning_exit() {
+        let stops = StopConditions {
+            stop: Some(vec!["</block>".to_string()]),
+            stop_exempt_until: Some("<|close|>think".to_string()),
+            min_tokens: Some(1),
+            ..Default::default()
+        };
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(FragmentDecoder);
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            stops,
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        // Token 4 is the closer, decoded while below the min_tokens threshold.
+        let step = decoder.step(4).unwrap();
+        assert!(step.stop_trigger.is_none());
+        // Past the threshold, the stop string in the answer channel triggers.
+        let step = decoder.step(3).unwrap();
         assert!(matches!(
             step.stop_trigger,
             Some(StopTrigger::HiddenStopSequenceDetected(_))
