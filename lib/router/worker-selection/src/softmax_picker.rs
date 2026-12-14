@@ -11,8 +11,6 @@ use crate::error::WorkerSelectionPolicyError;
 use crate::inputs::{ScoredWorkerCandidate, WorkerInputView};
 use crate::request::WorkerSelectionRequest;
 
-/// Whether `temperature` selects the lowest cost instead of sampling: anything that is not finite
-/// and positive.
 #[inline]
 pub(crate) fn is_greedy(temperature: f64) -> bool {
     !(temperature.is_finite() && temperature > 0.0)
