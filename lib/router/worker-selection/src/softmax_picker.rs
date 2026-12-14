@@ -66,31 +66,33 @@ pub(crate) fn softmax_sample_index<T>(
         return argmin_index(entries, &cost);
     }
 
-    probabilities.clear();
     if min_cost == max_cost {
-        probabilities.resize(entries.len(), 1.0 / entries.len() as f64);
+        // Every row has the same weight, so the draw alone picks the row.
+        let rows = entries.len();
+        return ((sample * rows as f64) as usize).min(rows - 1);
+    }
+
+    probabilities.clear();
+    let scale = -1.0 / ((max_cost - min_cost) * temperature);
+    if scale.is_normal() {
+        let max_scaled = min_cost * scale;
+        probabilities.extend(
+            entries
+                .iter()
+                .map(|entry| (cost(entry) * scale - max_scaled).exp()),
+        );
     } else {
-        let scale = -1.0 / ((max_cost - min_cost) * temperature);
-        if scale.is_normal() {
-            let max_scaled = min_cost * scale;
-            probabilities.extend(
-                entries
-                    .iter()
-                    .map(|entry| (cost(entry) * scale - max_scaled).exp()),
-            );
-        } else {
-            // The span overflowed, or is so small that its reciprocal did: rescale the costs by
-            // their largest magnitude so the gaps keep their proportions.
-            let magnitude = min_cost.abs().max(max_cost.abs());
-            let min_normalized = min_cost / magnitude;
-            let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
-            let max_scaled = min_normalized * scale;
-            probabilities.extend(
-                entries
-                    .iter()
-                    .map(|entry| (cost(entry) / magnitude * scale - max_scaled).exp()),
-            );
-        }
+        // The span overflowed, or is so small that its reciprocal did: rescale the costs by
+        // their largest magnitude so the gaps keep their proportions.
+        let magnitude = min_cost.abs().max(max_cost.abs());
+        let min_normalized = min_cost / magnitude;
+        let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
+        let max_scaled = min_normalized * scale;
+        probabilities.extend(
+            entries
+                .iter()
+                .map(|entry| (cost(entry) / magnitude * scale - max_scaled).exp()),
+        );
     }
 
     let sum: f64 = probabilities.iter().sum();
@@ -464,6 +466,15 @@ mod tests {
             .map(|i| softmax_sample_index(&costs, |&c| c, 1.0, (i as f64 + 0.5) / 8.0, &mut probs))
             .collect();
         assert_eq!(picks, vec![0, 0, 1, 1, 2, 2, 3, 3]);
+        // The draw alone picks the row, so an all-tied pick makes no pass over the weights.
+        assert!(probs.is_empty());
+        // The ends of `[0, 1)`, and a draw of 1.0, which is outside it.
+        for (sample, row) in [(0.0, 0), (1.0 - f64::EPSILON / 2.0, 3), (1.0, 3)] {
+            assert_eq!(
+                softmax_sample_index(&costs, |&c| c, 1.0, sample, &mut probs),
+                row
+            );
+        }
     }
 
     #[test]
