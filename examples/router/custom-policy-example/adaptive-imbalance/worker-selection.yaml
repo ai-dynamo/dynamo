@@ -24,5 +24,6 @@ worker_selection:
       # worker advertises (`WorkerInfo::max_num_seqs()`). The standalone EPP registers workers
       # without an advertised value, so keep it there: without it the loop does not engage on a
       # full worker, only on imbalance above enter_threshold. Omit it under the Dynamo frontend
-      # to use what each worker advertises.
+      # to use what each worker advertises, unless a worker serves fewer requests at once than
+      # that (vLLM `--max-num-active-seqs`, requests with `n > 1`).
       slot_capacity: 32

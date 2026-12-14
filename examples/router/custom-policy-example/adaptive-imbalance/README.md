@@ -56,6 +56,8 @@ The imbalance measures how even the load is, not whether workers have free slots
 
 `slot_capacity` is an override: when set, it replaces the advertised value for every worker. When it is omitted, each worker's slots are the `max_num_seqs` in its runtime config (`WorkerInfo::max_num_seqs()`), which the Dynamo frontend reads from worker discovery. The standalone EPP that this README runs registers workers without `max_num_seqs`, so `slot_capacity` is the only source there. A worker with neither value never counts as full: the loop then engages only on imbalance above `enter_threshold`, and it logs one warning the first time a load sample holds such a worker. The example `worker-selection.yaml` therefore sets 32, which matches workers started with `--max-num-seqs 32`; change it to the limit your workers run with.
 
+The advertised `max_num_seqs` is an estimate of when a worker is full, not the number of requests its engine admits. vLLM started with `--max-num-seqs 128 --max-num-active-seqs 32` runs 32 requests at a time, but with the default `saturation_hold` the advertised value counts that worker as full only at 109 requests in flight. A request with `n > 1` also takes more than one sequence slot. In either case keep `slot_capacity` set to the number of requests a worker serves at once.
+
 ## Known gaps
 
 The cost omits these default-policy terms, so picks can differ from the default policy's when they are active:

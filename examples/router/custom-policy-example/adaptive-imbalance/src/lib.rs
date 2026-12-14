@@ -64,7 +64,8 @@ pub(crate) struct Parameters {
     /// Sequence slots per worker (the engine's `max_num_seqs`); when set, it overrides the
     /// advertised value for every worker. Absent uses each worker's advertised
     /// `WorkerInfo::max_num_seqs()`, disabling the saturation rule only for workers that do not
-    /// report it. The standalone EPP registers workers without one, so it needs this set.
+    /// report it. The standalone EPP registers workers without one, so it needs this set. The
+    /// advertised value is an estimate: set this when a worker serves fewer requests at once.
     #[serde(default)]
     pub(crate) slot_capacity: Option<u32>,
     /// Fraction of a worker's sequence slots (`slot_capacity`, or its advertised `max_num_seqs`)
