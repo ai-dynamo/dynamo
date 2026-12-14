@@ -543,7 +543,20 @@ mod tests {
             |row: usize| WorkerInfo::new(candidates[row].worker(), WorkerCapacity::default());
         let view = WorkerInputView::materialized(&candidates, None, None, None, &info, None);
 
-        // Pinned request returns row 0 without drawing.
+        // A pinned request returns row 0 without drawing. The lowest cost is on row 1, so a
+        // picker that ignored the pin would return 1 every time.
+        let pinned_candidates = [candidate(1, 2.0), candidate(2, 0.0)];
+        let pinned_worker_info = |row: usize| {
+            WorkerInfo::new(pinned_candidates[row].worker(), WorkerCapacity::default())
+        };
+        let pinned_view = WorkerInputView::materialized(
+            &pinned_candidates,
+            None,
+            None,
+            None,
+            &pinned_worker_info,
+            None,
+        );
         let pinned_info = request_info(
             None,
             16,
@@ -553,7 +566,9 @@ mod tests {
         );
         let pinned_request = WorkerSelectionRequest::new(pinned_info, 16);
         assert_eq!(
-            SoftmaxPicker::new(5.0).pick(&pinned_request, view).unwrap(),
+            SoftmaxPicker::new(0.0)
+                .pick(&pinned_request, pinned_view)
+                .unwrap(),
             0
         );
 
