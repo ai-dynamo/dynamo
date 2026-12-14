@@ -477,9 +477,8 @@ pub(crate) fn log_http_response(
 ) {
     let status = response.status();
     let latency_ms = latency.as_millis();
-    // Load-shed and not-ready statuses are expected under load. The status
-    // cannot tell them from a fault (`DYN_HTTP_OVERLOAD_STATUS_CODE` may be
-    // 503), so the request's cause line carries the level for a fault.
+    // Load-shed and not-ready statuses are expected under load. A fault can share
+    // the status (the overload code may be 503), so its cause line logs at ERROR.
     if status == dynamo_error::http::overload_status_code()
         || status == StatusCode::SERVICE_UNAVAILABLE
         || status == StatusCode::TOO_MANY_REQUESTS
