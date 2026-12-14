@@ -22,12 +22,16 @@ returns no sample of the model, the clock still advances and nothing is fed;
 
 Scrapes. The value Prometheus returns at a grid point is that of the newest
 scrape before it, which can be minutes old while ingestion stalls. A second
-query returns the time of that scrape, read from the counter of started
-requests. A grid point holds a sample only when
-its scrape is newer than the grid point before it: a value that an older
-scrape left behind feeds nothing, so a stalled Prometheus turns the series
-stale and is not read as intervals without traffic. A scrape is therefore
-less than one interval older than the grid point that holds it.
+query returns the time of that scrape for each frontend, read from its
+counter of started requests. A frontend has a sample at a grid point only
+when its scrape is newer than the grid point before it: a value that an
+older scrape left behind is not a sample. A grid point is fed when a
+frontend has a sample at it and no frontend returned an older scrape, so
+the series count every frontend Prometheus returns. A stalled Prometheus,
+or a stalled scrape of one frontend, therefore turns the series stale and
+is not read as intervals without traffic, and a scrape is less than one
+interval older than the grid point that holds it. When scrapes return, what
+a counter gained meanwhile is spread over the grid points in between (below).
 
 A series never adds more than it gained since its last sample:
 
@@ -117,15 +121,16 @@ def series_query(dynamo_namespace: str) -> str:
 
 
 def scrape_time_query(dynamo_namespace: str) -> str:
-    """The time of the newest scrape behind each grid point, per model.
+    """The time of the newest scrape behind each grid point, per model and
+    scrape target.
 
     Read from the counter of started requests alone: a scrape samples every
     series of a frontend at once, and ``timestamp()`` fails over series that
     differ only in their metric name.
     """
-    model = prometheus_names.labels.MODEL
+    by = ", ".join((prometheus_names.labels.MODEL, *_TARGET_LABELS))
     started = f"{STARTED}{{{_namespace_matcher(dynamo_namespace)}}}"
-    return f"max by ({model}) (timestamp({started}))"
+    return f"max by ({by}) (timestamp({started}))"
 
 
 class PrometheusSignalFeeder:
@@ -183,7 +188,7 @@ class PrometheusSignalFeeder:
                     first,
                     target,
                     model_name,
-                    self._scraped(scrapes, first, target, model_name),
+                    *self._scraped(scrapes, first, target, model_name),
                 )
                 # Nothing read leaves the series where they were: stale.
                 if newest is not None:
@@ -207,23 +212,32 @@ class PrometheusSignalFeeder:
 
     def _scraped(
         self, result: list[dict[str, Any]], first: int, last: int, model_name: str
-    ) -> list[int]:
-        """The grid points ``first`` .. ``last`` that hold a sample of the
-        model: those whose scrape is newer than the grid point before them."""
+    ) -> tuple[dict[_Target, set[int]], set[int]]:
+        """Of the grid points ``first`` .. ``last``: those at which each
+        scrape target of the model has a sample (its scrape is newer than
+        the grid point before), and those at which a target returned what an
+        older scrape left behind."""
         assert self._origin is not None
         step = self._step
         wanted_model = model_name.lower()
-        scraped = set()
+        sampled: dict[_Target, set[int]] = {}
+        left_behind: set[int] = set()
         for series in result or []:
-            model = (series.get("metric") or {}).get(prometheus_names.labels.MODEL)
+            labels = series.get("metric") or {}
+            model = labels.get(prometheus_names.labels.MODEL)
             if (model or "").lower() != wanted_model:
                 continue
+            scrape_target = tuple(labels.get(label, "") for label in _TARGET_LABELS)
+            points = sampled.setdefault(scrape_target, set())
             for timestamp, raw in series.get("values") or []:
                 j = round((float(timestamp) - self._origin) / step)
-                scraped_at = float(raw) - self._origin
-                if first <= j <= last and scraped_at > (j - 1) * step + 1e-6:
-                    scraped.add(j)
-        return sorted(scraped)
+                if not first <= j <= last:
+                    continue
+                if float(raw) - self._origin > (j - 1) * step + 1e-6:
+                    points.add(j)
+                else:
+                    left_behind.add(j)
+        return sampled, left_behind
 
     def _read(
         self,
@@ -231,12 +245,15 @@ class PrometheusSignalFeeder:
         first: int,
         last: int,
         model_name: str,
-        scraped: list[int],
+        sampled: dict[_Target, set[int]],
+        left_behind: set[int],
     ) -> Optional[int]:
         """Feed the bins after grid point ``first`` from the samples at grid
-        points ``first`` .. ``last``. ``scraped`` are the grid points that
-        hold a sample of the model. Returns the newest grid point fed, the
-        newest of them; None when there is none."""
+        points ``first`` .. ``last``. ``sampled`` are the grid points at
+        which each scrape target has a sample, ``left_behind`` those at
+        which one returned an older scrape. Returns the newest grid point
+        fed, the newest with a sample and without an older scrape; None
+        when there is none."""
         assert self._origin is not None
         step = self._step
         wanted_model = model_name.lower()
@@ -245,6 +262,8 @@ class PrometheusSignalFeeder:
         per_series: list[tuple[str, str, _SeriesKey, _Target, dict[int, float]]] = []
         # The grid points every scrape target has a sample at in this read.
         target_points: dict[_Target, set[int]] = {}
+        complete = set().union(*sampled.values()) - left_behind
+        newest = max(complete, default=first)
         for series in result or []:
             labels = dict(series.get("metric") or {})
             name = labels.pop("__name__", "")
@@ -260,15 +279,17 @@ class PrometheusSignalFeeder:
                 le = labels.get("status", "")
             key: _SeriesKey = (name, tuple(sorted(labels.items())) + (("le", le),))
             scrape_target = tuple(labels.get(label, "") for label in _TARGET_LABELS)
+            scraped = sampled.get(scrape_target, ())
             points: dict[int, float] = {}
             for timestamp, raw in series.get("values") or []:
                 value = float(raw)
                 j = round((float(timestamp) - self._origin) / step)
-                if math.isfinite(value) and first <= j <= last:
+                # What an older scrape left behind is not a sample. The grid
+                # points after the newest one fed are read again.
+                if math.isfinite(value) and first <= j <= newest and j in scraped:
                     points[j] = value
             per_series.append((name, le, key, scrape_target, points))
             target_points.setdefault(scrape_target, set()).update(points)
-        newest = max(scraped, default=first)
         # Bucket edges of each histogram: the ``le`` set most pods agree on.
         pod_edges: dict[str, dict[tuple, set[str]]] = {}
         for name, le, key, _target, _points in per_series:
@@ -336,7 +357,7 @@ class PrometheusSignalFeeder:
             t for t, seen in self._target_seen.items() if seen < horizon
         ]:
             del self._target_seen[scrape_target]
-        return newest if scraped else None
+        return newest if complete else None
 
     def _scraped_before(
         self, scrape_target: _Target, j: int, points: set[int]

@@ -3279,28 +3279,6 @@ class PlannerConfig(BaseModel):
                         f"{policy} refuses feedback older than 10 s; "
                         "burst_scaling.signals.lag_scrapes must be 1"
                     )
-            if self.max_gpu_budget <= 0:
-                # Without a GPU budget the replica bounds alone limit the
-                # fleets, so their number is known here. With one it depends
-                # on the GPUs of a worker: the policy counts them when it is
-                # built.
-                disagg = self.mode == "disagg"
-                fleets = feasible_fleet_count(
-                    topology=self.mode,
-                    gpu_budget=2 * settings.max_replicas,
-                    prefill_gpus=1 if disagg else 0,
-                    decode_gpus=1,
-                    min_prefill=max(1, self.effective_prefill_min_endpoint),
-                    max_prefill=settings.max_replicas,
-                    min_decode=max(1, self.effective_decode_min_endpoint),
-                    max_decode=settings.max_replicas,
-                )
-                if fleets > MAX_POLICY_FLEETS:
-                    raise ValueError(
-                        f"{policy}.max_replicas={settings.max_replicas} leaves "
-                        f"more than {MAX_POLICY_FLEETS} fleets without a GPU "
-                        "budget; lower it or set max_gpu_budget"
-                    )
             errors = self.fleet_policy_limit_errors(
                 *self.active_min_endpoints(), self.max_gpu_budget
             )
@@ -3938,11 +3916,20 @@ class PlannerConfig(BaseModel):
         prefill_min_endpoint: Optional[int],
         decode_min_endpoint: Optional[int],
         max_gpu_budget: int,
+        prefill_gpus: Optional[int] = None,
+        decode_gpus: Optional[int] = None,
     ) -> list[str]:
         """Why the enabled whole-fleet policy cannot run within these limits,
-        at startup and after a runtime update: ``agent_scaling`` needs a GPU
-        budget, and a policy plans at most ``max_replicas`` workers of a
-        pool."""
+        at startup and after a runtime update.
+
+        ``agent_scaling`` needs a GPU budget, a policy plans at most
+        ``max_replicas`` workers of a pool, and the limits must leave it
+        between one and ``MAX_POLICY_FLEETS`` fleets to choose from. Without
+        a GPU budget the replica bounds alone limit the fleets. With one
+        their number depends on the GPUs of a worker (``prefill_gpus``,
+        ``decode_gpus``): it is checked where they are known, and by the
+        policy when it is built.
+        """
         policy = self.fleet_policy()
         if policy is None:
             return []
@@ -3960,6 +3947,51 @@ class PlannerConfig(BaseModel):
                 f"{policy}.max_replicas ({limit}) is below the minimum endpoints "
                 f"({max(floors)})"
             )
+        if errors:
+            return errors
+        disagg = self.mode == "disagg"
+        bounds: dict[str, Any] = {
+            "topology": self.mode,
+            # Neither policy plans a pool without workers.
+            "min_prefill": max(1, prefill_min_endpoint or 0),
+            "max_prefill": limit,
+            "min_decode": max(1, decode_min_endpoint or 0),
+            "max_decode": limit,
+        }
+        if max_gpu_budget <= 0:
+            fleets = feasible_fleet_count(
+                gpu_budget=2 * limit,
+                prefill_gpus=1 if disagg else 0,
+                decode_gpus=1,
+                **bounds,
+            )
+            if fleets > MAX_POLICY_FLEETS:
+                errors.append(
+                    f"{policy}.max_replicas={limit} leaves more than "
+                    f"{MAX_POLICY_FLEETS} fleets without a GPU budget; lower it "
+                    "or set max_gpu_budget"
+                )
+        elif decode_gpus and (prefill_gpus or not disagg):
+            fleets = feasible_fleet_count(
+                gpu_budget=max_gpu_budget,
+                prefill_gpus=prefill_gpus if disagg else 0,
+                decode_gpus=decode_gpus,
+                **bounds,
+            )
+            if fleets == 0:
+                smallest = bounds["min_decode"] * decode_gpus + (
+                    bounds["min_prefill"] * (prefill_gpus or 0) if disagg else 0
+                )
+                errors.append(
+                    f"max_gpu_budget={max_gpu_budget} is below the {smallest} "
+                    f"GPUs of the smallest fleet {policy} plans"
+                )
+            elif fleets > MAX_POLICY_FLEETS:
+                errors.append(
+                    f"{policy}.max_replicas={limit} and max_gpu_budget="
+                    f"{max_gpu_budget} leave more than {MAX_POLICY_FLEETS} "
+                    "fleets; lower one of them"
+                )
         return errors
 
     def reads_frontend_series(self) -> bool:

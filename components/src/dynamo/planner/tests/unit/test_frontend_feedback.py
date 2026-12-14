@@ -166,6 +166,33 @@ def test_workers_that_left_an_unsettled_fleet_are_taken_to_drain():
     assert draining == {0: [], 5: [1], 10: [1], 15: []}
 
 
+def test_a_sample_can_name_the_workers_of_its_own_interval():
+    # A worker drains until some time after 10 s. The scrape of 5 s to 10 s
+    # is read at 15 s, when the inventory no longer counts the worker.
+    draining = WorkerCounts(
+        ready_num_decode=1, expected_num_decode=1, draining_num_decode=1
+    )
+    settled = WorkerCounts(ready_num_decode=1, expected_num_decode=1)
+    named = {}
+    for over_interval in (False, True):
+        series, translator = signals(), feedback(fleet_over_interval=over_interval)
+        for now in range(0, 31, 5):
+            scrape(series, now + 5, ttfts_s=[0.2])
+            series.advance(now)
+            translator.observe_fleet(now, draining if now <= 10 else settled)
+            for sample in translator.samples(series, now):
+                if sample["kind"] != "baseline":
+                    named.setdefault(over_interval, {})[
+                        sample["sampled_at_ms"] / 1000
+                    ] = sample["draining_decode_ids"]
+
+    # By the inventory of the tick that reads it: the scrape that ended at
+    # 10 s looks like one of a steady fleet.
+    assert named[False] == {5: [1], 10: [], 15: [], 20: [], 25: []}
+    # By the inventories around its interval: steady from 15 s on.
+    assert named[True] == {5: [1], 10: [1], 15: [1], 20: [], 25: []}
+
+
 def test_samples_carry_the_planners_clock():
     # A live feeder counts from its own origin; the planner's clock is the epoch.
     series, translator = signals(), feedback()

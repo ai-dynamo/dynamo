@@ -162,6 +162,10 @@ class _PolicyEnginePropose:
     plugin_id = ""
     reason = ""
     setting = ""
+    # Whether a frontend-feedback sample names the workers of its own
+    # interval, and not those of the inventory it is read with
+    # (``FrontendFeedback``).
+    fleet_over_interval = False
 
     def __init__(
         self,
@@ -325,6 +329,7 @@ class _PolicyEnginePropose:
                 itl_ms=self._config.itl_ms,
                 prefill_gpus=limits["prefill_gpus"],
                 decode_gpus=limits["decode_gpus"],
+                fleet_over_interval=self.fleet_over_interval,
             )
         self._frontend_feedback.observe_fleet(
             tick_input.now_s, tick_input.worker_counts
@@ -477,6 +482,8 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
     plugin_id = "builtin_mpc_propose"
     reason = "mpc_scale"
     setting = "mpc_scaling"
+    # The MPC calibrates its latency model on the intervals of a steady fleet.
+    fleet_over_interval = True
 
     def __init__(
         self,

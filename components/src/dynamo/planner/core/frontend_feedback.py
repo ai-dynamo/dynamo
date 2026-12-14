@@ -30,6 +30,11 @@ mean ITL. What it gives approximately:
   A worker that drains holds its GPU and is counted where the inventory
   says so (``WorkerCounts.draining_num_*``). Where it does not, the workers
   that left the fleet are taken to drain until the inventory is settled;
+* the workers a sample names are those of the inventory when it is read,
+  one scrape lag after its interval. With ``fleet_over_interval`` they are
+  those of the inventories around the interval instead: a worker that
+  started or drained in it is named so, also when it is ready or gone by
+  the time the sample is read;
 * a request of one output token cannot be told apart from the others;
 * a stream that fails or is cancelled after its first tokens is ended and
   not completed, but its TTFT and token gaps are in the histograms the
@@ -50,6 +55,8 @@ from dynamo.planner.core.live_signals import LiveSignals, ScrapeBin
 from dynamo.planner.core.types import WorkerCounts
 
 MAX_PAIRS = 64
+# Fleet observations kept for the samples that are still to be read.
+_FLEET_HISTORY = 1024
 # A latency just outside its objective, for a synthesized pair.
 _OUTSIDE = 1.0 + 1e-6
 
@@ -144,10 +151,16 @@ class FrontendFeedback:
         itl_ms: float,
         prefill_gpus: int,
         decode_gpus: int,
+        fleet_over_interval: bool = False,
     ) -> None:
+        """``fleet_over_interval``: name in a sample the workers of its own
+        interval, for a policy that judges whether the fleet was steady in
+        it. Off, a sample names the workers of the inventory it is read
+        with, for a policy that budgets GPUs on the newest sample."""
         self._ttft_ms = ttft_ms
         self._itl_ms = itl_ms
         self._gpus = (prefill_gpus, decode_gpus)
+        self._fleet_over_interval = fleet_over_interval
         self._next_bin: Optional[int] = None
         self._baseline_sent = False
         # Cumulative counters of the samples, and what a whole count leaves over.
@@ -165,6 +178,10 @@ class FrontendFeedback:
         self._fleet = {"prefill": (0, 0, 0), "decode": (0, 0, 0)}
         # The fleet of each pool when its inventory was last settled.
         self._settled: dict[str, Optional[int]] = {"prefill": None, "decode": None}
+        # (planner time, fleet) at every fleet observation.
+        self._fleets: deque[tuple[float, dict[str, tuple[int, int, int]]]] = deque(
+            maxlen=_FLEET_HISTORY
+        )
 
     def observe_fleet(self, now_s: float, workers: Optional[WorkerCounts]) -> None:
         """Take the worker counts of a tick: GPUs are charged at these counts
@@ -179,9 +196,7 @@ class FrontendFeedback:
                 self._gpu_seconds.append((now_s, total + rate * (now_s - at)))
         else:
             self._gpu_seconds.append((now_s, 0.0))
-        if workers is None:
-            return
-        for role in ("prefill", "decode"):
+        for role in ("prefill", "decode") if workers is not None else ():
             ready = getattr(workers, f"ready_num_{role}") or 0
             expected = getattr(workers, f"expected_num_{role}")
             fleet = max(ready, expected or ready)
@@ -194,6 +209,30 @@ class FrontendFeedback:
                 # workers that left the fleet may still hold their GPUs.
                 draining = max(0, settled - fleet)
             self._fleet[role] = (ready, fleet - ready, draining)
+        self._fleets.append((now_s, dict(self._fleet)))
+
+    def _fleet_over(
+        self, start_s: float, end_s: float
+    ) -> dict[str, tuple[int, int, int]]:
+        """The fleet of an interval, from the observation in effect when it
+        began to the first one after its end: the workers that were ready
+        at each of them, those that were ready or starting at only some
+        (they started, or left), and the most that drained."""
+        seen = self._fleets
+        while len(seen) > 1 and seen[1][0] <= start_s:
+            seen.popleft()
+        around = []
+        for at, fleet in seen:
+            around.append(fleet)
+            if at >= end_s:
+                break
+        over = {}
+        for role in ("prefill", "decode"):
+            ready = min(fleet[role][0] for fleet in around)
+            size = max(fleet[role][0] + fleet[role][1] for fleet in around)
+            draining = max(fleet[role][2] for fleet in around)
+            over[role] = (ready, size - ready, draining)
+        return over
 
     def _gpu_seconds_at(self, time_s: float) -> float:
         """Cumulative GPU-seconds at ``time_s``, between the observed ticks."""
@@ -236,7 +275,10 @@ class FrontendFeedback:
 
     def _sample(self, kind: str, start_s: float, end_s: float) -> dict[str, Any]:
         ids = {}
-        for role, (ready, starting, draining) in self._fleet.items():
+        fleets = self._fleet
+        if self._fleet_over_interval and self._fleets:
+            fleets = self._fleet_over(start_s, end_s)
+        for role, (ready, starting, draining) in fleets.items():
             fleet = ready + starting
             ids[f"active_{role}_ids"] = list(range(ready))
             ids[f"starting_{role}_ids"] = list(range(ready, fleet))

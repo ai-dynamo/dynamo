@@ -534,22 +534,30 @@ async def test_a_fleet_policy_keeps_its_request_count_without_an_itl():
 
 
 @pytest.mark.asyncio
-async def test_a_fleet_policy_reads_no_traffic_without_the_request_lengths():
+async def test_a_fleet_policy_keeps_its_request_count_without_an_output_length():
     series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
     for end_s in (20, 25, 30):
         series.add_started(end_s, 60.0)
     series.advance(30.0)
     provider, patches = _policy_provider(5, series)
-    client = provider.prometheus_traffic_client
-    client.get_avg_output_sequence_tokens.return_value = math.nan
+    output_length = provider.prometheus_traffic_client.get_avg_output_sequence_tokens
+    observed = []
     try:
         await provider.refresh_live_signals()
-        observation = await provider.collect_traffic()
+        # Requests started and none has ended in the window, then some
+        # ended, then none again.
+        for length in (math.nan, 20.0, math.nan):
+            output_length.return_value = length
+            observed.append(await provider.collect_traffic())
     finally:
         for started_patch in patches:
             started_patch.stop()
 
-    assert observation is None
+    # The requests that started are counted each time. Their output length
+    # is the last one measured, and 0 before any was.
+    assert [observation.num_req for observation in observed] == [60.0] * 3
+    assert [observation.osl for observation in observed] == [0.0, 20.0, 20.0]
+    assert [observation.isl for observation in observed] == [100.0] * 3
 
 
 @pytest.mark.asyncio

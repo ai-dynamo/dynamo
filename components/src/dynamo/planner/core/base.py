@@ -59,6 +59,7 @@ from dynamo.planner.monitoring.planner_metrics import PlannerPrometheusMetrics
 from dynamo.planner.offline.trace_data import extract_traffic_observations_from_trace
 from dynamo.planner.reconfiguration import (
     PlannerReconfiguration,
+    fleet_policy_errors,
     live_retune_sla_errors,
     runtime_candidate_errors,
     runtime_configuration_errors,
@@ -590,12 +591,21 @@ class NativePlannerBase:
         max_gpu_budget: int,
     ) -> list[str]:
         capabilities = self._build_worker_capabilities()
+        # A whole-fleet policy has limits of its own: it plans at most its
+        # max_replicas workers of a pool, agent_scaling needs a GPU budget,
+        # and the budget must hold the smallest fleet the policy plans.
         return runtime_configuration_errors(
             prefill_min_endpoint,
             decode_min_endpoint,
             min_gpu_budget,
             max_gpu_budget,
             self.config.total_gpu_power_limit,
+            capabilities,
+        ) + fleet_policy_errors(
+            self.config,
+            prefill_min_endpoint,
+            decode_min_endpoint,
+            max_gpu_budget,
             capabilities,
         )
 
@@ -789,12 +799,6 @@ class NativePlannerBase:
                     decode_min_endpoint,
                     min_gpu_budget,
                     max_gpu_budget,
-                )
-                # As at startup: a whole-fleet policy plans at most its
-                # max_replicas workers of a pool, and agent_scaling needs a
-                # GPU budget.
-                errors += self.config.fleet_policy_limit_errors(
-                    prefill_min_endpoint, decode_min_endpoint, max_gpu_budget
                 )
                 if errors:
                     raise _MinimumEndpointValidationError("; ".join(errors))

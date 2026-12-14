@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from concurrent.futures import wait
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -34,6 +33,7 @@ from dynamo.planner.config.planner_config import (
     AIS_PERF_MODEL_FROM_ENGINE,
     PlannerConfig,
 )
+from dynamo.planner.control_api import _MinimumEndpointValidationError
 from dynamo.planner.core import agent_scaling, mpc_scaling
 from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
 from dynamo.planner.core.base import NativePlannerBase
@@ -50,6 +50,7 @@ from dynamo.planner.core.types import (
     WorkerCounts,
 )
 from dynamo.planner.environment.state import DeploymentState
+from dynamo.planner.errors import DeploymentValidationError
 from dynamo.planner.offline.replay_adapter import ReplayPlannerAdapter
 from dynamo.planner.offline.replay_signals import ReplaySignalFeeder
 from dynamo.planner.plugins.builtins import policy_engines
@@ -61,6 +62,7 @@ from dynamo.planner.plugins.types import (
     PipelineContext,
     ProposeStageRequest,
 )
+from dynamo.planner.reconfiguration import candidate_config
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -727,6 +729,7 @@ async def _until(event):
         await asyncio.sleep(0.001)
 
 
+@pytest.mark.timeout(30)
 async def test_the_mpc_search_leaves_the_event_loop_to_other_tasks(slow_search):
     call = asyncio.create_task(slow_search.plugin.Propose(slow_search.request))
     # The loop runs this test while the search is at work.
@@ -740,6 +743,7 @@ async def test_the_mpc_search_leaves_the_event_loop_to_other_tasks(slow_search):
     assert [target.replicas for target in response.override.targets] == [3]
 
 
+@pytest.mark.timeout(30)
 async def test_an_mpc_decision_that_comes_too_late_is_not_applied(slow_search):
     plugin, request = slow_search.plugin, slow_search.request
     call = asyncio.create_task(plugin.Propose(request))
@@ -755,7 +759,7 @@ async def test_an_mpc_decision_that_comes_too_late_is_not_applied(slow_search):
     assert "still running" in held.reject.reason
 
     slow_search.finish.set()
-    wait([plugin._search])
+    await asyncio.wait_for(asyncio.wrap_future(plugin._search), timeout=5)
     # Its decision was dropped; the tick after it decides again.
     slow_search.searching.clear()
     response = await plugin.Propose(request)
@@ -1442,7 +1446,9 @@ async def test_a_runtime_minimum_above_the_policys_replicas_is_refused():
         agent_scaling={**FRONTEND_AGENT, "max_replicas": 2}, min_endpoint=1
     )
 
-    with pytest.raises(Exception, match="max_replicas .2. is below"):
+    with pytest.raises(
+        _MinimumEndpointValidationError, match="max_replicas .2. is below"
+    ):
         await planner.patch_min_endpoints({"min_endpoint": 3})
     assert planner.config.min_endpoint == 1
     assert (await planner.patch_min_endpoints({"min_endpoint": 2}))["min_endpoint"] == 2
@@ -1451,10 +1457,55 @@ async def test_a_runtime_minimum_above_the_policys_replicas_is_refused():
 async def test_a_runtime_budget_the_agent_cannot_run_with_is_refused():
     planner = live_planner(agent_scaling=FRONTEND_AGENT, max_gpu_budget=8)
 
-    with pytest.raises(Exception, match="agent_scaling requires max_gpu_budget"):
+    # The control API answers this error, and no other, with a 422.
+    with pytest.raises(
+        _MinimumEndpointValidationError, match="agent_scaling requires max_gpu_budget"
+    ):
         await planner.patch_min_endpoints({"max_gpu_budget": -1})
     # The config the policy runs with is the one from before the request.
     assert planner.config.max_gpu_budget == 8
     assert (await planner.patch_min_endpoints({"max_gpu_budget": 16}))[
         "max_gpu_budget"
     ] == 16
+
+
+async def test_a_budget_below_the_policys_smallest_fleet_is_refused():
+    # Without a minimum endpoint the minimum footprint is no GPU, and a
+    # policy still plans one worker: 8 GPUs here.
+    settings = {"agent_scaling": FRONTEND_AGENT, "min_endpoint": 0}
+    planner = live_planner(**settings, max_gpu_budget=8)
+    too_small = "max_gpu_budget=4 is below the 8 GPUs of the smallest fleet"
+
+    with pytest.raises(_MinimumEndpointValidationError, match=too_small):
+        await planner.patch_min_endpoints({"max_gpu_budget": 4})
+    assert planner.config.max_gpu_budget == 8
+    with pytest.raises(ValueError, match=too_small):
+        planner.validate_runtime_candidate(
+            candidate_config(planner.config, {"max_gpu_budget": 4})
+        )
+    with pytest.raises(DeploymentValidationError, match=too_small):
+        live_planner(
+            **settings, max_gpu_budget=4
+        )._validate_min_endpoint_budgets_at_startup()
+
+
+async def test_removing_the_gpu_budget_keeps_the_ceiling_on_the_fleets():
+    def planner(max_replicas):
+        return live_planner(
+            mode="disagg",
+            ais_perf_model=PERF_MODEL,
+            mpc_scaling={"enabled": True, "max_replicas": max_replicas},
+            max_gpu_budget=64,
+        )
+
+    # 400 x 400 fleets without a budget: startup refuses that config too.
+    wide = planner(400)
+    with pytest.raises(
+        _MinimumEndpointValidationError,
+        match=f"more than {MAX_POLICY_FLEETS} fleets without a GPU budget",
+    ):
+        await wide.patch_min_endpoints({"max_gpu_budget": -1})
+    assert wide.config.max_gpu_budget == 64
+    assert (await planner(16).patch_min_endpoints({"max_gpu_budget": -1}))[
+        "max_gpu_budget"
+    ] == -1

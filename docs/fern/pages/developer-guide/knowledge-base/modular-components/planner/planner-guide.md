@@ -222,9 +222,11 @@ Requirements and limits:
   largest bucket edge that is not above `ttft_ms`, so choose `ttft_ms` at or just above an edge.
 - Prometheus must scrape the frontend at `signals.scrape_interval_seconds`. When Prometheus returns
   nothing newer than `signals.max_staleness_seconds`, the options stand down until samples arrive;
-  a utilization that `sla_feedback` calibrated stays in force meanwhile. An interval counts only
-  when a scrape was taken in it: while ingestion stalls, Prometheus repeats the last scrape, which
-  is not read as intervals without traffic.
+  a utilization that `sla_feedback` calibrated stays in force meanwhile. An interval is read only
+  when every frontend that Prometheus returns was scraped in it: while Prometheus, or the scrape
+  of one frontend, stalls, Prometheus repeats the last scrape, and nothing is read. When scrapes
+  return, the requests counted meanwhile are spread evenly over the intervals of the gap, so a
+  stall is read neither as intervals without traffic nor as a burst after it.
 - The section is fixed at startup, and a config that enables an option cannot use `retune`.
 
 | Next | Guide |
@@ -305,18 +307,20 @@ Requirements and limits:
   (`burst_scaling.signals.scrape_interval_seconds`), and a scrape is read one scrape later
   (`lag_scrapes: 1`). While the newest sample is older than 10 seconds when the series are
   read, the policy holds the fleet; `burst_scaling.signals.max_staleness_seconds` does not
-  change that limit. A sample is dated at the end of its 5-second interval and holds a scrape
-  taken in that interval, so the scrape itself can be up to 5 seconds older. An interval without
-  a scrape yields no sample: when ingestion stalls, the policy holds the fleet after 10 seconds
-  instead of reading intervals without traffic.
+  change that limit. A sample is dated at the end of its 5-second interval and holds scrapes
+  taken in that interval, so a scrape can be up to 5 seconds older. While Prometheus, or the
+  scrape of one frontend, stalls, no sample is produced, and the policy holds the fleet after
+  10 seconds instead of reading intervals without traffic. When scrapes return, the intervals
+  of the gap get their samples, with the requests counted meanwhile spread evenly over them.
 - The first requests that end with a new status or error type create a series on the frontend.
   Such a series counts from zero when the frontend was scraped before, so its first requests
   are counted.
 - A live Planner takes the request rate from the same series, under the same 10-second
   limit: the requests the frontend started over the policy's `adjustment_interval_seconds`,
   rounded up to whole scrape intervals, up to the newest readable scrape. The request lengths
-  and the KV hit rate are averages over `throughput_adjustment_interval_seconds`; the request
-  rate is kept when that window has no ITL, as with responses of one token. Replay hands
+  and the KV hit rate are averages over `throughput_adjustment_interval_seconds`. The request
+  rate is kept when that window has no ITL, as with responses of one token, and when no request
+  ended in it: the policy then gets the request lengths that were last measured. Replay hands
   a policy the requests of its interval as the simulator counts them, without the scrape lag.
 - `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay
   only: a live Planner refuses it at startup. It is scored against the SLA of the replay, so set
@@ -336,7 +340,9 @@ Requirements and limits:
 - The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,
   or the SLA targets builds the policy again: it applies from the next decision, and a policy
   on frontend feedback first waits for the scrapes that begin after the change. A minimum above
-  `max_replicas` is rejected, and so is a `max_gpu_budget` that `agent_scaling` cannot run with.
+  `max_replicas` is rejected, and so is a `max_gpu_budget` that the policy cannot run with: one
+  below the GPUs of the smallest fleet it plans, or none where `agent_scaling` is on or the
+  replica bounds alone leave more than 100,000 fleets.
 
 | Next | Guide |
 |---|---|

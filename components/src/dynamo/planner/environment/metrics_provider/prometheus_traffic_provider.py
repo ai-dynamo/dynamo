@@ -8,7 +8,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, TypeGuard
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.live_signals import LiveSignals
@@ -24,6 +24,12 @@ from dynamo.planner.monitoring.burst_signals import PrometheusSignalFeeder
 from dynamo.planner.monitoring.traffic_metrics import Metrics, PrometheusAPIClient
 
 logger = logging.getLogger(__name__)
+
+
+def _measured(length: Optional[float]) -> TypeGuard[float]:
+    """Whether an average request length was measured: a window in which no
+    request ended has none (NaN), and an idle one is read as 0."""
+    return length is not None and math.isfinite(length) and length > 0
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,9 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         # Feeder of the frontend series the burst_scaling options read;
         # built on first use.
         self._signal_feeder: Optional[PrometheusSignalFeeder] = None
+        # The request lengths (input, output) a whole-fleet policy was last
+        # given as measured; 0 before any were.
+        self._request_lengths = (0.0, 0.0)
         self.config = config
         self.state_source = state_source
         self.metrics_state = metrics_state
@@ -104,12 +113,15 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
             # The policy counts its requests on the frontend series and reads
             # its latencies from its feedback: of this pull it needs the
             # request lengths. An undefined ITL, which a window of one-token
-            # responses has, does not make them unusable.
+            # responses has, does not make them unusable. A window in which
+            # no request ended has no lengths: the requests that started in
+            # it are still counted, with the lengths that were last measured.
             num_req = None
-            usable = not any(v is None or math.isnan(v) for v in (isl, osl))
-        else:
-            usable = num_req is not None and m.is_valid()
-        if isl is None or osl is None or not usable:
+            last_isl, last_osl = self._request_lengths
+            isl = isl if _measured(isl) else last_isl
+            osl = osl if _measured(osl) else last_osl
+            self._request_lengths = (isl, osl)
+        elif isl is None or osl is None or num_req is None or not m.is_valid():
             logger.info("Metrics contain None or NaN values, skipping")
             return None
 
@@ -117,15 +129,25 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         accept_length_str = (
             f"{m.accept_length:.3f}" if m.accept_length is not None else "n/a"
         )
-        logger.info(
-            "Observed num_req: %s isl: %.2f osl: %.2f kv_hit_rate: %s "
-            "accept_length: %s",
-            "n/a" if m.num_req is None else f"{m.num_req:.2f}",
-            isl,
-            osl,
-            hit_rate_str,
-            accept_length_str,
-        )
+        if m.num_req is None:
+            logger.info(
+                "Observed num_req: n/a isl: %.2f osl: %.2f kv_hit_rate: %s "
+                "accept_length: %s",
+                isl,
+                osl,
+                hit_rate_str,
+                accept_length_str,
+            )
+        else:
+            logger.info(
+                "Observed num_req: %.2f isl: %.2f osl: %.2f kv_hit_rate: %s "
+                "accept_length: %s",
+                m.num_req,
+                isl,
+                osl,
+                hit_rate_str,
+                accept_length_str,
+            )
 
         window_s: float = duration_s
         if policy is not None and reads_series:
