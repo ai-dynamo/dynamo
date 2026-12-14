@@ -176,7 +176,9 @@ impl CaseWorker {
     }
 
     /// Omit the host's load observation for this worker so `WorkerLoadInput::is_available()`
-    /// returns `false`.
+    /// returns `false`. The last call wins: a load builder (`active_requests`,
+    /// `active_prefill_tokens`, `active_decode_blocks`) called after this one makes the worker
+    /// observed again, with the other load values at zero.
     pub fn without_load_observation(mut self) -> Self {
         self.load = None;
         self
