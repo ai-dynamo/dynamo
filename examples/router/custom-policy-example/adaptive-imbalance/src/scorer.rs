@@ -4,7 +4,8 @@
 //! Scores candidates with the current weights and feeds the per-worker load snapshot the loop reads.
 //! Per request it takes one guard read of the weights; it stores a new load sample at most once per
 //! `interval`, the rate at which the loop reads it. While the loop is engaged over workers that
-//! advertise different capacities, it also looks up each candidate's capacity.
+//! advertise different capacities, it also looks up the capacity of each candidate that has
+//! requests in flight.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -118,7 +119,7 @@ impl WorkerScorer for AdaptiveScorer {
         let block_size = request.block_size() as f64;
         let isl_tokens = request.info().isl_tokens();
         // Set only while the loop is engaged over workers that advertise different capacities, so
-        // every other request skips the capacity lookup per candidate.
+        // every other request skips the capacity lookups.
         let capacity_spread = weights
             .reference_slots
             .map(|reference| (weights.split * self.spread_active_request_weight, reference));
@@ -155,7 +156,10 @@ impl WorkerScorer for AdaptiveScorer {
                 load.decode_cost_blocks(),
                 active_requests,
             );
-            if let Some((spread_weight, reference_slots)) = capacity_spread {
+            // An idle worker adds nothing to the spread, so its capacity is not looked up.
+            if let Some((spread_weight, reference_slots)) = capacity_spread
+                && active_requests > 0.0
+            {
                 worker_cost += capacity_spread_cost(
                     spread_weight,
                     active_requests,

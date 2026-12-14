@@ -20,7 +20,7 @@ pub struct Weights {
     /// The largest `max_num_seqs` the observed workers advertise, while the loop is engaged with a
     /// positive `spread_active_request_weight` and they advertise different ones; `None` otherwise.
     /// With it the scorer counts a worker's requests in the spread relative to its slots, which
-    /// costs it one capacity lookup per candidate.
+    /// costs it one capacity lookup per candidate with requests in flight.
     pub reference_slots: Option<u64>,
 }
 
