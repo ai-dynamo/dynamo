@@ -276,7 +276,7 @@ async fn video_boundary_matches_the_decoded_store() {
     )
     .unwrap();
     let contract: SglangQwenVideoProcessorContract = serde_json::from_value(json!({
-        "placeholder_target": "bare_video_token", "resize_mode": "legacy_ceil",
+        "placeholder_target": "bare_video_token", "resize_mode": "round_ties_even",
         "runless_boundary_hash": "tokens_only",
         "sglang_preprocess": {"image_factor": 28, "video_min_pixels": 100352,
             "video_max_pixels": 602112, "video_total_pixels": 90316800, "frame_factor": 2,
