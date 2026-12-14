@@ -899,15 +899,18 @@ where
                 match error_outcome(error_type) {
                     "cancelled" => tracing::debug!(
                         error_type = error_type_name,
-                        "Failed to generate response stream: {detail}"
+                        error = %detail,
+                        "Failed to generate response stream"
                     ),
                     "rejected" => tracing::warn!(
                         error_type = error_type_name,
-                        "Failed to generate response stream: {detail}"
+                        error = %detail,
+                        "Failed to generate response stream"
                     ),
                     _ => tracing::error!(
                         error_type = error_type_name,
-                        "Failed to generate response stream: {detail}"
+                        error = %detail,
+                        "Failed to generate response stream"
                     ),
                 }
 

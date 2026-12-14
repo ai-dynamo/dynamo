@@ -322,11 +322,11 @@ impl AnthropicHandlerError {
             }
         };
         if err.log_as_error() {
-            tracing::error!(status = %status, "Anthropic {err}: {details}");
+            tracing::error!(status = %status, error = %err, details = %details, "Anthropic request failed");
         } else if matches!(err, SanitizedError::Cancelled) {
-            tracing::debug!(status = %status, "Anthropic {err}: {details}");
+            tracing::debug!(status = %status, error = %err, details = %details, "Anthropic request failed");
         } else {
-            tracing::warn!(status = %status, "Anthropic {err}: {details}");
+            tracing::warn!(status = %status, error = %err, details = %details, "Anthropic request failed");
         }
         Self::new(
             class,
@@ -1437,11 +1437,11 @@ fn anthropic_sanitized_error_with_details_unrecorded(
 ) -> Response {
     let status = err.status();
     if err.log_as_error() {
-        tracing::error!(status = %status, "Anthropic {err}: {details}");
+        tracing::error!(status = %status, error = %err, details = %details, "Anthropic request failed");
     } else if matches!(err, SanitizedError::Cancelled) {
-        tracing::debug!(status = %status, "Anthropic {err}: {details}");
+        tracing::debug!(status = %status, error = %err, details = %details, "Anthropic request failed");
     } else {
-        tracing::warn!(status = %status, "Anthropic {err}: {details}");
+        tracing::warn!(status = %status, error = %err, details = %details, "Anthropic request failed");
     }
     (
         status,

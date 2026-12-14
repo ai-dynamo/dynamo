@@ -165,6 +165,11 @@ struct InferenceReadinessState {
 
 impl InferenceReadinessState {
     fn rejection(&self, request: &axum::extract::Request) -> axum::response::Response {
+        // This middleware runs outside the inference `TraceLayer`, so enter a request span
+        // here: the rejection log then carries the request and trace ids, and the response
+        // reuses the span's request id.
+        let span = make_inference_request_span(request);
+        let _entered = span.enter();
         // Records the unavailable failure once; the protocol bodies below must not record again.
         let (status, axum::Json(error)) = super::openai::ErrorMessage::_service_unavailable();
         let Some(protocol) = self
@@ -3261,6 +3266,46 @@ mod tests {
         let body = response.into_body();
         assert_eq!(body.size_hint().exact(), Some(4));
         assert_eq!(body.collect().await.unwrap().to_bytes(), "data");
+    }
+
+    #[test]
+    fn readiness_rejection_logs_inside_the_request_span() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let service = HttpService::builder().build().unwrap();
+        let readiness = InferenceReadinessState {
+            state: service.state_clone(),
+            mounted_protocols: Default::default(),
+        };
+        let request = axum::http::Request::post("/v1/chat/completions")
+            .header("x-request-id", "readiness-probe")
+            .body(Body::empty())
+            .unwrap();
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        let response =
+            tracing::subscriber::with_default(subscriber, || readiness.rejection(&request));
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let line = logs
+            .lines()
+            .find(|line| line.contains("Service is not ready"))
+            .unwrap_or_else(|| panic!("no readiness rejection line:\n{logs}"));
+        assert!(line.contains("http-request{"), "{line}");
+        assert!(line.contains("readiness-probe"), "{line}");
+        assert!(line.contains("request_id="), "{line}");
     }
 
     #[tokio::test]

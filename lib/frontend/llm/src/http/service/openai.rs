@@ -837,11 +837,11 @@ impl ErrorMessage {
             record_local_failure(sanitized_error_class(err));
         }
         if err.log_as_error() {
-            tracing::error!(status = %status, "{err}: {details}");
+            tracing::error!(status = %status, error = %err, details = %details, "Request failed");
         } else if matches!(err, SanitizedError::Cancelled) {
-            tracing::debug!(status = %status, "{err}: {details}");
+            tracing::debug!(status = %status, error = %err, details = %details, "Request failed");
         } else {
-            tracing::warn!(status = %status, "{err}: {details}");
+            tracing::warn!(status = %status, error = %err, details = %details, "Request failed");
         }
         // SanitizedError::Unavailable/Internal and SanitizedError::Overloaded
         // can carry the same StatusCode once an operator points
