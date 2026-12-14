@@ -44,12 +44,15 @@ class _FakePod:
 
 
 class _FakeDeployment:
-    def __init__(self, commands: list[str]):
+    def __init__(self, commands: list[str], pods_by_service=None):
         self.processes = [
             _FakeProcess(pid, command) for pid, command in enumerate(commands, 100)
         ]
+        self.pods_by_service = pods_by_service
 
     def get_pods(self, service_names):
+        if self.pods_by_service is not None:
+            return {name: self.pods_by_service[name] for name in service_names}
         return {name: [_FakePod()] for name in service_names}
 
     def get_processes(self, pod):
@@ -95,4 +98,28 @@ async def test_terminate_process_failure_fails_when_no_process_matches(monkeypat
     with pytest.raises(RuntimeError, match="No process matching 'TRTLLM::EngineCore'"):
         await failure.execute(deployment, logging.getLogger(__name__))
 
+    assert not any(process.signals for process in deployment.processes)
+
+
+@pytest.mark.parametrize(
+    "pods_by_service",
+    [
+        {"TRTLLMWorker": []},
+        {"TRTLLMDecodeWorker": [_FakePod()], "TRTLLMPrefillWorker": []},
+    ],
+    ids=["only-service-empty", "second-of-two-empty"],
+)
+async def test_terminate_process_failure_fails_when_a_service_has_no_pods(
+    monkeypatch, pods_by_service
+):
+    failure = TerminateProcessFailure(
+        0, list(pods_by_service), "SIGKILL", process_name="mpi4py.futures.server"
+    )
+    _skip_pod_calls(monkeypatch, failure)
+    deployment = _FakeDeployment(_TRTLLM_WORKER_COMMANDS, pods_by_service)
+
+    with pytest.raises(RuntimeError, match="No pods found"):
+        await failure.execute(deployment, logging.getLogger(__name__))
+
+    # The service that has a pod is not killed either.
     assert not any(process.signals for process in deployment.processes)

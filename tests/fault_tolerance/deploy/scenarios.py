@@ -636,6 +636,16 @@ class TerminateProcessFailure(Failure):
     ) -> list[str]:
         """Execute process termination failure injection."""
         service_pod_dict = deployment.get_pods(self.service_names)
+        # A targeted service with no pods gets no fault, and the scenario would
+        # pass as a fault-free run. Check every service before any kill.
+        services_without_pods = [
+            name for name in self.service_names if not service_pod_dict.get(name)
+        ]
+        if services_without_pods:
+            raise RuntimeError(
+                f"No pods found for {services_without_pods}; nothing to "
+                f"terminate for {self.process_name!r}"
+            )
         pod_names: list[str] = []
         for service_name, pods in service_pod_dict.items():
             for pod in pods:
