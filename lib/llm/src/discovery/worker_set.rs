@@ -17,6 +17,8 @@ use dynamo_runtime::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::model_card::decision::DecisionExecution;
+use crate::types::decision::DecisionWorkerStreamingEngine;
 use crate::{
     discovery::{LoadThresholdHandle, allocator::AllocatorTrimOnDrop},
     kv_router::{EncoderRouter, RoutingLoadContext, prefill_router::PrefillRouterLifecycle},
@@ -230,6 +232,10 @@ pub struct WorkerSet {
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
+    pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
+
+    /// Validated capabilities of the deployment revision used to build this set.
+    decision_profile: Option<(DecisionExecution, dynamo_decisions::Capabilities)>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
@@ -263,6 +269,7 @@ pub struct WorkerSet {
 impl WorkerSet {
     /// Create an unbound set; engines and discovery admission are installed later.
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
+        let decision_profile = card.decision_profile();
         Self {
             namespace,
             endpoint_id: None,
@@ -283,6 +290,8 @@ impl WorkerSet {
             tensor_engine: None,
             realtime_engine: None,
             generate_engine: None,
+            canonical_decision_engine: None,
+            decision_profile,
             systemone_preprocessor: None,
             load_context: None,
             load_thresholds: None,
@@ -387,6 +396,15 @@ impl WorkerSet {
         self.generate_engine.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_canonical_decision_engine(&mut self, engine: DecisionWorkerStreamingEngine) {
+        self.canonical_decision_engine = Some(engine);
+    }
+
+    pub(crate) fn has_canonical_decision_engine(&self) -> bool {
+        self.canonical_decision_engine.is_some()
+    }
+
     /// Check whether this worker set advertises `capability` in its runtime configuration.
     pub fn supports_runtime_capability(&self, capability: &str) -> bool {
         self.card
@@ -417,6 +435,7 @@ impl WorkerSet {
             || self.has_transcriptions_engine()
             || self.has_realtime_engine()
             || self.has_generate_engine()
+            || self.has_canonical_decision_engine()
     }
 
     /// Whether this set tracks an Encode worker. Encode WorkerSets carry
@@ -507,6 +526,22 @@ impl WorkerSet {
             .or(self.instance_count_rx.as_ref())
     }
 
+    pub(crate) fn decision_profile(
+        &self,
+    ) -> Option<&(DecisionExecution, dynamo_decisions::Capabilities)> {
+        self.decision_profile.as_ref()
+    }
+
+    pub(crate) fn has_decision_engine(&self) -> bool {
+        match self.decision_profile() {
+            Some((DecisionExecution::WorkerCanonicalV1, _)) => self.has_canonical_decision_engine(),
+            Some((DecisionExecution::DynamoFrontend(_), _)) => {
+                self.has_generate_engine() && self.systemone_preprocessor.is_some()
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn decision_worker_count(&self) -> usize {
         if self
             .lifecycle_cancellation
@@ -528,10 +563,15 @@ impl WorkerSet {
             return 0;
         }
         let admitted = target.admitted_ids.borrow();
+        if admitted.is_empty() {
+            return 0;
+        }
+        // The controller publishes sorted IDs. Check against that live list because
+        // the client's filtered availability watcher may still contain removed workers.
         available
             .borrow()
             .iter()
-            .filter(|id| admitted.contains(id))
+            .filter(|id| admitted.binary_search(id).is_ok())
             .count()
     }
 
@@ -572,6 +612,7 @@ impl WorkerSet {
         retain_for_requests!(tensor_engine);
         retain_for_requests!(realtime_engine);
         retain_for_requests!(generate_engine);
+        retain_for_requests!(canonical_decision_engine);
         self.allocator_trim_wrapped = true;
     }
 
@@ -589,6 +630,7 @@ impl WorkerSet {
                 lora_name: lora_name.clone(),
             }) as GenerateStreamingEngine
         });
+        let decision_profile = card.decision_profile();
         let mut view = Self {
             namespace: self.namespace.clone(),
             endpoint_id: self.endpoint_id.clone(),
@@ -611,6 +653,9 @@ impl WorkerSet {
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
             generate_engine,
+            // Canonical decisions do not support adapter identity propagation.
+            canonical_decision_engine: None,
+            decision_profile,
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
@@ -645,6 +690,7 @@ mod tests {
     use crate::model_card::ModelDeploymentCard;
     use crate::protocols::common::llm_backend::LLMEngineOutput;
     use crate::protocols::common::preprocessor::PreprocessedRequest;
+    use crate::protocols::systemone::worker::{DecisionWorkerRequest, DecisionWorkerResponse};
     use crate::types::Annotated;
     use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
     use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
@@ -936,6 +982,12 @@ mod tests {
             has_generate_engine,
             StubEngine::<PreprocessedRequest, LLMEngineOutput>::new(),
             "generate"
+        );
+        check!(
+            canonical_decision_engine,
+            has_canonical_decision_engine,
+            StubEngine::<DecisionWorkerRequest, DecisionWorkerResponse>::new(),
+            "canonical decision"
         );
     }
 

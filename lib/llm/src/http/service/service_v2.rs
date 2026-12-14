@@ -818,6 +818,10 @@ impl State {
             ),
             (model.has_realtime_engine(), EndpointType::Realtime),
             (
+                model.has_decision_engine() && self.systemone_enabled(),
+                EndpointType::SystemOne,
+            ),
+            (
                 model.has_generate_engine()
                     && (self.generate_api_enabled || !self.systemone_enabled()),
                 EndpointType::Generate,
@@ -4426,6 +4430,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn systemone_does_not_bypass_disabled_public_generate_route() {
+        install_readiness_formats();
         let mut api = FrontendApiConfig::default();
         api.set_systemone_enabled(true);
         let service = HttpService::builder()

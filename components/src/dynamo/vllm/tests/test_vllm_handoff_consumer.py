@@ -75,6 +75,7 @@ def _handler(
     mode: DisaggregationMode = DisaggregationMode.AGGREGATED,
 ) -> DecodeWorkerHandler:
     handler = object.__new__(DecodeWorkerHandler)
+    handler._decision_worker = None
     handler.config = SimpleNamespace(
         disaggregation_mode=mode,
         engine_args=_engine_args(),

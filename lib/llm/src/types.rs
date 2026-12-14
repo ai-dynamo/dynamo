@@ -224,3 +224,13 @@ pub mod generic {
 }
 
 pub use generic::realtime::RealtimeBidirectionalEngine;
+
+pub mod decision {
+    use super::Annotated;
+    use dynamo_runtime::pipeline::ServerStreamingEngine;
+
+    pub use crate::protocols::systemone::worker::{DecisionWorkerRequest, DecisionWorkerResponse};
+
+    pub type DecisionWorkerStreamingEngine =
+        ServerStreamingEngine<DecisionWorkerRequest, Annotated<DecisionWorkerResponse>>;
+}

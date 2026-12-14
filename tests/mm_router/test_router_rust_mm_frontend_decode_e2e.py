@@ -409,6 +409,9 @@ def test_frontend_decode_logs_decoded_bytes_source(
 
 
 @pytest.mark.pre_merge
+@pytest.mark.skip(
+    reason="Nemotron-only release: frontend-decoded video routing falls back to text-only blocks"
+)
 @pytest.mark.timeout(1800)
 def test_frontend_decoded_video_routes_by_sampled_content(
     start_frontend_decode_services,

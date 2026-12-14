@@ -104,7 +104,14 @@ def test_scheduler_output_new_connector_fields_remain_optional():
         if Version(vllm.__version__).release >= (0, 29)
         else "partial_tail_offloads"
     )
-    for field_name in ("ec_manager_metadata", connector_field):
+    connector_fields = (
+        "kv_connector_metadata",
+        "ec_connector_metadata",
+        connector_field,
+    )
+    if Version(vllm.__version__).release < (0, 34):
+        connector_fields += ("ec_manager_metadata",)
+    for field_name in connector_fields:
         assert field_name in fields, (
             f"vLLM SchedulerOutput.{field_name} is gone — re-audit Dynamo's "
             "direct SchedulerOutput construction."

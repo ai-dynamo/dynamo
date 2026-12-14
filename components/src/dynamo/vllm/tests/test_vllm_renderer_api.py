@@ -16,6 +16,7 @@ import importlib
 import inspect
 
 import pytest
+from packaging.version import Version
 
 # Import vllm first to ensure it's properly loaded before accessing submodules.
 _vllm = importlib.import_module("vllm")
@@ -298,7 +299,14 @@ class TestVllmRendererApi:
         """
         init_sig = inspect.signature(OutputProcessor.__init__)
         init_params = list(init_sig.parameters)
-        assert init_params[:3] == ["self", "tokenizer", "log_stats"], (
+        # vLLM up to 0.34 names the stats switch ``log_stats``; later vLLM
+        # renamed it to ``collect_stats``. vllm_processor.py passes whichever
+        # the installed vLLM has (see _output_processor_stats_off).
+        assert init_params[:2] == ["self", "tokenizer"], (
+            "OutputProcessor.__init__ signature changed; "
+            "update construction in components/src/dynamo/frontend/vllm_processor.py"
+        )
+        assert init_params[2] in ("log_stats", "collect_stats"), (
             "OutputProcessor.__init__ signature changed; "
             "update construction in components/src/dynamo/frontend/vllm_processor.py"
         )
@@ -405,6 +413,14 @@ class TestVllmRendererApi:
             "error",
         )
 
+        if Version(_vllm.__version__).release >= (0, 34):
+            expected_request_fields += ("block_hashes",)
+            expected_output_fields += ("watermarking",)
+        if Version(_vllm.__version__).release >= (0, 35):
+            expected_output_fields = tuple(
+                field for field in expected_output_fields if field != "new_logprobs"
+            ) + ("aux_objects",)
+
         if EngineCoreRequest.__module__ == "vllm_omni.engine":
             expected_request_fields += (
                 "additional_information",
@@ -445,6 +461,8 @@ class TestVllmRendererApi:
             )
         )
         assert request_defaults["session_id"] is None
+        if Version(_vllm.__version__).release >= (0, 34):
+            assert request_defaults["block_hashes"] is None
         if "payload_sender_info" in actual_request_fields:
             assert request_defaults["payload_sender_info"] is None
 

@@ -28,6 +28,7 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
+from dynamo.common.decision import DECISION_WORKER_V1, DecisionWorkerCapabilities
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.snapshot.restore_context import (
@@ -57,6 +58,7 @@ from dynamo.llm import (
 )
 from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.decision_execution import qualify_vllm_decision_runtime
 from dynamo.vllm.kv_hints import publish_kv_hint_capabilities
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
@@ -816,6 +818,8 @@ def setup_vllm_engine(
     if stat_logger:
         factory.append(stat_logger)
 
+    qualify_vllm_decision_runtime(vllm_config, config)
+
     # Time engine initialization
     start_time = time.time()
     embedding_process_group = None
@@ -928,6 +932,7 @@ async def register_vllm_model(
     vllm_config: VllmConfig,
     worker_type: WorkerType,
     needs: list[list[WorkerType]] | None = None,
+    worker_decision_capabilities: DecisionWorkerCapabilities | None = None,
 ) -> None:
     """
     Helper function to register a vLLM model with runtime configuration.
@@ -948,6 +953,8 @@ async def register_vllm_model(
             frontend's model-serving-readiness check.
         needs: Peer worker types required to serve traffic, in DNF form
             (list of alternative AND-sets).
+        worker_decision_capabilities: Capabilities supplied by an initialized
+            decision executor, if this worker supports native decision requests.
     """
     runtime_config = ModelRuntimeConfig()
     publish_vllm_structural_tag_reasoning_policy(runtime_config, vllm_config)
@@ -976,6 +983,14 @@ async def register_vllm_model(
         tower_connector_lora_enabled,
     ):
         logging.info("Published vLLM engine-native generate capability")
+    if worker_decision_capabilities is not None:
+        if worker_type != WorkerType.Aggregated or any(needs or ()):
+            raise ValueError(
+                "canonical decisions require an aggregated worker without peers"
+            )
+        runtime_config.set_engine_specific(
+            DECISION_WORKER_V1, json.dumps(worker_decision_capabilities)
+        )
     if model_type != ModelType.Embedding:
         publish_vllm_token_budget(
             runtime_config, vllm_config.model_config.max_model_len

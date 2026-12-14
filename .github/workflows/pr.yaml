@@ -857,6 +857,9 @@ jobs:
       # 24 GiB admits all currently profiled vLLM tests (max is ~20.4 GiB) on a 48 GiB GPU.
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
+      # The only unprofiled test is Omni audio, unavailable in this model image.
+      # Keep the profiled GPU suite enabled and avoid pytest's empty-selection exit.
+      run_gpu_sequential_tests: false
     secrets: inherit
 
   vllm-multi-gpu-test:
