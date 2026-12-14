@@ -396,7 +396,6 @@ fn sparse_positional_tool_history_preserves_rendered_call_index() {
             reasoning_parser: None,
         })
         .unwrap();
-    // The Python K3 renderer applies the same rewrite as `indices.apply` below.
     assert_eq!(python["positional_tool_result_indices"], json!([[0, 2]]));
     let indices = PromptToolHistory::Positional.prepare_request(&mut chat);
 

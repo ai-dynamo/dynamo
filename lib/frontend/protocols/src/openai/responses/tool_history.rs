@@ -174,9 +174,8 @@ impl ToolResultIndices {
     }
 }
 
-/// A positional history with the `(result ordinal, 1-based call index)` pairs
-/// its rendered tool result headers need, as `ToolResultIndices::apply`
-/// rewrites them in Rust.
+/// A positional history and the `(result ordinal, 1-based call index)` pairs
+/// its rendered tool result headers need, as `ToolResultIndices::apply` uses.
 pub type PythonPositionalToolHistory = (Vec<Message>, Vec<(usize, usize)>);
 
 impl NvCreateChatCompletionRequest {
