@@ -108,8 +108,7 @@ impl RoutingHost {
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
     ) -> Result<RoutePlan, Error> {
-        let phase_label = phase.to_string();
-        let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
+        let route_guard = StageGuard::new(STAGE_ROUTE, phase.as_str());
         let explicit = explicit_target(request.content(), phase)?;
         let has_affinity_session = self.affinity.is_some() && affinity_id(request)?.is_some();
         let is_direct = matches!(&self.policy, RoutingPolicy::Direct);
@@ -152,7 +151,7 @@ impl RoutingHost {
                 &|| self.inner.client.instance_ids_avail(),
             )?;
         }
-        let (mut selection, affinity) = if let Some(target) = candidate_target {
+        let (selection, affinity) = if let Some(target) = candidate_target {
             (
                 HostedSelection {
                     initial_worker: target,
@@ -184,10 +183,17 @@ impl RoutingHost {
         } else {
             None
         };
+        let HostedSelection {
+            initial_worker,
+            target_constraint,
+            occupancy_reservation,
+            candidate_count,
+            selected_occupancy,
+        } = selection;
         let guard = RequestGuard::new_builtin(
             self.request_metrics.clone(),
-            selection.initial_worker,
-            selection.occupancy_reservation.take(),
+            initial_worker,
+            occupancy_reservation,
             attempt_lease,
             request,
         );
@@ -201,7 +207,10 @@ impl RoutingHost {
             booking: PlanBooking::Hosted(HostedBooking {
                 direct: is_direct && !has_affinity_session,
                 explicit,
-                selection,
+                initial_worker,
+                target_constraint,
+                candidate_count,
+                selected_occupancy,
                 candidate_fallback,
                 soft_affinity_target,
                 uses_occupancy: self
@@ -232,20 +241,15 @@ impl RoutingHost {
         let HostedBooking {
             direct,
             explicit,
-            selection:
-                HostedSelection {
-                    initial_worker,
-                    target_constraint,
-                    candidate_count,
-                    selected_occupancy,
-                    ..
-                },
+            initial_worker,
+            target_constraint,
+            candidate_count,
+            selected_occupancy,
             candidate_fallback,
             soft_affinity_target,
             uses_occupancy,
             mut guard,
         } = booking;
-        let phase_label = phase.to_string();
         let staged_kv = StagedKv::for_request(request.content());
         let target_for_worker = |worker_id| {
             AffinityTarget::new(
@@ -260,7 +264,7 @@ impl RoutingHost {
 
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
-        guard.begin_dispatch(&phase_label, request.content());
+        guard.begin_dispatch(phase.as_str(), request.content());
         let dispatch_result = if direct {
             let target = target_constraint.expect("Direct routing requires an explicit target");
             await_with_cleanup_policy(
@@ -434,8 +438,15 @@ pub(super) struct HostedBooking {
     /// The request's explicit worker pin, for the candidate policy's check of
     /// the worker the send lands on.
     explicit: Option<AffinityTarget>,
-    /// The selection, its occupancy reservation already moved into `guard`.
-    selection: HostedSelection,
+    /// The selected worker. The send can still move to another instance.
+    initial_worker: u64,
+    /// The exact worker and DP rank the send is held to, from an explicit pin
+    /// or a session-affinity hit.
+    target_constraint: Option<AffinityTarget>,
+    /// How many workers the occupancy picker chose from, for the selection log.
+    candidate_count: usize,
+    /// The selected worker's occupancy at selection, for the selection log.
+    selected_occupancy: Option<u64>,
     candidate_fallback: Option<HashSet<u64>>,
     soft_affinity_target: Option<AffinityTarget>,
     uses_occupancy: bool,
@@ -445,8 +456,8 @@ pub(super) struct HostedBooking {
 impl HostedBooking {
     /// The selected worker. The send can still move to another instance.
     pub(super) fn target(&self) -> AffinityTarget {
-        self.selection.target_constraint.unwrap_or_else(|| {
-            let worker_id = self.selection.initial_worker;
+        self.target_constraint.unwrap_or_else(|| {
+            let worker_id = self.initial_worker;
             AffinityTarget::new(
                 worker_id,
                 self.soft_affinity_target
