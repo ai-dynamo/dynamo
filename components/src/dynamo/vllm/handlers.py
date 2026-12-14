@@ -1334,6 +1334,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         os._exit(1)
 
     def _shutdown_on_engine_dead(self, e: EngineDeadError) -> NoReturn:
+        # During planned shutdown the engine is stopped on purpose, so a request
+        # still in flight (often a health-check canary) is not an engine crash.
+        # Fail the request and let the graceful shutdown path exit the process.
+        if self.shutdown_event is not None and self.shutdown_event.is_set():
+            logger.warning(
+                "vLLM EngineDeadError while worker shutdown is in progress: %s", e
+            )
+            raise EngineShutdown("Engine was shut down during generation.") from e
         logger.error(f"vLLM EngineDeadError: {e}")
         self._shutdown_worker()
 
@@ -3688,10 +3696,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     yield out
 
         except EngineDeadError as e:
-            logger.error(f"vLLM EngineDeadError: {e}")
-            logger.warning("Initiating Dynamo Runtime shutdown.")
-            self.runtime.shutdown()
-            os._exit(1)
+            self._shutdown_on_engine_dead(e)
 
 
 class DecodeWorkerHandler(BaseWorkerHandler):
@@ -4300,10 +4305,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             response_placeholders = None
                         yield tok
                 except EngineDeadError as e:
-                    logger.error(f"vLLM EngineDeadError: {e}")
-                    logger.warning("Initiating Dynamo Runtime shutdown.")
-                    self.runtime.shutdown()
-                    os._exit(1)
+                    self._shutdown_on_engine_dead(e)
                 finally:
                     if artifact_session is not None:
                         artifact_session.close()
@@ -4415,10 +4417,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         previous_text_per_choice[output_idx] = output.text
 
             except EngineDeadError as e:
-                logger.error(f"vLLM EngineDeadError: {e}")
-                logger.warning("Initiating Dynamo Runtime shutdown.")
-                self.runtime.shutdown()
-                os._exit(1)
+                self._shutdown_on_engine_dead(e)
 
 
 class PrefillWorkerHandler(BaseWorkerHandler):
@@ -4623,10 +4622,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     lora_request, create_engine_generator
                 )
             except EngineDeadError as e:
-                logger.error(f"vLLM EngineDeadError: {e}")
-                logger.warning("Initiating Dynamo Runtime shutdown.")
-                self.runtime.shutdown()
-                os._exit(1)
+                self._shutdown_on_engine_dead(e)
 
             async for res in gen:
                 if nvtx_stages.first_output_pending:
