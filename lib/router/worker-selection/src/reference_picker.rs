@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The reference selector's picker: the lowest cost with uniformly random tie-breaks at
-//! zero temperature, otherwise a softmax sample over the costs, drawing from a seeded RNG
-//! when parity tests and benchmarks ask for replayable picks.
+//! The reference selector's picker: the lowest cost with uniformly random tie-breaks at any
+//! temperature that is not finite and positive, and a softmax sample over the costs at a
+//! positive one, drawing from a seeded RNG when parity tests and benchmarks ask for replayable
+//! picks.
 
 use std::sync::Arc;
 
@@ -11,10 +12,10 @@ use parking_lot::{Mutex, MutexGuard};
 
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-use crate::softmax_picker::softmax_sample_index;
+use crate::softmax_picker::{is_greedy, softmax_sample_index};
 
 pub struct DefaultWorkerPicker {
-    // Preserve the reference selector's Sync contract. Zero-temperature picks never lock it.
+    // Preserve the reference selector's Sync contract. Lowest-cost picks never lock it.
     softmax_scratch: Mutex<SoftmaxScratch>,
     deterministic_rng: Option<Arc<Mutex<fastrand::Rng>>>,
 }
@@ -55,13 +56,13 @@ impl DefaultWorkerPicker {
         self.deterministic_rng.is_some()
     }
 
-    /// Start a pick: offer every candidate's cost, then finish. Zero `temperature` takes the
-    /// lowest cost, breaking ties uniformly at random as they arrive; any other temperature
-    /// samples a softmax over every offered cost.
+    /// Start a pick: offer every candidate's cost, then finish. A `temperature` that is not
+    /// finite and positive takes the lowest cost, breaking ties uniformly at random as they
+    /// arrive, as `SoftmaxPicker` does; a positive one samples a softmax over every offered cost.
     pub fn begin(&self, temperature: f64) -> DefaultPick<'_> {
         DefaultPick {
             rng: self.deterministic_rng.as_ref().map(|rng| rng.lock()),
-            mode: if temperature == 0.0 {
+            mode: if is_greedy(temperature) {
                 PickMode::Lowest {
                     best_worker: None,
                     best_cost: f64::INFINITY,
@@ -170,6 +171,23 @@ mod tests {
         let entries = [(0u64, -f64::MAX), (1u64, f64::MAX)];
         let row = softmax_sample_index(&entries, |(_, cost)| *cost, 1.0, 0.6, &mut Vec::new());
         assert_eq!(entries[row].0, 0);
+    }
+
+    #[test]
+    fn a_temperature_that_is_not_finite_and_positive_takes_the_lowest_cost() {
+        let picker = DefaultWorkerPicker::new();
+        for temperature in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut pick = picker.begin(temperature);
+            pick.offer(WorkerWithDpRank::from_worker_id(0), 2.0);
+            pick.offer(WorkerWithDpRank::from_worker_id(1), 1.0);
+            pick.offer(WorkerWithDpRank::from_worker_id(2), 3.0);
+            let (worker, cost) = pick.finish().unwrap();
+            assert_eq!(
+                (worker.worker_id, cost),
+                (1, 1.0),
+                "temperature={temperature}"
+            );
+        }
     }
 
     #[test]
