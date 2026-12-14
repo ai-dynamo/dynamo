@@ -43,7 +43,7 @@ To classify or reject requests before they enter the scheduling queue, or hold t
 | `WorkerPicker` | All eligible workers and their total costs | One row index | The rule samples, breaks ties, tracks policy state, or ignores total cost |
 | Policy factory | One `WorkerSelectionPolicyContext`: the selection settings, worker type, and routing partition the policy is built for | One `WorkerSelectionPolicy` | Prefill, decode, models, or routing groups need different components |
 
-An external policy owns its filters, scorers, and picker. Dynamo's default scorer and picker are internal and can change with the built-in routing algorithm.
+An external policy owns its filters, scorers, and picker. Dynamo's default scorer is internal and can change with the built-in routing algorithm. The default picker is public as [`SoftmaxPicker`](#pick-a-worker), with a narrower promise than the rest of the plugin API: its type and methods follow the [compatibility rule](#public-plugin-api-and-compatibility), but which row a random draw selects and how many draws a pick takes follow the built-in routing algorithm and can change with it.
 
 ## Public Plugin API and Compatibility
 
@@ -51,7 +51,7 @@ A plugin crate depends on `dynamo-kv-router` alone and imports the module for th
 
 | Module | Public API | Compatibility |
 |---|---|---|
-| `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and everything in the root `plugins` module | The plugin API can change in a minor release. Each change is listed in that release's [deprecation notes](../../../../reference/general/releases/deprecations.mdx) |
+| `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `SoftmaxPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and everything in the root `plugins` module | The plugin API can change in a minor release. Each change is listed in that release's [deprecation notes](../../../../reference/general/releases/deprecations.mdx) |
 | `plugins::request_classifier` | `RequestClassifier`, `ClassifyRequest`, `ClassifyEvent`, `RequestProgress`, its registration types, and everything in the root `plugins` module | Same |
 | `plugins` | Only what both kinds share: `RouterPluginRegistry`, `WorkerInputs`, the rows both read (`WorkerCandidates`, `WorkerCandidate`, `WorkerLoadInput`, `WorkerCacheInput`), `WorkerInfo`, `RequestInfo`, `SessionContext`, and the identity types. A crate that only registers plugins imports this | Same |
 | `plugins::experimental` | One submodule per API, imported by name: the [resident block counts](#experimental-resident-block-counts) and [KVCR occupancy](#kvcr-occupancy) in `resident_blocks`, [decode progress](#experimental-decode-progress) in `decode_progress`, and the dispatch gate in `dispatch_gate`. An API's names move into a kind's module when it is ready | None: an item can change or be removed in any release |
@@ -236,6 +236,10 @@ let picker = Box::new(SoftmaxPicker::new(
 ```
 
 `SoftmaxPicker` is the same lock-free picker used by Dynamo's built-in `default` policy. Call `.with_request_temperature_override(true)` when a policy wants to honor `WorkerSelectionRequest::router_temperature_override()`, use `SoftmaxPicker::with_seed(temperature, seed)` for reproducible tests, or call `SoftmaxPicker::pick_index(input.candidates(), temperature)` from inside a custom picker that adds its own affinity logic or per-request temperature calculation.
+
+`pick_index` always draws from the thread-local random number generator, so its picks do not replay. A custom picker that must replay in its tests holds a `SoftmaxPicker::with_seed` picker and delegates to its `pick`.
+
+The type and its methods follow the plugin API's compatibility rule. The picks themselves follow Dynamo's built-in routing algorithm: which row a random draw selects, and how many draws a pick takes, can change when that algorithm does. A seeded sequence replays within one Dynamo version, not across versions.
 
 ### Parse Parameters and Create the Factory
 

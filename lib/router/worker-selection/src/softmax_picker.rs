@@ -150,6 +150,11 @@ thread_local! {
 /// By default, `pick` uses the configured temperature and ignores per-request overrides, matching
 /// Dynamo's built-in `default` policy. Call [`Self::with_request_temperature_override`] to honor
 /// [`WorkerSelectionRequest::router_temperature_override`] instead.
+///
+/// The type and its methods follow the plugin API's compatibility rule. The picks themselves
+/// follow Dynamo's built-in routing algorithm: which row a random draw selects, and how many
+/// draws a pick takes, can change when that algorithm does. A seeded sequence replays within one
+/// Dynamo version, not across versions.
 #[derive(Debug)]
 pub struct SoftmaxPicker {
     temperature: f64,
