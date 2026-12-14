@@ -65,6 +65,11 @@ struct Shared {
     landed: Option<String>,
     /// Requests a decode gave up waiting for; their KV is discarded on arrival.
     dropped: HashSet<String>,
+    /// KV the server is still injecting. The real lander checks `dropped`
+    /// before it injects, so KV a decode gives up on meanwhile lands anyway.
+    injecting: Option<String>,
+    /// Arriving KV stays in `injecting` until `finish_injection`.
+    pause_injection: bool,
     /// Decode in progress, the only thing `/pd/cancel` matches.
     decoding: Option<String>,
     prefill_requests: Vec<pb::GenerateRequest>,
@@ -94,9 +99,18 @@ impl Shared {
         if self.dropped.remove(rid) {
             return;
         }
-        if self.landed.is_none() && self.decoding.is_none() {
-            self.landed = Some(rid.to_string());
+        if self.landed.is_none() && self.injecting.is_none() && self.decoding.is_none() {
+            if self.pause_injection {
+                self.injecting = Some(rid.to_string());
+            } else {
+                self.landed = Some(rid.to_string());
+            }
         }
+    }
+
+    fn finish_injection(&mut self) {
+        self.pause_injection = false;
+        self.landed = self.injecting.take().or(self.landed.take());
     }
 }
 
@@ -231,6 +245,15 @@ async fn decode_health(State(shared): State<SharedState>) -> StatusCode {
     }
 }
 
+async fn decode_status(State(shared): State<SharedState>) -> Json<Value> {
+    let shared = shared.lock().unwrap();
+    let current = (shared.decoding.clone())
+        .or_else(|| shared.injecting.clone())
+        .or_else(|| shared.landed.clone());
+    let status = if current.is_some() { "busy" } else { "idle" };
+    Json(json!({"status": status, "current_rid": current}))
+}
+
 async fn capabilities(State(shared): State<SharedState>) -> Json<Value> {
     let penalties = shared.lock().unwrap().penalties;
     Json(json!({"capabilities": {"penalties": penalties, "ignore_eos": true}}))
@@ -361,6 +384,7 @@ async fn start_fakes() -> Fakes {
     let app = Router::new()
         .route("/health", get(decode_health))
         .route("/capabilities", get(capabilities))
+        .route("/decode_status", get(decode_status))
         .route("/pd/decode", post(pd_decode))
         .route("/pd/cancel", post(pd_cancel))
         .with_state(shared.clone());
@@ -570,6 +594,50 @@ async fn cancel_during_prefill_aborts_vllm_and_releases_the_kv() {
     let release = &shared.decode_bodies[0];
     assert_eq!(release["rid"], json!(rid));
     assert_eq!(release["max_tokens"], json!(1));
+}
+
+/// KV still being injected when a release gives up lands anyway and holds the
+/// decode server, so the slot stays taken until a retried release claims it.
+#[tokio::test]
+async fn release_retries_while_late_kv_holds_the_decode_server() {
+    let fakes = start_fakes().await;
+    let engine = started_engine(&fakes, &[]).await;
+    {
+        let mut shared = fakes.shared.lock().unwrap();
+        shared.prefill_hangs = true;
+        shared.pause_injection = true;
+    }
+
+    let context = mock_context();
+    let cancel = async {
+        bounded(fakes.prefill_entered.notified()).await;
+        context.stop_generating();
+    };
+    let (outputs, ()) = tokio::join!(run(&engine, request(8), context.clone()), cancel);
+    let last = outputs.last().unwrap().as_ref().unwrap();
+    assert_eq!(last.finish_reason, Some(FinishReason::Cancelled));
+
+    // The first release timed out; only then does the injection finish.
+    bounded(async {
+        loop {
+            {
+                let mut shared = fakes.shared.lock().unwrap();
+                let rid = shared.prefill_requests[0].request_id.clone();
+                if shared.dropped.contains(&rid) {
+                    shared.prefill_hangs = false;
+                    shared.finish_injection();
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    assert_eq!(
+        tokens(&collect(&engine, request(2)).await),
+        vec![FIRST_TOKEN, 101]
+    );
 }
 
 /// The framework drops a stream without cancelling it when, for example, the

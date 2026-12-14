@@ -27,6 +27,10 @@ const RESPONSE_SLACK: Duration = Duration::from_secs(10);
 /// How long a release waits for KV that is still landing. KV that arrives
 /// later is discarded by the server, which remembers the id a claim gave up on.
 const RELEASE_WAIT: Duration = Duration::from_secs(1);
+/// How long a release retries while its request still holds the server. The
+/// server frees KV nobody claims after two minutes.
+const RELEASE_RETRY_LIMIT: Duration = Duration::from_secs(125);
+const RELEASE_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_LINE_BYTES: usize = 1 << 20;
 
 #[derive(Serialize, Clone, Debug)]
@@ -201,6 +205,12 @@ fn transport_error(what: &str, error: reqwest::Error) -> DynamoError {
     }
 }
 
+#[derive(Deserialize)]
+struct DecodeStatus {
+    status: String,
+    current_rid: Option<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct DecodeClient {
     http: reqwest::Client,
@@ -296,27 +306,72 @@ impl DecodeClient {
     /// refuses every other request's KV meanwhile, so a one-token decode
     /// claims it and lets it go.
     pub(crate) async fn release(&self, rid: &str) -> bool {
-        let released = self
-            .decode_blocking(DecodeBody {
-                rid: rid.to_string(),
-                first_token_id: 0,
-                max_tokens: 1,
-                sampling: serde_json::Map::new(),
-                timeout_s: RELEASE_WAIT.as_secs_f64(),
-            })
-            .await;
-        match released {
-            Ok(_) => {
-                tracing::debug!(rid, "released the KV of a request that was not decoded");
-                true
+        let deadline = Instant::now() + RELEASE_RETRY_LIMIT;
+        loop {
+            let released = self
+                .decode_blocking(DecodeBody {
+                    rid: rid.to_string(),
+                    first_token_id: 0,
+                    max_tokens: 1,
+                    sampling: serde_json::Map::new(),
+                    timeout_s: RELEASE_WAIT.as_secs_f64(),
+                })
+                .await;
+            match released {
+                Ok(_) => {
+                    tracing::debug!(rid, "released the KV of a request that was not decoded");
+                    return true;
+                }
+                Err(error) if is_kind(&error, BackendError::ConnectionTimeout) => {}
+                Err(error) => {
+                    tracing::warn!(rid, %error, "could not release the KV of a request that was not decoded");
+                    return false;
+                }
             }
-            // Nothing had landed; the server now discards this rid's KV on arrival.
-            Err(error) if is_kind(&error, BackendError::ConnectionTimeout) => false,
-            Err(error) => {
-                tracing::warn!(rid, %error, "could not release the KV of a request that was not decoded");
-                false
+            // Nothing had landed, and the server now discards this rid's KV on
+            // arrival. KV it was already injecting lands anyway and holds the
+            // server until it is claimed, as does a decode that claimed it.
+            match self.holder().await {
+                Ok(Some(holder)) if holder == rid => {
+                    if Instant::now() >= deadline {
+                        tracing::warn!(
+                            rid,
+                            "the TileRT decode server still holds a request after its release"
+                        );
+                        return false;
+                    }
+                    self.cancel(rid).await;
+                    tokio::time::sleep(RELEASE_RETRY_PAUSE).await;
+                }
+                Ok(_) => return false,
+                Err(error) => {
+                    tracing::warn!(rid, %error, "could not check whether the TileRT decode server still holds a released request");
+                    return false;
+                }
             }
         }
+    }
+
+    /// The request holding the server, from `/decode_status`; `None` when it is idle.
+    async fn holder(&self) -> Result<Option<String>, DynamoError> {
+        let path = "/decode_status";
+        let response = self
+            .http
+            .get(self.base.with_path(path))
+            .timeout(CONTROL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| transport_error(path, error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = error_text(response).await;
+            return Err(status_error(status, &body));
+        }
+        let reply: DecodeStatus = response
+            .json()
+            .await
+            .map_err(|error| transport_error(path, error))?;
+        Ok((reply.status == "busy").then(|| reply.current_rid.unwrap_or_default()))
     }
 
     /// Polls `/health` until the server misses `failures` checks in a row,
