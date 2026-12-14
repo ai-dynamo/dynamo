@@ -801,9 +801,8 @@ class MultimodalRequestProcessor:
                                         )
                                     )
                                 except ImportError as exc:
-                                    # Bytes that are not a video are the
-                                    # client's problem: no decoder could read
-                                    # them, so install guidance would mislead.
+                                    # Non-video bytes are client input;
+                                    # install guidance would mislead.
                                     if is_non_video(content, codec):
                                         raise unsupported_video_input(
                                             source, exc
