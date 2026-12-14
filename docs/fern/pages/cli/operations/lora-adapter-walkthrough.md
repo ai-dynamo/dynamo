@@ -297,7 +297,7 @@ carry the adapter name that LoRA-aware KV routing needs.
 
 Serve vision-language models (VLMs) with dynamically loadable LoRA adapters using Dynamo's aggregated
 architecture. For the LoRA management API on multimodal workers in disaggregated deployments, see
-[LoRA Adapters on Multimodal Workers](../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md#lora-adapters-on-multimodal-workers).
+[LoRA Adapters on Multimodal Workers](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#lora-adapters-on-multimodal-workers).
 
 This example needs Dynamo installed with vLLM support (`ai-dynamo[vllm]`). The `hf` CLI
 (`pip install huggingface-hub`) is optional, for downloading adapters.
