@@ -20,11 +20,24 @@ point that holds a sample of the model. When Prometheus cannot be read, or
 returns no sample of the model, the clock still advances and nothing is fed;
 ``LiveSignals.stale`` then makes the options stand down.
 
+Scrapes. The value Prometheus returns at a grid point is that of the newest
+scrape before it, which can be minutes old while ingestion stalls. A second
+query returns the time of that scrape, read from the counter of started
+requests. A grid point holds a sample only when
+its scrape is newer than the grid point before it: a value that an older
+scrape left behind feeds nothing, so a stalled Prometheus turns the series
+stale and is not read as intervals without traffic. A scrape is therefore
+less than one interval older than the grid point that holds it.
+
 A series never adds more than it gained since its last sample:
 
-* the first sample of a series only sets its level. What it counted before
-  (a frontend older than the Prometheus history, or one whose earlier
-  samples are gone) is not an increase of that scrape;
+* the first sample of a series only sets its level when its frontend has not
+  been scraped before. What it counted before (a frontend older than the
+  Prometheus history, or one whose earlier samples are gone) is not an
+  increase of that scrape;
+* a series that appears on a frontend already scraped did not exist at that
+  scrape: the frontend creates a series at its first event, such as the
+  first request that ends with a new error type. It counts from zero;
 * an increase between two samples more than one grid point apart (a scrape
   or Prometheus outage) is spread evenly over the grid points in between.
 """
@@ -75,6 +88,9 @@ _MAX_POINTS = 2000
 _SERIES_TTL_S = 3600.0
 
 _SeriesKey = tuple[str, tuple[tuple[str, str], ...]]
+# The labels Prometheus gives every series of one scrape target.
+_TARGET_LABELS = ("job", "instance", "pod")
+_Target = tuple[str, ...]
 
 
 class RangeQueryClient(Protocol):
@@ -86,14 +102,30 @@ class RangeQueryClient(Protocol):
         ...
 
 
+def _namespace_matcher(dynamo_namespace: str) -> str:
+    namespace = dynamo_namespace.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{prometheus_names.labels.NAMESPACE}="{namespace}"'
+
+
 def series_query(dynamo_namespace: str) -> str:
     """Selector of every series the feeder reads, for one Dynamo namespace."""
     names = "|".join(name.removeprefix(f"{_FRONTEND}_") for name in SERIES)
-    namespace = dynamo_namespace.replace("\\", "\\\\").replace('"', '\\"')
     return (
         f'{{__name__=~"{_FRONTEND}_({names})",'
-        f'{prometheus_names.labels.NAMESPACE}="{namespace}"}}'
+        f"{_namespace_matcher(dynamo_namespace)}}}"
     )
+
+
+def scrape_time_query(dynamo_namespace: str) -> str:
+    """The time of the newest scrape behind each grid point, per model.
+
+    Read from the counter of started requests alone: a scrape samples every
+    series of a frontend at once, and ``timestamp()`` fails over series that
+    differ only in their metric name.
+    """
+    model = prometheus_names.labels.MODEL
+    started = f"{STARTED}{{{_namespace_matcher(dynamo_namespace)}}}"
+    return f"max by ({model}) (timestamp({started}))"
 
 
 class PrometheusSignalFeeder:
@@ -115,6 +147,8 @@ class PrometheusSignalFeeder:
         self._fed = 0  # newest grid point fed
         # Last value of every series and the grid point it was seen at.
         self._last: dict[_SeriesKey, tuple[float, int]] = {}
+        # The newest grid point every scrape target had a sample at.
+        self._target_seen: dict[_Target, int] = {}
         self._warned_edges: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -134,7 +168,8 @@ class PrometheusSignalFeeder:
             restart = target - self._fed > _MAX_POINTS
             first = target - self._backfill_points if restart else self._fed
             try:
-                result = self._query(first, target)
+                result = self._query(series_query(self._namespace), first, target)
+                scrapes = self._query(scrape_time_query(self._namespace), first, target)
             except (PrometheusApiClientException, RequestException) as error:
                 logger.warning(
                     "Burst-scaling signals: Prometheus range query failed: %s", error
@@ -142,18 +177,25 @@ class PrometheusSignalFeeder:
             else:
                 if restart:
                     self._last.clear()
-                newest = self._read(result, first, target, model_name)
+                    self._target_seen.clear()
+                newest = self._read(
+                    result,
+                    first,
+                    target,
+                    model_name,
+                    self._scraped(scrapes, first, target, model_name),
+                )
                 # Nothing read leaves the series where they were: stale.
                 if newest is not None:
                     self._fed = newest
         self.signals.advance(now_s, fed_until_s=self._fed * step)
         return self.signals
 
-    def _query(self, first: int, last: int) -> list[dict[str, Any]]:
+    def _query(self, query: str, first: int, last: int) -> list[dict[str, Any]]:
         assert self._origin is not None
         step = self._step
         return self._client.custom_query_range(
-            query=series_query(self._namespace),
+            query=query,
             start_time=datetime.fromtimestamp(
                 self._origin + first * step, tz=timezone.utc
             ),
@@ -163,18 +205,46 @@ class PrometheusSignalFeeder:
             step=f"{step:g}s",
         )
 
-    def _read(
+    def _scraped(
         self, result: list[dict[str, Any]], first: int, last: int, model_name: str
+    ) -> list[int]:
+        """The grid points ``first`` .. ``last`` that hold a sample of the
+        model: those whose scrape is newer than the grid point before them."""
+        assert self._origin is not None
+        step = self._step
+        wanted_model = model_name.lower()
+        scraped = set()
+        for series in result or []:
+            model = (series.get("metric") or {}).get(prometheus_names.labels.MODEL)
+            if (model or "").lower() != wanted_model:
+                continue
+            for timestamp, raw in series.get("values") or []:
+                j = round((float(timestamp) - self._origin) / step)
+                scraped_at = float(raw) - self._origin
+                if first <= j <= last and scraped_at > (j - 1) * step + 1e-6:
+                    scraped.add(j)
+        return sorted(scraped)
+
+    def _read(
+        self,
+        result: list[dict[str, Any]],
+        first: int,
+        last: int,
+        model_name: str,
+        scraped: list[int],
     ) -> Optional[int]:
         """Feed the bins after grid point ``first`` from the samples at grid
-        points ``first`` .. ``last``. Returns the newest grid point fed, the
-        newest one with a sample of the model; None when there is none."""
+        points ``first`` .. ``last``. ``scraped`` are the grid points that
+        hold a sample of the model. Returns the newest grid point fed, the
+        newest of them; None when there is none."""
         assert self._origin is not None
         step = self._step
         wanted_model = model_name.lower()
         # increments[name][le or ""][j] summed over the frontend pods
         increments: dict[str, dict[str, dict[int, float]]] = {}
-        per_series: list[tuple[str, str, _SeriesKey, dict[int, float]]] = []
+        per_series: list[tuple[str, str, _SeriesKey, _Target, dict[int, float]]] = []
+        # The grid points every scrape target has a sample at in this read.
+        target_points: dict[_Target, set[int]] = {}
         for series in result or []:
             labels = dict(series.get("metric") or {})
             name = labels.pop("__name__", "")
@@ -189,18 +259,19 @@ class PrometheusSignalFeeder:
                 # Summed per status, as a histogram is per bucket.
                 le = labels.get("status", "")
             key: _SeriesKey = (name, tuple(sorted(labels.items())) + (("le", le),))
+            scrape_target = tuple(labels.get(label, "") for label in _TARGET_LABELS)
             points: dict[int, float] = {}
             for timestamp, raw in series.get("values") or []:
                 value = float(raw)
                 j = round((float(timestamp) - self._origin) / step)
                 if math.isfinite(value) and first <= j <= last:
                     points[j] = value
-            per_series.append((name, le, key, points))
-        sampled = [max(points) for _, _, _, points in per_series if points]
-        newest = max(sampled, default=first)
+            per_series.append((name, le, key, scrape_target, points))
+            target_points.setdefault(scrape_target, set()).update(points)
+        newest = max(scraped, default=first)
         # Bucket edges of each histogram: the ``le`` set most pods agree on.
         pod_edges: dict[str, dict[tuple, set[str]]] = {}
-        for name, le, key, _points in per_series:
+        for name, le, key, _target, _points in per_series:
             if name.endswith("_bucket"):
                 pod_edges.setdefault(name, {}).setdefault(key[1][:-1], set()).add(le)
         chosen: dict[str, frozenset[str]] = {}
@@ -222,7 +293,7 @@ class PrometheusSignalFeeder:
             }
             for name, pods in pod_edges.items()
         }
-        for name, le, key, points in per_series:
+        for name, le, key, scrape_target, points in per_series:
             base = name.rsplit("_", 1)[0]
             if key[1][:-1] in rejected.get(base, ()):
                 continue
@@ -230,8 +301,14 @@ class PrometheusSignalFeeder:
             for j in sorted(points):
                 value = points[j]
                 if previous is None:
-                    previous = self._last[key] = (value, j)  # sets the level
-                    continue
+                    scraped_before = self._scraped_before(
+                        scrape_target, j, target_points[scrape_target]
+                    )
+                    if scraped_before is None:
+                        previous = self._last[key] = (value, j)  # sets the level
+                        continue
+                    # The series did not exist at its frontend's last scrape.
+                    previous = (0.0, scraped_before)
                 value_before, j_before = previous
                 if j <= j_before:
                     continue
@@ -247,10 +324,31 @@ class PrometheusSignalFeeder:
                 for i in range(max(j_before, first) + 1, j + 1):
                     by_le[i] = by_le.get(i, 0.0) + share
         self._feed(first, newest, increments, chosen)
+        for scrape_target, seen_at in target_points.items():
+            if seen_at:
+                self._target_seen[scrape_target] = max(
+                    max(seen_at), self._target_seen.get(scrape_target, first)
+                )
         horizon = last - math.ceil(_SERIES_TTL_S / step)
         for key in [key for key, (_, seen) in self._last.items() if seen < horizon]:
             del self._last[key]
-        return newest if sampled else None
+        for scrape_target in [
+            t for t, seen in self._target_seen.items() if seen < horizon
+        ]:
+            del self._target_seen[scrape_target]
+        return newest if scraped else None
+
+    def _scraped_before(
+        self, scrape_target: _Target, j: int, points: set[int]
+    ) -> Optional[int]:
+        """The newest grid point before ``j`` at which ``scrape_target`` had a
+        sample, in this read (``points``) or an earlier one; None when it
+        was not scraped before."""
+        earlier = [point for point in points if point < j]
+        seen = self._target_seen.get(scrape_target)
+        if seen is not None and seen < j:
+            earlier.append(seen)
+        return max(earlier, default=None)
 
     def _feed(
         self,

@@ -8,6 +8,7 @@ from typing import Any, Callable, Optional
 
 import pytest
 import requests
+from prometheus_api_client import PrometheusApiClientException
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.monitoring import burst_signals
@@ -27,8 +28,13 @@ TTFT_LES = ("0.1", "0.47", "1", "+Inf")
 
 
 class FakePrometheus:
-    """Answers the range query from cumulative series given as functions of
-    the wall time; a series is absent where its function returns None."""
+    """Answers the range queries from cumulative series given as functions of
+    the wall time; a series is absent where its function returns None.
+
+    ``scraped_at`` gives the time of the newest scrape at a wall time: a grid
+    point returns the values of that scrape, as Prometheus does. By default
+    every grid point is a scrape.
+    """
 
     def __init__(self) -> None:
         self.series: list[
@@ -36,6 +42,7 @@ class FakePrometheus:
         ] = []
         self.queries: list[tuple[str, float, float, str]] = []
         self.fail = False
+        self.scraped_at: Callable[[float], float] = lambda t: t
 
     def add(self, name: str, value: Callable[[float], Optional[float]], **labels: str):
         metric = {
@@ -51,20 +58,41 @@ class FakePrometheus:
         self, query: str, start_time: datetime, end_time: datetime, step: str
     ) -> list[dict[str, Any]]:
         start, end = start_time.timestamp(), end_time.timestamp()
-        self.queries.append((query, start, end, step))
+        scrape_times = query.startswith("max by (model) (timestamp(")
+        if not scrape_times:
+            self.queries.append((query, start, end, step))
         if self.fail:
             raise requests.ConnectionError("prometheus is down")
+        if scrape_times and "__name__" in query:
+            # ``timestamp()`` drops the metric name, and Prometheus refuses
+            # the series that then differ in nothing.
+            raise PrometheusApiClientException(
+                "vector cannot contain metrics with the same labelset"
+            )
         out = []
+        newest: dict[str, list[list[Any]]] = {}
         for metric, value in self.series:
+            if scrape_times and metric["__name__"] != burst_signals.STARTED:
+                continue
             values = []
             t = start
             while t <= end + 1e-6:
-                v = value(t)
+                v = value(self.scraped_at(t))
                 if v is not None:
                     values.append([t, str(v)])
                 t += STEP
             if values:
                 out.append({"metric": dict(metric), "values": values})
+                times = newest.setdefault(metric["model"], [])
+                seen = {at for at, _ in times}
+                times.extend(
+                    [at, str(self.scraped_at(at))] for at, _ in values if at not in seen
+                )
+        if scrape_times:
+            return [
+                {"metric": {"model": model}, "values": sorted(times)}
+                for model, times in newest.items()
+            ]
         return out
 
 
@@ -161,6 +189,7 @@ def test_other_models_are_ignored():
 
 def test_histograms_use_the_le_labels():
     prom = FakePrometheus()
+    prom.add(burst_signals.STARTED, _rate(10.0))
     # Per second: 6 requests <= 0.1 s, 2 in (0.1, 0.47], 1 in (0.47, 1], 1 above.
     for le, per_second in zip(TTFT_LES, (6.0, 8.0, 9.0, 10.0)):
         prom.add(f"{burst_signals.TTFT}_bucket", _rate(per_second), le=le)
@@ -175,6 +204,7 @@ def test_histograms_use_the_le_labels():
 
 def test_ended_requests_are_counted_by_status():
     prom = FakePrometheus()
+    prom.add(burst_signals.STARTED, _rate(10.0))
     # Per second: eight requests succeed, one fails and one is cancelled.
     for per_second, status, error_type in (
         (8.0, "success", "none"),
@@ -198,6 +228,7 @@ def test_ended_requests_are_counted_by_status():
 
 def test_means_and_input_length_histogram():
     prom = FakePrometheus()
+    prom.add(burst_signals.STARTED, _rate(10.0))
     prom.add(f"{burst_signals.ITL}_count", _rate(1000.0))
     prom.add(f"{burst_signals.ITL}_sum", _rate(40.0))  # 40 ms per gap
     prom.add(f"{burst_signals.ISL}_count", _rate(10.0))
@@ -217,6 +248,7 @@ def test_means_and_input_length_histogram():
 def test_pods_with_other_bucket_edges_are_ignored(caplog):
     prom = FakePrometheus()
     for pod in ("frontend-0", "frontend-1"):
+        prom.add(burst_signals.STARTED, _rate(10.0), pod=pod)
         for le, per_second in zip(TTFT_LES, (6.0, 8.0, 9.0, 10.0)):
             prom.add(f"{burst_signals.TTFT}_bucket", _rate(per_second), le=le, pod=pod)
         prom.add(f"{burst_signals.TTFT}_count", _rate(10.0), pod=pod)
@@ -300,6 +332,69 @@ def test_long_outage_stays_stale_until_a_query_reads_samples():
     assert not signals.increase("started", 30.0)
     feeder.refresh(later + 20.0, MODEL)
     assert signals.rate("started", 10.0) == pytest.approx(4.0)
+
+
+def test_a_new_series_of_a_scraped_frontend_counts_from_zero():
+    prom = FakePrometheus()
+    labels = {"endpoint": "chat_completions", "request_type": "stream"}
+    prom.add(burst_signals.STARTED, _rate(8.0), **labels)
+    prom.add(
+        burst_signals.ENDED, _rate(8.0), status="success", error_type="none", **labels
+    )
+    # The first requests that end with this error type create its series:
+    # 100 of them between the scrapes of T0 + 5 and T0 + 10.
+    prom.add(
+        burst_signals.ENDED,
+        lambda t: None if t < T0 + 10.0 else 100.0,
+        status="error",
+        error_type="overloaded",
+        **labels,
+    )
+    feeder = _feeder(prom)
+    feeder.refresh(T0, MODEL)
+    signals = feeder.refresh(T0 + 20.0, MODEL)
+
+    burst = signals.scrape_bin(signals.bin_of(T0 + 10.0 - signals.origin_s))
+    assert (burst.ended, burst.completed) == pytest.approx((140.0, 40.0))
+    after = signals.scrape_bin(signals.bin_of(T0 + 15.0 - signals.origin_s))
+    assert (after.ended, after.completed) == pytest.approx((40.0, 40.0))
+
+
+def test_a_grid_point_holds_the_scrape_before_it():
+    prom = FakePrometheus()
+    prom.add(burst_signals.STARTED, _rate(4.0))
+    # Scrapes at 1, 6, 11 s ... of the grid: each grid point returns the
+    # values of a scrape that is 4 s older.
+    prom.scraped_at = lambda t: (t - 1.0) // STEP * STEP + 1.0
+    feeder = _feeder(prom)
+    feeder.refresh(T0, MODEL)
+    signals = feeder.refresh(T0 + 19.8, MODEL)
+
+    assert not signals.stale
+    assert signals.rate("started", 30.0) == pytest.approx(4.0)
+    # The newest grid point read is the one of T0 + 10, scraped at T0 + 6.
+    assert signals.readable_lag_s == pytest.approx(9.8)
+
+
+def test_stalled_ingestion_is_not_read_as_intervals_without_traffic():
+    prom = FakePrometheus()
+    prom.add(burst_signals.STARTED, _rate(4.0))
+    # Prometheus answers, but has ingested no scrape since T0 + 10: every
+    # later grid point returns that scrape.
+    prom.scraped_at = lambda t: min(t, T0 + 10.0)
+    feeder = _feeder(prom, max_staleness_seconds=30.0)
+    feeder.refresh(T0, MODEL)
+    signals = feeder.refresh(T0 + 30.0, MODEL)
+    # Fed up to the last scrape: the rate is that of the frontend.
+    assert signals.rate("started", 30.0) == pytest.approx(4.0)
+    assert signals.readable_lag_s == pytest.approx(20.0)
+    signals = feeder.refresh(T0 + 45.0, MODEL)
+    assert signals.stale
+    # Scrapes arrive again: the requests of the gap are spread over it.
+    prom.scraped_at = lambda t: t
+    signals = feeder.refresh(T0 + 60.0, MODEL)
+    assert not signals.stale
+    assert signals.increase("started", 60.0) == pytest.approx(240.0)
 
 
 def test_first_sample_of_a_series_only_sets_its_level():

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import math
 import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -501,6 +502,46 @@ async def test_a_fleet_policy_reads_no_traffic_from_series_that_stopped(
         series.add_started(end_s, 30.0)
     series.advance(30.0, fed_until_s=fed_until_s)
     provider, patches = _policy_provider(5, series, read_ago_s)
+    try:
+        await provider.refresh_live_signals()
+        observation = await provider.collect_traffic()
+    finally:
+        for started_patch in patches:
+            started_patch.stop()
+
+    assert observation is None
+
+
+@pytest.mark.asyncio
+async def test_a_fleet_policy_keeps_its_request_count_without_an_itl():
+    series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
+    for end_s, count in ((20, 0.0), (25, 60.0), (30, 60.0)):
+        series.add_started(end_s, count)
+    series.advance(30.0)
+    provider, patches = _policy_provider(5, series)
+    # Responses of one token have no token gap: the pull has no ITL.
+    client = provider.prometheus_traffic_client
+    client.get_avg_inter_token_latency.return_value = math.nan
+    try:
+        await provider.refresh_live_signals()
+        observation = await provider.collect_traffic()
+    finally:
+        for started_patch in patches:
+            started_patch.stop()
+
+    assert (observation.num_req, observation.duration_s) == (60.0, 5.0)
+    assert (observation.isl, observation.osl) == (100.0, 20.0)
+
+
+@pytest.mark.asyncio
+async def test_a_fleet_policy_reads_no_traffic_without_the_request_lengths():
+    series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
+    for end_s in (20, 25, 30):
+        series.add_started(end_s, 60.0)
+    series.advance(30.0)
+    provider, patches = _policy_provider(5, series)
+    client = provider.prometheus_traffic_client
+    client.get_avg_output_sequence_tokens.return_value = math.nan
     try:
         await provider.refresh_live_signals()
         observation = await provider.collect_traffic()

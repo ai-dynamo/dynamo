@@ -134,6 +134,38 @@ def test_gpus_are_charged_at_the_observed_fleet_including_starting_workers():
     assert sample["starting_decode_ids"] == [2]
 
 
+def test_a_draining_worker_holds_its_gpu():
+    series, translator = signals(), feedback()
+    scrape(series, 5, ttfts_s=[0.2])
+    draining = WorkerCounts(
+        ready_num_decode=1, expected_num_decode=1, draining_num_decode=1
+    )
+
+    emitted = run(series, translator, 10, fleet=draining)
+
+    sample = emitted[10][-1]
+    assert sample["active_decode_ids"] == [0]
+    assert sample["draining_decode_ids"] == [1]
+    # One 8-GPU worker serves and one drains, for five seconds.
+    assert sample["completion_feedback"]["gpu_seconds"] == pytest.approx(80.0)
+
+
+def test_workers_that_left_an_unsettled_fleet_are_taken_to_drain():
+    series, translator = signals(), feedback()
+    # A live inventory does not count the workers that drain: while it is
+    # not settled, the worker that left the fleet may still hold its GPUs.
+    leaving = WorkerCounts(ready_num_decode=1, decode_scaling_in_progress=True)
+    settled = WorkerCounts(ready_num_decode=1, expected_num_decode=1)
+    fleets = {0: FLEET, 5: leaving, 10: leaving, 15: settled}
+    draining = {}
+    for now, fleet in fleets.items():
+        series.advance(now)
+        translator.observe_fleet(now, fleet)
+        draining[now] = translator._sample("periodic", now, now)["draining_decode_ids"]
+
+    assert draining == {0: [], 5: [1], 10: [1], 15: []}
+
+
 def test_samples_carry_the_planners_clock():
     # A live feeder counts from its own origin; the planner's clock is the epoch.
     series, translator = signals(), feedback()

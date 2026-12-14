@@ -222,7 +222,9 @@ Requirements and limits:
   largest bucket edge that is not above `ttft_ms`, so choose `ttft_ms` at or just above an edge.
 - Prometheus must scrape the frontend at `signals.scrape_interval_seconds`. When Prometheus returns
   nothing newer than `signals.max_staleness_seconds`, the options stand down until samples arrive;
-  a utilization that `sla_feedback` calibrated stays in force meanwhile.
+  a utilization that `sla_feedback` calibrated stays in force meanwhile. An interval counts only
+  when a scrape was taken in it: while ingestion stalls, Prometheus repeats the last scrape, which
+  is not read as intervals without traffic.
 - The section is fixed at startup, and a config that enables an option cannot use `retune`.
 
 | Next | Guide |
@@ -303,11 +305,18 @@ Requirements and limits:
   (`burst_scaling.signals.scrape_interval_seconds`), and a scrape is read one scrape later
   (`lag_scrapes: 1`). While the newest sample is older than 10 seconds when the series are
   read, the policy holds the fleet; `burst_scaling.signals.max_staleness_seconds` does not
-  change that limit.
+  change that limit. A sample is dated at the end of its 5-second interval and holds a scrape
+  taken in that interval, so the scrape itself can be up to 5 seconds older. An interval without
+  a scrape yields no sample: when ingestion stalls, the policy holds the fleet after 10 seconds
+  instead of reading intervals without traffic.
+- The first requests that end with a new status or error type create a series on the frontend.
+  Such a series counts from zero when the frontend was scraped before, so its first requests
+  are counted.
 - A live Planner takes the request rate from the same series, under the same 10-second
   limit: the requests the frontend started over the policy's `adjustment_interval_seconds`,
   rounded up to whole scrape intervals, up to the newest readable scrape. The request lengths
-  and the KV hit rate are averages over `throughput_adjustment_interval_seconds`. Replay hands
+  and the KV hit rate are averages over `throughput_adjustment_interval_seconds`; the request
+  rate is kept when that window has no ITL, as with responses of one token. Replay hands
   a policy the requests of its interval as the simulator counts them, without the scrape lag.
 - `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay
   only: a live Planner refuses it at startup. It is scored against the SLA of the replay, so set
@@ -315,12 +324,19 @@ Requirements and limits:
   `evaluation.sla`).
 - A fleet outside the minimum endpoints, `max_replicas`, or the GPU budget is first brought back
   inside them. `agent_scaling` does that without asking the model.
-- On 24 short traces of the Autoscaling Gym, `mpc_scaling` on the emulated frontend series
-  reached 97% of the goodput per GPU it reaches on telemetry feedback (77% on the worst trace).
+- A worker that is starting belongs to the fleet a policy decides on, so holding the fleet does
+  not cancel a scale-up that is in flight. A worker that was removed holds its GPUs until it has
+  drained: with frontend feedback, replay counts the draining workers, and a live Planner takes
+  the workers that left the fleet to drain until the deployment has settled. No worker is added
+  on GPUs that a draining worker holds.
+- The MPC searches the candidate fleets on a thread of its own, so a long search (many fleets,
+  a long `cold_start_seconds`) does not block the Planner. A decision that is not ready when the
+  pipeline's deadline passes is not applied, and the ticks that follow hold the fleet until that
+  search has ended.
 - The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,
   or the SLA targets builds the policy again: it applies from the next decision, and a policy
   on frontend feedback first waits for the scrapes that begin after the change. A minimum above
-  `max_replicas` is rejected.
+  `max_replicas` is rejected, and so is a `max_gpu_budget` that `agent_scaling` cannot run with.
 
 | Next | Guide |
 |---|---|

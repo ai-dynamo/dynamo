@@ -22,7 +22,9 @@ the fleet is held and the tick records why.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
 
@@ -42,6 +44,7 @@ from dynamo.planner.core.outcome_feedback import COMPLETION_FEEDBACK_INTERVAL_S
 from dynamo.planner.core.types import (
     EngineCapabilities,
     FpmObservations,
+    PlannerEffects,
     ScheduledTick,
     TickInput,
     WorkerCapabilities,
@@ -69,20 +72,42 @@ log = logging.getLogger(__name__)
 _DECISION_FAILURES = (ValueError, RuntimeError)
 
 
+def _joined_pairs(samples: list[Mapping[str, Any]]) -> list[Any]:
+    """At most ``MAX_PAIRS`` latency pairs for the requests of ``samples``
+    together. The pairs of a sample stand for its ``latency_population``
+    requests, so a pair of a busy interval counts for more requests than one
+    of a quiet interval: the pairs are drawn at even steps through the
+    requests they stand for."""
+    weighted: list[tuple[Any, float]] = []
+    for sample in samples:
+        feedback = sample["completion_feedback"]
+        pairs = feedback["latency_samples"]
+        if pairs:
+            weight = feedback["latency_population"] / len(pairs)
+            weighted.extend((pair, weight) for pair in pairs)
+    weights = [weight for _, weight in weighted]
+    if len(weighted) <= MAX_PAIRS and max(weights, default=0.0) == min(
+        weights, default=0.0
+    ):
+        return [pair for pair, _ in weighted]
+    count = min(MAX_PAIRS, len(weighted))
+    step = sum(weights) / count
+    drawn: list[Any] = []
+    reached = 0.0
+    for pair, weight in weighted:
+        reached += weight
+        while len(drawn) < count and (len(drawn) + 0.5) * step < reached:
+            drawn.append(pair)
+    return drawn
+
+
 def _joined(samples: list[Mapping[str, Any]]) -> dict[str, Any]:
     """One feedback sample over the interval that ``samples`` cover together."""
     last = samples[-1]
-    pairs = [
-        pair
-        for sample in samples
-        for pair in sample["completion_feedback"]["latency_samples"]
-    ]
+    pairs = _joined_pairs(samples)
     population = sum(
         sample["completion_feedback"]["latency_population"] for sample in samples
     )
-    if len(pairs) > MAX_PAIRS:
-        step = len(pairs) / MAX_PAIRS
-        pairs = [pairs[int(index * step)] for index in range(MAX_PAIRS)]
     traffic = dict(last["traffic"])
     for mean, count in (("avg_ttft_ms", "ttft_count"), ("avg_itl_ms", "itl_count")):
         observed = sum(sample["traffic"][count] for sample in samples)
@@ -159,6 +184,10 @@ class _PolicyEnginePropose:
         self._last_sample: Optional[Mapping[str, Any]] = None
         self._series: Optional[LiveSignals] = None
         self._frontend_feedback: Optional[FrontendFeedback] = None
+        # The inventory of this tick as the adapter reported it: it counts
+        # the workers that are starting and draining, which the plugin
+        # context does not carry.
+        self._inventory: Optional[WorkerCounts] = None
         # The frame last decoded for each rank, with its payload: a rank that
         # has not reported again keeps the same object, which is how the
         # policies tell a frame they have counted from a new one.
@@ -242,6 +271,43 @@ class _PolicyEnginePropose:
         """Take the frontend series the host feeds; None detaches them."""
         self._series = series
 
+    def observe_worker_counts(self, counts: Optional[WorkerCounts]) -> None:
+        """Take the inventory of the tick that is about to run."""
+        self._inventory = counts
+
+    def _worker_counts(self, workers: Any) -> WorkerCounts:
+        """The fleet a policy decides on, from the plugin context and the
+        inventory of the tick.
+
+        During a verified startup the adapter leaves ``expected`` unknown and
+        reports the starting workers as pending: ready plus pending is then
+        the fleet. A policy that read the ready workers alone would hold the
+        fleet at them, which the pipeline reads as a request to cancel the
+        startup.
+        """
+        inventory = self._inventory or WorkerCounts()
+        counts = WorkerCounts(
+            ready_num_prefill=workers.ready_prefill,
+            ready_num_decode=workers.ready_decode,
+            expected_num_prefill=workers.expected_prefill,
+            expected_num_decode=workers.expected_decode,
+            prefill_scaling_in_progress=bool(workers.prefill_scaling_in_progress),
+            decode_scaling_in_progress=bool(workers.decode_scaling_in_progress),
+            pending_num_prefill=inventory.pending_num_prefill,
+            pending_num_decode=inventory.pending_num_decode,
+            draining_num_prefill=inventory.draining_num_prefill,
+            draining_num_decode=inventory.draining_num_decode,
+        )
+        if counts.expected_num_prefill is None and counts.pending_num_prefill > 0:
+            counts.expected_num_prefill = (
+                counts.ready_num_prefill or 0
+            ) + counts.pending_num_prefill
+        if counts.expected_num_decode is None and counts.pending_num_decode > 0:
+            counts.expected_num_decode = (
+                counts.ready_num_decode or 0
+            ) + counts.pending_num_decode
+        return counts
+
     def _series_time(self, now_s: float) -> float:
         """The time this tick's frontend series were read at: the feedback
         is as old as it was then (``LiveSignals.time_of_read``)."""
@@ -302,6 +368,13 @@ class _PolicyEnginePropose:
         self._last_sample = sample
         self._policy().on_telemetry(sample)
 
+    def _refuse_while_deciding(self) -> None:
+        """Raise while the decision of an earlier tick is still being made."""
+
+    async def _decide(self, tick: ScheduledTick, tick_input: TickInput) -> Any:
+        """The policy's decision for this tick."""
+        return await self._policy().tick(tick, tick_input)
+
     def _decode_frames(
         self, pool: str, raw: Mapping[str, bytes]
     ) -> Optional[dict[tuple[str, int], ForwardPassMetrics]]:
@@ -336,18 +409,7 @@ class _PolicyEnginePropose:
                 else None
             ),
             worker_counts=(
-                WorkerCounts(
-                    ready_num_prefill=workers.ready_prefill,
-                    ready_num_decode=workers.ready_decode,
-                    expected_num_prefill=workers.expected_prefill,
-                    expected_num_decode=workers.expected_decode,
-                    prefill_scaling_in_progress=bool(
-                        workers.prefill_scaling_in_progress
-                    ),
-                    decode_scaling_in_progress=bool(workers.decode_scaling_in_progress),
-                )
-                if workers is not None
-                else None
+                self._worker_counts(workers) if workers is not None else None
             ),
             fpm_observations=FpmObservations(
                 prefill=(
@@ -362,6 +424,7 @@ class _PolicyEnginePropose:
     async def Propose(self, req: ProposeStageRequest) -> ProposeStageResponse:
         now_s = self._clock.now()
         try:
+            self._refuse_while_deciding()
             await self._rebuild_for_new_limits()
             if not self.reads_telemetry:
                 now_s = self._series_time(now_s)
@@ -384,7 +447,7 @@ class _PolicyEnginePropose:
                 return ProposeStageResponse(
                     reject=RejectResult(reason=f"{self.reason}_no_feedback")
                 )
-            effects = await self._policy().tick(ScheduledTick(at_s=now_s), tick_input)
+            effects = await self._decide(ScheduledTick(at_s=now_s), tick_input)
         except _DECISION_FAILURES as exc:
             # A decision that failed holds the fleet for this tick, and says
             # so: a reject is recorded with the tick, where an exception would
@@ -414,6 +477,47 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
     plugin_id = "builtin_mpc_propose"
     reason = "mpc_scale"
     setting = "mpc_scaling"
+
+    def __init__(
+        self,
+        config: PlannerConfig,
+        capabilities: Optional[WorkerCapabilities],
+        clock: Clock,
+    ) -> None:
+        super().__init__(config, capabilities, clock)
+        # The search over the candidate fleets is computation, seconds of it
+        # with many fleets and a long horizon. On a thread of its own it
+        # leaves the event loop to the planner's other tasks, and a call the
+        # pipeline gave up on ends without a decision to apply.
+        self._solver = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mpc-scaling"
+        )
+        self._search: Optional[Future[PlannerEffects]] = None
+
+    def _searching(self) -> bool:
+        return self._search is not None and not self._search.done()
+
+    def _refuse_while_deciding(self) -> None:
+        if self._searching():
+            raise RuntimeError(
+                "the search of an earlier tick is still running; its decision "
+                "is not applied"
+            )
+
+    async def _decide(self, tick: ScheduledTick, tick_input: TickInput) -> Any:
+        policy = self._policy()
+        self._search = self._solver.submit(asyncio.run, policy.tick(tick, tick_input))
+        return await asyncio.wrap_future(self._search)
+
+    def _deliver(self, sample: Mapping[str, Any]) -> None:
+        # Feedback changes what a search reads: it waits for one to end.
+        if self._search is not None:
+            wait([self._search])
+        super()._deliver(sample)
+
+    async def shutdown(self) -> None:
+        self._solver.shutdown(wait=True)
+        await super().shutdown()
 
     def _build(self) -> MPCAutoscaler:
         config, settings = self._config, self._config.mpc_scaling

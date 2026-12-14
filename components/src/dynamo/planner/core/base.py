@@ -791,9 +791,10 @@ class NativePlannerBase:
                     max_gpu_budget,
                 )
                 # As at startup: a whole-fleet policy plans at most its
-                # max_replicas workers of a pool.
-                errors += self.config.fleet_policy_endpoint_errors(
-                    prefill_min_endpoint, decode_min_endpoint
+                # max_replicas workers of a pool, and agent_scaling needs a
+                # GPU budget.
+                errors += self.config.fleet_policy_limit_errors(
+                    prefill_min_endpoint, decode_min_endpoint, max_gpu_budget
                 )
                 if errors:
                     raise _MinimumEndpointValidationError("; ".join(errors))

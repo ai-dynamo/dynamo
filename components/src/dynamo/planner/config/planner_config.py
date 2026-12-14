@@ -3301,7 +3301,9 @@ class PlannerConfig(BaseModel):
                         f"more than {MAX_POLICY_FLEETS} fleets without a GPU "
                         "budget; lower it or set max_gpu_budget"
                     )
-            errors = self.fleet_policy_endpoint_errors(*self.active_min_endpoints())
+            errors = self.fleet_policy_limit_errors(
+                *self.active_min_endpoints(), self.max_gpu_budget
+            )
             if errors:
                 raise ValueError("; ".join(errors))
 
@@ -3931,28 +3933,34 @@ class PlannerConfig(BaseModel):
             return "agent_scaling"
         return None
 
-    def fleet_policy_endpoint_errors(
+    def fleet_policy_limit_errors(
         self,
         prefill_min_endpoint: Optional[int],
         decode_min_endpoint: Optional[int],
+        max_gpu_budget: int,
     ) -> list[str]:
-        """Why the enabled whole-fleet policy cannot plan these minimum
-        endpoints: it plans at most ``max_replicas`` workers of a pool."""
+        """Why the enabled whole-fleet policy cannot run within these limits,
+        at startup and after a runtime update: ``agent_scaling`` needs a GPU
+        budget, and a policy plans at most ``max_replicas`` workers of a
+        pool."""
         policy = self.fleet_policy()
+        if policy is None:
+            return []
+        errors = []
+        if policy == "agent_scaling" and max_gpu_budget <= 0:
+            errors.append("agent_scaling requires max_gpu_budget")
         floors = [
             floor
             for floor in (prefill_min_endpoint, decode_min_endpoint)
             if floor is not None
         ]
-        if policy is None or not floors:
-            return []
         limit = getattr(self, policy).max_replicas
-        if max(floors) <= limit:
-            return []
-        return [
-            f"{policy}.max_replicas ({limit}) is below the minimum endpoints "
-            f"({max(floors)})"
-        ]
+        if floors and max(floors) > limit:
+            errors.append(
+                f"{policy}.max_replicas ({limit}) is below the minimum endpoints "
+                f"({max(floors)})"
+            )
+        return errors
 
     def reads_frontend_series(self) -> bool:
         """Whether something reads the frontend's Prometheus series: a

@@ -73,11 +73,13 @@ class ReplaySignalFeeder:
         # together, at the end of the telemetry interval it completed in.
         self._at_completion = planner_config.fleet_policy() is not None
         # (interval_start_s, sampled_at_s, [(ttft_ms, itl_ms | None)],
-        #  completions, mean osl, mean isl, ended requests) since the last
-        #  scaling tick.
-        self._inbox: list[tuple[float, float, list, int, float, float, int]] = []
-        # The ended requests the telemetry counted up to its last sample.
+        #  requests the pairs stand for, mean osl, mean isl, ended requests,
+        #  completed requests) since the last scaling tick.
+        self._inbox: list[tuple[float, float, list, int, float, float, int, int]] = []
+        # The ended and the completed requests the telemetry counted up to
+        # its last sample.
         self._ended_before = 0
+        self._completed_before = 0
         self.telemetry_samples = 0
 
     @property
@@ -89,13 +91,21 @@ class ReplaySignalFeeder:
         next scaling tick (telemetry fires before scaling at one time)."""
         feedback = sample.get("completion_feedback") or {}
         pairs = feedback.get("latency_samples") or []
+        # The requests the latency pairs stand for: the completed ones that
+        # produced a first token.
         population = int(feedback.get("latency_population") or len(pairs))
-        # The frontend counts every request that ends, by status: the ones
-        # that did not complete have no latencies here.
-        ended = population
+        # The frontend counts every request that ends, by status. One that
+        # completes without an output token has no latencies here, and one
+        # that did not complete has none either.
+        completed = population
+        counted = feedback.get("completed_requests")
+        if counted is not None:
+            completed = max(population, int(counted) - self._completed_before)
+            self._completed_before = int(counted)
+        ended = completed
         counted = feedback.get("terminal_requests")
         if counted is not None:
-            ended = max(population, int(counted) - self._ended_before)
+            ended = max(completed, int(counted) - self._ended_before)
             self._ended_before = int(counted)
         if not pairs and ended <= 0:
             return
@@ -109,6 +119,7 @@ class ReplaySignalFeeder:
                 float(traffic.get("avg_osl") or 0.0),
                 float(traffic.get("avg_isl") or 0.0),
                 ended,
+                completed,
             )
         )
 
@@ -132,9 +143,18 @@ class ReplaySignalFeeder:
                 else:
                     signals.add_started(end_s, started * share)
                     signals.add_mean("osl", end_s, done * share, osl_sum * share)
-        for start_s, end_s, pairs, population, avg_osl, avg_isl, ended in self._inbox:
+        for (
+            start_s,
+            end_s,
+            pairs,
+            population,
+            avg_osl,
+            avg_isl,
+            ended,
+            completed,
+        ) in self._inbox:
             completed_s = end_s if self._at_completion else (start_s + end_s) / 2.0
-            signals.add_ended(completed_s, ended, population)
+            signals.add_ended(completed_s, ended, completed)
             if not pairs:
                 continue
             # The feedback keeps at most 64 pairs per interval (a uniform

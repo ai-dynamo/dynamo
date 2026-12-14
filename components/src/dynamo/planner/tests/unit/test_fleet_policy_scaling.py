@@ -6,7 +6,10 @@ planner options, from the config to the builtin plugin's proposal."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+from concurrent.futures import wait
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -38,6 +41,8 @@ from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.outcome_feedback import resident_workers
 from dynamo.planner.core.types import (
     EngineCapabilities,
+    PlannerEffects,
+    ScalingDecision,
     ScheduledTick,
     TickInput,
     TrafficObservation,
@@ -503,6 +508,35 @@ def test_telemetry_sampled_more_often_is_joined_into_the_policys_interval(
     assert len(feedback.latest["completion_feedback"]["latency_samples"]) == 5
 
 
+def test_joined_latency_pairs_count_for_the_requests_they_stand_for(agent_client):
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
+    )
+    callback, _ = engine.completion_feedback_request()
+    feedback = engine._builtins["agent_propose"]._policy()._policy.feedback
+    callback(sample(0))
+    fast, slow = (50.0, 12.0), (500.0, 12.0)
+    # 6,400 fast requests in the first second, then 16 slow ones a second:
+    # each second keeps at most 64 pairs.
+    completed = 0
+    for second in range(1, 6):
+        requests, pair = (6400, fast) if second == 1 else (16, slow)
+        completed += requests
+        joined = sample(second, completed=completed, pairs=[pair] * min(64, requests))
+        joined["interval_start_ms"] = (second - 1) * 1000
+        joined["completion_feedback"]["latency_population"] = requests
+        callback(joined)
+
+    kept = feedback.latest["completion_feedback"]
+    assert kept["latency_population"] == 6464
+    assert len(kept["latency_samples"]) == 64
+    # 99% of the requests were fast, not the half of the pairs that were.
+    assert (
+        kept["latency_samples"].count(list(fast)) + kept["latency_samples"].count(fast)
+        == 63
+    )
+
+
 def test_telemetry_sampled_less_often_is_refused(agent_client):
     engine = OrchestratorEngineAdapter(
         config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
@@ -666,6 +700,68 @@ async def test_the_mpc_policy_runs_a_disaggregated_fleet(stub_perf_model):
     # One 4-GPU prefill worker and one 8-GPU decode worker fit 32 GPUs twice.
     assert (2, 3) in controller._fleet_targets
     assert (2, 4) not in controller._fleet_targets
+
+
+@pytest.fixture
+def slow_search(stub_perf_model):
+    """An MPC plugin whose search blocks its thread until ``finish`` is set."""
+    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling=MPC)
+    plugin = policy_engines.BuiltinMpcPropose(planner, capabilities(), VirtualClock())
+    plugin.on_completion_feedback(sample(0))
+    searching, finish = threading.Event(), threading.Event()
+
+    async def search(tick, _tick_input):
+        searching.set()
+        finish.wait(timeout=10)
+        return PlannerEffects(scale_to=ScalingDecision(num_decode=3))
+
+    plugin._policy().tick = search
+    request = ProposeStageRequest(context=PipelineContext())
+    return SimpleNamespace(
+        plugin=plugin, request=request, searching=searching, finish=finish
+    )
+
+
+async def _until(event):
+    while not event.is_set():
+        await asyncio.sleep(0.001)
+
+
+async def test_the_mpc_search_leaves_the_event_loop_to_other_tasks(slow_search):
+    call = asyncio.create_task(slow_search.plugin.Propose(slow_search.request))
+    # The loop runs this test while the search is at work.
+    await asyncio.wait_for(_until(slow_search.searching), timeout=5)
+    assert not call.done()
+
+    slow_search.finish.set()
+    response = await call
+    await slow_search.plugin.shutdown()
+
+    assert [target.replicas for target in response.override.targets] == [3]
+
+
+async def test_an_mpc_decision_that_comes_too_late_is_not_applied(slow_search):
+    plugin, request = slow_search.plugin, slow_search.request
+    call = asyncio.create_task(plugin.Propose(request))
+    await asyncio.wait_for(_until(slow_search.searching), timeout=5)
+    # The pipeline's deadline cancels the call; the search cannot be stopped.
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    # The next tick holds the fleet while that search is still running.
+    held = await plugin.Propose(request)
+    assert "mpc_scale_failed" in held.reject.reason
+    assert "still running" in held.reject.reason
+
+    slow_search.finish.set()
+    wait([plugin._search])
+    # Its decision was dropped; the tick after it decides again.
+    slow_search.searching.clear()
+    response = await plugin.Propose(request)
+    await plugin.shutdown()
+    assert slow_search.searching.is_set()
+    assert [target.replicas for target in response.override.targets] == [3]
 
 
 def test_a_rank_that_has_not_reported_again_keeps_its_frame(stub_perf_model):
@@ -1110,6 +1206,83 @@ async def test_the_mpc_policy_decides_on_the_frontend_series(stub_perf_model):
     assert controller._observed_outcomes["good_rate"] == 1.0
 
 
+async def inventory_ticks(engine, series, inventories):
+    """Tick ``engine`` over ``series`` with the worker inventory of each
+    tick; returns the fleets it scaled to by tick time."""
+    engine.attach_live_signals(series)
+    decisions = {}
+    tick = engine.initial_tick(0.0)
+    for counts in inventories:
+        at = tick.at_s
+        series.advance(at)
+        observed = TickInput(
+            now_s=at,
+            traffic=TrafficObservation(duration_s=5.0, num_req=50.0, isl=512, osl=128),
+            worker_counts=counts,
+        )
+        effects = await engine.tick(tick, observed)
+        if effects.scale_to is not None:
+            decisions[at] = effects.scale_to.num_decode
+        tick = effects.next_tick
+    await engine.shutdown()
+    return decisions
+
+
+async def test_a_hold_during_a_startup_keeps_the_worker_that_is_starting(monkeypatch):
+    requests = []
+    monkeypatch.setattr(
+        agent_scaling,
+        "decision_http_client",
+        lambda **_: answering(confidence=0.1, requests=requests),
+    )
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling={**FRONTEND_AGENT, "min_confidence": 0.9}),
+        capabilities(),
+        clock=VirtualClock(),
+    )
+    # A scale-up the connector has verified: one worker serves, one starts,
+    # and the expected count is unknown until it is ready.
+    starting = WorkerCounts(
+        ready_num_decode=1,
+        expected_num_decode=None,
+        decode_scaling_in_progress=True,
+        pending_num_decode=1,
+    )
+
+    decisions = await inventory_ticks(engine, frontend_series(120), [starting] * 8)
+
+    # The answers are below the confidence the policy acts on: the fleet is
+    # held at both workers, and the startup is not cancelled.
+    assert len(requests) >= 3
+    assert decisions == {}
+    held = [r["state"]["current"]["allocation"]["resident_workers"] for r in requests]
+    assert held == [{"prefill": 0, "decode": 2}] * len(requests)
+
+
+async def test_no_worker_is_added_while_a_removed_one_holds_its_gpu(agent_client):
+    # Two 8-GPU workers fill the budget. One was removed and drains.
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=FRONTEND_AGENT, max_gpu_budget=16),
+        capabilities(),
+        clock=VirtualClock(),
+    )
+    draining = WorkerCounts(
+        ready_num_decode=1, expected_num_decode=1, draining_num_decode=1
+    )
+    released = WorkerCounts(ready_num_decode=1, expected_num_decode=1)
+
+    decisions = await inventory_ticks(
+        engine, frontend_series(120), [draining] * 4 + [released]
+    )
+
+    # The endpoint picks the largest fleet it is offered. While the removed
+    # worker drains there is no GPU for a second one and nothing to ask; it
+    # is offered once the GPUs are released, at the fifth tick.
+    assert decisions == {75.0: 2}
+    (request,) = agent_client
+    assert request["state"]["current"]["allocation"]["free_gpus"] == 8
+
+
 async def test_a_policy_holds_the_fleet_while_the_series_are_stale(agent_client):
     engine = OrchestratorEngineAdapter(
         config(agent_scaling=FRONTEND_AGENT), capabilities(), clock=VirtualClock()
@@ -1207,6 +1380,31 @@ def test_replay_counts_the_requests_that_ended_without_completing():
     assert (first.ended, first.completed) == (4, 1)
 
 
+def test_replay_counts_a_completion_that_produced_no_token():
+    feeder = ReplaySignalFeeder.create(config(agent_scaling=FRONTEND_AGENT))
+    # 20 requests completed, 5 of them with an output token and so a latency.
+    feeder.telemetry_callback(
+        {
+            "interval_start_ms": 0,
+            "sampled_at_ms": 100,
+            "traffic": {"avg_osl": 100.0, "avg_isl": 100.0},
+            "completion_feedback": {
+                "terminal_requests": 20,
+                "completed_requests": 20,
+                "latency_samples": [[200.0, 10.0]] * 5,
+                "latency_population": 5,
+            },
+        }
+    )
+    feeder.observe_tick({"now_ms": 5_000})
+    feeder.observe_tick({"now_ms": 10_000})
+
+    first = feeder.signals.scrape_bin(0)
+    assert (first.ended, first.completed) == (20, 20)
+    # The latencies still stand for the five requests that had one.
+    assert sum(first.ttft_buckets) == 5
+
+
 # ---- the live host --------------------------------------------------------- #
 
 
@@ -1248,3 +1446,15 @@ async def test_a_runtime_minimum_above_the_policys_replicas_is_refused():
         await planner.patch_min_endpoints({"min_endpoint": 3})
     assert planner.config.min_endpoint == 1
     assert (await planner.patch_min_endpoints({"min_endpoint": 2}))["min_endpoint"] == 2
+
+
+async def test_a_runtime_budget_the_agent_cannot_run_with_is_refused():
+    planner = live_planner(agent_scaling=FRONTEND_AGENT, max_gpu_budget=8)
+
+    with pytest.raises(Exception, match="agent_scaling requires max_gpu_budget"):
+        await planner.patch_min_endpoints({"max_gpu_budget": -1})
+    # The config the policy runs with is the one from before the request.
+    assert planner.config.max_gpu_budget == 8
+    assert (await planner.patch_min_endpoints({"max_gpu_budget": 16}))[
+        "max_gpu_budget"
+    ] == 16

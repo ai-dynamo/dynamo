@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
@@ -94,8 +95,21 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
                 ", ".join(normalized_idle_metrics),
             )
 
+        policy = self.config.fleet_policy()
+        reads_series = (
+            policy is not None and getattr(self.config, policy).feedback == "frontend"
+        )
         num_req, isl, osl = m.num_req, m.isl, m.osl
-        if num_req is None or isl is None or osl is None or not m.is_valid():
+        if reads_series:
+            # The policy counts its requests on the frontend series and reads
+            # its latencies from its feedback: of this pull it needs the
+            # request lengths. An undefined ITL, which a window of one-token
+            # responses has, does not make them unusable.
+            num_req = None
+            usable = not any(v is None or math.isnan(v) for v in (isl, osl))
+        else:
+            usable = num_req is not None and m.is_valid()
+        if isl is None or osl is None or not usable:
             logger.info("Metrics contain None or NaN values, skipping")
             return None
 
@@ -104,18 +118,17 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
             f"{m.accept_length:.3f}" if m.accept_length is not None else "n/a"
         )
         logger.info(
-            "Observed num_req: %.2f isl: %.2f osl: %.2f kv_hit_rate: %s "
+            "Observed num_req: %s isl: %.2f osl: %.2f kv_hit_rate: %s "
             "accept_length: %s",
-            m.num_req,
-            m.isl,
-            m.osl,
+            "n/a" if m.num_req is None else f"{m.num_req:.2f}",
+            isl,
+            osl,
             hit_rate_str,
             accept_length_str,
         )
 
         window_s: float = duration_s
-        policy = self.config.fleet_policy()
-        if policy is not None and getattr(self.config, policy).feedback == "frontend":
+        if policy is not None and reads_series:
             started = self._started_in_policy_interval(policy)
             if started is None:
                 logger.info(
@@ -133,6 +146,8 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
                 policy,
                 num_req,
             )
+        if num_req is None:
+            return None
 
         return TrafficObservation(
             duration_s=window_s,

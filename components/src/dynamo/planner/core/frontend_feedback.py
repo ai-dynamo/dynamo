@@ -26,8 +26,10 @@ mean ITL. What it gives approximately:
   shares;
 * the latency pairs are synthesized: each objective gets the measured mean
   and the share above, so the pairs hold what the scrape knows and no more;
-* GPU-seconds are integrated from the worker counts the planner observes. A
-  worker that is draining is not seen and not counted;
+* GPU-seconds are integrated from the worker counts the planner observes.
+  A worker that drains holds its GPU and is counted where the inventory
+  says so (``WorkerCounts.draining_num_*``). Where it does not, the workers
+  that left the fleet are taken to drain until the inventory is settled;
 * a request of one output token cannot be told apart from the others;
 * a stream that fails or is cancelled after its first tokens is ended and
   not completed, but its TTFT and token gaps are in the histograms the
@@ -159,7 +161,10 @@ class FrontendFeedback:
         self._mean_itl_ms: Optional[float] = None
         # (planner time, cumulative GPU-seconds) at every fleet observation.
         self._gpu_seconds: deque[tuple[float, float]] = deque()
-        self._fleet = {"prefill": (0, 0), "decode": (0, 0)}
+        # (ready, starting, draining) workers of each pool.
+        self._fleet = {"prefill": (0, 0, 0), "decode": (0, 0, 0)}
+        # The fleet of each pool when its inventory was last settled.
+        self._settled: dict[str, Optional[int]] = {"prefill": None, "decode": None}
 
     def observe_fleet(self, now_s: float, workers: Optional[WorkerCounts]) -> None:
         """Take the worker counts of a tick: GPUs are charged at these counts
@@ -167,8 +172,8 @@ class FrontendFeedback:
         if self._gpu_seconds:
             at, total = self._gpu_seconds[-1]
             rate = sum(
-                (ready + starting) * gpus
-                for (ready, starting), gpus in zip(self._fleet.values(), self._gpus)
+                sum(workers_of_pool) * gpus
+                for workers_of_pool, gpus in zip(self._fleet.values(), self._gpus)
             )
             if now_s > at:
                 self._gpu_seconds.append((now_s, total + rate * (now_s - at)))
@@ -179,7 +184,16 @@ class FrontendFeedback:
         for role in ("prefill", "decode"):
             ready = getattr(workers, f"ready_num_{role}") or 0
             expected = getattr(workers, f"expected_num_{role}")
-            self._fleet[role] = (ready, max(0, (expected or ready) - ready))
+            fleet = max(ready, expected or ready)
+            draining = getattr(workers, f"draining_num_{role}")
+            settled = self._settled[role]
+            if not getattr(workers, f"{role}_scaling_in_progress"):
+                self._settled[role] = fleet
+            elif not draining and settled is not None:
+                # An inventory that is not settled and counts no drain: the
+                # workers that left the fleet may still hold their GPUs.
+                draining = max(0, settled - fleet)
+            self._fleet[role] = (ready, fleet - ready, draining)
 
     def _gpu_seconds_at(self, time_s: float) -> float:
         """Cumulative GPU-seconds at ``time_s``, between the observed ticks."""
@@ -222,10 +236,11 @@ class FrontendFeedback:
 
     def _sample(self, kind: str, start_s: float, end_s: float) -> dict[str, Any]:
         ids = {}
-        for role, (ready, starting) in self._fleet.items():
+        for role, (ready, starting, draining) in self._fleet.items():
+            fleet = ready + starting
             ids[f"active_{role}_ids"] = list(range(ready))
-            ids[f"starting_{role}_ids"] = list(range(ready, ready + starting))
-            ids[f"draining_{role}_ids"] = []
+            ids[f"starting_{role}_ids"] = list(range(ready, fleet))
+            ids[f"draining_{role}_ids"] = list(range(fleet, fleet + draining))
         return {
             "kind": kind,
             "sampled_at_ms": end_s * 1000.0,

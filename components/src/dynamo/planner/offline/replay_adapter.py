@@ -1036,6 +1036,8 @@ class ReplayPlannerAdapter:
                     self._scaling_target_decode is not None
                     and self._scaling_target_decode != current_d
                 ),
+                draining_num_prefill=len(result.get("draining_prefill_ids", [])),
+                draining_num_decode=len(result.get("draining_decode_ids", [])),
             )
 
         fpm_observations = None

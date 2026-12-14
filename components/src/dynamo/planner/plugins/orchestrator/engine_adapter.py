@@ -1007,6 +1007,10 @@ class OrchestratorEngineAdapter:
                 )
         if tick_input.worker_counts is not None:
             self._scaling_state.observe_worker_counts(tick_input.worker_counts)
+        policy = self._policy_builtin()
+        if policy is not None:
+            # The plugin context carries ready and expected workers only.
+            policy.observe_worker_counts(tick_input.worker_counts)
 
         # 1. Observe FPM into regressions before load proposal consumes
         #    the fitted perf models.
