@@ -167,11 +167,7 @@ pub struct SoftmaxPicker {
 impl SoftmaxPicker {
     /// Create a lock-free picker with the given baseline temperature.
     pub fn new(temperature: f64) -> Self {
-        Self {
-            temperature,
-            use_request_temperature_override: false,
-            rng: None,
-        }
+        Self::from_rng(temperature, None)
     }
 
     /// Create a deterministic picker seeded with `seed`, for reproducible tests and replay.
@@ -179,11 +175,8 @@ impl SoftmaxPicker {
     /// Seeded picks sort candidates canonically by `(worker_id, dp_rank)` before drawing, so
     /// selection is independent of candidate table order.
     pub fn with_seed(temperature: f64, seed: u64) -> Self {
-        Self {
-            temperature,
-            use_request_temperature_override: false,
-            rng: Some(Arc::new(Mutex::new(fastrand::Rng::with_seed(seed)))),
-        }
+        let rng = fastrand::Rng::with_seed(seed);
+        Self::from_rng(temperature, Some(Arc::new(Mutex::new(rng))))
     }
 
     pub(crate) fn from_rng(temperature: f64, rng: Option<Arc<Mutex<fastrand::Rng>>>) -> Self {
