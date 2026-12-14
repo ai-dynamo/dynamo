@@ -739,8 +739,6 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         &self,
         request: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-        // One cleanup budget for this request's whole route through the host.
-        let budget = CleanupBudget::default();
         if !matches!(&self.policy, RoutingPolicy::Kv(_)) {
             let plan = self.plan_builtin_route(&request, request.phase()).await?;
             return self
@@ -749,6 +747,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 .map(|(_, stream)| stream);
         }
 
+        // One cleanup budget for this request's whole route through the KV
+        // path. A built-in route carries its own, from `plan_builtin_route`.
+        let budget = CleanupBudget::default();
         let is_query_only = request.get_annotation_value("query_instance_id").is_some();
         let phase = request.phase();
         if is_query_only {
