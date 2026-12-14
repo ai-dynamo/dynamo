@@ -3,6 +3,7 @@
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
+use crate::edge_index::EdgeIndex;
 use crate::prelude::*;
 
 pub(crate) fn append_dump_events(
@@ -67,7 +68,7 @@ pub(crate) struct NodeState {
     /// Empty for the root node; non-empty for all other nodes.
     pub(crate) edge: Vec<(LocalBlockHash, ExternalSequenceBlockHash)>,
     /// Reverse index: `ExternalSequenceBlockHash` -> position in `edge`.
-    pub(crate) edge_index: FxHashMap<ExternalSequenceBlockHash, usize>,
+    pub(crate) edge_index: EdgeIndex,
     /// Workers with partial edge coverage. `worker_cutoffs[w] = k` means worker `w`
     /// has cached `edge[0..k]`, where `0 < k < edge.len()`.
     pub(crate) worker_cutoffs: FxHashMap<WorkerWithDpRank, usize>,
@@ -79,7 +80,7 @@ impl NodeState {
     pub(crate) fn empty() -> Self {
         Self {
             edge: Vec::new(),
-            edge_index: FxHashMap::default(),
+            edge_index: EdgeIndex::default(),
             worker_cutoffs: FxHashMap::default(),
             full_edge_workers: FxHashSet::default(),
         }
@@ -94,21 +95,17 @@ impl NodeState {
         full_edge_workers.insert(worker);
 
         Self {
-            edge_index: Self::edge_index_for(&edge),
+            edge_index: EdgeIndex::build(&edge),
             edge,
             worker_cutoffs: FxHashMap::default(),
             full_edge_workers,
         }
     }
 
-    pub(crate) fn edge_index_for(
-        edge: &[(LocalBlockHash, ExternalSequenceBlockHash)],
-    ) -> FxHashMap<ExternalSequenceBlockHash, usize> {
-        let mut edge_index = FxHashMap::with_capacity_and_hasher(edge.len(), FxBuildHasher);
-        for (i, &(_, hash)) in edge.iter().enumerate() {
-            edge_index.insert(hash, i);
-        }
-        edge_index
+    /// The position of `hash` in the edge; its last one if the edge repeats it.
+    #[inline]
+    pub(crate) fn position(&self, hash: ExternalSequenceBlockHash) -> Option<usize> {
+        self.edge_index.position(&self.edge, hash)
     }
 
     #[inline]
@@ -253,12 +250,12 @@ impl NodeState {
         }
         self.promote_to_full(worker);
 
-        self.edge.reserve(blocks.len());
-        self.edge_index.reserve(blocks.len());
-        for (offset, block) in blocks.iter().enumerate() {
-            self.edge.push((block.tokens_hash, block.block_hash));
-            self.edge_index.insert(block.block_hash, old_len + offset);
-        }
+        self.edge.extend(
+            blocks
+                .iter()
+                .map(|block| (block.tokens_hash, block.block_hash)),
+        );
+        self.edge_index.extend(&self.edge, old_len);
     }
 
     pub(crate) fn remove_worker_at_pos(
@@ -314,22 +311,22 @@ mod tests {
         let blocks = [block(1), block(2), block(3), block(4)];
         let mut state = NodeState::for_blocks(&blocks, worker);
 
-        let pos_4 = state.edge_index[&ExternalSequenceBlockHash(4)];
+        let pos_4 = state.position(ExternalSequenceBlockHash(4)).unwrap();
         let outcome = state.remove_worker_at_pos(worker, pos_4, ExternalSequenceBlockHash(4));
         assert_eq!(outcome.stale_hashes, vec![ExternalSequenceBlockHash(4)]);
         assert_eq!(state.current_cutoff(worker), 3);
 
-        let pos_3 = state.edge_index[&ExternalSequenceBlockHash(3)];
+        let pos_3 = state.position(ExternalSequenceBlockHash(3)).unwrap();
         let outcome = state.remove_worker_at_pos(worker, pos_3, ExternalSequenceBlockHash(3));
         assert_eq!(outcome.stale_hashes, vec![ExternalSequenceBlockHash(3)]);
         assert_eq!(state.current_cutoff(worker), 2);
 
-        let pos_2 = state.edge_index[&ExternalSequenceBlockHash(2)];
+        let pos_2 = state.position(ExternalSequenceBlockHash(2)).unwrap();
         let outcome = state.remove_worker_at_pos(worker, pos_2, ExternalSequenceBlockHash(2));
         assert_eq!(outcome.stale_hashes, vec![ExternalSequenceBlockHash(2)]);
         assert_eq!(state.current_cutoff(worker), 1);
 
-        let pos_1 = state.edge_index[&ExternalSequenceBlockHash(1)];
+        let pos_1 = state.position(ExternalSequenceBlockHash(1)).unwrap();
         let outcome = state.remove_worker_at_pos(worker, pos_1, ExternalSequenceBlockHash(1));
         assert_eq!(outcome.stale_hashes, vec![ExternalSequenceBlockHash(1)]);
         assert_eq!(state.current_cutoff(worker), 0);

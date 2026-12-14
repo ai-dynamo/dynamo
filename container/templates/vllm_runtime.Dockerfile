@@ -130,12 +130,33 @@ RUN apt-get update && \
 {% endif %}
 
 # Create dynamo user with group 0 for OpenShift compatibility.
+{%- if variant == "enterprise" %}
+# The base image already occupies UID 1000 with its own service account, so take
+# the entry over by renaming it rather than deleting it. `userdel -r` would
+# remove a home directory the base image's runtime may still need, and a plain
+# `userdel` would strand every file that account owns at an unallocated UID.
+# Renaming keeps those files owned by the same UID, which is now `dynamo`. `-d`
+# without `-m` repoints HOME without moving the old directory, so the base
+# image's own assets stay in place.
+#
+# The occupant is resolved via getent rather than hardcoded by name: the account
+# name has changed across base image releases, and a stale literal would
+# silently skip the rename and fail the assertion below.
+RUN occupant="$(getent passwd 1000 | cut -d: -f1 || true)" \
+    && if [ -z "${occupant}" ]; then \
+        useradd -u 1000 -m -s /bin/bash -g 0 dynamo; \
+    elif [ "${occupant}" != "dynamo" ]; then \
+        usermod -l dynamo -d /home/dynamo -s /bin/bash -g 0 "${occupant}"; \
+    fi \
+    && [ "$(id -u dynamo)" -eq 1000 ] \
+{%- else %}
 # Pin -u 1000 explicitly: the vllm/vllm-openai >=0.22 image ships a `vllm` user at
 # UID 2000, so after freeing 1000 (ubuntu) useradd would otherwise auto-assign the
 # next-highest UID (2001) and fail the `id -u dynamo` == 1000 assertion below.
 RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     && useradd -u 1000 -m -s /bin/bash -g 0 dynamo \
     && [ `id -u dynamo` -eq 1000 ] \
+{%- endif %}
     && mkdir -p /home/dynamo/.cache/vllm /opt/dynamo \
     && ln -sf /usr/bin/python3 /usr/local/bin/python \
     && chown dynamo:0 /home/dynamo /home/dynamo/.cache /home/dynamo/.cache/vllm /opt/dynamo /workspace \
@@ -257,7 +278,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     export UV_CACHE_DIR=/root/.cache/uv && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
     if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
         GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
         if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
@@ -283,6 +303,7 @@ RUN set -eux; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -293,6 +314,7 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% endif -%}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu
@@ -329,22 +351,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     uv pip install {{ pip_target }} "google-crc32c>=1.5.0"
 {% endif %}
 
-{% endif %}
-
-{% if device == "xpu" %}
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends --fix-missing \
-    #ffmpeg \
-    libsndfile1 \
-    libsm6 \
-    libxext6 \
-    libgl1 \
-    lsb-release \
-    numactl \
-    wget \
-    vim \
-    linux-libc-dev && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
 {% endif %}
 
 {% if device == "cuda" and variant != "enterprise" %}{# The enterprise base ships no distro FFmpeg stack to purge. #}
@@ -493,7 +499,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.vllm.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
-    grep -v -e '^PyNvVideoCodec' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.enterprise.txt && \
+    grep -v -e '^PyNvVideoCodec' -e '^lmcache' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.enterprise.txt && \
     uv pip install {{ pip_target }} --reinstall-package imageio-ffmpeg \
         --no-deps --requirement /tmp/requirements.vllm.enterprise.txt && \
     rm -f /tmp/requirements.vllm.enterprise.txt && \
@@ -513,10 +519,6 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
 # requirements file on purpose; a test asserts the two agree.
 RUN --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
     PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
-
-# LMCache 0.5.6 fails on vLLM 0.34; remove once the pin moves to a release that supports it.
-RUN --mount=type=bind,source=./container/deps/vllm/patch_lmcache.py,target=/tmp/patch_lmcache.py \
-    python3 /tmp/patch_lmcache.py
 {% else %}
 # PyNvVideoCodec decodes on NVDEC through libnvcuvid, so it is inert on a
 # non-NVIDIA device. Drop it from the shared requirements rather than ship an
@@ -579,7 +581,8 @@ RUN rm -rf /workspace/vllm
 # omni video-encode path, which uses the royalty-free VP9 (libvpx_vp9) encoder —
 # no H.264 is built. Direct rm makes the removal robust regardless of how the
 # base image's pip is configured; the guards fail the build if any of them survive.
-RUN set -eux; \
+RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,target=/tmp/constraints.opencv-build.txt,readonly \
+    set -eux; \
     SYS_PYTHON=/usr/bin/python3; \
     OPENCV_VERSION="$("${SYS_PYTHON}" -m pip show opencv-python-headless 2>/dev/null | awk '/^Version:/{print $2}')"; \
     if [ -z "${OPENCV_VERSION}" ]; then \
@@ -603,7 +606,9 @@ RUN set -eux; \
         test -n "${OPENCV_VERSION}" || { echo "ERROR: no cv2 remains and no opencv-python-headless or opencv-python version metadata was found to rebuild it" >&2; exit 1; }; \
         ENABLE_HEADLESS=1 ENABLE_CONTRIB=0 MAKEFLAGS="-j$(nproc)" \
         CMAKE_ARGS="-DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DVIDEOIO_ENABLE_PLUGINS=OFF -DWITH_1394=OFF -DWITH_V4L=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DENABLE_CCACHE=OFF" \
-        "${SYS_PYTHON}" -m pip install --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
+        "${SYS_PYTHON}" -m pip install \
+            --build-constraint /tmp/constraints.opencv-build.txt \
+            --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
         rm -rf /root/.cache/pip; \
     fi; \
     python3 -c "import cv2; cv2.resize"; \

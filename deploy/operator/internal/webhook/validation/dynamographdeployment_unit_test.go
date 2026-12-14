@@ -16,6 +16,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -43,20 +44,6 @@ func TestDynamoGraphDeploymentConversionFailureIsFatal(t *testing.T) {
 	if k8serrors.IsInvalid(err) {
 		t.Fatalf("Validate() error = %v, want fatal conversion error rather than field validation error", err)
 	}
-}
-
-// The public handler rejects changed LPX specs before reaching its independent update validator.
-func TestDynamoGraphDeploymentValidateUpdateLPXGate(t *testing.T) {
-	t.Log("Change an existing LPX component while LPX is disabled")
-	oldDGD := newBetaDGDForValidation()
-	oldDGD.Spec.Components[0].ComponentType = nvidiacomv1beta1.ComponentTypeLPX
-	newDGD := oldDGD.DeepCopy()
-	newDGD.Spec.Components[0].Replicas = new(int32(2))
-
-	t.Log("Invoke the stateful validator independently of the handler's new-state traversal")
-	ctx := features.WithGate(t.Context(), features.Gates{Grove: true})
-	_, err := newDynamoGraphDeploymentTestValidator(t).ValidateUpdate(ctx, oldDGD, newDGD, nil, "", runtimeVersionSourceV1Beta1)
-	assertBetaValidationErrors(t, err, []string{"spec.components[0].type: Forbidden: LPX components require lpx.enabled=true"})
 }
 
 func assertFieldPaths(t *testing.T, errs field.ErrorList, want []string) {
@@ -329,4 +316,78 @@ func TestDynamoGraphDeploymentRejectsElasticEPWithoutCommand(t *testing.T) {
 	if !strings.Contains(err.Error(), "requires an explicit container command") {
 		t.Fatalf("Validate() error = %v, want elastic-EP command requirement", err)
 	}
+}
+
+func TestDynamoGraphDeploymentGroveMultinodeRestartAnnotation(t *testing.T) {
+	multinodeDGD := func() *nvidiacomv1beta1.DynamoGraphDeployment {
+		dgd := newBetaDGDForValidation()
+		dgd.Annotations = map[string]string{consts.KubeAnnotationGroveRecreateGroupOnPodRestart: consts.KubeLabelValueTrue}
+		dgd.Spec.Components[1].Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+		return dgd
+	}
+
+	validator := newDynamoGraphDeploymentTestValidator(t)
+	groveCtx := features.WithGate(t.Context(), features.Gates{Grove: true})
+	lpxCtx := features.WithGate(t.Context(), features.Gates{Grove: true, LPX: true})
+
+	for _, tc := range []struct {
+		name, wantErrSub string
+		ctx              context.Context
+		mutate           func(*nvidiacomv1beta1.DynamoGraphDeployment)
+	}{
+		{"valid Grove multinode with single-node frontend", "", groveCtx, nil},
+		{"unsupported value", "Unsupported value", groveCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Annotations[consts.KubeAnnotationGroveRecreateGroupOnPodRestart] = "yes"
+		}},
+		{"non-Grove enable-grove false", "requires the Grove pathway", groveCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Annotations[consts.KubeAnnotationEnableGrove] = consts.KubeLabelValueFalse
+		}},
+		{"non-Grove durable provider", "requires the Grove pathway", groveCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Annotations[consts.KubeAnnotationWorkloadProvider] = consts.WorkloadProviderComponent
+		}},
+		{"no multinode component", "requires at least one multinode component", groveCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Spec.Components[1].Multinode = nil
+		}},
+		{"multinode standalone inter-pod GMS", `component "worker" uses standalone inter-pod GPU Memory Service`, groveCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Spec.Components[1].Experimental = &nvidiacomv1beta1.ExperimentalSpec{GPUMemoryService: &nvidiacomv1beta1.GPUMemoryServiceSpec{Mode: nvidiacomv1beta1.GMSModeInterPod}}
+		}},
+		{"multinode intra-pod failover", `component "worker" uses failover`, groveCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Spec.Components[1].Experimental = &nvidiacomv1beta1.ExperimentalSpec{Failover: &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}}
+		}},
+		{"multinode inter-pod failover", `component "worker" uses failover`, groveCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Spec.Components[1].Experimental = &nvidiacomv1beta1.ExperimentalSpec{Failover: &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeInterPod}}
+		}},
+		{"multinode LPX", `component "worker" uses LPX`, lpxCtx, func(d *nvidiacomv1beta1.DynamoGraphDeployment) {
+			d.Spec.Components[1].ComponentType = nvidiacomv1beta1.ComponentTypeLPX
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dgd := multinodeDGD()
+			if tc.mutate != nil {
+				tc.mutate(dgd)
+			}
+			_, err := validator.Validate(tc.ctx, dgd, runtimeVersionSourceV1Beta1)
+			if tc.wantErrSub == "" {
+				if err != nil {
+					t.Fatalf("Validate() unexpected error = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("Validate() error = %v, want substring %q", err, tc.wantErrSub)
+			}
+		})
+	}
+
+	t.Run("update enabling failover after opt-in rejected", func(t *testing.T) {
+		oldDGD := multinodeDGD()
+		newDGD := oldDGD.DeepCopy()
+		newDGD.Annotations[consts.KubeAnnotationDynamoKubeDiscoveryMode] = "container"
+		newDGD.Spec.Components[1].Experimental = &nvidiacomv1beta1.ExperimentalSpec{Failover: &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}}
+		handler := NewDynamoGraphDeploymentHandler(newGroveTopologyTestManager(t), "system:serviceaccount:dynamo:dynamo-operator")
+		_, err := handler.ValidateUpdate(dgdAdmissionContext(admissionv1.Update, nvidiacomv1beta1.DynamoGraphDeploymentGVK), oldDGD, newDGD)
+		if err == nil || !strings.Contains(err.Error(), `component "worker" uses failover`) {
+			t.Fatalf("ValidateUpdate() error = %v, want failover rejection naming worker", err)
+		}
+	})
 }

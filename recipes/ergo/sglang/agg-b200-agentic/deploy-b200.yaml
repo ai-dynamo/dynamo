@@ -1,0 +1,257 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Generated file. For repository contributors, do not edit this checked-in copy.
+# Regenerate every public overlay and rendered manifest of this matrix (from the repository root):
+#   scripts/kustomize-matrix.py unfold recipes/ergo/sglang/agg-b200-agentic/.kustomize-matrix.yaml
+#   scripts/kustomize-matrix.py render recipes/ergo/sglang/agg-b200-agentic/.kustomize-matrix.yaml
+# Inspect only this Kustomize overlay (from the repository root):
+#   kustomize build recipes/ergo/sglang/agg-b200-agentic/kustomize/overlays/b200
+# You may edit a copy before applying it.
+
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Ergo Dynamo + SGLang aggregated recipe (B200, 8 GPUs): one TP8/EP8 worker on one 8-GPU node.
+#
+# Prerequisites that are not in this file (see the Ergo recipe README):
+#   - The shared-model-cache PVC holds the MXFP8 target model and the DSpark draft model (HF layout):
+#       ergo/Ergo-mxfp8_hf/         target model weights (MODEL_PATH below)
+#       ergo/dspark_hf/             DSpark draft model weights (DRAFT_MODEL_PATH below)
+#   - The image is self-contained: Dynamo 1.8.0 with the Ergo SGLang runtime. No code is mounted from the PVC.
+#   - The PVC must allow ReadOnlyMany or ReadWriteMany access: the frontend and the worker pod mount it.
+#   - Add any scheduling constraints for your cluster (node selectors, tolerations) in your own overlay.
+#
+# Notes on settings that look unusual:
+#   - --speculative-draft-kv-cache-dtype bf16: required. Without it the draft KV cache follows the FP8 target KV cache
+#     and the DSpark acceptance length collapses to about 1.1.
+#   - HiCache (--enable-hierarchical-cache, --hicache-size 120) keeps AgentX prefixes in host memory. With the bf16 draft
+#     KV cache it also allocates a draft host pool: about 1.43 TB of host memory in total on the node. The 1450Gi memory
+#     request makes the scheduler place the worker on a node with that much free host memory; on a node that is
+#     shared with other workloads the worker is OOMKilled at startup.
+#   - DYN_HEALTH_CHECK_ENABLED=false on the worker: the Dynamo canary health check restarts the worker on this image.
+#   - --dyn-reasoning-parser, --reasoning-parser, and --dyn-tool-call-parser select the ergo parsers. Do not add
+#     --tool-call-parser: dynamo.sglang rejects it together with --dyn-tool-call-parser.
+#   - The frontend runs on CPU (NVIDIA_VISIBLE_DEVICES=void) with the KV router and hard session affinity, which keeps
+#     an agentic session on one worker so its prefix cache is reused.
+#   - --quantization mxfp8 is kept with the pre-quantized Ergo-mxfp8_hf checkpoint.
+#   - EP_DISABLE_GIN=1 on the worker: DeepEP v2 otherwise requires NCCL GIN (RDMA NICs in the pod) and the worker
+#     fails at startup with "NCCL GIN is unavailable". The single-node worker does not need RDMA with it set.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: ergo-sglang-b200-agg-agentic
+spec:
+  backendFramework: sglang
+  components:
+  - name: Frontend
+    podTemplate:
+      spec:
+        containers:
+        - args:
+          - --http-host=0.0.0.0
+          - --http-port=8000
+          - --trust-remote-code
+          - --router-mode=kv
+          - --dyn-chat-processor=dynamo
+          - --model-name=ergo
+          - --model-path=/shared-model-cache/ergo/Ergo-mxfp8_hf
+          command:
+          - python3
+          - -m
+          - dynamo.frontend
+          env:
+          - name: DYN_HEALTH_CHECK_ENABLED
+            value: "false"
+          - name: DYN_ROUTER_SESSION_AFFINITY_MODE
+            value: hard
+          - name: DYN_ROUTER_SESSION_AFFINITY_TTL_SECS
+            value: "3600"
+          - name: SGLANG_TOOL_STRICT_LEVEL
+            value: "2"
+          - name: HF_HUB_OFFLINE
+            value: "1"
+          - name: NVIDIA_VISIBLE_DEVICES
+            value: void
+          - name: DYN_SELF_HOST_METADATA
+            value: "1"
+          - name: DYN_REQUEST_PLANE
+            value: tcp
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+          imagePullPolicy: IfNotPresent
+          name: main
+          resources:
+            requests:
+              cpu: "16"
+              memory: 64Gi
+          volumeMounts:
+          - mountPath: /shared-model-cache
+            name: shared-model-cache
+            readOnly: true
+        volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+            readOnly: true
+    replicas: 1
+    runtimeVersionOverride: 1.8.0
+    type: frontend
+  - name: Worker
+    podTemplate:
+      spec:
+        containers:
+        - args:
+          - --served-model-name=ergo
+          - --load-format=safetensors
+          - '--model-loader-extra-config={"enable_multithread_load": true, "num_threads":
+            16}'
+          - --quantization=mxfp8
+          - --dtype=bfloat16
+          - --enable-fp32-lm-head
+          - --attention-backend=trtllm_mha
+          - --sampling-backend=pytorch
+          - --moe-runner-backend=deep_gemm
+          - --moe-a2a-backend=deepep_v2
+          - --speculative-algorithm=DSPARK
+          - --speculative-draft-load-format=safetensors
+          - --speculative-draft-model-quantization=unquant
+          - --context-length=1048576
+          - --json-model-override-args={"max_position_embeddings":1048576}
+          - --disable-prefill-cuda-graph
+          - --disable-custom-all-reduce
+          - --enable-metrics
+          - --host=0.0.0.0
+          - --tp-size=8
+          - --ep-size=8
+          - --deepep-v2-mode=direct
+          - --attn-dp-size=1
+          - --speculative-dspark-block-size=7
+          - --mem-fraction-static=0.9
+          - --max-running-requests=72
+          - --cuda-graph-max-bs-decode=72
+          - --kv-cache-dtype=fp8_e4m3
+          - --enable-shared-experts-attn-tp
+          - --chunked-prefill-size=16384
+          - --swa-full-tokens-ratio=0.03
+          - --enable-hierarchical-cache
+          - --hicache-io-backend=kernel
+          - --hicache-mem-layout=page_first
+          - --hicache-write-policy=write_through
+          - --hicache-size=120
+          - --model-path=$(MODEL_PATH)
+          - --speculative-draft-model-path=$(DRAFT_MODEL_PATH)
+          - --speculative-draft-kv-cache-dtype=bf16
+          - --dyn-tool-call-parser=ergo
+          - --dyn-reasoning-parser=ergo
+          - --reasoning-parser=ergo
+          command:
+          - python3
+          - -m
+          - dynamo.sglang
+          env:
+          - name: MODEL_PATH
+            value: /shared-model-cache/ergo/Ergo-mxfp8_hf
+          - name: DRAFT_MODEL_PATH
+            value: /shared-model-cache/ergo/dspark_hf
+          - name: EP_DISABLE_GIN
+            value: "1"
+          - name: SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+            value: "2048"
+          - name: PYTORCH_ALLOC_CONF
+            value: graph_capture_record_stream_reuse:True,expandable_segments:True
+          - name: SGLANG_RAGGED_VERIFY_MODE
+            value: static
+          - name: SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND
+            value: python
+          - name: HF_HUB_OFFLINE
+            value: "1"
+          - name: TRANSFORMERS_OFFLINE
+            value: "1"
+          - name: OMP_NUM_THREADS
+            value: "8"
+          - name: SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN
+            value: "0"
+          - name: SGLANG_MAX_NEW_TOKENS_LIMIT
+            value: "131072"
+          - name: SGLANG_TOOL_STRICT_LEVEL
+            value: "2"
+          - name: SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+            value: "0"
+          - name: DYN_HEALTH_CHECK_ENABLED
+            value: "false"
+          - name: SGLANG_ERGO_FUSE_QK_NORM
+            value: "1"
+          - name: SGLANG_ERGO_FUSE_ROUTE_PAD_MASK
+            value: "1"
+          - name: SGLANG_DSPARK_OVERLAP_COMMIT_PROJ
+            value: "1"
+          - name: SGLANG_DSPARK_FP8_COMMIT_FUSED_STORE
+            value: "1"
+          - name: SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV
+            value: "1"
+          - name: SGLANG_DSPARK_FUSE_VERIFY_KV
+            value: "1"
+          - name: SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS
+            value: "32"
+          - name: SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS
+            value: "1"
+          - name: SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS
+            value: "32"
+          - name: SGLANG_ERGO_PREFILL_SEQ_PARALLEL
+            value: "1"
+          - name: DYN_SELF_HOST_METADATA
+            value: "1"
+          - name: DYN_REQUEST_PLANE
+            value: tcp
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            failureThreshold: 60
+            httpGet:
+              path: /live
+              port: system
+            periodSeconds: 10
+            timeoutSeconds: 10
+          name: main
+          resources:
+            limits:
+              nvidia.com/gpu: "8"
+            requests:
+              cpu: "40"
+              memory: 1450Gi
+              nvidia.com/gpu: "8"
+          securityContext:
+            capabilities:
+              add:
+              - IPC_LOCK
+              - SYS_RESOURCE
+              - SYS_PTRACE
+          startupProbe:
+            failureThreshold: 720
+            httpGet:
+              path: /live
+              port: system
+            periodSeconds: 10
+            timeoutSeconds: 10
+          volumeMounts:
+          - mountPath: /shared-model-cache
+            name: shared-model-cache
+            readOnly: true
+        volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+            readOnly: true
+    replicas: 1
+    runtimeVersionOverride: 1.8.0
+    sharedMemorySize: 64Gi
+    type: worker
