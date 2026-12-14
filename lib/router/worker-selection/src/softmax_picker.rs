@@ -90,16 +90,22 @@ pub(crate) fn softmax_sample_index<T>(
     if !(sum.is_finite() && sum > 0.0) {
         return argmin_index(entries, &cost);
     }
-    // Scale the draw to the weights instead of dividing every weight by their sum.
+    // Scale the draw to the weights instead of dividing every weight by their sum. The comparison
+    // is strict so a row whose weight underflowed to zero is never picked: the running sum does
+    // not move on it.
     let target = sample * sum;
     let mut cumulative = 0.0;
     for (row, weight) in probabilities.iter().enumerate() {
         cumulative += weight;
-        if target <= cumulative {
+        if target < cumulative {
             return row;
         }
     }
-    entries.len() - 1
+    // Only a draw of 1.0 or more gets here; it takes the last row that has weight.
+    probabilities
+        .iter()
+        .rposition(|weight| *weight > 0.0)
+        .unwrap_or(entries.len() - 1)
 }
 
 /// The `(row, cost)` pairs and softmax weights a sampled pick fills. Each pick clears them first,
@@ -421,6 +427,33 @@ mod tests {
             .map(|i| softmax_sample_index(&costs, |&c| c, 1.0, (i as f64 + 0.5) / 8.0, &mut probs))
             .collect();
         assert_eq!(picks, vec![0, 0, 1, 1, 2, 2, 3, 3]);
+    }
+
+    #[test]
+    fn a_row_whose_weight_underflowed_to_zero_is_never_picked() {
+        let mut probs = Vec::new();
+        // At this temperature the cost-1 row's weight is exp(-1000), which is 0.0.
+        let leading = [1.0, 0.0];
+        assert_eq!(
+            softmax_sample_index(&leading, |&c| c, 0.001, 0.0, &mut probs),
+            1
+        );
+        let trailing = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            softmax_sample_index(
+                &trailing,
+                |&c| c,
+                0.001,
+                1.0 - f64::EPSILON / 2.0,
+                &mut probs
+            ),
+            6
+        );
+        // A draw of 1.0 is outside `[0, 1)`; it still lands on a row that has weight.
+        assert_eq!(
+            softmax_sample_index(&trailing, |&c| c, 0.001, 1.0, &mut probs),
+            6
+        );
     }
 
     #[test]
