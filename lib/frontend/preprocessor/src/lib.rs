@@ -1677,9 +1677,7 @@ impl GenerateImageRouting {
             if routing_tokens.bos_token_string.is_some() {
                 return Ok(None);
             }
-            let Some(image_token_id) = routing_tokens.image_token_id else {
-                return Ok(None);
-            };
+            let image_token_id = counter.placeholder_token_id();
             let tokenizer = tokenizer.map_or_else(|| mdc.tokenizer(), Ok)?;
             let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
             Ok(Some(Arc::new(Self {
