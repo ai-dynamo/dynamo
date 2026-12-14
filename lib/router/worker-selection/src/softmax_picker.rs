@@ -594,7 +594,6 @@ mod tests {
             0
         );
 
-        // Default ignores request temperature override; opting in honors it.
         let base_info = request_info(None, 16, None, None, &CallerHints::NONE);
         let override_request =
             WorkerSelectionRequest::new(base_info, 16).with_router_temperature_override(Some(0.0));
