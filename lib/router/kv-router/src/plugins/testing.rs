@@ -371,7 +371,7 @@ impl SelectionCase {
     pub fn router_temperature_override(mut self, temperature: f64) -> Self {
         self.request
             .router_config_override
-            .get_or_insert_with(Default::default)
+            .get_or_insert_default()
             .router_temperature = Some(temperature);
         self
     }
