@@ -256,9 +256,9 @@ pub enum SelectionCaseError {
 
 /// One selection: a request and the workers a policy may pick from.
 ///
-/// Each worker is one data-parallel rank. Every worker added is eligible unless narrowed by
-/// `pinned_worker`, `allowed_worker_ids`, or `required_taint`; the case models no busy/reject
-/// overload thresholds.
+/// Each worker is one data-parallel rank. Every worker added is eligible unless
+/// `pinned_worker`, `allowed_worker_ids`, or `required_taint` narrows the set; the case models
+/// no overload or LoRA narrowing, which the router applies before a policy runs.
 pub struct SelectionCase {
     request: SchedulingRequest,
     workers: HashMap<WorkerId, CaseWorkerConfig>,
@@ -445,8 +445,9 @@ impl SelectionCase {
     /// Run `classifier` on this case. The request it classifies and the worker rows it reads
     /// are both built from the case, as the router builds both from one request: the case's
     /// request ID, session, and pinned worker are the request's, the rows hold the workers
-    /// that pin admits with the input groups the classifier declares, and the request's cached
-    /// tokens are the best cache estimate among those workers.
+    /// that the pin, `allowed_worker_ids`, and `required_taint` admit with the input groups
+    /// the classifier declares, and the request's cached tokens are the best cache estimate
+    /// among those workers.
     pub fn classify<C: RequestClassifier + ?Sized>(
         &self,
         classifier: &mut C,
