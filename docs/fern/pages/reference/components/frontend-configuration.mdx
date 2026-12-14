@@ -1135,13 +1135,32 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/responses/input_tokens` | Estimated input token count for the Responses API |
 | `POST` | `/v1/images/generations` | Image generation; the response carries [image accounting](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md#image-accounting) |
 | `POST` | `/v1/images/edits` | Image editing; see [Image API Compatibility](#image-api-compatibility) |
-| `POST` | `/v1/videos/generations` | Video generation |
-| `POST` | `/v1/videos/generations/stream` | Video generation (streaming) |
+| `POST` | `/v1/videos` | Alias for `/v1/videos/sync` |
+| `POST` | `/v1/videos/sync` | Synchronous video generation with a single JSON response by default |
+| `POST` | `/v1/videos/stream` | Experimental Motion JPEG (MJPEG) streaming for workers that emit JPEG frames |
 | `GET` | `/v1/models` | List available models |
+
+Set `"stream": true` in a request to `/v1/videos` or `/v1/videos/sync` to receive
+worker responses as Server-Sent Events (SSE).
 
 `POST /v1/responses` rejects duplicate JSON object fields in the request body
 with HTTP 400 before dispatching generation. Send each field once, including
 fields inside nested objects.
+
+For text-only conversations served by the Rust chat processor, set
+`truncation: "auto"` to allow Dynamo to drop older turns when the rendered
+prompt and the requested `max_output_tokens` exceed the model's token budget.
+Dynamo retains the leading instructions, the last user message, and any plain
+assistant text that follows it. If you omit `max_output_tokens`, Dynamo leaves
+room for at least one output token.
+
+The model must publish a token budget with frontend prompt overflow checks
+enabled (`reject_prompt_overflow=true`). SGLang's `allow_auto_truncate`
+setting delegates prompt overflow to SGLang.
+
+Tool history, multimodal input, system or developer messages after the first
+user message, and assistant history with phase tags follow the model's existing
+overflow behavior.
 
 ### Log-probability limits
 
@@ -1334,6 +1353,10 @@ or `on`, case-insensitive.
   templates, such as the gpt-oss template, always apply their control-token protection. An unset
   or blank value leaves protection enabled. Dynamo reads the value when the frontend process
   builds its first prompt formatter. Restart the process after changing the setting.
+</ParamField>
+
+<ParamField path="DYN_KIMI_K3_TOOL_CALL_STREAMING" type="boolean" default="false">
+  Streams native Kimi K3 tool-call fragments as they arrive, before the parser confirms the call is complete. This can expose a partial call that is later abandoned. Because emitted fragments cannot be retracted, a retry may appear beside the abandoned call and the final `finish_reason` can vary with chunk boundaries. With `parallel_tool_calls: false`, the retry can be dropped; requests using `allowed_tools` can reject the provisional call. Leave unset for the default behavior: with parser v2, each call is buffered until it's complete and abandoned calls are dropped. While this option is off, Kimi K3 streams get a 15-second SSE heartbeat even when `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` is unset, so a long buffered call doesn't hit a proxy idle timeout. Accepts `1`, `true`, `on`, or `yes` to enable; values are trimmed and case-insensitive.
 </ParamField>
 
 ### NUL characters in tool output

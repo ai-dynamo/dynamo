@@ -264,6 +264,8 @@ operator:
   - 'components/src/dynamo/profiler/utils/dgd_override.py'
   - 'components/src/dynamo/profiler/tests/integration/test_dgd_override_go_integration.py'
   - 'components/src/dynamo/profiler/utils/dgdr_*'
+  # Generated DGDR models import Planner configuration and its AIS config helpers.
+  - 'components/src/dynamo/common/ais_perf_model.py'
   # The operator check also owns the Go/Python snapshot environment contract test.
   - 'components/src/dynamo/common/snapshot/**'
 
