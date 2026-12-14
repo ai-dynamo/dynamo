@@ -2091,9 +2091,6 @@ impl InflightGuard {
         self.http_status = Some(200);
     }
 
-    /// Record a typed failure together with the HTTP status the handler returns.
-    /// Called before the handler returns, so the completion log can carry the status;
-    /// tower's `on_response` runs only after the handler has already dropped this guard.
     pub fn mark_error_with_status(&mut self, error_type: ErrorType, http_status: u16) {
         self.http_status = Some(http_status);
         self.mark_error(error_type);

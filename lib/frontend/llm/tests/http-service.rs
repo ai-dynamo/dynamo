@@ -1229,11 +1229,6 @@ mod request_log {
     }
 }
 
-/// At the default log level the frontend writes exactly one INFO line per
-/// request, `request completed`, when the response finishes. Admission,
-/// routing, and HTTP response lines are debug-level so operators get one record
-/// per request, and the request span already carries the HTTP status, tokens,
-/// and session fields when that line is written, for streaming and unary alike.
 #[tokio::test]
 async fn test_frontend_emits_one_info_line_per_request() {
     let (listener, port) = bind_random_port().await;
