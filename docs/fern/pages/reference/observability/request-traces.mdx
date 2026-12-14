@@ -126,7 +126,8 @@ OTLP bodies use `payload_complete=false` and `payload_drop_reason`.
 
 Set `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` to keep payload rows for only a fraction of requests.
 A request that is not kept is not copied or serialized, so the ratio bounds frontend work as well as
-sink volume. `request_end`, `tool`, and `router_selection` rows are still emitted for every request.
+sink volume. Sampling does not affect the `request_end`, `tool`, and `router_selection` rows selected by
+`DYN_REQUEST_TRACE_RECORDS`.
 Rows do not record the ratio, so consumers that need true request rates must take it from the
 deployment configuration.
 
