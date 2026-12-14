@@ -638,6 +638,21 @@ impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Valu
         &self,
         input: SingleIn<serde_json::Value>,
     ) -> Result<ManyOut<Annotated<serde_json::Value>>, Error> {
+        self.generate_with(input, Ok).await
+    }
+}
+
+impl RawEngineAdapter {
+    /// Decode before annotating each chunk so direct routers get their typed
+    /// stream without a second stream wrapper. The first decode error is terminal.
+    pub(crate) async fn generate_with<U>(
+        &self,
+        input: SingleIn<serde_json::Value>,
+        decode: fn(serde_json::Value) -> Result<U, DynamoError>,
+    ) -> Result<ManyOut<Annotated<U>>, Error>
+    where
+        U: dynamo_runtime::pipeline::Data + serde::de::DeserializeOwned,
+    {
         let (request, handle) = input.into_parts();
         let ctx: Arc<dyn AsyncEngineContext> = handle.context();
 
@@ -717,7 +732,7 @@ impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Valu
             let mut chunk_count: usize = 0;
             while let Some(item) = inner.next().await {
                 chunk_count += 1;
-                match item {
+                match item.and_then(decode) {
                     Ok(value) => yield Annotated::from_data(value),
                     Err(dynamo_err) => {
                         tracing::debug!(

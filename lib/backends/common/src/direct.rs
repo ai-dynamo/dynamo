@@ -14,15 +14,17 @@
 //! adapter in-process.
 //!
 //! The host drives any [`EngineKind`] it can dispatch to: an [`LLMEngine`](crate::LLMEngine)
-//! through the token pipeline, and an experimental
+//! through the token pipeline, a [`RawEngine`](crate::RawEngine) through the
+//! frontend's typed text routers, and an experimental
 //! [`ActionEngine`](crate::experimental::actions::ActionEngine) through
-//! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
-//! is not served in direct mode yet.
+//! one bidirectional stream of opaque frames per session.
 //!
 //! An engine that stops serving ([`EngineKind`]'s `engine_lost`) leaves
 //! discovery and is probed again until it serves, then registered again. An
 //! engine whose configuration this frontend rejects is logged as an error and
 //! not probed again.
+
+mod raw;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -43,8 +45,8 @@ use dynamo_runtime::discovery::DiscoveryInstance;
 use dynamo_runtime::pipeline::network::StreamPrologueError;
 use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 use dynamo_runtime::pipeline::{
-    AddressedRequest, AsyncEngine, AsyncEngineContextProvider, Context, Error, ManyIn, ManyOut,
-    ResponseStream, SingleIn, StreamingDispatch,
+    AddressedRequest, AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider, Context, Data,
+    Error, ManyIn, ManyOut, ResponseStream, SingleIn, StreamingDispatch,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::future::BoxFuture;
@@ -135,6 +137,7 @@ impl DirectEngineOptions {
 #[derive(Default)]
 pub struct DirectDispatch {
     adapters: parking_lot::RwLock<HashMap<u64, Arc<EngineAdapter>>>,
+    raw: Arc<raw::RawDispatch>,
     /// Action engines, which serve their sessions without an adapter.
     actions: parking_lot::RwLock<HashMap<u64, Arc<dyn ActionEngine>>>,
     /// One supervisor per engine. Nothing waits for them on shutdown: an
@@ -185,39 +188,16 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
         // down, so a retry does not pick it again.
         let engine_context = context.context();
         let setup = adapter.generate(Context::rejoin(request, context));
-        let stream = match establish_timeout {
-            Some(timeout) => tokio::time::timeout(timeout, setup).await.map_err(|_| {
-                tracing::warn!(
-                    request_id = engine_context.id(),
-                    instance_id,
-                    timeout_secs = timeout.as_secs_f64(),
-                    "engine did not establish its response stream before the timeout"
-                );
-                error(
-                    ErrorType::ResponseTimeout,
-                    format!(
-                        "engine {instance_id} did not establish its response stream within {timeout:?}"
-                    ),
-                )
-            })?,
-            None => setup.await,
-        };
-        match stream {
-            Ok(stream) => Ok(stream),
-            // The client went away, not the engine: end the stream, as the
-            // request plane does, instead of reporting the engine down.
-            Err(_) if engine_context.is_stopped() || engine_context.is_killed() => Ok(
-                ResponseStream::new(Box::pin(futures::stream::empty()), engine_context),
-            ),
-            Err(setup_error) => {
-                let engine_error: &(dyn std::error::Error + 'static) = setup_error.as_ref();
-                Err(pre_stream_failure_error(StreamPrologueError::new(
-                    setup_error.to_string(),
-                    DynamoError::from(engine_error),
-                ))
-                .into())
-            }
-        }
+        establish(
+            instance_id,
+            establish_timeout,
+            engine_context,
+            setup,
+            |failure| {
+                pre_stream_failure_error(StreamPrologueError::new(failure.to_string(), failure))
+            },
+        )
+        .await
     }
 
     async fn generate_bidirectional(
@@ -231,6 +211,46 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
             "engines dialed directly take unary requests only",
         )
         .into())
+    }
+}
+
+/// Both unary paths honor the router's setup deadline. A client disconnect
+/// during setup ends the stream without reporting the engine down.
+async fn establish<T: Data>(
+    instance_id: u64,
+    establish_timeout: Option<Duration>,
+    engine_context: Arc<dyn AsyncEngineContext>,
+    setup: impl Future<Output = Result<ManyOut<T>, Error>>,
+    map_failure: fn(DynamoError) -> DynamoError,
+) -> Result<ManyOut<T>, Error> {
+    let stream = match establish_timeout {
+        Some(timeout) => tokio::time::timeout(timeout, setup).await.map_err(|_| {
+            tracing::warn!(
+                request_id = engine_context.id(),
+                instance_id,
+                timeout_secs = timeout.as_secs_f64(),
+                "engine did not establish its response stream before the timeout"
+            );
+            error(
+                ErrorType::ResponseTimeout,
+                format!(
+                    "engine {instance_id} did not establish its response stream within {timeout:?}"
+                ),
+            )
+        })?,
+        None => setup.await,
+    };
+    match stream {
+        Ok(stream) => Ok(stream),
+        // The client went away, not the engine: end the stream, as the
+        // request plane does, instead of reporting the engine down.
+        Err(_) if engine_context.is_stopped() || engine_context.is_killed() => Ok(
+            ResponseStream::new(Box::pin(futures::stream::empty()), engine_context),
+        ),
+        Err(setup_error) => {
+            let engine_error: &(dyn std::error::Error + 'static) = setup_error.as_ref();
+            Err(map_failure(DynamoError::from(engine_error)).into())
+        }
     }
 }
 
@@ -275,7 +295,7 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
                 Box::pin(futures::stream::empty()),
                 session,
             )),
-            Err(setup_error) => Err(action_session_open_error(setup_error).into()),
+            Err(setup_error) => Err(engine_open_error(setup_error).into()),
         }
     }
 }
@@ -357,6 +377,7 @@ async fn serve_engines(
         dispatch.clone(),
     )
     .and_then(|()| drt.register_direct_dispatch::<ActionFrame, ActionResponse>(dispatch.clone()))
+    .and_then(|()| dispatch.raw.register(drt))
     .map_err(|register_error| {
         error(
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -456,8 +477,13 @@ impl DirectEngineHost {
                     .write()
                     .insert(self.instance_id, action.clone());
             }
-            // `validate_direct_engine` rejected it before `start`.
-            EngineKind::Raw(_) => {}
+            EngineKind::Raw(raw) => {
+                self.dispatch
+                    .raw
+                    .engines
+                    .write()
+                    .insert(self.instance_id, raw.clone());
+            }
         }
         let mut hosted = HostedEngine {
             engine,
@@ -494,8 +520,7 @@ impl DirectEngineHost {
                 tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
             }
         }
-        // Only the map `start` put this engine in: every LLM request reads
-        // `adapters`, and every session open reads `actions`.
+        // Remove the entry from the same dispatch table used by `start`.
         match &hosted.engine {
             EngineKind::Llm(_) => {
                 self.dispatch.adapters.write().remove(&self.instance_id);
@@ -503,7 +528,9 @@ impl DirectEngineHost {
             EngineKind::Action(_) => {
                 self.dispatch.actions.write().remove(&self.instance_id);
             }
-            EngineKind::Raw(_) => {}
+            EngineKind::Raw(_) => {
+                self.dispatch.raw.engines.write().remove(&self.instance_id);
+            }
         }
         hosted.engine_cleanup.cancel();
         self.cleanup(&hosted.engine).await;
@@ -620,17 +647,21 @@ impl DirectEngineHost {
             config.model_name = engine_config.model.clone();
         }
         let card = match engine {
-            EngineKind::Action(_) => {
-                // An action policy has no LLM artifacts for Dynamo to fetch,
-                // and serves its sessions as one aggregated worker.
+            EngineKind::Action(_) | EngineKind::Raw(_) => {
+                // The engine processes the raw request itself. These cards need
+                // no tokenizer, model files or KV event subscriptions.
                 let local_model = build_local_model(&config, engine_config, true, None).await?;
                 let mut card = local_model.into_card();
-                card.model_type = ModelType::Actions;
+                card.model_type = if matches!(engine, EngineKind::Action(_)) {
+                    ModelType::Actions
+                } else {
+                    resolve_model_type(&config)?
+                };
                 card.model_input = ModelInput::Text;
                 card.worker_type = Some(WorkerType::Aggregated);
                 card
             }
-            EngineKind::Llm(_) | EngineKind::Raw(_) => {
+            EngineKind::Llm(_) => {
                 let model_type = resolve_model_type(&config)?;
                 let (worker_type, needs) = resolve_worker_type_and_needs(&config);
 
@@ -697,8 +728,7 @@ enum ProbeError {
 
 /// Check an engine this frontend built before starting it. As the sidecar
 /// `Worker` checks, an `LLMEngine` needs token input, since only the token
-/// pipeline's requests have a direct dispatch to reach it. An action engine
-/// serves its sessions as one aggregated worker.
+/// pipeline reaches its adapter. Action and raw engines are aggregated.
 fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<(), DynamoError> {
     match engine {
         EngineKind::Llm(_) => validate_llm_model_input(config.model_input),
@@ -712,10 +742,7 @@ fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<
             ))
         }
         EngineKind::Action(_) => Ok(()),
-        EngineKind::Raw(_) => Err(error(
-            ErrorType::Backend(BackendError::InvalidArgument),
-            "a RawEngine is not served in direct mode",
-        )),
+        EngineKind::Raw(_) => raw::validate(config),
     }
 }
 
@@ -886,7 +913,7 @@ fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
 /// build, as `Internal`.
 const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 
-/// The error the router gets for an action session its engine failed to open.
+/// The error the router gets when a raw request or action session fails to open.
 ///
 /// An engine types its errors `Backend(..)`, and the router's fault detection
 /// reads top-level types: it reports the instance down for `CannotConnect`,
@@ -910,7 +937,7 @@ const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 /// has engines type their errors. A canonical class is top-level whatever its
 /// reason: `Unavailable` with `backend.cannot_connect` passes unchanged, and
 /// the router does not report an instance down for it.
-fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
+fn engine_open_error(setup_error: DynamoError) -> DynamoError {
     // Read once: `error_type` checks the error's class against its reason.
     let engine_type = setup_error.error_type();
     let unclassified = matches!(
@@ -1926,30 +1953,135 @@ mod tests {
         drt.shutdown();
     }
 
-    #[test]
-    fn direct_mode_serves_llm_and_aggregated_action_engines_only() {
-        struct NoRaw;
+    struct FakeRaw;
 
-        #[async_trait]
-        impl crate::RawEngine for NoRaw {
-            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-                unreachable!("a rejected engine is not started")
-            }
-
-            async fn generate(
-                &self,
-                _request: serde_json::Value,
-                _ctx: GenerateContext,
-            ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
-            {
-                unreachable!("a rejected engine serves nothing")
-            }
-
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                Ok(())
-            }
+    #[async_trait]
+    impl crate::RawEngine for FakeRaw {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(EngineConfig {
+                model: "speech".into(),
+                ..EngineConfig::default()
+            })
         }
 
+        async fn generate(
+            &self,
+            request: serde_json::Value,
+            ctx: GenerateContext,
+        ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
+        {
+            if request["input"] == "reject" {
+                return Err(error(ErrorType::InvalidRequest, "request refused"));
+            }
+            assert_eq!(request["input"], "speak");
+            let chunk = serde_json::json!({"id": ctx.id(), "model": "speech", "created": 1});
+            // A malformed chunk must end the stream before the next valid chunk.
+            Ok(
+                futures::stream::iter([Ok(chunk.clone()), Ok(serde_json::Value::Null), Ok(chunk)])
+                    .boxed(),
+            )
+        }
+
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raw_engines_serve_typed_requests_until_withdrawn() {
+        use dynamo_frontend_protocols::openai::audios::{
+            NvAudioSpeechResponse, NvCreateAudioSpeechRequest,
+        };
+
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let host = serve_direct_engines_with_shutdown_drain(
+            &drt,
+            vec![DirectEngineSpec { url: A.into() }],
+            Arc::new(|_| {
+                futures::future::ready(Ok(EngineBuild::one(
+                    EngineKind::Raw(Arc::new(FakeRaw)),
+                    WorkerConfig {
+                        model_input: ModelInput::Text,
+                        endpoint_types: "chat,completions,audios".into(),
+                        ..WorkerConfig::default()
+                    },
+                )))
+                .boxed()
+            }),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let card = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let cards = drt
+                    .discovery()
+                    .list(DiscoveryQuery::AllModels)
+                    .await
+                    .unwrap();
+                if let Some(card) = cards.first() {
+                    break card.deserialize_model::<ModelDeploymentCard>().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("raw engine must register without fetching model assets");
+        assert_eq!(card.name(), "speech");
+        assert_eq!(card.model_input, ModelInput::Text);
+        assert_eq!(
+            card.model_type,
+            ModelType::Chat | ModelType::Completions | ModelType::Audios
+        );
+        let endpoints = drt
+            .discovery()
+            .list(DiscoveryQuery::AllEndpoints)
+            .await
+            .unwrap();
+        let DiscoveryInstance::Endpoint(instance) = &endpoints[0] else {
+            panic!("expected endpoint")
+        };
+        let request = |text: &str| {
+            let input = serde_json::from_value::<NvCreateAudioSpeechRequest>(
+                serde_json::json!({"input": text}),
+            )
+            .unwrap();
+            Context::new(AddressedRequest::for_instance(input, instance.clone()))
+        };
+        let dispatch = drt
+            .direct_dispatch::<NvCreateAudioSpeechRequest, Annotated<NvAudioSpeechResponse>>()
+            .unwrap();
+        let input = request("speak");
+        let id = input.id().to_owned();
+        let mut stream = dispatch.generate(input).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().data.unwrap().id, id);
+        assert_eq!(
+            stream.next().await.unwrap().error.unwrap().error_type(),
+            ErrorType::Backend(BackendError::StreamIncomplete)
+        );
+        assert!(stream.next().await.is_none());
+        let Err(refusal) = dispatch.generate(request("reject")).await else {
+            panic!("expected rejection")
+        };
+        assert_eq!(reported_type(&refusal), Some(ErrorType::InvalidRequest));
+
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), host.stopped())
+            .await
+            .unwrap();
+        let Err(withdrawn) = dispatch.generate(request("speak")).await else {
+            panic!("engine still served after shutdown")
+        };
+        assert_eq!(reported_type(&withdrawn), Some(ErrorType::CannotConnect));
+    }
+
+    #[test]
+    fn direct_mode_validates_action_and_raw_engines_before_starting() {
         let config = WorkerConfig::default();
         let action = EngineKind::Action(Arc::new(FakeActionEngine {
             state: Arc::default(),
@@ -1960,11 +2092,27 @@ mod tests {
             disaggregation_mode: DisaggregationMode::Prefill,
             ..WorkerConfig::default()
         };
+        let raw = EngineKind::Raw(Arc::new(FakeRaw));
+        let text = WorkerConfig {
+            model_input: ModelInput::Text,
+            ..WorkerConfig::default()
+        };
+        validate_direct_engine(&raw, &text).unwrap();
+        let unsupported = WorkerConfig {
+            endpoint_types: "chat,images".to_string(),
+            ..text.clone()
+        };
+        let raw_prefill = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..text
+        };
         for (engine, config) in [
-            (action, &prefill),
-            (EngineKind::Raw(Arc::new(NoRaw)), &config),
+            (&action, &prefill),
+            (&raw, &config),
+            (&raw, &raw_prefill),
+            (&raw, &unsupported),
         ] {
-            let rejected = validate_direct_engine(&engine, config).unwrap_err();
+            let rejected = validate_direct_engine(engine, config).unwrap_err();
             assert!(is_configuration_error(&rejected), "{rejected}");
         }
     }

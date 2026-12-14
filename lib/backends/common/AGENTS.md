@@ -8,7 +8,7 @@ drives one of two engine traits, selected by request modality:
   same types the rest of the Rust pipeline uses. Served through
   `EngineAdapter`. A reference implementation lives at
   `lib/backends/common/examples/mocker/`.
-- `RawEngine` — raw media pipeline (image/video/audio generation).
+- `RawEngine` — JSON requests and responses, including media generation.
   `generate` takes the forwarded request as `serde_json::Value` and
   yields response objects as `serde_json::Value` — no tokenizer,
   detokenizer, or KV cache. Served through `RawEngineAdapter`. The
@@ -240,7 +240,8 @@ aggregates it when present. `usage(prompt, completion)` computes
   reaches the direct-mode host. The two hosts share the enum and each serves a subset: `Worker`
   serves `Llm` and `Raw` (it is built with `new`, `new_raw` or `from_kind`,
   and `run` and `run_with_drt` reject a kind it does not serve), and the
-  direct-mode host serves `Llm` and `Action`.
+  direct-mode host serves `Llm`, `Action`, and aggregated `Raw` engines with
+  text input for chat, completions, and speech generation.
   A host rejects a kind it does not serve as a configuration error
   (`validate_model_input`, `validate_direct_engine`), and the forwarders
   carry an arm for every kind. That is deliberate: one enum is the one
