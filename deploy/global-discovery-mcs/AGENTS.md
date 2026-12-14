@@ -32,7 +32,7 @@ make manifests         # after changing +kubebuilder:rbac markers
 make sync-crds         # after changing the sigs.k8s.io/mcs-api version
 make tidy-check        # fails when go mod tidy would change go.mod or go.sum
 make check             # tidy-check, manifests, proto, sync-crds and check-chart-crds, then fails on a dirty tree
-go run ./cmd/mcs-registry --log-level=debug   # memory store on :9090, :8080, :9091
+go run ./cmd/mcs-registry --log-level=debug --allow-unauthenticated   # memory store on :9090, :8080, :9091
 ```
 
 Run `make lint test check` before committing. `make test-integration` skips
