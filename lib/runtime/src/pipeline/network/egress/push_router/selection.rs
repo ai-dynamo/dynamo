@@ -69,11 +69,12 @@ where
     }
 
     /// Pick a free instance by `mode`. A selector that reads in-flight counts picks under
-    /// the admission lock, and the pick is booked before the lock is released.
+    /// the admission lock, and the pick is booked before the lock is released. `request` is
+    /// `None` for a session, which is placed before its first frame arrives.
     pub(super) fn select_by(
         &self,
         mode: RouterMode,
-        request: &T,
+        request: Option<&T>,
     ) -> anyhow::Result<SelectedInstance> {
         let selector = self.selector(mode)?;
         let routing_instances = self.client.routing_instances();
@@ -81,7 +82,9 @@ where
         if candidates.is_empty() {
             return Err(self.empty_free_pool_error(&routing_instances));
         }
-        if let Some(instance_id) = self.full_cache_holder(mode, request, candidates) {
+        let cache_holder =
+            request.and_then(|request| self.full_cache_holder(mode, request, candidates));
+        if let Some(instance_id) = cache_holder {
             return Ok(SelectedInstance {
                 instance_id,
                 candidate_count: candidates.len(),
@@ -226,41 +229,13 @@ where
             .into())
     }
 
-    /// Select the next worker according to the routing mode.
-    /// Increments round-robin counter if applicable.
-    /// Returns None for modes that require request lifecycle tracking or explicit routing hints.
-    pub(super) fn select_next_worker(&self) -> Option<u64> {
-        match self.router_mode {
-            RouterMode::KV => {
-                panic!(
-                    "select_next_worker should not be called for {:?} routing mode",
-                    self.router_mode
-                )
-            }
-            RouterMode::Direct => None,
-            mode => {
-                let selector = self.selector(mode).ok()?;
-                if selector.reads_active_requests() {
-                    return None;
-                }
-                let routing_instances = self.client.routing_instances();
-                let instance_ids = routing_instances.free_ids();
-                if instance_ids.is_empty() {
-                    return None;
-                }
-                selector.select_instance(instance_ids, &|_| 0, &self.device_type_lookup(), false)
-            }
-        }
-    }
-
     /// Peek the next worker according to the routing mode without incrementing the counter.
     /// Useful for checking if a worker is suitable before committing to it.
     ///
     /// `None` for [`RouterMode::Direct`] (caller-supplied routing); panics for
     /// [`RouterMode::KV`], which selects via `kv_chooser::find_best_match`.
     pub fn peek_next_worker(&self) -> Option<u64> {
-        // Select among free (admission-eligible) workers — see select_next_worker
-        // for the per-mode selection rationale.
+        // Select among free (admission-eligible) workers, as `select_by` does.
         let routing_instances = self.client.routing_instances();
         let instance_ids = routing_instances.free_ids();
         if instance_ids.is_empty() {
@@ -320,7 +295,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn least_loaded_peek_returns_available_worker_select_stays_none() {
+    async fn least_loaded_peek_returns_available_worker() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
@@ -339,9 +314,8 @@ mod tests {
             .await
             .unwrap();
 
-        // LeastLoaded selection tracks request occupancy, so the advisory API is
-        // separate from select_next_worker().
-        assert_eq!(router.select_next_worker(), None);
+        // LeastLoaded selection books request occupancy; the advisory peek reads it
+        // without booking.
         assert!(
             router.peek_next_worker().is_some(),
             "LeastLoaded peek must return the available worker for disagg bootstrap"
@@ -494,7 +468,7 @@ mod tests {
         )
         .await;
         let selected = router
-            .select_by(RouterMode::DeviceAwareWeighted, &42)
+            .select_by(RouterMode::DeviceAwareWeighted, Some(&42))
             .unwrap();
         assert_eq!(selected.instance_id, worker);
         assert!(
@@ -520,7 +494,7 @@ mod tests {
         .await;
         assert_eq!(router.select_full_cache_holder(&42, &[worker]), None);
         let selected = router
-            .select_by(RouterMode::DeviceAwareWeighted, &42)
+            .select_by(RouterMode::DeviceAwareWeighted, Some(&42))
             .unwrap();
         assert!(selected.reservation.is_some());
         assert_eq!(router.occupancy_for_test(worker), 1);
@@ -528,10 +502,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_aware_peek_returns_available_worker_select_stays_none() {
+    async fn device_aware_peek_returns_available_worker() {
         let (router, _worker, rt) =
             cache_router("test_device_aware_peek", RouterMode::DeviceAwareWeighted, 0).await;
-        assert_eq!(router.select_next_worker(), None);
         assert!(router.peek_next_worker().is_some());
         rt.shutdown();
     }
