@@ -27,6 +27,11 @@ pub(super) fn validate(config: &WorkerConfig) -> Result<(), DynamoError> {
             "direct raw engines require aggregated mode and text input",
         ));
     }
+    if config.route_to_encoder {
+        return Err(invalid_argument(
+            "direct raw engines cannot route to an encoder",
+        ));
+    }
     let endpoints = resolve_model_type(config)?;
     if !SUPPORTED.contains(endpoints) {
         return Err(invalid_argument(format!(
@@ -57,19 +62,6 @@ impl RawDispatch {
             Annotated<NvAudioSpeechResponse>,
         >(self.clone())
     }
-
-    pub(super) fn engine(&self, instance_id: u64) -> Result<Arc<dyn RawEngine>, DynamoError> {
-        self.engines
-            .read()
-            .get(&instance_id)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    ErrorType::CannotConnect,
-                    format!("engine {instance_id} is not serving"),
-                )
-            })
-    }
 }
 
 #[async_trait]
@@ -85,23 +77,25 @@ where
         let (addressed, context) = request.into_parts();
         let timeout = addressed.establish_timeout();
         let (request, _, instance) = addressed.into_parts();
-        let id = instance
-            .ok_or_else(|| {
-                error(
-                    ErrorType::CannotConnect,
-                    "direct dispatch needs the routed instance",
-                )
-            })?
-            .id();
-        let adapter = RawEngineAdapter::new(self.engine(id)?);
-        let value = serde_json::to_value(request)
-            .map_err(|e| invalid_argument(format!("cannot encode raw request: {e}")))?;
+        let (id, engine) = routed_engine(&self.engines, instance)?;
         let ctx = context.context();
-        let setup = adapter.generate_with(Context::rejoin(value, context), |value| {
-            serde_json::from_value(value)
-                .map_err(|e| stream_incomplete(format!("invalid raw response: {e}")))
-        });
-        establish(id, timeout, ctx, setup, engine_open_error).await
+        let setup = async move {
+            let value = serde_json::to_value(request)
+                .map_err(|_| invalid_argument("cannot encode raw request"))?;
+            RawEngineAdapter::new(engine)
+                .generate_with(Context::rejoin(value, context), |value| {
+                    // Serde errors can include the entire offending payload.
+                    serde_json::from_value(value)
+                        .map_err(|_| stream_incomplete("invalid raw response"))
+                })
+                .await
+        };
+        // The adapter starts its cancellation monitor once the engine returns a stream.
+        tokio::select! {
+            biased;
+            _ = ctx.stopped() => Ok(ResponseStream::new(Box::pin(futures::stream::empty()), ctx)),
+            result = establish(id, timeout, ctx.clone(), setup, engine_open_error) => result,
+        }
     }
 
     async fn generate_bidirectional(

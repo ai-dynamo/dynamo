@@ -161,28 +161,10 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
         &self,
         request: SingleIn<AddressedRequest<PreprocessedRequest>>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-        let (addressed, context) = request.transfer(());
+        let (addressed, context) = request.into_parts();
         let establish_timeout = addressed.establish_timeout();
         let (request, _, instance) = addressed.into_parts();
-        let instance_id = instance
-            .ok_or_else(|| {
-                error(
-                    ErrorType::CannotConnect,
-                    "direct dispatch needs the routed instance",
-                )
-            })?
-            .id();
-        let adapter = self
-            .adapters
-            .read()
-            .get(&instance_id)
-            .cloned()
-            .ok_or_else(|| {
-                error(
-                    ErrorType::CannotConnect,
-                    format!("engine {instance_id} is not serving"),
-                )
-            })?;
+        let (instance_id, adapter) = routed_engine(&self.adapters, instance)?;
         // As on the request plane: the engine has this long to open its
         // response stream, and a failure before the stream reports the engine
         // down, so a retry does not pick it again.
@@ -214,8 +196,27 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
     }
 }
 
-/// Both unary paths honor the router's setup deadline. A client disconnect
-/// during setup ends the stream without reporting the engine down.
+fn routed_engine<E: ?Sized>(
+    engines: &parking_lot::RwLock<HashMap<u64, Arc<E>>>,
+    instance: Option<Instance>,
+) -> Result<(u64, Arc<E>), DynamoError> {
+    let id = instance
+        .ok_or_else(|| {
+            error(
+                ErrorType::CannotConnect,
+                "direct dispatch needs the routed instance",
+            )
+        })?
+        .id();
+    let engine = engines.read().get(&id).cloned().ok_or_else(|| {
+        error(
+            ErrorType::CannotConnect,
+            format!("engine {id} is not serving"),
+        )
+    })?;
+    Ok((id, engine))
+}
+
 async fn establish<T: Data>(
     instance_id: u64,
     establish_timeout: Option<Duration>,
@@ -520,7 +521,6 @@ impl DirectEngineHost {
                 tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
             }
         }
-        // Remove the entry from the same dispatch table used by `start`.
         match &hosted.engine {
             EngineKind::Llm(_) => {
                 self.dispatch.adapters.write().remove(&self.instance_id);
@@ -968,6 +968,8 @@ fn engine_open_error(setup_error: DynamoError) -> DynamoError {
 
 #[cfg(test)]
 mod tests {
+    mod raw_dispatch;
+
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use crate::disagg::DisaggregationMode;
@@ -991,6 +993,26 @@ mod tests {
     const A: &str = "http://127.0.0.1:30001";
     /// Tokens per KV block, as the engines report it.
     const BLOCK_SIZE: usize = 16;
+
+    async fn wait_for_model_card(drt: &DistributedRuntime) -> ModelDeploymentCard {
+        use dynamo_runtime::discovery::DiscoveryEvent;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut events = drt
+                .discovery()
+                .list_and_watch(DiscoveryQuery::AllModels, None)
+                .await
+                .unwrap();
+            while let Some(event) = events.next().await {
+                if let DiscoveryEvent::Added(card) = event.unwrap() {
+                    return card.deserialize_model().unwrap();
+                }
+            }
+            panic!("discovery closed before registration");
+        })
+        .await
+        .expect("engine did not publish its model card")
+    }
 
     /// What the test controls about one listed engine, across incarnations.
     #[derive(Default)]
@@ -1321,7 +1343,14 @@ mod tests {
             .output_options(OutputOptions::default())
             .build()
             .unwrap();
-        let instance = Instance {
+        (
+            dispatch,
+            AddressedRequest::for_instance(request, test_instance()),
+        )
+    }
+
+    fn test_instance() -> Instance {
+        Instance {
             namespace: "direct-dispatch".to_string(),
             component: "backend".to_string(),
             endpoint: "generate".to_string(),
@@ -1329,8 +1358,7 @@ mod tests {
             transport: TransportType::Direct(A.to_string()),
             device_type: None,
             request_plane_codec: None,
-        };
-        (dispatch, AddressedRequest::for_instance(request, instance))
+        }
     }
 
     #[tokio::test]
@@ -1551,17 +1579,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let card = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let cards = drt.discovery().list(DiscoveryQuery::AllModels).await;
-                if let Some(card) = cards.unwrap().first() {
-                    break card.deserialize_model::<ModelDeploymentCard>().unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the engine must register its model card");
+        let card = wait_for_model_card(&drt).await;
         assert_eq!(
             card.runtime_config.runtime_data[DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY],
             serde_json::json!({"0": "tcp://10.30.1.241:5557"})
@@ -1893,17 +1911,7 @@ mod tests {
             serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
                 .await
                 .unwrap();
-        let card = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let cards = drt.discovery().list(DiscoveryQuery::AllModels).await;
-                if let Some(card) = cards.unwrap().first() {
-                    break card.deserialize_model::<ModelDeploymentCard>().unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the policy must register its model card");
+        let card = wait_for_model_card(&drt).await;
         assert_eq!(card.name(), "policy");
         assert_eq!(card.model_type, ModelType::Actions);
         assert_eq!(card.model_input, ModelInput::Text);
@@ -1953,168 +1961,19 @@ mod tests {
         drt.shutdown();
     }
 
-    struct FakeRaw;
-
-    #[async_trait]
-    impl crate::RawEngine for FakeRaw {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            Ok(EngineConfig {
-                model: "speech".into(),
-                ..EngineConfig::default()
-            })
-        }
-
-        async fn generate(
-            &self,
-            request: serde_json::Value,
-            ctx: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
-        {
-            if request["input"] == "reject" {
-                return Err(error(ErrorType::InvalidRequest, "request refused"));
-            }
-            assert_eq!(request["input"], "speak");
-            let chunk = serde_json::json!({"id": ctx.id(), "model": "speech", "created": 1});
-            // A malformed chunk must end the stream before the next valid chunk.
-            Ok(
-                futures::stream::iter([Ok(chunk.clone()), Ok(serde_json::Value::Null), Ok(chunk)])
-                    .boxed(),
-            )
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn raw_engines_serve_typed_requests_until_withdrawn() {
-        use dynamo_frontend_protocols::openai::audios::{
-            NvAudioSpeechResponse, NvCreateAudioSpeechRequest,
-        };
-
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        let host = serve_direct_engines_with_shutdown_drain(
-            &drt,
-            vec![DirectEngineSpec { url: A.into() }],
-            Arc::new(|_| {
-                futures::future::ready(Ok(EngineBuild::one(
-                    EngineKind::Raw(Arc::new(FakeRaw)),
-                    WorkerConfig {
-                        model_input: ModelInput::Text,
-                        endpoint_types: "chat,completions,audios".into(),
-                        ..WorkerConfig::default()
-                    },
-                )))
-                .boxed()
-            }),
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
-        let card = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let cards = drt
-                    .discovery()
-                    .list(DiscoveryQuery::AllModels)
-                    .await
-                    .unwrap();
-                if let Some(card) = cards.first() {
-                    break card.deserialize_model::<ModelDeploymentCard>().unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("raw engine must register without fetching model assets");
-        assert_eq!(card.name(), "speech");
-        assert_eq!(card.model_input, ModelInput::Text);
-        assert_eq!(
-            card.model_type,
-            ModelType::Chat | ModelType::Completions | ModelType::Audios
-        );
-        let endpoints = drt
-            .discovery()
-            .list(DiscoveryQuery::AllEndpoints)
-            .await
-            .unwrap();
-        let DiscoveryInstance::Endpoint(instance) = &endpoints[0] else {
-            panic!("expected endpoint")
-        };
-        let request = |text: &str| {
-            let input = serde_json::from_value::<NvCreateAudioSpeechRequest>(
-                serde_json::json!({"input": text}),
-            )
-            .unwrap();
-            Context::new(AddressedRequest::for_instance(input, instance.clone()))
-        };
-        let dispatch = drt
-            .direct_dispatch::<NvCreateAudioSpeechRequest, Annotated<NvAudioSpeechResponse>>()
-            .unwrap();
-        let input = request("speak");
-        let id = input.id().to_owned();
-        let mut stream = dispatch.generate(input).await.unwrap();
-        assert_eq!(stream.next().await.unwrap().data.unwrap().id, id);
-        assert_eq!(
-            stream.next().await.unwrap().error.unwrap().error_type(),
-            ErrorType::Backend(BackendError::StreamIncomplete)
-        );
-        assert!(stream.next().await.is_none());
-        let Err(refusal) = dispatch.generate(request("reject")).await else {
-            panic!("expected rejection")
-        };
-        assert_eq!(reported_type(&refusal), Some(ErrorType::InvalidRequest));
-
-        drt.shutdown();
-        tokio::time::timeout(Duration::from_secs(10), host.stopped())
-            .await
-            .unwrap();
-        let Err(withdrawn) = dispatch.generate(request("speak")).await else {
-            panic!("engine still served after shutdown")
-        };
-        assert_eq!(reported_type(&withdrawn), Some(ErrorType::CannotConnect));
-    }
-
     #[test]
-    fn direct_mode_validates_action_and_raw_engines_before_starting() {
-        let config = WorkerConfig::default();
+    fn action_engines_require_aggregated_mode() {
         let action = EngineKind::Action(Arc::new(FakeActionEngine {
             state: Arc::default(),
             refusal: None,
         }));
-        validate_direct_engine(&action, &config).unwrap();
+        validate_direct_engine(&action, &WorkerConfig::default()).unwrap();
         let prefill = WorkerConfig {
             disaggregation_mode: DisaggregationMode::Prefill,
             ..WorkerConfig::default()
         };
-        let raw = EngineKind::Raw(Arc::new(FakeRaw));
-        let text = WorkerConfig {
-            model_input: ModelInput::Text,
-            ..WorkerConfig::default()
-        };
-        validate_direct_engine(&raw, &text).unwrap();
-        let unsupported = WorkerConfig {
-            endpoint_types: "chat,images".to_string(),
-            ..text.clone()
-        };
-        let raw_prefill = WorkerConfig {
-            disaggregation_mode: DisaggregationMode::Prefill,
-            ..text
-        };
-        for (engine, config) in [
-            (&action, &prefill),
-            (&raw, &config),
-            (&raw, &raw_prefill),
-            (&raw, &unsupported),
-        ] {
-            let rejected = validate_direct_engine(engine, config).unwrap_err();
-            assert!(is_configuration_error(&rejected), "{rejected}");
-        }
+        let rejected = validate_direct_engine(&action, &prefill).unwrap_err();
+        assert!(is_configuration_error(&rejected), "{rejected}");
     }
 
     #[test]
