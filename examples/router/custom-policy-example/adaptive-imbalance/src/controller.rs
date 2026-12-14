@@ -173,9 +173,13 @@ mod tests {
         }
     }
     fn snap(v: &[f64], taken_at: Instant) -> LoadSnapshot {
+        snap_advertised(v, &[], taken_at)
+    }
+    /// A snapshot that also carries each worker's advertised capacity.
+    fn snap_advertised(v: &[f64], capacities: &[Option<u64>], taken_at: Instant) -> LoadSnapshot {
         LoadSnapshot {
             active_requests: v.to_vec(),
-            slot_capacities: Vec::new(),
+            slot_capacities: capacities.to_vec(),
             taken_at: Some(taken_at),
         }
     }
@@ -183,6 +187,14 @@ mod tests {
     fn tick_fresh(c: &mut Controller, v: &[f64]) -> Option<Update> {
         let now = Instant::now();
         c.tick(&snap(v, now), now)
+    }
+    fn tick_advertised(
+        c: &mut Controller,
+        v: &[f64],
+        capacities: &[Option<u64>],
+    ) -> Option<Update> {
+        let now = Instant::now();
+        c.tick(&snap_advertised(v, capacities, now), now)
     }
     fn params() -> Parameters {
         Parameters {
@@ -548,35 +560,12 @@ mod tests {
 
     #[test]
     fn advertised_max_num_seqs_engages_saturation_hold_without_yaml_slot_capacity() {
-        let p = params();
-        let mut c = Controller::new(&p, baseline());
-        let now = Instant::now();
-        let snapshot = LoadSnapshot {
-            active_requests: FULL_EVEN.to_vec(),
-            slot_capacities: vec![Some(32); 4],
-            taken_at: Some(now),
-        };
-        let u = c
-            .tick(&snapshot, now)
+        let mut c = Controller::new(&params(), baseline());
+        let u = tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4])
             .expect("advertised max_num_seqs engages saturation hold");
         assert!(c.engaged());
         assert_eq!(u.transition, Some(Transition::Engaged));
         assert!(u.saturated);
-    }
-
-    /// One tick on a fresh snapshot that carries each worker's advertised capacity.
-    fn tick_advertised(
-        c: &mut Controller,
-        active: &[f64],
-        capacities: &[Option<u64>],
-    ) -> Option<Update> {
-        let now = Instant::now();
-        let snapshot = LoadSnapshot {
-            active_requests: active.to_vec(),
-            slot_capacities: capacities.to_vec(),
-            taken_at: Some(now),
-        };
-        c.tick(&snapshot, now)
     }
 
     #[test]
@@ -622,11 +611,8 @@ mod tests {
     #[test]
     fn workers_without_capacity_counts_those_with_neither_source() {
         let now = Instant::now();
-        let snapshot = |capacities: &[Option<u64>]| LoadSnapshot {
-            active_requests: vec![1.0, 2.0, 3.0],
-            slot_capacities: capacities.to_vec(),
-            taken_at: Some(now),
-        };
+        let snapshot =
+            |capacities: &[Option<u64>]| snap_advertised(&[1.0, 2.0, 3.0], capacities, now);
         let advertised = Controller::new(&params(), baseline());
         assert_eq!(
             advertised.workers_without_capacity(&snapshot(&[Some(32), None, Some(64)])),
