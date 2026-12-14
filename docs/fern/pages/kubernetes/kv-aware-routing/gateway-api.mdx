@@ -140,7 +140,7 @@ worker. For the vLLM worker in `qwen-gateway.yaml`, include settings equivalent 
 ```yaml
 args:
 - >-
-  python3 -m dynamo.vllm
+  exec python3 -m dynamo.vllm
   --model $MODEL_PATH
   --enable-prefix-caching
   --block-size 16
