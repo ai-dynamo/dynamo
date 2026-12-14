@@ -17,6 +17,7 @@
 //! Only workers that advertise `router_hint` receive hints, and the engine can ignore any action.
 //! This module is experimental: names and signatures can change without a deprecation period.
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
@@ -123,7 +124,7 @@ impl<'a> BookedWorkerHintContext<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvCopyLocations<'a> {
     source_address: String,
-    chain: &'a [ExternalSequenceBlockHash],
+    chain: Cow<'a, [ExternalSequenceBlockHash]>,
     local_prefix_blocks: usize,
     source_prefix_blocks: usize,
 }
@@ -139,7 +140,7 @@ impl<'a> KvCopyLocations<'a> {
     ) -> Self {
         Self {
             source_address,
-            chain,
+            chain: Cow::Borrowed(chain),
             local_prefix_blocks,
             source_prefix_blocks,
         }
@@ -153,8 +154,8 @@ impl<'a> KvCopyLocations<'a> {
 
     /// The request's root-aligned block hashes: `chain()[i]` is request block `i`. It covers at
     /// least the source's prefix.
-    pub fn chain(&self) -> &'a [ExternalSequenceBlockHash] {
-        self.chain
+    pub fn chain(&self) -> &[ExternalSequenceBlockHash] {
+        &self.chain
     }
 
     /// The target's device and host-pinned prefix, in blocks, when the router found the source.
@@ -166,6 +167,13 @@ impl<'a> KvCopyLocations<'a> {
     /// `chain().len()`.
     pub fn source_prefix_blocks(&self) -> usize {
         self.source_prefix_blocks
+    }
+
+    /// The router replaces the chain with the hashes the source's engine uses.
+    #[doc(hidden)]
+    pub fn with_native_chain(mut self, chain: Cow<'a, [ExternalSequenceBlockHash]>) -> Self {
+        self.chain = chain;
+        self
     }
 }
 

@@ -16,8 +16,8 @@ use dynamo_admission::{PolicyProfile, QueueSnapshot, RouterQueuePolicy};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_scheduler::test_utils::{NoopSequencePublisher, SimpleWorkerConfig};
 use dynamo_scheduler::{
-    ClassQueueStats, DefaultWorkerSelector, KvSchedulerError, OverlapSignals,
-    RejectThresholdsProvider, ScheduleMode, SchedulerQueue, SchedulingRequest, SchedulingResponse,
+    AdmittedSchedulingResponse, ClassQueueStats, DefaultWorkerSelector, KvSchedulerError,
+    OverlapSignals, RejectThresholdsProvider, ScheduleMode, SchedulerQueue, SchedulingRequest,
     WorkerCapacityExt, WorkerConfigLike,
 };
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
@@ -149,7 +149,9 @@ fn make_request(
     isl_tokens: usize,
 ) -> (
     SchedulingRequest,
-    tokio::sync::oneshot::Receiver<Result<SchedulingResponse, dynamo_scheduler::KvSchedulerError>>,
+    tokio::sync::oneshot::Receiver<
+        Result<AdmittedSchedulingResponse, dynamo_scheduler::KvSchedulerError>,
+    >,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let req = SchedulingRequest {
@@ -364,7 +366,10 @@ policy_classes:
     let (mut uncapped, uncapped_rx) = make_request("uncapped", 64);
     uncapped.policy_class = Some("uncapped".into());
     queue.enqueue(uncapped).await;
-    assert_eq!(uncapped_rx.await.unwrap().unwrap().best_worker, worker);
+    assert_eq!(
+        uncapped_rx.await.unwrap().unwrap().response.best_worker,
+        worker
+    );
     assert_eq!(queue.pending_count(), 2);
     assert!(matches!(
         first_rx.try_recv(),
@@ -382,7 +387,10 @@ policy_classes:
         slots.free(&id.to_string(), decay_now()).unwrap();
     }
     queue.update().await;
-    assert_eq!(first_rx.try_recv().unwrap().unwrap().best_worker, worker);
+    assert_eq!(
+        first_rx.try_recv().unwrap().unwrap().response.best_worker,
+        worker
+    );
     // Reusing the pre-admission snapshot would also admit the second request.
     assert!(matches!(
         second_rx.try_recv(),
@@ -395,7 +403,10 @@ policy_classes:
         .unwrap();
     slots.free(&"first".to_string(), decay_now()).unwrap();
     queue.update().await;
-    assert_eq!(second_rx.try_recv().unwrap().unwrap().best_worker, worker);
+    assert_eq!(
+        second_rx.try_recv().unwrap().unwrap().response.best_worker,
+        worker
+    );
     assert_eq!(queue.pending_count(), 0);
     slots
         .mark_prefill_completed(&"second".to_string(), decay_now())
@@ -535,7 +546,7 @@ policy_classes:
                     Instant::now(),
                 )
                 .await;
-            let worker = active_rx.await.unwrap().unwrap().best_worker;
+            let worker = active_rx.await.unwrap().unwrap().response.best_worker;
             let booking = SchedulerBookingDescriptor {
                 request_id: "active".into(),
                 worker,
@@ -561,7 +572,8 @@ policy_classes:
                 .await
                 .expect("capacity wake must drain without command permits")
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .response;
             assert_eq!(response.best_worker, worker);
             assert_eq!(queue.pending_count(), 0);
             drop(permits);

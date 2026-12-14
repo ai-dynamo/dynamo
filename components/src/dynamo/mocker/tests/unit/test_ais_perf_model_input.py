@@ -167,9 +167,7 @@ def test_nextn_flag_fills_entry():
 
 def test_value_with_planner_profile_data_is_rejected(tmp_path, capsys):
     profile = ["--planner-profile-data", str(tmp_path / "profile.npz")]
-    # A deprecated alias warns only after this check: a warning here fails the test.
-    alias = ["--sglang-schedule-policy", "fcfs"]
-    argv = ["--ais-perf-model", json.dumps(ENTRY), *profile, *alias]
+    argv = ["--ais-perf-model", json.dumps(ENTRY), *profile]
     assert "--planner-profile-data" in parser_error(argv, capsys)
 
 

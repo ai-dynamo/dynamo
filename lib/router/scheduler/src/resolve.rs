@@ -48,6 +48,10 @@ pub enum PluginConfigError {
         role: &'static str,
         action_type: &'static str,
     },
+    #[error(
+        "the worker-selection policy for {role} reads worker devices, which the KV path does not supply; select it with its --router-mode, such as --router-mode device-aware-weighted, instead of naming it in worker_selection.{role}"
+    )]
+    DevicesUnavailable { role: &'static str },
 }
 
 /// Work out the router's responsibilities for one role, or reject the config with a message that
@@ -57,6 +61,8 @@ pub enum PluginConfigError {
 /// - a scorer reads [`WorkerInputs::KV_COPY`] but the KV index can't keep the request's block
 ///   chain (`kv_chain_retention` is false);
 /// - two of the picker's attached hint rules send the same action type.
+/// - the selection reads worker devices ([`WorkerInputs::DEVICE`]), which only `PushRouter`'s
+///   hosted path supplies.
 ///
 /// Hint rules are passive about the KV index: where it can't keep the chain, the booked worker's
 /// copy is `None` and a hint that needs it sends nothing.
@@ -67,6 +73,9 @@ pub(crate) fn resolve_role(
 ) -> Result<RouterResponsibilities, PluginConfigError> {
     let role_label = role.as_str();
     let prepare_inputs = selection.required_worker_inputs();
+    if prepare_inputs.contains(WorkerInputs::DEVICE) {
+        return Err(PluginConfigError::DevicesUnavailable { role: role_label });
+    }
     let score_kv_copy = prepare_inputs.contains(WorkerInputs::KV_COPY);
     if score_kv_copy && !kv_chain_retention {
         return Err(PluginConfigError::CopyOffersUnavailable { role: role_label });

@@ -16,7 +16,9 @@
 
 /// How a request classifier holds a queued request back from dispatch.
 pub mod dispatch_gate {
-    pub use dynamo_admission::{DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck};
+    pub use dynamo_admission::{
+        DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck, LaneKey,
+    };
 }
 
 /// Per-rank resident block counts and cache-owner capacity, read by a worker-selection policy.

@@ -40,10 +40,10 @@ use super::selector::{
     WorkerSelectionInput, WorkerSelector, request_info_of, worker_input_rows,
 };
 use super::types::{
-    AdvisorySchedulingResponse, AdvisoryWorkerLoad, AttemptId, AvailableWorkerIds,
-    KvSchedulerError, NonMaxOverlapSelection, NonMaxOverlapSelectionObserver,
-    OverloadedWorkerProvider, SchedulingContext, SchedulingRequest, SchedulingResponse,
-    WorkerAvailabilityProvider, WorkerIdSet,
+    AdmissionAttempt, AdmittedSchedulingResponse, AdvisorySchedulingResponse, AdvisoryWorkerLoad,
+    AttemptId, AvailableWorkerIds, KvSchedulerError, NonMaxOverlapSelection,
+    NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, SchedulingContext, SchedulingRequest,
+    SchedulingResponse, WorkerAvailabilityProvider, WorkerIdSet,
 };
 use crate::protocols::{WorkerConfigLike, WorkerSelectionResult};
 use crate::selector::WorkerCapacityExt;
@@ -127,6 +127,7 @@ pub struct ClassQueueStats {
 }
 
 struct QueuedRequest {
+    ingress_priority: Option<i32>,
     request: SchedulingRequest,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
@@ -142,6 +143,8 @@ struct QueuedRequest {
     /// The dispatch gate's last `Go` target for this head, written by the dispatch predicate
     /// and taken when the head leaves the queue. Only the actor touches it.
     gate_target: Cell<Option<WorkerWithDpRank>>,
+    /// Optional dispatch-time backend priority from the dispatch gate's last `Go` answer.
+    gate_backend_priority: Cell<Option<i32>>,
 }
 
 impl QueuedRequest {
@@ -330,6 +333,7 @@ struct AdmissionContext {
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    backend_priority: Option<i32>,
 }
 
 /// The host's reject thresholds as its provider reports them now, when any is configured.
@@ -407,6 +411,7 @@ enum AdmissionCommand {
         response: oneshot::Sender<Result<RuntimePolicyConfig, RuntimePolicyError>>,
     },
     Enqueue {
+        ingress_priority: Option<i32>,
         request: SchedulingRequest,
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
@@ -774,7 +779,9 @@ impl<
             selector,
             prefill_load_estimator,
             head_refresher: overlap_scores_refresh.zip(overlap_refresh_after).map(
-                |(refresher, after)| HeadRefresher::new(refresher, after, Arc::clone(&actor_wake)),
+                |(refresher, after)| {
+                    HeadRefresher::new(refresher, after, Arc::clone(&actor_wake), block_size)
+                },
             ),
             eligibility: eligibility.clone(),
             non_max_overlap_selection_observer: Arc::clone(&non_max_overlap_selection_observer),
@@ -937,6 +944,9 @@ impl<
             return None;
         }
 
+        let ingress_priority = classified_request
+            .as_ref()
+            .and_then(ClassifyRequest::backend_priority);
         let queue_metadata = match classified_request {
             Some(classified) => self.validate_classification_with_refresh(
                 &mut request,
@@ -972,6 +982,7 @@ impl<
         let prepared = self.prepare_candidates(&request, eligibility_refresh.as_ref());
         let (ack_tx, ack_rx) = oneshot::channel();
         slot.send(AdmissionCommand::Enqueue {
+            ingress_priority,
             request,
             eligibility_refresh,
             attempt_tx,
@@ -1129,7 +1140,7 @@ impl<
             due_at,
             scheduling_cost_tokens,
             worker_selection_target,
-            // Returned with the admitted response; the queue does not use it.
+            // Carried into admission separately from queue placement.
             backend_priority: _,
         } = classified_request.into_queue_inputs();
 
@@ -1472,7 +1483,7 @@ mod tests {
     }
 
     type SchedulingResponseReceiver =
-        tokio::sync::oneshot::Receiver<Result<SchedulingResponse, KvSchedulerError>>;
+        tokio::sync::oneshot::Receiver<Result<AdmittedSchedulingResponse, KvSchedulerError>>;
 
     fn book_directly<P: SequencePublisher + 'static>(
         slots: &ActiveSequencesMultiWorker<P>,
@@ -2176,10 +2187,7 @@ mod tests {
     fn make_request(
         request_id: &str,
         isl_tokens: usize,
-    ) -> (
-        SchedulingRequest,
-        tokio::sync::oneshot::Receiver<Result<SchedulingResponse, crate::types::KvSchedulerError>>,
-    ) {
+    ) -> (SchedulingRequest, SchedulingResponseReceiver) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let req = SchedulingRequest {
             mode: ScheduleMode::Tracked {
@@ -2608,7 +2616,7 @@ mod tests {
                 let (mut request, rx) = make_request(id, 64);
                 request.pinned_worker = Some(worker);
                 queue.enqueue(request).await;
-                assert_eq!(rx.await.unwrap().unwrap().best_worker, worker);
+                assert_eq!(rx.await.unwrap().unwrap().response.best_worker, worker);
             }
             let (mut subject, mut rx) = make_request("affinity-subject", 48);
             subject.affinity_target = Some(dynamo_session_affinity::WorkerAffinityTarget::new(
@@ -2633,6 +2641,7 @@ mod tests {
                     .try_recv()
                     .expect("idle A must admit plain traffic")
                     .unwrap()
+                    .response
                     .best_worker,
                 a
             );
@@ -2645,7 +2654,7 @@ mod tests {
 
             slots.free(&"busy-b".to_string(), decay_now()).unwrap();
             queue.update().await;
-            let response = rx.try_recv().unwrap().unwrap();
+            let response = rx.try_recv().unwrap().unwrap().response;
             assert_eq!(response.best_worker, b);
             assert_eq!(response.cached_tokens, 0);
             slots
@@ -2771,7 +2780,10 @@ mod tests {
                 &queue, &mut actor, active, None, None
             ));
             actor.handle_update(None);
-            assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, b);
+            assert_eq!(
+                active_rx.try_recv().unwrap().unwrap().response.best_worker,
+                b
+            );
 
             let (mut soft, mut soft_rx) = make_request("soft-b", 48);
             soft.affinity_target = Some(b.into());
@@ -2823,7 +2835,8 @@ mod tests {
                 .await
                 .expect("affinity timer must notice changed eligibility")
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .response;
             assert_eq!(response.best_worker, a, "{source}");
             assert_eq!(response.cached_tokens, 32);
             assert!(matches!(
@@ -2878,7 +2891,10 @@ mod tests {
                 &queue, &mut actor, active, None, None
             ));
             actor.handle_update(None);
-            assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, worker);
+            assert_eq!(
+                active_rx.try_recv().unwrap().unwrap().response.best_worker,
+                worker
+            );
         }
 
         let (mut older, mut older_rx) = make_request("older-soft", 48);
@@ -2911,6 +2927,7 @@ mod tests {
                 .try_recv()
                 .expect("fallback lane must observe A's capacity update")
                 .unwrap()
+                .response
                 .best_worker,
             a,
         );
@@ -2931,7 +2948,10 @@ mod tests {
             .unwrap();
         updates.record(Some(a));
         actor.handle_update(None);
-        assert_eq!(plain_rx.try_recv().unwrap().unwrap().best_worker, a);
+        assert_eq!(
+            plain_rx.try_recv().unwrap().unwrap().response.best_worker,
+            a
+        );
         assert_eq!(actor.pending.pending_count(), 0);
         slots
             .free(&"later-plain".to_owned(), Instant::now())
@@ -3100,6 +3120,7 @@ mod tests {
         queue
             .admission_tx
             .send(AdmissionCommand::Enqueue {
+                ingress_priority: None,
                 request,
                 eligibility_refresh: None,
                 attempt_tx: None,
@@ -3224,6 +3245,7 @@ mod tests {
                 attempt_tx: None,
                 lifecycle_transfer: None,
                 eligibility_refresh: None,
+                backend_priority: None,
             }
         }
     }
@@ -3249,6 +3271,7 @@ mod tests {
             adjust(&mut queue_metadata, &request);
             let (ack_tx, ack_rx) = oneshot::channel();
             let command = AdmissionCommand::Enqueue {
+                ingress_priority: None,
                 request,
                 eligibility_refresh: None,
                 attempt_tx: None,
@@ -3306,7 +3329,7 @@ mod tests {
         let (mut held, held_rx) = make_request("held-a", 48);
         held.pinned_worker = Some(a);
         queue.enqueue(held).await;
-        assert_eq!(held_rx.await.unwrap().unwrap().best_worker, a);
+        assert_eq!(held_rx.await.unwrap().unwrap().response.best_worker, a);
 
         // The classifier's lane key takes the head out of the affinity lanes. Its target
         // is host-full, so it may go to the idle worker.
@@ -3314,7 +3337,10 @@ mod tests {
         keyed.affinity_target = Some(a.into());
         in_session(&mut keyed, "session");
         queue.enqueue_keyed_by_session_for_test(keyed).await;
-        assert_eq!(keyed_rx.try_recv().unwrap().unwrap().best_worker, b);
+        assert_eq!(
+            keyed_rx.try_recv().unwrap().unwrap().response.best_worker,
+            b
+        );
         assert_eq!(queue.pending_count(), 0);
     }
 
@@ -3325,6 +3351,7 @@ mod tests {
         fn check(&self, _head: &DispatchHead<'_>) -> DispatchDecision {
             DispatchDecision::Go {
                 target: Some(self.0),
+                backend_priority: None,
             }
         }
     }
@@ -3347,13 +3374,13 @@ mod tests {
             let (mut held, held_rx) = make_request("held", 48);
             held.pinned_worker = Some(full);
             queue.enqueue(held).await;
-            assert_eq!(held_rx.await.unwrap().unwrap().best_worker, full);
+            assert_eq!(held_rx.await.unwrap().unwrap().response.best_worker, full);
 
             let (mut request, mut rx) = make_request("request", 16);
             request.affinity_target = Some(a.into());
             queue.enqueue(request).await;
             if full == a {
-                assert_eq!(rx.try_recv().unwrap().unwrap().best_worker, b);
+                assert_eq!(rx.try_recv().unwrap().unwrap().response.best_worker, b);
             } else {
                 assert!(matches!(
                     rx.try_recv(),
@@ -3417,6 +3444,64 @@ mod tests {
         assert_eq!(queue.pending_count(), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn readiness_probe_preserves_a_nominated_lanes_hold_until_dispatch() {
+        #[derive(Default)]
+        struct Gate {
+            open: AtomicBool,
+            nominated: AtomicBool,
+        }
+        impl DispatchGate for Gate {
+            fn prepare(
+                &self,
+                can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                let fits = self.open.load(Ordering::Relaxed)
+                    && can_dispatch(LaneKey::new("tenant"), "request", None);
+                self.nominated.store(fits, Ordering::Relaxed);
+            }
+
+            fn check(&self, _: &DispatchHead<'_>) -> DispatchDecision {
+                if self.nominated.load(Ordering::Relaxed) {
+                    DispatchDecision::go(None)
+                } else {
+                    DispatchDecision::Hold { until: None }
+                }
+            }
+        }
+
+        let (queue, slots) = make_queue(1, 16, 256, Some(0.5));
+        let gate = Arc::new(Gate::default());
+        assert!(queue.install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>));
+        let mut actor = actor_for_test(&queue, &slots);
+        let (request, mut rx) = make_request("request", 16);
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
+            .unwrap();
+        let key = LaneKey::new("tenant");
+        metadata.lane_key = Some(key);
+        actor.handle_enqueue(request, None, None, None, None, None, metadata, None);
+        actor.handle_update(None);
+        let lane = QueueLane::Keyed(key);
+        assert_eq!(
+            actor.pending.class_lane_block_reason(0, lane),
+            Some(BlockReason::Gate)
+        );
+
+        gate.open.store(true, Ordering::Relaxed);
+        assert!(actor.has_dispatchable_ready_head());
+        assert_eq!(
+            actor.pending.class_lane_block_reason(0, lane),
+            Some(BlockReason::Gate)
+        );
+
+        actor.handle_update(None);
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().response.best_worker,
+            WorkerWithDpRank::new(0, 0)
+        );
+    }
+
     /// A gate that holds every head until a test-set instant; `None` holds with no deadline.
     struct DeadlineGate(parking_lot::Mutex<Option<Instant>>);
 
@@ -3449,6 +3534,7 @@ mod tests {
         actor.handle_enqueue(
             head,
             None,
+            None,
             Some(Arc::clone(&head_transfer)),
             None,
             None,
@@ -3459,7 +3545,7 @@ mod tests {
         in_session(&mut next, "a");
         let mut next_metadata = metadata(&next);
         next_metadata.lane_key = keyed_by_session(&next);
-        actor.handle_enqueue(next, None, None, None, None, next_metadata, None);
+        actor.handle_enqueue(next, None, None, None, None, None, next_metadata, None);
         actor.handle_update(Some(RecheckScope::All));
         assert_eq!(actor.gate_recheck_at, None);
 
@@ -3579,12 +3665,12 @@ mod tests {
 
             let (earlier, earlier_rx) = make_request("earlier", 64);
             queue.enqueue(earlier).await;
-            let earlier = earlier_rx.await.unwrap().unwrap().best_worker;
+            let earlier = earlier_rx.await.unwrap().unwrap().response.best_worker;
             assert_eq!(earlier, WorkerWithDpRank::new(0, 0));
 
             // The earlier booking moves this request, though its load was read before it.
             enqueue_prepared(queue, later, prepared).await;
-            let later = later_rx.await.unwrap().unwrap().best_worker;
+            let later = later_rx.await.unwrap().unwrap().response.best_worker;
             assert_eq!(
                 later,
                 WorkerWithDpRank::new(1, 0),
@@ -3627,7 +3713,7 @@ mod tests {
             Admission::Booked
         );
         assert_eq!(
-            rx.try_recv().unwrap().unwrap().best_worker,
+            rx.try_recv().unwrap().unwrap().response.best_worker,
             WorkerWithDpRank::new(0, 0)
         );
         assert_eq!(prepared_queue.prepared_selections(), 1);
@@ -3762,7 +3848,7 @@ mod tests {
             Admission::Booked
         );
         assert_eq!(
-            rx.try_recv().unwrap().unwrap().best_worker,
+            rx.try_recv().unwrap().unwrap().response.best_worker,
             WorkerWithDpRank::new(1, 0)
         );
         assert_eq!(prepared_selections.load(Ordering::Relaxed), 1);
@@ -3834,7 +3920,7 @@ mod tests {
             }
 
             enqueue_prepared(&prepared_queue.queue, request, prepared).await;
-            let selected = rx.await.unwrap().unwrap().best_worker;
+            let selected = rx.await.unwrap().unwrap().response.best_worker;
             assert_eq!(selected, WorkerWithDpRank::new(1, 0), "{change}");
             assert_eq!(prepared_queue.prepared_selections(), 0, "{change}");
         }
@@ -3872,12 +3958,12 @@ mod tests {
 
         // One full rank leaves worker 0 eligible: its other rank is the least loaded.
         hold_prefill(queue, "held-0-0", WorkerWithDpRank::new(0, 0), 48).await;
-        let selected = select("one-rank-full").await.unwrap().best_worker;
+        let selected = select("one-rank-full").await.unwrap().response.best_worker;
         assert_eq!(selected, WorkerWithDpRank::new(0, 1));
 
         // Both ranks full: worker 0's rows are dropped.
         hold_prefill(queue, "held-0-1", WorkerWithDpRank::new(0, 1), 48).await;
-        let selected = select("worker-full").await.unwrap().best_worker;
+        let selected = select("worker-full").await.unwrap().response.best_worker;
         assert_eq!(selected, WorkerWithDpRank::new(1, 0));
 
         hold_prefill(queue, "held-1-0", WorkerWithDpRank::new(1, 0), 48).await;
@@ -3946,7 +4032,7 @@ mod tests {
         assert!(prepared.is_some());
         enqueue_prepared(queue, request, prepared).await;
         assert_eq!(
-            rx.await.unwrap().unwrap().best_worker,
+            rx.await.unwrap().unwrap().response.best_worker,
             WorkerWithDpRank::new(1, 0)
         );
         assert_eq!(prepared_queue.prepared_selections(), 0);
@@ -3973,6 +4059,7 @@ mod tests {
             .expect("selection must not wait on the full target rank")
             .unwrap()
             .unwrap()
+            .response
             .best_worker;
         assert_ne!(
             selected, target,
@@ -3994,7 +4081,7 @@ mod tests {
         let prepared = queue.prepare_candidates(&request, None);
         assert!(prepared.is_some());
         enqueue_prepared(queue, request, prepared).await;
-        assert_eq!(rx.await.unwrap().unwrap().best_worker, gate_target);
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, gate_target);
         assert_eq!(prepared_queue.prepared_selections(), 0);
     }
 
@@ -4013,7 +4100,7 @@ mod tests {
         ]);
         let prepared = queue.prepare_candidates(&request, None);
         enqueue_prepared(queue, request, prepared).await;
-        let response = rx.await.unwrap().unwrap();
+        let response = rx.await.unwrap().unwrap().response;
         assert_eq!(response.best_worker, WorkerWithDpRank::new(1, 0));
         assert_eq!(response.max_raw_cached_tokens, Some(16));
         assert_eq!(prepared_queue.prepared_selections(), 1);
@@ -4049,7 +4136,7 @@ mod tests {
                     == Admission::Booked
             }
         ));
-        let selected = rx.try_recv().unwrap().unwrap().best_worker;
+        let selected = rx.try_recv().unwrap().unwrap().response.best_worker;
         assert_eq!(selected, WorkerWithDpRank::new(1, 0));
         assert_eq!(prepared_queue.prepared_selections(), 0);
     }
@@ -4075,7 +4162,7 @@ mod tests {
         *prepared_queue.available.lock().unwrap() = Some(Arc::new(HashSet::from([1])));
         drop(held);
         enqueue.await.unwrap();
-        let selected = rx.await.unwrap().unwrap().best_worker;
+        let selected = rx.await.unwrap().unwrap().response.best_worker;
         assert_eq!(selected, WorkerWithDpRank::new(1, 0));
         assert_eq!(prepared_queue.prepared_selections(), 1);
     }
@@ -4093,16 +4180,19 @@ mod tests {
             let metadata = queue
                 .default_queue_metadata_with_refresh(&active, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(active, None, None, None, None, metadata, None));
+            assert!(actor.handle_enqueue(active, None, None, None, None, None, metadata, None));
             actor.handle_update(None);
-            assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, worker);
+            assert_eq!(
+                active_rx.try_recv().unwrap().unwrap().response.best_worker,
+                worker
+            );
 
             let (mut older, mut older_rx) = make_request("older-pinned", 64);
             older.pinned_worker = Some(worker);
             let metadata = queue
                 .default_queue_metadata_with_refresh(&older, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(older, None, None, None, None, metadata, None));
+            assert!(actor.handle_enqueue(older, None, None, None, None, None, metadata, None));
             actor.handle_update(None);
             assert!(older_rx.try_recv().is_err());
 
@@ -4114,10 +4204,13 @@ mod tests {
             let metadata = queue
                 .default_queue_metadata_with_refresh(&later, Instant::now(), None)
                 .unwrap();
-            assert!(actor.handle_enqueue(later, None, None, None, None, metadata, None));
+            assert!(actor.handle_enqueue(later, None, None, None, None, None, metadata, None));
             // Force enqueue processing before the capacity select branch.
             actor.handle_update(None);
-            assert_eq!(older_rx.try_recv().unwrap().unwrap().best_worker, worker);
+            assert_eq!(
+                older_rx.try_recv().unwrap().unwrap().response.best_worker,
+                worker
+            );
             assert!(later_rx.try_recv().is_err());
             assert_eq!(actor.pending.pending_count(), 1);
 
@@ -4126,7 +4219,10 @@ mod tests {
                 .unwrap();
             updates.record(Some(worker));
             actor.handle_update(None);
-            assert_eq!(later_rx.try_recv().unwrap().unwrap().best_worker, worker);
+            assert_eq!(
+                later_rx.try_recv().unwrap().unwrap().response.best_worker,
+                worker
+            );
             slots
                 .free(&"later-shared".to_owned(), Instant::now())
                 .unwrap();
@@ -4380,7 +4476,7 @@ mod tests {
             .extend([(worker0, 1.0), (worker1, 4.0)]);
 
         queue.enqueue(request).await;
-        let response = response_rx.await.unwrap().unwrap();
+        let response = response_rx.await.unwrap().unwrap().response;
 
         assert_eq!(response.best_worker, worker0);
         let event = tokio::time::timeout(Duration::from_secs(1), observer_rx.recv())
@@ -4429,11 +4525,17 @@ mod tests {
         // An explicit pin is the caller's choice, not a router decision: no event.
         let (request, response_rx) = pinned_request("explicit-pin", false);
         queue.enqueue(request).await;
-        assert_eq!(response_rx.await.unwrap().unwrap().best_worker, worker1);
+        assert_eq!(
+            response_rx.await.unwrap().unwrap().response.best_worker,
+            worker1
+        );
 
         let (request, response_rx) = pinned_request("affinity-pin", true);
         queue.enqueue(request).await;
-        assert_eq!(response_rx.await.unwrap().unwrap().best_worker, worker1);
+        assert_eq!(
+            response_rx.await.unwrap().unwrap().response.best_worker,
+            worker1
+        );
 
         let event = tokio::time::timeout(Duration::from_secs(1), observer_rx.recv())
             .await
@@ -4478,7 +4580,7 @@ mod tests {
             let queue = Arc::clone(&queue);
             async move {
                 queue.enqueue(request).await;
-                response_rx.await.unwrap().unwrap()
+                response_rx.await.unwrap().unwrap().response
             }
         };
 
@@ -4533,7 +4635,10 @@ mod tests {
         request.affinity_target = Some(worker1.into());
 
         queue.enqueue(request).await;
-        assert_eq!(response_rx.await.unwrap().unwrap().best_worker, worker1);
+        assert_eq!(
+            response_rx.await.unwrap().unwrap().response.best_worker,
+            worker1
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(200), observer_rx.recv())
                 .await
@@ -4755,7 +4860,10 @@ mod tests {
         queue.update().await;
 
         let high_response = high_rx.await.unwrap().unwrap();
-        assert_eq!(high_response.best_worker, WorkerWithDpRank::new(0, 0));
+        assert_eq!(
+            high_response.response.best_worker,
+            WorkerWithDpRank::new(0, 0)
+        );
         assert!(
             low_rx.try_recv().is_err(),
             "lower strict priority should remain queued"
@@ -4906,7 +5014,7 @@ mod tests {
                 queue.enqueue(req).await;
                 let resp = rx.await.expect("oneshot dropped");
                 let resp = resp.expect("scheduling failed");
-                assert!(resp.best_worker.worker_id < num_workers as u64);
+                assert!(resp.response.best_worker.worker_id < num_workers as u64);
 
                 slots.mark_prefill_completed(&req_id, decay_now()).unwrap();
                 slots.free(&req_id, decay_now()).unwrap();
@@ -4983,7 +5091,7 @@ mod tests {
         let resp1 = rx1.await.unwrap().unwrap();
         let resp2 = rx2.await.unwrap().unwrap();
         assert_ne!(
-            resp1.best_worker, resp2.best_worker,
+            resp1.response.best_worker, resp2.response.best_worker,
             "second admission should see the first booking and choose the other idle worker"
         );
 
@@ -5039,7 +5147,7 @@ mod tests {
         let (next, next_rx) = make_request("next", 16);
         queue.enqueue(next).await;
         assert_eq!(
-            next_rx.await.unwrap().unwrap().best_worker,
+            next_rx.await.unwrap().unwrap().response.best_worker,
             second,
             "a worker past the reject thresholds must be skipped"
         );
@@ -5104,7 +5212,7 @@ mod tests {
         // One full rank: the worker stays eligible and the request lands on the other rank.
         let (next, next_rx) = make_request("next", 16);
         queue.enqueue(next).await;
-        assert_eq!(next_rx.await.unwrap().unwrap().best_worker, rank1);
+        assert_eq!(next_rx.await.unwrap().unwrap().response.best_worker, rank1);
         slots.free(&"next".to_string(), decay_now()).unwrap();
 
         let (mut held, held_rx) = make_request("held-rank1", 96);
@@ -5155,7 +5263,7 @@ mod tests {
         let (free, free_rx) = make_request("free", 16);
         queue.enqueue(free).await;
         assert_eq!(
-            free_rx.await.unwrap().unwrap().best_worker,
+            free_rx.await.unwrap().unwrap().response.best_worker,
             second,
             "an unpinned request goes to the worker with room"
         );
@@ -5166,7 +5274,7 @@ mod tests {
         let (mut again, again_rx) = make_request("again", 16);
         again.pinned_worker = Some(first);
         queue.enqueue(again).await;
-        assert_eq!(again_rx.await.unwrap().unwrap().best_worker, first);
+        assert_eq!(again_rx.await.unwrap().unwrap().response.best_worker, first);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5739,7 +5847,7 @@ mod tests {
         in_session(&mut first, "a");
         queue.enqueue_keyed_by_session_for_test(first).await;
         let first_resp = first_rx.await.unwrap().unwrap();
-        assert_eq!(first_resp.best_worker, WorkerWithDpRank::new(1, 0));
+        assert_eq!(first_resp.response.best_worker, WorkerWithDpRank::new(1, 0));
 
         // The earliest-due request waits in its session's lane for its full pinned worker.
         let (mut second, mut second_rx) = make_request("pinned-2", 256);
@@ -5762,7 +5870,10 @@ mod tests {
             .try_recv()
             .expect("other worker request should have been scheduled")
             .expect("scheduling returned error");
-        assert_eq!(other_worker_resp.best_worker, WorkerWithDpRank::new(0, 0));
+        assert_eq!(
+            other_worker_resp.response.best_worker,
+            WorkerWithDpRank::new(0, 0)
+        );
         assert!(
             second_rx.try_recv().is_err(),
             "pinned request should still be queued"
@@ -5779,7 +5890,10 @@ mod tests {
             .expect("capacity notification should schedule the pinned request")
             .expect("response channel should remain open");
         let second_resp = second_resp.expect("scheduling returned error");
-        assert_eq!(second_resp.best_worker, WorkerWithDpRank::new(1, 0));
+        assert_eq!(
+            second_resp.response.best_worker,
+            WorkerWithDpRank::new(1, 0)
+        );
         assert_eq!(queue.pending_count(), 0);
     }
 
@@ -5805,7 +5919,7 @@ mod tests {
         let scheduled = rx2
             .try_recv()
             .expect("queued request should have been scheduled");
-        let response = scheduled.expect("scheduling returned error");
+        let response = scheduled.expect("scheduling returned error").response;
         assert_eq!(response.best_worker.worker_id, 0);
         assert_eq!(queue.pending_count(), 0);
     }
@@ -5837,7 +5951,7 @@ mod tests {
         let request_id = "available".to_string();
         let (request, response_rx) = make_request(&request_id, 256);
         queue.enqueue(request).await;
-        let response = response_rx.await.unwrap().unwrap();
+        let response = response_rx.await.unwrap().unwrap().response;
         assert_eq!(response.best_worker.worker_id, 1);
         slots
             .mark_prefill_completed(&request_id, decay_now())
@@ -5957,7 +6071,7 @@ mod tests {
                     Some(refresh),
                 )
                 .await;
-            assert_eq!(rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+            assert_eq!(rx.await.unwrap().unwrap().response.best_worker.worker_id, 1);
             assert_eq!(prepared.prepared_selections(), 1);
             prepared
                 .slots
@@ -6008,7 +6122,15 @@ mod tests {
             actor.admit_one(context, request, Instant::now(), prepared),
             Admission::Booked
         );
-        assert_eq!(rx.try_recv().unwrap().unwrap().best_worker.worker_id, 1);
+        assert_eq!(
+            rx.try_recv()
+                .unwrap()
+                .unwrap()
+                .response
+                .best_worker
+                .worker_id,
+            1
+        );
         assert_eq!(prepared_queue.prepared_selections(), 0);
     }
 
@@ -6056,7 +6178,16 @@ mod tests {
                     Some(only(0)),
                 )
                 .await;
-            assert_eq!(ready_rx.await.unwrap().unwrap().best_worker.worker_id, 0);
+            assert_eq!(
+                ready_rx
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .response
+                    .best_worker
+                    .worker_id,
+                0
+            );
             assert!(matches!(
                 waiting_rx.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -6066,7 +6197,16 @@ mod tests {
                 .unwrap();
             slots.free(&"busy".to_string(), decay_now()).unwrap();
             queue.update().await;
-            assert_eq!(waiting_rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+            assert_eq!(
+                waiting_rx
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .response
+                    .best_worker
+                    .worker_id,
+                1
+            );
             free_requests(&slots, &["ready", "waiting"]);
             slots.assert_completely_drained(decay_now());
         })
@@ -6230,9 +6370,10 @@ mod tests {
             .expect("oneshot dropped")
             .expect("scheduling failed");
         assert!(
-            resp.best_worker.worker_id == 100 || resp.best_worker.worker_id == 200,
+            resp.response.best_worker.worker_id == 100
+                || resp.response.best_worker.worker_id == 200,
             "expected worker 100 or 200, got {}",
-            resp.best_worker.worker_id
+            resp.response.best_worker.worker_id
         );
 
         // Clean up
@@ -6287,7 +6428,7 @@ mod tests {
                 .await
                 .expect("oneshot dropped")
                 .expect("scheduling failed");
-            seen.insert(resp.best_worker.worker_id);
+            seen.insert(resp.response.best_worker.worker_id);
             slots.mark_prefill_completed(&req_id, decay_now()).unwrap();
             slots.free(&req_id, decay_now()).unwrap();
         }
@@ -6306,7 +6447,13 @@ mod tests {
 
         let (active_a, active_a_rx) = make_request("active-a", isl);
         queue.enqueue(active_a).await;
-        let active_a_worker = active_a_rx.await.unwrap().unwrap().best_worker.worker_id;
+        let active_a_worker = active_a_rx
+            .await
+            .unwrap()
+            .unwrap()
+            .response
+            .best_worker
+            .worker_id;
 
         let (active_b, active_b_rx) = make_request("active-b", isl);
         queue.enqueue(active_b).await;
@@ -6335,6 +6482,7 @@ mod tests {
             .try_recv()
             .expect("existing backlog head should be admitted")
             .expect("backlog head failed")
+            .response
             .best_worker
             .worker_id;
         assert!(allowed_rx.try_recv().is_err());
@@ -6347,7 +6495,13 @@ mod tests {
             .unwrap();
         queue.update().await;
 
-        let allowed_worker = allowed_rx.await.unwrap().unwrap().best_worker.worker_id;
+        let allowed_worker = allowed_rx
+            .await
+            .unwrap()
+            .unwrap()
+            .response
+            .best_worker
+            .worker_id;
         assert_eq!(allowed_worker, active_a_worker);
 
         for request_id in ["active-b", "allowed"] {
@@ -6424,7 +6578,7 @@ mod tests {
         in_session(&mut first, "a");
         queue.enqueue_keyed_by_session_for_test(first).await;
         let first_resp = first_rx.await.unwrap().unwrap();
-        assert_eq!(first_resp.best_worker, WorkerWithDpRank::new(1, 0));
+        assert_eq!(first_resp.response.best_worker, WorkerWithDpRank::new(1, 0));
 
         let (mut second, mut second_rx) = make_request("pinned-2", 256);
         second.pinned_worker = Some(WorkerWithDpRank::new(1, 0));
@@ -6445,7 +6599,10 @@ mod tests {
             .try_recv()
             .expect("other worker request should have been scheduled")
             .expect("scheduling returned error");
-        assert_eq!(other_worker_resp.best_worker, WorkerWithDpRank::new(0, 0));
+        assert_eq!(
+            other_worker_resp.response.best_worker,
+            WorkerWithDpRank::new(0, 0)
+        );
         assert!(
             second_rx.try_recv().is_err(),
             "pinned request should still be queued"
@@ -6462,7 +6619,10 @@ mod tests {
             .expect("capacity notification should schedule the pinned request")
             .expect("response channel should remain open");
         let second_resp = second_resp.expect("scheduling returned error");
-        assert_eq!(second_resp.best_worker, WorkerWithDpRank::new(1, 0));
+        assert_eq!(
+            second_resp.response.best_worker,
+            WorkerWithDpRank::new(1, 0)
+        );
         assert_eq!(queue.pending_count(), 0);
     }
 
@@ -6535,7 +6695,7 @@ mod tests {
             .insert(WorkerWithDpRank::new(0, 0), 48);
         queue.enqueue(req1).await;
         let resp1 = rx1.await.expect("rx1 dropped").expect("req-1 failed");
-        assert_eq!(resp1.best_worker, WorkerWithDpRank::new(0, 0));
+        assert_eq!(resp1.response.best_worker, WorkerWithDpRank::new(0, 0));
 
         let (mut req2, rx2) = make_request("req-2", isl);
         req2.overlap
@@ -6546,7 +6706,7 @@ mod tests {
             .insert(WorkerWithDpRank::new(1, 0), 48);
         queue.enqueue(req2).await;
         let resp2 = rx2.await.expect("rx2 dropped").expect("req-2 failed");
-        assert_eq!(resp2.best_worker, WorkerWithDpRank::new(1, 0));
+        assert_eq!(resp2.response.best_worker, WorkerWithDpRank::new(1, 0));
 
         let (mut req3, rx3) = make_request("req-3", isl);
         req3.retain_kv_transfer_chain = true;
@@ -6581,11 +6741,12 @@ mod tests {
                 .last_retain_kv_transfer_chain
                 .load(Ordering::Relaxed)
         );
-        assert_eq!(resp3.best_worker, WorkerWithDpRank::new(1, 0));
-        assert_eq!(resp3.effective_overlap_blocks, 9.0);
-        assert_eq!(resp3.cached_tokens, 144);
+        assert_eq!(resp3.response.best_worker, WorkerWithDpRank::new(1, 0));
+        assert_eq!(resp3.response.effective_overlap_blocks, 9.0);
+        assert_eq!(resp3.response.cached_tokens, 144);
         assert_eq!(
             resp3
+                .response
                 .kv_transfer_candidates
                 .as_ref()
                 .map(|candidates| candidates.owner_prefix_blocks.as_slice()),
@@ -6640,10 +6801,10 @@ mod tests {
                 .last_retain_kv_transfer_chain
                 .load(Ordering::Relaxed)
         );
-        assert_eq!(resp2.best_worker, worker);
-        assert_eq!(resp2.effective_overlap_blocks, 5.0);
-        assert_eq!(resp2.cached_tokens, 80);
-        assert!(resp2.kv_transfer_candidates.is_none());
+        assert_eq!(resp2.response.best_worker, worker);
+        assert_eq!(resp2.response.effective_overlap_blocks, 5.0);
+        assert_eq!(resp2.response.cached_tokens, 80);
+        assert!(resp2.response.kv_transfer_candidates.is_none());
         assert_eq!(queue.pending_count(), 0);
     }
 
@@ -6722,7 +6883,7 @@ mod tests {
         free_requests(&slots, &["occupier"]);
         queue.update().await;
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 2);
-        let response = waiting_rx.await.unwrap().unwrap();
+        let response = waiting_rx.await.unwrap().unwrap().response;
         assert_eq!(response.cached_tokens, 48);
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 2);
         free_requests(&slots, &["waiting"]);
@@ -6774,6 +6935,7 @@ mod tests {
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
             Duration::from_secs(10),
             Arc::clone(&actor.capacity_updates),
+            actor.block_size,
         ));
         let mut responses = Vec::new();
         for session in ["first", "second"] {
@@ -6820,6 +6982,7 @@ mod tests {
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
             Duration::from_secs(10),
             Arc::clone(&actor.capacity_updates),
+            actor.block_size,
         ));
         let (waiting, mut waiting_rx) = make_request("waiting", 64);
         enqueue_refreshable(&queue, &mut actor, waiting);
@@ -6845,7 +7008,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 2);
         actor.handle_update(None);
-        let response = waiting_rx.try_recv().unwrap().unwrap();
+        let response = waiting_rx.try_recv().unwrap().unwrap().response;
         assert_eq!(response.cached_tokens, 48);
         free_requests(&slots, &["waiting"]);
         slots.assert_completely_drained(decay_now());
@@ -6940,9 +7103,9 @@ mod tests {
         queue.update().await;
         let resp2 = rx2.await.expect("rx2 dropped").expect("req-2 failed");
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(resp2.best_worker, worker);
-        assert_eq!(resp2.effective_overlap_blocks, 7.0);
-        assert_eq!(resp2.cached_tokens, 56);
+        assert_eq!(resp2.response.best_worker, worker);
+        assert_eq!(resp2.response.effective_overlap_blocks, 7.0);
+        assert_eq!(resp2.response.cached_tokens, 56);
         assert_eq!(queue.pending_count(), 0);
 
         slots
@@ -6987,6 +7150,7 @@ mod tests {
         queue
             .admission_tx
             .send(AdmissionCommand::Enqueue {
+                ingress_priority: None,
                 request: cancelled,
                 eligibility_refresh: None,
                 attempt_tx: None,
@@ -7244,6 +7408,7 @@ mod tests {
         actor.handle_enqueue(
             request,
             None,
+            None,
             lifecycle_transfer,
             None,
             None,
@@ -7455,7 +7620,7 @@ mod tests {
 
         let (active, mut active_rx) = make_request("active", 64);
         let active_metadata = metadata(&active);
-        assert!(actor.handle_enqueue(active, None, None, None, None, active_metadata, None));
+        assert!(actor.handle_enqueue(active, None, None, None, None, None, active_metadata, None));
         actor.handle_update(Some(RecheckScope::All));
         active_rx.try_recv().unwrap().unwrap();
         assert_eq!(actor.pending.next_due_at(0), None);
@@ -7465,6 +7630,7 @@ mod tests {
         let head_metadata = metadata(&head);
         assert!(actor.handle_enqueue(
             head,
+            None,
             None,
             Some(Arc::clone(&head_transfer)),
             None,
@@ -7476,7 +7642,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(50)).await;
         let (later, mut later_rx) = make_request("later", 64);
         let later_metadata = metadata(&later);
-        assert!(actor.handle_enqueue(later, None, None, None, None, later_metadata, None));
+        assert!(actor.handle_enqueue(later, None, None, None, None, None, later_metadata, None));
         assert_eq!(actor.pending.next_due_at(0), at(100));
 
         // Cancelling the head moves the class's due time to its successor's.
@@ -7504,7 +7670,7 @@ mod tests {
 
         let (refill, _refill_rx) = make_request("refill", 64);
         let refill_metadata = metadata(&refill);
-        assert!(actor.handle_enqueue(refill, None, None, None, None, refill_metadata, None));
+        assert!(actor.handle_enqueue(refill, None, None, None, None, None, refill_metadata, None));
         assert_eq!(actor.pending.next_due_at(0), at(250));
         // The cancelled head was never counted as a rejection.
         assert_eq!(class_outcomes(&queue, 0), (4, 1, 0));
@@ -7651,7 +7817,7 @@ mod tests {
         ));
         // The refresh, once released, lets the candidate go with the refreshed scores.
         refresher.release_one();
-        assert_eq!(candidate.await.unwrap().unwrap().cached_tokens, 48);
+        assert_eq!(candidate.await.unwrap().unwrap().response.cached_tokens, 48);
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
         assert_eq!(class_outcomes(&queue, 0), (1, 0, 0));
         assert_eq!(class_outcomes(&queue, 1), (3, 1, 0));
@@ -7808,7 +7974,10 @@ mod tests {
         // Released, the refresh that ran through all of that traffic admits the candidate with
         // the refreshed scores rather than the queued ones.
         refresher.release_one();
-        assert_eq!(candidate_rx.await.unwrap().unwrap().cached_tokens, 48);
+        assert_eq!(
+            candidate_rx.await.unwrap().unwrap().response.cached_tokens,
+            48
+        );
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
         // The arrivals queued behind the candidate run in order as the worker frees.
@@ -7898,7 +8067,10 @@ mod tests {
             let admitted = tokio::time::timeout_at(bound, candidate)
                 .await
                 .expect("the candidate was not dispatched by the refresh timeout");
-            assert_eq!(admitted.unwrap().unwrap().cached_tokens, cached_tokens);
+            assert_eq!(
+                admitted.unwrap().unwrap().response.cached_tokens,
+                cached_tokens
+            );
             assert_eq!(Instant::now() - refresh_start, admitted_after);
             assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
             // The drain that the refresh's end resumed also dispatched the other request.
@@ -7987,6 +8159,7 @@ mod tests {
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
             after,
             Arc::clone(&actor.capacity_updates),
+            actor.block_size,
         ));
         for worker in 0..workers {
             let (active, mut active_rx) = make_request(&format!("active-{worker}"), 64);
@@ -8015,7 +8188,16 @@ mod tests {
             .unwrap();
         metadata.lane_key = keyed_by_session(&request);
         let block_hashes = Some(vec![LocalBlockHash(42)]);
-        assert!(actor.handle_enqueue(request, None, None, block_hashes, None, metadata, None));
+        assert!(actor.handle_enqueue(
+            request,
+            None,
+            None,
+            None,
+            block_hashes,
+            None,
+            metadata,
+            None
+        ));
         actor.handle_update(None);
     }
 
@@ -8043,6 +8225,61 @@ mod tests {
         actor.handle_update(None);
         waiting_rx.try_recv().unwrap().unwrap();
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        free_requests(&slots, &["waiting"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// A refresh carries the engine's reusable-block limit for the request's prompt, so a
+    /// hybrid worker's refreshed score is capped as its first one was.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refresh_carries_the_request_s_reusable_block_limit() {
+        struct LimitRecorder(std::sync::Mutex<Vec<Option<usize>>>);
+
+        #[async_trait]
+        impl OverlapScoresRefresh for LimitRecorder {
+            async fn refresh(
+                &self,
+                _block_hashes: &[LocalBlockHash],
+                _retain_kv_transfer_chain: bool,
+            ) -> Option<RefreshedOverlap> {
+                self.0.lock().unwrap().push(None);
+                Some(RefreshedOverlap::default())
+            }
+
+            async fn refresh_with_limit(
+                &self,
+                _block_hashes: &[LocalBlockHash],
+                _retain_kv_transfer_chain: bool,
+                max_reusable_blocks: Option<usize>,
+            ) -> Option<RefreshedOverlap> {
+                self.0.lock().unwrap().push(max_reusable_blocks);
+                Some(RefreshedOverlap::default())
+            }
+        }
+
+        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
+        let (mut actor, _) = full_actor_with_refresher(&queue, &slots, 1, Duration::from_nanos(1));
+        let recorder = Arc::new(LimitRecorder(Default::default()));
+        actor.head_refresher = Some(HeadRefresher::new(
+            Arc::clone(&recorder) as Arc<dyn OverlapScoresRefresh>,
+            Duration::from_nanos(1),
+            Arc::clone(&actor.capacity_updates),
+            actor.block_size,
+        ));
+        let (waiting, mut waiting_rx) = make_request("waiting", 64);
+        enqueue_refreshable(&queue, &mut actor, waiting);
+        tokio::time::advance(Duration::from_millis(1)).await;
+
+        free_requests(&slots, &["active-0"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+        tokio::task::yield_now().await;
+        // 64 prompt tokens in 16-token blocks: the engine computes the last token itself, so
+        // it can reuse three blocks.
+        assert_eq!(*recorder.0.lock().unwrap(), [Some(3)]);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        actor.handle_update(None);
+        waiting_rx.try_recv().unwrap().unwrap();
         free_requests(&slots, &["waiting"]);
         slots.assert_completely_drained(decay_now());
     }
@@ -8374,6 +8611,7 @@ mod tests {
         metadata.lane_key = keyed_by_session(&cancelled);
         assert!(actor.handle_enqueue(
             cancelled,
+            None,
             None,
             Some(Arc::clone(&cancelled_transfer)),
             None,
@@ -9110,7 +9348,12 @@ mod tests {
             assert!(ready, "{case}");
             actor.handle_update(None);
             assert_eq!(
-                successor_rx.try_recv().unwrap().unwrap().best_worker,
+                successor_rx
+                    .try_recv()
+                    .unwrap()
+                    .unwrap()
+                    .response
+                    .best_worker,
                 WorkerWithDpRank::new(1, 0),
                 "{case}"
             );
@@ -9220,7 +9463,12 @@ mod tests {
             // dispatches the successor to the worker that gained room.
             actor.handle_update(None);
             assert_eq!(
-                successor_rx.try_recv().unwrap().unwrap().best_worker,
+                successor_rx
+                    .try_recv()
+                    .unwrap()
+                    .unwrap()
+                    .response
+                    .best_worker,
                 worker,
                 "{case}"
             );
@@ -9233,7 +9481,10 @@ mod tests {
                 assert_eq!(actor.pending.pending_count(), 1);
                 free_requests(&slots, &["successor"]);
                 actor.handle_update(Some(RecheckScope::All));
-                assert_eq!(arrival_rx.try_recv().unwrap().unwrap().best_worker, worker);
+                assert_eq!(
+                    arrival_rx.try_recv().unwrap().unwrap().response.best_worker,
+                    worker
+                );
                 free_requests(&slots, &["arrival"]);
             } else {
                 assert!(matches!(
@@ -9336,7 +9587,12 @@ mod tests {
             assert!(ready, "{case}");
             actor.handle_update(None);
             assert_eq!(
-                successor_rx.try_recv().unwrap().unwrap().best_worker,
+                successor_rx
+                    .try_recv()
+                    .unwrap()
+                    .unwrap()
+                    .response
+                    .best_worker,
                 WorkerWithDpRank::new(1, 0),
                 "{case}"
             );

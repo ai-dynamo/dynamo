@@ -114,11 +114,6 @@ planner:
 
 The legacy `SmartSearchConfig.adapters` mapping remains available only through the Python SDK.
 
-> [!WARNING]
-> The legacy flat Planner preset lists remain accepted for backward compatibility but emit a
-> `FutureWarning`. They will be removed after the 1.5 release. Nest each list under its sub-item's
-> `preset` field.
-
 Each Planner preset sub-item owns a complete knob set:
 
 | Sub-item | Knobs covered by every preset |
