@@ -737,10 +737,8 @@ mod tests {
             .select(&policy)
             .unwrap();
 
-        // Worker 3 leaves the pool; until the three-worker view expires, two workers look restricted.
-        case_with_loads(&[(1, 4), (2, 5)]).select(&policy).unwrap();
-        assert_eq!(sorted_sample(&shared), vec![1.0, 2.0, 3.0]);
-
+        // Worker 3 leaves the pool. Only the expiry is checked here: a slow runner can only overshoot
+        // the sleep. restricted_requests_do_not_replace_the_pool_sample covers the time before it.
         std::thread::sleep(Duration::from_millis(40));
         case_with_loads(&[(1, 4), (2, 5)]).select(&policy).unwrap();
         assert_eq!(
