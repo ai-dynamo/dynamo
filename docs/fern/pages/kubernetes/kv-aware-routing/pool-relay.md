@@ -44,8 +44,10 @@ The DGD must use Kubernetes pod-mode discovery, have at least one worker, and av
 contain only lowercase letters, digits, and hyphens, and be at most 52 characters so the operator
 can create a `<dgd>-pool-relay` Service.
 
-Save the following as `pool-relay-operator.yaml`. Replace the image and cluster ID, then match the
-transport settings to the DGD's workers. The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
+Save the following as `pool-relay-operator.yaml`. Replace the image and the cluster ID, then match
+the transport settings to the DGD's workers. The cluster ID is a DNS-1123 subdomain of at most 128
+characters, the format of a cluster's ID in its ClusterSet: lowercase letters, digits, `-` and `.`,
+starting and ending with a letter or digit. The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
 has the same fields.
 
 ```yaml
@@ -82,6 +84,21 @@ reconciliation. If `Ready` is False, inspect the condition reason with
 `kubectl -n inference describe dynamopoolrelay green` and check the Relay Pod logs. To publish
 serving load, set `DYN_SERVING_LOAD_PUBLISH=1` on the DGD's frontend Pods.
 
+Ensure the target workers use Kubernetes pod-mode discovery. The controller does not infer discovery
+compatibility from DGD annotations, environment variables, commands, or PodTemplates. If the Relay
+does not discover workers, check the workers' discovery settings and the published source namespaces.
+
+The controller reads worker namespaces from `status.components.<name>.runtimeNamespace` and follows
+status-only namespace changes through the source file without rolling Relay Pods. The Relay's own
+`DYN_NAMESPACE` keeps the existing base namespace derived from its Kubernetes namespace and name,
+without a worker hash. This also provides the namespace for frontend load collection, whether or
+not the DGD declares a frontend. Frontend status is not required or inspected.
+
+If a required worker runtime namespace has not been published, `Ready` is Unknown with
+reason `RuntimeNamespacePending`. Existing resources, the source file, and the endpoint remain
+unchanged until the bindings are available. The controller does not derive missing worker namespaces
+from resource names or worker hashes. The shared global Dynamo namespace remains unsupported.
+
 The `podTemplate` follows DGD's Pod configuration shape. Put the image and transport environment
 on its `main` container. You can also set image pull secrets, resources, and sidecars there. The
 operator supplies the main command, listener ports and probes, source volume, service account,
@@ -89,11 +106,61 @@ and Relay identity environment variables; leave those out of the template. Reser
 names are `DYN_NAMESPACE`, `DYN_DISCOVERY_BACKEND`, `DYN_KUBE_DISCOVERY_MODE`, `DYN_SYSTEM_PORT`,
 `DYN_TCP_RESPONSE_STREAM_HOST`, `DYN_TCP_RESPONSE_STREAM_PORT`, `DYN_CLUSTER_ID`, `DYN_RELAY_BIND`,
 `DYN_RELAY_CONNECTION_REVISION`, `DYN_RELAY_NAMESPACES`, `DYN_RELAY_WATCH_ALL`,
-`DYN_RELAY_ENDPOINT_PREFIXES`, `POD_NAME`, `POD_NAMESPACE`, and `POD_UID`. The main container
-cannot use `envFrom` because it could override those values.
+`DYN_RELAY_ENDPOINT_PREFIXES`, `POD_NAME`, `POD_NAMESPACE`, and `POD_UID`, plus four registration
+names when `globalDiscovery` is set (see
+[Register the Pool with Global Discovery](#register-the-pool-with-global-discovery)). The main
+container cannot use `envFrom` because it could override those values.
 
 The manual manifest below runs one Relay replica and is not an HA deployment. Use it when the
 operator does not manage your Relay.
+
+### Register the Pool with Global Discovery
+
+To let Global Routers send requests to the pool, set `globalDiscovery` on the `DynamoPoolRelay`.
+The Relay then registers the pool with the Global Discovery Service as
+`<clusterId>/<namespace>/<name>`.
+
+```yaml
+spec:
+  clusterId: example-cluster
+  globalDiscovery:
+    url: http://global-discovery.global-router.svc:8080/
+    region: us-east-1
+    frontends:
+      - http://green.example.com:8000
+```
+
+- `url` is the root of the Global Discovery Service, and is required. The API server accepts only
+  an absolute `http` or `https` URL with a host, of at most 512 characters, made only of the
+  characters that RFC 3986 allows in a URL. It rejects a URL with user information, such as
+  `https://user:password@discovery:8080`, so that no credentials sit in plain text in the
+  `DynamoPoolRelay` or the Relay's Pod. The Relay parses the URL again when it starts, and does not
+  start with one that it cannot parse, such as a URL with a port above 65535.
+- `region` is the region that the pool registers in, and is required. The Global Discovery Service
+  lists the pool in this region in every pool discovery mode. It has the format of a Kubernetes
+  label value, like the `topology.kubernetes.io/region` label: 1 to 63 letters, digits, `-`, `_`
+  and `.`, starting and ending with a letter or digit.
+- `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
+  Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
+  frontends through the imported frontend Services. The API server accepts only absolute `http` and
+  `https` URLs with a host and without user information, and rejects a frontend that is listed
+  twice, contains a comma, or has a character that RFC 3986 does not allow in a URL, such as white
+  space or a non-ASCII letter: the operator joins the frontends with commas, and the Relay splits
+  them there. Like `url`, the Relay parses each frontend again when it starts, and does not start
+  with one that it cannot parse, such as a URL with a port above 65535.
+- `clusterId` becomes the first part of the pool name. A relay that an earlier operator stored with
+  a `clusterId` outside the DNS-1123 format keeps working, but the API server rejects
+  `globalDiscovery` on it until its `clusterId` has the format.
+- With `globalDiscovery` set, `DYN_RELAY_GLOBAL_DISCOVERY_URL`, `DYN_RELAY_ROUTING_POOL`,
+  `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
+  the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
+  move such a relay to `globalDiscovery`, remove those entries from its `podTemplate` in the same
+  change. While one remains, `Ready` is `False` with reason `InvalidConfiguration`, and the operator
+  applies none of the change: the running Relay and its Service stay as they were.
+- Adding, changing, or removing `globalDiscovery` restarts the Relay's Pods.
+- `Ready` reports the Relay's listeners, not its registration. The Relay's health field
+  `routing_pool_unregistered_reason` says why the pool is not registered; see
+  [Pool Relay Configuration](../../reference/components/pool-relay-configuration.md).
 
 ## Discovery Scope
 
@@ -379,8 +446,59 @@ unrestricted LoadBalancer or expose the pod port to another data center directly
 For access across a trust boundary, terminate TLS in an external proxy and route only its
 protected listener through your network ingress. Keep its upstream connection HTTP/2
 and allow long-lived server streams. See the
-[gRPC contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/llm/src/pool_relay/docs/grpc-contract.md)
+[gRPC contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/global/pool-relay/src/docs/grpc-contract.md)
 for message sizes, reconnect behavior, and error reasons.
+
+### Export to Other Clusters with MCS
+
+When the operator is configured with a Multi-Cluster Services implementation
+(`dynamo-operator.dynamo.multiCluster.mcsImplementation`, `mcs` or `karmada`), a `DynamoPoolRelay`
+also makes its DGD a Global Router pool. The operator creates a `multicluster.x-k8s.io/v1alpha1`
+`ServiceExport` in the DGD's namespace for the PoolRelay Service, `<dgd>-pool-relay`, and for the
+Service of each frontend component, `<dgd>-<component name>` in lowercase with dots replaced by
+dashes. The Global Discovery Service reads the imported EndpointSlices of those Services to list the
+pool. It finds the frontends by a Service name suffix, `-frontend` by default, which matches a
+frontend component named `Frontend`. The operator does not know that suffix, so a frontend component
+with another name is exported but not found until the suffix matches it.
+
+The operator exports a Service only while it exists, and a Service that does not exist yet is
+exported once it does. It finds a frontend's Service by its name alone, whichever workload path
+created it, so it also exports a Service of that name that someone else created in the DGD's
+namespace. It exports the PoolRelay Service only while the relay controls it.
+
+The `DynamoPoolRelay` owns these exports, so deleting it deletes them. They follow the relay's own
+Service: the operator withdraws them whenever it withdraws that Service, for example when the DGD is
+deleted or has no workers, as the relay's `Ready` condition reports, and exports a DGD created again
+under the relay's name. Renaming or removing a frontend component withdraws that component's export.
+While the relay is an export's controller, the operator restores the export's DGD label and
+controller reference if someone changes them. The operator leaves alone any `ServiceExport` that the
+relay does not control: one that a user created, or one whose controller reference someone removed
+or replaced. Such an export stays when the pool is withdrawn, and is not deleted with the relay; once
+it is deleted, the operator creates its own. Without a configured implementation, the operator
+creates no exports. Clearing the implementation leaves the exports that it created in place, no longer
+maintained, until their `DynamoPoolRelay`s are deleted.
+
+Set `clusterId` to the name that the MCS implementation gives this cluster, because the Global
+Discovery Service matches the pool's registration to its imports by that name: with standard MCS,
+the cluster's ID in its ClusterSet, which the About API's `ClusterProperty`
+`cluster.clusterset.k8s.io` holds; with Karmada, this cluster's member cluster name.
+
+The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
+`Ready` and `Conflict`; Karmada writes none. The operator reports on the pool's exports in the
+relay's `Exported` condition: `True` once the Services that the pool can export are exported,
+`False` with reason `Withdrawn` while the relay is withdrawn, and otherwise `False` with the reason of
+the pool's first problem below; its message lists every problem. When the condition changes, the
+operator also records a Warning event for each problem. `kubectl describe dynamopoolrelay <name>`
+shows both.
+
+| Reason | Meaning |
+| --- | --- |
+| `ServiceNotOwned` | A Service named `<dgd>-pool-relay` exists, but the relay does not control it, so it is not exported. |
+| `InvalidServiceName` | No Service can have a name that the pool needs, so that Service is not exported. For example, a frontend component's Service name, `<dgd>-<component name>`, is longer than 63 characters. |
+| `ServiceNameTooLong` | With `karmada`, a Service name is longer than 55 characters, which Karmada cannot import, so that Service is not exported. |
+| `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
+| `ClusterIDMismatch` | With `mcs`, the relay's `clusterId` differs from the cluster's ID in its ClusterSet. The Global Discovery Service lists the pool only when they match. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
+| `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
 
 ## Optional mTLS Sidecar
 

@@ -5,16 +5,10 @@ title: Sweeper Traffic
 subtitle: Trace, request-rate, concurrency, and KV-load workload definitions
 ---
 
-> [!WARNING]
-> **Experimental.** Sweeper is intended for evaluation and feedback, not production capacity
-> planning. Its API, configuration schema, search results, and deployment output may change
-> without a standard deprecation period. Sweeper provides no SLA, accuracy, or configuration
-> optimality guarantees.
-
 The `workload:` block of a `SmartSearchConfig` YAML is the traffic **every candidate is
 replayed against**. Most workload fields are pinned. The exception is a ranged
 `kv_load_ratio` under a `pareto` goal: Vizier searches it as a continuous load dimension.
-The block maps to `aisimulate.sweeper.config.Workload`.
+The block maps to `aisim.sweeper.config.Workload`.
 
 A workload is **exactly one of four load shapes**. The shape is inferred from which field
 is set (`Workload._validate_workload`), and each shape is either **open-loop** (requests
