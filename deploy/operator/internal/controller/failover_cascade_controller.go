@@ -244,7 +244,6 @@ func (r *failoverCascadeReconciler) enqueueFailoverPods(ctx context.Context, own
 		return nil
 	}
 
-	// Running members cannot start a cascade.
 	requests := make([]reconcile.Request, 0, len(pods.Items))
 	for i := range pods.Items {
 		if isTerminalPhase(pods.Items[i].Status.Phase) {

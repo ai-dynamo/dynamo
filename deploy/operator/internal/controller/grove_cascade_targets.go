@@ -56,17 +56,6 @@ type pendingCascades struct {
 	pending map[types.NamespacedName]pendingCascade
 }
 
-func (p *pendingCascades) get(key types.NamespacedName, uid types.UID) (pendingCascade, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	cascade, ok := p.pending[key]
-	if !ok || cascade.triggerUID != uid {
-		delete(p.pending, key)
-		return pendingCascade{}, false
-	}
-	return cascade, true
-}
-
 // lookup returns the pending cascade for a trigger Pod name, whatever Pod has that name now.
 func (p *pendingCascades) lookup(key types.NamespacedName) (pendingCascade, bool) {
 	p.mu.Lock()
