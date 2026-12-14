@@ -16,7 +16,7 @@ A plugin crate depends only on `dynamo-kv-router` and imports the module for its
 
 | Module | Contents | Compatibility |
 |---|---|---|
-| `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and the root `plugins` items. | Can change in a minor release, with deprecation notes. |
+| `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `SoftmaxPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and the root `plugins` items. | Can change in a minor release, with deprecation notes. |
 | `plugins::request_classifier` | `RequestClassifier`, `ClassifyRequest`, `ClassifyEvent`, `RequestProgress`, registration types, and the root `plugins` items. | Same. |
 | `plugins` | What both kinds share: `RouterPluginRegistry`, `WorkerInputs`, `WorkerCandidates`, `WorkerCandidate`, `WorkerLoadInput`, `WorkerCacheInput`, `WorkerInfo`, `RequestInfo`, `SessionContext` and the identity types. | Same. |
 | `plugins::experimental` | One submodule per API: `resident_blocks`, `decode_progress` and `dispatch_gate`. Names move into a kind's module when ready. | None: an item can change or go in any release. |
@@ -36,7 +36,7 @@ A plugin crate depends only on `dynamo-kv-router` and imports the module for its
 | `WorkerPicker::pick` | All remaining workers and their total costs | One row index | An out-of-range row is rejected before accounting or reservation. |
 | Policy factory | One `WorkerSelectionPolicyContext` | One `WorkerSelectionPolicy` | Called once per routing partition at router construction, not per request. |
 
-Build a policy with `WorkerSelectionPolicy::new`, or `WorkerSelectionPolicy::new_with_filters` when it has filters. Candidate order is unspecified. An external policy owns its filters, scorers and picker; Dynamo's default scorer and picker are internal and can change.
+Build a policy with `WorkerSelectionPolicy::new`, or `WorkerSelectionPolicy::new_with_filters` when it has filters. Candidate order is unspecified. An external policy owns its filters, scorers and picker; Dynamo's default scorer is internal and can change. The default picker is public as [`SoftmaxPicker`](custom-worker-selection.mdx#pick-a-worker), with a narrower promise than the rest of the plugin API: its type and methods follow the [compatibility rule](#public-plugin-api-and-compatibility), but which row a random draw selects and how many draws a pick takes follow the built-in routing algorithm and can change with it.
 
 | `WorkerSelectionPolicyContext` accessor | Value |
 |---|---|
