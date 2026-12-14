@@ -175,7 +175,6 @@ mod tests {
     fn snap(v: &[f64], taken_at: Instant) -> LoadSnapshot {
         snap_advertised(v, &[], taken_at)
     }
-    /// A snapshot that also carries each worker's advertised capacity.
     fn snap_advertised(v: &[f64], capacities: &[Option<u64>], taken_at: Instant) -> LoadSnapshot {
         LoadSnapshot {
             active_requests: v.to_vec(),
