@@ -536,7 +536,6 @@ mod tests {
             1
         );
 
-        // Invalid temperatures fall back to greedy lowest-cost selection.
         let candidates = [candidate(1, 70.0), candidate(2, 69.0), candidate(3, 124.0)];
         for bad_temp in [f64::NAN, -1.0, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(SoftmaxPicker::pick_index(&candidates, bad_temp), Some(1));
