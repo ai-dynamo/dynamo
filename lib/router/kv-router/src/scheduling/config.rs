@@ -384,7 +384,9 @@ struct KvRouterConfigSerde {
     #[serde(rename = "durable_kv_events")]
     legacy_durable_kv_events: bool,
     router_replica_sync: bool,
-    wait_for_recovery: bool,
+    // Accept cards from early versions of this flag without importing their startup policy.
+    #[serde(rename = "wait_for_recovery")]
+    _wait_for_recovery: bool,
     router_track_active_blocks: bool,
     router_track_output_blocks: bool,
     router_assume_kv_reuse: bool,
@@ -433,7 +435,7 @@ impl Default for KvRouterConfigSerde {
             use_kv_events: config.use_kv_events,
             legacy_durable_kv_events: false,
             router_replica_sync: config.router_replica_sync,
-            wait_for_recovery: config.wait_for_recovery,
+            _wait_for_recovery: false,
             router_track_active_blocks: config.router_track_active_blocks,
             router_track_output_blocks: config.router_track_output_blocks,
             router_assume_kv_reuse: config.router_assume_kv_reuse,
@@ -507,8 +509,8 @@ pub struct KvRouterConfig {
 
     /// Wait for recovery attempts from all recoverable worker ranks, up to 600 seconds.
     /// Includes arriving workers and excludes departed workers during startup.
-    /// This is independent of the initial worker-discovery gate.
-    #[serde(default, skip_serializing_if = "is_default")]
+    /// Frontend startup policy stays local to the process that owns the index.
+    #[serde(skip)]
     pub wait_for_recovery: bool,
 
     /// Whether to track active blocks in the router (default: true)
@@ -747,7 +749,7 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             router_temperature: compat.router_temperature,
             use_kv_events: compat.use_kv_events,
             router_replica_sync: compat.router_replica_sync,
-            wait_for_recovery: compat.wait_for_recovery,
+            wait_for_recovery: false,
             router_track_active_blocks: compat.router_track_active_blocks,
             router_track_output_blocks: compat.router_track_output_blocks,
             router_assume_kv_reuse: compat.router_assume_kv_reuse,
@@ -1971,21 +1973,17 @@ mod tests {
     }
 
     #[test]
-    fn test_kv_router_config_deserializes_wait_for_recovery() {
-        let default: KvRouterConfig = serde_json::from_str(r#"{}"#).unwrap();
-        assert!(!default.wait_for_recovery);
+    fn recovery_wait_does_not_change_the_worker_card() {
+        let mut config = KvRouterConfig::default();
+        let default = serde_json::to_value(&config).unwrap();
+        config.wait_for_recovery = true;
+        assert_eq!(serde_json::to_value(config).unwrap(), default);
+        let legacy: KvRouterConfig = serde_json::from_str(r#"{"wait_for_recovery":true}"#).unwrap();
+        assert!(!legacy.wait_for_recovery);
         assert!(
-            serde_json::to_value(default)
+            !serde_json::from_value::<KvRouterConfig>(default)
                 .unwrap()
-                .get("wait_for_recovery")
-                .is_none()
-        );
-
-        let config: KvRouterConfig = serde_json::from_str(r#"{"wait_for_recovery":true}"#).unwrap();
-        assert!(config.wait_for_recovery);
-        assert_eq!(
-            serde_json::to_value(config).unwrap()["wait_for_recovery"],
-            true
+                .wait_for_recovery
         );
     }
 

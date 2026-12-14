@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -264,7 +264,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         let _sync = self.membership_sync.lock().await;
         let mut cursor = self.membership_rx.clone();
         let view = cursor.borrow_and_update().clone();
-        self.reconcile_sources(view.clone(), ready).await;
+        self.reconcile_sources(&view, ready).await;
         if let Some(gate) = &self.startup_recovery {
             gate.reconciled(cursor);
         }
@@ -273,28 +273,36 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
 
     #[cfg(test)]
     async fn reconcile_view(self: &Arc<Self>, view: KvSourceMembershipView) {
-        self.reconcile_sources(view, None).await;
+        self.reconcile_sources(&view, None).await;
     }
 
     async fn reconcile_sources(
         self: &Arc<Self>,
-        view: KvSourceMembershipView,
+        view: &KvSourceMembershipView,
         ready: Option<&HashSet<KvSourceId>>,
     ) {
-        let mut expected: HashMap<RecoveryKey, KvSourceStatus> = view
-            .sources
-            .into_iter()
-            .map(|(worker, status)| ((worker.worker_id, worker.dp_rank), status))
-            .collect();
         let existing: Vec<_> = self.slots.iter().map(|entry| *entry.key()).collect();
         for key in existing {
-            if !expected.contains_key(&key) {
+            if !view
+                .sources
+                .contains_key(&WorkerWithDpRank::new(key.0, key.1))
+            {
                 self.remove_unexpected_key(key).await;
             }
         }
 
-        for (key, status) in expected.drain() {
-            self.reconcile_key(key, status, ready).await;
+        for (&worker, status) in &view.sources {
+            let expected = self
+                .startup_recovery
+                .as_ref()
+                .and_then(|_| Expected::from_status(status, worker, view));
+            self.reconcile_key(
+                (worker.worker_id, worker.dp_rank),
+                status.clone(),
+                ready,
+                expected,
+            )
+            .await;
         }
     }
 
@@ -303,6 +311,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         key: RecoveryKey,
         mut status: KvSourceStatus,
         ready: Option<&HashSet<KvSourceId>>,
+        expected: Option<Expected>,
     ) {
         let slot_handle = self
             .slots
@@ -311,12 +320,11 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             .clone();
         let mut slot = slot_handle.lock().await;
 
-        if let Some(gate) = &self.startup_recovery {
-            let expected = Expected::from_status(&status);
-            if slot.startup_expected != expected {
-                gate.expect(WorkerWithDpRank::new(key.0, key.1), expected);
-                slot.startup_expected = expected;
-            }
+        if let Some(gate) = &self.startup_recovery
+            && slot.startup_expected != expected
+        {
+            gate.expect(WorkerWithDpRank::new(key.0, key.1), expected);
+            slot.startup_expected = expected;
         }
         if let Some(ready) = ready
             && status
@@ -620,6 +628,9 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         }
         slot.rank = RankState::default();
         slot.rejected_source = Some(source_id);
+        if let Some(attempt) = &binding.startup_attempt {
+            attempt.finish();
+        }
         TargetFaultDisposition::Fenced
     }
 
@@ -1374,7 +1385,7 @@ mod tests {
         transports::event_plane::{EventPublisher, EventScope},
     };
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         path::Path,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
@@ -1861,6 +1872,53 @@ mod tests {
             WorkerWithDpRank::new(42, 4),
             90
         ));
+        client.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_waits_for_delayed_discovery_then_settles_on_rejection() {
+        let endpoint = EndpointId::from("test.router.kv");
+        let source = source(&endpoint, 100);
+        let worker = source.worker;
+        let mut view = membership_view(&endpoint, &endpoint, [(worker, KvSourceStatus::Missing)]);
+        view.recovery_expected.insert(worker, true);
+        let (tx, rx) = watch::channel(view);
+        let gate = StartupRecovery::default();
+        let transport = Arc::new(OrderedCancellationTransport::default());
+        let mut client = WorkerQueryClient::new_target_for_test(
+            RecordingTarget::default(),
+            rx.clone(),
+            transport.clone(),
+        );
+        Arc::get_mut(&mut client).unwrap().startup_recovery = Some(gate.clone());
+        client.sync_membership().await;
+        let cancel = CancellationToken::new();
+        let wait = gate.wait(rx, &cancel);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err()
+        );
+        tx.send_modify(|view| {
+            view.sources
+                .insert(worker, KvSourceStatus::ActiveRecoverable(source));
+        });
+        client.sync_membership().await;
+        transport.query_started.notified().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err()
+        );
+        client
+            .reject_source(worker.worker_id, worker.dp_rank, 100)
+            .await;
+        client.sync_membership().await;
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
         client.shutdown().await;
     }
 
