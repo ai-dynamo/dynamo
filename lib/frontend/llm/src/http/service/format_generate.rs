@@ -358,7 +358,7 @@ async fn handler(
         (inflight, collector)
     });
     let mut reject = |response: Response| {
-        inflight_guard.mark_error(match response.status() {
+        let error_type = match response.status() {
             StatusCode::NOT_FOUND => ErrorType::NotFound,
             StatusCode::NOT_IMPLEMENTED => ErrorType::NotImplemented,
             StatusCode::TOO_MANY_REQUESTS => ErrorType::Overload,
@@ -367,7 +367,8 @@ async fn handler(
             status if status.as_u16() == 529 => ErrorType::Overload,
             status if status.is_client_error() => ErrorType::Validation,
             _ => ErrorType::Internal,
-        });
+        };
+        inflight_guard.mark_error_with_status(error_type, response.status().as_u16());
         response
     };
     if let Err(response) = check_ready(state) {
@@ -548,7 +549,7 @@ impl Dispatch {
             format,
         } = self;
         let cancelled = |inflight_guard: &mut dynamo_metrics::request::InflightGuard| {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+            inflight_guard.mark_error_with_status(ErrorType::Cancelled, CANCELLED.as_u16());
             error_response(&format, CANCELLED, "request was cancelled")
         };
         let request_context = context.context();
@@ -583,7 +584,7 @@ impl Dispatch {
                 } else {
                     tracing::warn!(%request_id, error = %format!("{error:#}"), "generate request failed before streaming");
                 }
-                inflight_guard.mark_error(error_type);
+                inflight_guard.mark_error_with_status(error_type, status.as_u16());
                 return error_response(&format, status, &message);
             }
         };
@@ -624,7 +625,7 @@ impl Dispatch {
                     if error_type == ErrorType::Internal {
                         tracing::error!(%request_id, %error, "generate stream failed");
                     }
-                    inflight_guard.mark_error(error_type);
+                    inflight_guard.mark_error_with_status(error_type, status.as_u16());
                     error_response(&format, status, &message)
                 }
                 _ => cancelled(&mut inflight_guard),
