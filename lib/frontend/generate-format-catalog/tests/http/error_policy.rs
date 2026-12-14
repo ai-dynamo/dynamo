@@ -41,6 +41,13 @@ impl AsyncEngine<Input, Output, Error> for ErrorEngine {
 
 #[tokio::test]
 async fn unary_stream_503_logs_numeric_status() {
+    if crate::test_utils::run_isolated(
+        concat!(module_path!(), "::unary_stream_503_logs_numeric_status"),
+        &[],
+    ) {
+        return;
+    }
+
     use std::io::{Read, Seek, SeekFrom};
     use std::time::Duration;
 
