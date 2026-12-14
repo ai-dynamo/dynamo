@@ -145,7 +145,7 @@ thread_local! {
 /// By default, `pick` uses the configured temperature and ignores per-request overrides, matching
 /// Dynamo's built-in `default` policy. Call [`Self::with_request_temperature_override`] to honor
 /// [`WorkerSelectionRequest::router_temperature_override`] instead.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SoftmaxPicker {
     temperature: f64,
     use_request_temperature_override: bool,
