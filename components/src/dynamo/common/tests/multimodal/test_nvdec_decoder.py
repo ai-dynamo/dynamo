@@ -371,6 +371,14 @@ _FRAGMENTED_MOOV_WITH_SAMPLES = _box(
         (_box(b"moov", _box(b"mvhd")) + _box(b"mdat", b"x"), False),
         (_box(b"ftyp", b"avif" + bytes(4) + b"mif1") + _box(b"meta"), False),
         (_box(b"ftyp", b"mif1" + bytes(4) + b"avif") + _box(b"meta"), False),
+        # JPEG 2000: signature box, then ftyp "jp2 ", and no moov.
+        (
+            _box(b"jP  ", b"\r\n\x87\n")
+            + _box(b"ftyp", b"jp2 " + bytes(4) + b"jp2 ")
+            + _box(b"jp2h", _box(b"ihdr", bytes(14)))
+            + _box(b"jp2c", b"\xff\x4f\xff\x51"),
+            False,
+        ),
         (b"\x1aE\xdf\xa3....V_MPEG4/ISO/AVC....", False),  # not ISO-BMFF
         (b"", False),
     ],
@@ -459,7 +467,8 @@ def test_mp4_index_incomplete_with_leading_boxes(prefix, ftyp):
 
 
 @pytest.mark.parametrize(
-    "brand", [b"avif", b"avis", b"mif1", b"msf1", b"heic", b"heix", b"hevc", b"hevx"]
+    "brand",
+    [b"avif", b"avis", b"mif1", b"msf1", b"heic", b"heix", b"hevc", b"hevx", b"jp2 "],
 )
 def test_mp4_index_incomplete_with_image_brand(brand):
     ftyp = _box(b"ftyp", brand + bytes(4))

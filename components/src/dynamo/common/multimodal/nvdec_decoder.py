@@ -165,6 +165,7 @@ def _is_mp4_video(data: bytes) -> bool:
                 b"heix",
                 b"hevc",
                 b"hevx",
+                b"jp2 ",
             )
         if size < header or offset + size > len(data):
             break
@@ -184,7 +185,8 @@ def _mp4_index_incomplete(data: bytes) -> bool:
     A cut trailing ``udta`` or ``free`` box is allowed after a complete track
     that indexes samples. Cuts inside the track are still refused.
     Leading padding/media boxes and MP4s without ``ftyp`` are recognized.
-    AVIF and bytes without a recognizable MP4 header return False.
+    AVIF, HEIF, JPEG 2000 and bytes without a recognizable MP4 header return
+    False.
     """
     if not _is_mp4_video(data):
         return False

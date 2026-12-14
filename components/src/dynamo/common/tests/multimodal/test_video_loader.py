@@ -406,8 +406,17 @@ async def test_decode_video_bytes_accepts_cut_optional_metadata(
 
 
 @pytest.mark.asyncio
-async def test_decode_video_bytes_keeps_avif_on_the_fallback_path(monkeypatch):
-    data = b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1"
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1",
+        b"\x00\x00\x00\x0cjP  \r\n\x87\n\x00\x00\x00\x14ftypjp2 \x00\x00\x00\x00jp2 ",
+    ],
+    ids=["avif", "jp2"],
+)
+async def test_decode_video_bytes_keeps_still_images_on_the_fallback_path(
+    data, monkeypatch
+):
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
     media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
 
