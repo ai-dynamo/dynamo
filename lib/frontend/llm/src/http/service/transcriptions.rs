@@ -302,13 +302,14 @@ async fn dispatch_audio_transcription(
                 .inc_rejection(&metric_model, Endpoint::Transcriptions);
         }
         let response = ErrorMessage::from_anyhow(error, "Failed to transcribe audio");
-        inflight.mark_error(if request_context.is_stopped() {
+        let error_type = if request_context.is_stopped() {
             ErrorType::Cancelled
         } else if is_validation {
             ErrorType::Validation
         } else {
             extract_error_type_from_response(&response)
-        });
+        };
+        inflight.mark_error_with_status(error_type, response.0.as_u16());
         response
     })?;
     let mut http_queue_guard = Some(http_queue_guard);
@@ -328,13 +329,14 @@ async fn dispatch_audio_transcription(
                 anyhow::Error::new(error),
                 "Failed to fold transcription response",
             );
-            inflight.mark_error(if request_context.is_stopped() {
+            let error_type = if request_context.is_stopped() {
                 ErrorType::Cancelled
             } else if is_validation {
                 ErrorType::Validation
             } else {
                 extract_error_type_from_response(&response)
-            });
+            };
+            inflight.mark_error_with_status(error_type, response.0.as_u16());
             response
         })?;
 

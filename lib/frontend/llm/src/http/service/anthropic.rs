@@ -465,8 +465,10 @@ async fn handler_anthropic_messages(
         &request_id,
     );
     if request.has_thread() {
-        inflight_guard.mark_error(ErrorType::NotImplemented);
-        return Err(thread_unsupported_response());
+        let response = thread_unsupported_response();
+        inflight_guard
+            .mark_error_with_status(ErrorType::NotImplemented, response.status().as_u16());
+        return Err(response);
     }
     if state.media_rejection().enabled() {
         let content_type = request.media_content_type(&headers).map_err(|error| {
@@ -796,7 +798,10 @@ async fn anthropic_messages(
         // rejection accounting.
         if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
             dynamo_metrics::request::record_failure(error);
-            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
+            inflight_guard.mark_error_with_status(
+                dynamo_metrics::request::ErrorType::Cancelled,
+                StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            );
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -825,7 +830,10 @@ async fn anthropic_messages(
         if let Some(error) = find_canonical_error_in_chain(e.as_ref())
             && let Some(response) = anthropic_semantic_error(error)
         {
-            inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
+            inflight_guard.mark_error_with_status(
+                super::openai::metric_error_type_for_class(error.class()),
+                response.status().as_u16(),
+            );
             return response;
         }
         if dynamo_error::request_was_unavailable(e.as_ref()) {

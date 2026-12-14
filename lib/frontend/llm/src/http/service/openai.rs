@@ -2528,7 +2528,7 @@ async fn classify(
     // `Validation` (anything else falls back to `Internal`). These messages
     // stay verbatim vLLM-compatible, so the prefix is not an option here.
     if let Err(err_response) = validate_pooling_cache_salt(request.cache_salt.as_deref()) {
-        inflight.mark_error(ErrorType::Validation);
+        inflight.mark_error_with_status(ErrorType::Validation, err_response.0.as_u16());
         return Err(err_response);
     }
 
@@ -2619,8 +2619,9 @@ async fn rerank(
     );
 
     if let Err(message) = request.validate_semantics() {
-        inflight.mark_error(ErrorType::Validation);
-        return Err(pooling_family_bad_request(message.to_string()));
+        let response = pooling_family_bad_request(message.to_string());
+        inflight.mark_error_with_status(ErrorType::Validation, response.0.as_u16());
+        return Err(response);
     }
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
@@ -2886,16 +2887,16 @@ async fn pooling(
     // `Validation` (anything else falls back to `Internal`). These messages
     // stay verbatim vLLM-compatible, so the prefix is not an option here.
     if let Err(err_response) = validate_pooling_cache_salt(request.cache_salt.as_deref()) {
-        inflight.mark_error(ErrorType::Validation);
+        inflight.mark_error_with_status(ErrorType::Validation, err_response.0.as_u16());
         return Err(err_response);
     }
 
     // vLLM currently rejects dimensionality reduction on `/pooling`.
     if request.dimensions.is_some() {
-        inflight.mark_error(ErrorType::Validation);
-        return Err(pooling_family_bad_request(
-            "dimensions is currently not supported".to_string(),
-        ));
+        let response =
+            pooling_family_bad_request("dimensions is currently not supported".to_string());
+        inflight.mark_error_with_status(ErrorType::Validation, response.0.as_u16());
+        return Err(response);
     }
 
     // Create http_queue_guard early - tracks time waiting to be processed
@@ -5612,8 +5613,9 @@ async fn responses(
     // then a field was used that is unsupported. We will log an error message
     // and early return a 501 NOT_IMPLEMENTED status code.
     if let Some(resp) = validate_response_unsupported_fields(&request) {
-        inflight_guard.mark_error(ErrorType::NotImplemented);
-        return Ok(resp.into_response());
+        let resp = resp.into_response();
+        inflight_guard.mark_error_with_status(ErrorType::NotImplemented, resp.status().as_u16());
+        return Ok(resp);
     }
 
     // Validate sampling and output parameters
@@ -5747,7 +5749,7 @@ async fn responses(
             invalid_argument(error.to_string()).into(),
             "Invalid responses request",
         );
-        inflight_guard.mark_error(ErrorType::Validation);
+        inflight_guard.mark_error_with_status(ErrorType::Validation, err_response.0.as_u16());
         return Err(err_response);
     }
 
@@ -7367,7 +7369,10 @@ async fn audio_speech(
                 continue;
             };
             if response.status == "failed" {
-                inflight.mark_error(ErrorType::Validation);
+                inflight.mark_error_with_status(
+                    ErrorType::Validation,
+                    StatusCode::BAD_REQUEST.as_u16(),
+                );
                 return Ok((StatusCode::BAD_REQUEST, Json(response)).into_response());
             }
             if !response.data.is_empty() {
@@ -7480,7 +7485,7 @@ async fn audio_speech(
     if response.status == "failed" {
         // Without this the guard drops on its default and books this 400 as an
         // internal error.
-        inflight.mark_error(ErrorType::Validation);
+        inflight.mark_error_with_status(ErrorType::Validation, StatusCode::BAD_REQUEST.as_u16());
         return Ok((axum::http::StatusCode::BAD_REQUEST, Json(response)).into_response());
     }
 
