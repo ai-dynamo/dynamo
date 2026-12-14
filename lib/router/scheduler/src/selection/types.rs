@@ -49,7 +49,7 @@ pub struct SelectionWorkerConfig {
     pub data_parallel_size: u32,
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_num_seqs: Option<u64>,
     /// Host-pinned capacity, in KV blocks, of each rank's attached cache owner (KVCR instance).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -367,7 +367,6 @@ pub struct WorkerRequest {
     pub data_parallel_size: Option<u32>,
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
-    #[serde(default)]
     pub max_num_seqs: Option<u64>,
     /// Host-pinned capacity, in KV blocks, of each rank's attached cache owner (KVCR instance).
     pub cache_owner_capacity_blocks: Option<u64>,
