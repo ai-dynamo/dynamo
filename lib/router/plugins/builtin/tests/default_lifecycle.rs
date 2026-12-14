@@ -322,7 +322,7 @@ worker_selection:
         .await
         .unwrap();
     assert_eq!(response.worker_id, 2);
-    let hint = response.kv_hint.expect("the committed copy");
+    let hint = response.kv_hint.expect("the copy its cost counted");
     let actions: Vec<_> = hint
         .actions
         .iter()

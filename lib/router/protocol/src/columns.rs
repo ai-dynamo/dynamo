@@ -41,11 +41,11 @@ impl WorkerInputs {
     ///
     /// Which plugin kinds receive each group:
     ///
-    /// | Group | Filters | Scorers | Pickers | Hint policies |
-    /// | --- | --- | --- | --- | --- |
-    /// | `CACHE`, `LOAD`, `PREFERRED_TAINT` | Yes | Yes | Yes | Rejected |
-    /// | `ACTIVE_REQUESTS` | No | No | Yes | Rejected |
-    /// | `KV_COPY` | No | Yes | No | The booked worker's copy source |
+    /// | Group | Filters | Scorers | Pickers |
+    /// | --- | --- | --- | --- |
+    /// | `CACHE`, `LOAD`, `PREFERRED_TAINT` | Yes | Yes | Yes |
+    /// | `ACTIVE_REQUESTS` | No | No | Yes |
+    /// | `KV_COPY` | No | Yes | No |
     ///
     /// A hint attached to the picker receives the booked worker's copy after booking, whether or
     /// not a scorer read it.

@@ -25,8 +25,8 @@ struct ReservationBooking {
     /// Public block hashes to record into an approximate indexer once booked.
     routing_hashes: Option<Vec<LocalBlockHash>>,
     session_id: Option<String>,
-    /// The replayed selection, whose booking runs the partition's hint policies; `None` for an
-    /// explicit reservation, which skips selection and runs no hint policy.
+    /// The replayed selection, whose booking builds the hints the selection decided; `None` for
+    /// an explicit reservation, which skips selection and builds no hints.
     replay: Option<Arc<PendingSelection>>,
 }
 

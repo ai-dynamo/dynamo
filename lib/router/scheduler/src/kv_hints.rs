@@ -4,7 +4,7 @@
 //! Typed KV-cache hints attached to selected backend requests: the kernel's view of
 //! `dynamo-kv-hints` (re-exported by name), the [`WorkerConfigLike`] adapter that derives a
 //! worker's transfer keys, [`resolve_transfer_sources`], which joins the indexer's
-//! candidates with worker keys under a selection scope, and the KV copies hint policies send.
+//! candidates with worker keys under a selection scope, and the KV copies that attached hints send.
 
 pub use dynamo_kv_hints::{
     KvHint, KvTransferScope, KvTransferSourceChoice, KvTransferSourceSummary,
