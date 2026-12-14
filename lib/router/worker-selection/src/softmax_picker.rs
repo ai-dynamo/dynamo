@@ -42,8 +42,14 @@ fn argmin_index<T>(entries: &[T], cost: impl Fn(&T) -> f64) -> usize {
 /// Costs are normalized by `(max - min)` before dividing by `temperature`, so probabilities depend
 /// only on relative gaps between candidates rather than absolute cost scale. A cost span that
 /// overflows `f64`, or is too small for its reciprocal to be finite, is rescaled by the largest
-/// magnitude first. Non-finite costs or degenerate softmax weights fall back to deterministic
-/// argmin.
+/// magnitude first.
+///
+/// Two inputs fall back to the first lowest-cost row, with no random tie-break:
+/// - A non-finite cost. The host rejects one before a policy's picker runs, so only a direct
+///   caller such as the reference picker can pass it.
+/// - Weights that do not sum to a finite positive number. With finite costs that takes a
+///   temperature small enough to overflow the scale, which no validated configuration sets on
+///   purpose.
 pub(crate) fn softmax_sample_index<T>(
     entries: &[T],
     cost: impl Fn(&T) -> f64,
