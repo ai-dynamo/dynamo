@@ -4151,6 +4151,7 @@ fn is_empty_completion_stream_response(resp: &NvCreateCompletionResponse) -> boo
                 index: _,
                 logprobs,
                 finish_reason,
+                ..
             } = c;
             text.is_empty() && finish_reason.is_none() && logprobs.is_none()
         })
@@ -13328,6 +13329,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13381,6 +13383,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13504,6 +13507,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13577,6 +13581,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13614,6 +13619,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -14405,6 +14411,7 @@ mod tests {
         use dynamo_protocols::types::ChatCompletionMessageContent;
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: content.map(|s| ChatCompletionMessageContent::Text(s.to_string())),
@@ -14862,6 +14869,8 @@ mod tests {
         usage: Option<dynamo_protocols::types::CompletionUsage>,
     ) -> NvCreateCompletionResponse {
         let choice = Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text: text.to_string(),
             index: 0,
             logprobs: None,
