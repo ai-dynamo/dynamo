@@ -133,6 +133,18 @@ impl Controller {
         })
     }
 
+    /// Observed workers in `snapshot` with no known sequence slots: the YAML sets no
+    /// `slot_capacity` and the worker advertises no `max_num_seqs`. Such a worker never counts
+    /// as full, so it neither engages nor holds the loop.
+    pub fn workers_without_capacity(&self, snapshot: &LoadSnapshot) -> usize {
+        (0..snapshot.active_requests.len())
+            .filter(|&idx| {
+                let advertised = snapshot.slot_capacities.get(idx).copied().flatten();
+                self.params.saturation_requests(advertised).is_none()
+            })
+            .count()
+    }
+
     #[cfg(test)]
     pub fn engaged(&self) -> bool {
         self.engaged
@@ -597,6 +609,44 @@ mod tests {
                 "active={active:?} capacities={capacities:?}"
             );
         }
+    }
+
+    #[test]
+    fn workers_without_capacity_counts_those_with_neither_source() {
+        let now = Instant::now();
+        let snapshot = |capacities: &[Option<u64>]| LoadSnapshot {
+            active_requests: vec![1.0, 2.0, 3.0],
+            slot_capacities: capacities.to_vec(),
+            taken_at: Some(now),
+        };
+        let advertised = Controller::new(&params(), baseline());
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[Some(32), None, Some(64)])),
+            1
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[Some(32); 3])),
+            0
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[None; 3])),
+            3,
+            "the standalone EPP registers workers without max_num_seqs"
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[Some(32)])),
+            2,
+            "a worker past the end of the capacities reads as unreported"
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&LoadSnapshot::default()),
+            0,
+            "no sample yet"
+        );
+
+        // With a YAML slot_capacity the scorer publishes no capacities and none is needed.
+        let configured = Controller::new(&slot_params(), baseline());
+        assert_eq!(configured.workers_without_capacity(&snapshot(&[])), 0);
     }
 
     #[test]

@@ -58,9 +58,10 @@ pub(crate) struct Parameters {
     /// Smoothed imbalance below which the loop disengages, in `0..=1` and below `enter_threshold`.
     #[serde(default = "default_exit_threshold")]
     pub(crate) exit_threshold: f64,
-    /// Sequence slots per worker (the engine's `max_num_seqs`). Absent uses each worker's
-    /// advertised `WorkerInfo::max_num_seqs()`, disabling the saturation rule only for workers
-    /// that do not report it.
+    /// Sequence slots per worker (the engine's `max_num_seqs`); when set, it overrides the
+    /// advertised value for every worker. Absent uses each worker's advertised
+    /// `WorkerInfo::max_num_seqs()`, disabling the saturation rule only for workers that do not
+    /// report it. The standalone EPP registers workers without one, so it needs this set.
     #[serde(default)]
     pub(crate) slot_capacity: Option<u32>,
     /// Fraction of `slot_capacity` at which the busiest worker counts as full, in `0..=1` and above 0.

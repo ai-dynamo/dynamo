@@ -43,14 +43,14 @@ Requests placed at random give each worker a count whose variance is about its m
 | `stale_after_ms` | 5000 | >= `interval_ms` | Age after which the loop stops reading the last load sample and holds its state; the scorer refreshes the sample only when it scores a request, and a gap between requests says nothing about the pool's load, so the weights drain only when a new sample shows an even or idle pool |
 | `enter_threshold` | 0.6 | 0..1 | Smoothed imbalance that engages the loop |
 | `exit_threshold` | 0.4 | 0..1, below `enter_threshold` | Smoothed imbalance that disengages the loop |
-| `slot_capacity` | worker's `max_num_seqs` (hold off if unreported) | integer > 0 | Optional override for sequence slots per worker; when absent, uses each worker's advertised `WorkerInfo::max_num_seqs()` |
+| `slot_capacity` | worker's `max_num_seqs` (hold off if unreported) | integer > 0 | Override for the sequence slots per worker; when absent, each worker's advertised `WorkerInfo::max_num_seqs()` is used. Required on the standalone EPP, which supplies no advertised value |
 | `saturation_hold` | 0.85 | above 0, up to 1 | Fraction of `slot_capacity` at which the busiest worker counts as full |
 
 With the defaults, the weights stay at baseline while the pool is even, so picks match the default policy's whenever the omitted terms are inactive; the loop only changes weights after the smoothed imbalance passes `enter_threshold`.
 
 The imbalance measures how even the load is, not whether workers have free slots. When the loop spreads a burst evenly over workers that are all full, the imbalance falls below `exit_threshold`, and returning to the affinity weights sends the next wave to a worker without a free slot. A wave that lands while the loop is off goes with the affinity weights to the cached workers, which fill up before the imbalance reaches `enter_threshold`. With `slot_capacity` set, a worker with at least `saturation_hold × slot_capacity` requests in flight engages the loop, an engaged loop does not disengage while any worker is that full, and the split stays at or above the split at `enter_threshold` meanwhile. Engaging on a full worker still waits for `dwell_cycles`. The engaged and disengaged log lines carry `saturated`, which says whether a worker was full in that tick's sample.
 
-When `slot_capacity` is omitted, each worker uses the `max_num_seqs` advertised in its runtime config (`WorkerInfo::max_num_seqs()`). Set `slot_capacity` explicitly if workers do not advertise `max_num_seqs` or when you want to override it; without either value, the loop engages only on imbalance above `enter_threshold`. The example `worker-selection.yaml` sets 32 as an explicit fallback matching workers started with `--max-num-seqs 32`.
+`slot_capacity` is an override: when set, it replaces the advertised value for every worker. When it is omitted, each worker's slots are the `max_num_seqs` in its runtime config (`WorkerInfo::max_num_seqs()`), which the Dynamo frontend reads from worker discovery. The standalone EPP that this README runs registers workers without `max_num_seqs`, so `slot_capacity` is the only source there. A worker with neither value never counts as full: the loop then engages only on imbalance above `enter_threshold`, and it logs one warning the first time a load sample holds such a worker. The example `worker-selection.yaml` therefore sets 32, which matches workers started with `--max-num-seqs 32`; change it to the limit your workers run with.
 
 ## Known gaps
 
@@ -82,7 +82,7 @@ This policy is an exception to the rule of keeping shared state out of `score` a
 
 ## Observability
 
-Engaging and disengaging each log one line at info level (`adaptive-imbalance: engaged` / `adaptive-imbalance: disengaged`); every other weight change logs one `adaptive-imbalance: weights updated` line at debug level. All three carry the same fields: the imbalance, split, the three weights and the age of the load sample. If no tokio runtime is present when the policy is created, a warning is logged and the weights stay at baseline.
+Engaging and disengaging each log one line at info level (`adaptive-imbalance: engaged` / `adaptive-imbalance: disengaged`); every other weight change logs one `adaptive-imbalance: weights updated` line at debug level. All three carry the same fields: the imbalance, split, the three weights and the age of the load sample. If no tokio runtime is present when the policy is created, a warning is logged and the weights stay at baseline. The loop also logs one warning (`slot_capacity is not set and some workers advertise no max_num_seqs`) the first time a load sample holds a worker whose sequence slots are unknown.
 
 ## Tests
 

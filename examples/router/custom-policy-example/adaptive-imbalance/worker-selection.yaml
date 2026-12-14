@@ -20,6 +20,9 @@ worker_selection:
       stale_after_ms: 5000
       enter_threshold: 0.6
       exit_threshold: 0.4
-      # Optional override for sequence slots per worker (vLLM `--max-num-seqs`).
-      # Omit to use each worker's advertised `WorkerInfo::max_num_seqs()`.
+      # Sequence slots per worker (vLLM `--max-num-seqs`). When set, it overrides the value each
+      # worker advertises (`WorkerInfo::max_num_seqs()`). The standalone EPP registers workers
+      # without an advertised value, so keep it there: without it the loop does not engage on a
+      # full worker, only on imbalance above enter_threshold. Omit it under the Dynamo frontend
+      # to use what each worker advertises.
       slot_capacity: 32
