@@ -815,15 +815,20 @@ def test_python_landing_owns_the_python_section_slug() -> None:
     generated module page sits underneath as a visible sibling — the earlier
     hidden-children pattern hid the whole surface from the sidebar.
 
-    The slug is nested even though the section is not: Python API sits at the
-    top level of the tab as a peer of Rust and Kubernetes, and pinning the slug
-    is what keeps every published ``/reference/api/python/...`` URL from moving
-    with it. See ``test_api_slugs_stay_nested_under_api``.
+    Python API sits inside the API Reference section as a peer of Rust and
+    Kubernetes; the section's ``api`` slug plus ``python`` keeps every
+    published ``/reference/api/python/...`` URL in place.
     """
     doc = yaml.safe_load((FERN_ROOT / "index.yml").read_text(encoding="utf-8"))
     landing = _find_node_by_path(doc, "pages/reference/api/python/README.mdx")
     assert landing.get("section") == "Python API"
-    assert landing.get("slug") == "api/python"
+    api = _find_node_by_path(doc, "pages/reference/api/README.mdx")
+    route = (
+        f"{api.get('slug')}/{landing.get('slug')}"
+        if landing in api.get("contents", [])
+        else landing.get("slug")
+    )
+    assert route == "api/python"
     module_pages = landing.get("contents")
     assert isinstance(module_pages, list)
     assert not any(

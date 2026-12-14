@@ -13,6 +13,8 @@ set, and resolved paths must stay inside it.
 from __future__ import annotations
 
 import base64
+import random
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,8 +23,10 @@ from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPo
 from dynamo.common.multimodal import media_source as media_source_module
 from dynamo.common.multimodal.media_source import (
     decode_data_uri,
+    decode_data_uri_head,
     describe_media_source,
     is_local_media_url,
+    off_loop_if_large,
     read_local_media_bytes,
 )
 
@@ -123,9 +127,19 @@ def test_decode_data_uri_size_bound_is_exact(size, escaped):
         decode_data_uri(url, max_bytes=size - 1)
 
 
+@pytest.mark.parametrize("size", [1, 3, 4, 377, 1000])
+def test_decode_data_uri_head(size):
+    data = bytes(range(256)) * 4
+    url = "data:audio/wav;base64," + base64.b64encode(data[:size]).decode()
+    head = decode_data_uri_head(url, 377)
+    assert data[:size].startswith(head) and len(head) >= min(size, 377)
+    # Base64 rounding adds at most two bytes; a full decode would add more.
+    assert len(head) <= 377 + 2
+
+
 def test_extra_padding_does_not_lower_decoded_size():
-    # Extra padding is accepted only on some Python versions; the size
-    # guard must reject this payload before strict decoding either way.
+    # Padding after a complete quartet is accepted. It must not lower the
+    # size the guard sees.
     url = "data:image/png;base64," + base64.b64encode(b"abc").decode() + "=="
     with pytest.raises(UrlValidationError, match="maximum allowed size"):
         decode_data_uri(url, max_bytes=2)
@@ -181,3 +195,70 @@ def test_describe_media_source_survives_a_non_string() -> None:
     """The video loop labels whatever it was handed, including malformed
     items, before it has established the input is a string."""
     assert describe_media_source(None) == "<non-string media source>"  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("extra_bytes", [0, 1, 2], ids=["no-pad", "two-pad", "one-pad"])
+def test_decode_data_uri_round_trips_a_large_payload(extra_bytes: int) -> None:
+    raw = random.Random(extra_bytes).randbytes(3 * 1024 * 1024 + extra_bytes)
+    url = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+
+    assert decode_data_uri(url) == raw
+    assert decode_data_uri(url, max_bytes=len(raw)) == raw
+    with pytest.raises(UrlValidationError, match="maximum allowed size"):
+        decode_data_uri(url, max_bytes=len(raw) - 1)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["AA==AAAA", "!!!!", "éAA", "A", "\nAAA"],
+    ids=["embedded-padding", "symbol", "non-ascii", "length", "newline"],
+)
+def test_decode_data_uri_rejects_malformed_base64(tail: str) -> None:
+    # A body this long is decoded with the GIL released.
+    bad_body = "A" * 4096 + tail
+    with pytest.raises(UrlValidationError, match="Malformed base64"):
+        decode_data_uri(f"data:image/jpeg;base64,{bad_body}")
+
+
+def test_decode_data_uri_rejects_a_lone_surrogate() -> None:
+    # Built here and not passed as a parameter: test reports are written as
+    # UTF-8, which cannot hold a lone surrogate.
+    with pytest.raises(UrlValidationError, match="Malformed base64"):
+        decode_data_uri("data:image/jpeg;base64,QUJD\ud800")
+
+
+def test_decode_data_uri_accepts_padding_after_a_complete_quartet() -> None:
+    """CPython accepted this in strict mode until 3.12.4, and clients that pad
+    aligned data send it. It must keep decoding, and count as three bytes."""
+    url = "data:image/png;base64,QUJD===="
+
+    assert decode_data_uri(url, max_bytes=3) == b"ABC"
+    with pytest.raises(UrlValidationError, match="maximum allowed size"):
+        decode_data_uri(url, max_bytes=2)
+
+
+@pytest.mark.parametrize(
+    ("symbols", "padding"),
+    [("", 0), ("QUJD", 0), ("QQ", 2), ("QUJD", 5000), ("", 9000)],
+)
+def test_padding_len_counts_every_trailing_pad(symbols: str, padding: int) -> None:
+    """The count walks back in blocks, so that it never copies the payload."""
+    assert media_source_module._padding_len(symbols + "=" * padding) == padding
+
+
+def test_decode_data_uri_finds_the_payload_after_non_ascii_metadata() -> None:
+    """The payload is handed to the decoder by character index. A non-ASCII
+    character before it makes that index differ from the byte offset."""
+    assert decode_data_uri("data:image/é;base64,QUJD", max_bytes=3) == b"ABC"
+
+
+async def test_off_loop_if_large_leaves_the_loop_only_for_a_long_url() -> None:
+    def thread_name(url: str, suffix: str) -> str:
+        return threading.current_thread().name + suffix
+
+    caller = threading.current_thread().name
+    limit = media_source_module._INLINE_DATA_URL_CHARS
+
+    assert await off_loop_if_large(thread_name, "x" * limit, suffix="!") == caller + "!"
+    on_thread = await off_loop_if_large(thread_name, "x" * (limit + 1), suffix="!")
+    assert on_thread.startswith("mm-data-url") and on_thread.endswith("!")

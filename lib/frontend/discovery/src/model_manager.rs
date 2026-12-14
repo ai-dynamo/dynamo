@@ -1502,7 +1502,7 @@ impl ModelManager {
     pub fn get_systemone_execution_selection(
         &self,
         requested_model: &str,
-        required_candidates: usize,
+        supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
         let catalog = self.catalog.load();
         let canonical_model = catalog
@@ -1511,7 +1511,7 @@ impl ModelManager {
             .map(String::as_str)
             .unwrap_or(requested_model);
         if let Some(model) = catalog.models.get(canonical_model) {
-            return model.get_systemone_execution_selection(required_candidates);
+            return model.get_systemone_execution_selection(supports);
         }
 
         Err(SystemOneSelectionError::NotFound)
@@ -2166,7 +2166,7 @@ impl ModelManager {
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<Arc<KvRouter>> {
         self.kv_chooser_for_with_worker_role(
             endpoint,
@@ -2176,7 +2176,7 @@ impl ModelManager {
             None,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2191,7 +2191,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<Arc<KvRouter>> {
         self.kv_chooser_for_with_policy(
             endpoint,
@@ -2202,7 +2202,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2219,7 +2219,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<Arc<KvRouter>> {
         let client = endpoint.client().await?;
         let parent_token = endpoint.component().drt().child_token();
@@ -2234,7 +2234,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             scheduler_load,
             parent_token,
         )
@@ -2250,7 +2250,7 @@ impl ModelManager {
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<dynamo_router_host::ManagedKvRouter> {
         self.managed_kv_router_for_with_worker_role(
             endpoint,
@@ -2260,7 +2260,7 @@ impl ModelManager {
             None,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2275,7 +2275,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<dynamo_router_host::ManagedKvRouter> {
         self.managed_kv_router_for_with_policy(
             endpoint,
@@ -2286,7 +2286,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2303,7 +2303,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<dynamo_router_host::ManagedKvRouter> {
         let client = endpoint.client().await?;
         let source = dynamo_state_sync::load::RouterLoadSource::from_worker_role_or_metric(
@@ -2328,7 +2328,7 @@ impl ModelManager {
                 worker_role,
                 metric_worker_type,
                 model_name,
-                is_eagle,
+                lookahead_tokens,
                 load_context.scheduler_load_sender(),
                 load_context.cancellation_token(),
             )
@@ -2351,7 +2351,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
@@ -2368,7 +2368,7 @@ impl ModelManager {
                 worker_role,
                 metric_worker_type,
                 model_name,
-                is_eagle,
+                lookahead_tokens,
                 scheduler_load,
                 cancellation_token,
             )
@@ -2388,7 +2388,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
@@ -2482,7 +2482,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             shared_cache,
             lora_domain.map(|domain| {
                 LoraKvPolicy::kv(
@@ -2918,7 +2918,7 @@ impl PrefillEndpointProvider for ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             scheduler_load,
             cancellation_token,
         } = args;
@@ -2932,7 +2932,7 @@ impl PrefillEndpointProvider for ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             scheduler_load,
             cancellation_token,
         )
@@ -3117,14 +3117,15 @@ mod tests {
         let _workers = register_systemone_model(&manager, "model-a");
         for unregistered in ["jev-latest", "default", "typo"] {
             assert!(matches!(
-                manager.get_systemone_execution_selection(unregistered, 2),
+                manager.get_systemone_execution_selection(unregistered, |caps| caps.max_candidates
+                    >= 2),
                 Err(SystemOneSelectionError::NotFound)
             ));
         }
         assert!(manager.register_alias("jev-latest", "model-a"));
         assert_eq!(
             manager
-                .get_systemone_execution_selection("jev-latest", 2)
+                .get_systemone_execution_selection("jev-latest", |caps| caps.max_candidates >= 2)
                 .unwrap()
                 .canonical_model,
             "model-a"
@@ -3132,18 +3133,19 @@ mod tests {
         assert!(manager.register_alias("public-model", "model-a"));
         assert_eq!(
             manager
-                .get_systemone_execution_selection("public-model", 2)
+                .get_systemone_execution_selection("public-model", |caps| caps.max_candidates >= 2)
                 .unwrap()
                 .canonical_model,
             "model-a"
         );
         assert!(matches!(
-            manager.get_systemone_execution_selection("typo", 2),
+            manager.get_systemone_execution_selection("typo", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::NotFound)
         ));
         manager.add_worker_set("unsupported", "other", make_worker_set("other", "other"));
         assert!(matches!(
-            manager.get_systemone_execution_selection("unsupported", 2),
+            manager
+                .get_systemone_execution_selection("unsupported", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unsupported)
         ));
     }
@@ -3155,17 +3157,19 @@ mod tests {
         assert!(manager.register_alias("jev-latest", "model-a"));
         workers_a.send(vec![]).unwrap();
         assert!(matches!(
-            manager.get_systemone_execution_selection("jev-latest", 2),
+            manager
+                .get_systemone_execution_selection("jev-latest", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
         let _workers_b = register_systemone_model(&manager, "model-b");
         assert!(matches!(
-            manager.get_systemone_execution_selection("jev-latest", 2),
+            manager
+                .get_systemone_execution_selection("jev-latest", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
         assert_eq!(
             manager
-                .get_systemone_execution_selection("model-b", 2)
+                .get_systemone_execution_selection("model-b", |caps| caps.max_candidates >= 2)
                 .unwrap()
                 .canonical_model,
             "model-b"
@@ -3177,7 +3181,7 @@ mod tests {
         let manager = ModelManager::new();
         let workers = register_systemone_model(&manager, "model-a");
         let selection = manager
-            .get_systemone_execution_selection("model-a", 2)
+            .get_systemone_execution_selection("model-a", |caps| caps.max_candidates >= 2)
             .unwrap();
         assert_eq!(selection.validate_dispatch(None), Ok(()));
         assert_eq!(selection.validate_dispatch(Some(1)), Ok(()));
@@ -3252,7 +3256,7 @@ mod tests {
                             Some(role),
                             metric_type,
                             Some("lora-chooser-role".into()),
-                            false,
+                            0,
                         )
                         .await
                         .unwrap();
@@ -3320,7 +3324,7 @@ mod tests {
                 None,
                 dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE,
                 Some("test-model".to_string()),
-                false,
+                0,
             )
             .await
             .unwrap();

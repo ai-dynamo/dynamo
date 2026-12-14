@@ -2475,7 +2475,7 @@ async fn router_with_config_classifier_and_policy(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -2849,7 +2849,7 @@ async fn router_with_recorded_dispatch_affinity_and_classifier(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -3412,7 +3412,7 @@ impl DispatchGate for PausingGate {
             self.checked.notify_one();
             DispatchDecision::Hold { until: None }
         } else {
-            DispatchDecision::Go { target: None }
+            DispatchDecision::go(None)
         }
     }
 
@@ -3518,7 +3518,7 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             Some(filter),
         ),
@@ -4910,7 +4910,7 @@ async fn two_worker_migration_harness(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
         load_context.scheduler_load_sender(),
