@@ -129,7 +129,7 @@ runs:
         RUN_COMPLIANCE=""
         case "${{ inputs.component }}" in
           operator)
-            BASELINE_STEM="go@ac671abf"
+            BASELINE_STEM="go@f3b845a6"
             [[ -z "${{ inputs.target }}" ]] && RUN_COMPLIANCE="true" ;;
         esac
         echo "baseline_stem=${BASELINE_STEM}" >> $GITHUB_OUTPUT
