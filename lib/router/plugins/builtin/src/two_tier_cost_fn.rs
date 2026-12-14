@@ -214,6 +214,7 @@ fn provider(
                 parameters: parameters.resolve(context.selection_config()),
             }),
         )
+        .with_exclusive_affinity(true)
     }))
 }
 
