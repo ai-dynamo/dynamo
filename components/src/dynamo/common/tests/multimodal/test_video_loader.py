@@ -94,7 +94,9 @@ async def test_load_video_preserves_client_error(client_error):
     ],
     ids=["thread-start", "os-resource", "memory"],
 )
-async def test_video_data_uri_executor_failure_is_a_server_error(error, monkeypatch):
+async def test_video_data_uri_executor_failure_is_a_server_error(
+    error, monkeypatch, caplog
+):
     loader = VideoLoader(url_policy=UrlValidationPolicy())
     monkeypatch.setattr(loader, "_create_vllm_video_io", lambda kwargs: object())
     uri = "data:video/mp4;base64," + base64.b64encode(b"x" * (64 * 1024)).decode()
@@ -109,6 +111,10 @@ async def test_video_data_uri_executor_failure_is_a_server_error(error, monkeypa
     assert excinfo.value.__cause__ is error
     assert str(error) in str(excinfo.value)
     assert uri not in str(excinfo.value)
+    assert "Server error loading video" in caplog.text
+    assert "URL rejected loading video" not in caplog.text
+    assert str(error) in caplog.text
+    assert uri not in caplog.text
 
 
 @pytest.mark.asyncio

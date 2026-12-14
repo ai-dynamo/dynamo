@@ -315,13 +315,19 @@ class VideoLoader:
         except FileNotFoundError:
             raise
         except HttpStatusError as exc:
-            # A 415 is the payload, not the URL. Other statuses are the URL.
-            action = (
-                "Unsupported video loading"
-                if exc.status == 415
-                else "URL rejected loading video"
-            )
-            logger.error("%s: '%s'", action, describe_media_source(video_url))
+            if exc.status >= 500:
+                logger.error(
+                    "Server error loading video from %s: %s",
+                    describe_media_source(video_url),
+                    exc.message,
+                )
+            else:
+                action = (
+                    "Unsupported video loading"
+                    if exc.status == 415
+                    else "URL rejected loading video"
+                )
+                logger.error("%s: '%s'", action, describe_media_source(video_url))
             raise
         except (UrlValidationError, HttpConfigurationError):
             # UrlValidationError is a ValueError, so the generic handler below
