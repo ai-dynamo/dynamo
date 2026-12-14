@@ -78,6 +78,10 @@ redis>=6.2.0,<9.0.0
 # Direct runtime dependency for dynamo.vllm --realtime 24->16 kHz resampling
 # (previously pulled in transitively via vllm-omni).
 scipy==1.18.1
+# vllm/vllm-openai:v0.35.0 ships urllib3 1.26.13, where parse_url() rejects
+# ephemeral tcp://<host>:0 ports in split_zmq_path() and breaks multi-node DP
+# coordinator startup (vllm#72367). urllib3 has no runtime dependencies.
+urllib3>=2.8.0,<3
 # The upstream vllm-openai base installs uv as a Python distribution. Nothing on
 # the runtime path imports it; refresh it to the current release line. uv has no
 # dependencies.
