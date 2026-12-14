@@ -8,6 +8,8 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::pipeline::error::TwoPartCodecError;
 
+const PREFIX_LEN: usize = 3 * size_of::<u64>(); // Header length, body length, checksum.
+
 #[derive(Clone, Default)]
 pub struct TwoPartCodec {
     max_message_size: Option<usize>,
@@ -31,8 +33,8 @@ impl TwoPartCodec {
         header: &[u8],
         append_body: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
     ) -> Result<Bytes, E> {
-        let mut frame = Vec::with_capacity(24 + header.len());
-        frame.resize(24, 0);
+        let mut frame = Vec::with_capacity(PREFIX_LEN + header.len());
+        frame.resize(PREFIX_LEN, 0);
         frame.extend_from_slice(header);
         append_body(&mut frame)?;
         write_frame_prefix(&mut frame, header.len());
@@ -57,8 +59,7 @@ impl Decoder for TwoPartCodec {
     type Error = TwoPartCodecError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        // Need at least 24 bytes (header_len, body_len, checksum)
-        if src.len() < 24 {
+        if src.len() < PREFIX_LEN {
             return Ok(None);
         }
 
@@ -69,7 +70,7 @@ impl Decoder for TwoPartCodec {
         let body_len = cursor.get_u64() as usize;
         let _checksum = cursor.get_u64();
 
-        let total_len = 24usize
+        let total_len = PREFIX_LEN
             .checked_add(header_len)
             .and_then(|n| n.checked_add(body_len))
             .ok_or(TwoPartCodecError::MessageTooLarge(
@@ -90,7 +91,7 @@ impl Decoder for TwoPartCodec {
         }
 
         // Advance the buffer past the lengths and checksum
-        src.advance(24);
+        src.advance(PREFIX_LEN);
 
         #[cfg(debug_assertions)]
         {
@@ -129,7 +130,7 @@ impl Encoder<TwoPartMessage> for TwoPartCodec {
         let header_len = item.header.len();
         let body_len = item.data.len();
 
-        let total_len = 24usize
+        let total_len = PREFIX_LEN
             .checked_add(header_len)
             .and_then(|n| n.checked_add(body_len))
             .ok_or(TwoPartCodecError::MessageTooLarge(
@@ -146,7 +147,7 @@ impl Encoder<TwoPartMessage> for TwoPartCodec {
 
         let start = dst.len();
         dst.reserve(total_len);
-        dst.put_bytes(0, 24);
+        dst.put_bytes(0, PREFIX_LEN);
         dst.put_slice(&item.header);
         dst.put_slice(&item.data);
         write_frame_prefix(&mut dst[start..], header_len);
@@ -156,12 +157,12 @@ impl Encoder<TwoPartMessage> for TwoPartCodec {
 }
 
 fn write_frame_prefix(frame: &mut [u8], header_len: usize) {
-    let body_len = frame.len() - 24 - header_len;
+    let body_len = frame.len() - PREFIX_LEN - header_len;
     #[cfg(debug_assertions)]
-    let checksum = xxh3_64(&frame[24..]);
+    let checksum = xxh3_64(&frame[PREFIX_LEN..]);
     #[cfg(not(debug_assertions))]
     let checksum = 0;
-    let mut prefix = &mut frame[..24];
+    let mut prefix = &mut frame[..PREFIX_LEN];
     prefix.put_u64(header_len as u64);
     prefix.put_u64(body_len as u64);
     prefix.put_u64(checksum);
@@ -340,9 +341,7 @@ mod tests {
     fn test_message_exactly_at_max_size() {
         let max_size = 1024; // Set max_message_size to 1024 bytes
 
-        // Calculate the sizes
-        let lengths_size = 24; // 8 bytes for header_len, 8 bytes for body_len, 8 bytes for checksum
-        let data_size = max_size - lengths_size; // Total data size to reach max_size
+        let data_size = max_size - PREFIX_LEN;
 
         // Split data_size between header and body
         let header_size = data_size / 2;
@@ -376,7 +375,7 @@ mod tests {
         let max_size = 1024; // Set max_message_size to 1024 bytes
 
         // Create a message larger than max_size
-        let data_size = max_size - 24 + 1; // Exceed max_size by 1 byte
+        let data_size = max_size - PREFIX_LEN + 1; // Exceed max_size by 1 byte
         let header_size = data_size / 2;
         let body_size = data_size - header_size;
 
@@ -395,7 +394,7 @@ mod tests {
 
         // Verify the error is MessageTooLarge
         if let Err(TwoPartCodecError::MessageTooLarge(size, max)) = result {
-            assert_eq!(size, data_size + 24); // Total size including lengths and checksum
+            assert_eq!(size, data_size + PREFIX_LEN); // Total size including lengths and checksum
             assert_eq!(max, max_size);
         } else {
             panic!("Expected MessageTooLarge error");
@@ -408,7 +407,7 @@ mod tests {
         let max_size = 1024; // Set max_message_size to 1024 bytes
 
         // Create a message larger than max_size
-        let data_size = max_size - 24 + 1; // Exceed max_size by 1 byte
+        let data_size = max_size - PREFIX_LEN + 1; // Exceed max_size by 1 byte
         let header_size = data_size / 2;
         let body_size = data_size - header_size;
 
@@ -432,7 +431,7 @@ mod tests {
 
         // Verify the error is MessageTooLarge
         if let Err(TwoPartCodecError::MessageTooLarge(size, max)) = result {
-            assert_eq!(size, data_size + 24); // Total size including lengths and checksum
+            assert_eq!(size, data_size + PREFIX_LEN); // Total size including lengths and checksum
             assert_eq!(max, max_size);
         } else {
             panic!("Expected MessageTooLarge error");
@@ -590,25 +589,19 @@ mod tests {
         let data1 = Bytes::from("data1");
         let message1 = TwoPartMessage::from_parts(header_data1.clone(), data1.clone());
 
-        let header_data2 = Bytes::from("header2");
-        let data2 = Bytes::from("data2");
+        let header_data2 = Bytes::from("second header");
+        let data2 = Bytes::from("second body");
         let message2 = TwoPartMessage::from_parts(header_data2.clone(), data2.clone());
 
-        let codec = TwoPartCodec::new(None);
-
-        // Encode messages
-        let encoded1 = codec.encode_message(message1.clone()).unwrap();
-        let encoded2 = codec.encode_message(message2.clone()).unwrap();
-
-        // Concatenate messages into one buffer
+        let mut codec = TwoPartCodec::new(None);
         let mut combined = BytesMut::new();
-        combined.extend_from_slice(&encoded1);
-        combined.extend_from_slice(&encoded2);
+        codec.encode(message1, &mut combined).unwrap();
+        codec.encode(message2, &mut combined).unwrap();
 
         // Simulate reading from a TCP socket
         let reader = Cursor::new(combined.freeze());
 
-        let mut framed_read = FramedRead::new(reader, codec.clone());
+        let mut framed_read = FramedRead::new(reader, codec);
 
         // Read first message
         if let Some(Ok(decoded_message)) = framed_read.next().await {
