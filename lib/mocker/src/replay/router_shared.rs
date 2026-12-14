@@ -458,7 +458,6 @@ mod tests {
         };
         assert_eq!(weight(&conditional, WorkerType::Decode), 0.0);
 
-        // A clone keeps the role.
         let decode = replay_selector_with_seed(&disagg, WorkerType::Decode, None, Some(7)).unwrap();
         let clone = decode.clone();
         assert_eq!(
