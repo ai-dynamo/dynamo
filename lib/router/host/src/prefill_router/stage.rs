@@ -188,7 +188,10 @@ impl PrefillRouter {
                 Err(error)
             }
             Err(error) => {
+                // Named target: this event moved here from `mod.rs`, and
+                // log targets are an operational contract.
                 tracing::warn!(
+                    target: "dynamo_router_host::prefill_router",
                     request_id = %request_id,
                     error = %error,
                     "Conditional disagg decision failed; falling back to remote prefill"
@@ -291,7 +294,9 @@ impl PrefillRouter {
         }
         // A conditional plan is a KV plan, so its target carries the DP rank.
         let worker = decision.plan.target();
+        // Named target, as for the decision-failure event in `preview_decode`.
         tracing::info!(
+            target: "dynamo_router_host::prefill_router",
             request_id = %request.id(),
             worker_id = worker.worker_id,
             dp_rank = worker.dp_rank.unwrap_or_default(),

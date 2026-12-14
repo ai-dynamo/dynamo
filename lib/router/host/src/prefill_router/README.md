@@ -205,9 +205,16 @@ load policy treats it as not busy. Three causes produce `None`:
 - No threshold resolves: neither `conditional_disagg_prefill_busy_threshold`
   nor `router_queue_threshold` is set. The load policy then never fires, and
   nothing warns about it.
-- No binding. After `generate`'s gate this happens only in the target-replacement
-  window (where `prefill_and_decode`'s second check fails the request unless
-  `isl_or_load` still bypasses on ISL), or when `preview` is called without the gate.
+- No binding. A cleared target keeps its binding, so after `generate`'s gate
+  this happens only when the target is replaced by a different one, or when
+  `preview` is called without the gate. Unless `isl_or_load` still bypasses on
+  ISL, the request goes on to `prefill_and_decode`'s second check, which
+  decides by the state it finds then:
+  - `Pending`: the request fails closed.
+  - `Active`, the replacement's binding is built: remote prefill runs on it.
+  - `Untargeted`, the target was cleared in the meantime: the request is
+    forwarded to decode, unless it carries an encoder export that needs a
+    prefill worker.
 - The probe returned an error.
 
 ### Prefill survives client cancellation
