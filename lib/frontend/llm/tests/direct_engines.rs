@@ -1043,7 +1043,10 @@ worker_selection:
                 .unwrap();
 
             let err = temp_env::with_var_unset(DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS, || {
-                dynamo_router_host::plugins::push_router_options_for_policy::<ActionFrame, ActionResponse>(
+                dynamo_router_host::plugins::push_router_options_for_policy::<
+                    ActionFrame,
+                    ActionResponse,
+                >(
                     &RouterPluginBuilder::new(plugins.clone()),
                     dynamo_router_protocol::WorkerType::Aggregated,
                     &router_config.kv_router_config,
@@ -1051,7 +1054,9 @@ worker_selection:
                     "direct-action-advisory-load",
                 )
                 .err()
-                .expect("WORKER_METRICS policy must require DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS=1")
+                .expect(
+                    "WORKER_METRICS policy must require DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS=1",
+                )
             });
             assert!(
                 err.to_string()
