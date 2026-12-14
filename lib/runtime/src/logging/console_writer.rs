@@ -256,8 +256,17 @@ fn drain<W: Write, N: Fn(u64) -> Vec<u8>>(
                 recycle(pool, line);
             }
             Some(Message::Flush(ack)) => {
+                // A flush runs at exit and on panic, so it reports drops the
+                // interval has not yet reported.
+                let total = dropped.load(Ordering::Relaxed);
+                if total > reported {
+                    let _ = sink.write_all(&notice(total - reported));
+                    reported = total;
+                    last_report = Some(Instant::now());
+                }
                 let _ = sink.flush();
                 let _ = ack.try_send(());
+                continue;
             }
             None => {}
         }
@@ -492,12 +501,7 @@ mod tests {
 
         std::thread::spawn(move || while release_tx.send(()).is_ok() {});
         assert!(writer.flush(Duration::from_secs(5)));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while reports.load(Ordering::Relaxed) < writer.dropped() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
         assert_eq!(reports.load(Ordering::Relaxed), writer.dropped());
-        assert!(writer.flush(Duration::from_secs(5)));
         assert_eq!(writer.queue_depth(), 0);
 
         // The notice reaches the sink even though the queue was full when lines
@@ -512,6 +516,49 @@ mod tests {
             .map(|n| n.parse::<u64>().unwrap())
             .sum();
         assert_eq!(noticed, writer.dropped());
+    }
+
+    #[test]
+    fn flush_reports_drops_the_interval_has_not_reported() {
+        let out = SharedSink::default();
+        let (tx, rx) = sync_channel(4);
+        let pool = Arc::new(ArrayQueue::new(1));
+        let written = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let drain_thread = {
+            let (mut sink, pool, written, dropped) =
+                (out.clone(), pool.clone(), written.clone(), dropped.clone());
+            std::thread::spawn(move || {
+                drain(
+                    &mut sink,
+                    rx,
+                    &pool,
+                    &written,
+                    &dropped,
+                    Duration::from_secs(3600),
+                    |n| format!("dropped {n}\n").into_bytes(),
+                )
+            })
+        };
+        let flush = || {
+            let (ack_tx, ack_rx) = sync_channel(1);
+            tx.send(Message::Flush(ack_tx)).unwrap();
+            ack_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        };
+
+        dropped.store(3, Ordering::Relaxed);
+        tx.send(Message::Line(b"line\n".to_vec())).unwrap();
+        flush();
+        // Within the report interval of the first notice.
+        dropped.store(5, Ordering::Relaxed);
+        flush();
+        assert_eq!(
+            String::from_utf8(out.0.lock().unwrap().clone()).unwrap(),
+            "line\ndropped 3\ndropped 2\n"
+        );
+
+        drop(tx);
+        drain_thread.join().unwrap();
     }
 
     #[test]
