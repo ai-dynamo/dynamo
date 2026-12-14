@@ -125,7 +125,7 @@ type DynamoPoolRelayStatus struct {
 	// DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
 	// InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. While the pool is to be exported, Exported is
 	// True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,
-	// NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the exports are gone.
+	// NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the operator has withdrawn the exports.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

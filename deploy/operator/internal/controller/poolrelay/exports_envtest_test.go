@@ -730,11 +730,7 @@ func TestRelayControllerExportsWhatTheRelayAsks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Log("An operator upgraded from 1.8 keeps the deprecated setting, with the value that named Karmada: " +
-		"it exports a pool whose Relay leaves export unset with the same ServiceExports as any other")
-	stop := startRelayController(t, config, relayControllerOptions{
-		version: exportTestVersion, mcsImplementation: configv1alpha1.MCSImplementationKarmada,
-	})
+	t.Log("Create a pool whose Relay leaves export unset")
 	relay := readSampleRelay(t)
 	createNamespace(t, apiClient, relay.Namespace)
 	createDGD(t, apiClient, relay, "Frontend")
@@ -743,15 +739,32 @@ func TestRelayControllerExportsWhatTheRelayAsks(t *testing.T) {
 	}
 	poolRelayExport := multicluster.PoolRelayServiceName(relay.Name)
 	frontendExport := relay.Name + "-frontend"
-	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
-	waitForExportedCondition(t, apiClient, relay, reasonExported)
 
-	t.Log("Restart the operator without the setting: the Relay withdraws its exports and removes its Exported condition")
-	stop()
-	startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
-	waitForExports(t, apiClient, relay)
-	waitForExportedCondition(t, apiClient, relay, "")
-	waitForRelayService(t, apiClient, relay, true)
+	stop := func() {}
+	for _, setting := range []configv1alpha1.MCSImplementation{
+		configv1alpha1.MCSImplementationStandard, configv1alpha1.MCSImplementationKarmada,
+	} {
+		t.Logf("Start an operator upgraded from 1.8 that keeps the deprecated setting %q: "+
+			"it exports the pool with the same ServiceExports as any other", setting)
+		stop()
+		stop = startRelayController(t, config, relayControllerOptions{version: exportTestVersion, mcsImplementation: setting})
+		waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
+		waitForExportedCondition(t, apiClient, relay, reasonExported)
+
+		t.Log("Restart the operator without the setting: the Relay withdraws its exports and removes its Exported condition")
+		stop()
+		stop = startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
+		waitForExports(t, apiClient, relay)
+		waitForExportedCondition(t, apiClient, relay, "")
+		waitForRelayService(t, apiClient, relay, true)
+	}
+
+	t.Log("Read the Relay's Deployment, to check that spec.export never changes it")
+	deploymentKey := types.NamespacedName{Namespace: relay.Namespace, Name: multicluster.PoolRelayServiceName(relay.Name)}
+	before := &appsv1.Deployment{}
+	if err := apiClient.Get(ctx, deploymentKey, before); err != nil {
+		t.Fatal(err)
+	}
 
 	t.Log("Set export to ServiceExport: the pool is exported again")
 	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportServiceExport)
@@ -763,6 +776,15 @@ func TestRelayControllerExportsWhatTheRelayAsks(t *testing.T) {
 	waitForExports(t, apiClient, relay)
 	waitForExportedCondition(t, apiClient, relay, "")
 	waitForRelayService(t, apiClient, relay, true)
+
+	t.Log("The Relay's Deployment kept its generation, so no Relay Pod restarted")
+	after := &appsv1.Deployment{}
+	if err := apiClient.Get(ctx, deploymentKey, after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Generation != before.Generation {
+		t.Fatalf("the Relay's Deployment went from generation %d to %d", before.Generation, after.Generation)
+	}
 }
 
 func TestRelayControllerReportsAClusterWithoutServiceExports(t *testing.T) {

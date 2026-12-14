@@ -648,6 +648,7 @@ func TestPoolExportsFollowTheRelaysExport(t *testing.T) {
 			name:   "None in a cluster without the ServiceExport API removes the condition",
 			export: v1alpha1.DynamoPoolRelayExportNone, unserved: true, conditionBefore: reasonServiceExportUnavailable,
 		},
+		{name: "unset in a cluster without the ServiceExport API exports nothing and reports nothing", unserved: true},
 		{
 			name:   "a withdrawn Relay that asks for export reports the withdrawal",
 			export: v1alpha1.DynamoPoolRelayExportServiceExport, withdrawn: true, ownedBefore: both, conditionBefore: reasonExported,
@@ -688,7 +689,13 @@ func TestPoolExportsFollowTheRelaysExport(t *testing.T) {
 			for _, name := range tc.ownedBefore {
 				objects = append(objects, ownedExport(t, scheme, exportTestVersion, relay, name))
 			}
-			fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, objects...)
+			statusWrites := 0
+			fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					statusWrites++
+					return c.SubResource(subResource).Update(ctx, obj, opts...)
+				},
+			}, objects...)
 			recorder := events.NewFakeRecorder(20)
 			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 			r.exportUnsetRelays = tc.exportUnsetRelays
@@ -704,13 +711,15 @@ func TestPoolExportsFollowTheRelaysExport(t *testing.T) {
 			}
 			g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf(tc.wantReasons))
 
-			t.Log("Reconcile again: nothing changes, so nothing is recorded")
+			t.Log("Reconcile again: nothing changes, so nothing is recorded and the Relay's status is not written")
+			statusWrites = 0
 			if tc.withdrawn {
 				g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
 			} else {
 				g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
 			}
 			g.Expect(drainEvents(recorder)).To(gomega.BeEmpty())
+			g.Expect(statusWrites).To(gomega.BeZero())
 
 			t.Log("Check the exports that the Relay controls, the user's export, which stays, and the Relay's Exported condition")
 			var owned, others []string

@@ -247,6 +247,8 @@ func (r *reconciler) stopExporting(ctx context.Context, relay *v1alpha1.DynamoPo
 			return errors.Join(err, r.setExported(ctx, relay, metav1.Condition{Type: conditionExported}, nil, err))
 		}
 	}
+
+	// A Relay without the condition needs no status write.
 	if !meta.RemoveStatusCondition(&relay.Status.Conditions, conditionExported) {
 		return nil
 	}
@@ -581,9 +583,10 @@ func (r *reconciler) exportProblems(
 			"DGD %s has no frontend component, so the Global Router has nowhere to send the pool's requests", dgd.Name)})
 	}
 
-	// Where the cluster has an ID in its ClusterSet, the Global Discovery Service
-	// lists the pool under it, whichever MCS implementation imports the pool.
-	// Global Routers match the Relay's state stream to that pool by clusterId.
+	// Where the cluster has an ID in its ClusterSet, an MCS implementation that
+	// follows the About API labels the pool's imports with it, so the Global
+	// Discovery Service lists the pool under it. Global Routers match the Relay's
+	// state stream to that pool by clusterId.
 	if !r.exports.clusterPropertyWatched {
 		return problems, nil
 	}
@@ -594,8 +597,8 @@ func (r *reconciler) exportProblems(
 	if clusterID := multicluster.ClusterPropertyValue(property); clusterID != "" && clusterID != relay.Spec.ClusterID {
 		problems = append(problems, exportProblem{reason: reasonClusterIDMismatch, related: property, message: fmt.Sprintf(
 			"clusterId %q differs from the ID %q that ClusterProperty %s gives this cluster in its ClusterSet; "+
-				"Global Routers match the Relay's state stream to the pool only when the two are the same, "+
-				"so the pool gets no requests",
+				"where the MCS implementation lists the pool under that ID, Global Routers cannot match "+
+				"the Relay's state stream to the pool, so the pool gets no requests",
 			relay.Spec.ClusterID, clusterID, multicluster.ClusterIDProperty)})
 	}
 	return problems, nil

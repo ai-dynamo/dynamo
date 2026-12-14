@@ -39,11 +39,14 @@ func resolveMultiClusterExport(
 	config *rest.Config,
 	implementation configv1alpha1.MCSImplementation,
 ) (string, error) {
+	// The deprecated setting still works, and the operator says so once as it starts.
 	if implementation != configv1alpha1.MCSImplementationNone {
 		log.FromContext(ctx).Info("multiCluster.mcsImplementation is deprecated and will be removed: set spec.export "+
 			"to ServiceExport on each DynamoPoolRelay that is to stay exported, then clear the setting",
 			"mcsImplementation", implementation)
 	}
+
+	// Every MCS implementation reads the SIG Multicluster ServiceExport, at a version the cluster serves.
 	for _, version := range serviceExportVersions {
 		available, err := detectAPIAvailability(ctx, config, "multicluster.x-k8s.io", version, "serviceexports")
 		if err != nil {
@@ -53,6 +56,8 @@ func resolveMultiClusterExport(
 			return version, nil
 		}
 	}
+
+	// The deprecated setting asks for exports, which need the API.
 	if implementation != configv1alpha1.MCSImplementationNone {
 		return "", errors.New("multiCluster.mcsImplementation is set but the multicluster.x-k8s.io " +
 			"ServiceExport API was not detected in the cluster at v1beta1 or v1alpha1")

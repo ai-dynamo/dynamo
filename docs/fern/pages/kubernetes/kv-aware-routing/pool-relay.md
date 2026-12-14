@@ -516,16 +516,19 @@ While the relay is an export's controller, the operator restores the export's DG
 controller reference if someone changes them. The operator leaves alone any `ServiceExport` that the
 relay does not control: one that a user created, or one whose controller reference someone removed
 or replaced. Such an export stays when the pool is withdrawn or stops being exported, and is not
-deleted with the relay; once it is deleted, the operator creates its own.
+deleted with the relay; once it is deleted, the operator creates its own while the relay asks for
+export.
 
 With MCS, set `clusterId` to the name under which the Global Discovery Service lists this cluster's
 pools. Global Routers match the relay's state streams, which name the pool by its ID, to that
 listing.
 
-- Where the cluster serves the About API, use the cluster's ID in its ClusterSet, which the
-  `ClusterProperty` `cluster.clusterset.k8s.io` holds. The operator checks `clusterId` against it.
-- Elsewhere, use the name that the MCS implementation gives this cluster, such as its member cluster
-  name in Karmada.
+- With an MCS implementation that follows the About API, use the cluster's ID in its ClusterSet,
+  which the `ClusterProperty` `cluster.clusterset.k8s.io` holds. Where the cluster serves that API,
+  the operator checks `clusterId` against it.
+- With an implementation that names member clusters itself, such as Karmada, use the member cluster
+  name. If the cluster also serves the About API, give the member the same name as the cluster's ID
+  in its ClusterSet, or the operator reports `ClusterIDMismatch`.
 
 The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
 `Ready` and `Conflict`; some implementations, such as Karmada, write none. While the relay asks for
@@ -533,8 +536,8 @@ export, the operator reports on the pool's exports in the relay's `Exported` con
 the Services that the pool can export are exported, `False` with reason `Withdrawn` while the relay
 is withdrawn, and otherwise `False` with the reason of the pool's first problem below; its message
 lists every problem. When the condition changes, the operator also records a Warning event for each
-problem. `kubectl describe dynamopoolrelay <name>` shows both. Once a relay that does not ask for
-export has no exports left, the operator removes its `Exported` condition.
+problem. `kubectl describe dynamopoolrelay <name>` shows both. Once the operator has withdrawn the
+exports of a relay that does not ask for export, it removes the relay's `Exported` condition.
 
 | Reason | Meaning |
 | --- | --- |
@@ -543,7 +546,7 @@ export has no exports left, the operator removes its `Exported` condition.
 | `InvalidServiceName` | No Service can have a name that the pool needs, so that Service is not exported. For example, a frontend component's Service name, `<dgd>-<component name>`, is longer than 63 characters. |
 | `ServiceNameTooLong` | A Service name is longer than 55 characters, which some MCS implementations cannot import, so that Service is not exported. |
 | `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
-| `ClusterIDMismatch` | The relay's `clusterId` differs from the cluster's ID in its ClusterSet. Global Routers match the Relay's state stream to the pool only when the two are the same, so the pool gets no requests. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
+| `ClusterIDMismatch` | The relay's `clusterId` differs from the cluster's ID in its ClusterSet. Where the MCS implementation lists the pool under that ID, Global Routers cannot match the relay's state stream to the pool, so the pool gets no requests. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
 | `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
 
 #### Move Off the Deprecated mcsImplementation Setting
