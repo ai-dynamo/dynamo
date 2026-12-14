@@ -385,6 +385,32 @@ mod tests {
     }
 
     #[test]
+    fn pick_index_samples_at_a_positive_temperature() {
+        let candidates = [candidate(1, 0.0), candidate(2, 1.0), candidate(3, 2.0)];
+        let mut weights = Vec::new();
+        let mut sampled_off_the_lowest_cost = false;
+        for seed in 0..16 {
+            fastrand::seed(seed);
+            let expected = softmax_sample_index(
+                &candidates,
+                |candidate| candidate.cost(),
+                5.0,
+                fastrand::f64(),
+                &mut weights,
+            );
+            fastrand::seed(seed);
+            assert_eq!(
+                SoftmaxPicker::pick_index(&candidates, 5.0),
+                Some(expected),
+                "seed={seed}"
+            );
+            sampled_off_the_lowest_cost |= expected != 0;
+        }
+        // Otherwise a `pick_index` that ignored its temperature would pass.
+        assert!(sampled_off_the_lowest_cost);
+    }
+
+    #[test]
     fn temperature_zero_breaks_ties_across_all_tied_rows() {
         let candidates = [
             candidate(1, 5.0),
