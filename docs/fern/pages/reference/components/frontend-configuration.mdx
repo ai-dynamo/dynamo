@@ -1236,8 +1236,11 @@ or `on`, case-insensitive.
   the response-side `nvext.extra_fields` opt-in. Cache isolation remains active. The frontend
   continues to use non-empty `nvext.cache_salt` and `x-tenant-id` values on these four endpoint
   groups. Top-level cache salts remain active on chat completions, completions, classify, and
-  pooling. On embeddings, classify, and pooling, the switch only drops legacy NvExt annotations;
-  these endpoints do not use `x-tenant-id` or `x-dynamo-*` routing headers in either mode.
+  pooling. On embeddings, the switch drops legacy NvExt annotations and disables worker pinning
+  through `x-dynamo-worker-instance-id` (and its alias), `nvext.decode_worker_id`, and
+  `nvext.backend_instance_id`. Embeddings do not use `x-tenant-id` or other `x-dynamo-*` routing
+  headers. On classify and pooling, the switch only drops legacy NvExt annotations; these endpoints
+  do not use `x-tenant-id` or `x-dynamo-*` routing headers in either mode.
 </ParamField>
 
 <ParamField path="DYN_REQUEST_CONTROL_TOKENS_AS_TEXT" type="boolean" default="true">

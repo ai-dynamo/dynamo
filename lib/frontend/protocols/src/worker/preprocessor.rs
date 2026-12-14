@@ -896,6 +896,17 @@ pub struct PreprocessedEmbeddingRequest {
     /// User requested annotations for the request
     #[builder(default)]
     pub annotations: Vec<String>,
+
+    /// Used for exact dispatch within the frontend, before the worker wire hop.
+    #[serde(skip)]
+    #[builder(default)]
+    pub worker_pin: crate::nvext::WorkerPin,
+}
+
+impl crate::nvext::WorkerPinProvider for PreprocessedEmbeddingRequest {
+    fn worker_pin(&self) -> crate::nvext::WorkerPin {
+        self.worker_pin
+    }
 }
 
 impl PreprocessedEmbeddingRequest {
@@ -1269,6 +1280,7 @@ mod tests {
             dimensions: None,
             mdc_sum: None,
             annotations: Vec::new(),
+            worker_pin: Default::default(),
         };
 
         let omitted = serde_json::to_value(&request).unwrap();

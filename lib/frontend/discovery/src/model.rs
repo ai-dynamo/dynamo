@@ -949,8 +949,16 @@ impl Model {
     pub fn get_embeddings_engine(
         &self,
     ) -> Result<OpenAIEmbeddingsStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.embeddings_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_embeddings_engine()))
+        self.get_named_embeddings_engine(NamedWorkers::default())
+    }
+
+    /// Selects the embeddings engine of the requested worker's set.
+    pub fn get_named_embeddings_engine(
+        &self,
+        named: NamedWorkers,
+    ) -> Result<OpenAIEmbeddingsStreamingEngine, ModelManagerError> {
+        self.select_worker_set_for(named, |ws| ws.embeddings_engine.clone())
+            .ok_or_else(|| self.named_engine_error(named, self.has_embeddings_engine()))
     }
 
     pub fn get_classify_engine(&self) -> Result<OpenAIClassifyStreamingEngine, ModelManagerError> {

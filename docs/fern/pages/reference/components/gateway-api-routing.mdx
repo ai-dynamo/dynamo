@@ -243,7 +243,10 @@ The EPP returns the selected endpoint and routing metadata to the Gateway. The G
 mutated request to the selected Frontend sidecar.
 
 <ParamField path="x-dynamo-worker-instance-id" type="HTTP header">
-  Aggregated or decode worker selected for the request.
+  Aggregated or decode worker selected for the request. On `/v1/embeddings`, the Frontend also
+  uses this header to send the request to the embedding worker with that instance ID, even one
+  marked unready, unless `DYN_DISABLE_FRONTEND_NVEXT` is set.
+  The header overrides `nvext.decode_worker_id` and `nvext.backend_instance_id`.
 </ParamField>
 
 <ParamField path="x-dynamo-dp-rank" type="HTTP header">
