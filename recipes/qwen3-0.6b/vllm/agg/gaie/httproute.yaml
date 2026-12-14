@@ -10,6 +10,7 @@ spec:
     - group: gateway.networking.k8s.io
       kind: Gateway
       name: inference-gateway
+      namespace: agentgateway-system
   rules:
     - matches:
         - headers:
