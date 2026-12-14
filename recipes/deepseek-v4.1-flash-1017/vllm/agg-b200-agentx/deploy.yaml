@@ -154,7 +154,9 @@ spec:
           - --kv-cache-dtype
           - fp8
           # 128 GiB/rank host KV tier: avoids recomputing long agentic prefixes after
-          # tool-call gaps of 300 s or more (+1.9% on DEP4).
+          # tool-call gaps of 300 s or more. Eager offload (lazy_offload false), as tuned on
+          # vLLM 0.33, whose lazy offload was fixed only in 0.34; the disaggregated targets
+          # use lazy offload.
           - --kv-transfer-config
           - '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":137438953472,"lazy_offload":false}}'
           - --max-num-batched-tokens

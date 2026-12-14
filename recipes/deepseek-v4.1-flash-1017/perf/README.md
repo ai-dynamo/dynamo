@@ -1,5 +1,5 @@
 <!--
-SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 -->
 
@@ -13,16 +13,17 @@ so the Job needs outbound access and no token.
 ## Variants
 
 The endpoint is `http://<dgd-name>-frontend:8000` in the namespace you deploy to. Set `CONCURRENCY` to the value below
-for the variant to reproduce its published result.
+for the variant to reproduce its published result, and size the client with `CLIENT_MEMORY_REQUEST` /
+`CLIENT_MEMORY_LIMIT` (aiperf keeps every request record in memory).
 
-| Recipe | DGD name | GPUs | `CONCURRENCY` |
-|---|---|---|---|
-| `agg-h200-agentx` | `dsv41-flash-h200-agg` | 4 | 111 |
-| `disagg-h200-agentx` | `dsv41-flash-h200-disagg` | 16 | 600 |
-| `agg-b200-agentx` | `dsv41-flash-b200-agg` | 4 | 890 |
-| `disagg-b200-agentx` | `dsv41-flash-b200-disagg` | 28 | 6800 |
-| `agg-gb300-agentx` | `dsv41-flash-gb300-agg` | 4 | 1350 |
-| `disagg-gb300-agentx` | `dsv41-flash-gb300-disagg` | 4 | 1450 |
+| Recipe | DGD name | GPUs | `CONCURRENCY` | Client memory (request / limit) |
+|---|---|---|---|---|
+| `agg-h200-agentx` | `dsv41-flash-h200-agg` | 4 | 111 | 64Gi / 160Gi |
+| `disagg-h200-agentx` | `dsv41-flash-h200-disagg` | 16 | 600 | 64Gi / 160Gi |
+| `agg-b200-agentx` | `dsv41-flash-b200-agg` | 4 | 890 | 64Gi / 160Gi |
+| `disagg-b200-agentx` | `dsv41-flash-b200-disagg` | 28 | 6800 | 384Gi / 768Gi |
+| `agg-gb300-agentx` | `dsv41-flash-gb300-agg` | 4 | 1350 | 64Gi / 160Gi |
+| `disagg-gb300-agentx` | `dsv41-flash-gb300-disagg` | 4 | 1450 | 64Gi / 160Gi |
 
 tok/s/GPU is the total output tokens per second printed in the aiperf summary, divided by the GPU count. A point passes
 when decode p50 is at least 50 tok/s/user, TTFT p50 is under 2 s and errors are under 5%.
@@ -32,7 +33,9 @@ when decode p50 is at least 50 tok/s/user, TTFT p50 is under 2 s and errors are 
 The trace carries hashed filler blocks instead of real text, so a real DSpark acceptance length measured on it is not
 representative. The published points force the acceptance length measured on SPEED-Bench at 5 draft tokens (3.19 on
 H200, 3.4 on B200 and GB300; the length includes the bonus token). To reproduce them, replace the `--speculative-config`
-value on every worker (both roles for disaggregated targets) with:
+value on every worker (both roles for disaggregated targets) with the line below. It replaces the whole value, so it
+applies to every target as shipped, including `disagg-b200-agentx` and `disagg-gb300-agentx`, which run adaptive
+verification off:
 
 ```text
 {"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":<3.19 or 3.4>,"enable_adaptive_verification":false,"revision":"1bae0e1088993b9b82de08f59de5be5a34e42170"}
@@ -50,28 +53,33 @@ kubectl apply -f recipes/deepseek-v4.1-flash-1017/vllm/<recipe>/deploy.yaml -n $
 
 # 2. render and apply the Job (CACHE_SALT must be fresh for every run so earlier runs do not warm the prefix cache)
 CONCURRENCY=1350 ENDPOINT=http://dsv41-flash-gb300-agg-frontend:8000 CACHE_SALT=$(openssl rand -hex 12) \
-  envsubst '$CONCURRENCY $ENDPOINT $CACHE_SALT' < recipes/deepseek-v4.1-flash-1017/perf/perf.yaml \
-  | kubectl apply -f - -n ${NAMESPACE}
+CLIENT_MEMORY_REQUEST=64Gi CLIENT_MEMORY_LIMIT=160Gi \
+  envsubst '$CONCURRENCY $ENDPOINT $CACHE_SALT $CLIENT_MEMORY_REQUEST $CLIENT_MEMORY_LIMIT' \
+  < recipes/deepseek-v4.1-flash-1017/perf/perf.yaml | kubectl apply -f - -n ${NAMESPACE}
 
-# 3. follow it; the summary table is the last thing in the log, followed by RC=0 and AGENTX_DONE
-kubectl logs -f job/dsv41-flash-agentx-perf -n ${NAMESPACE}
+# 3. wait for the pod, then follow and save the log; the summary table is the last thing in it, followed by
+#    RC=<aiperf exit code> and AGENTX_DONE (printed on failure too)
+kubectl wait --for=condition=Ready pod -l job-name=dsv41-flash-agentx-perf -n ${NAMESPACE} --timeout=30m
+kubectl logs -f job/dsv41-flash-agentx-perf -n ${NAMESPACE} | tee perf-c${CONCURRENCY}.log
+
+# 4. clean up only after the log shows AGENTX_DONE (or the Job has completed or failed): its name is fixed
+kubectl get job dsv41-flash-agentx-perf -n ${NAMESPACE}
 kubectl delete job dsv41-flash-agentx-perf -n ${NAMESPACE}
 ```
 
 Artifacts are written to an `emptyDir` and are gone when the pod is deleted, so keep the log (the metrics are in the
-summary table; `profile_export_aiperf.csv` is in the pod until then). Delete the Job between runs: its name is fixed.
+summary table). If `kubectl logs -f` disconnects during a long run, run it again; leave the Job in place until the log
+ends with `AGENTX_DONE`.
 
 ## Notes
 
 - **Warmup is part of the run and grows with concurrency.** The agentic scenario completes about 1.07 requests per
   concurrent session before the measured window starts. Warmup sends requests nearly one at a time and speeds up as it
-  goes, so the GPUs look idle at first. At concurrency 1,152 it takes about 110 minutes, so with the 60-minute window the
-  Job runs about 3 hours. At 6,800 (`disagg-b200-agentx`) the Job took about 7 hours 20 minutes end to end;
-  `activeDeadlineSeconds` is 16 hours.
-- **Size the client for the request count.** aiperf keeps every record in memory, about 1 GiB per 1,000 requests; at
-  the default 160 GiB limit it was OOM-killed near 157,000 requests. `disagg-b200-agentx` completes about 362,000
-  requests in the hour, so raise the Job's memory to `requests: 384Gi` and `limits: 768Gi` for it. The other targets
-  stay under 70,000.
+  goes, so the GPUs look idle at first. At 600 (`disagg-h200-agentx`) the Job took about 2.5 hours end to end, and at
+  6,800 (`disagg-b200-agentx`) about 7 hours 20 minutes; `activeDeadlineSeconds` is 16 hours.
+- **Size the client for the request count.** aiperf keeps every record in memory, about 1 GiB per 1,000 requests; with
+  a 160 GiB limit it was OOM-killed near 157,000 requests. `disagg-b200-agentx` completes about 362,000 requests in
+  the hour, so it needs 384Gi / 768Gi (table above). The other targets stay under 70,000.
 - **Keepalive.** At high concurrency hundreds of requests wait for their first token at the end of warmup. The Job
   allows 5 keepalive probes and a 5-minute TCP user timeout (`AIPERF_HTTP_TCP_KEEPCNT`, `AIPERF_HTTP_TCP_USER_TIMEOUT`)
   so aiperf does not drop those connections.

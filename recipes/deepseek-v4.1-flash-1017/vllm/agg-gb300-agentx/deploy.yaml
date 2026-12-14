@@ -149,8 +149,7 @@ spec:
           - --enable-expert-parallel
           - --enable-ep-weight-filter
           - --enable-cumem-allocator
-          # Pin each DP rank's CPU threads and host allocations to its GPU's NUMA node
-          # (+4.4% at 1 hour).
+          # Pin each DP rank's CPU threads and host allocations to its GPU's NUMA node.
           - --numa-bind
           - --attention-config
           - '{"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'

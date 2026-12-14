@@ -139,14 +139,16 @@ spec:
           - --max-num-seqs
           - '64'
           # Admit new prefills every 8th engine step so decode steps are not split by
-          # long agentic prefills (+3.5 decode tok/s/user at the same concurrency).
+          # long agentic prefills (higher decode speed at the same concurrency).
           - --prefill-schedule-interval
           - '8'
           - --enable-multimodal
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557","enable_kv_cache_events":true}'
           # 64 GiB/rank host KV tier: sessions that return after a long tool-call gap
-          # reload their prefix from host memory instead of recomputing it.
+          # reload their prefix from host memory instead of recomputing it. Eager offload
+          # (lazy_offload false), as tuned on vLLM 0.33, whose lazy offload was fixed only in
+          # 0.34; the disaggregated targets use lazy offload.
           - --kv-transfer-config
           - '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":68719476736,"lazy_offload":false}}'
           # Real DSpark acceptance (block verification). perf/README.md gives the benchmark-only

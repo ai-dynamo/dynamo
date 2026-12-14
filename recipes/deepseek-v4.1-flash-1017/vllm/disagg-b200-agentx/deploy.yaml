@@ -14,8 +14,9 @@
 # limitations under the License.
 #
 # DeepSeek-V4.1-Flash-1017 on B200: conditional disaggregation, 1 prefill worker (TP4) + 6 decode workers (DEP4), 28 GPUs.
-# The router sends prompts with more than 64k uncached tokens to the prefill worker and lets decode workers prefill the
-# rest locally (also when the prefill worker holds 32 requests); decode workers admit that local prefill every 8th step.
+# A decode worker prefills a turn itself when the turn's uncached part is under 64k tokens and under 70% of its prompt
+# (a returning session), or when the prefill worker has more than 32 x 32,768 prompt tokens pending; other turns go to
+# the prefill worker. Decode workers admit that local prefill every 8th step.
 # FlashMLA MEGA attention on both roles; a 32 GiB frontend tokenizer cache keeps the frontend from binding at ~90 req/s.
 # DSpark (5 draft tokens, same config on both roles), AgentX trace replay.
 # Each decode worker keeps a 48 GiB per GPU host KV tier (SimpleCPUOffloadConnector, lazy offload) behind the NIXL

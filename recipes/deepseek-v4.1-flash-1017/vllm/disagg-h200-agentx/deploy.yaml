@@ -15,10 +15,11 @@
 #
 # DeepSeek-V4.1-Flash-1017 on H200: conditional disaggregation, 1 prefill worker (TP4) + 3 decode workers (DEP4), 16 GPUs,
 # plus one shared Mooncake KV pool. Decode workers save their KV blocks to the pool, so the prefill worker can load a
-# returning session's prefix instead of recomputing it. That lets the router send nearly every turn (uncached prompt
-# above 256 tokens) to the prefill worker, which relieves the decode workers; they still prefill locally when the prefill
-# worker is busy (48 requests), and admit that local prefill every 8th step. DSpark (5 draft tokens, same config on
-# both roles), AgentX trace replay.
+# returning session's prefix instead of recomputing it. That lets the router send nearly every turn to the prefill
+# worker, which relieves the decode workers: a decode worker prefills a turn itself only when its uncached part is under
+# 256 tokens and under 70% of its prompt, or when the prefill worker has more than 48 batches of prompt tokens pending.
+# Decode workers admit that local prefill every 8th step. DSpark (5 draft tokens, same config on both roles), AgentX
+# trace replay.
 #
 # The pool is 8 GiB per GPU rank (16 ranks, 128 GiB) over TCP. The Mooncake master below must run in the same
 # namespace as the workers; apply this file as a whole.
@@ -28,8 +29,8 @@
 #
 # The master is a bare Pod, as in the measured deployment. A restarted master starts with an empty pool, so a
 # Deployment would not keep the pool alive across a node loss; if you prefer one, wrap this spec in a Deployment with
-# `strategy: Recreate` so two masters never run at once. If the master is gone, requests are still served: pool
-# lookups fail over to recomputing the prefix.
+# `strategy: Recreate` so two masters never run at once. If the master Pod is lost, re-apply this file to recreate it
+# (the new pool starts empty) before restarting any worker: a worker cannot initialize its pool client without it.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -428,9 +429,9 @@ spec:
           - name: model-cache
             mountPath: /model-cache
             readOnly: true
-          - name: model-cache
+          # Per-replica compile cache: the decode replicas do not share one directory on the RWX volume.
+          - name: vllm-cache
             mountPath: /root/.cache/vllm
-            subPath: vllmcache-disagg-decode
           - name: pip-cache
             mountPath: /root/.cache/pip
           - name: mooncake-client
@@ -440,6 +441,8 @@ spec:
         - name: model-cache
           persistentVolumeClaim:
             claimName: shared-model-cache
+        - name: vllm-cache
+          emptyDir: {}
         - name: pip-cache
           emptyDir: {}
         - name: mooncake-client
