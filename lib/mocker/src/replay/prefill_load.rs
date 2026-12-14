@@ -55,10 +55,8 @@ pub fn engine_prefill_load_estimator(args: &MockerConfig) -> Result<ReplayPrefil
 /// Tokens one pass computes for a lone prefill request.
 fn prefill_chunk_tokens(rank: &EngineConfig) -> usize {
     let chunk = match rank.backend {
-        Backend::Sglang => rank
-            .sglang
-            .chunked_prefill_size
-            .min(rank.sglang.max_prefill_tokens),
+        // `max_prefill_tokens` limits admission after a request, not its chunk.
+        Backend::Sglang => rank.sglang.chunked_prefill_size,
         Backend::Vllm | Backend::Trtllm if rank.enable_chunked_prefill => {
             rank.max_num_batched_tokens
         }
@@ -227,6 +225,23 @@ mod tests {
             "timing_model": { "type": "fixed", "prefill_ms": 7.0, "decode_ms": 3.0 }
         }));
         assert_matches_engine(args, 1_000);
+    }
+
+    #[test]
+    fn sglang_max_prefill_tokens_does_not_cap_a_lone_chunk() {
+        let args = args(serde_json::json!({
+            "backend": "sglang",
+            "block_size": 16,
+            "num_gpu_blocks": 512,
+            "timing_model": { "type": "fixed", "prefill_ms": 7.0, "decode_ms": 3.0 },
+            "sglang": {
+                "chunked_prefill_size": 2048,
+                "max_prefill_tokens": 256,
+                "scheduler_select_time_ms": 0.0
+            }
+        }));
+        assert_eq!(predicted_ms(&args, 1_024), 7.0);
+        assert_matches_engine(args, 1_024);
     }
 
     /// Prices a pass by the tokens it computes and the KV it reads, so a
