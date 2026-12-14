@@ -65,6 +65,10 @@ use crate::worker::{
     validate_llm_model_input,
 };
 
+/// Direct raw dispatch sets this request metadata to the selected
+/// [`EndpointType::as_str`](dynamo_model_card::endpoint_type::EndpointType::as_str) value.
+pub const RAW_ENDPOINT_METADATA_KEY: &str = "dynamo.endpoint";
+
 /// Delay after the first failed probe, and before the first probe of an engine
 /// that stopped serving. It doubles after each failed probe and each time the
 /// engine is lost, until the engine has served for `REPROBE_MAX_DELAY`.

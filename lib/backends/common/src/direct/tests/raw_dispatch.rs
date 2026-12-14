@@ -34,14 +34,16 @@ impl crate::RawEngine for FakeRaw {
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<Value, DynamoError>>, DynamoError> {
         if let Some(prompt) = request.get("prompt") {
-            assert_eq!(ctx.endpoint(), Some(crate::EndpointType::Completion));
+            assert_eq!(ctx.metadata()[RAW_ENDPOINT_METADATA_KEY], "completion");
+            assert_eq!(ctx.metadata()["trace"], "kept");
+            assert!(request.get(RAW_ENDPOINT_METADATA_KEY).is_none());
             let response = json!({
                 "id": ctx.id(), "created": 1, "object": "text_completion", "model": "speech",
                 "choices": [{"index": 0, "text": prompt, "finish_reason": "stop", "logprobs": null}]
             });
             return Ok(futures::stream::iter([Ok(response)]).boxed());
         }
-        assert_eq!(ctx.endpoint(), Some(crate::EndpointType::Audios));
+        assert_eq!(ctx.metadata()[RAW_ENDPOINT_METADATA_KEY], "audios");
         if request["input"] == "stall" {
             return std::future::pending().await;
         }
@@ -130,7 +132,9 @@ async fn serves_typed_requests_until_shutdown() {
         .direct_dispatch::<NvCreateCompletionRequest, Annotated<NvCreateCompletionResponse>>()
         .unwrap();
     let completion = serde_json::from_value(json!({"model": "speech", "prompt": "hello"})).unwrap();
-    let request = Context::new(AddressedRequest::for_instance(completion, instance.clone()));
+    let mut request = Context::new(AddressedRequest::for_instance(completion, instance.clone()));
+    request.insert_metadata(RAW_ENDPOINT_METADATA_KEY, "audios");
+    request.insert_metadata("trace", "kept");
     let mut stream = completions.generate(request).await.unwrap();
     let response = stream.next().await.unwrap().data.unwrap();
     assert_eq!(response.inner.choices[0].text, "hello");

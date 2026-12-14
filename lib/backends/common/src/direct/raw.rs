@@ -8,12 +8,13 @@ use dynamo_frontend_protocols::openai::{
     chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
     completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
 };
+use dynamo_model_card::endpoint_type::EndpointType;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
+use crate::RawEngine;
 use crate::adapter::RawEngineAdapter;
 use crate::error::{invalid_argument, stream_incomplete};
-use crate::{EndpointType, RawEngine};
 
 const SUPPORTED: ModelType = ModelType::Chat
     .union(ModelType::Completions)
@@ -81,7 +82,7 @@ impl<T: RawRequest> StreamingDispatch<T, Annotated<T::Response>> for RawDispatch
         &self,
         request: SingleIn<AddressedRequest<T>>,
     ) -> Result<ManyOut<Annotated<T::Response>>, Error> {
-        let (addressed, context) = request.into_parts();
+        let (addressed, mut context) = request.into_parts();
         let timeout = addressed.establish_timeout();
         let (request, _, instance) = addressed.into_parts();
         let (id, engine) = routed_engine(&self.engines, instance)?;
@@ -89,16 +90,13 @@ impl<T: RawRequest> StreamingDispatch<T, Annotated<T::Response>> for RawDispatch
         let setup = async move {
             let value = serde_json::to_value(request)
                 .map_err(|_| invalid_argument("cannot encode raw request"))?;
+            context.insert_metadata(RAW_ENDPOINT_METADATA_KEY, T::ENDPOINT.as_str());
             RawEngineAdapter::new(engine)
-                .generate_with(
-                    Context::rejoin(value, context),
-                    Some(T::ENDPOINT),
-                    |value| {
-                        // Serde errors can include the entire offending payload.
-                        serde_json::from_value(value)
-                            .map_err(|_| stream_incomplete("invalid raw response"))
-                    },
-                )
+                .generate_with(Context::rejoin(value, context), |value| {
+                    // Serde errors can include the entire offending payload.
+                    serde_json::from_value(value)
+                        .map_err(|_| stream_incomplete("invalid raw response"))
+                })
                 .await
         };
         // The adapter starts its cancellation monitor once the engine returns a stream.

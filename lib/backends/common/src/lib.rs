@@ -52,7 +52,7 @@ pub mod worker;
 mod test_utils;
 pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;
-pub use dynamo_model_card::{endpoint_type::EndpointType, model_type::ModelInput};
+pub use dynamo_model_card::model_type::ModelInput;
 pub use engine::{
     AsyncEngineContext, BootstrapInfo, CompletionUsage, ComponentSnapshot, EngineConfig,
     FinishReason, FirstTokenNotifier, GenerateContext, GuidedDecodingOptions, HEALTH_CHECK_KEY,
