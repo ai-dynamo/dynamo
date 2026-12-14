@@ -55,7 +55,8 @@ fn reference_policy_factory() -> WorkerSelectionPolicyFactory {
 }
 
 /// Costs uncached blocks and load and, with `copy_credit > 0`, credits the blocks each worker can
-/// copy from another worker. Reading `KV_COPY` commits the booked worker to its copy.
+/// copy from another worker. Reading `KV_COPY` makes the booked worker's copy the one its cost
+/// counted.
 struct CopyCreditScorer {
     copy_credit: f64,
 }

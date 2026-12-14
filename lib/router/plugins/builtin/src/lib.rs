@@ -195,7 +195,7 @@ worker_selection:
             "worker_selection:\n  prefill:\n    type: kvcr\n    hints:\n      - type: kv_fetch\n",
         );
         let error = listed.err().expect("an entry with hints fails").to_string();
-        assert!(error.contains("hints"), "{error}");
+        assert!(error.contains("unknown field `hints`"), "{error}");
     }
 
     /// An unknown parameter key is a mistake, most often a misremembered threshold name. It must

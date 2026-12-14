@@ -57,7 +57,9 @@ fn local_core_with(
 }
 
 /// Stands in for the `kv.fetch` hint the builtin `kvcr` policy attaches: it sends the booked
-/// worker's copy as `kv.fetch@1.0`.
+/// worker's copy as `kv.fetch@1.0`. The scheduler cannot depend on `dynamo-kv-router`, so this
+/// copies `KvFetch`; `kvcr_fetches_the_booked_workers_copy_when_it_adds_blocks` and the mocker's
+/// `kvcr_sends_kv_fetch_without_copy_credit` run the real one.
 struct TestFetch;
 
 impl dynamo_worker_selection::experimental::hint::SelectionHint for TestFetch {
@@ -4994,13 +4996,18 @@ mod attached_hints {
     }
 
     #[tokio::test]
-    async fn workers_without_router_hint_get_no_hint() {
+    async fn a_booked_worker_without_router_hint_gets_no_hint() {
         let _serial = SERIAL.lock().await;
-        let (core, _entry, tokens) = hint_policy_fixture(policy(overlap, record), |_| {}).await;
+        // Worker 1 can receive hints, so the partition builds them; worker 2 cannot.
+        let (core, _entry, tokens) = hint_policy_fixture(policy(overlap, record), |request| {
+            if request.worker_id == 1 {
+                hint_capable(request);
+            }
+        })
+        .await;
         let before = RECORDED.load(Ordering::SeqCst);
         let response = reserve_pinned(&core, "to-worker-2", &tokens, 2).await;
         assert!(response.kv_hint.is_none());
-        // A worker that can't receive hints gets none built.
         assert_eq!(RECORDED.load(Ordering::SeqCst), before);
     }
 
@@ -5067,19 +5074,19 @@ mod attached_hints {
     async fn attached_hints_are_numbered_in_attach_order_and_none_is_skipped() {
         let _serial = SERIAL.lock().await;
         // The fetch rule attaches only to picks of worker 2; the recorder to every pick.
-        fn record_then_fetch(picker: LowestCostPicker) -> impl WorkerPicker {
+        fn fetch_then_record(picker: LowestCostPicker) -> impl WorkerPicker {
             picker
-                .attach_hint(WorkerInputs::NONE, |_, _, _| Some(Recorder))
                 .attach_hint(WorkerInputs::NONE, |_, rows, picked| {
                     (rows.candidates()[picked].worker().worker_id == 2).then_some(TestFetch)
                 })
+                .attach_hint(WorkerInputs::NONE, |_, _, _| Some(Recorder))
         }
         let (core, _entry, tokens) =
-            hint_policy_fixture(policy(overlap, record_then_fetch), hint_capable).await;
+            hint_policy_fixture(policy(overlap, fetch_then_record), hint_capable).await;
         let to_2 = reserve_pinned(&core, "to-worker-2", &tokens, 2).await;
         assert_eq!(
             actions(&to_2.kv_hint.expect("both hints")),
-            ["a1:test.record", "a2:kv.fetch"]
+            ["a1:kv.fetch", "a2:test.record"]
         );
         let to_1 = reserve_pinned(&core, "to-worker-1", &tokens, 1).await;
         assert_eq!(
