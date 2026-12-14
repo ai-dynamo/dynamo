@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: engine-primary vLLM with the Dynamo native sidecar
+# Engine-primary vLLM with the Dynamo native sidecar
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
@@ -36,6 +36,7 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
+          # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
           image: vllm/vllm-openai:<tag>
           securityContext:
             runAsUser: 0
@@ -122,6 +123,7 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
+          # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
           image: vllm/vllm-openai:<tag>
           securityContext:
             runAsUser: 0

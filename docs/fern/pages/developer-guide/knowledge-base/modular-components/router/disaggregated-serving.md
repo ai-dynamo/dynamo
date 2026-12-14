@@ -71,29 +71,6 @@ await prefill_endpoint.serve_endpoint(prefill_handler.generate)
 
 The following diagram shows an overview of the major components in disaggregated serving:
 
-```mermaid
-graph TD
-    HTTP[HTTP]
-    ROUTER[Router]
-    PREFILL[Prefill Worker]
-    DECODE[Decode Worker]
-
-    classDef worker_style fill:#f3e5f5,stroke:#333,stroke-width:2px,color:#333;
-    classDef router_style fill:#2e8b57,stroke:#333,stroke-width:2px,color:#fff;
-
-    class PREFILL,DECODE worker_style
-    class ROUTER router_style
-
-    HTTP <--> |"request/response"| ROUTER
-    ROUTER --> |"1. send to prefill"| PREFILL
-    PREFILL --> |"2. return NIXL metadata"| ROUTER
-    ROUTER --> |"3. send with metadata"| DECODE
-    DECODE --> |"4. stream response"| ROUTER
-
-    PREFILL -.-> |"publish kv events"| ROUTER
-
-    linkStyle 0,1,2,3,4 stroke:#8b4513,stroke-width:2px
-    linkStyle 5 stroke:#2196f3,stroke-width:2px
-```
+![A client sends an HTTP request to the frontend. The prefill router sends it to a prefill worker (step 1), which computes the prompt's KV cache and returns transfer metadata (step 2). The router sends the request with that metadata to a decode worker (step 3). The decode worker reads the KV blocks from the prefill worker over NIXL (step 4) and streams tokens back through the frontend to the client (step 5). Both workers publish KV events, which the routers use for later decisions.](../../../../../assets/img/router-disaggregated-flow.svg)
 
 When topology-aware KV transfer is enabled, the prefill router also derives decode `RoutingConstraints` from the selected prefill worker's runtime topology metadata before the request enters the decode router.
