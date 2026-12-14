@@ -138,6 +138,10 @@ impl Controller {
     /// `slot_capacity` and the worker advertises no `max_num_seqs`. Such a worker never counts
     /// as full, so it neither engages nor holds the loop.
     pub fn workers_without_capacity(&self, snapshot: &LoadSnapshot) -> usize {
+        // A YAML `slot_capacity` covers every worker, so there is nothing to count.
+        if self.params.slot_capacity.is_some() {
+            return 0;
+        }
         (0..snapshot.active_requests.len())
             .filter(|&idx| {
                 let advertised = snapshot.slot_capacities.get(idx).copied().flatten();
