@@ -99,6 +99,13 @@ impl<'a> RoutingEligibility<'a> {
         self.reject.is_some()
     }
 
+    /// Preserve the request's placement constraints while ignoring transient load filtering.
+    pub(crate) fn without_overload(mut self) -> Self {
+        self.overloaded_worker_ids = None;
+        self.reject = None;
+        self
+    }
+
     #[inline]
     pub(crate) fn with_affinity_target(mut self, target: WorkerAffinityTarget) -> Self {
         self.affinity_target = Some(target);

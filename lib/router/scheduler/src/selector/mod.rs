@@ -567,6 +567,36 @@ impl<C: WorkerConfigLike> CandidateRowSource for SelectionRowSource<'_, C> {
             self.request.unobserved_worker_load()
         })
     }
+
+    fn prefill_ranks(
+        &self,
+    ) -> dynamo_worker_selection::experimental::prefill_ranks::PrefillRanks<'_> {
+        let mut rows = HashMap::new();
+        self.eligibility
+            .without_overload()
+            .for_each_eligible_worker_rank(self.workers, |worker, config| {
+                let load = self.load(worker);
+                let gpu_cached_tokens = self
+                    .request
+                    .overlap
+                    .tier_overlap_blocks
+                    .device
+                    .get(&worker)
+                    .copied()
+                    .unwrap_or_default()
+                    .saturating_mul(self.block_size as usize);
+                rows.insert(
+                    worker,
+                    dynamo_worker_selection::host::prefill_rank(
+                        self.workers[&worker.worker_id].taints(),
+                        config.max_num_batched_tokens(),
+                        load.is_available().then(|| load.active_prefill_tokens()),
+                        gpu_cached_tokens,
+                    ),
+                );
+            });
+        rows
+    }
 }
 
 impl<C: WorkerConfigLike> ResidentBlockSource for SelectionRowSource<'_, C> {
@@ -932,6 +962,9 @@ fn select_with_policy<C: WorkerConfigLike>(
         Err(SelectionFailure::AllFiltered) => {
             return Err(KvSchedulerError::AllEligibleWorkersFiltered);
         }
+        Err(SelectionFailure::Policy(
+            dynamo_worker_selection::WorkerSelectionPolicyError::NoCapacity,
+        )) => return Err(KvSchedulerError::AllEligibleWorkersOverloaded),
         Err(SelectionFailure::Policy(error)) => return Err(error.into()),
     };
     finish_selection(&source, policy.worker_label(), picked)

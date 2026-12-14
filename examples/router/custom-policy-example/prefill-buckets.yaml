@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+worker_selection:
+  prefill:
+    type: prefill-buckets
+    parameters:
+      default:
+        group: normal-p
+        busy_threshold: 0.80
+      buckets:
+        - name: long-cold
+          group: long-p
+          match:
+            min_input_tokens: 32768
+            cache_hit_ratio_below: 0.25
+          allow_default_borrow: true

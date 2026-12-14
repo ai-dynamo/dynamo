@@ -109,6 +109,17 @@ fn policy_with_rng(
     WorkerSelectionPolicy::new(worker_label, vec![scorer], picker).with_exclusive_affinity(true)
 }
 
+/// Reuse the default cost function with a placement policy that chooses the row.
+pub(super) fn with_picker(
+    config: &SelectionConfig,
+    role: WorkerType,
+    picker: Box<dyn WorkerPicker>,
+) -> WorkerSelectionPolicy {
+    let parameters = role_parameters(config, role, PolicyParameters::from(config));
+    let label = role.default_selector_label();
+    WorkerSelectionPolicy::new(label, vec![scorer::build(&parameters, label)], picker)
+}
+
 /// Factory installed by routing hosts, including hosts without a custom catalog.
 pub fn default_factory() -> WorkerSelectionPolicyFactory {
     Arc::new(|context| {

@@ -181,6 +181,16 @@ A picker declares `DECODE_PROGRESS` and reads `input.decode_progress(row)` throu
 
 It covers single-choice aggregated requests with a positive effective output limit, including one the frontend derives from remaining context. A rank returns `None` when idle, when any active request is prefilling, lacks a limit or lacks a valid observation, without the declaration, and on unsupported hosts such as the standalone EPP. Observations are local to one frontend; `LOAD` and progress can differ during concurrent updates.
 
+### Experimental Prefill Rank View
+
+A picker can declare `WorkerInputs::PREFILL_RANKS` and call
+`plugins::experimental::prefill_ranks::prefill_ranks(input)` to inspect compatible
+ranks before transient overload filtering. The view includes registration taints,
+the active Prefill load and advertised token budget when both are known, and GPU
+prefix-hit tokens for the request. Declare `CACHE` to query the KV index.
+The view lasts for the selection call. Return a row from the picker's candidate
+table to select an eligible rank. See [Prefill Buckets](configuration-and-tuning.md#prefill-buckets).
+
 ## Request Classifier
 
 `RequestClassifier::classify(&mut self, request, workers)` returns the request, or an error to reject it. Dynamo reads `required_worker_inputs` once, at install; with the default `WorkerInputs::NONE`, `workers` is empty.

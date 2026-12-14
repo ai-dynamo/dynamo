@@ -39,7 +39,7 @@ Every replica in a worker set must have the same model deployment card checksum.
 
 ### Worker-Selection Policies
 
-In KV mode, a worker-selection policy picks the worker for each role. The frontend ships `default`, `round-robin`, `random`, `least-loaded`, `dynamo-default-cost-fn`, `kvcr`, `thunderagent`, `dynamo-two-tier-cost-fn` and `dynamo-sticky-min-load`; what each does is in [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies).
+In KV mode, a worker-selection policy picks the worker for each role. See [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies) for the policies the frontend ships.
 
 ```yaml
 worker_selection:
@@ -53,6 +53,26 @@ python3 -m dynamo.frontend --router-policy-config worker-selection.yaml
 ```
 
 An omitted role uses the built-in selector. To compare a policy with `default` without editing the file, set `DYN_ROUTER_WORKER_SELECTION_POLICY`; the full override order is in [Worker Selection](../../../../reference/components/frontend-configuration.mdx#worker-selection). To write your own policy, see [Write Custom Routing Strategies](custom-worker-selection.mdx).
+
+#### Prefill Buckets
+
+**Experimental.** Select `prefill-buckets` under `worker_selection.prefill`.
+Set `DYN_PREFILL_GROUP` on each Prefill worker to its deployment group and use the
+same Prefill endpoint for all groups. The worker publishes the group as a
+`prefill-group=<name>` taint. See the [Prefill buckets configuration](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/prefill-buckets.yaml).
+
+The picker evaluates buckets in configuration order. A bucket can match input
+length, the best GPU prefix hit ratio in the default group, or both. Unmatched
+requests use the default group. Dedicated buckets specify their worker group.
+The picker estimates cache reuse at selection time.
+
+When every compatible default rank has a known active Prefill token estimate
+strictly above `default.busy_threshold * max_num_batched_tokens`, default
+requests can use opted-in groups. A borrowed rank must fit the request's
+estimated uncached tokens within its advertised Prefill token budget. If
+borrowing yields no candidate, the picker tries the default group. The picker
+selects the lowest default cost among the permitted rows. This policy makes its
+decisions at worker selection and uses the router's existing queue ordering.
 
 ## Tune KV-Aware Scoring
 
