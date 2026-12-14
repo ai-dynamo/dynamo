@@ -2141,11 +2141,12 @@ impl Drop for InflightGuard {
         let finish_reason = self.request.finish_reason();
         let start_time = rfc3339_micros(self.started_at);
         let end_time = rfc3339_micros(std::time::SystemTime::now());
-        // The request span carries request_id and model for HTTP handlers; only
-        // span-less callers such as the gRPC services need them on the event.
-        let detached = self.span.is_disabled();
-        let log_request_id = detached.then_some(self.request_id.as_str());
-        let log_model = detached.then_some(self.model.as_str());
+        // The request span carries request_id and model for HTTP handlers. Put them on
+        // the event only when the span has no such field: the gRPC services run
+        // span-less, and a handler's own span may lack `model`.
+        let log_request_id =
+            (!self.span.has_field("request_id")).then_some(self.request_id.as_str());
+        let log_model = (!self.span.has_field("model")).then_some(self.model.as_str());
         match completion {
             RequestCompletion::Error => {
                 let detail = match self.error_type {

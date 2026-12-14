@@ -1348,6 +1348,161 @@ async fn test_frontend_emits_one_info_line_per_request() {
     task.await.unwrap().unwrap();
 }
 
+/// Rerank and classify, like embeddings and pooling, record the request's model, status,
+/// and session on the `http-request` span, including a 400 returned before generation.
+#[tokio::test]
+async fn test_pooling_family_completion_line_carries_request_fields() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    for endpoint in [EndpointType::Classify, EndpointType::Rerank] {
+        service.enable_model_endpoint(endpoint, true).unwrap();
+    }
+    let state = service.state_clone();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let card = ModelDeploymentCard::with_name_only("foo");
+    let engine = Arc::new(UncalledPoolingFamilyEngine {});
+    state
+        .manager()
+        .add_classify_model("foo", card.mdcsum(), engine.clone())
+        .unwrap();
+    state
+        .manager()
+        .add_rerank_model("foo", card.mdcsum(), engine)
+        .unwrap();
+
+    let (captured, guard) = request_log::capture();
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://localhost:{port}/v1/rerank"))
+        .header("x-dynamo-session-id", "session-rerank")
+        .header("x-dynamo-parent-session-id", "parent-rerank")
+        .json(&serde_json::json!({
+            "model": "foo",
+            "query": "query",
+            "documents": ["first", "second"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client
+        .post(format!("http://localhost:{port}/v1/classify"))
+        .json(&serde_json::json!({"model": "foo", "input": "hi", "cache_salt": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    captured.wait_for_completed(2).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed = |endpoint: &str| {
+            let matching: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.is_request_completed()
+                        && event.fields.get("endpoint").map(String::as_str) == Some(endpoint)
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "{endpoint}: {events:#?}");
+            matching[0]
+        };
+        let expectations = [
+            (
+                completed("rerank"),
+                vec![
+                    ("model", "foo"),
+                    ("http_status", "200"),
+                    ("request.outcome", "success"),
+                    ("session_id", "session-rerank"),
+                    ("agent_session_id", "session-rerank"),
+                    ("parent_session_id", "parent-rerank"),
+                ],
+            ),
+            (
+                completed("classify"),
+                vec![
+                    ("model", "foo"),
+                    ("http_status", "400"),
+                    ("request.outcome", "error"),
+                ],
+            ),
+        ];
+        for (event, expect) in expectations {
+            for (key, value) in expect {
+                assert_eq!(
+                    event.span_fields.get(key).map(String::as_str),
+                    Some(value),
+                    "{key}: {event:?}"
+                );
+            }
+        }
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The capture enables every level, so the `responses` handler's debug span, which has
+/// no `model` field, is current when the guard records the model.
+#[tokio::test]
+async fn test_completion_line_keeps_model_under_handler_span() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .enable_chat_endpoints(true)
+        .port(port)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let card = ModelDeploymentCard::with_name_only("spanned");
+    state
+        .manager()
+        .add_chat_completions_model("spanned", card.mdcsum(), Arc::new(CounterEngine {}))
+        .unwrap();
+
+    let (captured, guard) = request_log::capture();
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/responses"))
+        .json(&serde_json::json!({"model": "spanned", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    captured.wait_for_completed(1).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 1, "{events:#?}");
+        let event = completed[0];
+        let model = event
+            .fields
+            .get("model")
+            .or_else(|| event.span_fields.get("model"));
+        assert_eq!(model.map(String::as_str), Some("spanned"), "{event:?}");
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
 /// Wait for the HTTP service to be ready by checking its health endpoint
 async fn wait_for_service_ready(port: u16) {
     let start = tokio::time::Instant::now();

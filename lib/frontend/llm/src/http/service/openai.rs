@@ -1657,7 +1657,6 @@ async fn handler_completions(
     response
 }
 
-#[tracing::instrument(skip_all)]
 async fn completions(
     state: Arc<service_v2::State>,
     request: Context<NvCreateCompletionRequest>,
@@ -1715,7 +1714,6 @@ async fn completions(
 }
 
 /// Handle single prompt completions (original logic)
-#[tracing::instrument(skip_all)]
 async fn completions_single(
     state: Arc<service_v2::State>,
     mut request: Context<NvCreateCompletionRequest>,
@@ -2043,7 +2041,6 @@ where
 }
 
 /// Handle batch prompt completions (multiple prompts with n choices each)
-#[tracing::instrument(skip_all)]
 async fn completions_batch(
     state: Arc<service_v2::State>,
     mut request: Context<NvCreateCompletionRequest>,
@@ -2316,7 +2313,6 @@ async fn completions_batch(
     }
 }
 
-#[tracing::instrument(skip_all)]
 async fn embeddings(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
@@ -2470,7 +2466,6 @@ async fn embeddings(
     Ok(Json(response).into_response())
 }
 
-#[tracing::instrument(skip_all)]
 async fn classify(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
@@ -2582,7 +2577,6 @@ async fn classify(
     Ok(Json(response).into_response())
 }
 
-#[tracing::instrument(skip_all)]
 async fn rerank(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
@@ -2827,7 +2821,6 @@ fn build_pooling_binary_response(
     Ok(builder.body(body)?)
 }
 
-#[tracing::instrument(skip_all)]
 async fn pooling(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
