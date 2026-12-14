@@ -1553,6 +1553,17 @@ class FpmEventRelay:
         """
         ...
 
+    @staticmethod
+    def for_ranks(
+        endpoint: Endpoint, first_rank: int, zmq_endpoints: list[str]
+    ) -> FpmEventRelay:
+        """Subscribe to the ZMQ PUB endpoints of one worker-local group.
+
+        Frames carry DP ranks in ``range(first_rank, first_rank + len(zmq_endpoints))``.
+        TCP and IPC endpoints may be supplied in any order.
+        """
+        ...
+
     def shutdown(self) -> None:
         """Shut down the relay task."""
         ...
@@ -2469,6 +2480,25 @@ def _is_kimi_k3_prompt_hint(hint: str) -> bool: ...
 
 def lora_name_to_id(lora_name: str) -> int:
     """Generate a deterministic integer ID from a LoRA name using blake3 hash."""
+    ...
+
+def b64decode(data: str, start: int = 0) -> bytes:
+    """Strictly decode standard padded base64 from ``data[start:]``.
+
+    Accepts what ``base64.b64decode(s, validate=True)`` accepts, including padding
+    after a complete quartet, which CPython stopped accepting in 3.12.4. Raises
+    ``ValueError`` for anything else, and for a ``start`` past the end. An ASCII
+    ``data`` is read in place and decoded with the GIL released; only allocating
+    the result holds it.
+    """
+    ...
+
+def sha256_hex(data: str) -> str:
+    """Lowercase hex SHA-256 of the UTF-8 bytes of ``data``.
+
+    Equals ``hashlib.sha256(data.encode()).hexdigest()``. An ASCII ``data`` is
+    hashed in place, with the GIL released.
+    """
     ...
 
 def resolve_routing_image_token_id(model_id: str, model_dir: str) -> Optional[int]:
