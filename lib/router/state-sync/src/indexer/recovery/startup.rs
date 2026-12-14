@@ -53,14 +53,26 @@ struct State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Expected {
+    AwaitingDiscovery,
     Legacy(u64),
     Versioned,
 }
 
 impl Expected {
-    pub(super) fn from_status(status: &KvSourceStatus) -> Option<Self> {
+    pub(super) fn from_status(
+        status: &KvSourceStatus,
+        worker: WorkerWithDpRank,
+        view: &KvSourceMembershipView,
+    ) -> Option<Self> {
         match status {
             KvSourceStatus::ActiveRecoverable(source) => Some(Self::Legacy(source.publisher_id)),
+            // Runtime configs can arrive before the event-source discovery snapshot.
+            KvSourceStatus::Missing
+                if view.recovery_expected(&worker) == Some(true)
+                    && view.kv_event_publishing_enabled(worker.worker_id) != Some(false) =>
+            {
+                Some(Self::AwaitingDiscovery)
+            }
             KvSourceStatus::Suppressed => Some(Self::Versioned),
             _ => None,
         }
@@ -361,7 +373,7 @@ mod tests {
             gate.expect(*worker, None);
         }
         for (worker, status) in &view.sources {
-            gate.expect(*worker, Expected::from_status(status));
+            gate.expect(*worker, Expected::from_status(status, *worker, &view));
         }
         drop(view);
         gate.reconciled(cursor);
