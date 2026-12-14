@@ -316,6 +316,34 @@ jobs:
           echo "DD_TAGS=team:dynamo,lane:${lane},framework:$(slug "${LANE_FRAMEWORK}"),suite:$(slug "${LANE_SUITE}")" >> "$GITHUB_ENV"
           echo "Datadog lane tag: ${lane}"
 
+      # AISim downloads its operation-latency tables on first use. A cache keyed
+      # by the dataset revision that the installed AISim pins keeps tests from
+      # waiting for the download and from needing huggingface.co. The steps are
+      # skipped in an image without AISim.
+      - name: Read the AISim data revision
+        id: aisim-data
+        shell: bash
+        run: |
+          if revision="$(python -c "from aisim_core.data.default_systems import op_latency_pin; print(op_latency_pin()[1])" 2>/dev/null)"; then
+            echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+            echo "AISIM_DATA_CACHE=${RUNNER_TEMP}/aisim-data" >> "$GITHUB_ENV"
+          fi
+      - name: Restore the AISim operation-latency tables
+        id: aisim-data-cache
+        if: ${{ steps.aisim-data.outputs.revision != '' }}
+        # A cache failure only costs the download in the next step.
+        continue-on-error: true
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/aisim-data
+          key: aisim-data-${{ steps.aisim-data.outputs.revision }}
+      - name: Fetch the AISim operation-latency tables
+        if: ${{ steps.aisim-data.outputs.revision != '' && steps.aisim-data-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python -c "from aisim_core.data.default_systems import default_systems_path; default_systems_path()"
+
       - name: Run Sanity Check on Runtime Image
         if: ${{ inputs.run_sanity_check }}
         shell: bash

@@ -306,6 +306,51 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   `@/path/to/payload.json` and takes precedence over the backend's default payload.
 </ParamField>
 
+## Forward Pass Metrics publication
+
+<ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="on_change">
+  Workers with Forward Pass Metrics (FPM) enabled use `on_change` by default. Significant load
+  changes can publish once 10 ms have elapsed per rank, and the next eligible sample refreshes
+  stable load after 500 ms. Set `full` to publish every frame to the event plane. Local trace capture
+  and health checks observe the full input stream in either mode.
+  Dynamo ignores surrounding whitespace and accepts either mode case-insensitively.
+  An unrecognized value logs a warning and selects `full`.
+
+  When an engine supplies a shared `iteration_id`, a worker-local publisher prefers the newest
+  unsent iteration held by every rank. A change on any member selects the group once all members
+  meet the minimum interval. The publisher retains up to 16 unsent frames per rank to match
+  skewed arrivals. If a rank reaches its maximum interval without an eligible common iteration,
+  it publishes its own newest unsent frame. Each event keeps its original rank, counters and
+  iteration ID. Multi-node workers sample separately on each node, so their IDs can differ.
+
+  Independent ranks and frames without an iteration ID, including heartbeats and queue snapshots,
+  use per-rank sampling. Heartbeats and the next pass are eligible once the minimum interval
+  has elapsed. A single-rank publisher also considers numbered iterations 0, 1, 16, 17, and so on.
+  Opaque legacy frames pass through. Use `full` for per-pass capture or transport-loss diagnostics.
+
+  A load change qualifies when the scheduled or queued prefill or decode request count crosses
+  zero, or changes by at least 8 requests and 25%. A change of at least 256 tokens and 25% in
+  prefill tokens or decode KV tokens also qualifies. Each rank compares these totals with its
+  last successful publication.
+</ParamField>
+
+<ParamField path="DYN_FPM_MIN_PUBLISH_INTERVAL_MS" type="integer" default="10">
+  In `on_change` mode, sets the minimum time in milliseconds between successful publications for
+  each data-parallel rank. A synchronized group measures this interval from its most recent
+  member publication. For example, `50` caps each rank at 20 frames per second, including during
+  load changes. A first complete group is eligible immediately if no member has published yet.
+  A preceding heartbeat or queue snapshot starts that rank's minimum interval.
+</ParamField>
+
+<ParamField path="DYN_FPM_MAX_PUBLISH_INTERVAL_MS" type="integer" default="500">
+  In `on_change` mode, each rank measures its refresh interval from its last successful publication,
+  or from its first buffered input while waiting for its first complete group. An incoming
+  frame from any rank triggers the check. Only ranks with unsent data need a refresh; a quiet
+  publisher waits for input. A later common iteration resumes aligned publication.
+  Both intervals accept nonnegative integer milliseconds. Empty values use the corresponding
+  default. Invalid values or a minimum above the maximum log a warning and use both defaults.
+</ParamField>
+
 ## Forward Pass Metrics tracing
 
 <ParamField path="DYN_FPM_TRACE" type="boolean">
@@ -497,10 +542,10 @@ See [Request Trace Reference](request-traces.mdx) for compatibility aliases, sin
 One switch controls the NVTX annotations that Dynamo adds to an Nsight Systems timeline, in both the Rust runtime and the Python components. It is off by default.
 
 <ParamField path="DYN_NVTX" type="boolean" default="unset (off)">
-  Enables NVTX ranges and markers in the Rust runtime (frontend HTTP handling, preprocessing, routing, transport, worker ingress and egress) and in the Python components. Accepts `1`, `true`, `on`, or `yes` to enable and `0`, `false`, `off`, `no`, or empty to disable, trimmed and case-insensitive; any other value is an error at startup. The published wheels and container images include the Rust markers. The Python markers need the `nvtx` package from the `ai-dynamo[profiling]` extra; without it, the process logs a warning and starts without them. Replaces `DYN_ENABLE_RUST_NVTX`, which is no longer read.
+  Enables NVTX ranges and markers in the Rust runtime (frontend HTTP handling, preprocessing, routing, transport, worker ingress and egress, and the vLLM, SGLang, and TensorRT-LLM handler ranges) and in the Python components. Every request-scoped range carries a key derived from the request id in its NVTX payload. Accepts `1`, `true`, `on`, or `yes` to enable and `0`, `false`, `off`, `no`, or empty to disable, trimmed and case-insensitive; any other value is an error at startup. The published wheels and container images include the Rust markers. The Python multimodal markers need the `nvtx` package from the `ai-dynamo[profiling]` extra; without it, the process logs a warning and starts without them. Replaces `DYN_ENABLE_RUST_NVTX`, which is no longer read.
 </ParamField>
 
-See [NVTX Profiling](nvtx-profiling.md) for the ranges, how to read the timeline, and the profiling overhead.
+See [NVTX Profiling](nvtx-profiling.md) for the ranges, the request key, how to read the timeline, and the profiling overhead.
 
 ## Related
 

@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::residency::{
-    ResetScope, ResidencyDomain, ResidencyOwner, StorageTier, UnsupportedResidencyDomain,
-    WireResidencyDomain,
+    KvCacheGroupTag, ResetScope, ResidencyDomain, ResidencyOwner, StorageTier,
+    UnsupportedResidencyDomain, WireResidencyDomain,
 };
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
@@ -57,6 +57,26 @@ pub enum KvCacheEventData {
     Cleared,
 }
 
+impl KvCacheEventData {
+    /// Stored blocks or removed hashes; a clear names none.
+    pub fn block_count(&self) -> usize {
+        match self {
+            Self::Stored(data) => data.blocks.len(),
+            Self::Removed(data) => data.block_hashes.len(),
+            Self::Cleared => 0,
+        }
+    }
+}
+
+/// Routing blocks plus native alias entries: the unit of event batch limits.
+pub(crate) fn event_block_count(
+    data: &KvCacheEventData,
+    mapping: Option<&BlockIdMappingUpdate>,
+) -> usize {
+    data.block_count()
+        .saturating_add(mapping.map_or(0, |m| m.stored.len() + m.removed.len()))
+}
+
 /// Represents the data associated with a stored cache event.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct KvCacheStoreData {
@@ -91,6 +111,24 @@ pub struct KvCacheRemoveData {
 // ------
 // Router Event Types
 // ------
+
+/// A native engine block and the canonical ID used by the routing index.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockIdMapping {
+    pub native: ExternalSequenceBlockHash,
+    pub routing: ExternalSequenceBlockHash,
+}
+
+/// Native alias changes for the event's owner and storage tier.
+///
+/// Presence identifies a translated source even when neither list changes.
+/// Aliases must travel with no-op routing events: another native block can keep
+/// a canonical block resident after this alias is removed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockIdMappingUpdate {
+    pub stored: Vec<BlockIdMapping>,
+    pub removed: Vec<ExternalSequenceBlockHash>,
+}
 
 /// Errors that can occur during KV Cache Event processing.
 ///
@@ -155,9 +193,27 @@ pub struct RouterEvent {
     /// Session that triggered this store or reuse report, if provided by the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Native transfer identities, independent of the routing index's IDs.
+    /// Boxed so native-only events do not carry the two alias vectors inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id_mapping: Option<Box<BlockIdMappingUpdate>>,
+    /// Set when the event describes recurrent state rather than attention
+    /// blocks: its hashes name complete recurrent checkpoints. Absent on the
+    /// legacy wire and for attention-group events. Named MessagePack only, as
+    /// for `state_source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_group: Option<KvCacheGroupTag>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RouterEvent>() <= 208);
+
 impl RouterEvent {
+    /// Routing blocks plus native alias entries: the unit of event batch limits.
+    pub fn block_count(&self) -> usize {
+        event_block_count(&self.event.data, self.block_id_mapping.as_deref())
+    }
+
     /// Create a new `RouterEvent`.
     ///
     /// ### Arguments
@@ -192,10 +248,22 @@ impl RouterEvent {
             worker_id,
             state_source: None,
             session_id: None,
+            block_id_mapping: None,
             storage_tier,
             residency_domain: WireResidencyDomain::explicit(residency_domain),
             event,
+            kv_cache_group: None,
         }
+    }
+
+    /// Tag the event as describing recurrent checkpoints instead of attention
+    /// blocks. The wire residency domain becomes `<domain>+kv_cache_group`, so
+    /// consumers that do not know the tag drop the event instead of indexing
+    /// it as attention residency.
+    pub fn with_kv_cache_group(mut self, kv_cache_group: KvCacheGroupTag) -> Self {
+        self.kv_cache_group = Some(kv_cache_group);
+        self.residency_domain = std::mem::take(&mut self.residency_domain).tagged();
+        self
     }
 
     /// Create a CacheOwner event with its required stable state source.
@@ -259,6 +327,17 @@ impl RouterEvent {
     }
 
     pub fn targets_primary(&self) -> Result<bool, UnsupportedResidencyDomain> {
+        if matches!(self.residency_domain, WireResidencyDomain::KnownTagged(_))
+            && self.kv_cache_group.is_none()
+        {
+            return Err(UnsupportedResidencyDomain);
+        }
+        if self.kv_cache_group.is_some() {
+            // A tagged event never targets the attention indexes. One whose
+            // domain does not resolve is unsupported like an untagged one.
+            self.resolved_residency_domain()?;
+            return Ok(false);
+        }
         if let Some(scope) = self.reset_scope()? {
             return Ok(!matches!(
                 scope,
@@ -273,7 +352,42 @@ impl RouterEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::residency::KvCacheGroupKind;
     use dynamo_kv_hashing::routing::compute_block_hash;
+
+    #[test]
+    fn alias_payload_preserves_named_wire_shape() {
+        for mapping in [
+            None,
+            Some(serde_json::json!({"stored": [], "removed": []})),
+            Some(serde_json::json!({
+                "stored": [{"native": u64::MAX, "routing": 123}],
+                "removed": [7]
+            })),
+        ] {
+            let mut wire = serde_json::json!({
+                "worker_id": 7,
+                "storage_tier": "device",
+                "residency_domain": "worker",
+                "event": {
+                    "event_id": 45,
+                    "dp_rank": 0,
+                    "data": {"removed": {"block_hashes": []}}
+                }
+            });
+            if let Some(mapping) = mapping {
+                wire["block_id_mapping"] = mapping;
+            }
+            let event: RouterEvent =
+                rmp_serde::from_slice(&rmp_serde::to_vec_named(&wire).unwrap()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+            let encoded = rmp_serde::to_vec_named(&event).unwrap();
+            assert_eq!(
+                rmp_serde::from_slice::<serde_json::Value>(&encoded).unwrap(),
+                wire
+            );
+        }
+    }
 
     mod residency_domain_compat {
         use super::*;
@@ -311,6 +425,139 @@ mod tests {
                     blocks: Vec::new(),
                 }),
             )
+        }
+
+        /// A consumer that predates `kv_cache_group` (modelled by a RouterEvent
+        /// whose domain parser knows only `worker` / `cache_owner`) must not
+        /// turn a recurrent-group store into an attention store.
+        #[derive(Deserialize)]
+        struct PreTagRouterEvent {
+            #[allow(dead_code)]
+            worker_id: WorkerId,
+            #[serde(default)]
+            residency_domain: Option<String>,
+            #[allow(dead_code)]
+            event: KvCacheEvent,
+        }
+
+        #[test]
+        fn unknown_recurrent_kind_preserves_the_rest_of_a_wire_batch() {
+            let dense = RouterEvent::new(
+                7,
+                KvCacheEvent {
+                    event_id: 1,
+                    dp_rank: 0,
+                    data: KvCacheEventData::Cleared,
+                },
+            );
+            let tagged = dense.clone().with_kv_cache_group(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            });
+            let mut wire = serde_json::to_value(vec![tagged, dense]).unwrap();
+            assert_eq!(
+                wire[0]["kv_cache_group"]["kind"],
+                serde_json::json!("recurrent_checkpoint")
+            );
+            wire[0]["kv_cache_group"]["kind"] = serde_json::json!("future_recurrent_kind");
+            let decoded: Vec<RouterEvent> = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(
+                decoded[0].kv_cache_group.unwrap().kind,
+                KvCacheGroupKind::Unknown
+            );
+            assert!(!decoded[0].targets_primary().unwrap());
+            assert!(decoded[1].targets_primary().unwrap());
+            let mut malformed = decoded[0].clone();
+            malformed.kv_cache_group = None;
+            assert!(malformed.targets_primary().is_err());
+        }
+
+        #[test]
+        fn tagging_names_a_missing_domain_as_worker() {
+            let mut event = RouterEvent::new(
+                7,
+                KvCacheEvent {
+                    event_id: 1,
+                    dp_rank: 0,
+                    data: KvCacheEventData::Cleared,
+                },
+            );
+            event.residency_domain = WireResidencyDomain::Missing;
+            let tagged = event.with_kv_cache_group(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            });
+            let wire = serde_json::to_value(&tagged).unwrap();
+            assert_eq!(wire["residency_domain"], "worker+kv_cache_group");
+        }
+
+        #[test]
+        fn tagged_events_are_unsupported_for_pre_tag_consumers_and_parsed_by_new_ones() {
+            let tagged = RouterEvent::with_storage_tier(7, stored(1), StorageTier::HostPinned)
+                .with_kv_cache_group(KvCacheGroupTag {
+                    kind: KvCacheGroupKind::RecurrentCheckpoint,
+                });
+            let bytes = rmp_serde::to_vec_named(&tagged).unwrap();
+
+            let old: PreTagRouterEvent = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(
+                old.residency_domain.as_deref(),
+                Some("worker+kv_cache_group")
+            );
+            // The pre-tag parser maps that string to Unknown, i.e. unsupported.
+            assert!(
+                WireResidencyDomain::from_wire_str("worker").is_some()
+                    && !matches!(
+                        serde_json::from_value::<WireResidencyDomain>(serde_json::json!(
+                            "worker+something_else"
+                        ))
+                        .unwrap(),
+                        WireResidencyDomain::Known(_) | WireResidencyDomain::KnownTagged(_)
+                    )
+            );
+
+            let new: RouterEvent = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(
+                new.resolved_residency_domain().unwrap(),
+                ResidencyDomain::Worker
+            );
+            assert_eq!(new.kv_cache_group, tagged.kv_cache_group);
+            assert!(!new.targets_primary().unwrap());
+
+            let untagged = RouterEvent::with_storage_tier(7, stored(1), StorageTier::HostPinned);
+            let bytes = rmp_serde::to_vec_named(&untagged).unwrap();
+            let old: PreTagRouterEvent = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(old.residency_domain.as_deref(), Some("worker"));
+        }
+
+        /// A tag keeps an event off the attention indexes; it does not make
+        /// an event whose domain does not resolve a supported one.
+        #[test]
+        fn a_tagged_event_with_an_unresolved_domain_is_unsupported() {
+            let tag = KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            };
+            let tagged = RouterEvent::with_storage_tier(7, stored(1), StorageTier::HostPinned)
+                .with_kv_cache_group(tag);
+            assert!(!tagged.targets_primary().unwrap());
+
+            for domain in [
+                WireResidencyDomain::Unknown("future_domain+kv_cache_group".into()),
+                WireResidencyDomain::Invalid,
+            ] {
+                let mut unresolved = tagged.clone();
+                unresolved.residency_domain = domain;
+                assert!(unresolved.targets_primary().is_err());
+            }
+
+            // A cache owner holds nothing on Device, tagged or not.
+            let on_device = RouterEvent::with_residency_domain(
+                7,
+                stored(1),
+                StorageTier::Device,
+                ResidencyDomain::CacheOwner,
+            )
+            .with_kv_cache_group(tag);
+            assert!(on_device.targets_primary().is_err());
         }
 
         #[test]

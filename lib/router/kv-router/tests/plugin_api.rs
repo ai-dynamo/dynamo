@@ -98,6 +98,10 @@ impl RequestClassifier for ContractClassifier {
         Ok(request)
     }
 
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::OUTPUT_HASHES
+    }
+
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
@@ -112,6 +116,13 @@ impl RequestClassifier for ContractClassifier {
         }
         Some(Arc::new(Open))
     }
+}
+
+fn _assert_request_inputs_reexported(progress: &RequestProgress) {
+    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
+    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
+    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
+    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(
@@ -192,4 +203,51 @@ fn active_requests_pickers_select_through_the_hosted_api() {
     assert_eq!(selected, 4);
     let _: Result<WorkerId, SelectionFailure> =
         picker.select(&[], None, &HostedSelectionRequest::new(0));
+}
+
+/// Picks the first CPU row, reading each row's device with no input group.
+struct CpuFirstPicker;
+
+impl WorkerPicker for CpuFirstPicker {
+    fn pick(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        (0..input.len())
+            .find(|&row| input.device(row) == Some(WorkerDevice::Cpu))
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("no CPU row"))
+    }
+}
+
+#[test]
+fn pickers_read_the_hosts_worker_devices() {
+    let Ok(picker) = WorkerSelectionPolicy::new("encode", Vec::new(), Box::new(CpuFirstPicker))
+        .into_hosted_picker()
+    else {
+        panic!("a picker-only policy runs hosted");
+    };
+    let lookups = std::cell::Cell::new(0);
+    let devices = |worker_id: u64| {
+        lookups.set(lookups.get() + 1);
+        match worker_id {
+            4 => Some(WorkerDevice::Cpu),
+            6 => Some(WorkerDevice::Accelerator),
+            _ => None,
+        }
+    };
+    let selected = picker
+        .select_with_devices(
+            &[2, 6, 4, 8],
+            None,
+            &devices,
+            &HostedSelectionRequest::new(0),
+        )
+        .unwrap();
+    assert_eq!(selected, 4);
+    assert_eq!(
+        lookups.get(),
+        3,
+        "the host looks up only the rows the picker reads"
+    );
 }

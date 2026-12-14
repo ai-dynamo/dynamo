@@ -16,6 +16,7 @@ Usage:
 """
 
 import asyncio
+import functools
 import logging
 import os
 from collections.abc import Callable
@@ -31,11 +32,18 @@ from dynamo.common.http.url_validator import (
     check_remote_url_allowed,
     validate_media_url,
 )
+from dynamo.common.multimodal.codec_errors import (
+    MEDIA_SIGNATURE_BYTES,
+    SOUNDFILE_ERRORS,
+    raise_if_invalid_audio,
+    raise_if_not_media,
+)
 from dynamo.common.multimodal.image_loader import (
     INKLING2_MODEL_TYPES,
     ImageLoader,
     inkling2_rgb,
 )
+from dynamo.common.multimodal.media_source import decode_data_uri_head
 
 logger = logging.getLogger(__name__)
 
@@ -100,8 +108,11 @@ def configure_vllm_media_connector(model_config: Any = None) -> None:
 # Lazy registration — only register if vLLM is available.
 try:
     from urllib3.util import parse_url
-    from vllm.multimodal.image import convert_image_mode, normalize_image
     from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    from vllm.multimodal.media.audio import AudioMediaIO
+    from vllm.multimodal.media.image import ImageMediaIO
+
+    from dynamo.common.multimodal.vllm_image import vllm_rgb
 
     @MEDIA_CONNECTOR_REGISTRY.register("dynamo")
     class DynamoMediaConnector(MediaConnector):
@@ -120,9 +131,7 @@ try:
             if image_kwargs.get(DYNAMO_IMAGE_RGB_PROFILE_KEY) == _INKLING2_RGB_PROFILE:
                 self._image_loader = _get_shared_inkling2_image_loader()
             else:
-                self._image_loader = _get_shared_image_loader(
-                    lambda image: convert_image_mode(normalize_image(image), "RGB")
-                )
+                self._image_loader = _get_shared_image_loader(vllm_rgb)
 
         async def fetch_image_async(
             self,
@@ -136,8 +145,17 @@ try:
             url_spec = parse_url(image_url)
             if url_spec.scheme and url_spec.scheme.lower().startswith("http"):
                 self._assert_url_in_allowed_media_domains(url_spec)
+            # vLLM merges these options from the server config, its renderer
+            # and the request. The loader returns RGB, so only the background
+            # colour applies here; image_mode keeps its old handling below.
+            background = ImageMediaIO(
+                **self.media_io_kwargs.get("image", {})
+            ).rgba_background_color
+            to_rgb: Callable[[Image.Image], Image.Image] | None = None
+            if background != (255, 255, 255):
+                to_rgb = functools.partial(vllm_rgb, background=background)
             try:
-                img = await self._image_loader.load_image(image_url)
+                img = await self._image_loader.load_image(image_url, to_rgb=to_rgb)
             except (UrlValidationError, HttpStatusError, HttpConfigurationError):
                 # These are deliberate client-error verdicts, not signals that
                 # another loader should retry the same rejected URL.
@@ -184,9 +202,20 @@ try:
             policy = UrlValidationPolicy.from_env()
             await validate_media_url(url, policy)
             if url[:5].lower() == "data:":
-                return await super().load_from_url_async(
-                    url, media_io, fetch_timeout=fetch_timeout
-                )
+                try:
+                    return await super().load_from_url_async(
+                        url, media_io, fetch_timeout=fetch_timeout
+                    )
+                except SOUNDFILE_ERRORS as exc:
+                    if isinstance(media_io, AudioMediaIO):
+                        raise_if_invalid_audio(exc)
+                    raise
+                except ImportError as exc:
+                    if isinstance(media_io, AudioMediaIO):
+                        raise_if_not_media(
+                            exc, decode_data_uri_head(url, MEDIA_SIGNATURE_BYTES)
+                        )
+                    raise
             url_spec = parse_url(url)
             if not (url_spec.scheme and url_spec.scheme.lower() in ("http", "https")):
                 return await super().load_from_url_async(
@@ -205,7 +234,16 @@ try:
                 policy=policy,
                 max_bytes=min(limits) if limits else None,
             )
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            try:
+                return await asyncio.to_thread(media_io.load_bytes, content)
+            except SOUNDFILE_ERRORS as exc:
+                if isinstance(media_io, AudioMediaIO):
+                    raise_if_invalid_audio(exc)
+                raise
+            except ImportError as exc:
+                if isinstance(media_io, AudioMediaIO):
+                    raise_if_not_media(exc, content)
+                raise
 
     logger.debug("Registered 'dynamo' MediaConnector with vLLM")
 

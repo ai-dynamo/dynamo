@@ -47,7 +47,7 @@ Dynamo supports two ways to connect an inference engine to the request plane:
 
 - An **integrated backend** runs the Dynamo worker and inference engine in the
   same process.
-- An **experimental sidecar backend** runs a stock inference engine server
+- A **sidecar backend** runs a stock inference engine server
   beside a CPU-only Dynamo sidecar. The request plane calls the engine's native
   gRPC API directly, while discovery and events flow through the sidecar.
 
