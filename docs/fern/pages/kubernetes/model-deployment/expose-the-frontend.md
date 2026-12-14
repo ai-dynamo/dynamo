@@ -54,12 +54,12 @@ To skip an Ingress and use a cloud load balancer directly, create a second Servi
 
 ```bash
 kubectl expose service <name>-frontend \
-  --name=<name>-frontend-lb --type=LoadBalancer \
+  --name=<name>-frontend-lb --type=LoadBalancer --target-port=http \
   --labels=app.kubernetes.io/name=<name>-frontend-lb \
   -n <namespace> --dry-run=client -o yaml > <name>-frontend-lb.yaml
 ```
 
-`--labels` replaces the labels that would otherwise be copied from `<name>-frontend`, so the new Service does not carry the operator's Dynamo discovery labels.
+`--target-port=http` routes to the Frontend container's named HTTP port, including when `DYN_HTTP_PORT` sets a custom port. The Service still exposes port 8000. `--labels` replaces the labels that would otherwise be copied from `<name>-frontend`, so the new Service does not carry the operator's Dynamo discovery labels.
 
 If your cloud needs load-balancer annotations, add them under `metadata.annotations` in `<name>-frontend-lb.yaml` now. Some annotations are read only when the Service is created. For example, the [AWS Load Balancer Controller](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/service/annotations/) says to set `service.beta.kubernetes.io/aws-load-balancer-type` at creation, and changing it on an existing Service can leave the load balancer misconfigured. To change such an annotation later, delete the Service and create it again. Then create the Service and wait for its address:
 
