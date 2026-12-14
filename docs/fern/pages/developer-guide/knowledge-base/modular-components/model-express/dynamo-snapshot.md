@@ -50,7 +50,7 @@ The DGD reports progress in `status.checkpoints.<component>`, with `ready` and `
 |---|---|
 | vLLM | Supported with a caveat: single-node, single- and multi-GPU |
 | SGLang | Supported with a caveat: single-node, single- and multi-GPU |
-| TensorRT-LLM | **Experimental**: aggregated text workers only |
+| TensorRT-LLM | **Experimental**: aggregated text workers only; the worker turns metrics publishing off (`--publish-metrics`, `--publish-per-request-metrics` and forward-pass metrics) |
 
 The [compatibility page](../../../../reference/general/compatibility.mdx) has the current status per engine.
 
