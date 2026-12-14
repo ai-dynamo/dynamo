@@ -220,6 +220,8 @@ jobs:
         ${{ github.ref_name == 'main' && format('main-vllm-runtime-{0}', github.sha) || '' }}
       test_extra_tags: |
         ${{ github.ref_name == 'main' && 'main-vllm-runtime-test' || '' }}
+      extra_build_args: |
+        DYNAMO_VERSION=1.7.1-nemotron-3.5-decision-8b-post.1
       archive_sources: false
     secrets: inherit
 
