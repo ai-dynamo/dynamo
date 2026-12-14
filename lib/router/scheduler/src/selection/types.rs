@@ -416,6 +416,7 @@ pub struct WorkerPatchRequest {
     pub data_parallel_size: Option<u32>,
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
+    pub max_num_seqs: Option<u64>,
     pub stable_routing_id: Option<String>,
     #[serde(alias = "is_eagle")]
     pub lookahead_tokens: Option<u32>,
@@ -472,6 +473,9 @@ impl WorkerCatalogRecord {
         }
         if patch.total_kv_blocks.is_some() {
             self.total_kv_blocks = patch.total_kv_blocks;
+        }
+        if patch.max_num_seqs.is_some() {
+            self.max_num_seqs = patch.max_num_seqs;
         }
         if patch.stable_routing_id.is_some() {
             self.stable_routing_id = patch.stable_routing_id;

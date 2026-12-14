@@ -1190,6 +1190,38 @@ async fn picker_reads_max_num_seqs_from_the_worker_catalog() {
     core.shutdown();
 }
 
+/// `PATCH /workers/{id}` updates `max_num_seqs` as it does the other advertised capacities,
+/// and a patch that omits it leaves the value unchanged.
+#[tokio::test]
+async fn patched_max_num_seqs_reaches_the_picker() {
+    let (factory, observed) = capturing_policy_factory();
+    let core = core_with_host_and_policy(SelectionHost::default(), Some(factory));
+    core.upsert_worker(WorkerRequest {
+        max_num_seqs: Some(64),
+        ..worker(1)
+    })
+    .await
+    .unwrap();
+
+    for (patch, expected) in [
+        (serde_json::json!({"max_num_seqs": 128}), Some(128)),
+        (serde_json::json!({"total_kv_blocks": 4096}), Some(128)),
+    ] {
+        core.patch_worker(1, serde_json::from_value(patch).expect("worker patch"))
+            .await
+            .expect("patch worker");
+        core.select(select_request()).await.unwrap();
+        let seen = observed
+            .lock()
+            .last()
+            .expect("a selection")
+            .max_num_seqs
+            .clone();
+        assert_eq!(seen, [(1, expected)]);
+    }
+    core.shutdown();
+}
+
 #[rstest::rstest]
 #[case(false)]
 #[case(true)]
