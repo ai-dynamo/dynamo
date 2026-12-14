@@ -12,17 +12,39 @@ pub(crate) fn hosted_request(request: &PreprocessedRequest) -> HostedSelectionRe
 use super::*;
 
 impl RoutingHost {
+    fn migration_allowed_workers(&self, request: &PreprocessedRequest) -> Option<HashSet<u64>> {
+        let excluded = request.migration_state.as_ref()?.excluded_worker_ids();
+        if excluded.is_empty() {
+            return None;
+        }
+        Some(
+            self.inner
+                .client
+                .instance_ids_avail()
+                .into_iter()
+                .filter(|id| !excluded.contains(id))
+                .collect(),
+        )
+    }
+
     pub(super) fn select_hosted_worker(
         &self,
         request: &SingleIn<PreprocessedRequest>,
         target_constraint: Option<AffinityTarget>,
         affinity_target: Option<AffinityTarget>,
     ) -> Result<HostedSelection, Error> {
+        let allowed = if target_constraint.is_none() {
+            self.migration_allowed_workers(request.content())
+        } else {
+            None
+        };
         let preferred_worker = || match affinity_target {
             Some(target) => self.inner.with_selectable_worker_ids(|ids| {
-                ids.binary_search(&target.worker_id)
-                    .is_ok()
-                    .then_some(target.worker_id)
+                (ids.binary_search(&target.worker_id).is_ok()
+                    && allowed
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&target.worker_id)))
+                .then_some(target.worker_id)
             }),
             None => Ok(None),
         };
@@ -52,6 +74,7 @@ impl RoutingHost {
                         &self.inner,
                         picker,
                         request.content(),
+                        allowed.as_ref(),
                         target_constraint
                             .map(|target| target.worker_id)
                             .or(preferred_worker),
@@ -74,6 +97,17 @@ impl RoutingHost {
                             if let Some(worker_id) = preferred_worker {
                                 Ok(worker_id)
                             } else {
+                                let filtered;
+                                let ids = if let Some(allowed) = allowed.as_ref() {
+                                    filtered = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|id| allowed.contains(id))
+                                        .collect::<Vec<_>>();
+                                    filtered.as_slice()
+                                } else {
+                                    ids
+                                };
                                 picker
                                     .select(ids, None, &hosted_request(request.content()))
                                     .map_err(KvSchedulerError::from)
@@ -92,11 +126,12 @@ impl RoutingHost {
             }
             RoutingPolicy::DeviceAwareWeighted => {
                 let preferred_worker = preferred_worker()?;
-                let selection = self.inner.select_device_aware_and_reserve(
+                let selection = self.inner.select_device_aware_and_reserve_within(
                     request.content(),
                     target_constraint
                         .map(|target| target.worker_id)
                         .or(preferred_worker),
+                    allowed.as_ref(),
                 )?;
                 let initial_worker = selection.worker_id();
                 let candidate_count = selection.candidate_count();
@@ -143,6 +178,19 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.lora.is_some())?;
+        let migration_allowed = explicit
+            .is_none()
+            .then(|| self.migration_allowed_workers(request.content()))
+            .flatten();
+        let eligible = |ids: Vec<u64>| {
+            ids.into_iter()
+                .filter(|id| {
+                    migration_allowed
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(id))
+                })
+                .collect::<Vec<_>>()
+        };
         let candidate = self
             .lora
             .as_ref()
@@ -150,8 +198,8 @@ impl RoutingHost {
                 policy.select(
                     request.content(),
                     explicit.map(|pin| pin.worker_id),
-                    &|| self.inner.client.instance_ids_avail(),
-                    &|| self.inner.client.instance_ids_free(),
+                    &|| eligible(self.inner.client.instance_ids_avail()),
+                    &|| eligible(self.inner.client.instance_ids_free()),
                 )
             })
             .transpose()?
@@ -169,9 +217,17 @@ impl RoutingHost {
                 request.content(),
                 target,
                 explicit.map(|pin| pin.worker_id),
-                &|| self.inner.client.instance_ids_avail(),
+                &|| eligible(self.inner.client.instance_ids_avail()),
             )?;
         }
+        let candidate_fallback = match (candidate_fallback, migration_allowed) {
+            (Some(mut candidates), Some(allowed)) => {
+                candidates.retain(|id| allowed.contains(id));
+                Some(candidates)
+            }
+            (candidates, None) => candidates,
+            (None, allowed) => allowed,
+        };
         let (selection, mut operation) = if let Some(target) = candidate_target {
             (
                 HostedSelection {
@@ -295,9 +351,10 @@ impl RoutingHost {
                 staged_kv,
                 "builtin.dispatch_occupancy",
                 &budget,
-                self.inner.dispatch_preselected_prepared(
+                self.inner.dispatch_preselected_within_prepared(
                     request,
                     initial_worker,
+                    candidate_fallback.as_ref(),
                     |request, worker_id| {
                         let occupancy = guard.retarget_worker(worker_id);
                         let target = target_for_worker(worker_id);

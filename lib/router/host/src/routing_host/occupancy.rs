@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{Context, Result};
 use dynamo_runtime::pipeline::{OccupancyReservation, PushRouter, RoutingOccupancyState};
@@ -31,6 +31,7 @@ impl HostedOccupancy {
         router: &PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         picker: &HostedWorkerPicker,
         request: &PreprocessedRequest,
+        allowed_workers: Option<&HashSet<u64>>,
         pinned_worker: Option<u64>,
     ) -> Result<HostedOccupancySelection> {
         if let Some(worker_id) = pinned_worker {
@@ -45,7 +46,10 @@ impl HostedOccupancy {
         }
 
         let request = super::hosted::hosted_request(request);
-        let candidates = router.selectable_worker_ids()?;
+        let mut candidates = router.selectable_worker_ids()?;
+        if let Some(allowed) = allowed_workers {
+            candidates.retain(|id| allowed.contains(id));
+        }
         let selection = self
             .state
             .select_and_reserve_with(&candidates, |occupancy| {

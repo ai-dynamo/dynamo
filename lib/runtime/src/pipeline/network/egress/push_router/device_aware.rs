@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +87,16 @@ where
         request: &T,
         pinned_worker: Option<u64>,
     ) -> anyhow::Result<DeviceAwareSelection> {
+        self.select_device_aware_and_reserve_within(request, pinned_worker, None)
+    }
+
+    /// Select and reserve within the caller's eligible worker set.
+    pub fn select_device_aware_and_reserve_within(
+        &self,
+        request: &T,
+        pinned_worker: Option<u64>,
+        allowed_workers: Option<&HashSet<u64>>,
+    ) -> anyhow::Result<DeviceAwareSelection> {
         anyhow::ensure!(
             self.router_mode == RouterMode::DeviceAwareWeighted,
             "{:?} routing is not DeviceAwareWeighted",
@@ -119,6 +129,17 @@ where
         if instance_ids.is_empty() {
             return Err(self.empty_free_pool_error(&routing_instances));
         }
+        let filtered;
+        let instance_ids = if let Some(allowed) = allowed_workers {
+            filtered = instance_ids
+                .iter()
+                .copied()
+                .filter(|id| allowed.contains(id))
+                .collect::<Vec<_>>();
+            filtered.as_slice()
+        } else {
+            instance_ids
+        };
         let selection = self.device_aware_candidates(request, instance_ids);
         let (decision, counter) = state
             .select_and_admit_device_aware(&selection.candidates, selection.context)

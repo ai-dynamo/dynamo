@@ -181,7 +181,7 @@ pub(crate) fn worker_unavailable_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
 }
 
 // A plain `Disconnected` on the wire, so older frontends still migrate; the retry
-// hint lets a KV-routing frontend exclude the prefill worker instead of decode.
+// hint lets the frontend exclude the prefill worker instead of decode.
 pyo3::create_exception!(dynamo._core, KvTransferFailed, Disconnected);
 
 pub(crate) fn kv_transfer_failed_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
