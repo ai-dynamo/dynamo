@@ -323,11 +323,18 @@ async fn changed_contract_withdraws_on_the_first_health_round() {
 async fn health_check_tracks_estimated_finish_and_detects_down_or_model_change() {
     let server = spawn_server(b"a", 15).await;
     let replica = started_replica(&server).await;
-    assert_eq!(replica.estimated_finish_ms.load(Ordering::Relaxed), 15);
+    assert_eq!(replica.service_ms.load(Ordering::Relaxed), 15);
+    assert_eq!(
+        replica.estimated_finish_ms.load(Ordering::Relaxed),
+        15 + replica.rtt_ms.load(Ordering::Relaxed)
+    );
 
     server.estimate.store(42, Ordering::Relaxed);
     replica.check().await.unwrap();
-    assert_eq!(replica.estimated_finish_ms.load(Ordering::Relaxed), 42);
+    assert_eq!(
+        replica.estimated_finish_ms.load(Ordering::Relaxed),
+        42 + replica.rtt_ms.load(Ordering::Relaxed)
+    );
 
     server.estimate.store(DOWN, Ordering::Relaxed);
     let err = replica.check().await.unwrap_err().to_string();
@@ -354,7 +361,7 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
     );
     let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope7).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 0).unwrap();
-    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET, None).await;
     let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
         rmp_serde::from_slice(&reply.data).unwrap();
     assert_eq!((version, id, status), ("result/1", "request-9", "ok"));
@@ -376,7 +383,7 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
     );
     let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope9).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 1).unwrap();
-    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET, None).await;
     let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
         rmp_serde::from_slice(&reply.data).unwrap();
     assert_eq!((version, id, status), ("result/1", "request-10", "ok"));
@@ -390,7 +397,7 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
 #[tokio::test]
 async fn stock_scheduler_errors_are_text_frames() {
     let request = PolicyRequest::decode(ActionFrame::binary(vec![0x80]), "session", 0).unwrap();
-    let reply = request.predict(down(), BUDGET).await;
+    let reply = request.predict(down(), BUDGET, None).await;
     assert_eq!(reply.kind, ActionFrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: unavailable");
 }
@@ -401,7 +408,7 @@ async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
     let request = PolicyRequest::decode(stock("hang"), "session", 0).unwrap();
     let reply = tokio::time::timeout(
         BUDGET,
-        request.predict(server.client.clone(), Duration::from_millis(100)),
+        request.predict(server.client.clone(), Duration::from_millis(100), None),
     )
     .await
     .expect("a Predict call with no budget must still end");
@@ -483,7 +490,7 @@ async fn tagged_replies_carry_the_scheduler_status() {
     ] {
         let frame = tagged("request-1", remaining_ms, script);
         let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-        let reply = request.predict(server.client.clone(), BUDGET).await;
+        let reply = request.predict(server.client.clone(), BUDGET, None).await;
         let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
             rmp_serde::from_slice(&reply.data).unwrap();
         assert_eq!(
@@ -503,7 +510,7 @@ async fn a_tagged_budget_covers_a_connection_that_is_not_ready() {
     let channel = Endpoint::from_static("http://replica").connect_with_connector_lazy(never);
     let frame = tagged("request-1", Some(50), "observation");
     let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-    let reply = tokio::time::timeout(BUDGET, request.predict(channel, BUDGET))
+    let reply = tokio::time::timeout(BUDGET, request.predict(channel, BUDGET, None))
         .await
         .expect("the request's budget must bound the whole call");
     let (_, _, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
@@ -516,7 +523,7 @@ async fn a_reply_for_another_request_closes_the_session() {
     let server = spawn_server(b"a", 1).await;
     let frame = tagged("request-1", None, "wrong-id");
     let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET, None).await;
     assert_eq!(
         (reply.kind, reply.code),
         (ActionFrameKind::Close, Some(1011))

@@ -44,15 +44,18 @@ impl PolicyRequest {
     }
 
     /// `unbudgeted` bounds a request that carries no `remaining_ms`, which includes every
-    /// stock request. This bounds the wait even when a scheduler stops answering.
-    pub async fn predict(self, channel: Channel, unbudgeted: Duration) -> ActionFrame {
+    /// stock request. `client_budget_ms` keeps tonic's client-side timeout at the caller's full
+    /// deadline while `self.observation.remaining_ms` carries the RTT-adjusted server budget so
+    /// completed replies on the WAN return leg are never cancelled in flight.
+    pub async fn predict(
+        self,
+        channel: Channel,
+        unbudgeted: Duration,
+        client_budget_ms: Option<u32>,
+    ) -> ActionFrame {
         let id = self.observation.request_id.clone();
         let mut request = tonic::Request::new(self.observation);
-        // A budget also travels as the gRPC deadline, for the scheduler; a request that
-        // sent none gets no deadline there. The whole call is bounded here either way: tonic
-        // starts its own timer only once the connection is ready and stops it at the response
-        // headers, so it covers neither a replica that is being dialed again nor the body.
-        let budget = match request.get_ref().remaining_ms {
+        let budget = match client_budget_ms.or(request.get_ref().remaining_ms) {
             Some(ms) => {
                 let budget = Duration::from_millis(ms.into());
                 request.set_timeout(budget);
@@ -83,16 +86,12 @@ impl PolicyRequest {
                 let status = match error.code() {
                     tonic::Code::ResourceExhausted => "busy",
                     tonic::Code::DeadlineExceeded => "deadline_exceeded",
-                    // Tonic's own timer can expire in the same tick as the one here, and
-                    // tonic reports it, like a server that enforces the deadline, as Cancelled.
                     tonic::Code::Cancelled if Instant::now() >= deadline => "deadline_exceeded",
                     tonic::Code::Aborted => "superseded",
                     tonic::Code::InvalidArgument => "invalid_argument",
                     _ => "unavailable",
                 };
                 if !self.tagged {
-                    // Stock OpenPI clients treat a text frame as a server error and decode
-                    // every binary frame as an action.
                     return ActionFrame::text(format!("policy scheduler: {status}"));
                 }
                 (status, Bytes::new())

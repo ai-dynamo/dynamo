@@ -6,7 +6,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod openpi;
@@ -18,7 +18,8 @@ use dynamo_backend_common::{
     DynamoError, EngineConfig,
     error::{cannot_connect, engine_shutdown},
     experimental::actions::{
-        ActionEngine, ActionFrame, ActionResponse, OPENPI_PREDICTION_CONTRACT, PolicyOperation,
+        ActionEngine, ActionFrame, ActionFrameKind, ActionResponse, OPENPI_PREDICTION_CONTRACT,
+        PolicyOperation,
     },
     transport::{GrpcEndpoint, lazy_channel},
 };
@@ -33,9 +34,9 @@ mod wire {
 use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicySchedulerClient};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Consecutive health rounds where the replica fails to serve before it is reported lost (~3 s).
-const LOST_AFTER_FAILED_ROUNDS: u32 = 12;
+const LOST_AFTER_FAILED_ROUNDS: u32 = 30;
 /// How long a Predict call that carries no `remaining_ms` waits for its reply.
 const UNBUDGETED_PREDICT_TIMEOUT: Duration = Duration::from_secs(30);
 /// HTTP/2 keepalive: ping a scheduler that has sent nothing for the interval, and drop the
@@ -48,6 +49,9 @@ const HTTP2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // Room for the bounded IDs and protobuf headers around one OpenPI frame.
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
+/// Transient congestion penalty added to `base_e2e_ms` after a fast-reject so a 1-hop retry
+/// routes to a different replica instead of bouncing back onto the saturated worker.
+const FAST_REJECT_PENALTY_MS: u64 = 150;
 
 const UNKNOWN: u8 = 0;
 const SERVING: u8 = 1;
@@ -79,6 +83,24 @@ impl std::fmt::Display for ProbeFailure {
     }
 }
 
+fn ewma_u64(slot: &AtomicU64, sample: u64) -> u64 {
+    let prev = slot.load(Ordering::Relaxed);
+    let next = if prev == 0 {
+        sample
+    } else {
+        (prev.saturating_mul(3).saturating_add(sample) + 2) / 4
+    };
+    slot.store(next, Ordering::Relaxed);
+    next
+}
+
+struct InFlightGuard<'a>(&'a AtomicU64);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// One gRPC policy scheduler replica, hosted directly by Dynamo as a single [`ActionEngine`].
 struct PolicyReplica {
     url: String,
@@ -86,7 +108,19 @@ struct PolicyReplica {
     state: AtomicU8,
     /// Model and handshake bytes published in this worker's discovery contract.
     contract: OnceLock<(String, Bytes)>,
+    /// Server-reported finish estimate plus frontend-observed network RTT.
     estimated_finish_ms: Arc<AtomicU64>,
+    /// Uncontended frontend-observed E2E latency (`prepare + GPU + WAN RTT + gRPC`),
+    /// temporarily elevated by `FAST_REJECT_PENALTY_MS` immediately after a fast-reject.
+    base_e2e_ms: Arc<AtomicU64>,
+    /// Live uncontended E2E EWMA without any transient rejection penalty.
+    raw_base_e2e_ms: AtomicU64,
+    /// Per-request marginal GPU service time (`Describe.estimated_finish_ms` when idle).
+    service_ms: Arc<AtomicU64>,
+    /// Frontend-observed `Describe` round-trip time EWMA.
+    rtt_ms: AtomicU64,
+    /// Active predictions currently in flight from this frontend to this replica.
+    local_in_flight: AtomicU64,
     closed: CancellationToken,
 }
 
@@ -98,6 +132,11 @@ impl PolicyReplica {
             state: AtomicU8::new(UNKNOWN),
             contract: OnceLock::new(),
             estimated_finish_ms: Arc::new(AtomicU64::new(0)),
+            base_e2e_ms: Arc::new(AtomicU64::new(0)),
+            raw_base_e2e_ms: AtomicU64::new(0),
+            service_ms: Arc::new(AtomicU64::new(0)),
+            rtt_ms: AtomicU64::new(0),
+            local_in_flight: AtomicU64::new(0),
             closed: CancellationToken::new(),
         }
     }
@@ -133,15 +172,41 @@ impl PolicyReplica {
         }
     }
 
-    async fn describe(&self) -> Result<PolicyInfo, ProbeFailure> {
+    fn update_from_describe(&self, info: &PolicyInfo, rtt_ms: u64) {
+        let ewma_rtt = ewma_u64(&self.rtt_ms, rtt_ms);
+        let in_flight = self.local_in_flight.load(Ordering::Relaxed);
+        // When the scheduler queue is empty and no local predictions are queued behind it,
+        // `info.estimated_finish_ms` is the worker's live per-request GPU service time.
+        if info.queued == 0 && in_flight == 0 && info.estimated_finish_ms > 0 {
+            ewma_u64(&self.service_ms, info.estimated_finish_ms);
+        } else if self.service_ms.load(Ordering::Relaxed) == 0 && info.estimated_finish_ms > 0 {
+            let approx = info.estimated_finish_ms / (info.queued.saturating_add(1)).max(1);
+            self.service_ms.store(approx.max(1), Ordering::Relaxed);
+        }
+        let srv = self.service_ms.load(Ordering::Relaxed);
+        let fallback_base = srv.saturating_add(ewma_rtt);
+        let base = match self.raw_base_e2e_ms.load(Ordering::Relaxed) {
+            0 => fallback_base,
+            measured => measured,
+        };
+        // Clear any stale fast-reject penalty on the next healthy Describe poll.
+        self.base_e2e_ms.store(base, Ordering::Relaxed);
+        let server_wait = info.estimated_finish_ms.saturating_sub(srv);
+        self.estimated_finish_ms
+            .store(base.saturating_add(server_wait), Ordering::Relaxed);
+    }
+
+    async fn describe(&self) -> Result<(PolicyInfo, u64), ProbeFailure> {
         let mut client = PolicySchedulerClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RPC_BYTES);
+        let t0 = Instant::now();
         let describe = client.describe(DescribeRequest {});
         let info = match tokio::time::timeout(PROBE_TIMEOUT, describe).await {
             Err(_) => return Err(ProbeFailure::NoAnswer),
             Ok(Err(status)) => return Err(ProbeFailure::Status(status)),
             Ok(Ok(info)) => info.into_inner(),
         };
+        let rtt_ms = t0.elapsed().as_millis() as u64;
         if let Some((model, metadata)) = self.contract.get() {
             if &info.model != model {
                 return Err(ProbeFailure::OtherModel {
@@ -159,7 +224,7 @@ impl PolicyReplica {
         if info.max_batch == 0 {
             return Err(ProbeFailure::NoBatch);
         }
-        Ok(info)
+        Ok((info, rtt_ms))
     }
 
     fn unserved(&self, failure: &ProbeFailure) -> DynamoError {
@@ -168,9 +233,8 @@ impl PolicyReplica {
 
     async fn check(&self) -> Result<(), ProbeFailure> {
         match self.describe().await {
-            Ok(info) => {
-                self.estimated_finish_ms
-                    .store(info.estimated_finish_ms, Ordering::Relaxed);
+            Ok((info, rtt_ms)) => {
+                self.update_from_describe(&info, rtt_ms);
                 self.observed(None);
                 Ok(())
             }
@@ -182,11 +246,6 @@ impl PolicyReplica {
     }
 }
 
-/// Runs one health round per `HEALTH_CHECK_INTERVAL` and returns the error of the round
-/// that changes the published contract or completes `LOST_AFTER_FAILED_ROUNDS` failures in a row.
-///
-/// Transient transport failures can recover on the next round. A changed model or metadata
-/// invalidates the replica's advertised prediction contract immediately.
 async fn lost_after<F>(mut round: impl FnMut() -> F) -> ProbeFailure
 where
     F: Future<Output = Result<(), ProbeFailure>>,
@@ -210,13 +269,12 @@ where
 #[async_trait::async_trait]
 impl ActionEngine for PolicyReplica {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
-        let info = self.describe().await.map_err(|failure| {
+        let (info, rtt_ms) = self.describe().await.map_err(|failure| {
             self.observed(Some(&failure));
             self.unserved(&failure)
         })?;
         self.observed(None);
-        self.estimated_finish_ms
-            .store(info.estimated_finish_ms, Ordering::Relaxed);
+        self.update_from_describe(&info, rtt_ms);
         let (model, metadata) = self.contract.get_or_init(|| (info.model, info.metadata));
         let contract = vec![model.clone(), blake3::hash(metadata).to_hex().to_string()];
         Ok(EngineConfig {
@@ -240,11 +298,53 @@ impl ActionEngine for PolicyReplica {
         let (op, context) = input.into_parts();
         let frame = match op {
             PolicyOperation::Metadata => ActionFrame::binary(metadata.clone()),
-            PolicyOperation::Predict(observation) => tokio::select! {
-                biased;
-                _ = self.closed.cancelled() => return Err(engine_shutdown("policy replica stopped")),
-                frame = PolicyRequest::from(observation).predict(self.channel.clone(), UNBUDGETED_PREDICT_TIMEOUT) => frame,
-            },
+            PolicyOperation::Predict(mut observation) => {
+                let prev_in_flight = self.local_in_flight.fetch_add(1, Ordering::Relaxed);
+                let _guard = InFlightGuard(&self.local_in_flight);
+                let rtt_ms = self.rtt_ms.load(Ordering::Relaxed) as u32;
+                let client_budget_ms = observation.remaining_ms;
+                // Reserve observed transport RTT (+ 8 ms framing/LAN margin) on the server-side
+                // budget while keeping tonic's client timeout at full `client_budget_ms`, so
+                // remote GPUs shed doomed work early without cancelling replies already in flight.
+                if let Some(rem) = observation.remaining_ms {
+                    let net_reserve = rtt_ms.saturating_add(8);
+                    observation.remaining_ms = Some(rem.saturating_sub(net_reserve).max(1));
+                }
+                let t0 = Instant::now();
+                let frame = tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => return Err(engine_shutdown("policy replica stopped")),
+                    frame = PolicyRequest::from(observation).predict(
+                        self.channel.clone(),
+                        UNBUDGETED_PREDICT_TIMEOUT,
+                        client_budget_ms,
+                    ) => frame,
+                };
+                let wall_ms = t0.elapsed().as_millis() as u64;
+                if frame.kind == ActionFrameKind::Binary {
+                    // Only calibrate uncontended E2E base latency when no other request was
+                    // queued ahead of us on this replica, and ignore sub-5ms control RPCs (ping).
+                    if prev_in_flight == 0 && wall_ms >= 5 {
+                        let base = ewma_u64(&self.raw_base_e2e_ms, wall_ms);
+                        self.base_e2e_ms.store(base, Ordering::Relaxed);
+                    } else if prev_in_flight > 0 {
+                        // Restore unpenalized base once work is completing cleanly.
+                        let base = self.raw_base_e2e_ms.load(Ordering::Relaxed);
+                        if base > 0 {
+                            self.base_e2e_ms.store(base, Ordering::Relaxed);
+                        }
+                    }
+                } else if frame.kind == ActionFrameKind::Text && wall_ms < 25 {
+                    // Fast-reject / busy rejection: transiently elevate `base_e2e_ms` so an
+                    // immediate 1-hop spillover retry selects a cooler replica.
+                    let base = self.raw_base_e2e_ms.load(Ordering::Relaxed);
+                    self.base_e2e_ms.store(
+                        base.saturating_add(FAST_REJECT_PENALTY_MS),
+                        Ordering::Relaxed,
+                    );
+                }
+                frame
+            }
         };
         Ok(ResponseStream::new(
             Box::pin(futures::stream::iter([ActionResponse::from_data(frame)])),
@@ -259,7 +359,11 @@ impl ActionEngine for PolicyReplica {
     }
 
     fn worker_metrics(&self) -> Vec<(&'static str, Arc<AtomicU64>)> {
-        vec![("estimated_finish_ms", self.estimated_finish_ms.clone())]
+        vec![
+            ("estimated_finish_ms", self.estimated_finish_ms.clone()),
+            ("base_e2e_ms", self.base_e2e_ms.clone()),
+            ("service_ms", self.service_ms.clone()),
+        ]
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
