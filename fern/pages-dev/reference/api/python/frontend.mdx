@@ -20,7 +20,7 @@ from dynamo.frontend.sglang_prompt_renderer import DeepSeekPromptRenderer
 DeepSeekPromptRenderer(tokenizer: Any, spec: str | None, *, tool_call_parser_name: str | None, reasoning_parser_name: str | None, isolate_tool_call_markers: bool = False)
 ```
 
-[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L292`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L292)
+[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L297`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L297)
 
 **Public methods**
 
@@ -32,7 +32,7 @@ __init__(tokenizer: Any, spec: str | None, *, tool_call_parser_name: str | None,
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L297)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L302)
 
 <h4 id="api-dynamo-frontend-sglang-prompt-renderer-deepseekpromptrenderer-render">render</h4>
 
@@ -42,7 +42,7 @@ render(request: dict[str, Any], *, messages: list[dict[str, Any]], template_tool
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L317)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L322)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-vllm-processor-enginefactory" title="EngineFactory (class)">
@@ -202,22 +202,22 @@ from dynamo.frontend.sglang_prompt_renderer import JinjaPromptRenderer
 ```
 
 ```python
-JinjaPromptRenderer(tokenizer: Any, *, tool_call_parser_name: str | None = None, isolate_tool_call_markers: bool = False)
+JinjaPromptRenderer(tokenizer: Any, *, tool_call_parser_name: str | None = None, isolate_tool_call_markers: bool = False, audio_placeholder: str | None = None)
 ```
 
-[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L49`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L49)
+[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L50`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L50)
 
 **Public methods**
 
 <h4 id="api-dynamo-frontend-sglang-prompt-renderer-jinjapromptrenderer-init">__init__</h4>
 
 ```python
-__init__(tokenizer: Any, *, tool_call_parser_name: str | None = None, isolate_tool_call_markers: bool = False)
+__init__(tokenizer: Any, *, tool_call_parser_name: str | None = None, isolate_tool_call_markers: bool = False, audio_placeholder: str | None = None)
 ```
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L50)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L51)
 
 <h4 id="api-dynamo-frontend-sglang-prompt-renderer-jinjapromptrenderer-render">render</h4>
 
@@ -227,7 +227,7 @@ render(request: dict[str, Any], *, messages: list[dict[str, Any]], template_tool
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L61)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L64)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prompt-renderer-kimik3promptrenderer" title="KimiK3PromptRenderer (class)">
@@ -241,7 +241,7 @@ from dynamo.frontend.sglang_prompt_renderer import KimiK3PromptRenderer
 KimiK3PromptRenderer(tokenizer: Any, *, isolate_tool_call_markers: bool = False)
 ```
 
-[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L236`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L236)
+[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L241`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L241)
 
 **Public methods**
 
@@ -253,7 +253,7 @@ __init__(tokenizer: Any, *, isolate_tool_call_markers: bool = False)
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L237)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L242)
 
 <h4 id="api-dynamo-frontend-sglang-prompt-renderer-kimik3promptrenderer-render">render</h4>
 
@@ -263,7 +263,7 @@ render(request: dict[str, Any], *, messages: list[dict[str, Any]], template_tool
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L241)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L246)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-utils-preprocesserror" title="PreprocessError (class)">
@@ -368,7 +368,7 @@ No summary available.
 from dynamo.frontend.sglang_prompt_renderer import PromptRenderer
 ```
 
-[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L37`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L37)
+[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L38`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L38)
 
 **Public methods**
 
@@ -380,7 +380,7 @@ render(request: dict[str, Any], *, messages: list[dict[str, Any]], template_tool
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L38)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L39)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-deepseek-reciperequesterror" title="RecipeRequestError (class)">
@@ -800,7 +800,7 @@ tokens (see `encode_chat_prompt_isolating_markers`); the native
 DeepSeek and Kimi K3 encoders cannot do that yet and reject requests
 while it is on.
 
-[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L412`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L412)
+[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L417`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L417)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prepost-build-response-format-guided-decoding" title="build_response_format_guided_decoding (function)">
@@ -963,7 +963,7 @@ tokenizer, when the spans cannot be aligned with the rendered prompt, or
 when the tokenizer cannot be copied, the request is rejected rather than
 encoded with the delimiter ids.
 
-[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L748`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L748)
+[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L847`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L847)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-perf-instrumentation-enter-generator" title="enter_generator (function)">
@@ -1404,7 +1404,7 @@ from dynamo.frontend.sglang_prompt_renderer import resolve_prompt_renderer
 resolve_prompt_renderer(renderer: PromptRenderer, request: dict[str, Any]) -> PromptRenderer
 ```
 
-[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L404`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L404)
+[`components/src/dynamo/frontend/sglang_prompt_renderer.py#L409`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prompt_renderer.py#L409)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prepost-resolve-request-force-reasoning" title="resolve_request_force_reasoning (function)">
