@@ -1203,6 +1203,61 @@ async def test_vp9_video_reports_an_unsupported_codec_error(monkeypatch) -> None
     nvdec.assert_not_called()  # VP9 must never take the hardware path
 
 
+_NOT_A_VIDEO = b"<html><body>not a real video</body></html>" * 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url, loader_error",
+    [
+        pytest.param(
+            "http://169.254.169.254/not_video.mp4",
+            ImportError(
+                "OpenCV (cv2) is required for video decoding but is not installed."
+            ),
+            id="no-cv2",
+        ),
+        pytest.param(
+            "http://169.254.169.254/not_video.mp4",
+            ValueError("Video '/tmp/x.mp4' could not be opened."),
+            id="cv2-failed-open",
+        ),
+        pytest.param(
+            "data:video/mp4;base64," + base64.b64encode(_NOT_A_VIDEO).decode(),
+            ImportError("OpenCV (cv2) is required for video decoding"),
+            id="data-uri",
+        ),
+    ],
+)
+async def test_non_video_bytes_are_unsupported_media(
+    url, loader_error, monkeypatch
+) -> None:
+    """Bytes with no codec and no container signature are the client's input
+    problem (415), not a missing decoder (500) or a generic bad request (400)."""
+    monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=10,
+        tokenizer=MagicMock(),
+    )
+    monkeypatch.setattr(mmp, "fetch_bytes", AsyncMock(return_value=_NOT_A_VIDEO))
+    monkeypatch.setattr(mmp, "async_load_video", AsyncMock(side_effect=loader_error))
+
+    with pytest.raises(HttpStatusError) as exc_info:
+        await processor.process_openai_request(
+            {
+                "multi_modal_data": {"video_url": [{"Url": url}]},
+                "token_ids": [1],
+            },
+            embeddings=None,
+            ep_disaggregated_params=None,
+        )
+
+    assert exc_info.value.status == 415
+    assert exc_info.value.message == "Unsupported video media"
+
+
 @pytest.mark.asyncio
 async def test_video_error_never_echoes_an_inline_media_payload(
     monkeypatch,
@@ -1218,7 +1273,10 @@ async def test_video_error_never_echoes_an_inline_media_payload(
     """
     import base64
 
-    payload = base64.b64encode(b"\x00" * (64 * 1024)).decode()
+    # An MP4 header, so this stays a missing-decoder error, not non-video input.
+    payload = base64.b64encode(
+        b"\x00\x00\x00\x18ftypisom" + b"\x00" * (64 * 1024)
+    ).decode()
     url = f"data:video/mp4;base64,{payload}"
 
     processor = MultimodalRequestProcessor(
@@ -1266,7 +1324,8 @@ async def test_video_missing_decoder_error_is_actionable(monkeypatch) -> None:
         max_file_size_mb=10,
         tokenizer=MagicMock(),
     )
-    fetch = AsyncMock(return_value=b"video bytes")
+    # An MP4 header: real video that only lacks a decoder.
+    fetch = AsyncMock(return_value=b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16)
     load_video = AsyncMock(
         side_effect=ImportError("OpenCV (cv2) is required for video decoding")
     )
