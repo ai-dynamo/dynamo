@@ -510,6 +510,44 @@ searches from the point it applied. To predict what an active Planner does, repl
 `advisory: false`.
 </Note>
 
+## Replay Burst Scaling
+
+The [burst-scaling options](planner-guide.md#burst-scaling-experimental) run in replay from the
+Python API: add `burst_scaling` to `planner_config`. Replay emulates the frontend series the
+options read, at the scrape interval and lag of `burst_scaling.signals`, and turns on the replay
+telemetry it needs for them; telemetry you configure yourself keeps its sinks and sampling
+interval.
+
+```python
+planner_config = {
+    "mode": "disagg",
+    "optimization_target": "sla",
+    "ttft_ms": 500.0,
+    "itl_ms": 50.0,
+    "enable_load_scaling": True,
+    "throughput_target_utilization": 0.85,
+    "burst_scaling": {
+        "throughput": {"peak_demand": True},
+        "load": {
+            "scale_down_floor": True,
+            "observed_latency": True,
+        },
+    },
+}
+```
+
+Run the same trace with and without the section and compare SLA attainment and GPU-seconds. With
+`capture_planner_details`, a tick on which a rule acted carries a `burst_scaling` entry in its
+tick record with the values the rule computed. For traces with mixed prompt lengths, set
+`burst_scaling.signals.replay_telemetry_interval_ms` to `10`: requests that complete in one
+telemetry interval enter the emulated input-length histogram at their mean length.
+
+Replay learns a request's TTFT when the request completes and dates it at the first token. With the
+default 20-second `observed_latency_window_seconds`, the TTFT of a request that decodes for more
+than 25 seconds (500 output tokens at 50 ms) is outside the window by then and never reaches
+`load.observed_latency`; a live Planner reads it one scrape after the first token. On traces with
+long outputs, replay therefore understates what `load.observed_latency` adds.
+
 ## Simulate Retune (Experimental)
 
 <Warning>

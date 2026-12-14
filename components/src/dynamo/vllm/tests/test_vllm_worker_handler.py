@@ -1717,6 +1717,35 @@ class TestDecodeWorkerMultimodalBranching:
         # Should reach _build_prompt_from_request (not error at decode guard)
         handler._build_prompt_from_request.assert_called_once()
 
+    async def test_decode_passes_resolved_uuids_to_prompt_builder(self):
+        handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+        request = {
+            "token_ids": [1, 2, 3],
+            "multi_modal_data": {"image_url": [{"Url": "http://img.png"}]},
+            "sampling_options": {},
+            "stop_conditions": {},
+            "output_options": {},
+        }
+        mm_uuids = {"image": ["a" * 64]}
+        handler._multimodal_request_processor.prepare_input = AsyncMock(
+            return_value=PreparedMultimodalInput(
+                request=request,
+                multi_modal_data={"image": object()},
+                mm_processor_kwargs=None,
+                mm_uuids=mm_uuids,
+            )
+        )
+        handler._build_prompt_from_request = MagicMock(
+            side_effect=RuntimeError("test stop")
+        )
+
+        with pytest.raises(RuntimeError, match="test stop"):
+            async for _ in handler._generate_token_mode(request, MagicMock(), "req-1"):
+                pass
+
+        call = handler._build_prompt_from_request.call_args
+        assert call.kwargs["mm_uuids"] is mm_uuids
+
     async def test_aggregated_mode_calls_extract_multimodal_data(self):
         """Aggregated mode delegates media loading to the shared processor."""
         handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -2098,12 +2127,14 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
     prepared_request = {"token_ids": [9, 10]}
     multi_modal_data = {"image": object()}
     mm_processor_kwargs = {"max_pixels": 4096}
+    mm_uuids = {"image": ["a" * 64]}
     processor = SimpleNamespace(
         prepare_input=AsyncMock(
             return_value=PreparedMultimodalInput(
                 request=prepared_request,
                 multi_modal_data=multi_modal_data,
                 mm_processor_kwargs=mm_processor_kwargs,
+                mm_uuids=mm_uuids,
             )
         )
     )
@@ -2130,6 +2161,7 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
         multi_modal_data,
         log_prefix="Prefill ",
         mm_processor_kwargs=mm_processor_kwargs,
+        mm_uuids=mm_uuids,
     )
 
 

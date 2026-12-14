@@ -268,7 +268,7 @@ impl State {
         now: Instant,
     ) -> DispatchDecision {
         self.expire_retained_programs(now);
-        let go = |target| DispatchDecision::Go { target };
+        let go = DispatchDecision::go;
         let Some(request) = self.requests.get(request_id) else {
             // Not classified here (no session, or registered before the limit): untracked.
             return go(None);
@@ -1523,10 +1523,6 @@ mod tests {
         updater
     }
 
-    fn go(target: Option<WorkerWithDpRank>) -> DispatchDecision {
-        DispatchDecision::Go { target }
-    }
-
     fn complete(
         state: &mut State,
         request_id: &str,
@@ -1575,9 +1571,15 @@ mod tests {
         let caps = capacities(&[(1, 1_000), (2, 1_000)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Asking again changes nothing.
-        assert_eq!(state.check("a1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.programs.is_empty());
 
         // Taking room for a new program frees nothing a held head could use.
@@ -1602,7 +1604,10 @@ mod tests {
 
         // The next new session lands on the other rank.
         register(&mut state, "b1", "b", 200, now);
-        assert_eq!(state.check("b1", 0, &caps, now), go(Some(worker(2))));
+        assert_eq!(
+            state.check("b1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(2)))
+        );
     }
 
     #[test]
@@ -1611,7 +1616,10 @@ mod tests {
         let caps = capacities(&[(1, 400)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
 
         // A second turn of the same session waits for the first with no timer: its terminal
@@ -1631,7 +1639,10 @@ mod tests {
         );
 
         complete(&mut state, "a1", worker(1), 220, &caps, now);
-        assert_eq!(state.check("a2", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Still no room for b: a holds 320 of 400.
         assert!(matches!(
             state.check("b1", 0, &caps, now),
@@ -1640,7 +1651,10 @@ mod tests {
 
         // Past the timeout b goes anyway, onto the rank with the most decayed room.
         let later = now + Duration::from_secs(60);
-        assert_eq!(state.check("b1", 0, &caps, later), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", 0, &caps, later),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1670,7 +1684,10 @@ mod tests {
 
         // With no event in between, the check itself settles the expired program, once, and
         // sizes room without it.
-        assert_eq!(state.check("b1", 0, &caps, expiry), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", 0, &caps, expiry),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(!state.programs.contains_key("a"));
         assert!(state.normal_usage.is_empty());
         state.dispatched("b1", Some(worker(1)), Some(0), &caps, expiry);
@@ -1701,7 +1718,7 @@ mod tests {
         ));
         assert_eq!(
             state.check("a2", 0, &caps, short_deadline),
-            go(Some(worker(1)))
+            DispatchDecision::go(Some(worker(1)))
         );
         assert_eq!(current_token_total(&state.programs["a"]), 220);
         assert_eq!(state.normal_usage[&worker(1)], 320);
@@ -1756,7 +1773,10 @@ mod tests {
             }
         );
         a.record_single_choice_stop();
-        assert_eq!(state.check("c1", 0, &caps, b_deadline), go(Some(worker(1))));
+        assert_eq!(
+            state.check("c1", 0, &caps, b_deadline),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.programs.contains_key("a"));
         assert!(!state.programs.contains_key("b"));
     }
@@ -1821,7 +1841,10 @@ mod tests {
         state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "a1", worker(1), 400, &caps, now);
         register(&mut state, "b1", "b", 300, now);
-        assert_eq!(state.check("b1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), Some(0), &caps, now);
         // b's context grows past the threshold: 500 + 100 + 400 + 100 = 1,100 > 900.
         complete(&mut state, "b1", worker(1), 500, &caps, now);
@@ -1839,7 +1862,10 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
         assert!(!state.programs.contains_key("b"));
@@ -1848,7 +1874,10 @@ mod tests {
 
         // a's next turn goes where it was resumed.
         register(&mut state, "a2", "a", 420, now);
-        assert_eq!(state.check("a2", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1876,7 +1905,10 @@ mod tests {
         assert_eq!(state.programs["a"].step_count, 1);
 
         register(&mut state, "a3", "a", 300, now);
-        assert_eq!(state.check("a3", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a3", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a3", Some(worker(1)), Some(0), &caps, now);
         assert_eq!(state.programs["a"].step_count, 2);
         state.on_event(
@@ -1927,7 +1959,7 @@ mod tests {
         // Past the timeout the pin is honored regardless.
         assert_eq!(
             state.check("a2", 0, &caps, now + Duration::from_secs(60)),
-            go(Some(worker(1)))
+            DispatchDecision::go(Some(worker(1)))
         );
     }
 
@@ -1937,7 +1969,7 @@ mod tests {
         let caps = WorkerCapacitySnapshot::default();
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", 0, &caps, now), go(None));
+        assert_eq!(state.check("a1", 0, &caps, now), DispatchDecision::go(None));
         state.dispatched("a1", None, Some(0), &caps, now);
         assert_eq!(state.programs["a"].assigned_worker, None);
         assert!(state.normal_usage.is_empty());
@@ -1959,7 +1991,10 @@ mod tests {
 
         // b is in flight and cannot be evicted; a is idle and goes.
         register(&mut state, "c1", "c", 100, now);
-        assert_eq!(state.check("c1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("c1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("c1", Some(worker(1)), Some(0), &caps, now);
         assert!(!state.programs.contains_key("a"));
         assert!(state.programs.contains_key("c"));
@@ -2046,8 +2081,14 @@ mod tests {
             DispatchDecision::Hold { .. }
         ));
         // A head of the first class may: asking pauses nothing.
-        assert_eq!(state.check("p1", 0, &caps, now), go(Some(worker(1))));
-        assert_eq!(state.check("p1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("p1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
+        assert_eq!(
+            state.check("p1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.paused_programs.is_empty());
 
         // The commit pauses the smallest lower-class program, which is enough, and wakes the
@@ -2076,7 +2117,10 @@ mod tests {
         dispatch(&mut state, "l1", "l", 800, 1, worker(1), &caps, now);
         complete(&mut state, "l1", worker(1), 800, &caps, now);
         register(&mut state, "p1", "p", 100, now);
-        assert_eq!(state.check("p1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("p1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
 
         // The same charge now belongs to a turn in flight, so it cannot make room for p.
         dispatch(&mut state, "l2", "l", 800, 1, worker(1), &caps, now);
@@ -2115,7 +2159,10 @@ mod tests {
         // y needs 350, which a's room covers on rank 1; pinned to rank 2 it waits, since g is
         // of its own class.
         register(&mut state, "y1", "y", 250, now);
-        assert_eq!(state.check("y1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("y1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state
             .register(
                 RequestRegistration::new(
@@ -2167,8 +2214,14 @@ mod tests {
         register(&mut state, "p2", "p", 200, now);
         register(&mut state, "n1", "n", 400, now);
         for _ in 0..2 {
-            assert_eq!(state.check("p2", 0, &caps, now), go(Some(worker(1))));
-            assert_eq!(state.check("n1", 0, &caps, now), go(Some(worker(1))));
+            assert_eq!(
+                state.check("p2", 0, &caps, now),
+                DispatchDecision::go(Some(worker(1)))
+            );
+            assert_eq!(
+                state.check("n1", 0, &caps, now),
+                DispatchDecision::go(Some(worker(1)))
+            );
         }
         // One walk of the ranks answers the class's new and paused heads.
         let cache = state.preemption_cache.unwrap();
@@ -2218,7 +2271,10 @@ mod tests {
 
         // p's next turn needs 300, which b's room covers.
         let (mut state, caps, now) = setup(200);
-        assert_eq!(state.check("p2", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("p2", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert_eq!(
             state.dispatched("p2", Some(worker(1)), Some(0), &caps, now),
             (true, 1)
@@ -2292,14 +2348,20 @@ mod tests {
         let now = Instant::now();
 
         let a_progress = register_with_updater(&mut state, "a1", "a", 598, now);
-        assert_eq!(state.check("a1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
         a_progress.update_context_tokens(600);
         complete(&mut state, "a1", worker(1), 600, &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 600);
 
         let b_progress = register_with_updater(&mut state, "b1", "b", 100, now);
-        assert_eq!(state.check("b1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), Some(0), &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 700);
         b_progress.update_context_tokens(900);
@@ -2323,12 +2385,18 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
 
         assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.check("a2", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", 0, &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]

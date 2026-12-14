@@ -709,9 +709,9 @@ async fn actual_relay_transport_serves_all_rpc_surfaces_and_contiguous_cbi1() {
     assert_eq!(readiness.entries[0].canonical_model_id, "llama");
     assert_eq!(
         readiness.entries[0].state,
-        proto::ServingReadinessState::Ready as i32
+        proto::ServingReadinessState::Unavailable as i32
     );
-    assert!(readiness.entries[0].legacy_fallback_active);
+    assert!(!readiness.entries[0].legacy_fallback_active);
     assert_eq!(readiness.entries[0].members.len(), 1);
     assert_eq!(
         readiness.entries[0].members[0].roles,

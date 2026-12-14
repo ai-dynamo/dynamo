@@ -99,11 +99,10 @@ SGLang builds before [sgl-project/sglang#43043](https://github.com/sgl-project/s
 4. It forwards the original hash list through `GenerateReqInput.mm_hashes`.
 5. SGLang builds before that change derive their own `pad_value` from the
    supplied hash, so the router and RadixAttention cache keys match. Later
-   builds, including the pinned 0.5.23, use wide pads, and the router matches
-   only the text before the first media block. See
-   [Wide-Token SGLang Builds](#wide-token-sglang-builds).
+   builds use wide pads and require
+   [routing labels](#routing-labels) to include media blocks in routing overlap.
 
-The frontend selects this behavior automatically when the worker's `ModelDeploymentCard` reports `backend_framework="sglang"`.
+The frontend selects this routing token view automatically when the worker's `ModelDeploymentCard` reports `backend_framework="sglang"`.
 
 For Qwen3-VL and Qwen3.5 video, `--frontend-decoding` also makes an aggregated
 worker publish its effective frame-sampling, resize, timestamp, and placeholder
@@ -113,9 +112,9 @@ legacy workers, mixed contracts, or a processor override fall back to
 text-prefix routing without failing the request.
 
 Step 4 needs an SGLang build that accepts `mm_hashes` (0.5.13 or later). A build
-without it is still supported: Dynamo detects the missing argument when the
-worker starts and routes on the text prefix alone. On wide-token builds, media
-identity does not contribute to routing overlap either.
+with neither caller-hash support nor the routing-label interface still serves
+requests, but media identity does not contribute to predicted cache overlap.
+Wide-token builds require usable routing labels even when they accept `mm_hashes`.
 
 ### Wide-Token SGLang Builds
 
@@ -123,21 +122,77 @@ SGLang builds containing [sgl-project/sglang#43043](https://github.com/sgl-proje
 
 The fallback below requires Dynamo support for wide KV event tokens and the `engine_owned_mm_identity` source setting.
 
-On these builds, Dynamo accepts the wide values in KV events and indexes only the text blocks before the first block whose hash includes an image or video token. That block and all blocks chained after it are excluded from predicted cache hits, including in subsequent events. Other text stores, evictions, and cache clears continue to update the index. Requests still run, and SGLang continues to manage its own prefix cache, but image- and video-aware routing is unavailable. This applies both to URL passthrough and to `--frontend-decoding`.
+On these builds, Dynamo accepts wide values in KV events. When an event lacks usable routing labels, Dynamo indexes only complete text blocks before the first block whose hash includes image or video tokens. A store that SGLang caches under its internal `sglang-mm-v1:` namespace contributes no predicted overlap, including its text. That block and all blocks chained after it are excluded from predicted cache hits, including in subsequent events. Other text stores, evictions, and cache clears continue to update the index. Requests still run, and SGLang continues to manage its own prefix cache. This fallback applies both to URL passthrough and to `--frontend-decoding`.
 
-Python SGLang workers detect the wide format automatically. A standalone indexer or selection service receiving engine events directly must set `engine_owned_mm_identity: true` in the [indexer source registration](../../router/standalone-indexer.md#multimodal-event-sources) or [selector worker record](../../router/standalone-selection.md#worker-registration). This boolean defaults to `false` for legacy sources. Without it, values that do not fit in 32 bits are still excluded, but smaller values in SGLang's new multimodal range cannot be distinguished from legacy routing tokens.
+Python SGLang workers detect the wide format automatically. A standalone indexer or selection service receiving engine events directly must set `engine_owned_mm_identity: true` in the [indexer source registration](../../router/standalone-indexer.md#multimodal-event-sources) or [selector worker record](../../router/standalone-selection.md#worker-registration). This boolean defaults to `false` for legacy sources. It enables exclusion of wide-format media tokens; routing-label translation additionally requires `mm_request_cache_scope`, described below. Without it, values that do not fit in 32 bits are still excluded, but smaller values in SGLang's new multimodal range cannot be distinguished from legacy routing tokens.
 
 To check a build before registering a direct source, run this in the SGLang engine's Python environment:
 
 ```bash
-python3 -c 'from sglang.srt.managers.schedule_batch import MultimodalDataItem; print("pad_values" in MultimodalDataItem.__struct_fields__)'
+python3 - <<'PY'
+try:
+    from sglang.srt.managers.req_types import MultimodalDataItem
+except ImportError:
+    from sglang.srt.managers.schedule_batch import MultimodalDataItem
+print("pad_values" in MultimodalDataItem.__struct_fields__)
+PY
 ```
 
 `True` identifies a wide-token build and requires the flag above. `False` identifies a legacy build. The result depends on the SGLang build, not the selected model.
 
-The [SGLang sidecar](sidecar.md) cannot inspect the engine build and leaves the flag disabled. It excludes values that do not fit in 32 bits, but does not provide the full multimodal exclusion behavior above. Media-aware routing on wide-token builds is not supported through the sidecar.
+The [SGLang sidecar](sidecar.md) cannot inspect the engine build and leaves the flag disabled. It excludes values that do not fit in 32 bits, but does not provide the full multimodal exclusion behavior above or routing-label translation. Media-aware routing on wide-token builds is not supported through the sidecar.
 
-Dynamo tracks up to 1,048,576 excluded block IDs per KV event publisher or direct source listener, across cache tiers. At the limit, it logs `Multimodal exclusion state is full` and, for that worker rank, accepts only new root stores (blocks with no parent) until the engine clears its cache. Existing text evictions still apply. Routing may miss additional text-prefix hits until that cache clear.
+### Routing Labels
+
+**Experimental.** Media-aware routing with wide placeholders requires a Dynamo build that forwards `mm_routing_labels` and normalizes `mm_routing_spans`, plus a SGLang build containing [routing-label support](https://github.com/sgl-project/sglang/commit/3ff87c57f5bc3ef79f980dd6aa6414bc71bed60d). Support for `mm_hashes` alone is insufficient. Label support does not establish GPU qualification for a model or serving topology.
+
+SGLang builds containing [media-scoped cache namespaces](https://github.com/sgl-project/sglang/pull/47120) also need [request-namespace metadata](https://github.com/sgl-project/sglang/pull/52712) in their `dynamo` events, and a Dynamo consumer of that metadata. The pinned CUDA image uses SGLang 1.0.0, which supplies routing labels but lacks this metadata; the XPU 0.5.23 image lacks routing labels. Neither image meets the complete interface requirements. Routing labels also require [sgl-project/sglang#52703](https://github.com/sgl-project/sglang/pull/52703) and [#54426](https://github.com/sgl-project/sglang/pull/54426), which cache multimodal requests under the caller's salt and share prefixes across media sets. A build without them still caches media requests under its internal salt, so Dynamo predicts no overlap for them, not even for the text before an image.
+
+The Dynamo worker forwards the frontend's ordered media hashes through `Engine.async_generate`'s `mm_routing_labels` only when request-scope translation is enabled. This requires enabled KV events in the `dynamo` format, routing-label and request-namespace support, an active multimodal processor, and media hashing. Forwarding applies to aggregated, disaggregated prefill, and disaggregated decode requests. These labels do not override engine identity through `mm_hashes`. Labels are sent only when the frontend can reconstruct the complete media token layout. Processor overrides, caller-provided UUIDs, or an unresolved layout can leave the request on text-prefix routing on older engines, or without predicted overlap on engines that cache media requests under an internal salt. Labels describe Dynamo's routing view; SGLang retains its own cache identity.
+
+SGLang's `dynamo` event format reports labels in `mm_routing_spans`: a list of spans per block, aligned with `block_hashes`, with each span represented as `[start, length, label]`. Offsets and lengths count tokens within that block. Dynamo's frontend emits each already-computed 64-bit media hash as 16 hexadecimal digits; an event producer must echo that hash. Dynamo accepts labels that parse as hexadecimal `u64` values, rather than arbitrary opaque strings. Non-hexadecimal or overflowing labels leave their spans unmapped. For example, `"mm_routing_spans": [[], [[0, 16, "00000000000000ab"]]]` labels the first 16 tokens of the second block; the first block has no labeled spans.
+
+The optional `request_cache_salt` field carries the namespace supplied to SGLang, which may come from a client or a proxy, separately from the engine's internal `cache_salt`. Dynamo selects it by field presence: a string selects the supplied request namespace, explicit `null` means unsalted routing, and an omitted field retains the legacy `cache_salt` fallback. SGLang omits the field when the request and engine salts are equal. LoRA identity still contributes independently. See the [KV event wire contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/kv-events/src/zmq_wire/README.md) for the schema.
+
+When KV event publishing is enabled and the installed SGLang exposes a format option, Dynamo's compatibility helper selects `"format": "dynamo"` in the worker's `--kv-events-config` if no format was specified. An explicit format is preserved. Selecting `"format": "default"` omits the routing spans and request-namespace metadata, so media blocks cannot match; on media-scoped builds, their text prefixes cannot match either. The format option by itself does not supply missing engine interfaces.
+
+For a manual worker launch, pass the following JSON to `--kv-events-config`, choosing an available publisher port:
+
+```json
+{"publisher": "zmq", "topic": "kv-events", "endpoint": "tcp://*:29090", "format": "dynamo"}
+```
+
+For each valid span, Dynamo substitutes its existing routing pad before hashing the block. The normalizer assigns routing IDs derived from Dynamo's block chain and translates engine parent links and removals to those IDs. This keeps request and event routing keys aligned while SGLang retains ownership of its cache keys and KV tensors. Missing spans, or spans that overlap, extend outside their block, or cover text tokens, retain the conservative fallback above. Eagle/NextN bigram events do not support label translation and use the same conservative fallback. Label forwarding on the aggregated and prefill/decode paths does not establish support for the separate encode-worker E/PD or E/P/D handoff.
+
+The index retains native engine IDs separately from routing IDs. After choosing a transfer source, the router resolves the missing suffix to that source's native IDs, including for text-only requests. Hints remain aligned to the request root; earlier positions can use live native IDs from the source or the target's local cache. Evicting one native alias preserves other live aliases. The source need not retain the prefix already held by the target. If a required suffix alias or a preceding native ID cannot be resolved, the router omits the hint and lets the engine recompute; it never substitutes routing IDs. This ID handling has CPU regression coverage; it does not establish end-to-end GPU transfer qualification.
+
+Workers serving a model with an active multimodal processor, labels, request-namespace metadata, the `dynamo` event format, and media hashing enabled automatically set `mm_request_cache_scope: true` on their event normalizer and advertise `kv_event_block_id_scheme: dynamo-canonical-v1` in their model-card identity. Leave `SGLANG_MM_SKIP_COMPUTE_HASH` unset (the default is `false`) or set it to `0` on every SGLang worker. Setting it to `1` gives media an uncached identity; Dynamo then leaves span translation disabled.
+
+Direct indexer and selector consumers must also set `mm_request_cache_scope: true` after verifying those prerequisites. The setting defaults to `false`, independently of wide-pad exclusion. With builds that lack the complete interface, Python workers leave it disabled: text blocks retain native IDs, the mapping limit does not apply, and the model-card identity remains unchanged.
+
+Requests keep the caller's namespace, which Dynamo forwards as SGLang's `cache_salt`, so routing follows SGLang's prefix sharing: requests with different media share the text before the first item, and a request that adds media after an earlier item shares that item's blocks too. SGLang still caches some requests, such as sessions, input embeddings, and non-causal positions, under an internal `sglang-mm-v1:` namespace that no request reproduces. Dynamo excludes such a store when its `request_cache_salt` differs, so those requests add no predicted overlap. See the [wire contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/kv-events/src/zmq_wire/README.md#multimodal-span-translation).
+
+Both image URL passthrough and `--frontend-decoding` can supply routing labels. With passthrough, the label hashes the complete URL, including query parameters, so different URLs for identical content do not match each other's media blocks. Changed content at the same URL can still produce a false routing prediction; SGLang independently validates the content identity. Frontend decoding hashes the decoded image content instead. Routing pads retain Dynamo's existing 30-bit collision limitation.
+
+### Mapping Lifetime and Capacity
+
+The event normalizer tracks one engine-to-routing block mapping per worker, DP rank, and engine block ID, recording which cache tiers hold it. For sources with `mm_request_cache_scope: true`, mappings cover every indexed block, including text before media and text-only requests, so text and media blocks form one canonical chain. Mappings survive request completion and remain until the engine block is removed from every recorded tier. Several engine blocks can share a routing ID; reference counts track their ownership separately for each worker/rank/tier. The routing ID is removed from that tier's index only when its last engine block there is removed.
+
+Repeated stores attributed to a session retain the complete validated prefix for session tracking without adding another cache ownership count. A repeated store that would relabel an existing engine block preserves the first mapping and is skipped from the conflicting block onward. A continuation whose parent mapping is unknown is excluded until its chain can be reconstructed. `AllBlocksCleared` removes that worker rank's mappings and exclusion state across tiers. Standalone peer recovery snapshots include normalization state and the raw-event cursor together with the routing index. Restored listeners can process native evictions and continuation stores immediately, and pause/resume retains that state. Without a compatible peer snapshot or raw replay, a fresh listener must rebuild its mappings from engine events.
+
+The mapping table tracks at most 4,194,304 engine block residencies per event normalizer, including all indexed text blocks from sources with `mm_request_cache_scope: true`. Each worker/rank/tier copy counts toward this limit, even though copies share one routing identity. At capacity, existing mappings remain valid and new residencies fall back to exclusion, including new text-only blocks. Removing a recorded tier copy frees capacity for later stores. Dynamo does not evict live mappings to admit a new block.
+
+Exclusion tracking is separately bounded to 1,048,576 block IDs per event normalizer across cache tiers. If it fills up, Dynamo logs `Multimodal exclusion state is full` and accepts only stores with no parent for the affected worker rank until an `AllBlocksCleared` event. Removals still retire indexed ownership. This fallback can miss additional text-prefix hits, but prevents an unknown-parent store from invalidating the relay's worker state. Neither capacity fallback clears SGLang's actual cache.
+
+### Upgrading Event Publishers
+
+Text-only deployments, including multimodal models launched with `--language-model-only`, retain native block IDs and the existing KV transfer capability when transfer is configured. On a multimodal deployment, every attention-DP rank uses the same scheme, including for text-only requests.
+
+Python SGLang workers with the complete request-scope capability and KV events enabled advertise their canonical block-ID scheme in the model card's `indexer_identity`, together with the model source. Older publishers use native IDs for text blocks; mixing the two schemes in one index can break eviction. The existing worker-group compatibility check rejects that mixture while preserving the active group. Drain the existing group before replacing it, or run the new publishers on a separate serving endpoint with its own KV event stream. Broker ingestion subscribes to all publishers on an endpoint. A model-card worker group alone does not isolate their events.
+
+Canonical-ID workers configured for KV transfer advertise the model-card capability `"router_hint": "native_block_ids_v1"`. Upgraded routers resolve the engine's native block IDs before sending a transfer hint. Older routers still select workers from cache overlap. They skip transfers to and from workers advertising the versioned capability. A state-agent host from an older release omits the canonical-ID cache owner's transfer endpoint. Upgrade the host and routers to enable those transfers.
+
+Upgrade raw engine-event listeners that exchange peer snapshots together. An older listener can read a newer canonical snapshot, lose the native-ID mappings, and continue reporting hits after the engine evicts those blocks. An upgraded listener restores a compatible checkpoint or rebuilds the affected rank from fresh events. Native-only partitions can still recover native-ID snapshots directly.
 
 ### Launch an Aggregated Deployment
 
@@ -162,18 +217,18 @@ and sets `--router-mode kv` with a matching frontend and worker block size.
 
 ### Version Requirements
 
-The pinned Dynamo SGLang image includes these routing prerequisites:
+- Build Dynamo with the `mm-routing` Rust feature, which is enabled in the published SGLang images.
+- For media-aware routing on wide-token builds, satisfy the [Routing Labels](#routing-labels) prerequisites above.
+- For exact video routing, use the CUDA image's codec-limited VP8/VP9 frontend decoder and the supported models described above.
 
-- Dynamo is built with the `mm-routing` Rust feature.
-- SGLang 0.5.13 or later includes `GenerateReqInput.mm_hashes` support.
-- The CUDA image includes the codec-limited VP8/VP9 frontend decoder.
+Legacy hash forwarding requires `GenerateReqInput.mm_hashes` (SGLang 0.5.13 or
+later). Custom installations on 0.5.12 or earlier need the change from
+[sgl-project/sglang#25300](https://github.com/sgl-project/sglang/pull/25300).
+Without the required interfaces, requests still complete using the conservative
+fallback described under [Routing Labels](#routing-labels). Hash forwarding alone
+does not enable media-aware routing on wide-token builds.
 
-Custom installations on SGLang 0.5.12 or earlier need the `mm_hashes` change
-from [sgl-project/sglang#25300](https://github.com/sgl-project/sglang/pull/25300).
-Without it, requests still complete but fall back to text-prefix-only routing.
-Prefer upgrading to 0.5.13 or later instead of patching an installed package.
-
-Enable `DYN_LOG=info,mm_routing=debug` to inspect media-token counts, multimodal hashes, the video processor contract, and the selected worker's overlap. On compatible builds, a repeated request should select the same worker with high block overlap. Builds using the newer identities only predict the text-prefix overlap described above.
+Enable `DYN_LOG=info,mm_routing=debug` to inspect media-token counts, multimodal hashes, the video processor contract, and the selected worker's overlap. With compatible legacy pads or the complete routing-label interface, a repeated request can report overlap through its media blocks. Wide-placeholder events without the required metadata exclude media overlap; media-scoped engines also lose leading-text overlap. Worker selection also depends on the router's load policy.
 
 For the user-facing workflow, see [Multimodal KV Routing](../../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md).
 

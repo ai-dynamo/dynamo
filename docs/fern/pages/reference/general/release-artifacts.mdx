@@ -24,6 +24,8 @@ See [Compatibility](compatibility.mdx) for hardware, platform, and backend featu
 
 <ArtifactBrowser />
 
+The `dynamo-sidecar` image runs beside a stock engine container instead of a Dynamo runtime image; see [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md).
+
 **CUDA and driver requirements:** for the CUDA toolkit versions and minimum drivers per release, see the [Release Support Matrix](compatibility.mdx#release-support-matrix) on the Compatibility page.
 
 ### Pinned Environment
@@ -97,7 +99,7 @@ Current stable release: v1.7.1 (container tag `1.7.1`, wheel version `1.7.1`).
 | container | dynamo-frontend | OpenAI-compatible API gateway with Endpoint Prediction Protocol (EPP) | AMD64/ARM64 | `nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1` |
 | container | dynamo-planner | Standalone Planner used by Profiler jobs and Planner pods | AMD64/ARM64 | `nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1` |
 | container | kubernetes-operator | Operator that manages Dynamo deployments and CRDs | AMD64/ARM64 | `nvcr.io/nvidia/ai-dynamo/kubernetes-operator:1.7.1` |
-| container | dynamo-sidecar (Experimental) | Dynamo Sidecar, which runs Dynamo beside a stock SGLang, TensorRT-LLM, or vLLM engine | CPU-only · AMD64/ARM64 | `nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.1` |
+| container | dynamo-sidecar | Dynamo Sidecar, which runs Dynamo beside a stock SGLang, TensorRT-LLM, or vLLM engine | CPU-only · AMD64/ARM64 | `nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.1` |
 | wheel | ai-dynamo | Main package with backend integrations (vLLM, SGLang, TRT-LLM) | Python 3.11–3.12 · Linux (glibc v2.28+) | `uv pip install ai-dynamo==1.7.1` |
 | wheel | ai-dynamo-runtime | Core Python bindings for the Dynamo runtime | Python 3.11–3.12 · Linux (glibc v2.28+) | `uv pip install ai-dynamo-runtime==1.7.1` |
 | helm | dynamo-platform | Platform services (etcd, NATS) and the Dynamo Operator for a Dynamo cluster | - | `helm install dynamo-platform https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-1.7.1.tgz` |

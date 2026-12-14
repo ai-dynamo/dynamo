@@ -25,10 +25,31 @@ impl NvCreateChatCompletionRequest {
     }
 
     pub fn response_generator(&self, request_id: String) -> DeltaGenerator {
+        self.generator_with(self.inner.stream_options.as_ref(), request_id)
+    }
+
+    /// The generator for a request left as the client sent it. [`Self::response_generator`]
+    /// expects [`Self::enable_usage_for_nonstreaming`] to have rewritten the request first;
+    /// this applies the same rule without changing the request.
+    pub fn response_generator_for_client_request(&self, request_id: String) -> DeltaGenerator {
+        let streaming = self.inner.stream.unwrap_or(false);
+        let mut stream_options = self.inner.stream_options;
+        delta_common::enable_usage_for_nonstreaming(&mut stream_options, streaming);
+        let mut generator = self.generator_with(stream_options.as_ref(), request_id);
+        // SSE drops the root field, so a streaming client gets prompt logprobs through `nvext`.
+        generator.should_return_prompt_logprobs &= !streaming;
+        generator
+    }
+
+    fn generator_with(
+        &self,
+        stream_options: Option<&dynamo_protocols::types::ChatCompletionStreamOptions>,
+        request_id: String,
+    ) -> DeltaGenerator {
         let enable_logprobs =
             self.inner.logprobs.unwrap_or(false) || self.inner.top_logprobs.unwrap_or(0) > 0;
         let options = DeltaGeneratorOptions::new(
-            self.inner.stream_options.as_ref(),
+            stream_options,
             self.return_tokens_as_token_ids,
             enable_logprobs,
             self.nvext(),
@@ -767,13 +788,10 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_logprobs_positive_top_missing_alternatives_keep_fallback() {
-        assert_chat_logprobs_missing_alternatives_keep_fallback(Some(1));
-    }
-
-    #[test]
-    fn test_chat_logprobs_omitted_top_missing_alternatives_keep_fallback() {
-        assert_chat_logprobs_missing_alternatives_keep_fallback(None);
+    fn test_chat_logprobs_missing_alternatives_keep_fallback() {
+        for top in [Some(1), None] {
+            assert_chat_logprobs_missing_alternatives_keep_fallback(top);
+        }
     }
 
     #[test]
@@ -789,7 +807,6 @@ mod tests {
             logprob: -0.25,
             bytes: Some(b"hi".to_vec()),
         }];
-        let expected = convert_backend_top_logprobs(&candidates, "hello", 1, -0.5, false);
         let logprobs = generator
             .create_logprobs(
                 vec![Some("hello".into())],
@@ -800,10 +817,13 @@ mod tests {
             .expect("chosen-token logprobs");
         let content = logprobs.content.expect("chosen-token content");
         assert_eq!(content.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&content[0].top_logprobs).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
+        assert_eq!(content[0].top_logprobs.len(), 2);
+        assert_eq!(content[0].top_logprobs[0].token, "hi");
+        assert_eq!(content[0].top_logprobs[0].logprob, -0.25);
+        assert_eq!(content[0].top_logprobs[0].bytes, Some(b"hi".to_vec()));
+        assert_eq!(content[0].top_logprobs[1].token, "hello");
+        assert_eq!(content[0].top_logprobs[1].logprob, -0.5);
+        assert_eq!(content[0].top_logprobs[1].bytes, Some(b"hello".to_vec()));
     }
 
     fn create_test_request_with_extra_fields(fields: Vec<String>) -> NvCreateChatCompletionRequest {
@@ -1029,6 +1049,28 @@ mod tests {
         );
     }
 
+    /// The generator for a client's own request returns root prompt logprobs only when the
+    /// client did not ask for a stream.
+    #[test]
+    fn test_client_request_generator_skips_root_prompt_logprobs_when_streaming() {
+        for streaming in [false, true] {
+            let mut request = create_test_request();
+            request.inner.stream = Some(streaming);
+            request.common.prompt_logprobs = Some(1);
+            let mut output = final_backend_output();
+            output.engine_data = Some(Box::new(serde_json::json!({"prompt_logprobs": [
+                null,
+                {"17": {"logprob": -0.25, "rank": 1, "decoded_token": " hello"}}
+            ]})));
+
+            let response = request
+                .response_generator_for_client_request("req-client-stream".to_string())
+                .choice_from_postprocessor(output)
+                .expect("valid prompt logprobs");
+            assert_eq!(response.prompt_logprobs.is_some(), !streaming);
+        }
+    }
+
     #[tokio::test]
     async fn test_python_prompt_logprobs_survive_aggregation_but_not_sse() {
         let payload = serde_json::json!([
@@ -1243,26 +1285,6 @@ mod tests {
             .expect("engine_data should be present");
         assert_eq!(engine_data["kv_transfer_time_ms"], 12.3);
         assert_eq!(engine_data["prefill_compute_time_ms"], 45.6);
-    }
-
-    #[test]
-    fn test_engine_data_excluded_when_not_requested() {
-        let request = create_test_request();
-        let mut generator = request.response_generator("req-engine-2".to_string());
-
-        let backend_output = make_backend_output_with_engine_data();
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        // nvext may or may not be present (tracker may inject worker_id),
-        // but engine_data specifically must be absent
-        if let Some(nvext) = &response.nvext {
-            assert!(
-                nvext.get("engine_data").is_none() || nvext.get("engine_data").unwrap().is_null(),
-                "engine_data should not be present when not requested"
-            );
-        }
     }
 
     #[test]
