@@ -16,10 +16,11 @@ use std::time::Duration;
 use dynamo_kv_router::plugins::worker_selection::*;
 
 /// YAML `parameters:` for one policy instance. The cost reproduces the default policy's device-cache
-/// and load terms; with these defaults the weights stay at baseline under even load, so picks match the
-/// default policy's whenever the terms it omits (lower-tier and shared cache hits, credit decay,
-/// per-request weight overrides) are inactive. Weights only move once the smoothed imbalance passes
-/// `enter_threshold` or, with `slot_capacity` set, a worker is full.
+/// and load terms; with these defaults the weights stay at baseline while the load is even and no
+/// worker is full, so picks match the default policy's whenever the terms it omits (lower-tier and
+/// shared cache hits, credit decay, per-request weight overrides) are inactive. Weights only move
+/// once the smoothed imbalance passes `enter_threshold` or a worker is full, which is judged
+/// against `slot_capacity` or, without it, the worker's advertised `max_num_seqs`.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Parameters {
@@ -64,7 +65,8 @@ pub(crate) struct Parameters {
     /// report it. The standalone EPP registers workers without one, so it needs this set.
     #[serde(default)]
     pub(crate) slot_capacity: Option<u32>,
-    /// Fraction of `slot_capacity` at which the busiest worker counts as full, in `0..=1` and above 0.
+    /// Fraction of a worker's sequence slots (`slot_capacity`, or its advertised `max_num_seqs`)
+    /// at which that worker counts as full, in `0..=1` and above 0.
     /// A full worker engages the loop, and while a worker is full the loop does not disengage and
     /// keeps at least its engage-level split: a pool that is full but even has a low imbalance, and
     /// the affinity weights then send the next wave to a worker without a free slot.

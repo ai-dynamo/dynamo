@@ -22,7 +22,8 @@ pub enum Transition {
 pub struct Update {
     pub weights: Weights,
     pub transition: Option<Transition>,
-    /// A worker had at least `saturation_hold × slot_capacity` requests in flight in this tick's sample.
+    /// A worker had at least `saturation_hold` of its sequence slots (`slot_capacity`, or its
+    /// advertised `max_num_seqs`) in flight in this tick's sample.
     pub saturated: bool,
 }
 
@@ -467,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn without_slot_capacity_a_full_even_pool_disengages() {
+    fn without_known_sequence_slots_a_full_even_pool_disengages() {
         let mut c = Controller::new(&params(), baseline());
         for _ in 0..8 {
             tick_fresh(&mut c, &HOT);
@@ -475,7 +476,10 @@ mod tests {
         for _ in 0..20 {
             tick_fresh(&mut c, &FULL_EVEN);
         }
-        assert!(!c.engaged(), "the hold is off when slot_capacity is absent");
+        assert!(
+            !c.engaged(),
+            "the hold is off with neither slot_capacity nor an advertised max_num_seqs"
+        );
         assert_eq!(c.last.set, baseline().set);
     }
 
@@ -530,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn without_slot_capacity_a_full_even_pool_does_not_engage() {
+    fn without_known_sequence_slots_a_full_even_pool_does_not_engage() {
         let mut c = Controller::new(&params(), baseline());
         for _ in 0..20 {
             assert!(tick_fresh(&mut c, &FULL_EVEN).is_none());
