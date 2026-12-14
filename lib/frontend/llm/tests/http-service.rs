@@ -1080,26 +1080,30 @@ async fn test_http_service() {
 
 // === HTTP Client Tests ===
 
-/// At the default log level the frontend writes exactly one INFO line per
-/// request, `request completed`, when the response finishes. Admission,
-/// routing, and HTTP response lines are debug-level so operators get one record
-/// per request, and the request span already carries the HTTP status, tokens,
-/// and session fields when that line is written, for streaming and unary alike.
-#[tokio::test]
-async fn test_frontend_emits_one_info_line_per_request() {
+/// Captures `dynamo_*` log events together with the fields their `http-request` span
+/// carries when each event fires.
+mod request_log {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+
     use tracing::field::{Field, Visit};
     use tracing_subscriber::Layer;
-    use tracing_subscriber::layer::{Context as TraceContext, SubscriberExt};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
     use tracing_subscriber::registry::LookupSpan;
 
     #[derive(Debug)]
-    struct InfoEvent {
-        target: String,
-        fields: HashMap<String, String>,
+    pub struct Event {
+        pub level: tracing::Level,
+        pub target: String,
+        pub fields: HashMap<String, String>,
         /// Fields of the enclosing `http-request` span when the event fired.
-        span_fields: HashMap<String, String>,
+        pub span_fields: HashMap<String, String>,
+    }
+
+    impl Event {
+        pub fn is_request_completed(&self) -> bool {
+            self.fields.get("message").map(String::as_str) == Some("request completed")
+        }
     }
 
     struct FieldRecorder<'a>(&'a mut HashMap<String, String>);
@@ -1128,9 +1132,30 @@ async fn test_frontend_emits_one_info_line_per_request() {
     }
 
     #[derive(Default)]
-    struct Captured {
-        events: Mutex<Vec<InfoEvent>>,
+    pub struct Captured {
+        pub events: Mutex<Vec<Event>>,
         spans: Mutex<HashMap<u64, HashMap<String, String>>>,
+    }
+
+    impl Captured {
+        /// A streaming completion line fires when the server-side stream drops, which can
+        /// trail the client reading the last byte.
+        pub async fn wait_for_completed(&self, count: usize) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let completed = self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.is_request_completed())
+                    .count();
+                if completed >= count || tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
     }
 
     struct CaptureLayer(Arc<Captured>);
@@ -1143,7 +1168,7 @@ async fn test_frontend_emits_one_info_line_per_request() {
             &self,
             attrs: &tracing::span::Attributes<'_>,
             id: &tracing::span::Id,
-            _ctx: TraceContext<'_, S>,
+            _ctx: Context<'_, S>,
         ) {
             if attrs.metadata().name() == "http-request" {
                 let mut fields = HashMap::new();
@@ -1156,18 +1181,16 @@ async fn test_frontend_emits_one_info_line_per_request() {
             &self,
             id: &tracing::span::Id,
             values: &tracing::span::Record<'_>,
-            _ctx: TraceContext<'_, S>,
+            _ctx: Context<'_, S>,
         ) {
             if let Some(fields) = self.0.spans.lock().unwrap().get_mut(&id.into_u64()) {
                 values.record(&mut FieldRecorder(fields));
             }
         }
 
-        fn on_event(&self, event: &tracing::Event<'_>, ctx: TraceContext<'_, S>) {
+        fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
             let metadata = event.metadata();
-            if *metadata.level() != tracing::Level::INFO
-                || !metadata.target().starts_with("dynamo_")
-            {
+            if !metadata.target().starts_with("dynamo_") {
                 return;
             }
             let mut fields = HashMap::new();
@@ -1184,7 +1207,8 @@ async fn test_frontend_emits_one_info_line_per_request() {
                         .cloned()
                 })
                 .unwrap_or_default();
-            self.0.events.lock().unwrap().push(InfoEvent {
+            self.0.events.lock().unwrap().push(Event {
+                level: *metadata.level(),
                 target: metadata.target().to_string(),
                 fields,
                 span_fields,
@@ -1192,6 +1216,25 @@ async fn test_frontend_emits_one_info_line_per_request() {
         }
     }
 
+    /// Capture only around the requests so startup logging is excluded. The service runs
+    /// on the test's current-thread runtime, so a thread-local default subscriber sees
+    /// every event the request path emits.
+    pub fn capture() -> (Arc<Captured>, tracing::subscriber::DefaultGuard) {
+        let captured = Arc::new(Captured::default());
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
+        );
+        (captured, guard)
+    }
+}
+
+/// At the default log level the frontend writes exactly one INFO line per
+/// request, `request completed`, when the response finishes. Admission,
+/// routing, and HTTP response lines are debug-level so operators get one record
+/// per request, and the request span already carries the HTTP status, tokens,
+/// and session fields when that line is written, for streaming and unary alike.
+#[tokio::test]
+async fn test_frontend_emits_one_info_line_per_request() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
         .enable_chat_endpoints(true)
@@ -1211,13 +1254,7 @@ async fn test_frontend_emits_one_info_line_per_request() {
         .add_chat_completions_model("one-line", card.mdcsum(), Arc::new(CounterEngine {}))
         .unwrap();
 
-    // Capture only around the requests so startup logging is excluded. The
-    // service runs on this current-thread runtime, so a thread-local default
-    // subscriber sees every event the request path emits.
-    let captured = Arc::new(Captured::default());
-    let guard = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
-    );
+    let (captured, guard) = request_log::capture();
 
     let client = reqwest::Client::new();
     for stream in [true, false] {
@@ -1239,29 +1276,16 @@ async fn test_frontend_emits_one_info_line_per_request() {
         let _ = response.bytes().await.unwrap();
     }
 
-    // The streaming completion line fires when the server-side stream drops,
-    // which can trail the client reading the last byte.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let completed = captured
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|event| {
-                event.fields.get("message").map(String::as_str) == Some("request completed")
-            })
-            .count();
-        if completed >= 2 || tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    captured.wait_for_completed(2).await;
     drop(guard);
 
     // Scope the guard so it is released before the shutdown await below.
     {
         let events = captured.events.lock().unwrap();
+        let events: Vec<_> = events
+            .iter()
+            .filter(|event| event.level == tracing::Level::INFO)
+            .collect();
         assert_eq!(
             events.len(),
             2,
@@ -1286,11 +1310,7 @@ async fn test_frontend_emits_one_info_line_per_request() {
                 event.target.starts_with("dynamo_metrics::request"),
                 "{event:?}"
             );
-            assert_eq!(
-                event.fields.get("message").map(String::as_str),
-                Some("request completed"),
-                "{event:?}"
-            );
+            assert!(event.is_request_completed(), "{event:?}");
             assert_eq!(
                 event.fields.get("status").map(String::as_str),
                 Some("success")
