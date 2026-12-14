@@ -36,7 +36,7 @@ import (
 const (
 	mpiSSHTestSecretName      = "mpi-run-ssh-secret"
 	mpiSSHTestSecretNamespace = "dynamo-system"
-	mpiSSHTestOriginVersion   = "1.8.0"
+	mpiSSHTestOriginVersion   = "1.9.0"
 )
 
 // newMPISSHTestDGD describes an aggregated TRT-LLM graph whose worker spans two nodes on Grove.
@@ -233,9 +233,9 @@ func TestDGDReconcileGivesEachTRTLLMMultinodeDGDItsOwnMPISSHKey(t *testing.T) {
 		require.False(t, bytes.Equal(firstSecret.Data["private.key"], secondSecret.Data["private.key"]), "the two Secrets hold the same private.key")
 	})
 
-	for _, origin := range []string{"", "1.7.0"} {
+	for _, origin := range []string{"", "1.7.0", "1.8.0"} {
 		t.Run("older_dgd_keeps_the_shared_secret_"+origin, func(t *testing.T) {
-			t.Log("Reconcile a DGD created before the operator recorded origin versions")
+			t.Log("Reconcile a DGD with a missing or pre-1.9 origin")
 			dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", origin)
 			reconciler := newMPISSHTestReconciler(t, dgd)
 			reconcileMPISSHTestDGD(t, reconciler, dgd)
@@ -245,7 +245,24 @@ func TestDGDReconcileGivesEachTRTLLMMultinodeDGDItsOwnMPISSHKey(t *testing.T) {
 				require.Equal(t, mpiSSHTestSecretName, volume.SecretName, "clique %s", clique)
 				require.Equal(t, int32(0o644), *volume.DefaultMode, "clique %s", clique)
 			}
-			require.NoError(t, reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: mpiSSHTestSecretName}, &corev1.Secret{}))
+			shared := mountedMPISSHSecret(t, reconciler.Client, dgd)
+			require.Equal(t, mpiSSHTestSecretName, shared.Name)
+			sets := &grovev1alpha1.PodCliqueSetList{}
+			require.NoError(t, reconciler.List(t.Context(), sets, client.InNamespace(dgd.Namespace)))
+			require.Len(t, sets.Items, 1)
+			before := sets.Items[0].Spec.DeepCopy()
+
+			t.Log("An unchanged graph keeps its complete workload spec and shared key on another reconcile")
+			reconcileMPISSHTestDGD(t, reconciler, dgd)
+			require.NoError(t, reconciler.List(t.Context(), sets, client.InNamespace(dgd.Namespace)))
+			require.Len(t, sets.Items, 1)
+			require.Equal(t, before, &sets.Items[0].Spec)
+			require.Equal(t, shared.Data, mountedMPISSHSecret(t, reconciler.Client, dgd).Data)
+			persisted := &v1beta1.DynamoGraphDeployment{}
+			require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(dgd), persisted))
+			require.Equal(t, origin, persisted.Annotations[commonconsts.KubeAnnotationDynamoOperatorOriginVersion])
+			require.NotContains(t, persisted.Annotations, mpiSSHKeyCreatedAnnotation)
+			require.True(t, apierrors.IsNotFound(reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.MPISSHSecretName(dgd.UID)}, &corev1.Secret{})))
 		})
 	}
 
@@ -267,7 +284,7 @@ func TestDGDReconcileGivesEachTRTLLMMultinodeDGDItsOwnMPISSHKey(t *testing.T) {
 }
 
 func TestDGDMPISSHSecretForAuthoredVolume(t *testing.T) {
-	for _, origin := range []string{"1.7.0", "1.8.0"} {
+	for _, origin := range []string{"1.7.0", "1.8.0", "1.9.0"} {
 		for _, reference := range []string{"volume", "env", "envFrom"} {
 			t.Run(origin+"_"+reference, func(t *testing.T) {
 				t.Log("Create a native sidecar graph with an authored shared Secret dependency")
@@ -323,11 +340,14 @@ func TestDGDMPISSHSecretForInheritedBackend(t *testing.T) {
 		want     string
 	}{
 		{provider: commonconsts.WorkloadProviderComponent, origin: "1.7.0", want: mpiSSHTestSecretName},
-		{provider: commonconsts.WorkloadProviderComponent, origin: "1.8.0", want: "mpi-ssh-uid-a"},
+		{provider: commonconsts.WorkloadProviderComponent, origin: "1.8.0", want: mpiSSHTestSecretName},
+		{provider: commonconsts.WorkloadProviderComponent, origin: "1.9.0", want: "mpi-ssh-uid-a"},
 		{provider: commonconsts.WorkloadProviderGrove, origin: "1.7.0", want: mpiSSHTestSecretName},
-		{provider: commonconsts.WorkloadProviderGrove, origin: "1.8.0", want: "mpi-ssh-uid-a"},
+		{provider: commonconsts.WorkloadProviderGrove, origin: "1.8.0", want: mpiSSHTestSecretName},
+		{provider: commonconsts.WorkloadProviderGrove, origin: "1.9.0", want: "mpi-ssh-uid-a"},
 		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.7.0", want: mpiSSHTestSecretName},
-		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.8.0", want: "mpi-ssh-uid-a"},
+		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.8.0", want: mpiSSHTestSecretName},
+		{provider: commonconsts.WorkloadProviderDisaggregatedSet, origin: "1.9.0", want: "mpi-ssh-uid-a"},
 	} {
 		t.Run(tc.provider+"_"+tc.origin, func(t *testing.T) {
 			t.Log("Create an opaque multinode prefill worker with a detectable single-node sibling")
@@ -348,7 +368,7 @@ func TestDGDMPISSHSecretForInheritedBackend(t *testing.T) {
 
 			t.Log("Provision the serving path's key while preserving older provider behavior")
 			err := sshKeys.Reconcile(t.Context(), dgd)
-			if tc.origin == "1.8.0" {
+			if tc.origin == "1.9.0" {
 				require.ErrorIs(t, err, errMPISSHKeyPending)
 			} else {
 				require.NoError(t, err)
@@ -396,7 +416,7 @@ func TestDGDMPISSHSecretLegacyMixedGroveBackends(t *testing.T) {
 
 	t.Log("Newer origins still require one inferred graph framework")
 	newer := dgd.DeepCopy()
-	newer.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.8.0"
+	newer.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.9.0"
 	require.ErrorContains(t, sshKeys.Reconcile(t.Context(), newer), "multiple backend frameworks")
 }
 

@@ -304,7 +304,7 @@ whatever the certificate's validity period.
 
 ## TensorRT-LLM Multinode MPI SSH Key
 
-For DGDs recorded as created by operator `1.8.0` or newer, operator-generated
+For DGDs recorded as created by operator `1.9.0` or newer, operator-generated
 TensorRT-LLM leader and worker volumes use `mpi-ssh-<DGD UID>` in the DGD's
 namespace. Each eligible DGD owns an immutable Secret with its own
 `private.key` and `private.key.pub`. The volume name, `/ssh-pk` mount path, and
@@ -318,7 +318,7 @@ isolation. To give each DGD its own key, use operator-generated TensorRT-LLM
 multinode volumes. SnapshotJob Pods also retain their authored references.
 
 The recorded version comes from the operator chart's `appVersion`. DGDs
-recorded before `1.8.0` and standalone DCDs retain existing shared-key
+recorded before `1.9.0`, including `1.8.0`, and standalone DCDs retain shared-key
 behavior. Legacy multinode graphs still receive the namespace copy,
 including when their containers reference it through environment variables.
 

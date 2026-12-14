@@ -3670,6 +3670,18 @@ func TestRenderMultinodePodTemplateSpecs_TRTLLMMPISSHSecret(t *testing.T) {
 			owners:     []metav1.OwnerReference{{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: "graph", UID: "uid-graph", Controller: new(true)}},
 			secretName: "mpi-run-ssh-secret", mode: 0644,
 		},
+		{
+			name:       "DGD created by operator 1.8 keeps the shared Secret",
+			origin:     "1.8.0",
+			owners:     []metav1.OwnerReference{{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: "graph", UID: "uid-graph", Controller: new(true)}},
+			secretName: "mpi-run-ssh-secret", mode: 0o644,
+		},
+		{
+			name:       "DGD created by operator 1.8 renders both roles with the shared Secret",
+			directDGD:  true,
+			origin:     "1.8.0",
+			secretName: "mpi-run-ssh-secret", mode: 0o644,
+		},
 		{name: "standalone DCD keeps the shared Secret", secretName: "mpi-run-ssh-secret", mode: 0o644},
 		{
 			name: "standalone native sidecar DCD keeps its authored Secret volume",
@@ -3703,7 +3715,7 @@ func TestRenderMultinodePodTemplateSpecs_TRTLLMMPISSHSecret(t *testing.T) {
 			t.Log("Create a two-node TRT-LLM DCD with a recorded operator origin")
 			origin := tc.origin
 			if origin == "" {
-				origin = "1.8.0"
+				origin = "1.9.0"
 			}
 			dcd := &v1beta1.DynamoComponentDeployment{
 				Name: "graph-worker", Namespace: "default", OwnerReferences: tc.owners,

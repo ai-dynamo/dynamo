@@ -232,6 +232,12 @@ func upgradeLatestVariables(t *testing.T, path, version string, dgdUID ...types.
 		"operator-version": version, "worker-hash": "pending", "pcs-spec-hash": "pending", "ds-revision": "pending",
 		"mpi-ssh-secret": "mpi-ssh-" + string(uid),
 	}
+
+	// Existing origins keep the shared key when the operator advances.
+	if !compatibility.TRTLLMPerDGDMPISSHKey.Enabled(map[string]string{"nvidia.com/dynamo-operator-origin-version": version}) {
+		variables["mpi-ssh-secret"] = "upgrade-mpi-ssh"
+	}
+
 	raw, err := golden.ReadManifests(path)
 	require.NoError(t, err)
 	for _, object := range raw {
