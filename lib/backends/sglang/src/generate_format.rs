@@ -8,6 +8,7 @@ pub(crate) use inspect::inspect_with_decode;
 pub use inspect::{Inspected, inspect};
 mod inspect;
 pub mod merge;
+mod migrate;
 
 pub use merge::{ClientCodec, Encoded, Native, SglangFormat, rules};
 
