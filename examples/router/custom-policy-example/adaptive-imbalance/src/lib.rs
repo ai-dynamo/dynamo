@@ -757,15 +757,16 @@ mod tests {
         let idle = WorkerWithDpRank::from_worker_id(1);
         let loads = [(1, 0), (2, 1), (3, 2)];
 
-        let sampled: Vec<_> = (0..20)
-            .map(|_| case_with_loads(&loads).select(&policy).unwrap())
-            .collect();
+        // One case for every draw: each case holds its workers in a freshly seeded map, so a new
+        // case per draw would reorder the rows and a picker stuck on one row would look like sampling.
+        let case = case_with_loads(&loads);
+        let sampled: Vec<_> = (0..20).map(|_| case.select(&policy).unwrap()).collect();
         assert!(
-            sampled.iter().any(|w| *w != idle),
+            sampled.iter().any(|w| *w != sampled[0]),
             "without an override the baseline temperature samples: {sampled:?}"
         );
 
-        let override_case = case_with_loads(&loads).router_temperature_override(0.0);
+        let override_case = case.router_temperature_override(0.0);
         for _ in 0..20 {
             assert_eq!(
                 override_case.select(&policy).unwrap(),
