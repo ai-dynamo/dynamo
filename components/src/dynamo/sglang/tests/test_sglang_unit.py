@@ -34,6 +34,7 @@ from dynamo.common.constants import DisaggregationMode, EmbeddingTransferMode
 from dynamo.common.snapshot.constants import SNAPSHOT_CONTROL_DIR_ENV
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang._compat import (
+    MmRoutingMode,
     add_sglang_cli_compat,
     cache_salt_kwargs,
     diffusers_text_encoder_precision_kwargs,
@@ -44,9 +45,11 @@ from dynamo.sglang._compat import (
     require_reasoning_kwargs,
     resolved_server_args,
     sglang_has_wide_mm_pad_values,
+    sglang_mm_routing_mode,
     sglang_uses_engine_owned_mm_identity,
     sglang_uses_mla_backend,
     supports_external_mm_hashes,
+    supports_mm_request_cache_scope,
 )
 from dynamo.sglang.args import (
     CUDA_COREDUMP_WAIT_ENV,
@@ -1456,11 +1459,17 @@ async def test_external_mm_hashes_rebuild_padding_after_hash_override(monkeypatc
     assert engine.tokenizer_manager._tokenize_one_request is patched
 
 
-def test_external_mm_hashes_are_disabled_when_engine_lacks_kwarg():
-    class LegacyEngine:
-        async def async_generate(self):
-            return None
+class LabelEngine:
+    async def async_generate(self, mm_routing_labels=None):
+        return None
 
+
+class LegacyEngine:
+    async def async_generate(self):
+        return None
+
+
+def test_external_mm_hashes_are_disabled_when_engine_lacks_kwarg():
     assert not supports_external_mm_hashes(LegacyEngine())
 
 
@@ -1480,16 +1489,101 @@ def test_external_mm_hashes_are_disabled_for_engine_owned_mm_identity(monkeypatc
     assert not supports_external_mm_hashes(MmHashEngine())
 
 
+@pytest.mark.parametrize(
+    "event_format, request_salt, labels, skip_hash, expected",
+    [
+        ("dynamo", True, True, None, True),
+        # The flag is parsed, so a set but false value keeps request scope.
+        ("dynamo", True, True, "false", True),
+        ("dynamo", True, True, "1", False),
+        ("dynamo", False, True, None, False),
+        ("dynamo", True, False, None, False),
+        ("default", True, True, None, False),
+        (None, True, True, None, False),
+    ],
+)
+def test_request_media_scope_requires_complete_wire_contract(
+    monkeypatch, event_format, request_salt, labels, skip_hash, expected
+):
+    if skip_hash is None:
+        monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_MM_SKIP_COMPUTE_HASH", skip_hash)
+
+    fields = ("cache_salt", "request_cache_salt") if request_salt else ("cache_salt",)
+    monkeypatch.setattr(
+        sglang_compat,
+        "BlockStored",
+        type("BlockStored", (), {"__struct_fields__": fields}),
+    )
+    config = json.dumps({"format": event_format}) if event_format else None
+    engine = LabelEngine() if labels else LegacyEngine()
+    engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
+    server_args = SimpleNamespace(kv_events_config=config)
+    assert supports_mm_request_cache_scope(engine, server_args) is expected
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("legacy", MmRoutingMode(False, False, False)),
+        # Media is excluded, but text keeps native IDs without request scope.
+        ("wide_pad_only", MmRoutingMode(True, True, False)),
+        ("scoped", MmRoutingMode(True, True, True)),
+    ],
+)
+def test_mm_routing_mode_is_resolved_once_per_engine(monkeypatch, mode, expected):
+    """Registration, KV publishing and request handling must read one answer."""
+    wide = mode != "legacy"
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    monkeypatch.setattr(sglang_compat, "sglang_has_wide_mm_pad_values", lambda: wide)
+    monkeypatch.setattr(
+        sglang_compat,
+        "BlockStored",
+        type("BlockStored", (), {"__struct_fields__": ("request_cache_salt",)}),
+    )
+    engine = LabelEngine() if wide else LegacyEngine()
+    engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
+    event_format = "dynamo" if mode == "scoped" else "default"
+    server_args = SimpleNamespace(kv_events_config=json.dumps({"format": event_format}))
+    assert sglang_mm_routing_mode(engine, server_args) == expected
+
+    # A later probe that would answer differently does not change the mode.
+    monkeypatch.setattr(
+        sglang_compat, "sglang_has_wide_mm_pad_values", lambda: not wide
+    )
+    assert sglang_mm_routing_mode(engine, SimpleNamespace()) == expected
+
+
+@pytest.mark.parametrize("layout", ["current", "legacy"])
+def test_qwen_video_preprocessor_import_layout(monkeypatch, layout):
+    current_path = "sglang.srt.multimodal.qwen_vl_media_processing"
+    legacy_path = "sglang.srt.multimodal.processors.qwen_vl"
+    module_path = current_path if layout == "current" else legacy_path
+    preprocessor = ModuleType(module_path)
+    preprocessor.VIDEO_MIN_PIXELS = 100352
+    monkeypatch.setitem(sys.modules, current_path, None)
+    # Newer builds keep the old module but move its video constants.
+    monkeypatch.setitem(sys.modules, legacy_path, ModuleType(legacy_path))
+    monkeypatch.setitem(sys.modules, module_path, preprocessor)
+
+    assert sglang_compat.import_qwen_vl_media_module() is preprocessor
+
+
 @pytest.mark.parametrize("wide_schema", [False, True])
-def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema):
+@pytest.mark.parametrize("module_name", ["req_types", "schedule_batch"])
+def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema, module_name):
     fields = ("hash", "pad_value", "modality")
     if wide_schema:
         fields += ("pad_values",)
-    mod = ModuleType("sglang.srt.managers.schedule_batch")
+    module_path = f"sglang.srt.managers.{module_name}"
+    mod = ModuleType(module_path)
     mod.MultimodalDataItem = type(
         "MultimodalDataItem", (), {"__struct_fields__": fields}
     )
-    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", None)
+    monkeypatch.setitem(sys.modules, module_path, mod)
 
     class KimiProcessor:
         uses_wide_image_identity = True
@@ -2535,6 +2629,7 @@ async def test_systemone_serial_capability_published_only_when_isolated(
 
     async def fake_register_model(*args, **kwargs):
         assert kwargs["runtime_config"] is runtime_config
+        assert kwargs["indexer_identity"] is None
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
@@ -2549,7 +2644,10 @@ async def test_systemone_serial_capability_published_only_when_isolated(
         speculative_algorithm=None,
     )
     dynamo_args = SimpleNamespace(
-        use_sglang_tokenizer=False, custom_jinja_template=None, model_source_uri=None
+        use_sglang_tokenizer=False,
+        custom_jinja_template=None,
+        model_source_uri=None,
+        use_kv_events=False,
     )
     with caplog.at_level(logging.INFO):
         assert await sglang_register._register_model_with_runtime_config(
@@ -2663,8 +2761,9 @@ def test_should_fetch_model_keeps_default_non_local_fetch():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_source", ["hf", "local", "ngc"])
 @pytest.mark.parametrize("worker_name", ["Aggregated", "Encode"])
+@pytest.mark.parametrize("request_scope", [False, True])
 async def test_register_model_preserves_source_with_sglang_modelexpress(
-    monkeypatch, tmp_path, model_source, worker_name
+    monkeypatch, tmp_path, model_source, worker_name, request_scope
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2680,6 +2779,15 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
+    monkeypatch.setattr(
+        sglang_register,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: MmRoutingMode(
+            engine_owned_mm_identity=True,
+            routing_labels=True,
+            request_cache_scope=request_scope,
+        ),
+    )
 
     model_path = "Qwen/Qwen3-0.6B" if model_source == "hf" else str(tmp_path)
     model_uri = (
@@ -2693,12 +2801,14 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
         dcp_size=8,
         load_format="remote_instance",
         remote_instance_weight_loader_backend="modelexpress",
+        kv_events_config=None,
     )
     dynamo_args = SimpleNamespace(
         model_source_uri=model_uri,
         use_sglang_tokenizer=False,
         frontend_decoding=False,
         custom_jinja_template=None,
+        use_kv_events=True,
     )
 
     result = await sglang_register._register_model_with_runtime_config(
@@ -2715,11 +2825,23 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
     assert server_args.model_path == model_path
     assert captured["kwargs"]["ignore_weights"] is True
     assert captured["kwargs"]["kv_cache_block_size"] == 512
+    expected_identity = (
+        {
+            "semantics": {
+                "model_source": model_uri or model_path,
+                "kv_event_block_id_scheme": "dynamo-canonical-v1",
+            }
+        }
+        if request_scope and worker_name == "Aggregated"
+        else None
+    )
+    assert captured["kwargs"]["indexer_identity"] == expected_identity
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_dir", ["worker-a", "worker-b"])
 async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
-    monkeypatch,
+    monkeypatch, tmp_path, metadata_dir
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2741,6 +2863,7 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
     server_args = SimpleNamespace(
         model_path="s3://bucket/model",
         served_model_name="bucket-model",
+        kv_events_config=None,
         context_length=4096,
         page_size=1,
         load_format="runai_streamer",
@@ -2751,12 +2874,13 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
         use_sglang_tokenizer=False,
         frontend_decoding=False,
         custom_jinja_template=None,
+        use_kv_events=True,
     )
     engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
             model_config=SimpleNamespace(
                 model_weights="s3://bucket/model",
-                model_path="/tmp/runai-model-metadata",
+                model_path=str(tmp_path / metadata_dir),
             )
         )
     )
@@ -2770,7 +2894,8 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
     )
 
     assert result is True
-    assert captured["args"][3] == "/tmp/runai-model-metadata"
+    assert captured["args"][3] == str(tmp_path / metadata_dir)
+    assert captured["kwargs"]["indexer_identity"] is None
     assert "skip_model_path_fetch" not in captured["kwargs"]
     assert captured["kwargs"]["ignore_weights"] is False
 
@@ -3098,7 +3223,7 @@ async def test_prefill_warmup_failure_cancels_metrics(
     with pytest.raises(RuntimeError, match=message) as raised:
         await init_llm_mod._warmup_prefill_engine(
             object(),
-            SimpleNamespace(disaggregation_bootstrap_port=1234),
+            SimpleNamespace(disaggregation_bootstrap_port=1234, warmups=None),
             metrics_task,
         )
 
@@ -3122,7 +3247,7 @@ async def test_prefill_warmup_cancellation_cancels_metrics(monkeypatch):
     warmup_task = asyncio.create_task(
         init_llm_mod._warmup_prefill_engine(
             object(),
-            SimpleNamespace(disaggregation_bootstrap_port=1234),
+            SimpleNamespace(disaggregation_bootstrap_port=1234, warmups=None),
             metrics_task,
         )
     )
@@ -3140,6 +3265,18 @@ async def test_prefill_warmup_cancellation_cancels_metrics(monkeypatch):
             metrics_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await metrics_task
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_prefill_warmup_runs_custom_warmups_first(warmup_startup):
+    events, start = warmup_startup
+    engine = await start("prefill")
+
+    stages = [event[0] for event in events]
+    assert stages.index("custom") < stages.index("metrics")
+    assert stages.index("metrics") < stages.index("prefill") < stages.index("register")
+    assert events[0] == ("custom", "prefill", ["a", "b"], engine.tokenizer_manager)
 
 
 def _decode_warmup_engine(events, image=False):
@@ -3166,9 +3303,342 @@ def _decode_warmup_server_args(**overrides):
         language_only=False,
         language_model_only=False,
         enable_encoder_swa_bounded_replay=False,
+        warmups=None,
+        disaggregation_mode="null",
     )
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+@pytest.fixture
+def warmup_startup(monkeypatch):
+    import dynamo.sglang.init_diffusion as init_diffusion
+    import dynamo.sglang.init_embedding as init_pooling
+    import dynamo.sglang.init_multimodal as init_mm
+    from dynamo.sglang.init_rerank import init_rerank
+
+    events = []
+
+    async def custom(mode, names, tokenizer_manager):
+        events.append(("custom", mode, names, tokenizer_manager))
+
+    async def metrics(engine, *args):
+        events.append(("metrics", engine))
+        return Mock(), None, []
+
+    async def register(engine, *args, **kwargs):
+        events.append(("register", engine))
+
+    async def serve(*args, **kwargs):
+        events.append(("serve",))
+
+    async def prefill(engine, port):
+        events.append(("prefill", engine))
+
+    monkeypatch.setattr(init_llm_mod, "execute_warmups", custom)
+    monkeypatch.setattr(init_llm_mod, "setup_sgl_metrics", metrics)
+    monkeypatch.setattr(init_llm_mod, "handle_non_leader_node", AsyncMock())
+    monkeypatch.setattr(init_llm_mod, "finish_worker_teardown", AsyncMock())
+    monkeypatch.setattr(init_llm_mod, "set_forward_pass_metrics_worker_id", Mock())
+    monkeypatch.setattr(init_llm_mod, "unregister_worker_drain_controls", Mock())
+    monkeypatch.setattr(
+        init_llm_mod,
+        "configure_worker_drain",
+        lambda *args, **kwargs: SimpleNamespace(wrap=lambda fn: fn, close=AsyncMock()),
+    )
+    monkeypatch.setattr(
+        init_llm_mod,
+        "StateAgentLifecycle",
+        lambda: SimpleNamespace(start=AsyncMock(), close=AsyncMock()),
+    )
+    monkeypatch.setattr(disagg_mod, "warmup_prefill_engine", prefill)
+    monkeypatch.setattr(init_mm, "register_model_taint_route", Mock())
+    for module in (init_pooling, init_diffusion):
+        monkeypatch.setattr(module, "setup_sgl_metrics", metrics)
+        monkeypatch.setattr(module, "finish_worker_teardown", AsyncMock())
+        monkeypatch.setattr(module, "set_forward_pass_metrics_worker_id", Mock())
+        monkeypatch.setattr(module, "register_model_with_readiness_gate", register)
+    monkeypatch.setattr(init_diffusion, "handle_non_leader_node", AsyncMock())
+    monkeypatch.setattr(init_diffusion, "DiffusionWorkerHandler", Mock())
+    monkeypatch.setattr(init_diffusion, "SglangHealthCheckPayload", Mock())
+    monkeypatch.setattr(init_pooling, "register_model_taint_route", Mock())
+    monkeypatch.setattr(init_pooling, "register_engine_metrics_callback", Mock())
+    monkeypatch.setattr(init_pooling, "init_embedding_metrics", Mock())
+    monkeypatch.setattr(init_pooling, "EmbeddingWorkerHandler", Mock())
+    monkeypatch.setattr(init_pooling, "RerankWorkerHandler", Mock())
+    monkeypatch.setattr(init_pooling, "SglangEmbeddingHealthCheckPayload", Mock())
+    monkeypatch.setattr(init_pooling, "SglangRerankHealthCheckPayload", Mock())
+    for module, handlers in (
+        (init_llm_mod, ("DecodeWorkerHandler", "PrefillWorkerHandler")),
+        (init_mm, ("MultimodalWorkerHandler", "MultimodalPrefillWorkerHandler")),
+    ):
+        monkeypatch.setattr(module, "register_model_with_readiness_gate", register)
+        for name in handlers:
+            monkeypatch.setattr(
+                module, name, lambda *args, **kwargs: Mock(cleanup_async=AsyncMock())
+            )
+        for name in (
+            "SglangHealthCheckPayload",
+            "SglangDisaggHealthCheckPayload",
+            "SglangPrefillHealthCheckPayload",
+        ):
+            monkeypatch.setattr(module, name, Mock())
+
+    async def start(
+        mode, *, multimodal=False, attached=False, node_rank=0, joiner=None, worker=None
+    ):
+        server_args = _decode_warmup_server_args(
+            warmups="a,b",
+            disaggregation_mode=mode,
+            node_rank=node_rank,
+            ep_join_mode=joiner,
+            enable_trace=False,
+            served_model_name="test",
+            disaggregation_bootstrap_port=1234,
+            dllm_algorithm="test",
+            dllm_algorithm_config=None,
+        )
+        engine = _decode_warmup_engine(events)
+        engine.server_args = server_args
+        config = SimpleNamespace(
+            server_args=server_args,
+            dynamo_args=SimpleNamespace(
+                namespace="test",
+                component="worker",
+                endpoint="generate",
+                freeze_gc_after_init=False,
+                frontend_decoding=False,
+                use_sglang_tokenizer=False,
+                endpoint_types="chat",
+                custom_jinja_template=None,
+                response_plane="tcp",
+            ),
+            serving_mode=DisaggregationMode.AGGREGATED
+            if mode == "null"
+            else DisaggregationMode(mode),
+            use_resolved_server_args=lambda args: args,
+        )
+        endpoint = SimpleNamespace(
+            serve_endpoint=serve,
+            first_token_source=AsyncMock(),
+            client=AsyncMock(),
+        )
+        runtime = SimpleNamespace(endpoint=lambda name: endpoint)
+        monkeypatch.setattr(init_llm_mod.sgl, "Engine", lambda **kwargs: engine)
+        if worker is not None:
+            init = {
+                "embedding": init_pooling.init_embedding,
+                "rerank": init_rerank,
+                "dllm": init_diffusion.init_llm_diffusion,
+            }[worker]
+            if worker == "dllm" and node_rank != 0:
+                monkeypatch.setenv("SGLANG_BLOCK_NONZERO_RANK_CHILDREN", "0")
+            await init(runtime, config, asyncio.Event(), [])
+        elif multimodal:
+            init = (
+                init_mm.init_multimodal_prefill_worker
+                if mode == "prefill"
+                else init_mm.init_multimodal_worker
+            )
+            await init(runtime, config, asyncio.Event(), [])
+        else:
+            init = (
+                init_llm_mod.init_prefill
+                if mode == "prefill"
+                else init_llm_mod.init_decode
+            )
+            await init(
+                runtime,
+                config,
+                asyncio.Event(),
+                [],
+                attached_engine=engine if attached else None,
+            )
+        return engine
+
+    return events, start
+
+
+@pytest.mark.parametrize(
+    "node_rank, joiner, runs_custom",
+    [(0, None, True), (0, "scale", False), (1, None, False)],
+)
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_disaggregated_decode_custom_warmups_before_registration(
+    warmup_startup, node_rank, joiner, runs_custom
+):
+    events, start = warmup_startup
+    engine = await start("decode", node_rank=node_rank, joiner=joiner)
+    stages = [event[0] for event in events]
+    assert ("custom" in stages) is runs_custom
+    if runs_custom:
+        assert events[0] == ("custom", "decode", ["a", "b"], engine.tokenizer_manager)
+        assert (
+            stages.index("custom") < stages.index("metrics") < stages.index("register")
+        )
+    assert "generate" not in stages
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("joiner", [None, "scale"])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_multimodal_custom_warmups_before_registration(
+    warmup_startup, mode, joiner
+):
+    events, start = warmup_startup
+    engine = await start(mode, multimodal=True, joiner=joiner)
+    stages = [event[0] for event in events]
+    if joiner is None:
+        assert events[0] == ("custom", mode, ["a", "b"], engine.tokenizer_manager)
+        assert stages.index("custom") < stages.index("serve")
+        assert stages.index("custom") < stages.index("register")
+    else:
+        assert "custom" not in stages
+
+
+@pytest.mark.parametrize("worker", ["embedding", "rerank", "dllm"])
+@pytest.mark.parametrize("node_rank, joiner", [(0, None), (0, "scale"), (1, None)])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_direct_engine_custom_warmups_before_registration(
+    warmup_startup, worker, node_rank, joiner
+):
+    events, start = warmup_startup
+    engine = await start("null", worker=worker, node_rank=node_rank, joiner=joiner)
+    stages = [event[0] for event in events]
+    if node_rank == 0 and joiner is None:
+        assert events[0] == ("custom", "null", ["a", "b"], engine.tokenizer_manager)
+        assert stages.index("custom") < stages.index("metrics") < stages.index("serve")
+        assert stages.index("metrics") < stages.index("register")
+    else:
+        assert "custom" not in stages
+
+
+@pytest.mark.parametrize("worker", ["embedding", "rerank", "dllm"])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_direct_engine_custom_warmup_failure_prevents_registration(
+    monkeypatch, warmup_startup, worker
+):
+    events, start = warmup_startup
+    monkeypatch.setattr(
+        init_llm_mod,
+        "execute_warmups",
+        AsyncMock(side_effect=ValueError("warmup failed")),
+    )
+    with pytest.raises(ValueError, match="warmup failed"):
+        await start("null", worker=worker)
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    "mode, multimodal",
+    [("decode", False), ("prefill", False), ("null", True), ("prefill", True)],
+)
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_custom_warmup_failure_prevents_registration(
+    monkeypatch, warmup_startup, mode, multimodal
+):
+    events, start = warmup_startup
+    monkeypatch.setattr(
+        init_llm_mod,
+        "execute_warmups",
+        AsyncMock(side_effect=ValueError("warmup failed")),
+    )
+    with pytest.raises(ValueError, match="warmup failed"):
+        await start(mode, multimodal=multimodal)
+    assert events == []
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_gateway_children_wait_for_custom_warmups(
+    monkeypatch, tmp_path, warmup_startup, mode, outcome
+):
+    import dynamo.sglang.gateway as gateway
+
+    events, start = warmup_startup
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def custom(*args):
+        calls.append(args)
+        started.set()
+        await release.wait()
+        if outcome == "failure":
+            raise ValueError("warmup failed")
+        if outcome == "timeout":
+            raise asyncio.TimeoutError
+
+    monkeypatch.setattr(init_llm_mod, "execute_warmups", custom)
+    monkeypatch.setattr(init_llm_mod, "_warmup_timeout", lambda: 60)
+    monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
+    monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
+    monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "0")
+    tasks = [asyncio.create_task(start(mode, attached=True))]
+    try:
+        await started.wait()
+        for index in (1, 2):
+            monkeypatch.setenv(gateway.ENV_CHILD_INDEX, str(index))
+            tasks.append(asyncio.create_task(start(mode, attached=True)))
+            await asyncio.sleep(0)
+        assert events == []
+        assert all(not task.done() for task in tasks)
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert len(calls) == 1
+        assert calls[0][:2] == (mode, ["a", "b"])
+        if outcome == "success":
+            assert not any(isinstance(result, BaseException) for result in results)
+            assert sum(event[0] == "register" for event in events) == 3
+        else:
+            assert isinstance(
+                results[0], ValueError if outcome == "failure" else asyncio.TimeoutError
+            )
+            assert all(
+                isinstance(result, RuntimeError)
+                and str(result) == "Gateway child 0 custom warmup failed"
+                for result in results[1:]
+            )
+            assert events == []
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_gateway_sibling_waits_for_late_warmup_owner(
+    monkeypatch, tmp_path, warmup_startup
+):
+    import dynamo.sglang.gateway as gateway
+
+    events, start = warmup_startup
+    timeout = 0.1
+    monkeypatch.setattr(init_llm_mod, "_warmup_timeout", lambda: timeout)
+    monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
+    monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
+    monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "1")
+    sibling = asyncio.create_task(start("null", attached=True))
+    try:
+        done, _ = await asyncio.wait({sibling}, timeout=2 * timeout)
+        assert not done
+        assert events == []
+
+        monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "0")
+        await start("null", attached=True)
+        await sibling
+        assert sum(event[0] == "custom" for event in events) == 1
+        assert sum(event[0] == "register" for event in events) == 2
+    finally:
+        sibling.cancel()
+        await asyncio.gather(sibling, return_exceptions=True)
 
 
 @pytest.fixture
@@ -3214,6 +3684,57 @@ async def test_decode_warmup_skips_generation_on_scale_joiner(record_text_warmup
     await init_llm_mod._warmup_decode_engine(
         _decode_warmup_engine(events, image=True),
         _decode_warmup_server_args(ep_join_mode="scale"),
+    )
+
+    assert [name for name, _ in events] == ["freeze_gc"]
+
+
+@pytest.fixture
+def record_custom_warmups(monkeypatch, record_text_warmup):
+    events = record_text_warmup
+
+    async def execute_warmups(disaggregation_mode, warmup_names, tokenizer_manager):
+        events.append(("custom", {"mode": disaggregation_mode, "names": warmup_names}))
+
+    monkeypatch.setattr(init_llm_mod, "execute_warmups", execute_warmups)
+    return events
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_decode_warmup_runs_custom_warmups_first(record_custom_warmups):
+    events = record_custom_warmups
+    await init_llm_mod._warmup_decode_engine(
+        _decode_warmup_engine(events), _decode_warmup_server_args(warmups="a,b")
+    )
+
+    assert [name for name, _ in events] == ["custom", "warmup", "freeze_gc", "generate"]
+    assert events[0][1] == {"mode": "null", "names": ["a", "b"]}
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_decode_warmup_runs_custom_warmups_with_skip_server_warmup(
+    record_custom_warmups,
+):
+    events = record_custom_warmups
+    await init_llm_mod._warmup_decode_engine(
+        _decode_warmup_engine(events),
+        _decode_warmup_server_args(warmups="a", skip_server_warmup=True),
+    )
+
+    assert [name for name, _ in events] == ["custom", "freeze_gc"]
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_decode_warmup_skips_custom_warmups_on_scale_joiner(
+    record_custom_warmups,
+):
+    events = record_custom_warmups
+    await init_llm_mod._warmup_decode_engine(
+        _decode_warmup_engine(events),
+        _decode_warmup_server_args(warmups="a", ep_join_mode="scale"),
     )
 
     assert [name for name, _ in events] == ["freeze_gc"]
@@ -3298,6 +3819,55 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
     sglang_main.configure_dynamo_logging = configure_dynamo_logging
     return sglang_main
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_gateway_worker_loads_plugin_warmups_before_parsing(
+    monkeypatch, tmp_path
+):
+    import sglang.srt.entrypoints.warmup as warmup_mod
+    import sglang.srt.plugins as plugins
+
+    import dynamo.sglang.gateway as gateway
+
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    events = []
+    engine = SimpleNamespace(tokenizer_manager=object())
+    server_args = _decode_warmup_server_args(warmups="test_warmup")
+
+    def plugin():
+        events.append("plugin")
+
+        @warmup_mod.warmup("test_warmup")
+        async def custom(mode, tokenizer_manager):
+            assert mode == "null"
+            assert tokenizer_manager is engine.tokenizer_manager
+            events.append("custom")
+
+    entry_point = SimpleNamespace(
+        name="test_plugin", value="test:plugin", dist=None, load=lambda: plugin
+    )
+    monkeypatch.setattr(plugins, "_plugins_loaded", False)
+    monkeypatch.setattr(plugins, "entry_points", lambda **kwargs: [entry_point])
+    monkeypatch.setattr(plugins.HookRegistry, "apply_hooks", lambda: None)
+    monkeypatch.setattr(warmup_mod, "_warmup_registry", {})
+    monkeypatch.setenv("SGLANG_PLUGINS", "test_plugin")
+    monkeypatch.delenv("SGLANG_PLATFORM", raising=False)
+    monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
+    monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "0")
+    monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
+
+    async def parse_args(argv):
+        events.append("parse")
+        # Stop after checking the process-local plugin registry at worker entry.
+        await init_llm_mod._run_custom_warmups(engine, server_args)
+        raise RuntimeError("stop after parsing")
+
+    monkeypatch.setattr(main_mod, "parse_args", parse_args)
+    with pytest.raises(RuntimeError, match="stop after parsing"):
+        await main_mod.worker(["--warmups", "test_warmup"])
+    assert events == ["plugin", "parse", "custom"]
 
 
 def test_main_propagates_cancellation(monkeypatch):
