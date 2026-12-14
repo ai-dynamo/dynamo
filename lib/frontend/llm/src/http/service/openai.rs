@@ -9508,7 +9508,10 @@ mod tests {
     fn server_error_responses_log_their_cause() {
         if crate::test_utils::run_isolated(
             concat!(module_path!(), "::server_error_responses_log_their_cause"),
-            &[(dynamo_env_names::llm::DYN_HTTP_OVERLOAD_STATUS_CODE, "503")],
+            &[(
+                dynamo_runtime::config::environment_names::llm::DYN_HTTP_OVERLOAD_STATUS_CODE,
+                "503",
+            )],
         ) {
             return;
         }
