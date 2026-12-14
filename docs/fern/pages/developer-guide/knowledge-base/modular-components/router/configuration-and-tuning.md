@@ -141,7 +141,7 @@ default parameters. To tune a policy, write a mapping with `type` and `parameter
 [Configure the Default Policy](#configure-the-default-policy)).
 
 > [!NOTE]
-> Before v1.7, the YAML listed `instances` (each with a `name`, a `type`, and `parameters`) and each
+> Before v1.8, the YAML listed `instances` (each with a `name`, a `type`, and `parameters`) and each
 > role referenced an instance by name. v1.9 removed that form: a policy file that still has
 > `instances` fails at startup with an unknown-field error. Move each instance's `type` and
 > `parameters` under the role that selected it:
