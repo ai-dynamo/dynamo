@@ -302,8 +302,9 @@ fn sample_seeded(
         let worker = candidates[*row].worker();
         (worker.worker_id, worker.dp_rank)
     });
-    let mut rng = rng.lock();
     let selected = if is_greedy(temperature) {
+        // Each tie takes a draw, so the lock is held across the scan.
+        let mut rng = rng.lock();
         let mut best = 0;
         let mut best_cost = f64::INFINITY;
         let mut ties = 0;
@@ -321,11 +322,13 @@ fn sample_seeded(
         }
         best
     } else {
+        // One draw, taken first: pickers that share this handle do not wait on the softmax.
+        let sample = rng.lock().f64();
         softmax_sample_index(
             &buffers.entries,
             |(_, cost)| *cost,
             temperature,
-            rng.f64(),
+            sample,
             &mut buffers.probabilities,
         )
     };
