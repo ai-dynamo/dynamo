@@ -317,6 +317,18 @@ type ExperimentalSpec struct {
 	// instead of at the top level.
 	// +optional
 	Checkpoint *ComponentCheckpointConfig `json:"checkpoint,omitempty"`
+
+	// power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
+	// +optional
+	Power *PowerSpec `json:"power,omitempty"`
+}
+
+// PowerSpec configures runtime GPU power management for a worker component.
+type PowerSpec struct {
+	// limitWattsPerGPU is the requested power limit in watts per GPU.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	LimitWattsPerGPU int32 `json:"limitWattsPerGPU"`
 }
 
 // GPUMemoryServiceSpec configures the GPU Memory Service (GMS) for a
@@ -858,8 +870,7 @@ type ComponentReplicaStatus struct {
 	// +optional
 	RuntimeComponentName string `json:"runtimeComponentName,omitempty"`
 
-	// gpuPowerLimitWatts is the effective per-GPU power limit propagated to the
-	// component's Pods. Omission means no power limit is configured.
+	// gpuPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	GPUPowerLimitWatts *int64 `json:"gpuPowerLimitWatts,omitempty"`
