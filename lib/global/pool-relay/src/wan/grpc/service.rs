@@ -496,7 +496,8 @@ pub(super) fn readiness_to_wire(
                     .map(worker_role_to_wire)
                     .map(|role| role as i32)
                     .collect(),
-                legacy_fallback_active: entry.legacy_fallback_active,
+                // Kept for wire compatibility; no card bypasses readiness gating.
+                legacy_fallback_active: false,
                 adapters: entry
                     .adapters
                     .iter()

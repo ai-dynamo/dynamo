@@ -54,17 +54,19 @@ cluster.
 
 ### End-to-End Workflow
 
-![AIConfigurator end-to-end workflow](../../../assets/img/e2e-workflow.svg)
+![Your target, the model, GPU system, backend, GPU count, ISL and OSL, and TTFT and TPOT targets, goes to AIConfigurator, which you run with aiconfigurator cli default (step 1). It writes ranked aggregated and disaggregated configurations to the save directory, which you review (step 2). You apply k8s_deploy.yaml to run a Dynamo deployment (step 3). AIPerf, run from k8s_bench.yaml or bench_run.sh, sends load at the estimated concurrency to the deployment and measures it against the prediction (step 4).](../../../assets/img/simulation-aiconfigurator-workflow.svg)
 
 ### Aggregated vs Disaggregated Architecture
 
 AIConfigurator evaluates two deployment architectures and recommends the best one for your workload:
 
-![Aggregated vs Disaggregated architecture comparison](../../../assets/img/arch-comparison.svg)
+![Aggregated, from the walkthrough's aggregated rank 1 on 8 GPUs: the frontend, with its router, sends each request to one of two TP4 workers, each running prefill and decode, and streams the tokens back. Disaggregated, from the disaggregated rank 1: the frontend sends the prompt to one of two TP2 prefill workers; the prefill worker hands the KV cache to one TP4 decode worker over NIXL; the decode worker generates the tokens, which stream back through the frontend.](../../../assets/img/simulation-agg-vs-disagg.svg)
 
 ### When to Use Each Architecture
 
-![Decision flowchart for choosing aggregated vs disaggregated](../../../assets/img/decision-flowchart.svg)
+![Start from the AIConfigurator results. If disaggregated is not ranked above aggregated, use aggregated. If it is, check for a fast KV transfer path between the prefill and decode pools, RDMA across nodes or NVLink. Without one, the KV cache falls back to TCP, so use aggregated. With one, use disaggregated. Either way, benchmark the chosen layout with AIPerf.](../../../assets/img/simulation-agg-or-disagg.svg)
+
+Two rules of thumb can also help: prefer disaggregated when the ISL/OSL ratio is above 8:1, and when AIConfigurator shows disaggregated more than 20% faster than aggregated. They are not encoded in AIConfigurator, so treat them as starting points and confirm with an AIPerf run.
 
 ## Quick Start
 
@@ -220,7 +222,7 @@ disagg Top Configurations: (Sorted by tokens/s/gpu)
 - **TTFT**: Predicted time to first token
 - **concurrency**: Total concurrent requests across all replicas (e.g., `56 (=14x4)` means batch size 14 × 4 replicas)
 - **agg Rank 1** recommends TP4 with 2 replicas — simpler to deploy
-- **disagg Rank 1** recommends 2 prefill workers (TP2) + 1 decode worker (TP4) — higher throughput but requires RDMA
+- **disagg Rank 1** recommends 2 prefill workers (TP2) + 1 decode worker (TP4). It has higher throughput but needs a fast KV transfer path between the prefill and decode workers: RDMA, or NVLink when they share a node and NVLink is enabled between pods. Without one, the KV cache moves over TCP.
 
 ### Step 3: Deploy on Kubernetes
 
@@ -380,13 +382,13 @@ AIC automatically generates AIPerf scripts along with Dynamo configs and stores 
 
 By default, AIPerf results will be saved in `/tmp/bench_artifacts` of the containers. If PVC name is specified in `--generator-set K8sConfig.k8s_pvc_name=$YOUR_PVC`, result artifacts will be saved in the PVC volume mount instead.
 
-![AIC-to-AIPerf parameter mapping](../../../assets/img/param-mapping.svg)
+![From the AIConfigurator output: concurrency 56, written 14x4 for batch size times replicas, maps to --concurrency 56; your ISL 4000 and OSL 500 map to --isl 4000 --osl 500; the model Qwen/Qwen3-32B-FP8 maps to -m Qwen/Qwen3-32B-FP8. Best practice adds --num-requests of at least 40 times the concurrency, and --extra-inputs ignore_eos:true so every request generates exactly OSL tokens.](../../../assets/img/simulation-aiperf-params.svg)
 
 | AIC Output | AIPerf Parameter | Notes |
 |------------|-----------------|-------|
 | `concurrency: 56 (=14x4)` | `--concurrency 56` | Use total concurrency when benchmarking via the frontend |
 | ISL/OSL targets | `--isl 4000 --osl 500` | Match your AIC inputs |
-| - | `--num-requests 800` | Use `concurrency × 40` minimum for statistical stability |
+| - | `--num-requests 2240` | Use `concurrency × 40` minimum for statistical stability |
 | - | `--extra-inputs "ignore_eos:true"` | Ensures exact OSL tokens generated |
 
 > **Note on concurrency**: AIC reports concurrency as `total (=bs × replicas)`. When benchmarking through the frontend (which routes to all replicas), use the total value. If benchmarking a single replica directly, use the per-replica `bs` value instead.
@@ -415,7 +417,7 @@ spec:
             -u http://dynamo-agg-frontend:8000 \
             --isl 4000 --isl-stddev 0 \
             --osl 500 --osl-stddev 0 \
-            --num-requests 800 \
+            --num-requests 2240 \
             --concurrency 56 \
             --streaming \
             --extra-inputs "ignore_eos:true" \
