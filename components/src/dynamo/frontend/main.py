@@ -45,6 +45,7 @@ from dynamo.runtime.logging import configure_dynamo_logging
 
 from .cpu_affinity import warn_if_frontend_cpu_affinity_spans_numa_nodes
 from .frontend_args import BUILTIN_CHAT_PROCESSORS, FrontendArgGroup, FrontendConfig
+from .gc_policy import install_frontend_gc_policy
 
 if TYPE_CHECKING:
     from .vllm_processor import EngineFactory
@@ -468,6 +469,7 @@ async def async_main():
     os.environ.pop("DYN_SYSTEM_PORT", None)
     config, vllm_flags, processor_flags, chat_processor_provider = parse_args()
     dump_config(config.dump_config_to, config)
+    install_frontend_gc_policy()
     max_seq_info = (
         f", max_seq_len: {config.migration_max_seq_len}"
         if config.migration_max_seq_len is not None
