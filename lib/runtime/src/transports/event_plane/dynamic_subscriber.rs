@@ -67,11 +67,14 @@ impl DynamicSubscriber {
         self.start_zmq_with_channel_capacity(channel_cap).await
     }
 
+    /// Start watching discovery with an explicit merged-channel capacity.
+    ///
+    /// Callers must pass a positive `channel_cap` (`channel_cap > 0`).
     async fn start_zmq_with_channel_capacity(
         self: Arc<Self>,
         channel_cap: usize,
     ) -> Result<WireStream> {
-        let (event_tx, event_rx) = mpsc::channel::<Bytes>(channel_cap.max(1));
+        let (event_tx, event_rx) = mpsc::channel::<Bytes>(channel_cap);
 
         // Track active endpoint connections with instance ID to endpoint mapping
         let active_endpoints: Arc<
