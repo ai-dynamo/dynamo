@@ -340,10 +340,10 @@ impl DispatchGate for SessionGate {
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
         let info = head.info();
         match self.room_for(info.session_context(), info.isl_tokens()) {
-            Some(worker) => DispatchDecision::Go { target: Some(worker) },
+            Some(worker) => DispatchDecision::go(Some(worker)),
             // Held long enough: let it go and leave placement to the selector.
             None if Instant::now() >= head.queued_at() + self.max_hold => {
-                DispatchDecision::Go { target: None }
+                DispatchDecision::go(None)
             }
             None => DispatchDecision::Hold { until: Some(head.queued_at() + self.max_hold) },
         }

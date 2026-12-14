@@ -441,6 +441,7 @@ where
         let booking = lifecycle_lease
             .and_then(|lease| lease.commit())
             .map(|booking| self.queue.booking_handle(booking));
+        let backend_priority = response.backend_priority.or(backend_priority);
         Ok((
             AdmittedSchedulingResponse {
                 response,
@@ -1305,9 +1306,7 @@ mod tests {
                     return DispatchDecision::Hold { until };
                 }
             }
-            DispatchDecision::Go {
-                target: self.target,
-            }
+            DispatchDecision::go(self.target)
         }
 
         fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -1612,6 +1611,51 @@ mod tests {
         let mut p1 = submit(&scheduler, pinned).await;
         assert_eq!(admitted_worker(&mut p1), Some(pin));
         assert_eq!(*gate.dispatched.lock(), [("p1".to_owned(), Some(pin))]);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn dispatch_gate_backend_priority_overrides_ingress_priority() {
+        struct PriorityGate(i32);
+        impl DispatchGate for PriorityGate {
+            fn check(&self, _head: &DispatchHead<'_>) -> DispatchDecision {
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(self.0),
+                }
+            }
+        }
+
+        struct IngressPriorityClassifier(i32);
+        impl RequestClassifier for IngressPriorityClassifier {
+            fn classify(
+                &mut self,
+                mut request: ClassifyRequest,
+                _workers: WorkerCandidates<'_>,
+            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+                request.set_backend_priority(self.0);
+                Ok(request)
+            }
+
+            fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
+                Some(Arc::new(PriorityGate(42)))
+            }
+        }
+
+        let workers = HashMap::from([(0, SimpleWorkerConfig::default())]);
+        let (scheduler, _slots, _cfg_tx, cancel) = make_scheduler(workers, None, true, None);
+        assert!(scheduler.install_request_classifier(
+            Box::new(IngressPriorityClassifier(5)),
+            cancel.clone(),
+        ));
+
+        let req = session_request("prio-1", "s1");
+        let _lifecycle = scheduler.begin_request_lifecycle("prio-1");
+        let admitted = scheduler
+            .schedule_request_admitted(req)
+            .await
+            .expect("request should be admitted");
+        assert_eq!(admitted.backend_priority, Some(42));
         cancel.cancel();
     }
 

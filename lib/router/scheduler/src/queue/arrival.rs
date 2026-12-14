@@ -51,6 +51,7 @@ impl<
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh,
+            gate_backend_priority: None,
         };
         let class = self.profile.class(class_index);
         let mut limits_now = decay_now;
@@ -125,6 +126,7 @@ impl<
             refresh: RefCell::new(HeadRefresh::new(block_hashes)),
             enqueue_turn: self.turn_prepared.turn(),
             gate_target: Cell::new(None),
+            gate_backend_priority: Cell::new(None),
         };
         self.turn_prepared.stash(prepared);
         if let Insertion::Refused { exposed } =
