@@ -2487,8 +2487,6 @@ version = "1.9.0"
 dependencies = [
  "arc-swap",
  "dynamo-kv-router",
- "dynamo-scheduler",
- "dynamo-slot-tracker",
  "parking_lot",
  "serde",
  "serde_yaml",

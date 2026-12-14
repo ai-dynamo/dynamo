@@ -68,12 +68,16 @@ impl Controller {
         // below exit_threshold although no worker has a free slot, and a wave can fill the cache-hit
         // workers before the imbalance reaches enter_threshold. A full worker therefore both engages
         // and holds the loop.
-        let saturated = self.params.saturation_requests().is_some_and(|full| {
-            snapshot
-                .active_requests
-                .iter()
-                .any(|&active| active >= full)
-        });
+        let configured_capacity = self.params.slot_capacity.map(u64::from);
+        let saturated = snapshot
+            .active_requests
+            .iter()
+            .enumerate()
+            .any(|(idx, &active)| {
+                let capacity = configured_capacity
+                    .or_else(|| snapshot.slot_capacities.get(idx).copied().flatten());
+                capacity.is_some_and(|slots| active >= slots as f64 * self.params.saturation_hold)
+            });
 
         // Hysteresis with dwell: enter above enter_threshold or on a full worker, leave below
         // exit_threshold once no worker is full, and never flip before dwell_cycles have passed in
@@ -154,6 +158,7 @@ mod tests {
     fn snap(v: &[f64], taken_at: Instant) -> LoadSnapshot {
         LoadSnapshot {
             active_requests: v.to_vec(),
+            slot_capacities: Vec::new(),
             taken_at: Some(taken_at),
         }
     }
@@ -519,6 +524,24 @@ mod tests {
             assert!(tick_fresh(&mut c, &FULL_EVEN).is_none());
         }
         assert!(!c.engaged());
+    }
+
+    #[test]
+    fn advertised_max_num_seqs_engages_saturation_hold_without_yaml_slot_capacity() {
+        let p = params();
+        let mut c = Controller::new(&p, baseline());
+        let now = Instant::now();
+        let snapshot = LoadSnapshot {
+            active_requests: FULL_EVEN.to_vec(),
+            slot_capacities: vec![Some(32); 4],
+            taken_at: Some(now),
+        };
+        let u = c
+            .tick(&snapshot, now)
+            .expect("advertised max_num_seqs engages saturation hold");
+        assert!(c.engaged());
+        assert_eq!(u.transition, Some(Transition::Engaged));
+        assert!(u.saturated);
     }
 
     #[test]

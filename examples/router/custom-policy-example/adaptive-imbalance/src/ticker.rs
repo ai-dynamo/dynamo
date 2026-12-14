@@ -110,7 +110,7 @@ mod tests {
             Duration::from_millis(250),
         );
 
-        shared.publish_load(vec![30.0, 4.0, 2.0, 5.0]);
+        shared.publish_load(vec![30.0, 4.0, 2.0, 5.0], Vec::new());
         for _ in 0..10 {
             tokio::time::advance(Duration::from_millis(250)).await;
             tokio::task::yield_now().await;

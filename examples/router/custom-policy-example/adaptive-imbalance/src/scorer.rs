@@ -153,13 +153,17 @@ impl WorkerScorer for AdaptiveScorer {
             return Ok(());
         }
         if self.claim_publish(now) {
-            let active = candidates
-                .iter()
-                .filter_map(|candidate| candidate.load())
-                .filter(|load| load.is_available())
-                .map(|load| load.active_requests() as f64)
-                .collect();
-            self.shared.publish_load(active);
+            let mut active = Vec::with_capacity(observed);
+            let mut capacities = Vec::with_capacity(observed);
+            for candidate in candidates.iter() {
+                if let Some(load) = candidate.load()
+                    && load.is_available()
+                {
+                    active.push(load.active_requests() as f64);
+                    capacities.push(candidate.info().max_num_seqs());
+                }
+            }
+            self.shared.publish_load(active, capacities);
         }
         Ok(())
     }

@@ -29,10 +29,12 @@ impl Weights {
     }
 }
 
-/// Per-worker load as last observed by the scorer. One entry per candidate row.
+/// Per-worker load as last observed by the scorer. One entry per observed candidate row.
 #[derive(Clone, Debug, Default)]
 pub struct LoadSnapshot {
     pub active_requests: Vec<f64>,
+    /// Each observed worker's advertised `max_num_seqs`, when reported by `WorkerInfo`.
+    pub slot_capacities: Vec<Option<u64>>,
     pub taken_at: Option<Instant>,
 }
 
@@ -60,9 +62,10 @@ impl SharedState {
     pub fn load_snapshot(&self) -> Arc<LoadSnapshot> {
         self.load.load_full()
     }
-    pub fn publish_load(&self, active_requests: Vec<f64>) {
+    pub fn publish_load(&self, active_requests: Vec<f64>, slot_capacities: Vec<Option<u64>>) {
         self.load.store(Arc::new(LoadSnapshot {
             active_requests,
+            slot_capacities,
             taken_at: Some(Instant::now()),
         }));
     }
@@ -98,9 +101,10 @@ mod tests {
     fn load_snapshot_starts_empty_and_records_time() {
         let s = SharedState::new(w(0.0));
         assert!(s.load_snapshot().taken_at.is_none());
-        s.publish_load(vec![30.0, 4.0, 2.0, 5.0]);
+        s.publish_load(vec![30.0, 4.0, 2.0, 5.0], vec![Some(32); 4]);
         let snap = s.load_snapshot();
         assert_eq!(snap.active_requests, vec![30.0, 4.0, 2.0, 5.0]);
+        assert_eq!(snap.slot_capacities, vec![Some(32); 4]);
         assert!(snap.taken_at.is_some());
     }
 }
