@@ -35,9 +35,9 @@ fn argmin_index<T>(entries: &[T], cost: impl Fn(&T) -> f64) -> usize {
 /// Sample one index from `entries` using range-normalized softmax over `cost(entry)`.
 ///
 /// Costs are normalized by `(max - min)` before dividing by `temperature`, so probabilities depend
-/// only on relative gaps between candidates rather than absolute cost scale. A cost span that
-/// overflows `f64`, or is too small for its reciprocal to be finite, is rescaled by the largest
-/// magnitude first.
+/// only on relative gaps between candidates rather than absolute cost scale. A cost span too small
+/// or too large to invert together with the temperature is divided out on its own first, and one
+/// that overflows `f64` is rescaled by the largest magnitude.
 ///
 /// Two inputs fall back to the first lowest-cost row, with no random tie-break:
 /// - A non-finite cost. The host rejects one before a policy's picker runs, so only a direct
@@ -71,7 +71,8 @@ pub(crate) fn softmax_sample_index<T>(
     }
 
     weights.clear();
-    let scale = -1.0 / ((max_cost - min_cost) * temperature);
+    let span = max_cost - min_cost;
+    let scale = -1.0 / (span * temperature);
     if scale.is_normal() {
         // Subtract the lowest cost before scaling: the gap between two close costs is exact, but
         // the gap between their scaled values loses its low bits to rounding.
@@ -80,11 +81,18 @@ pub(crate) fn softmax_sample_index<T>(
                 .iter()
                 .map(|entry| ((cost(entry) - min_cost) * scale).exp()),
         );
+    } else if span.is_finite() {
+        // The span times the temperature is too small or too large to invert in one step, so
+        // divide each gap by the span and then by the temperature. The gaps stay exact.
+        let inverse_temperature = -1.0 / temperature;
+        weights.extend(
+            entries
+                .iter()
+                .map(|entry| ((cost(entry) - min_cost) / span * inverse_temperature).exp()),
+        );
     } else {
-        // The span overflowed, or is so small that its reciprocal did: rescale the costs by
-        // their largest magnitude so the gaps keep their proportions. The subtraction still
-        // comes before the scaling, but the division rounds each cost first, so here a gap of a
-        // few ulps is approximate.
+        // The span overflowed, so a gap can too: rescale the costs by their largest magnitude
+        // before subtracting. The division rounds each cost by at most 1e-16 of a span this wide.
         let magnitude = min_cost.abs().max(max_cost.abs());
         let min_normalized = min_cost / magnitude;
         let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
@@ -472,7 +480,7 @@ mod tests {
         // takes 80.7% of the draws. Scaling each cost before subtracting rounds the gap to a
         // weight of exp(-1), which gives the cheaper row 73.1%.
         let costs = [1.0, 1.0 + f64::EPSILON];
-        // The same gap where the span is subnormal, which takes the rescaled branch.
+        // The same gap where the span is subnormal, too small to invert in one step.
         let rescaled = [1e-300, 1e-300_f64.next_up()];
         let mut weights = Vec::new();
         for (sample, row) in [(0.77, 0), (0.80, 0), (0.81, 1)] {
@@ -483,6 +491,47 @@ mod tests {
                     "sample={sample} costs={costs:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn costs_a_few_ulps_apart_keep_their_proportions_at_a_subnormal_span() {
+        // Gaps of 0, 1 and 3 ulps. At temperature 0.7 the cheapest row takes 53.74% of the
+        // draws. Dividing each cost by the largest before subtracting rounds the gaps to 0, 1
+        // and 4, which gives it 51.56%.
+        let lowest = 1e-300_f64;
+        let tiny = [
+            lowest,
+            lowest.next_up(),
+            lowest.next_up().next_up().next_up(),
+        ];
+        let unit = [1.0, 1.0 + f64::EPSILON, 1.0 + 3.0 * f64::EPSILON];
+        let mut weights = Vec::new();
+        assert_eq!(
+            softmax_sample_index(&tiny, |&c| c, 0.7, 0.52, &mut weights),
+            0
+        );
+        for i in 0..20 {
+            let sample = (i as f64 + 0.5) / 20.0;
+            assert_eq!(
+                softmax_sample_index(&tiny, |&c| c, 0.7, sample, &mut weights),
+                softmax_sample_index(&unit, |&c| c, 0.7, sample, &mut weights),
+                "sample={sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overflowing_span_is_sampled_not_sent_to_the_lowest_cost() {
+        // The two weights are 1 and exp(-1), so the cheaper row takes 73.1% of the draws.
+        let costs = [-f64::MAX, f64::MAX];
+        let mut weights = Vec::new();
+        for (sample, row) in [(0.70, 0), (0.76, 1)] {
+            assert_eq!(
+                softmax_sample_index(&costs, |&c| c, 1.0, sample, &mut weights),
+                row,
+                "sample={sample}"
+            );
         }
     }
 
