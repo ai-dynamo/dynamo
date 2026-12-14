@@ -3,8 +3,10 @@
 
 """E2E tests for request tracing log output (DIS-1643).
 
-Verifies that JSONL logs contain consistent structured fields for all request
-lifecycle events: "request received", "http response sent", "request completed".
+Verifies that JSONL logs contain consistent structured fields for the request
+lifecycle. At INFO the frontend logs one "request completed" line per request;
+"request received" logs at debug, and "http response sent" logs at debug for a
+success and at ERROR for a 4xx or 5xx response.
 
 Tests cover: unary success, streaming success, 404 error, 400 invalid UUID,
 cancellation, frontend-worker trace_id correlation, aggregated deployment,
@@ -117,22 +119,27 @@ def get_request_logs(process, request_id: str) -> List[Dict[str, Any]]:
 
 
 def assert_lifecycle_logs(req_logs, expected_status="success"):
-    """Assert received/completed/http_sent exist and return them."""
+    """Assert the frontend's INFO lifecycle lines and return them.
+
+    One "request completed" line; no "request received" (debug); an
+    "http response sent" line only for an error response (ERROR).
+    """
     received = [e for e in req_logs if e.get("message") == "request received"]
     completed = [e for e in req_logs if e.get("message") == "request completed"]
     http_sent = [e for e in req_logs if e.get("message") == "http response sent"]
     msgs = [e.get("message") for e in req_logs]
     assert (
-        len(received) == 1
-    ), f"Expected 1 'request received', got {len(received)}: {msgs}"
+        len(received) == 0
+    ), f"Expected no INFO 'request received', got {len(received)}: {msgs}"
     assert (
         len(completed) == 1
     ), f"Expected 1 'request completed', got {len(completed)}: {msgs}"
+    expected_sent = 0 if expected_status == "success" else 1
     assert (
-        len(http_sent) == 1
-    ), f"Expected 1 'http response sent', got {len(http_sent)}: {msgs}"
+        len(http_sent) == expected_sent
+    ), f"Expected {expected_sent} 'http response sent', got {len(http_sent)}: {msgs}"
     assert completed[0].get("status") == expected_status
-    return received, completed, http_sent
+    return completed, http_sent
 
 
 def assert_cancellation(req_logs):
@@ -306,15 +313,15 @@ def test_agg_unary_success(tracing_services) -> None:
     time.sleep(1)
 
     req_logs = get_request_logs(tracing_services["frontend"], rid)
-    received, completed, http_sent = assert_lifecycle_logs(req_logs)
+    completed, _ = assert_lifecycle_logs(req_logs)
 
-    assert received[0]["level"] == "INFO"
-    assert received[0].get("x_request_id") == rid
-    assert "request_id" in received[0]
-    assert "model" in received[0]
-    assert "endpoint" in received[0]
+    assert completed[0]["level"] == "INFO"
+    assert completed[0].get("x_request_id") == rid
+    assert "request_id" in completed[0]
+    assert "model" in completed[0]
+    assert "endpoint" in completed[0]
     assert "elapsed_ms" in completed[0]
-    assert http_sent[0].get("status") == "200"
+    assert str(completed[0].get("http_status")) == "200"
 
     # Token counts on inference span
     ic = [e for e in completed if e.get("span_name") == "http-request"]
@@ -323,7 +330,7 @@ def test_agg_unary_success(tracing_services) -> None:
     assert "output_tokens" in ic[0]
 
     # Worker lifecycle — verify both x_request_id and request_id propagated
-    server_rid = received[0].get("request_id")
+    server_rid = completed[0].get("request_id")
     wk_logs = get_request_logs(tracing_services["worker"], rid)
     wk_received = [e for e in wk_logs if e.get("message") == "request received"]
     wk_completed = [e for e in wk_logs if e.get("message") == "request completed"]
@@ -346,10 +353,10 @@ def test_agg_streaming_success(tracing_services) -> None:
     time.sleep(1)
 
     req_logs = get_request_logs(tracing_services["frontend"], rid)
-    received, completed, http_sent = assert_lifecycle_logs(req_logs)
+    completed, _ = assert_lifecycle_logs(req_logs)
 
-    assert received[0].get("request_type") == "stream"
-    assert http_sent[0].get("status") == "200"
+    assert completed[0].get("request_type") == "stream"
+    assert str(completed[0].get("http_status")) == "200"
 
     # Token counts and latency on inference span
     ic = [e for e in completed if e.get("span_name") == "http-request"]
@@ -369,9 +376,7 @@ def test_agg_404_error(tracing_services) -> None:
     time.sleep(1)
 
     req_logs = get_request_logs(tracing_services["frontend"], rid)
-    received, completed, http_sent = assert_lifecycle_logs(
-        req_logs, expected_status="error"
-    )
+    completed, http_sent = assert_lifecycle_logs(req_logs, expected_status="error")
 
     assert completed[0]["level"] == "ERROR"
     assert completed[0].get("error_type") == "not_found"
@@ -414,9 +419,9 @@ def test_agg_invalid_uuid_warn(tracing_services) -> None:
     ]
     assert len(warn_logs) == 1
 
-    received = [e for e in req_logs if e.get("message") == "request received"]
-    assert len(received) == 1
-    request_id = received[0].get("request_id", "")
+    completed = [e for e in req_logs if e.get("message") == "request completed"]
+    assert len(completed) == 1
+    request_id = completed[0].get("request_id", "")
     assert request_id != "NOT-A-VALID-UUID"
     try:
         uuid.UUID(request_id)
@@ -492,11 +497,6 @@ def test_agg_cancellation(tracing_services_slow) -> None:
     fe_logs = parse_jsonl_logs(read_log_file(tracing_services_slow["frontend"]))
     req_logs = find_logs_by_request_id(fe_logs, rid)
 
-    received = [e for e in req_logs if e.get("message") == "request received"]
-    assert (
-        len(received) == 1
-    ), f"Expected 1 'request received', got {len(received)}: {[e.get('message') for e in req_logs]}"
-
     assert_cancellation(req_logs)
 
 
@@ -517,7 +517,7 @@ def test_disagg_streaming_success(tracing_services_disagg) -> None:
 
     # Frontend lifecycle + token metrics
     fe_req = get_request_logs(tracing_services_disagg["frontend"], rid)
-    received, completed, http_sent = assert_lifecycle_logs(fe_req)
+    completed, _ = assert_lifecycle_logs(fe_req)
 
     ic = [e for e in completed if e.get("span_name") == "http-request"]
     assert len(ic) == 1
@@ -566,8 +566,6 @@ def test_agg_worker_crash(tracing_services_slow) -> None:
     time.sleep(2)
 
     req_logs = get_request_logs(tracing_services_slow["frontend"], rid)
-    received = [e for e in req_logs if e.get("message") == "request received"]
-    assert len(received) == 1
     assert_error_completion(req_logs)
 
 
@@ -581,8 +579,8 @@ def test_disagg_unary_success(tracing_services_disagg) -> None:
     time.sleep(2)
 
     fe_req = get_request_logs(tracing_services_disagg["frontend"], rid)
-    received, completed, http_sent = assert_lifecycle_logs(fe_req)
-    assert http_sent[0].get("status") == "200"
+    completed, _ = assert_lifecycle_logs(fe_req)
+    assert str(completed[0].get("http_status")) == "200"
 
     for name in ("prefill_worker", "decode_worker"):
         wk_logs = get_request_logs(tracing_services_disagg[name], rid)
@@ -727,6 +725,4 @@ def test_disagg_decode_crash(tracing_services_disagg_slow) -> None:
     time.sleep(3)
 
     req_logs = get_request_logs(tracing_services_disagg_slow["frontend"], rid)
-    received = [e for e in req_logs if e.get("message") == "request received"]
-    assert len(received) == 1, "Frontend should log 1 'request received'"
     assert_error_completion(req_logs)
