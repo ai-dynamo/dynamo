@@ -22,7 +22,10 @@ from dynamo.common.model_taints import MODEL_TAINT_ROUTE, register_model_taint_r
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
 from dynamo.common.utils.input_params import InputParamManager
-from dynamo.common.utils.structural_tag import serialize_structural_tag
+from dynamo.common.utils.structural_tag import (
+    serialize_structural_tag,
+    validate_structural_tag_backend,
+)
 from dynamo.llm import (
     HttpError,
     KvEventPublisher,
@@ -35,7 +38,10 @@ from dynamo.llm import (
     unregister_llm,
 )
 from dynamo.runtime import DistributedRuntime
-from dynamo.sglang._compat import supports_disagg_prefill_cancel_anytime
+from dynamo.sglang._compat import (
+    sglang_mm_routing_mode,
+    supports_disagg_prefill_cancel_anytime,
+)
 from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import kv_event_block_size
 from dynamo.sglang.drain import DrainConflict, WorkerDrain
@@ -561,6 +567,10 @@ class BaseWorkerHandler(
     - Disaggregated serving support
     """
 
+    max_output_tokens: int | None = None
+    # Whether requests forward ``mm_routing_labels``; set from the engine's mode.
+    _mm_routing_labels_supported: bool = False
+
     def __init__(
         self,
         engine: sgl.Engine,
@@ -584,6 +594,7 @@ class BaseWorkerHandler(
         # LLM-specific initialization
         self.engine = engine
         self.config = config
+        self.max_output_tokens = config.dynamo_args.max_output_tokens
         self.generate_endpoint = generate_endpoint
         self.publisher = publisher
         self.shutdown_event = shutdown_event
@@ -613,6 +624,9 @@ class BaseWorkerHandler(
             self._engine_supports_priority = (
                 "priority" in inspect.signature(engine.async_generate).parameters
             )
+            self._mm_routing_labels_supported = sglang_mm_routing_mode(
+                engine, config.server_args
+            ).request_cache_scope
         else:
             # Encode-only workers (e.g. MultimodalEncodeWorkerHandler) don't
             # have an sgl.Engine.
@@ -1091,6 +1105,33 @@ class BaseWorkerHandler(
 
         return frozenset(token_ids)
 
+    @staticmethod
+    def _token_ids_in_vocabulary(
+        token_ids: list[Any],
+        max_input_token_id: Optional[int],
+        allowed_oov_ids: frozenset[int],
+    ) -> bool:
+        """Accept a list of plain in-vocabulary ints without a per-token loop.
+
+        Validation runs on the worker's event loop, which also streams every
+        response on the worker, so a Python loop over a long prompt stalls all of
+        them. This makes C-level passes only, and never rejects: on False the
+        caller's loop finds the first bad ID, so errors are unchanged.
+        """
+        if (
+            type(token_ids) is not list
+            or set(map(type, token_ids)) != {int}
+            or min(token_ids) < 0
+        ):
+            return False
+        if max_input_token_id is None or max(token_ids) <= max_input_token_id:
+            return True
+        # Media placeholder IDs may sit above the text vocabulary.
+        return (
+            bool(allowed_oov_ids)
+            and set(filter(max_input_token_id.__lt__, token_ids)) <= allowed_oov_ids
+        )
+
     def _validate_token_ids(
         self,
         token_ids: Any,
@@ -1112,6 +1153,11 @@ class BaseWorkerHandler(
             prompt_label = f"{label}[{prompt_index}]" if batched else label
             if not isinstance(prompt_ids, list):
                 raise HttpError(400, f"{prompt_label} must be a token ID list")
+            if self._token_ids_in_vocabulary(
+                prompt_ids, max_input_token_id, allowed_oov_ids
+            ):
+                continue
+            # Slow path: bools, int subclasses and every rejection.
             for index, token_id in enumerate(prompt_ids):
                 if isinstance(token_id, bool) or not isinstance(token_id, int):
                     raise HttpError(
@@ -1196,13 +1242,33 @@ class BaseWorkerHandler(
 
         grammar = guided_decoding.get("grammar")
         if grammar is not None:
-            return {"ebnf": grammar}
+            sampling_params = {"ebnf": grammar}
+            if guided_decoding.get("ebnf_full_assistant") is True:
+                sampling_params["ebnf_full_assistant"] = True
+            return sampling_params
 
         structural_tag = guided_decoding.get("structural_tag")
         if structural_tag is not None:
             return {"structural_tag": serialize_structural_tag(structural_tag)}
 
         return {}
+
+    def _validate_structural_tag_backend(self, sampling_params: Dict[str, Any]) -> None:
+        structural_tag = sampling_params.get("structural_tag")
+        if structural_tag is None:
+            return
+
+        backend = self.config.server_args.grammar_backend
+        # SGLang can register custom grammar backends. Leave their capabilities
+        # to the engine and reject only known incompatibilities here.
+        if backend in ("llguidance", "outlines", "none"):
+            validate_structural_tag_backend(
+                structural_tag,
+                backend,
+                backend_label="SGLang grammar backend",
+                supported_backends=("xgrammar",),
+                legacy_backend="llguidance",
+            )
 
     @staticmethod
     def _generate_bootstrap_room() -> int:

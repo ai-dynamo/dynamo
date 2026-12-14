@@ -18,8 +18,8 @@ path = "src/main.rs"
 
 [dependencies]
 dynamo-mocker = { workspace = true, features = ["zmq-events"] }
-dynamo-sidecar-common = { workspace = true }
-dynamo-vllm-sidecar = { path = "../../../sidecar/vllm" }
+dynamo-backend-common = { workspace = true }
+dynamo-vllm = { workspace = true }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }
@@ -36,7 +36,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 serde_json = { workspace = true }
-dynamo-llm = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-indexer = { workspace = true }

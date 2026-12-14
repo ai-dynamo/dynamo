@@ -54,7 +54,7 @@ _RUST_STRING_LITERAL = re.compile(r'"([^"\\]+)"')
 def _find_rust_media_loader_source() -> Path:
     for parent in Path(__file__).resolve().parents:
         candidate = (
-            parent / "lib" / "llm" / "src" / "preprocessor" / "media" / "loader.rs"
+            parent / "lib" / "frontend" / "preprocessor" / "src" / "media" / "loader.rs"
         )
         if candidate.is_file():
             return candidate

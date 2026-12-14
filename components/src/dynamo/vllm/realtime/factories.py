@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+from dynamo.common.output_token_limit import cap_output_tokens
+
 #: Adapt float32 audio chunks and generated-token feedback to vLLM StreamingInput.
 StreamingInputFactory = Callable[
     [AsyncGenerator[np.ndarray, None], "asyncio.Queue[list[int]]"],
@@ -31,9 +33,15 @@ ChatCompletionFactory = Callable[
 #: Prefill cumulative user-text updates alongside committed chat history, and
 #: return the engine request holding that prefix once updates end. Cancellation
 #: must complete engine cleanup before returning. Takes the same tool options as
-#: ``ChatCompletionFactory`` so both render one prefix.
+#: ``ChatCompletionFactory`` so both render one prefix. The last argument reports
+#: a commit; after it, feed nothing: the answer sends what the held request lacks.
 TextPrefillFactory = Callable[
-    [list[dict[str, Any]], AsyncGenerator[str, None], dict[str, Any]],
+    [
+        list[dict[str, Any]],
+        AsyncGenerator[str, None],
+        dict[str, Any],
+        Callable[[], bool],
+    ],
     Coroutine[Any, Any, "HeldTextRequest | None"],
 ]
 
@@ -341,6 +349,7 @@ def build_realtime_text_factories(
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
     default_chat_template_kwargs: dict[str, Any] | None = None,
+    output_token_limit: int | None = None,
 ) -> tuple[ChatCompletionFactory, TextPrefillFactory]:
     """Bind final-generation and prefix-warming callbacks to one vLLM engine.
 
@@ -416,6 +425,10 @@ def build_realtime_text_factories(
         tool_parser=tool_parser,
         default_chat_template_kwargs=default_chat_template_kwargs,
     )
+    # vLLM resolves omitted budgets against this ceiling, so leave the request field unset.
+    serving.override_max_tokens = cap_output_tokens(
+        getattr(serving, "override_max_tokens", None), output_token_limit
+    )
 
     async def create_chat_completion(
         messages: list[dict[str, Any]],
@@ -468,6 +481,7 @@ def build_realtime_text_factories(
         messages: list[dict[str, Any]],
         updates: AsyncGenerator[str, None],
         tool_options: dict[str, Any],
+        committed: Callable[[], bool],
     ) -> HeldTextRequest | None:
         held: HeldTextRequest | None = None
         try:
@@ -479,10 +493,23 @@ def build_realtime_text_factories(
                     [*messages, {"role": "user", "content": text}],
                     tool_options,
                 )
+                # Once committed, the answer sends the rest; feeding now adds an engine
+                # step it waits on. Recheck after every await before feed().
+                if committed():
+                    break
                 if held is not None and not held.extends(token_ids):
                     await held.close()
                     held = None
+                    if committed():
+                        break
                 if held is None:
+                    # EngineCore's decoder needs a bool here; resolve the nullable
+                    # field as the answer does so the held request can be reused.
+                    skip_special_tokens = request.skip_special_tokens
+                    if skip_special_tokens is None:
+                        skip_special_tokens = serving.default_sampling_params.get(
+                            "skip_special_tokens", True
+                        )
                     held = HeldTextRequest(
                         engine_client,
                         make_chunk,
@@ -491,7 +518,7 @@ def build_realtime_text_factories(
                             max_tokens=1,
                             ignore_eos=True,
                             output_kind=RequestOutputKind.DELTA,
-                            skip_special_tokens=request.skip_special_tokens,
+                            skip_special_tokens=skip_special_tokens,
                             spaces_between_special_tokens=(
                                 request.spaces_between_special_tokens
                             ),

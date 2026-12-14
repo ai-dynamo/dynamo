@@ -649,7 +649,7 @@ class KvRouterArgGroup(ArgGroup):
             default=None,
             help=(
                 "KV Router: Startup-only YAML configuration for shared router settings, "
-                "policy-class queues, per-role worker-selection policies, and hint policies. "
+                "policy-class queues, and per-role worker-selection policies. "
                 "On the frontend it needs no --router-mode: the file selects each "
                 "role's policy, and any --router-mode other than kv is an error. "
                 "When omitted, router_queue_threshold and router_queue_policy define "

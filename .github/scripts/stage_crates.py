@@ -19,7 +19,7 @@ workspace dependents are skipped with a reason, and the rest of the graph keeps
 staging; the exit code is nonzero when anything failed so the workflow can
 report loudly without blocking the release.
 
-Non-publishable members (the python/c bindings, example binaries) are excluded by
+Non-publishable members (the python bindings, example binaries) are excluded by
 manifest-path; anything with `publish = false` is excluded too.
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-# Manifest-path substrings whose crates are never published: python/C bindings,
+# Manifest-path substrings whose crates are never published: python bindings,
 # example binaries, and deploy/ components — deployable binaries/services (e.g. the
 # inference-gateway ext-proc) that are not library crates consumers pull from the
 # registry, and whose build scripts (envoy/protoc codegen) aren't wired up here.
@@ -81,13 +81,13 @@ def publishable(meta: dict) -> dict[str, dict]:
     return pkgs
 
 
-def topo_order(pkgs: dict[str, dict]) -> list[str]:
+def topo_order(pkgs: dict[str, dict], dev: bool = False) -> list[str]:
     names = set(pkgs)
     incoming = {
         n: {
             d["name"]
             for d in pkgs[n]["dependencies"]
-            if d["name"] in names and d["name"] != n and d.get("kind") != "dev"
+            if d["name"] in names and d["name"] != n and (dev or d.get("kind") != "dev")
         }
         for n in names
     }
@@ -384,7 +384,14 @@ def main() -> int:
     member_manifests = sorted(
         Path(p["manifest_path"]) for p in meta["packages"] if p["id"] in members
     )
-    order = topo_order(pkgs)
+    # inject_registry gives a dev-dependency a registry version too, so
+    # `cargo publish` must find it on the registry: stage it first when the
+    # graph allows. A dev-dependency cycle keeps the normal-dependency order.
+    try:
+        order = topo_order(pkgs, dev=True)
+    except RuntimeError as e:
+        print(f"::warning::{e}; staging in normal-dependency order", file=sys.stderr)
+        order = topo_order(pkgs)
     print("Publish order:", " ".join(order))
 
     # Narrow to an explicit subset (strict: no silent auto-expansion). Every
