@@ -471,7 +471,7 @@ All options read the frontend's request counters and latency histograms from Pro
     The newest sample used is this many scrape intervals old, so that a sample is read only after Prometheus has ingested it. Replay delays the emulated series by the same amount. Must be `1` or greater.
   </ParamField>
   <ParamField path="max_staleness_seconds" type="number" default="30.0">
-    Live only. When Prometheus has returned no sample of the model newer than this, every option that reads the series stands down, and the Planner decides as it does without them, until samples arrive again. A utilization that `throughput.sla_feedback` calibrated before stays in force and is not updated.
+    Live only. When Prometheus has returned no sample of the model newer than this, every option that reads the series stands down, and the Planner decides as it does without them, until samples arrive again. A utilization that `throughput.sla_feedback` calibrated before stays in force and is not updated. It is also how long the series wait for a frontend that Prometheus fails to scrape (`up` is 0) before they go on without it.
   </ParamField>
   <ParamField path="backfill_seconds" type="number" default="600.0">
     Live only. History read from Prometheus when the Planner starts, so that the rolling windows are filled on the first tick.

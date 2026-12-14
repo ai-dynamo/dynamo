@@ -226,7 +226,10 @@ Requirements and limits:
   when every frontend that Prometheus returns was scraped in it: while Prometheus, or the scrape
   of one frontend, stalls, Prometheus repeats the last scrape, and nothing is read. When scrapes
   return, the requests counted meanwhile are spread evenly over the intervals of the gap, so a
-  stall is read neither as intervals without traffic nor as a burst after it.
+  stall is read neither as intervals without traffic nor as a burst after it. A frontend that
+  Prometheus fails to scrape (its `up` is 0) is waited for in the same way, for up to
+  `signals.max_staleness_seconds`; after that the series go on without it. A frontend that is
+  no longer a scrape target is not waited for.
 - The section is fixed at startup, and a config that enables an option cannot use `retune`.
 
 | Next | Guide |
@@ -312,6 +315,9 @@ Requirements and limits:
   scrape of one frontend, stalls, no sample is produced, and the policy holds the fleet after
   10 seconds instead of reading intervals without traffic. When scrapes return, the intervals
   of the gap get their samples, with the requests counted meanwhile spread evenly over them.
+  The same holds while Prometheus fails to scrape a frontend, for up to
+  `burst_scaling.signals.max_staleness_seconds`: after that the policy reads the other
+  frontends alone.
 - The first requests that end with a new status or error type create a series on the frontend.
   Such a series counts from zero when the frontend was scraped before, so its first requests
   are counted.

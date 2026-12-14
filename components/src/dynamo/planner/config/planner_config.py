@@ -1695,7 +1695,9 @@ class BurstSignalsConfig(BaseModel):
         description=(
             "Live only. When Prometheus has returned nothing newer than "
             "this, the burst-scaling options stand down (the planner "
-            "decides as it does without them) until samples arrive again."
+            "decides as it does without them) until samples arrive again. "
+            "Also how long the series wait for a frontend that Prometheus "
+            "fails to scrape before they go on without it."
         ),
     )
     backfill_seconds: float = Field(

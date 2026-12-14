@@ -34,7 +34,9 @@ class FakePrometheus:
     ``scraped_at`` gives the time of the newest scrape at a wall time: a grid
     point returns the values of that scrape, as Prometheus does. By default
     every grid point is a scrape. ``pod_scraped_at`` gives it for the series
-    of one pod.
+    of one pod. ``up`` gives the ``up`` of a pod at a wall time; a pod
+    without one is not a scrape target. ``after_query`` is called with each
+    query that was answered.
     """
 
     def __init__(self) -> None:
@@ -45,6 +47,8 @@ class FakePrometheus:
         self.fail = False
         self.scraped_at: Callable[[float], float] = lambda t: t
         self.pod_scraped_at: dict[str, Callable[[float], float]] = {}
+        self.up: dict[str, Callable[[float], Optional[float]]] = {}
+        self.after_query: Callable[[str], None] = lambda query: None
 
     def add(self, name: str, value: Callable[[float], Optional[float]], **labels: str):
         metric = {
@@ -63,10 +67,34 @@ class FakePrometheus:
         scrape_times = query.startswith(
             "max by (model, job, instance, pod) (timestamp("
         )
-        if not scrape_times:
+        health = query.startswith("max by (job, instance, pod) (up) and on ")
+        if not scrape_times and not health:
             self.queries.append((query, start, end, step))
         if self.fail:
             raise requests.ConnectionError("prometheus is down")
+        try:
+            if health:
+                return self._up(start, end)
+            return self._series(scrape_times, query, start, end)
+        finally:
+            self.after_query(query)
+
+    def _up(self, start: float, end: float) -> list[dict[str, Any]]:
+        out = []
+        for pod, up in self.up.items():
+            values = []
+            t = start
+            while t <= end + 1e-6:
+                if (v := up(t)) is not None:
+                    values.append([t, str(v)])
+                t += STEP
+            if values:
+                out.append({"metric": {"pod": pod}, "values": values})
+        return out
+
+    def _series(
+        self, scrape_times: bool, query: str, start: float, end: float
+    ) -> list[dict[str, Any]]:
         if scrape_times and "__name__" in query:
             # ``timestamp()`` drops the metric name, and Prometheus refuses
             # the series that then differ in nothing.
@@ -428,6 +456,73 @@ def test_a_stalled_scrape_of_one_frontend_is_not_read_as_a_drop_in_traffic():
     signals = feeder.refresh(T0 + 50.0, MODEL)
     assert not signals.stale
     assert signals.rate("started", 30.0) == pytest.approx(4.0)
+    assert signals.rate("started", 10.0) == pytest.approx(4.0)
+
+
+def _failing_scrape(prom, until=None):
+    """frontend-0 serves 1 request/s and frontend-1 serves 3. Prometheus
+    fails to scrape frontend-1 after T0 + 10, up to ``until``: its series
+    are stale and its ``up`` is 0."""
+    failing = lambda t: t > T0 + 10.0 and (until is None or t < until)  # noqa: E731
+    prom.add(burst_signals.STARTED, _rate(1.0), pod="frontend-0")
+    prom.add(
+        burst_signals.STARTED,
+        lambda t: None if failing(t) else _rate(3.0)(t),
+        pod="frontend-1",
+    )
+    prom.up["frontend-0"] = lambda t: 1.0
+    prom.up["frontend-1"] = lambda t: 0.0 if failing(t) else 1.0
+
+
+def test_a_frontend_whose_scrape_fails_is_waited_for():
+    prom = FakePrometheus()
+    _failing_scrape(prom, until=T0 + 30.0)
+    feeder = _feeder(prom)
+    feeder.refresh(T0, MODEL)
+    signals = feeder.refresh(T0 + 25.0, MODEL)
+    # Nothing is fed past the last scrape of both frontends.
+    assert signals.readable_lag_s == pytest.approx(15.0)
+    assert signals.rate("started", 10.0) == pytest.approx(4.0)
+    signals = feeder.refresh(T0 + 40.0, MODEL)
+    # The requests frontend-1 served meanwhile are counted where it served them.
+    assert signals.readable_lag_s == pytest.approx(5.0)
+    assert signals.rate("started", 10.0) == pytest.approx(4.0)
+    assert signals.rate("started", 30.0) == pytest.approx(4.0)
+
+
+def test_a_frontend_whose_scrape_keeps_failing_is_left_out_after_a_while():
+    prom = FakePrometheus()
+    _failing_scrape(prom)
+    feeder = _feeder(prom, max_staleness_seconds=30.0)
+    feeder.refresh(T0, MODEL)
+    assert feeder.refresh(T0 + 40.0, MODEL).readable_lag_s == pytest.approx(30.0)
+    # 30 s after its last sample the series go on without it.
+    signals = feeder.refresh(T0 + 50.0, MODEL)
+    assert signals.readable_lag_s == pytest.approx(5.0)
+    assert signals.rate("started", 10.0) == pytest.approx(1.0)
+
+
+def test_a_scrape_ingested_between_the_queries_is_read_at_the_next_refresh():
+    prom = FakePrometheus()
+    prom.add(burst_signals.STARTED, _rate(4.0))
+    # The scrape of T0 + 10 is ingested late: until then that grid point
+    # returns the scrape of T0 + 5.
+    prom.scraped_at = lambda t: T0 + 5.0 if T0 + 10.0 <= t < T0 + 15.0 else t
+    feeder = _feeder(prom)
+    feeder.refresh(T0, MODEL)
+
+    def ingest(query):
+        prom.scraped_at = lambda t: t
+
+    # It arrives between the queries of this refresh.
+    prom.after_query = ingest
+    signals = feeder.refresh(T0 + 15.0, MODEL)
+    # The grid point is not fed from a value its scrape time was not read
+    # with: the newest interval fed is the one before it.
+    assert signals.readable_lag_s == pytest.approx(10.0)
+    assert signals.rate("started", 10.0) == pytest.approx(4.0)
+    signals = feeder.refresh(T0 + 20.0, MODEL)
+    assert signals.readable_lag_s == pytest.approx(5.0)
     assert signals.rate("started", 10.0) == pytest.approx(4.0)
 
 

@@ -33,6 +33,14 @@ is not read as intervals without traffic, and a scrape is less than one
 interval older than the grid point that holds it. When scrapes return, what
 a counter gained meanwhile is spread over the grid points in between (below).
 
+Failed scrapes. Prometheus marks the series of a frontend it fails to scrape
+stale and returns none of them, as for a frontend that is gone; its ``up``
+is 0 in the first case and absent in the second. A third query, sent only
+when a frontend that had a sample has none, reads ``up``. No grid point is
+fed while the scrape of a frontend fails, for up to ``max_staleness_seconds``
+after its last sample: a frontend that still serves requests is not left out
+of the counts. After that the series go on without it.
+
 A series never adds more than it gained since its last sample:
 
 * the first sample of a series only sets its level when its frontend has not
@@ -133,6 +141,18 @@ def scrape_time_query(dynamo_namespace: str) -> str:
     return f"max by ({by}) (timestamp({started}))"
 
 
+def scrape_health_query(dynamo_namespace: str, window_s: float) -> str:
+    """``up`` of the scrape targets that exposed the counter of started
+    requests in the last ``window_s`` seconds: 0 while Prometheus fails to
+    scrape a frontend, and no series once it is no longer a target."""
+    by = ", ".join(_TARGET_LABELS)
+    started = f"{STARTED}{{{_namespace_matcher(dynamo_namespace)}}}"
+    return (
+        f"max by ({by}) (up) and on ({by}) "
+        f"max by ({by}) (last_over_time({started}[{round(window_s * 1000)}ms]))"
+    )
+
+
 class PrometheusSignalFeeder:
     """Owns the ``LiveSignals`` of a live planner."""
 
@@ -154,13 +174,17 @@ class PrometheusSignalFeeder:
         self._last: dict[_SeriesKey, tuple[float, int]] = {}
         # The newest grid point every scrape target had a sample at.
         self._target_seen: dict[_Target, int] = {}
+        # Grid points a frontend whose scrape fails is waited for, and the
+        # frontends that are being waited for.
+        self._wait_points = math.floor(cfg.max_staleness_seconds / self._step)
+        self._failing: set[_Target] = set()
         self._warned_edges: set[str] = set()
 
     # ------------------------------------------------------------------
 
     def refresh(self, now_wall_s: float, model_name: Optional[str]) -> LiveSignals:
         """Read the grid points that became readable since the last call.
-        Synchronous (one HTTP request): call it off the event loop."""
+        Synchronous (HTTP requests): call it off the event loop."""
         step = self._step
         if self._origin is None:
             aligned = math.floor(now_wall_s / step) * step
@@ -172,23 +196,31 @@ class PrometheusSignalFeeder:
             # Too far behind (a long outage): start over from a backfill.
             restart = target - self._fed > _MAX_POINTS
             first = target - self._backfill_points if restart else self._fed
+            if restart:
+                self._last.clear()
+                self._target_seen.clear()
             try:
-                result = self._query(series_query(self._namespace), first, target)
+                # The scrape times first: a value read after them is at
+                # least as new as the scrape they stand for.
                 scrapes = self._query(scrape_time_query(self._namespace), first, target)
+                sampled, incomplete = self._scraped(scrapes, first, target, model_name)
+                unscraped = self._unscraped(sampled, first, target)
+                if unscraped:
+                    window_s = (self._wait_points + 1) * step
+                    health = self._query(
+                        scrape_health_query(self._namespace, window_s), first, target
+                    )
+                    incomplete |= self._failed(health, unscraped)
+                else:
+                    self._failing.clear()
+                result = self._query(series_query(self._namespace), first, target)
             except (PrometheusApiClientException, RequestException) as error:
                 logger.warning(
                     "Burst-scaling signals: Prometheus range query failed: %s", error
                 )
             else:
-                if restart:
-                    self._last.clear()
-                    self._target_seen.clear()
                 newest = self._read(
-                    result,
-                    first,
-                    target,
-                    model_name,
-                    *self._scraped(scrapes, first, target, model_name),
+                    result, first, target, model_name, sampled, incomplete
                 )
                 # Nothing read leaves the series where they were: stale.
                 if newest is not None:
@@ -239,6 +271,49 @@ class PrometheusSignalFeeder:
                     left_behind.add(j)
         return sampled, left_behind
 
+    def _unscraped(
+        self, sampled: dict[_Target, set[int]], first: int, last: int
+    ) -> dict[_Target, set[int]]:
+        """The grid points after ``first`` at which a scrape target has no
+        sample although it had one within the ``_wait_points`` before."""
+        unscraped: dict[_Target, set[int]] = {}
+        for scrape_target in {*self._target_seen, *sampled}:
+            points = sampled.get(scrape_target, set())
+            before = first if first in points else self._target_seen.get(scrape_target)
+            for j in range(first + 1, last + 1):
+                if j in points:
+                    before = j
+                elif before is not None and j - before <= self._wait_points:
+                    unscraped.setdefault(scrape_target, set()).add(j)
+        return unscraped
+
+    def _failed(
+        self, result: list[dict[str, Any]], unscraped: dict[_Target, set[int]]
+    ) -> set[int]:
+        """The grid points of ``unscraped`` at which Prometheus failed to
+        scrape the target (its ``up`` is 0): the target is not gone."""
+        assert self._origin is not None
+        failed: set[int] = set()
+        failing: set[_Target] = set()
+        for series in result or []:
+            labels = series.get("metric") or {}
+            scrape_target = tuple(labels.get(label, "") for label in _TARGET_LABELS)
+            points = unscraped.get(scrape_target, ())
+            for timestamp, raw in series.get("values") or []:
+                j = round((float(timestamp) - self._origin) / self._step)
+                if j in points and float(raw) == 0.0:
+                    failed.add(j)
+                    failing.add(scrape_target)
+        for scrape_target in failing - self._failing:
+            logger.warning(
+                "Burst-scaling signals: Prometheus fails to scrape frontend %s; "
+                "the series wait for it for up to %g s",
+                "/".join(label for label in scrape_target if label),
+                self._wait_points * self._step,
+            )
+        self._failing = failing
+        return failed
+
     def _read(
         self,
         result: list[dict[str, Any]],
@@ -246,14 +321,14 @@ class PrometheusSignalFeeder:
         last: int,
         model_name: str,
         sampled: dict[_Target, set[int]],
-        left_behind: set[int],
+        incomplete: set[int],
     ) -> Optional[int]:
         """Feed the bins after grid point ``first`` from the samples at grid
         points ``first`` .. ``last``. ``sampled`` are the grid points at
-        which each scrape target has a sample, ``left_behind`` those at
-        which one returned an older scrape. Returns the newest grid point
-        fed, the newest with a sample and without an older scrape; None
-        when there is none."""
+        which each scrape target has a sample, ``incomplete`` those at
+        which one is not counted: it returned an older scrape, or its
+        scrape failed. Returns the newest grid point fed, the newest with a
+        sample that is not incomplete; None when there is none."""
         assert self._origin is not None
         step = self._step
         wanted_model = model_name.lower()
@@ -262,7 +337,7 @@ class PrometheusSignalFeeder:
         per_series: list[tuple[str, str, _SeriesKey, _Target, dict[int, float]]] = []
         # The grid points every scrape target has a sample at in this read.
         target_points: dict[_Target, set[int]] = {}
-        complete = set().union(*sampled.values()) - left_behind
+        complete = set().union(*sampled.values()) - incomplete
         newest = max(complete, default=first)
         for series in result or []:
             labels = dict(series.get("metric") or {})
