@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Build-only check for the inkling-2-mini SGLang image (container/inkling-2-mini-rt): the Dynamo SGLang nightly with
+# Build the inkling-2-mini SGLang image (container/inkling-2-mini-rt): the Dynamo SGLang nightly with
 # sgl-project/sglang at the commit pinned in the Dockerfile (PR #51926, Inkling-2-Mini support), its patches and
 # (arm64) the CUDA 13.4 toolkit overlaid. Builds linux/amd64 and linux/arm64, which runs the in-build runtime checks
 # and the license/codec gates, then exports the regenerated /legal tree for each platform as a workflow artifact.
-# Nothing is pushed and no secret or registry credential is used: SGLang is downloaded from GitHub and hash-checked.
-name: Build inkling-2-mini rt image (build only)
+# On /ok to test (a push to pull-request/<N>) it publishes the multi-arch image to the CI ACR as
+# ai-dynamo/dynamo:inkling-2-mini-rt-<sha>; a dispatched push=true run publishes to image_ref.
+# Other runs push nothing. SGLang is downloaded from GitHub and hash-checked.
+name: Build inkling-2-mini rt image
 
 on:
   # copy-pr-bot copies a maintainer-approved commit (`/ok to test <sha>`) to pull-request/<N>.
@@ -23,7 +25,7 @@ on:
         type: boolean
         default: false
       image_ref:
-        description: 'Full image ref to push when push=true, e.g. nvcr.io/0886876425485018/granitehollow-dev/sglang-inkling-2-mini-rt:dev-<sha>'
+        description: 'Full image ref to push when push=true, e.g. nvcr.io/<org>/<team>/sglang-inkling-2-mini-rt:dev-<sha>'
         type: string
         default: ''
 
@@ -58,7 +60,7 @@ jobs:
             container/compliance/tests/test_inkling_2_mini_runtime.py
 
       - name: Set up QEMU (arm64 layers on the amd64 builder)
-        run: docker run --privileged --rm tonistiigi/binfmt --install arm64
+        run: docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
 
       # A maintainer /ok-to-test run (push to the pull-request/<N> mirror) publishes the compliant
       # multi-arch image to the CI Azure registry, which the clusters can pull (acr-token-secret).

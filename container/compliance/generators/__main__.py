@@ -32,7 +32,6 @@ import logging
 import sys
 from pathlib import Path
 
-from .. import shipped
 from . import common
 
 logger = logging.getLogger("compliance.generators")
@@ -296,6 +295,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.shipped_sbom is not None:
+        # Lazy: shipped imports PyYAML, which the operator image build lacks.
+        from .. import shipped
+
         additional = shipped.supplement(
             json.loads(args.shipped_sbom.read_text()),
             all_components,
