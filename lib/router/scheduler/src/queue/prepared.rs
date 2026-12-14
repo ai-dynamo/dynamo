@@ -334,8 +334,7 @@ impl<
             || (!(self.eligibility.exclusive && request.affinity_target.is_some())
                 && request.kv_transfer_candidates.is_none());
         let prepared = prepared?;
-        // Global availability and overload usually compare snapshot pointers. A per-request
-        // refresh may return equal worker IDs in a new allocation.
+        // Compare membership, since a per-request refresh may return the same IDs in a new Arc.
         (!workers.has_changed()
             && full_ranks_keep_rows
             && prepared.workers_generation == self.workers_generation.load(AtomicOrdering::Relaxed)

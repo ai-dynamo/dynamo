@@ -407,6 +407,7 @@ struct CompletedBuiltinDispatch {
     worker_ids: Mutex<Vec<u64>>,
     dp_ranks: Mutex<Vec<Option<u32>>>,
     elapsed_since_arrival_ms: Mutex<Vec<Option<f64>>>,
+    reported_reject_rank: Mutex<Option<u32>>,
     reject_rank_once: AtomicBool,
     fails: AtomicBool,
     unfinished: AtomicBool,
@@ -433,11 +434,15 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
             .unwrap()
             .push(instance.expect("selected worker instance").id());
         if self.reject_rank_once.swap(false, Ordering::SeqCst) {
+            let reported_rank = self
+                .reported_reject_rank
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| dp_rank.expect("KV dispatch must name the selected DP rank"));
             return Err(anyhow::Error::new(
                 DynamoError::builder()
-                    .error_type(ErrorType::WorkerRankOverloaded(
-                        dp_rank.expect("KV dispatch must name the selected DP rank"),
-                    ))
+                    .error_type(ErrorType::WorkerRankOverloaded(reported_rank))
                     .message("selected rank is overloaded")
                     .build(),
             ));
@@ -2445,7 +2450,7 @@ async fn router_with_config_classifier_policy_and_dispatch(
 
 #[tokio::test]
 #[serial_test::serial]
-async fn rank_refusal_excludes_selected_rank_from_next_kv_request() {
+async fn rank_refusal_only_excludes_the_matching_selected_rank() {
     use dynamo_kv_router::plugins::worker_selection::{
         WorkerInputView, WorkerInputs, WorkerPicker, WorkerSelectionPolicy, WorkerSelectionRequest,
     };
@@ -2467,6 +2472,7 @@ async fn rank_refusal_excludes_selected_rank_from_next_kv_request() {
     }
 
     let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+    *dispatch.reported_reject_rank.lock().unwrap() = Some(1);
     dispatch.reject_rank_once.store(true, Ordering::SeqCst);
     let dispatch_for_host = Arc::clone(&dispatch) as LlmDispatch;
     let (host, runtime) = router_with_config_classifier_policy_and_dispatch(
@@ -2498,7 +2504,21 @@ async fn rank_refusal_excludes_selected_rank_from_next_kv_request() {
     tokio::time::pause();
 
     let error = match host.generate(Context::new(request())).await {
-        Ok(_) => panic!("the first selected rank must refuse the request"),
+        Ok(_) => panic!("the mismatched rank refusal must fail the request"),
+        Err(error) => error,
+    };
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::WorkerRankOverloaded(1)], &[]),
+        "{error:#}"
+    );
+    assert!(host.inner.client.overloaded_rank_snapshot().is_none());
+
+    let mut response = host.generate(Context::new(request())).await.unwrap();
+    while response.next().await.is_some() {}
+
+    dispatch.reject_rank_once.store(true, Ordering::SeqCst);
+    let error = match host.generate(Context::new(request())).await {
+        Ok(_) => panic!("the matching selected rank must refuse the request"),
         Err(error) => error,
     };
     assert!(
@@ -2516,10 +2536,10 @@ async fn rank_refusal_excludes_selected_rank_from_next_kv_request() {
 
     let mut response = host.generate(Context::new(request())).await.unwrap();
     while response.next().await.is_some() {}
-    assert_eq!(dispatch.worker_ids.lock().unwrap().as_slice(), &[7, 7]);
+    assert_eq!(dispatch.worker_ids.lock().unwrap().as_slice(), &[7; 4]);
     assert_eq!(
         dispatch.dp_ranks.lock().unwrap().as_slice(),
-        &[Some(0), Some(1)]
+        &[Some(0), Some(0), Some(0), Some(1)]
     );
 
     drop(host);

@@ -4122,7 +4122,7 @@ mod tests {
         request.affinity_target = Some(target.into());
         prepared_queue.queue.enqueue(request).await;
 
-        assert_ne!(rx.await.unwrap().unwrap().best_worker, target);
+        assert_ne!(rx.await.unwrap().unwrap().response.best_worker, target);
     }
 
     #[tokio::test]
@@ -4135,7 +4135,7 @@ mod tests {
         let (mut first, first_rx) = make_request("healthy-sibling", 16);
         first.affinity_target = Some(WorkerAffinityTarget::new(0, None));
         prepared_queue.queue.enqueue(first).await;
-        assert_eq!(first_rx.await.unwrap().unwrap().best_worker, rank1);
+        assert_eq!(first_rx.await.unwrap().unwrap().response.best_worker, rank1);
         prepared_queue
             .slots
             .free(&"healthy-sibling".to_string(), decay_now())
@@ -4145,7 +4145,16 @@ mod tests {
         let (mut second, second_rx) = make_request("all-siblings-leased", 16);
         second.affinity_target = Some(WorkerAffinityTarget::new(0, None));
         prepared_queue.queue.enqueue(second).await;
-        assert_eq!(second_rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+        assert_eq!(
+            second_rx
+                .await
+                .unwrap()
+                .unwrap()
+                .response
+                .best_worker
+                .worker_id,
+            1
+        );
     }
 
     #[tokio::test]
@@ -4160,7 +4169,7 @@ mod tests {
         enqueue_prepared(&prepared_queue.queue, request, prepared).await;
 
         assert_eq!(
-            rx.await.unwrap().unwrap().best_worker,
+            rx.await.unwrap().unwrap().response.best_worker,
             WorkerWithDpRank::new(1, 0)
         );
         assert_eq!(prepared_queue.prepared_selections(), 0);
@@ -4716,7 +4725,7 @@ mod tests {
         request.pinned_worker = Some(worker1);
         request.affinity_target = Some(worker1.into());
         queue.enqueue(request).await;
-        let response = response_rx.await.unwrap().unwrap();
+        let response = response_rx.await.unwrap().unwrap().response;
         assert_eq!(response.selected_raw_cached_tokens, Some(16));
         assert_eq!(response.max_raw_cached_tokens, Some(16));
     }
@@ -6075,7 +6084,7 @@ mod tests {
 
         let (request, response_rx) = make_request("unbound-rank-overload", 256);
         queue.enqueue(request).await;
-        let response = response_rx.await.unwrap().unwrap();
+        let response = response_rx.await.unwrap().unwrap().response;
         assert_eq!(response.best_worker, WorkerWithDpRank::from_worker_id(1));
         slots
             .free(&"unbound-rank-overload".to_string(), decay_now())
@@ -6105,7 +6114,10 @@ mod tests {
             &queue, &mut actor, active, None, None
         ));
         actor.handle_update(None);
-        assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, busy);
+        assert_eq!(
+            active_rx.try_recv().unwrap().unwrap().response.best_worker,
+            busy
+        );
 
         let (request, mut response_rx) = make_request("wait-for-sibling", 64);
         assert!(enqueue_request_into_actor(
@@ -6120,7 +6132,15 @@ mod tests {
             .unwrap();
         actor.capacity_updates.record(Some(busy));
         actor.handle_update(None);
-        assert_eq!(response_rx.try_recv().unwrap().unwrap().best_worker, busy);
+        assert_eq!(
+            response_rx
+                .try_recv()
+                .unwrap()
+                .unwrap()
+                .response
+                .best_worker,
+            busy
+        );
         slots
             .free(&"wait-for-sibling".to_string(), decay_now())
             .unwrap();
@@ -6151,14 +6171,14 @@ mod tests {
         let (mut active, active_rx) = make_request("busy-alternative", 64);
         active.pinned_worker = Some(busy);
         queue.enqueue(active).await;
-        assert_eq!(active_rx.await.unwrap().unwrap().best_worker, busy);
+        assert_eq!(active_rx.await.unwrap().unwrap().response.best_worker, busy);
 
         let (request, response_rx) = make_request("lease-waiter", 64);
         queue.enqueue(request).await;
         assert_eq!(queue.pending_count(), 1);
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        let response = response_rx.await.unwrap().unwrap();
+        let response = response_rx.await.unwrap().unwrap().response;
         assert_eq!(response.best_worker, leased);
         assert_eq!(queue.pending_count(), 0);
 
