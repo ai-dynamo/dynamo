@@ -7,7 +7,7 @@
 use std::{future::Future, sync::Arc};
 
 use anyhow::Result;
-use dynamo_protocols::types::{CompletionTokensDetails, CompletionUsage};
+use dynamo_protocols::types::CompletionUsage;
 use dynamo_runtime::{
     error::{BackendError, DynamoError, ErrorType},
     pipeline::{
@@ -19,7 +19,6 @@ use dynamo_runtime::{
 };
 use futures::StreamExt;
 use tokio::sync::mpsc;
-use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
 use super::PrefillRouter;
@@ -35,30 +34,230 @@ use dynamo_frontend_protocols::{
         timing::{ChoiceRoutingData, WorkerIdInfo},
     },
 };
+#[cfg(test)]
 use dynamo_model_card::{
     local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     model_card::ModelDeploymentCard,
 };
+#[cfg(test)]
 use dynamo_router_protocol::worker_type::WorkerType;
 
 type Output = Annotated<LLMEngineOutput>;
 
-pub struct ParallelSampling {
-    router: Arc<PrefillRouter>,
-    enabled: bool,
-}
+// Bound eager child copies before any routing/admission work. Include the
+// parent plus one decode and one prefill request per choice. Counting the wire
+// representation plus owned collection storage conservatively charges both
+// payload bytes and heap overhead (including already-shared token IDs).
+const MAX_FANOUT_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
-impl ParallelSampling {
-    pub(super) fn new(router: Arc<PrefillRouter>, card: &ModelDeploymentCard) -> Self {
-        Self {
-            router,
-            enabled: card.worker_type == Some(WorkerType::Decode)
-                && card
-                    .runtime_config
-                    .supports_runtime_capability(VLLM_INFERENCE_V1_GENERATE_CAPABILITY),
+// Wire bytes cover string contents, but tiny JSON values and collection entries
+// can occupy much more heap than their encoding. Add their cloned storage too.
+fn fanout_owned_storage(request: &PreprocessedRequest) -> usize {
+    use dynamo_frontend_protocols::worker::{
+        decoded_media::DecodedMediaMetadata, preprocessor::MultimodalData,
+    };
+    use std::{
+        collections::HashMap,
+        mem::{size_of, size_of_val},
+    };
+
+    fn sequence<T>(items: &[T]) -> usize {
+        // Per-entry allowance also covers small separately allocated strings.
+        size_of_val(items)
+            .saturating_add(items.len().saturating_mul(32))
+            .saturating_add(32)
+    }
+    fn map<K, V>(items: &HashMap<K, V>) -> usize {
+        // Include bucket slack, control bytes and allocation bookkeeping.
+        items
+            .capacity()
+            .saturating_mul(2 * (size_of::<(K, V)>() + 1))
+            .saturating_add(32)
+    }
+    fn json(value: &serde_json::Value) -> usize {
+        use serde_json::Value;
+        let descendants = match value {
+            Value::String(value) => value.len().saturating_add(32),
+            Value::Array(values) => values
+                .iter()
+                .map(json)
+                .fold(sequence(values), usize::saturating_add),
+            Value::Object(values) => {
+                // Covers both BTreeMap node occupancy and IndexMap bucket slack,
+                // including a mostly empty BTreeMap root allocation.
+                let entries = values
+                    .len()
+                    .saturating_mul(
+                        2 * (size_of::<String>() + size_of::<Value>() + 4 * size_of::<usize>()),
+                    )
+                    .saturating_add(1024);
+                values
+                    .iter()
+                    .map(|(key, value)| key.len().saturating_add(json(value)))
+                    .fold(entries, usize::saturating_add)
+            }
+            _ => 0,
+        };
+        size_of::<Value>().saturating_add(descendants)
+    }
+    let mut bytes = size_of::<PreprocessedRequest>();
+    macro_rules! charge {
+        ($amount:expr) => {
+            bytes = bytes.saturating_add($amount);
+        };
+    }
+    for value in [
+        request.extra_args.as_ref(),
+        request.encoder_result.as_ref(),
+        request.mm_processor_kwargs.as_ref(),
+        request.media_io_kwargs.as_ref(),
+        request
+            .prefill_result
+            .as_ref()
+            .map(|result| &result.disaggregated_params),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        charge!(json(value));
+    }
+    if let Some(checkpoint) = &request.jail_seed {
+        charge!(checkpoint.cloned_heap_bytes());
+    }
+    charge!(sequence(&request.eos_token_ids));
+    charge!(sequence(&request.annotations));
+    if let Some(values) = &request.stop_conditions.stop {
+        charge!(sequence(values));
+    }
+    for values in [
+        &request.stop_conditions.stop_token_ids,
+        &request.stop_conditions.stop_token_ids_visible,
+        &request.stop_conditions.stop_token_ids_hidden,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        charge!(sequence(values));
+    }
+    if let Some(values) = &request.sampling_options.logit_bias {
+        charge!(map(values));
+    }
+    if let Some(guided) = &request.sampling_options.guided_decoding {
+        for value in [&guided.json, &guided.structural_tag].into_iter().flatten() {
+            charge!(json(value));
+        }
+        if let Some(values) = &guided.choice {
+            charge!(sequence(values));
         }
     }
+    if let Some(values) = &request.multi_modal_data {
+        charge!(map(values));
+        for items in values.values() {
+            charge!(sequence(items));
+            for item in items {
+                match item {
+                    MultimodalData::Json(value) => {
+                        charge!(json(value));
+                    }
+                    MultimodalData::Decoded(media) => {
+                        charge!(sequence(&media.tensor_info.shape));
+                        if let Some(DecodedMediaMetadata::Video(video)) =
+                            &media.tensor_info.metadata
+                        {
+                            charge!(sequence(&video.sampled_timestamps));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(values) = &request.multi_modal_uuids {
+        charge!(map(values));
+        for items in values.values() {
+            charge!(sequence(items));
+        }
+    }
+    if let Some(values) = &request.multi_modal_order {
+        charge!(sequence(values));
+    }
+    if let Some(info) = &request.mm_routing_info {
+        charge!(sequence(&info.routing_token_ids));
+        charge!(sequence(&info.block_mm_infos));
+        for block in info.block_mm_infos.iter().flatten() {
+            charge!(sequence(&block.mm_objects));
+            for object in &block.mm_objects {
+                charge!(sequence(&object.offsets));
+            }
+        }
+    }
+    if let Some(routing) = &request.routing {
+        if let Some(ids) = &routing.allowed_worker_ids {
+            charge!(ids.capacity().saturating_mul(2 * (size_of::<u64>() + 1)));
+        }
+        if let Some(constraints) = &routing.routing_constraints {
+            charge!(
+                constraints
+                    .required_taints
+                    .capacity()
+                    .saturating_mul(2 * (size_of::<String>() + 1))
+            );
+            charge!(map(&constraints.preferred_taints));
+        }
+    }
+    if let Some(hint) = &request.kv_hint {
+        charge!(sequence(&hint.actions));
+        for action in &hint.actions {
+            charge!(action.payload.len().saturating_mul(
+                2 * (size_of::<String>() + size_of::<serde_json::Value>() + 4 * size_of::<usize>())
+            ));
+            for value in action.payload.values() {
+                charge!(json(value));
+            }
+        }
+    }
+    bytes
 }
+
+fn check_fanout_payload_budget(request: &PreprocessedRequest, n: u8) -> Result<()> {
+    struct Counter {
+        bytes: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes = self.bytes.saturating_add(buf.len());
+            if self.bytes > self.limit {
+                return Err(std::io::Error::other(
+                    "parallel sampling payload budget exceeded",
+                ));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter {
+        bytes: fanout_owned_storage(request),
+        limit: MAX_FANOUT_PAYLOAD_BYTES / (2 * usize::from(n) + 1),
+    };
+    let result = serde_json::to_writer(&mut counter, request);
+    if counter.bytes > counter.limit {
+        return Err(DynamoError::builder()
+            .error_type(ErrorType::PayloadTooLarge)
+            .message(format!(
+                "parallel sampling payload copies exceed the {} MiB budget; reduce n or request payload size",
+                MAX_FANOUT_PAYLOAD_BYTES / (1024 * 1024)
+            ))
+            .build()
+            .into());
+    }
+    result?;
+    Ok(())
+}
+
+pub(super) struct ParallelSampling(pub(super) Arc<PrefillRouter>);
 
 #[async_trait]
 impl
@@ -74,21 +273,32 @@ impl
         mut request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Output>,
     ) -> Result<ManyOut<Output>> {
-        if !self.enabled
-            || request.sampling_options.n.unwrap_or(1) <= 1
-            || self.router.is_query_only(&request)
-        {
-            return self.router.generate(request, next).await;
+        if request.sampling_options.n.unwrap_or(1) <= 1 || self.0.is_query_only(&request) {
+            return self.0.generate(request, next).await;
         }
         // Reject an already-pending target before committing a response stream.
         // Child dispatch remains concurrent and rechecks readiness itself.
-        if !self.router.should_route_through_prefill(&request)? {
+        if !self.0.should_route_through_prefill(&request)? {
             request
                 .annotations
                 .retain(|annotation| annotation != super::BYPASS_REMOTE_PREFILL_ANNOTATION);
             return next.generate(request).await;
         }
-        let router = self.router.clone();
+        let binding = self.0.binding_for_request(&request)?.ok_or_else(|| {
+            anyhow::anyhow!("prefill binding disappeared before parallel sampling")
+        })?;
+        binding
+            .router
+            .initialize_parallel_sampling_validation(self.0.provider.as_ref())
+            .await?;
+        let decode =
+            self.0.decode_routing_host.get().ok_or_else(|| {
+                anyhow::anyhow!("parallel sampling requires a decode routing host")
+            })?;
+        decode
+            .initialize_parallel_sampling_validation(self.0.provider.as_ref())
+            .await?;
+        let router = self.0.clone();
         generate_samples(request, move |child| {
             let router = router.clone();
             let next = next.clone();
@@ -103,7 +313,6 @@ impl
 struct SamplesGuard {
     parent: Arc<dyn AsyncEngineContext>,
     children: Vec<Arc<dyn AsyncEngineContext>>,
-    _watcher: Arc<AbortOnDropHandle<()>>,
 }
 
 impl Drop for SamplesGuard {
@@ -118,6 +327,19 @@ impl Drop for SamplesGuard {
     }
 }
 
+fn link_sample(parent: &dyn AsyncEngineContext, child: Arc<dyn AsyncEngineContext>) {
+    parent.link_child(child.clone());
+    // Runtime links propagate future signals; replay those that preceded registration.
+    if parent.is_client_disconnected() {
+        child.mark_client_disconnected();
+    }
+    if parent.is_killed() {
+        child.kill();
+    } else if parent.is_stopped() {
+        child.stop_generating();
+    }
+}
+
 async fn generate_samples<F, Fut>(
     request: SingleIn<PreprocessedRequest>,
     generate: F,
@@ -127,9 +349,12 @@ where
     Fut: Future<Output = Result<ManyOut<Output>>> + Send + 'static,
 {
     let n = request.sampling_options.n.unwrap_or(1);
+    check_fanout_payload_budget(request.content(), n)?;
+    // vLLM treats -1 as an unspecified seed, before deriving child seeds.
+    let seed = request.sampling_options.seed.filter(|seed| *seed != -1);
     // Match vLLM's ParentRequest: child i uses seed+i. Check the complete
     // range before dispatch so an overflow cannot leave partially started work.
-    if let Some(seed) = request.sampling_options.seed {
+    if let Some(seed) = seed {
         seed.checked_add(i64::from(n - 1)).ok_or_else(|| {
             DynamoError::builder()
                 .error_type(ErrorType::InvalidArgument)
@@ -160,10 +385,8 @@ where
     for index in 0..n {
         let mut child = request.content().clone();
         child.sampling_options.n = Some(1);
-        child.sampling_options.seed = child
-            .sampling_options
-            .seed
-            .map(|seed| seed + i64::from(index));
+        child.parallel_sampling_n = Some(n);
+        child.sampling_options.seed = seed.map(|seed| seed + i64::from(index));
         // These contain mutable booking/classifier/phase state, not just timing.
         if index != 0 {
             child.migration_state = None;
@@ -193,29 +416,12 @@ where
         children.push(child);
     }
     let contexts: Vec<_> = children.iter().map(|child| child.context()).collect();
-    let weak_children: Vec<_> = contexts.iter().map(Arc::downgrade).collect();
-    let cancellation = parent.clone();
-    let watcher = tokio::spawn(async move {
-        cancellation.stopped().await;
-        for child in weak_children.iter().filter_map(|child| child.upgrade()) {
-            if cancellation.is_killed() {
-                child.kill();
-            } else {
-                child.stop_generating();
-            }
-        }
-        cancellation.killed().await;
-        for child in weak_children.iter().filter_map(|child| child.upgrade()) {
-            child.kill();
-        }
-    });
-    // Keep forwarding a later kill while children drain after the client drops
-    // its stream. The watcher owns only weak child references.
-    let watcher = Arc::new(AbortOnDropHandle::new(watcher));
+    for child in &contexts {
+        link_sample(parent.as_ref(), child.clone());
+    }
     let guard = SamplesGuard {
         parent: parent.clone(),
         children: contexts,
-        _watcher: watcher.clone(),
     };
     // Bound buffering independently of generated length. Each child continues
     // draining on receiver closure to release staged KV and routing bookings.
@@ -226,10 +432,8 @@ where
         let future = generate(child);
         let tx = tx.clone();
         let startup_tx = startup_tx.clone();
-        let watcher = watcher.clone();
         tokio::spawn(
             async move {
-                let _watcher = watcher;
                 match future.await {
                     Err(error) => {
                         let error = DynamoError::from(error.as_ref());
@@ -306,6 +510,17 @@ where
         let samples = guard;
         let mut usages = vec![None; usize::from(n)];
         while let Some((index, mut output)) = rx.recv().await {
+            // Fatal errors belong to the whole fanout. An indexed error can be
+            // discarded downstream if that choice already hit a local stop.
+            if let Some(FinishReason::Error(message)) = output.data.as_ref()
+                .and_then(|data| data.finish_reason.as_ref())
+            {
+                let error = output.error.take().unwrap_or_else(|| DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Unknown))
+                    .message(message.clone())
+                    .build());
+                output = Annotated::from_err(error);
+            }
             if output.data.as_ref().is_some_and(|data|
                 data.finish_reason == Some(FinishReason::Cancelled))
                 && !samples.parent.is_stopped()
@@ -336,35 +551,33 @@ where
 }
 
 fn merge_usage(usages: &[Option<CompletionUsage>]) -> CompletionUsage {
-    // Every child has the same prompt. Prefer choice zero's prompt metadata
-    // once available; completion counts are cumulative per child.
-    let mut total = usages.iter().flatten().next().cloned().unwrap_or_default();
-    total.completion_tokens = usages
-        .iter()
-        .flatten()
-        .map(|u| u.completion_tokens)
-        .fold(0, u32::saturating_add);
-    total.total_tokens = total.prompt_tokens.saturating_add(total.completion_tokens);
-    let details: Vec<_> = usages
-        .iter()
-        .flatten()
-        .filter_map(|usage| usage.completion_tokens_details.as_ref())
-        .collect();
-    if !details.is_empty() {
-        fn sum(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
-            values.flatten().reduce(u32::saturating_add)
+    // Every child shares the prompt. Fold each latest completion snapshot once,
+    // keeping the minimum known cache reuse rather than summing prompt counts.
+    let mut total = CompletionUsage::default();
+    let mut prompt_seen = false;
+    for usage in usages.iter().flatten() {
+        if !prompt_seen {
+            total.prompt_tokens = usage.prompt_tokens;
+            total.prompt_tokens_details = usage.prompt_tokens_details.clone();
+            prompt_seen = true;
         }
-        total.completion_tokens_details = Some(CompletionTokensDetails {
-            accepted_prediction_tokens: sum(details.iter().map(|d| d.accepted_prediction_tokens)),
-            rejected_prediction_tokens: sum(details.iter().map(|d| d.rejected_prediction_tokens)),
-            audio_tokens: sum(details.iter().map(|d| d.audio_tokens)),
-            reasoning_tokens: sum(details.iter().map(|d| d.reasoning_tokens)),
-            text_tokens: details
-                .iter()
-                .filter_map(|d| d.text_tokens)
-                .reduce(i64::saturating_add),
-        });
+        if let Some(cached) = usage
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+        {
+            let details = total.prompt_tokens_details.get_or_insert_default();
+            details.cached_tokens = Some(
+                details
+                    .cached_tokens
+                    .map_or(cached, |current| current.min(cached)),
+            );
+        }
+        dynamo_frontend_protocols::openai::delta_common::accumulate_completion_usage(
+            &mut total, usage,
+        );
     }
+    total.total_tokens = total.prompt_tokens.saturating_add(total.completion_tokens);
     total
 }
 
@@ -375,6 +588,7 @@ mod media_tests;
 mod tests {
     use super::*;
     use dynamo_frontend_protocols::worker::SamplingOptions;
+    use dynamo_protocols::types::CompletionTokensDetails;
     use futures::stream;
     use std::{collections::HashSet, sync::Mutex, time::Duration};
     use tokio::sync::Barrier;
@@ -426,14 +640,15 @@ mod tests {
         );
         let mut card = ModelDeploymentCard::with_name_only("test");
         card.worker_type = Some(WorkerType::Decode);
-        assert!(!ParallelSampling::new(router.clone(), &card).enabled);
+        let plain: Arc<super::super::PrefillOperator> = router.clone();
+        assert!(Arc::ptr_eq(&router.operator_for(&card), &plain));
         card.runtime_config.runtime_data.insert(
             VLLM_INFERENCE_V1_GENERATE_CAPABILITY.into(),
             serde_json::json!(true),
         );
-        assert!(ParallelSampling::new(router.clone(), &card).enabled);
+        assert!(!Arc::ptr_eq(&router.operator_for(&card), &plain));
         card.worker_type = Some(WorkerType::Aggregated);
-        assert!(!ParallelSampling::new(router, &card).enabled);
+        assert!(Arc::ptr_eq(&router.operator_for(&card), &plain));
     }
 
     #[rstest::rstest]
@@ -790,7 +1005,7 @@ mod tests {
         if kill_first == Some(true) {
             parent.kill();
             drop(response);
-            // No yield: Drop must preserve kill even before the watcher runs.
+            // Parent propagation and Drop must preserve kill without yielding.
             assert!(
                 contexts
                     .lock()
@@ -808,6 +1023,15 @@ mod tests {
                     .all(|child| child.is_stopped())
             );
             if kill_first == Some(false) {
+                // A disconnected parent must still reach children draining after drop.
+                parent.mark_client_disconnected();
+                assert!(
+                    contexts
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|child| child.is_client_disconnected())
+                );
                 tokio::task::yield_now().await;
                 parent.kill();
             }
@@ -822,6 +1046,25 @@ mod tests {
                 .iter()
                 .all(|child| child.is_killed() == kill_first.is_some())
         );
+    }
+
+    #[test]
+    fn sample_registration_replays_parent_signals() {
+        use dynamo_runtime::pipeline::context::Controller;
+        for killed in [false, true] {
+            let parent = Controller::default();
+            parent.mark_client_disconnected();
+            if killed {
+                parent.kill();
+            } else {
+                parent.stop_generating();
+            }
+            let child = Arc::new(Controller::default());
+            link_sample(&parent, child.clone());
+            assert!(child.is_client_disconnected());
+            assert!(child.is_stopped());
+            assert_eq!(child.is_killed(), killed);
+        }
     }
 
     #[tokio::test]
@@ -890,6 +1133,161 @@ mod tests {
             item.data.unwrap().finish_reason,
             Some(FinishReason::Cancelled)
         );
+    }
+
+    #[rstest::rstest]
+    #[case(None)]
+    #[case(Some(ErrorType::Backend(BackendError::EngineShutdown)))]
+    #[tokio::test]
+    async fn fatal_child_finish_is_stream_error_after_choice_stop(
+        #[case] error_type: Option<ErrorType>,
+    ) {
+        let drained = Arc::new(Barrier::new(3));
+        let child_drained = drained.clone();
+        let mut response = generate_samples(request(2), move |child| {
+            let drained = child_drained.clone();
+            async move {
+                let context = child.context();
+                let stream_context = context.clone();
+                let tokens = async_stream::stream! {
+                    if child.sampling_options.seed == Some(31) {
+                        yield output(10, true, 1);
+                        let mut failure = output(0, true, 1);
+                        failure.data.as_mut().unwrap().finish_reason = Some(FinishReason::Error("engine failed".to_string()));
+                        failure.error = error_type.map(|error_type| DynamoError::builder()
+                            .error_type(error_type).message("typed engine failure").build());
+                        yield failure;
+                    } else {
+                        stream_context.stopped().await;
+                        yield output(20, true, 1);
+                    }
+                    drained.wait().await;
+                };
+                Ok(ResponseStream::new(Box::pin(tokens), context) as ManyOut<Output>)
+            }
+        }).await.unwrap();
+        assert_eq!(response.next().await.unwrap().data.unwrap().index, Some(0));
+        let failure = response.next().await.unwrap();
+        assert!(failure.is_error());
+        assert!(
+            failure.data.is_none(),
+            "fatal errors must bypass stopped-choice filtering"
+        );
+        assert_eq!(
+            failure.error.unwrap().error_type(),
+            error_type.unwrap_or(ErrorType::Backend(BackendError::Unknown))
+        );
+        assert!(response.next().await.is_none());
+        tokio::time::timeout(Duration::from_secs(2), drained.wait())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn cached_prompt_usage_uses_minimum_known_across_choices() {
+        for (cached, expected) in [
+            ([Some(16), Some(0)], Some(0)),
+            ([Some(0), Some(16)], Some(0)),
+            ([None, Some(16)], Some(16)),
+            ([None, None], None),
+        ] {
+            let usages = cached.map(|cached_tokens| {
+                Some(CompletionUsage {
+                    prompt_tokens: 32,
+                    completion_tokens: 2,
+                    prompt_tokens_details: cached_tokens.map(|cached_tokens| {
+                        dynamo_protocols::types::PromptTokensDetails {
+                            cached_tokens: Some(cached_tokens),
+                            ..Default::default()
+                        }
+                    }),
+                    ..Default::default()
+                })
+            });
+            let merged = merge_usage(&usages);
+            assert_eq!(
+                merged
+                    .prompt_tokens_details
+                    .and_then(|details| details.cached_tokens),
+                expected
+            );
+            assert_eq!(merged.prompt_tokens, 32);
+            assert_eq!(merged.completion_tokens, 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn unspecified_seed_stays_unspecified_in_every_child() {
+        let mut parent = request(4);
+        parent.sampling_options.seed = Some(-1);
+        let mut response = generate_samples(parent, |child| {
+            assert_eq!(child.sampling_options.seed, None);
+            assert_eq!(child.parallel_sampling_n, Some(4));
+            async move {
+                Ok(ResponseStream::new(
+                    Box::pin(stream::iter([output(10, true, 1)])),
+                    child.context(),
+                ) as ManyOut<Output>)
+            }
+        })
+        .await
+        .unwrap();
+        while response.next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn oversized_fanout_payload_is_rejected_before_cloning_or_dispatch() {
+        let mut parent = request(128);
+        parent.prompt_embeds = Some("x".repeat(2 * 1024 * 1024));
+        let result = generate_samples(parent, |_| async { panic!("must not dispatch") }).await;
+        let Err(error) = result else {
+            panic!("fanout must reject excessive payload copies");
+        };
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().error_type(),
+            ErrorType::PayloadTooLarge
+        );
+    }
+
+    #[test]
+    fn fanout_payload_budget_counts_large_extra_args_and_prefill_copies() {
+        let mut parent = request(128);
+        parent.extra_args = Some(serde_json::json!({"payload": "x".repeat(1024 * 1024)}));
+        // 128 decode copies alone would fit; the prefill copies exceed 256 MiB.
+        assert!(check_fanout_payload_budget(parent.content(), 128).is_err());
+        assert!(check_fanout_payload_budget(parent.content(), 4).is_ok());
+    }
+
+    #[test]
+    fn fanout_payload_budget_counts_json_heap_overhead() {
+        let mut parent = request(128);
+        parent.extra_args = Some(serde_json::json!({"items": vec![true; 50_000]}));
+        // The entire wire representation would fit, but the cloned Value arrays do not.
+        assert!(
+            serde_json::to_vec(parent.content()).unwrap().len() * 257 < MAX_FANOUT_PAYLOAD_BYTES
+        );
+        assert!(check_fanout_payload_budget(parent.content(), 128).is_err());
+        parent.extra_args = Some(serde_json::Value::Object(
+            (0..10_000)
+                .map(|index| (index.to_string(), serde_json::Value::Bool(true)))
+                .collect(),
+        ));
+        assert!(check_fanout_payload_budget(parent.content(), 128).is_err());
+        parent.extra_args =
+            Some(serde_json::json!({"items": vec![serde_json::json!({"x": true}); 1800]}));
+        assert!(check_fanout_payload_budget(parent.content(), 128).is_err());
+        parent.extra_args = None;
+        parent.jail_seed = Some(
+            dynamo_frontend_protocols::worker::llm_backend::DecoderCheckpoint::new(
+                String::new(),
+                vec![1; 300_000],
+            ),
+        );
+        assert!(check_fanout_payload_budget(parent.content(), 128).is_err());
+        parent.jail_seed = None;
+        parent.prompt_embeds = Some("x".repeat(8 * 1024 * 1024));
+        assert!(check_fanout_payload_budget(parent.content(), 2).is_ok());
+        assert!(check_fanout_payload_budget(parent.content(), 4).is_ok());
     }
 
     #[tokio::test]
@@ -1092,11 +1490,22 @@ mod routing_tests {
                 .await
                 .unwrap(),
         );
+        let mut config =
+            dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig::default();
+        config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::VLLM_PARALLEL_SAMPLING_CAPABILITY
+                .into(),
+            serde_json::json!(true),
+        );
+        let (_configs_tx, configs) =
+            tokio::sync::watch::channel(HashMap::from([(worker.instance().id(), config)]));
+        host.set_parallel_sampling_configs_for_test(configs);
         let router = PrefillRouter::disabled(
             Arc::new(TestEndpointProvider::default()),
             RouterMode::RoundRobin,
             None,
         );
+        router.set_decode_routing_host(host.clone()).unwrap();
         let target = WorkerSetTargetId::Committed {
             group: endpoint.id().to_string(),
             generation: 1,
@@ -1108,6 +1517,7 @@ mod routing_tests {
             router: host,
             prefill_router_mode: RouterMode::RoundRobin,
             encoder_result_requires_prefill: false,
+            owns_request_classifier: false,
         })));
         router
             .lifecycle
@@ -1118,7 +1528,7 @@ mod routing_tests {
             VLLM_INFERENCE_V1_GENERATE_CAPABILITY.into(),
             serde_json::json!(true),
         );
-        let operator = router.with_parallel_sampling(&card);
+        let operator = router.operator_for(&card);
         let decode = Arc::new(Decode(leases.clone()));
         for (n, query_annotation) in [(1, false), (4, false), (4, true)] {
             let mut request = PreprocessedRequest::builder()

@@ -141,39 +141,33 @@ fn observe_llm_metrics(
         drop(guard);
     }
 
-    if let Some(choice) = &metrics.choice {
-        if choice.index == 0 {
-            response_collector.set_worker_info_from_parts(
-                choice.worker_id.prefill_worker_id,
-                choice.worker_id.prefill_dp_rank,
-                choice.prefill_worker_type.as_deref(),
-                choice.worker_id.decode_worker_id,
-                choice.worker_id.decode_dp_rank,
-                choice.decode_worker_type.as_deref(),
-            );
-        }
+    let workers = WorkerMetricInfo {
+        prefill_worker_id: metrics.prefill_worker_id,
+        prefill_dp_rank: metrics.prefill_dp_rank,
+        prefill_worker_type: metrics.prefill_worker_type.as_deref(),
+        decode_worker_id: metrics.decode_worker_id,
+        decode_dp_rank: metrics.decode_dp_rank,
+        decode_worker_type: metrics.decode_worker_type.as_deref(),
+    };
+    // The request span retains choice zero's workers, independently of arrival order.
+    if metrics.choice_index.is_none_or(|index| index == 0) {
+        response_collector.set_worker_info_from_parts(
+            workers.prefill_worker_id,
+            workers.prefill_dp_rank,
+            workers.prefill_worker_type,
+            workers.decode_worker_id,
+            workers.decode_dp_rank,
+            workers.decode_worker_type,
+        );
+    }
+    if let Some(index) = metrics.choice_index {
         response_collector.observe_choice_response(
-            choice.index,
+            index,
             metrics.input_tokens,
             metrics.chunk_tokens,
-            WorkerMetricInfo {
-                prefill_worker_id: choice.worker_id.prefill_worker_id,
-                prefill_dp_rank: choice.worker_id.prefill_dp_rank,
-                prefill_worker_type: choice.prefill_worker_type.as_deref(),
-                decode_worker_id: choice.worker_id.decode_worker_id,
-                decode_dp_rank: choice.worker_id.decode_dp_rank,
-                decode_worker_type: choice.decode_worker_type.as_deref(),
-            },
+            workers,
         );
     } else {
-        response_collector.set_worker_info_from_parts(
-            metrics.prefill_worker_id,
-            metrics.prefill_dp_rank,
-            metrics.prefill_worker_type.as_deref(),
-            metrics.decode_worker_id,
-            metrics.decode_dp_rank,
-            metrics.decode_worker_type.as_deref(),
-        );
         response_collector.observe_response(metrics.input_tokens, metrics.chunk_tokens);
     }
 }
@@ -1985,9 +1979,18 @@ mod tests {
             let observed: Vec<_> = metrics
                 .iter()
                 .filter_map(|metrics| {
-                    metrics.choice.as_ref().map(|choice| {
-                        assert_eq!(choice, &choices[choice.index as usize]);
-                        (choice.index, metrics.chunk_tokens)
+                    metrics.choice_index.map(|index| {
+                        let choice = &choices[index as usize];
+                        assert_eq!(
+                            metrics.prefill_worker_id,
+                            choice.worker_id.prefill_worker_id
+                        );
+                        assert_eq!(metrics.prefill_dp_rank, choice.worker_id.prefill_dp_rank);
+                        assert_eq!(metrics.prefill_worker_type, choice.prefill_worker_type);
+                        assert_eq!(metrics.decode_worker_id, choice.worker_id.decode_worker_id);
+                        assert_eq!(metrics.decode_dp_rank, choice.worker_id.decode_dp_rank);
+                        assert_eq!(metrics.decode_worker_type, choice.decode_worker_type);
+                        (index, metrics.chunk_tokens)
                     })
                 })
                 .collect();

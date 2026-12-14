@@ -15,8 +15,8 @@ use dynamo_runtime::{
     engine::AsyncEngineContext,
     error::{DynamoError, ErrorClass, ErrorType, match_error_chain},
     pipeline::{
-        AsyncEngineContextProvider, Context, ManyOut, Operator, ResponseStream, RouterMode,
-        ServerStreamingEngine, SingleIn, async_trait, propagate_first_response_guard,
+        AsyncEngineContextProvider, Context, ManyOut, Operator, PipelineOperator, ResponseStream,
+        RouterMode, ServerStreamingEngine, SingleIn, async_trait, propagate_first_response_guard,
     },
     protocols::{EndpointId, annotated::Annotated},
 };
@@ -59,9 +59,17 @@ mod provider;
 mod query;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
-pub use parallel_sampling::ParallelSampling;
+#[cfg(test)]
+pub(crate) use provider::TestEndpointProvider;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
+
+type PrefillOperator = dyn Operator<
+        SingleIn<PreprocessedRequest>,
+        ManyOut<Annotated<LLMEngineOutput>>,
+        SingleIn<PreprocessedRequest>,
+        ManyOut<Annotated<LLMEngineOutput>>,
+    >;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -292,8 +300,9 @@ pub struct PrefillRouter {
     handoff_needs_prefill: AtomicBool,
     target: Mutex<Option<WorkerSetTargetId>>,
     target_tx: Option<watch::Sender<Option<WorkerSetTarget>>>,
-    /// Decode routing owns conditional-disagg planning and dispatch. This is
-    /// installed after the frontend constructs its one decode `RoutingHost`.
+    /// The frontend installs its existing decode host for parallel-sampling
+    /// capability checks in every mode. Conditional-disagg planning also uses
+    /// this host when its policy and KV-mode gates allow bypass.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
@@ -661,11 +670,36 @@ impl PrefillRouter {
             || self.binding_for_request(request)?.is_some())
     }
 
-    pub fn with_parallel_sampling(
+    #[allow(clippy::type_complexity)]
+    pub fn into_operator_for(
         self: &Arc<Self>,
         card: &dynamo_model_card::model_card::ModelDeploymentCard,
-    ) -> Arc<ParallelSampling> {
-        Arc::new(parallel_sampling::ParallelSampling::new(self.clone(), card))
+    ) -> Arc<
+        PipelineOperator<
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+        >,
+    > {
+        PipelineOperator::new(self.operator_for(card))
+    }
+
+    fn operator_for(
+        self: &Arc<Self>,
+        card: &dynamo_model_card::model_card::ModelDeploymentCard,
+    ) -> Arc<PrefillOperator> {
+        use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
+        use dynamo_router_protocol::worker_type::WorkerType;
+        if card.worker_type == Some(WorkerType::Decode)
+            && card
+                .runtime_config
+                .supports_runtime_capability(VLLM_INFERENCE_V1_GENERATE_CAPABILITY)
+        {
+            Arc::new(parallel_sampling::ParallelSampling(self.clone()))
+        } else {
+            self.clone()
+        }
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {
@@ -1604,7 +1638,7 @@ mod tests {
                 .into(),
             serde_json::json!(true),
         );
-        let operator = router.with_parallel_sampling(&card);
+        let operator = router.operator_for(&card);
         let host = Arc::new(CountingDecodeHost::default());
         let mut request = inference_request();
         request.sampling_options.n = Some(4);
@@ -1677,7 +1711,7 @@ mod tests {
             Context::with_id_and_metadata(request, "untargeted-n4".to_string(), Default::default());
 
         router
-            .with_parallel_sampling(&card)
+            .operator_for(&card)
             .generate(request, host.clone())
             .await
             .expect("untargeted parallel sampling must pass through unchanged")

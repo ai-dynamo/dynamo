@@ -264,7 +264,9 @@ fn validate_legacy_jail_nvext_choice_count(
         return Ok(());
     }
 
-    const CHOICE_SPECIFIC_FIELDS: [&str; 3] = ["engine_data", "routed_experts", "stop_reason"];
+    // The legacy jail can combine choices under one nvext envelope.
+    const CHOICE_SPECIFIC_FIELDS: [&str; 4] =
+        ["engine_data", "routed_experts", "stop_reason", "worker_id"];
     if let Some(field) = extra_fields.and_then(|fields| {
         fields
             .iter()
@@ -735,18 +737,13 @@ fn drain_router_routing_data(
     let Some(mut routing_data) = data.routing_data.take() else {
         return;
     };
-    if routing_data.choice.is_some() {
-        if let Some(tracker) = tracker {
-            tracker.ingest_routing_data(dynamo_frontend_protocols::worker::timing::RoutingData {
-                timing: routing_data.timing.take(),
-                worker_id: routing_data.worker_id.take(),
-                token_ids: routing_data.token_ids.take(),
-                ..Default::default()
-            });
-        }
+    let choice = routing_data.choice.take();
+    if let Some(tracker) = tracker {
+        tracker.ingest_routing_data(std::mem::take(&mut *routing_data));
+    }
+    if choice.is_some() {
+        routing_data.choice = choice;
         data.routing_data = Some(routing_data);
-    } else if let Some(tracker) = tracker {
-        tracker.ingest_routing_data(*routing_data);
     }
 }
 
@@ -779,8 +776,10 @@ where
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn build_llm_metric_annotation(
     tracker: Option<&RequestTracker>,
+    choice: Option<&dynamo_frontend_protocols::worker::timing::ChoiceRoutingData>,
     input_tokens: usize,
     output_tokens: usize,
     chunk_tokens: usize,
@@ -788,28 +787,39 @@ fn build_llm_metric_annotation(
     mm_counts: MultimodalCounts,
     image_tokens: Option<usize>,
 ) -> LLMMetricAnnotation {
-    let workers = tracker.map(RequestTracker::workers).unwrap_or_default();
-    LLMMetricAnnotation {
+    let mut metrics = LLMMetricAnnotation {
         input_tokens,
         output_tokens,
         chunk_tokens,
         text_after_think_opener: None,
         cached_tokens,
-        choice: None,
+        choice_index: choice.map(|choice| choice.index),
         image_count: mm_counts.image,
         video_count: mm_counts.video,
         audio_count: mm_counts.audio,
         image_tokens,
-        prefill_worker_id: workers.prefill.id,
-        prefill_dp_rank: workers.prefill.dp_rank,
-        prefill_worker_type: workers.prefill.worker_type.map(String::from),
-        decode_worker_id: workers.decode.id,
-        decode_dp_rank: workers.decode.dp_rank,
-        decode_worker_type: workers.decode.worker_type.map(String::from),
         tokenize_latency: tracker.and_then(|t| t.tokenize_latency()),
         detokenize_total_latency: tracker.and_then(|t| t.detokenize_total_latency()),
         detokenize_count: tracker.map(|t| t.detokenize_count()),
+        ..Default::default()
+    };
+    if let Some(choice) = choice {
+        metrics.prefill_worker_id = choice.worker_id.prefill_worker_id;
+        metrics.prefill_dp_rank = choice.worker_id.prefill_dp_rank;
+        metrics.prefill_worker_type = choice.prefill_worker_type.clone();
+        metrics.decode_worker_id = choice.worker_id.decode_worker_id;
+        metrics.decode_dp_rank = choice.worker_id.decode_dp_rank;
+        metrics.decode_worker_type = choice.decode_worker_type.clone();
+    } else {
+        let workers = tracker.map(RequestTracker::workers).unwrap_or_default();
+        metrics.prefill_worker_id = workers.prefill.id;
+        metrics.prefill_dp_rank = workers.prefill.dp_rank;
+        metrics.prefill_worker_type = workers.prefill.worker_type.map(String::from);
+        metrics.decode_worker_id = workers.decode.id;
+        metrics.decode_dp_rank = workers.decode.dp_rank;
+        metrics.decode_worker_type = workers.decode.worker_type.map(String::from);
     }
+    metrics
 }
 
 // Reasoning State for reasoning parsing transformation step.
@@ -6127,7 +6137,7 @@ impl OpenAIPreprocessor {
 
     /// Apply the selected parser route using final request and worker grammar timing.
     ///
-    /// Resolve the decode worker after its first semantic chunk, then apply shared
+    /// Resolve each choice's decode worker after its first semantic chunk, then apply shared
     /// response policies after either native JSON pass-through or parsing.
     fn postprocessor_parsing_stream_with_constraint<S>(
         &self,
@@ -6252,52 +6262,66 @@ impl OpenAIPreprocessor {
                 // Only in-process, single-engine constructors have no worker watch.
                 let static_immediate = runtime_configs.is_none()
                     && Self::json_grammar_is_immediate(&self.runtime_config, require_reasoning);
-                Box::pin(async_stream::stream! {
-                    let mut stream = Box::pin(stream);
-                    // Split routers report the actual worker on their first data
-                    // chunk. Forward leading metadata without waiting for output.
-                    let first = loop {
-                        let Some(chunk) = stream.next().await else { break None; };
-                        if chunk.is_error() {
-                            yield chunk;
-                            return;
-                        }
-                        let semantic = chunk.data.as_ref().is_some_and(|data| {
-                            data.inner.choices.iter().any(|choice| {
-                                choice.delta.content.is_some()
-                                    || choice.delta.reasoning_content.is_some()
-                                    || choice.delta.tool_calls.is_some()
-                                    || choice.finish_reason.is_some()
-                            })
-                        });
-                        if semantic { break Some(chunk); }
-                        yield chunk;
-                    };
-                    let immediate = runtime_configs.as_ref().map_or(static_immediate, |configs| {
-                        if configs.has_changed().is_err() { return false; }
-                        tracker.as_ref().and_then(|tracker| tracker.decode_worker_id())
-                            .and_then(|id| configs.borrow().get(&id).map(|config| {
-                                Self::json_grammar_is_immediate(config, require_reasoning)
-                            }))
-                            .unwrap_or(false)
-                    });
-                    let stream = stream::iter(first).chain(stream);
-                    let mut parsed: Pin<Box<dyn Stream<Item = _> + Send>> = if immediate {
-                        // A native grammar owns bare JSON from token zero. Model
-                        // parsers would reinterpret literal markers inside strings.
-                        Box::pin(stream)
-                    } else {
-                        Box::pin(unified_parser::apply_stream_with_policy(
-                            stream, tool_definitions, guided_tool_constraint, prefill,
-                            family, guided_tool_streaming, policy,
-                        ))
-                    };
-                    while let Some(chunk) = parsed.next().await {
-                        let terminal_error = chunk.is_error();
-                        yield chunk;
-                        if terminal_error { return; }
-                    }
-                })
+                let mut immediate_by_choice = std::collections::HashMap::new();
+                Box::pin(
+                    unified_parser::apply_stream_with_policy_and_choice_passthrough(
+                        stream,
+                        tool_definitions,
+                        guided_tool_constraint,
+                        prefill,
+                        family,
+                        guided_tool_streaming,
+                        policy,
+                        move |data, choice| {
+                            if let Some(immediate) = immediate_by_choice.get(&choice.index) {
+                                return *immediate;
+                            }
+                            // Split routers report the actual worker on the first
+                            // semantic chunk of each choice. Forward leading metadata
+                            // without committing to a worker's grammar policy yet.
+                            let semantic = choice.delta.content.is_some()
+                                || choice.delta.reasoning_content.is_some()
+                                || choice.delta.tool_calls.is_some()
+                                || choice.finish_reason.is_some();
+                            if !semantic {
+                                return true;
+                            }
+                            let immediate =
+                                runtime_configs
+                                    .as_ref()
+                                    .map_or(static_immediate, |configs| {
+                                        if configs.has_changed().is_err() {
+                                            return false;
+                                        }
+                                        let routed_choice =
+                                            data.llm_metrics.as_ref().filter(|metrics| {
+                                                metrics.choice_index == Some(choice.index)
+                                            });
+                                        // The parent tracker only describes choice zero. An
+                                        // unknown sibling must never inherit its native grammar.
+                                        let worker = match routed_choice {
+                                            Some(metrics) => metrics.decode_worker_id,
+                                            None if choice.index == 0 => tracker
+                                                .as_ref()
+                                                .and_then(|tracker| tracker.decode_worker_id()),
+                                            None => None,
+                                        };
+                                        worker
+                                            .and_then(|id| {
+                                                configs.borrow().get(&id).map(|config| {
+                                                    Self::json_grammar_is_immediate(
+                                                        config,
+                                                        require_reasoning,
+                                                    )
+                                                })
+                                            })
+                                            .unwrap_or(false)
+                                    });
+                            immediate_by_choice.insert(choice.index, immediate);
+                            immediate
+                        },
+                    ),
+                )
             } else {
                 Box::pin(unified_parser::apply_stream_with_policy(
                     stream,
@@ -6547,6 +6571,7 @@ impl OpenAIPreprocessor {
             None,
             None,
             false,
+            0,
         )
     }
 
@@ -6565,6 +6590,7 @@ impl OpenAIPreprocessor {
         image_tokens: Option<usize>,
         think_opener_id: Option<TokenIdType>,
         runtime_lora: bool,
+        choice_metrics_offset: u32,
     ) -> impl Stream<Item = Annotated<Resp>> + Send
     where
         S: Stream<Item = Annotated<BackendOutput>> + Send + Unpin + 'static,
@@ -6617,6 +6643,7 @@ impl OpenAIPreprocessor {
             image_tokens: Option<usize>,
             think_opener_id: Option<TokenIdType>,
             runtime_lora: bool,
+            choice_metrics_offset: u32,
         }
 
         let tracker = generator.tracker();
@@ -6638,6 +6665,7 @@ impl OpenAIPreprocessor {
             image_tokens,
             think_opener_id,
             runtime_lora,
+            choice_metrics_offset,
         };
 
         /// The response stream. `state` is `None` once the stream has ended, so the state,
@@ -6788,11 +6816,12 @@ impl OpenAIPreprocessor {
                             .map_err(|e| e.to_string())
                     });
 
-                    // Create LLM metrics annotation with prefill/decode worker info from tracker.
+                    // Use the choice's worker attribution when present, otherwise the tracker.
                     // Worker types are stored at routing time to avoid expensive MDC lookup.
                     let tracker = self.detokenize_metrics.tracker();
                     let mut llm_metrics = build_llm_metric_annotation(
                         tracker,
+                        choice.as_deref(),
                         isl.unwrap_or(0),
                         current_osl,
                         chunk_tokens,
@@ -6801,7 +6830,10 @@ impl OpenAIPreprocessor {
                         self.image_tokens,
                     );
                     llm_metrics.text_after_think_opener = text_after_think_opener;
-                    llm_metrics.choice = choice;
+                    if let Some(index) = llm_metrics.choice_index.as_mut() {
+                        // Offset before the annotation is serialized, so HTTP can consume it once.
+                        *index += self.choice_metrics_offset;
+                    }
                     if self.trace_tokens_enabled {
                         dynamo_telemetry::request_trace::record_llm_metric_tokens(
                             tracker,
@@ -6836,6 +6868,7 @@ impl OpenAIPreprocessor {
                             .and_then(|d| d.cached_tokens.map(|c| c as usize));
                         let llm_metrics = build_llm_metric_annotation(
                             tracker,
+                            None,
                             usage.prompt_tokens as usize,
                             usage.completion_tokens as usize,
                             0,
@@ -7153,7 +7186,7 @@ impl OpenAIPreprocessor {
             let metrics = response.data.as_mut().and_then(|data| {
                 data.llm_metrics
                     .as_ref()
-                    .is_some_and(|metrics| metrics.choice.is_some())
+                    .is_some_and(|metrics| metrics.choice_index.is_some())
                     .then(|| data.llm_metrics.take())
                     .flatten()
             });
@@ -9248,6 +9281,7 @@ impl
             image_tokens,
             self.think_opener_id,
             runtime_lora.is_some(),
+            0,
         );
 
         let transformed_stream = self.postprocessor_parsing_stream_with_constraint(
@@ -9349,6 +9383,7 @@ impl
         // unpack the request
         let (mut request, context) = request.into_parts();
         let request_id = context.id().to_string();
+        let choice_metrics_offset = request_metrics::choice_offset(&context);
 
         // Preserve original streaming flag
         let original_stream_flag = request.inner.stream.unwrap_or(false);
@@ -9487,6 +9522,7 @@ impl
             None,
             None,
             runtime_lora.is_some(),
+            choice_metrics_offset,
         );
 
         let stream = dynamo_telemetry::request_trace::wrap_completion_request_end_stream(
@@ -10977,6 +11013,27 @@ mod tests {
                 let mut data = Some(output);
                 drain_router_routing_data(&mut data, Some(&tracker));
                 assert_eq!(tracker.get_worker_info(), Some(parent_worker.clone()));
+                let metrics = build_llm_metric_annotation(
+                    Some(&tracker),
+                    data.as_ref()
+                        .and_then(|data| data.routing_data.as_ref())
+                        .and_then(|routing| routing.choice.as_deref()),
+                    1,
+                    1,
+                    1,
+                    None,
+                    MultimodalCounts::default(),
+                    None,
+                );
+                assert_eq!(metrics.choice_index, choice.map(|index| index as u32));
+                assert_eq!(metrics.prefill_worker_id, expected.prefill_worker_id);
+                assert_eq!(metrics.prefill_dp_rank, expected.prefill_dp_rank);
+                assert_eq!(metrics.decode_worker_id, expected.decode_worker_id);
+                assert_eq!(metrics.decode_dp_rank, expected.decode_dp_rank);
+                if choice.is_some() {
+                    assert_eq!(metrics.prefill_worker_type.as_deref(), Some("prefill"));
+                    assert_eq!(metrics.decode_worker_type.as_deref(), Some("decode"));
+                }
                 let response = if chat {
                     serde_json::to_value(
                         chat_generator
@@ -13403,10 +13460,15 @@ mod tests {
     #[test]
     fn legacy_jail_rejects_multiple_choices_for_choice_specific_nvext() {
         let engine_data = vec!["engine_data".to_string()];
-        let request_level = vec!["timing".to_string(), "worker_id".to_string()];
+        let worker_id = vec!["worker_id".to_string()];
+        let request_level = vec!["timing".to_string()];
 
         assert!(validate_legacy_jail_nvext_choice_count(2, Some(&engine_data), true).is_err());
         assert!(validate_legacy_jail_nvext_choice_count(1, Some(&engine_data), true).is_ok());
+        let error = validate_legacy_jail_nvext_choice_count(2, Some(&worker_id), true)
+            .expect_err("one legacy nvext envelope cannot identify independent workers");
+        assert!(error.to_string().contains("worker_id"));
+        assert!(validate_legacy_jail_nvext_choice_count(1, Some(&worker_id), true).is_ok());
         assert!(validate_legacy_jail_nvext_choice_count(2, Some(&request_level), true).is_ok());
 
         for route in [
@@ -13414,14 +13476,16 @@ mod tests {
             ToolProcessingRoute::Unified("qwen3"),
             ToolProcessingRoute::PassThrough,
         ] {
-            assert!(
-                validate_legacy_jail_nvext_choice_count(
-                    2,
-                    Some(&engine_data),
-                    route.uses_legacy_jail(),
-                )
-                .is_ok()
-            );
+            for fields in [&engine_data, &worker_id] {
+                assert!(
+                    validate_legacy_jail_nvext_choice_count(
+                        2,
+                        Some(fields),
+                        route.uses_legacy_jail(),
+                    )
+                    .is_ok()
+                );
+            }
         }
     }
 
@@ -13848,7 +13912,6 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_jail_keeps_buffered_choice_metrics_separate() {
-        use dynamo_frontend_protocols::worker::timing::{ChoiceRoutingData, WorkerIdInfo};
         let mut cumulative = 0;
         let input = [(1, 1), (0, 2), (1, 1)].map(|(index, chunk_tokens)| {
             let mut chunk = chat_stream_chunk(index, None);
@@ -13860,17 +13923,11 @@ mod tests {
                 input_tokens: 40,
                 output_tokens: cumulative,
                 chunk_tokens,
-                choice: Some(Arc::new(ChoiceRoutingData {
-                    index,
-                    worker_id: WorkerIdInfo {
-                        prefill_worker_id: Some(10 + u64::from(index)),
-                        prefill_dp_rank: None,
-                        decode_worker_id: Some(20 + u64::from(index)),
-                        decode_dp_rank: None,
-                    },
-                    prefill_worker_type: Some("prefill".into()),
-                    decode_worker_type: Some("decode".into()),
-                })),
+                choice_index: Some(index),
+                prefill_worker_id: Some(10 + u64::from(index)),
+                decode_worker_id: Some(20 + u64::from(index)),
+                prefill_worker_type: Some("prefill".into()),
+                decode_worker_type: Some("decode".into()),
                 ..Default::default()
             });
             chunk
@@ -13904,12 +13961,8 @@ mod tests {
         for (metric, (index, count, cumulative)) in
             metrics.iter().zip([(1, 1, 1), (0, 2, 3), (1, 1, 4)])
         {
-            let choice = metric.choice.as_ref().unwrap();
-            assert_eq!(choice.index, index);
-            assert_eq!(
-                choice.worker_id.decode_worker_id,
-                Some(20 + u64::from(index))
-            );
+            assert_eq!(metric.choice_index, Some(index));
+            assert_eq!(metric.decode_worker_id, Some(20 + u64::from(index)));
             assert_eq!(metric.chunk_tokens, count);
             assert_eq!(metric.output_tokens, cumulative);
         }
@@ -15631,6 +15684,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn completion_choice_metrics_are_offset_before_serialization() {
+        use dynamo_frontend_protocols::worker::timing::{
+            ChoiceRoutingData, RoutingData, WorkerIdInfo,
+        };
+
+        for local_index in [0, 1] {
+            let request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "model", "prompt": "hello", "n": 2
+            }))
+            .unwrap();
+            let mut context = PipelineContext::new(());
+            request_metrics::attach_choice_offset(2, &mut context);
+            let offset = request_metrics::choice_offset(&context);
+            let mut output = runtime_lora_test_output();
+            output.index = Some(local_index);
+            output.finish_reason = None;
+            output.routing_data = Some(Box::new(RoutingData {
+                choice: Some(Arc::new(ChoiceRoutingData {
+                    index: local_index,
+                    worker_id: WorkerIdInfo {
+                        prefill_worker_id: None,
+                        prefill_dp_rank: None,
+                        decode_worker_id: None,
+                        decode_dp_rank: None,
+                    },
+                    prefill_worker_type: None,
+                    decode_worker_type: None,
+                })),
+                ..Default::default()
+            }));
+            let responses = OpenAIPreprocessor::transform_postprocessor_stream_with_image_tokens(
+                stream::iter(vec![Annotated::from_data(output)]),
+                Box::new(request.response_generator("batch-metrics".into())),
+                context.context(),
+                false,
+                false,
+                None,
+                MultimodalCounts::default(),
+                None,
+                None,
+                false,
+                offset,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let metrics = LLMMetricAnnotation::from_annotation(&responses[0])
+                .unwrap()
+                .unwrap();
+            assert_eq!(metrics.choice_index.unwrap(), local_index + 2);
+            // HTTP owns visible indices; the preprocessor only namespaces metrics here.
+            assert_eq!(
+                responses[0].data.as_ref().unwrap().inner.choices[0].index,
+                local_index
+            );
+        }
+    }
+
     #[test]
     fn llm_metrics_from_annotation_recognizes_both_metric_event_tags() {
         // Both the per-chunk `llm_metrics` event and the payload-only `payload_usage`
@@ -15823,6 +15934,7 @@ mod tests {
             None,
             None,
             true,
+            0,
         )
         .collect::<Vec<_>>()
         .await;
@@ -22251,6 +22363,184 @@ mod tests {
             (!text.is_empty()).then(|| ChatCompletionMessageContent::Text(text.into()));
         choice.finish_reason = terminal.then_some(FinishReason::Stop);
         chunk
+    }
+
+    #[tokio::test]
+    async fn glm_json_stream_uses_each_parallel_choices_worker_contract() {
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model", "messages": [{"role": "user", "content": "return JSON"}],
+            "stream": true, "n": 2, "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": false}
+        }))
+        .unwrap();
+        for (parent_immediate, unknown_sibling) in [(true, false), (false, false), (true, true)] {
+            let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+            preprocessor.runtime_config =
+                glm_json_timing_config(Some(serde_json::json!(!parent_immediate)), None);
+            preprocessor.tool_call_parser = Some("glm47".into());
+            let (_watch_tx, watch_rx) = tokio::sync::watch::channel(HashMap::from([
+                (20, preprocessor.runtime_config.clone()),
+                (
+                    21,
+                    glm_json_timing_config(Some(serde_json::json!(parent_immediate)), None),
+                ),
+            ]));
+            preprocessor.runtime_configs = Some(watch_rx);
+            let tracker = Arc::new(RequestTracker::new());
+            tracker.record_worker(20, None, WORKER_TYPE_DECODE);
+            let immediate = [parent_immediate, !parent_immediate && !unknown_sibling];
+            let chunk = |index: u32, text: &str, terminal: bool| {
+                let mut chunk = glm_json_chunk(text, terminal);
+                let data = chunk.data.as_mut().unwrap();
+                data.inner.choices[0].index = index;
+                if !(index == 1 && unknown_sibling) {
+                    data.llm_metrics = Some(LLMMetricAnnotation {
+                        choice_index: Some(index),
+                        decode_worker_id: Some(20 + u64::from(index)),
+                        decode_worker_type: Some("decode".into()),
+                        ..Default::default()
+                    });
+                }
+                chunk
+            };
+            // Native JSON bypasses model markers even inside strings. Deferred
+            // workers use the reasoning parser and emit an ordinary JSON answer.
+            let answers = immediate.map(|immediate| {
+                if immediate {
+                    r#"{"answer":"hello </think>"}"#
+                } else {
+                    r#"{"answer":"hello"}"#
+                }
+            });
+            let mut input = vec![chunk(0, "", false), chunk(1, "", false)];
+            for index in [1, 0] {
+                input.push(chunk(
+                    index,
+                    if immediate[index as usize] {
+                        answers[index as usize]
+                    } else {
+                        r#"{"plan":"check"}"#
+                    },
+                    false,
+                ));
+            }
+            for index in [0, 1] {
+                if !immediate[index as usize] {
+                    input.push(chunk(
+                        index,
+                        &format!("</think>{}", answers[index as usize]),
+                        false,
+                    ));
+                }
+                input.push(chunk(index, "", true));
+            }
+            let output: Vec<_> = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    stream::iter(input),
+                    &request,
+                    true.into(),
+                    GuidedToolConstraint::None,
+                    ToolProcessingRoute::Unified("glm47"),
+                    ResponseGrammarContext {
+                        require_reasoning: true,
+                        tracker: Some(tracker),
+                    },
+                )
+                .unwrap()
+                .collect()
+                .await;
+            for index in [0, 1] {
+                let selected: Vec<_> = output
+                    .iter()
+                    .filter(|response| {
+                        response.data.as_ref().is_some_and(|data| {
+                            data.inner
+                                .choices
+                                .iter()
+                                .any(|choice| choice.index == index)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                let (content, reasoning) = gpt_oss_stream_text(&selected);
+                assert_eq!(
+                    content, answers[index as usize],
+                    "choice {index}, parent immediate {parent_immediate}, unknown sibling {unknown_sibling}"
+                );
+                assert_eq!(
+                    reasoning,
+                    if immediate[index as usize] {
+                        ""
+                    } else {
+                        r#"{"plan":"check"}"#
+                    }
+                );
+                assert_eq!(
+                    selected
+                        .iter()
+                        .flat_map(|response| response.data.as_ref().unwrap().inner.choices.iter())
+                        .filter(|choice| choice.finish_reason == Some(FinishReason::Stop))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn glm_parallel_stream_preserves_error_after_choice_zero_finishes() {
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        preprocessor.runtime_config = glm_json_timing_config(Some(serde_json::json!(true)), None);
+        preprocessor.tool_call_parser = Some("glm47".into());
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model", "messages": [{"role": "user", "content": "return JSON"}],
+            "stream": true, "n": 2, "response_format": {"type": "json_object"}
+        }))
+        .unwrap();
+        let mut sibling = glm_json_chunk("unfinished reasoning", false);
+        sibling.data.as_mut().unwrap().inner.choices[0].index = 1;
+        let output: Vec<_> = preprocessor
+            .postprocessor_parsing_stream_with_constraint(
+                stream::iter(vec![
+                    glm_json_chunk("</think>{}", true),
+                    sibling,
+                    Annotated::from_error("sibling worker failed"),
+                    glm_json_chunk("must not escape", false),
+                ]),
+                &request,
+                true.into(),
+                GuidedToolConstraint::None,
+                ToolProcessingRoute::Unified("glm47"),
+                ResponseGrammarContext {
+                    require_reasoning: true,
+                    tracker: None,
+                },
+            )
+            .unwrap()
+            .collect()
+            .await;
+        assert!(output.last().unwrap().is_error());
+        assert_eq!(
+            output.iter().filter(|response| response.is_error()).count(),
+            1
+        );
+        let terminals: Vec<_> = output
+            .iter()
+            .filter_map(|response| response.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .filter_map(|choice| choice.finish_reason.map(|_| choice.index))
+            .collect();
+        assert_eq!(terminals, vec![0]);
+        let data_chunks = &output[..output.len() - 1];
+        assert!(
+            !gpt_oss_stream_text(data_chunks)
+                .0
+                .contains("must not escape")
+        );
     }
 
     /// Workers sharing a model identity can advertise opposite grammar timing;

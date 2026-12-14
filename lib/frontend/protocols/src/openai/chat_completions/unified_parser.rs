@@ -4643,6 +4643,36 @@ pub fn apply_stream_with_policy<S>(
 where
     S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
 {
+    apply_stream_with_policy_and_choice_passthrough(
+        stream_in,
+        tool_definitions,
+        guided_tool_constraint,
+        prefill,
+        family,
+        guided_streaming,
+        policy,
+        |_, _| false,
+    )
+}
+
+/// Allow a caller with a worker-specific native grammar contract to bypass
+/// parsing for individual choices. The caller must keep a choice's decision
+/// stable once semantic output starts; leading metadata can pass through first.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_stream_with_policy_and_choice_passthrough<S, F>(
+    stream_in: S,
+    tool_definitions: Option<Vec<ToolDefinition>>,
+    guided_tool_constraint: GuidedToolConstraint,
+    prefill: impl Into<StreamPrefill>,
+    family: &'static str,
+    guided_streaming: bool,
+    policy: UnifiedRequestPolicy,
+    passthrough: F,
+) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send
+where
+    S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+    F: FnMut(&NvCreateChatCompletionStreamResponse, &ChatChoiceStream) -> bool + Send,
+{
     apply_stream_with_policy_and_kimi_native_tool_call_streaming(
         stream_in,
         tool_definitions,
@@ -4651,6 +4681,7 @@ where
         family,
         guided_streaming,
         (policy, None),
+        passthrough,
     )
 }
 
@@ -4678,10 +4709,12 @@ where
             UnifiedRequestPolicy::default(),
             Some(kimi_native_tool_call_streaming),
         ),
+        |_, _| false,
     )
 }
 
-fn apply_stream_with_policy_and_kimi_native_tool_call_streaming<S>(
+#[allow(clippy::too_many_arguments)]
+fn apply_stream_with_policy_and_kimi_native_tool_call_streaming<S, F>(
     stream_in: S,
     tool_definitions: Option<Vec<ToolDefinition>>,
     guided_tool_constraint: GuidedToolConstraint,
@@ -4689,9 +4722,11 @@ fn apply_stream_with_policy_and_kimi_native_tool_call_streaming<S>(
     family: &'static str,
     guided_streaming: bool,
     (policy, kimi_native_tool_call_streaming): (UnifiedRequestPolicy, Option<bool>),
+    mut passthrough: F,
 ) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send
 where
     S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+    F: FnMut(&NvCreateChatCompletionStreamResponse, &ChatChoiceStream) -> bool + Send,
 {
     let StreamPrefill {
         starting_state: prefill,
@@ -4742,6 +4777,15 @@ where
                 yield response;
                 continue;
             };
+
+            // Routed chunks normally contain one choice. Native-grammar output
+            // can keep the zero-copy pass-through path without parser bookkeeping.
+            if !chat.inner.choices.is_empty()
+                && chat.inner.choices.iter().all(|choice| passthrough(chat, choice))
+            {
+                yield response;
+                continue;
+            }
 
             {
                 let mut next = Annotated::from_data(chat.clone());
@@ -4806,6 +4850,12 @@ where
             let mut deferred_qwen_responses = Vec::new();
             let mut qwen_source_metadata_deferred = false;
             for mut original in originals {
+                if passthrough(chat, &original) {
+                    // A native grammar owns this choice from token zero. Do not
+                    // reinterpret literal model markers in its JSON strings.
+                    emitted.push(original);
+                    continue;
+                }
                 if already_parsed(&original) {
                     if let Some(prefix) = undecided_guided_prefix.remove(&original.index)
                         && let Some(choice) = resolve_guided_prefix(original.index, prefix, policy, prefill) { emitted.push(choice); }

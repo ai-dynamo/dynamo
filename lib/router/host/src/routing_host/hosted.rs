@@ -212,6 +212,15 @@ impl RoutingHost {
         );
         let tracker = request.tracker.clone();
         let request_context = request.context().clone();
+        let mut parallel_sampling_error = None;
+        let prepare = |request: &mut PreprocessedRequest, target: AffinityTarget| {
+            parallel_sampling_error = self.prepare_parallel_sampling_dispatch(
+                request,
+                target.worker_id,
+                request_context.as_ref(),
+            )?;
+            prepare(request, target)
+        };
         self.request_metrics
             .input_sequence_tokens
             .with_label_values(&[request.phase().as_str(), &request.model])
@@ -374,6 +383,15 @@ impl RoutingHost {
             &response_stream.context(),
         )
         .await?;
+        if let Some(error) = parallel_sampling_error {
+            return Err(Self::drain_parallel_sampling_cleanup(
+                response_stream,
+                error,
+                &budget,
+                guard,
+            )
+            .await);
+        }
         Ok((metadata, into_monitored_response(response_stream, guard)))
     }
 }

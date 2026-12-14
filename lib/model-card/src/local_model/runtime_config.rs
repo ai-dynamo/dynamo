@@ -125,6 +125,10 @@ pub const ENV_TOKENIZER_FALLBACK: &str = "DYN_TOKENIZER_FALLBACK";
 /// surfaces without implementing vLLM's Generate contract.
 pub const VLLM_INFERENCE_V1_GENERATE_CAPABILITY: &str = "vllm_inference_v1_generate";
 
+/// The worker validates the original parallel-sampling count carried by router
+/// fanout children. Absence preserves native worker sampling for older peers.
+pub const VLLM_PARALLEL_SAMPLING_CAPABILITY: &str = "vllm_parallel_sampling_v1";
+
 /// The worker loads `/inference/v1/generate` `content_parts` sent as
 /// `multi_modal_data`. Older workers drop that input and answer without the
 /// media, so absence means unsupported.

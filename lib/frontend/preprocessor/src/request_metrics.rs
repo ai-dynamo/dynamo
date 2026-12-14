@@ -20,6 +20,23 @@ pub(crate) fn from_context<T: Data>(context: &Context<T>) -> Option<Arc<RequestM
     context.get_optional(REQUEST_METRICS_KEY).ok().flatten()
 }
 
+const CHOICE_OFFSET_KEY: &str = "frontend.completion_choice_offset";
+
+/// Give each prompt in a completions batch a distinct metrics choice namespace.
+pub fn attach_choice_offset<T: Data>(offset: u32, context: &mut Context<T>) {
+    if offset != 0 {
+        context.insert(CHOICE_OFFSET_KEY, offset);
+    }
+}
+
+pub(crate) fn choice_offset<T: Data>(context: &Context<T>) -> u32 {
+    context
+        .get_optional::<u32>(CHOICE_OFFSET_KEY)
+        .ok()
+        .flatten()
+        .map_or(0, |offset| *offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

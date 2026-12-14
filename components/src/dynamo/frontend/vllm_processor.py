@@ -1586,6 +1586,13 @@ class VllmProcessor:
                     ):
                         # vLLM removed this choice's state at the local stop.
                         # Keep its last step until the worker's metadata arrives.
+                        # A sibling can release it: retain only this choice's
+                        # identity here; tokens, timing and usage count below.
+                        routing_choice = (engine_report.get("routing_data") or {}).get(
+                            "choice"
+                        )
+                        if step_idx == output_idx and routing_choice is not None:
+                            step["routing_data"] = {"choice": routing_choice}
                         pending_terminals[step_idx] = step
                         continue
                     if step_idx == output_idx and accounting is not None:

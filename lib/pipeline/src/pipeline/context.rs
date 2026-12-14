@@ -410,12 +410,10 @@ impl Controller {
         &self.id
     }
 
-    /// Moves the state forward to `to` and wakes the waiters. Never moves it back, so a stop
-    /// leaves a kill in place.
-    fn advance_to(&self, to: u8) {
-        if self.state.fetch_max(to, Ordering::SeqCst) < to {
-            self.state_changed.notify_waiters();
-        }
+    /// Publish the new state before propagating it to children, so a child linked
+    /// during propagation can observe and replay the signal. Never downgrade kill.
+    fn advance_to(&self, to: u8) -> bool {
+        self.state.fetch_max(to, Ordering::SeqCst) < to
     }
 
     /// Waits until the state is `target` or later.
@@ -468,6 +466,7 @@ impl AsyncEngineContext for Controller {
     }
 
     fn mark_client_disconnected(&self) {
+        self.client_disconnected.store(true, Ordering::Release);
         // Clone child Arcs to avoid deadlock if parent is accidentally linked under child
         let children = self
             .child_context
@@ -479,8 +478,6 @@ impl AsyncEngineContext for Controller {
         for child in children {
             child.mark_client_disconnected();
         }
-
-        self.client_disconnected.store(true, Ordering::Release);
     }
 
     fn is_client_disconnected(&self) -> bool {
@@ -504,6 +501,7 @@ impl AsyncEngineContext for Controller {
     }
 
     fn stop_generating(&self) {
+        let changed = self.advance_to(STOPPED);
         // Clone child Arcs to avoid deadlock if parent is accidentally linked under child
         let children = self
             .child_context
@@ -516,10 +514,13 @@ impl AsyncEngineContext for Controller {
             child.stop_generating();
         }
 
-        self.advance_to(STOPPED);
+        if changed {
+            self.state_changed.notify_waiters();
+        }
     }
 
     fn stop(&self) {
+        let changed = self.advance_to(STOPPED);
         // Clone child Arcs to avoid deadlock if parent is accidentally linked under child
         let children = self
             .child_context
@@ -532,10 +533,13 @@ impl AsyncEngineContext for Controller {
             child.stop();
         }
 
-        self.advance_to(STOPPED);
+        if changed {
+            self.state_changed.notify_waiters();
+        }
     }
 
     fn kill(&self) {
+        let changed = self.advance_to(KILLED);
         // Clone child Arcs to avoid deadlock if parent is accidentally linked under child
         let children = self
             .child_context
@@ -548,7 +552,9 @@ impl AsyncEngineContext for Controller {
             child.kill();
         }
 
-        self.advance_to(KILLED);
+        if changed {
+            self.state_changed.notify_waiters();
+        }
     }
 
     fn link_child(&self, child: Arc<dyn AsyncEngineContext>) {
@@ -630,6 +636,99 @@ mod tests {
 
         child.stop_generating();
         assert!(child.is_killed());
+    }
+
+    #[derive(Debug)]
+    struct BlockingChild {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl BlockingChild {
+        fn block(&self) {
+            self.entered.send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+        }
+    }
+
+    #[async_trait]
+    impl AsyncEngineContext for BlockingChild {
+        fn id(&self) -> &str {
+            "blocking-child"
+        }
+        fn is_stopped(&self) -> bool {
+            false
+        }
+        fn is_killed(&self) -> bool {
+            false
+        }
+        async fn stopped(&self) {
+            unreachable!("this test observes the late child's state")
+        }
+        async fn killed(&self) {
+            unreachable!("this test observes the late child's state")
+        }
+        fn stop_generating(&self) {
+            self.block();
+        }
+        fn stop(&self) {
+            self.block();
+        }
+        fn kill(&self) {
+            self.block();
+        }
+        fn mark_client_disconnected(&self) {
+            self.block();
+        }
+        fn link_child(&self, _: Arc<dyn AsyncEngineContext>) {
+            unreachable!("only the parent links children")
+        }
+    }
+
+    #[test]
+    fn registration_during_parent_propagation_can_replay_the_published_signal() {
+        let signals: [fn(&Controller); 4] = [
+            Controller::stop_generating,
+            Controller::stop,
+            Controller::kill,
+            Controller::mark_client_disconnected,
+        ];
+        for (index, signal) in signals.into_iter().enumerate() {
+            let parent = Arc::new(Controller::default());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            parent.link_child(Arc::new(BlockingChild {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            }));
+            let sending_parent = parent.clone();
+            let sender = std::thread::spawn(move || signal(&sending_parent));
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+
+            // The propagation snapshot predates this child; replay must work
+            // before the earlier child's callback returns.
+            let late = Arc::new(Controller::default());
+            parent.link_child(late.clone());
+            if parent.is_client_disconnected() {
+                late.mark_client_disconnected();
+            }
+            if parent.is_killed() {
+                late.kill();
+            } else if parent.is_stopped() {
+                late.stop_generating();
+            }
+            release_tx.send(()).unwrap();
+            sender.join().unwrap();
+            assert_eq!(late.is_stopped(), index != 3);
+            assert_eq!(late.is_killed(), index == 2);
+            assert_eq!(late.is_client_disconnected(), index == 3);
+        }
     }
 
     /// A waker that records whether it was woken.
