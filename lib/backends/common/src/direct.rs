@@ -39,7 +39,7 @@ use dynamo_model_card::model_type::{ModelInput, ModelType};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::{Instance, TransportType};
-use dynamo_runtime::discovery::DiscoveryInstance;
+use dynamo_runtime::discovery::{DiscoveryInstance, PodChanges};
 use dynamo_runtime::pipeline::network::StreamPrologueError;
 use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 use dynamo_runtime::pipeline::{
@@ -48,7 +48,7 @@ use dynamo_runtime::pipeline::{
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::future::BoxFuture;
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
@@ -389,7 +389,7 @@ fn register_dispatch(drt: &DistributedRuntime) -> Result<Arc<DirectDispatch>, Dy
 /// replacements even when Kubernetes reuses the same address.
 pub fn serve_engine_pods(
     drt: &DistributedRuntime,
-    pods: impl Stream<Item = Vec<(String, std::net::IpAddr)>> + Send + 'static,
+    pods: impl Stream<Item = PodChanges> + Send + 'static,
     port: u16,
     factory: DirectEngineFactory,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
@@ -401,26 +401,31 @@ pub fn serve_engine_pods(
         let shutdown_drain = dynamo_runtime::config::http_graceful_shutdown_timeout();
         let mut running: HashMap<_, (CancellationToken, tokio::task::JoinHandle<()>)> =
             HashMap::new();
+        let mut draining: HashMap<_, futures::future::Shared<BoxFuture<'static, ()>>> =
+            HashMap::new();
+        let mut finished = FuturesUnordered::new();
         tokio::pin!(pods);
         loop {
-            let snapshot = tokio::select! {
+            let changes = tokio::select! {
                 _ = shutdown.cancelled() => return,
-                Some(snapshot) = pods.next() => snapshot,
-            };
-            let desired: HashSet<_> = snapshot.into_iter().collect();
-            running.retain(|key, (cancel, task)| {
-                if !desired.contains(key) {
-                    cancel.cancel();
-                }
-                !cancel.is_cancelled() || !task.is_finished()
-            });
-            for key in desired {
-                if running
-                    .get(&key)
-                    .is_some_and(|(cancel, _)| !cancel.is_cancelled())
-                {
+                Some(key) = finished.next(), if !finished.is_empty() => {
+                    // A rapid second withdrawal can already be draining.
+                    if draining.get(&key).is_some_and(|task| task.peek().is_some()) {
+                        draining.remove(&key);
+                    }
                     continue;
+                },
+                Some(changes) = pods.next() => changes,
+            };
+            for key in changes.removed {
+                if let Some((cancel, task)) = running.remove(&key) {
+                    cancel.cancel();
+                    let done = task.map(drop).boxed().shared();
+                    draining.insert(key.clone(), done.clone());
+                    finished.push(done.map(move |_| key));
                 }
+            }
+            for key in changes.added {
                 let address = std::net::SocketAddr::new(key.1, port);
                 let host = DirectEngineHost {
                     drt: drt.clone(),
@@ -437,13 +442,13 @@ pub fn serve_engine_pods(
                 };
                 // Serialize a readiness flap with this Pod's cleanup only.
                 // A slow probe must not block changes to the rest of the pool.
-                let previous = running.remove(&key);
+                let previous = draining.remove(&key);
                 let cancel = shutdown.child_token();
                 let stop = cancel.clone();
                 let task = active.supervisors.spawn(
                     async move {
-                        if let Some((_, task)) = previous {
-                            let _ = task.await;
+                        if let Some(task) = previous {
+                            task.await;
                         }
                         if !stop.is_cancelled() {
                             host.supervise(stop).await;
@@ -1211,7 +1216,7 @@ mod tests {
             build(spec)
         });
         let dispatch = serve_engine_pods(&drt, rx, 30001, factory).unwrap();
-        let snapshot = |uid: &str| vec![(uid.to_string(), "10.0.0.1".parse().unwrap())];
+        let pod = |uid: &str| (uid.to_string(), "10.0.0.1".parse().unwrap());
         let wait_for = |uid: Option<&str>| {
             let expected = uid.map(|id| {
                 dynamo_runtime::discovery::hash_pod_name(&format!("{id}:10.0.0.1:30001"))
@@ -1227,21 +1232,21 @@ mod tests {
                 .unwrap();
             }
         };
-        tx.unbounded_send(vec![]).unwrap();
+        let send = |removed, added| tx.unbounded_send(PodChanges { removed, added }).unwrap();
+        send(vec![], vec![]);
         // A withdrawn Pod still probing must not delay the next Pod.
-        tx.unbounded_send(vec![("slow".into(), "10.0.0.2".parse().unwrap())])
-            .unwrap();
+        let slow = ("slow".into(), "10.0.0.2".parse().unwrap());
+        send(vec![], vec![slow.clone()]);
         tokio::time::timeout(Duration::from_secs(1), probing.notified())
             .await
             .unwrap();
-        tx.unbounded_send(snapshot("a")).unwrap();
+        send(vec![slow], vec![pod("a")]);
         wait_for(Some("a")).await;
-        tx.unbounded_send(snapshot("a")).unwrap();
-        tx.unbounded_send(snapshot("b")).unwrap();
+        send(vec![pod("a")], vec![pod("b")]);
         wait_for(Some("b")).await;
-        tx.unbounded_send(vec![]).unwrap();
+        send(vec![pod("b")], vec![]);
         wait_for(None).await;
-        tx.unbounded_send(snapshot("b")).unwrap();
+        send(vec![], vec![pod("b")]);
         wait_for(Some("b")).await;
         assert_eq!(state.starts.load(Ordering::SeqCst), 3);
         assert_eq!(state.cleanups.load(Ordering::SeqCst), 2);
