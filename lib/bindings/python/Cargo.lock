@@ -2290,6 +2290,7 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
+ "dynamo-openai",
  "dynamo-robot-policy",
  "dynamo-sglang",
 ]
@@ -2859,6 +2860,24 @@ dependencies = [
  "serde_json",
  "turbojpeg",
  "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-openai"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "dynamo-backend-common",
+ "dynamo-frontend-protocols",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
