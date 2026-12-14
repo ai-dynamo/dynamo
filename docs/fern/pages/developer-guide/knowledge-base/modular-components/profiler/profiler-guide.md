@@ -741,9 +741,10 @@ The profiler generates plots to visualize performance data:
 ## Runtime Profiling
 
 SGLang and vLLM workers expose profiling endpoints for runtime performance
-analysis. SGLang accepts `output_dir`, `start_step`, and `num_steps`; vLLM
-accepts the optional fields of `vllm serve`'s `/start_profile` instead:
-`profile_prefix`, `delay_iterations`, `max_iterations`, and `profiler_kwargs`:
+analysis. SGLang accepts `output_dir`, `start_step`, and `num_steps`. vLLM
+accepts the optional fields of `vllm serve`'s `/start_profile`:
+`profile_prefix`, `delay_iterations`, `max_iterations`, and `profiler_kwargs`.
+For SGLang:
 
 ```bash
 # Start profiling
