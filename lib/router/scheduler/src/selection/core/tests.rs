@@ -48,71 +48,104 @@ fn local_core_with(
         config,
         indexer_threads,
         cancel_token,
-        default_hints(),
+        SelectionHost::default(),
         None,
         WorkerType::Aggregated,
         None,
     )
 }
 
-/// Stands in for the builtin `kv_fetch` hint policy, which hosts install as the default hint
-/// policy: it sends committed copies and best-effort fetches as `kv.fetch@1.0`.
+/// Stands in for the `kv.fetch` hint the builtin `kvcr` policy attaches: it sends the booked
+/// worker's copy as `kv.fetch@1.0`.
 struct TestFetch;
 
-impl crate::hint_policy::HintPolicy for TestFetch {
-    fn required_worker_inputs(&self) -> dynamo_worker_selection::WorkerInputs {
-        dynamo_worker_selection::WorkerInputs::KV_COPY
-    }
+impl dynamo_worker_selection::experimental::hint::SelectionHint for TestFetch {
+    const TYPE: &'static str = "kv.fetch";
+    const VERSION: &'static str = "1.0";
+    type Payload = KvSourceLocationsPayload;
 
-    fn commitments(&self) -> crate::hint_policy::Commitments {
-        crate::hint_policy::Commitments::KV_COPY
-    }
-
-    fn build_hints(
+    fn payload(
         &self,
-        context: &crate::hint_policy::HintContext<'_>,
-    ) -> Result<Vec<dynamo_kv_hints::KvHintAction>, crate::hint_policy::HintPolicyError> {
-        let committed = context.committed_kv_copy();
-        let Some(copy) = committed.or(context.kv_copy_source()) else {
-            return Ok(Vec::new());
-        };
-        let Some(locations) = context.kv_copy_locations(copy) else {
-            return match committed {
-                Some(_) => Err(crate::hint_policy::HintPolicyError::new(
-                    "the copy source is no longer reachable",
-                )),
-                None => Ok(Vec::new()),
-            };
-        };
-        let payload = KvSourceLocationsPayload {
-            source_control_endpoint: locations.source_address().to_string(),
-            block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
-        };
-        Ok(vec![dynamo_kv_hints::KvHintAction::unnumbered(
-            "kv.fetch",
-            "1.0",
-            serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap(),
-        )])
+        context: &dynamo_worker_selection::experimental::hint::BookedWorkerHintContext<'_>,
+    ) -> Option<Self::Payload> {
+        let copy = context.kv_copy_locations()?;
+        Some(KvSourceLocationsPayload {
+            source_control_endpoint: copy.source_address().to_string(),
+            block_hashes: copy.chain()[..copy.source_prefix_blocks()].to_vec(),
+        })
     }
 }
 
-/// [`TestFetch`] as every role's default hint policy, as hosts register `kv_fetch`.
-fn default_hints() -> SelectionHost {
-    use crate::hint_policy::{HintPolicyConstructor, HintPolicyFactory};
+/// Scores each worker by its negated device overlap, so cache reuse wins.
+struct DeviceOverlapScorer;
 
-    let fetch = || {
-        vec![(
-            Arc::from("kv_fetch"),
-            HintPolicyConstructor::shared(TestFetch),
-        )]
-    };
-    host_with_hints(HintPolicyFactory::from_roles([
-        (WorkerType::Aggregated, fetch(), true),
-        (WorkerType::Prefill, fetch(), true),
-        (WorkerType::Decode, fetch(), true),
-        (WorkerType::Encode, fetch(), true),
-    ]))
+impl dynamo_worker_selection::WorkerScorer for DeviceOverlapScorer {
+    fn required_worker_inputs(&self) -> WorkerInputs {
+        WorkerInputs::CACHE
+    }
+
+    fn score(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        candidates: dynamo_worker_selection::WorkerCandidates<'_>,
+        costs: &mut [f64],
+    ) -> Result<(), WorkerSelectionPolicyError> {
+        for (candidate, cost) in candidates.iter().zip(costs) {
+            *cost = -candidate
+                .cache()
+                .map_or(0.0, |cache| cache.device_overlap_blocks());
+        }
+        Ok(())
+    }
 }
+
+/// The lowest cost wins; ties go to the lowest worker ID.
+struct LowestCostPicker;
+
+impl WorkerPicker for LowestCostPicker {
+    fn pick(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        Ok(input
+            .candidates()
+            .iter()
+            .enumerate()
+            .min_by(|(_, left), (_, right)| {
+                left.cost()
+                    .total_cmp(&right.cost())
+                    .then_with(|| left.worker().cmp(&right.worker()))
+            })
+            .map(|(row, _)| row)
+            .unwrap_or(0))
+    }
+}
+
+/// [`DeviceOverlapScorer`] and [`LowestCostPicker`] with [`TestFetch`] attached, as `kvcr`
+/// attaches `kv.fetch`.
+fn fetch_policy() -> WorkerSelectionPolicyFactory {
+    use dynamo_worker_selection::experimental::hint::AttachHint;
+    Arc::new(|context| {
+        WorkerSelectionPolicy::new(
+            context.worker_type().as_str(),
+            vec![Box::new(DeviceOverlapScorer)],
+            Box::new(LowestCostPicker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(TestFetch))),
+        )
+    })
+}
+
+/// A core whose policy is [`fetch_policy`].
+fn fetch_core(config: RouterConfig) -> SelectionCore {
+    core_with(
+        config,
+        SelectionHost::default(),
+        Some(fetch_policy()),
+        WorkerType::Aggregated,
+        None,
+    )
+}
+
 fn core_with(
     config: RouterConfig,
     host: SelectionHost,
@@ -513,15 +546,6 @@ async fn unreachable_remote_indexer_is_reported_not_ready() {
     assert_eq!(error.status_code(), 503);
 }
 
-fn host_with_hints(policies: crate::hint_policy::HintPolicyFactory) -> SelectionHost {
-    SelectionHost {
-        hints: HostHints {
-            policies: Some(policies),
-        },
-        ..SelectionHost::default()
-    }
-}
-
 /// Two event-driven workers; worker 1 holds every block of an 8-token
 /// prompt. `configure` adjusts each registration before upsert.
 async fn hint_fixture(
@@ -536,19 +560,18 @@ async fn hint_fixture_with(
     prompt_tokens: u32,
     configure: impl Fn(&mut WorkerRequest),
 ) -> (SelectionCore, Arc<SelectionEntry>, Vec<u32>) {
-    hint_fixture_on(local_core(config), prompt_tokens, configure).await
+    hint_fixture_on(fetch_core(config), prompt_tokens, configure).await
 }
 
-/// Like [`hint_fixture`], with `host`'s hint policies and an optional worker-selection policy.
+/// Like [`hint_fixture`], with the worker-selection policy `policy_factory`.
 async fn hint_policy_fixture(
-    host: SelectionHost,
-    policy_factory: Option<WorkerSelectionPolicyFactory>,
+    policy_factory: WorkerSelectionPolicyFactory,
     configure: impl Fn(&mut WorkerRequest),
 ) -> (SelectionCore, Arc<SelectionEntry>, Vec<u32>) {
     let core = core_with(
         test_config(true),
-        host,
-        policy_factory,
+        SelectionHost::default(),
+        Some(policy_factory),
         WorkerType::Aggregated,
         None,
     );
@@ -648,7 +671,7 @@ async fn the_default_policy_gives_copies_no_credit() {
             .selection
             .with_shared_cache_multiplier(Some(multiplier))
             .with_overlap_score_credit_decay(0.0);
-        let (core, _entry, tokens) = hint_fixture_with(config, 32, hint_capable).await;
+        let (core, _entry, tokens) = hint_fixture_on(local_core(config), 32, hint_capable).await;
         // Busy worker 1 (12 prefill tokens, 3 decode blocks) costs 3 + 11 = 14.
         // Worker 2 costs 8 + 8 = 16; copy credit would have lowered it to 12.
         reserve_pinned(&core, "load", &(100..112).collect::<Vec<_>>(), 1).await;
@@ -718,7 +741,7 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
         .into_iter()
         .map(ExternalSequenceBlockHash)
         .collect();
-    let core = local_core(test_config(true));
+    let core = fetch_core(test_config(true));
     for id in [1, 2, 3, 4, 5, 7] {
         let mut worker = worker_with_kv_events(id);
         worker.router_hint_worker_type = Some("decode".to_string());
@@ -4743,139 +4766,58 @@ async fn peer_bindings_converge_by_version() {
     assert_eq!(bound_worker(&peer, "s"), Some(3));
 }
 
-mod hint_policies {
+mod attached_hints {
     use super::*;
-    use crate::hint_policy::{
-        Commitments, HintContext, HintPolicy, HintPolicyConstructor, HintPolicyError,
-        HintPolicyFactory, KvHintAction,
+    use dynamo_worker_selection::experimental::hint::{
+        AttachHint, BookedWorkerHintContext, SelectionHint,
     };
-    use dynamo_worker_selection::{
-        WorkerCandidates, WorkerInputView, WorkerInputs, WorkerPicker, WorkerScorer,
-        WorkerSelectionPolicyError, WorkerSelectionRequest,
-    };
+    use dynamo_worker_selection::{WorkerCandidates, WorkerScorer};
 
-    /// Scores each worker by its negated device overlap, so cache reuse wins.
-    struct DeviceOverlapScorer;
-
-    impl WorkerScorer for DeviceOverlapScorer {
-        fn required_worker_inputs(&self) -> WorkerInputs {
-            WorkerInputs::CACHE
-        }
-
-        fn score(
-            &self,
-            _request: &WorkerSelectionRequest<'_>,
-            candidates: WorkerCandidates<'_>,
-            costs: &mut [f64],
-        ) -> Result<(), WorkerSelectionPolicyError> {
-            for (candidate, cost) in candidates.iter().zip(costs) {
-                *cost = -candidate
-                    .cache()
-                    .map_or(0.0, |cache| cache.device_overlap_blocks());
-            }
-            Ok(())
-        }
-    }
-
-    /// The lowest cost wins; ties go to the lowest worker ID.
-    struct LowestCostPicker;
-
-    impl WorkerPicker for LowestCostPicker {
-        fn pick(
-            &self,
-            _request: &WorkerSelectionRequest<'_>,
-            input: WorkerInputView<'_>,
-        ) -> Result<usize, WorkerSelectionPolicyError> {
-            Ok(input
-                .candidates()
-                .iter()
-                .enumerate()
-                .min_by(|(_, left), (_, right)| {
-                    left.cost()
-                        .total_cmp(&right.cost())
-                        .then_with(|| left.worker().cmp(&right.worker()))
-                })
-                .map(|(row, _)| row)
-                .unwrap_or(0))
-        }
-    }
-
-    fn overlap_policy() -> Option<WorkerSelectionPolicyFactory> {
-        Some(Arc::new(|context| {
+    /// A policy of `scorer` and [`LowestCostPicker`] with `attach` applied to the picker.
+    fn policy<P: WorkerPicker + 'static>(
+        scorer: fn() -> Box<dyn WorkerScorer>,
+        attach: fn(LowestCostPicker) -> P,
+    ) -> WorkerSelectionPolicyFactory {
+        Arc::new(move |context| {
             WorkerSelectionPolicy::new(
                 context.worker_type().as_str(),
-                vec![Box::new(DeviceOverlapScorer)],
-                Box::new(LowestCostPicker),
+                vec![scorer()],
+                Box::new(attach(LowestCostPicker)),
             )
-        }))
+        })
     }
 
-    fn hints_with(policies: Vec<(&str, HintPolicyConstructor)>) -> SelectionHost {
-        host_with_hints(
-            HintPolicyFactory::for_all_roles(
-                policies
-                    .into_iter()
-                    .map(|(name, constructor)| (name.to_string(), constructor)),
-            )
-            .unwrap(),
-        )
+    fn overlap() -> Box<dyn WorkerScorer> {
+        Box::new(DeviceOverlapScorer)
     }
 
-    fn hints(policies: Vec<(&str, Recorder)>) -> SelectionHost {
-        host_with_hints(
-            HintPolicyFactory::for_all_roles(
-                policies.into_iter().map(|(name, policy)| {
-                    (name.to_string(), HintPolicyConstructor::shared(policy))
-                }),
-            )
-            .unwrap(),
-        )
+    static RECORDED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts how often a payload is built, and names the booked worker and prompt length.
+    struct Recorder;
+
+    #[derive(serde::Serialize)]
+    struct Recorded {
+        worker_id: WorkerId,
+        isl_tokens: usize,
     }
 
-    /// Records how often it runs, and emits one action naming the booked worker and prompt length.
-    #[derive(Clone)]
-    struct Recorder {
-        calls: Arc<AtomicUsize>,
-    }
+    impl SelectionHint for Recorder {
+        const TYPE: &'static str = "test.record";
+        const VERSION: &'static str = "1";
+        type Payload = Recorded;
 
-    impl Recorder {
-        fn new() -> Self {
-            Self {
-                calls: Arc::default(),
-            }
+        fn payload(&self, context: &BookedWorkerHintContext<'_>) -> Option<Recorded> {
+            RECORDED.fetch_add(1, Ordering::SeqCst);
+            Some(Recorded {
+                worker_id: context.worker().worker_id,
+                isl_tokens: context.isl_tokens(),
+            })
         }
     }
 
-    impl HintPolicy for Recorder {
-        fn build_hints(
-            &self,
-            context: &HintContext<'_>,
-        ) -> Result<Vec<KvHintAction>, HintPolicyError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![KvHintAction::unnumbered(
-                "test.record",
-                "1",
-                [
-                    (
-                        "worker_id".to_string(),
-                        serde_json::json!(context.worker().worker_id),
-                    ),
-                    (
-                        "isl_tokens".to_string(),
-                        serde_json::json!(context.isl_tokens()),
-                    ),
-                ]
-                .into(),
-            )])
-        }
-    }
-
-    /// The recorder's action in `hint`.
-    fn recorded(hint: &KvHint) -> &KvHintAction {
-        hint.actions
-            .iter()
-            .find(|action| action.action_type == "test.record")
-            .expect("the recorder's action")
+    fn record(picker: LowestCostPicker) -> impl WorkerPicker {
+        picker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(Recorder))
     }
 
     fn prompt_of(tokens: &[u32]) -> PromptRequest {
@@ -4891,74 +4833,70 @@ mod hint_policies {
         core.select_and_reserve(request).await.expect("reserve")
     }
 
+    fn actions(hint: &KvHint) -> Vec<String> {
+        hint.actions
+            .iter()
+            .map(|action| format!("{}:{}", action.action_id, action.action_type))
+            .collect()
+    }
+
+    // Every test that builds a `Recorder` payload changes `RECORDED`, so each runs under this lock.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
-    async fn a_booking_runs_its_hint_policy_once_and_a_preview_never_does() {
-        let recorder = Recorder::new();
-        let (core, _entry, tokens) = hint_policy_fixture(
-            hints(vec![("record", recorder.clone())]),
-            None,
-            hint_capable,
-        )
-        .await;
+    async fn a_booking_builds_its_hints_once_and_a_preview_never_does() {
+        let _serial = SERIAL.lock().await;
+        let (core, _entry, tokens) =
+            hint_policy_fixture(policy(overlap, record), hint_capable).await;
+        let before = RECORDED.load(Ordering::SeqCst);
         let mut preview = select_request();
         preview.prompt = prompt_of(&tokens);
         preview.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
         assert!(core.select(preview).await.unwrap().kv_hint.is_none());
-        assert_eq!(recorder.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(RECORDED.load(Ordering::SeqCst), before);
 
         let response = reserve_pinned(&core, "to-worker-2", &tokens, 2).await;
-        assert_eq!(recorder.calls.load(Ordering::SeqCst), 1);
-        let hint = response.kv_hint.expect("composed hint");
-        let actions: Vec<_> = hint
-            .actions
-            .iter()
-            .map(|action| format!("{}:{}", action.action_id, action.action_type))
-            .collect();
-        // Configured policies replace the default `kv_fetch`; the stage numbers their actions.
-        assert_eq!(actions, ["a1:test.record"]);
+        assert_eq!(RECORDED.load(Ordering::SeqCst), before + 1);
+        let hint = response.kv_hint.expect("the recorded hint");
+        assert_eq!(actions(&hint), ["a1:test.record"]);
         assert_eq!(hint.message_id, "to-worker-2");
         assert_eq!(hint.actions[0].payload["worker_id"], serde_json::json!(2));
     }
 
     #[tokio::test]
     async fn workers_without_router_hint_get_no_hint() {
-        let recorder = Recorder::new();
-        let (core, _entry, tokens) =
-            hint_policy_fixture(hints(vec![("record", recorder.clone())]), None, |_| {}).await;
+        let _serial = SERIAL.lock().await;
+        let (core, _entry, tokens) = hint_policy_fixture(policy(overlap, record), |_| {}).await;
+        let before = RECORDED.load(Ordering::SeqCst);
         let response = reserve_pinned(&core, "to-worker-2", &tokens, 2).await;
         assert!(response.kv_hint.is_none());
-        // The stage skips the policies of a worker that can't receive their hints.
-        assert_eq!(recorder.calls.load(Ordering::SeqCst), 0);
+        // A worker that can't receive hints gets none built.
+        assert_eq!(RECORDED.load(Ordering::SeqCst), before);
     }
 
     #[tokio::test]
-    async fn replayed_reservations_run_hint_policies_for_the_booked_worker() {
-        let recorder = Recorder::new();
-        let (core, _entry, tokens) = hint_policy_fixture(
-            hints(vec![("record", recorder.clone())]),
-            overlap_policy(),
-            hint_capable,
-        )
-        .await;
+    async fn replayed_reservations_build_hints_for_the_booked_worker() {
+        let _serial = SERIAL.lock().await;
+        let (core, _entry, tokens) =
+            hint_policy_fixture(policy(overlap, record), hint_capable).await;
+        let before = RECORDED.load(Ordering::SeqCst);
         let mut select = select_request();
         select.selection_id = Some("two-phase".to_string());
         select.prompt = prompt_of(&tokens);
         let selected = core.select(select).await.expect("select");
         assert_eq!(selected.worker_id, 1);
         assert!(selected.kv_hint.is_none());
-        assert_eq!(recorder.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(RECORDED.load(Ordering::SeqCst), before);
 
         let reserved = core
             .create_reservation(replay_reservation("two-phase"))
             .await
             .expect("reserve");
         assert_eq!(reserved.worker_id, 1);
-        assert_eq!(recorder.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(RECORDED.load(Ordering::SeqCst), before + 1);
         let hint = reserved.kv_hint.expect("the booked worker's actions");
         assert_eq!(hint.message_id, "two-phase");
-        // Only the configured policy runs.
-        assert_eq!(hint.actions.len(), 1);
-        assert_eq!(hint.actions[0].action_id, "a1");
+        assert_eq!(actions(&hint), ["a1:test.record"]);
         assert_eq!(hint.actions[0].payload["worker_id"], serde_json::json!(1));
         assert_eq!(
             hint.actions[0].payload["isl_tokens"],
@@ -4968,12 +4906,9 @@ mod hint_policies {
 
     #[tokio::test]
     async fn concurrent_bookings_get_their_own_context() {
-        let (core, _entry, _tokens) = hint_policy_fixture(
-            hints(vec![("record", Recorder::new())]),
-            overlap_policy(),
-            hint_capable,
-        )
-        .await;
+        let _serial = SERIAL.lock().await;
+        let (core, _entry, _tokens) =
+            hint_policy_fixture(policy(overlap, record), hint_capable).await;
         let core = Arc::new(core);
         let bookings = (1..=8usize).map(|blocks| {
             let core = Arc::clone(&core);
@@ -4986,21 +4921,69 @@ mod hint_policies {
         for booking in futures_util::future::join_all(bookings).await {
             let (isl_tokens, response) = booking.unwrap();
             let hint = response.kv_hint.expect("recorded action");
-            let recorded = recorded(&hint);
             // Each booking's actions carry its own prompt and its own booked worker.
             assert_eq!(
-                recorded.payload["isl_tokens"],
+                hint.actions[0].payload["isl_tokens"],
                 serde_json::json!(isl_tokens)
             );
             assert_eq!(
-                recorded.payload["worker_id"],
+                hint.actions[0].payload["worker_id"],
                 serde_json::json!(response.worker_id)
             );
         }
     }
 
-    /// Prefers the worker with the longest copy offer. Reading `KV_COPY` commits the selected
-    /// worker to its offer.
+    #[tokio::test]
+    async fn attached_hints_are_numbered_in_attach_order_and_none_is_skipped() {
+        let _serial = SERIAL.lock().await;
+        // The fetch rule attaches only to picks of worker 2; the recorder to every pick.
+        fn record_then_fetch(picker: LowestCostPicker) -> impl WorkerPicker {
+            picker
+                .attach_hint(WorkerInputs::NONE, |_, _, _| Some(Recorder))
+                .attach_hint(WorkerInputs::NONE, |_, rows, picked| {
+                    (rows.candidates()[picked].worker().worker_id == 2).then_some(TestFetch)
+                })
+        }
+        let (core, _entry, tokens) =
+            hint_policy_fixture(policy(overlap, record_then_fetch), hint_capable).await;
+        let to_2 = reserve_pinned(&core, "to-worker-2", &tokens, 2).await;
+        assert_eq!(
+            actions(&to_2.kv_hint.expect("both hints")),
+            ["a1:test.record", "a2:kv.fetch"]
+        );
+        let to_1 = reserve_pinned(&core, "to-worker-1", &tokens, 1).await;
+        assert_eq!(
+            actions(&to_1.kv_hint.expect("the recorder's hint")),
+            ["a1:test.record"]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_hints_of_one_type_fail_the_role() {
+        fn record_twice(picker: LowestCostPicker) -> impl WorkerPicker {
+            record(picker).attach_hint(WorkerInputs::NONE, |_, _, _| Some(Recorder))
+        }
+        let core = core_with(
+            test_config(true),
+            SelectionHost::default(),
+            Some(policy(overlap, record_twice)),
+            WorkerType::Aggregated,
+            None,
+        );
+        let record = core
+            .upsert_worker(worker_with_kv_events(1))
+            .await
+            .expect("upsert");
+        assert!(
+            record
+                .not_schedulable_reasons
+                .iter()
+                .any(|reason| reason.contains("more than one hint rule that sends \"test.record\"")),
+            "{record:?}"
+        );
+    }
+
+    /// Prefers the worker with the longest copy offer.
     struct CopyOfferScorer;
 
     impl WorkerScorer for CopyOfferScorer {
@@ -5024,129 +5007,39 @@ mod hint_policies {
         }
     }
 
-    fn copy_policy() -> Option<WorkerSelectionPolicyFactory> {
-        Some(Arc::new(|context| {
-            WorkerSelectionPolicy::new(
-                context.worker_type().as_str(),
-                vec![Box::new(CopyOfferScorer)],
-                Box::new(LowestCostPicker),
-            )
-        }))
+    fn copy_offers() -> Box<dyn WorkerScorer> {
+        Box::new(CopyOfferScorer)
     }
 
-    /// Sends the committed copy, or nothing when `silent`.
-    #[derive(Clone)]
-    struct CopySender {
-        silent: bool,
+    fn fetch(picker: LowestCostPicker) -> impl WorkerPicker {
+        picker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(TestFetch))
     }
 
-    impl HintPolicy for CopySender {
-        fn commitments(&self) -> Commitments {
-            Commitments::KV_COPY
-        }
-
-        fn build_hints(
-            &self,
-            context: &HintContext<'_>,
-        ) -> Result<Vec<KvHintAction>, HintPolicyError> {
-            let Some(copy) = context.committed_kv_copy() else {
-                return Ok(Vec::new());
-            };
-            if self.silent {
-                return Ok(Vec::new());
-            }
-            let locations = context
-                .kv_copy_locations(copy)
-                .ok_or_else(|| HintPolicyError::new("the source left"))?;
-            Ok(vec![KvHintAction::unnumbered(
-                "test.copy",
-                "1",
-                [
-                    (
-                        "source".to_string(),
-                        serde_json::json!(locations.source_address()),
-                    ),
-                    (
-                        "blocks".to_string(),
-                        serde_json::json!(locations.source_prefix_blocks()),
-                    ),
-                ]
-                .into(),
-            )])
-        }
+    fn fetched(hint: &KvHint) -> KvSourceLocationsPayload {
+        serde_json::from_value(serde_json::to_value(&hint.actions[0].payload).unwrap()).unwrap()
     }
 
     #[tokio::test]
-    async fn a_committed_copy_goes_to_its_consumer() {
-        let (core, _entry, tokens) = hint_policy_fixture(
-            hints_with(vec![(
-                "copy",
-                HintPolicyConstructor::shared(CopySender { silent: false }),
-            )]),
-            copy_policy(),
-            hint_capable,
-        )
-        .await;
-        // Worker 2 can copy both blocks from worker 1, so the scorer picks it and commits it.
+    async fn a_scored_copy_goes_to_its_fetch() {
+        let (core, _entry, tokens) =
+            hint_policy_fixture(policy(copy_offers, fetch), hint_capable).await;
+        // Worker 2 can copy both blocks from worker 1, so the scorer picks it.
         let response = reserve(&core, "copy", &tokens).await;
         assert_eq!(response.worker_id, 2);
-        let hint = response.kv_hint.expect("the committed copy");
-        let actions: Vec<_> = hint
-            .actions
-            .iter()
-            .map(|action| format!("{}:{}", action.action_id, action.action_type))
-            .collect();
-        assert_eq!(actions, ["a1:test.copy"]);
-        assert_eq!(
-            hint.actions[0].payload["source"],
-            serde_json::json!("tcp://worker-1:9000")
-        );
-        assert_eq!(hint.actions[0].payload["blocks"], serde_json::json!(2));
+        let hint = response.kv_hint.expect("the scored copy");
+        assert_eq!(actions(&hint), ["a1:kv.fetch"]);
+        let payload = fetched(&hint);
+        assert_eq!(payload.source_control_endpoint, "tcp://worker-1:9000");
+        assert_eq!(payload.block_hashes.len(), 2);
     }
 
     #[tokio::test]
-    async fn an_unsent_committed_copy_fails_and_releases_the_booking() {
-        let (core, _entry, tokens) = hint_policy_fixture(
-            hints_with(vec![(
-                "copy",
-                HintPolicyConstructor::shared(CopySender { silent: true }),
-            )]),
-            copy_policy(),
-            hint_capable,
-        )
-        .await;
-        for _ in 0..2 {
-            let mut request = reserve_request("copy");
-            request.prompt = prompt_of(&tokens);
-            let error = core
-                .select_and_reserve(request)
-                .await
-                .expect_err("the committed copy went unsent");
-            // The second attempt reuses the ID, so the first released its claim.
-            assert!(
-                error
-                    .to_string()
-                    .contains("did not send the committed KV copy"),
-                "{error}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_reservation_sends_the_copy_its_selection_committed() {
-        let (core, _entry, tokens) = hint_policy_fixture(
-            hints_with(vec![(
-                "copy",
-                HintPolicyConstructor::shared(CopySender { silent: false }),
-            )]),
-            copy_policy(),
-            hint_capable,
-        )
-        .await;
+    async fn a_reservation_sends_the_copy_its_selection_scored() {
+        let (core, _entry, tokens) =
+            hint_policy_fixture(policy(copy_offers, fetch), hint_capable).await;
         let mut select = select_request();
         select.selection_id = Some("two-phase".to_string());
         select.prompt = prompt_of(&tokens);
-        // Worker 2 can copy both blocks from worker 1, so the scorer picks it and commits it.
         let selected = core.select(select).await.expect("select");
         assert_eq!(selected.worker_id, 2);
 
@@ -5155,35 +5048,21 @@ mod hint_policies {
             .await
             .expect("reservation");
         assert_eq!(reserved.worker_id, 2);
-        let hint = reserved.kv_hint.expect("the copy committed at select");
-        let actions: Vec<_> = hint
-            .actions
-            .iter()
-            .map(|action| format!("{}:{}", action.action_id, action.action_type))
-            .collect();
-        assert_eq!(actions, ["a1:test.copy"]);
+        let hint = reserved.kv_hint.expect("the copy scored at select");
+        assert_eq!(actions(&hint), ["a1:kv.fetch"]);
         assert_eq!(
-            hint.actions[0].payload["source"],
-            serde_json::json!("tcp://worker-1:9000")
+            fetched(&hint).source_control_endpoint,
+            "tcp://worker-1:9000"
         );
-        assert_eq!(hint.actions[0].payload["blocks"], serde_json::json!(2));
     }
 
     #[tokio::test]
-    async fn a_committed_copy_whose_source_left_books_without_it() {
-        let (core, _entry, tokens) = hint_policy_fixture(
-            hints_with(vec![(
-                "copy",
-                HintPolicyConstructor::shared(CopySender { silent: false }),
-            )]),
-            copy_policy(),
-            hint_capable,
-        )
-        .await;
+    async fn a_copy_whose_source_left_books_without_it() {
+        let (core, _entry, tokens) =
+            hint_policy_fixture(policy(copy_offers, fetch), hint_capable).await;
         let mut select = select_request();
         select.selection_id = Some("source-left".to_string());
         select.prompt = prompt_of(&tokens);
-        // Worker 2 can copy both blocks from worker 1, so the scorer picks it and commits it.
         let selected = core.select(select).await.expect("select");
         assert_eq!(selected.worker_id, 2);
 
@@ -5196,28 +5075,8 @@ mod hint_policies {
         let reserved = core
             .create_reservation(replay_reservation("source-left"))
             .await
-            .expect("the booking proceeds without the copy, as main proceeds without a fetch");
+            .expect("the booking proceeds without the copy");
         assert_eq!(reserved.worker_id, 2);
         assert!(reserved.kv_hint.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_committing_selection_needs_a_copy_consumer() {
-        let core = core_with(
-            test_config(true),
-            hints(vec![("record", Recorder::new())]),
-            copy_policy(),
-            WorkerType::Aggregated,
-            None,
-        );
-        let record = core
-            .upsert_worker(worker_with_kv_events(1))
-            .await
-            .expect("upsert");
-        assert!(
-            record.not_schedulable_reasons.iter().any(|reason| reason
-                .contains("none of the hints in worker_selection.aggregated.hints sends them")),
-            "{record:?}"
-        );
     }
 }

@@ -18,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::config::{CacheHitWeights, RouterConfig, Validated};
-use crate::hint_policy::HintPolicyFactory;
 use crate::identity::RoutingPartitionId;
 use crate::kv_hints::{KvHint, KvTransferCandidates};
 use crate::overlap_summary::MooncakeOverlapSummary;
@@ -183,15 +182,6 @@ pub struct SelectionHost {
     pub cache: HostCache,
     pub telemetry: HostTelemetry,
     pub replication: HostReplication,
-    pub hints: HostHints,
-}
-
-/// Hint policies the core instantiates for every partition.
-#[derive(Clone, Default)]
-pub struct HostHints {
-    /// The resolved hint policies; `None` runs no hint policies. Each partition's role resolves
-    /// them with its worker-selection policy (see [`crate::plugins::resolve::resolve_role`]).
-    pub policies: Option<HintPolicyFactory>,
 }
 
 /// Load signals the host knows and the partition scheduler does not.

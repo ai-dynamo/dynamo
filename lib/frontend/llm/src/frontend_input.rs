@@ -425,11 +425,6 @@ pub(crate) async fn run_frontend_input(
 
     let plugins = RouterPluginBuilder::new(plugins);
     plugins.validate_config(&router_config.kv_router_config)?;
-    dynamo_router_host::check_hint_policies_route_on_kv_path(
-        router_config.router_mode,
-        &router_config.kv_router_config,
-        &dynamo_router_host::EVERY_ROLE,
-    )?;
 
     let mut setup = InputSetup::default();
     input.configure(model, &mut setup)?;

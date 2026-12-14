@@ -10,6 +10,7 @@ use crate::kv_hints::{KvTransferSourceChoice, WorkerKvTransferKeys, WorkerKvTran
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_hints::{KvHintTransferWorkerMetadata, KvTransferEnforcement};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
+use dynamo_worker_selection::experimental::hint::Hints;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -185,6 +186,10 @@ pub struct WorkerSelectionResult {
     /// The source the selected worker fetches its KV prefix from, chosen with
     /// the same rule that credited the fetch during selection.
     pub kv_transfer_source: Option<KvTransferSourceChoice>,
+
+    /// The hints the policy's attached rules decided for the selected worker. The router builds
+    /// their payloads when it books the worker.
+    pub hints: Hints,
 
     /// Fields for the routing task's "Selected worker" log line. Set by
     /// [`crate::selector::WorkerSelectionPolicy`]; `None` from selectors that do not log

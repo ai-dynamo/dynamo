@@ -26,6 +26,7 @@ impl SelectedWorkerForRequest {
             selected_worker_tiers: self.selected_worker_tiers,
             kv_copy_source: request.kv_copy_source(selection.worker, selection.kv_transfer_source),
             kv_transfer_candidates: request.kv_transfer_candidates.take(),
+            hints: selection.hints,
             potential_decode_blocks: selection.potential_decode_blocks,
             selection_trace: self.selection_trace,
             log_fields: selection.log_fields,

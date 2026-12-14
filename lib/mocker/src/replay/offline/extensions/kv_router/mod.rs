@@ -980,13 +980,12 @@ impl OfflineReplayRouter {
         let slots = replay_slots(args, &workers_with_configs);
         let selector =
             replay_selector_with_seed(&config, worker_type, router_plugins, selector_seed)?;
-        // As in production: the KV index exists only when the startup policy or one of
-        // the role's configured hint policies reads it (a later retune keeps the index
-        // it started with), and the role sends KV fetch hints when one of them reads
-        // copy sources.
-        let role = replay_role(&config, worker_type, router_plugins, &selector)?;
+        // As in production: the KV index exists only when the startup policy reads it
+        // (a later retune keeps the index it started with), and the role sends KV fetch
+        // hints when the policy's picker attaches `kv.fetch` or its scorer reads copies.
+        let role = replay_role(&config, worker_type, &selector)?;
         let reads_kv_index = role.inputs.reads_kv_index();
-        // A default hint policy starts no index, so its copy sources need the index the
+        // An attached hint starts no index, so its copy sources need the index the
         // selection reads to retain the chain.
         let kv_transfer_chain_supported =
             reads_kv_index && config.supports_kv_transfer_chain_retention();
@@ -1382,8 +1381,8 @@ impl OfflineReplayRouter {
 
     /// Lookups retain the transfer chain that KV fetch hints need while the role
     /// computes copy sources, the index supports it and a routable worker takes hints.
-    /// The role check has rejected a selection or a configured hint policy over an index
-    /// that cannot; a default hint policy over one sends nothing, with one warning.
+    /// The role check has rejected a selection that scores copies over an index that
+    /// cannot; an attached `kv.fetch` hint over one sends nothing, with one warning.
     fn refresh_kv_transfer_chain(&mut self) {
         let hinted = self.sends_kv_fetch_hints
             && self
@@ -4098,8 +4097,8 @@ policy_classes:
             .collect()
     }
 
-    /// `config` with the `kv_fetch` hint policy listed for every role. The default policy
-    /// sends no KV fetch hints, as in the live router.
+    /// `config` with the `kvcr` policy for every role, whose picker attaches `kv.fetch`. The
+    /// default policy sends no KV fetch hints, as in the live router.
     pub(super) fn with_kv_fetch_hints(config: KvRouterConfig) -> KvRouterConfig {
         KvRouterConfig {
             router_policy_config: Some(
@@ -4299,120 +4298,88 @@ policy_classes:
         }
     }
 
-    #[test]
-    fn a_configured_kv_fetch_policy_starts_the_index_it_needs() {
-        // Overlap credit 0 zeroes every inherited cache weight, so the selection reads
-        // no KV index. As in production, the listed `kv_fetch` still starts one: the
-        // selection follows load and the idle target fetches from the busy holder.
-        let config = KvRouterConfig {
-            overlap_score_credit: 0.0,
-            ..router_config()
-        };
-        let mut placement = kv_fetch_placement(&replay_args(), config, 2, true);
-        assert!(placement.router.indexer.retain_kv_transfer_chain);
-        let busy = place_now(
-            &mut placement,
-            &request_with_priorities(100, 9, 1024, 0, 0),
-            0.0,
+    /// A policy file that selects `kvcr` for aggregated workers with `parameters`.
+    fn kvcr_policy(parameters: &str) -> tempfile::NamedTempFile {
+        let policy = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy.path(),
+            format!(
+                "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {{{parameters}}}\n"
+            ),
         )
-        .scheduler_id;
-        placement
-            .router
-            .on_kv_events(vec![target_prefix_in_g2(busy as WorkerId, 0)])
-            .unwrap();
-        let placed = place_now(&mut placement, &kv_fetch_target(1), 0.0);
-        assert_eq!(
-            (placed.scheduler_id, placed.kv_hints),
-            (1 - busy, fetch_hint(busy))
-        );
+        .unwrap();
+        policy
     }
 
     #[test]
-    fn default_kv_fetch_of_kvcr_sends_hints_without_copy_credit() {
-        // With `shared_cache_multiplier: 0` the `kvcr` selection reads no copy sources.
-        // Its default `kv_fetch` still sends the selected worker a fetch; `hints: []`
-        // turns that off.
-        for (hints, hint) in [("", fetch_hint(1)), ("    hints: []\n", None)] {
-            let policy = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(
-                policy.path(),
-                format!(
-                    "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {{shared_cache_multiplier: 0.0}}\n{hints}"
-                ),
-            )
+    fn kvcr_sends_kv_fetch_without_copy_credit() {
+        // With `shared_cache_multiplier: 0` the `kvcr` selection reads no copy sources. Its
+        // picker's `kv.fetch` still sends the booked worker a fetch of its copy.
+        let policy = kvcr_policy("shared_cache_multiplier: 0.0");
+        let config = KvRouterConfig {
+            router_policy_config: Some(policy.path().display().to_string()),
+            ..router_config()
+        };
+        let mut placement = seeded_placement(&replay_args(), config, 2, true);
+        occupy_worker_1(&mut placement, 0);
+        placement
+            .router
+            .on_kv_events(vec![target_prefix_in_g2(1, 0)])
             .unwrap();
-            let config = KvRouterConfig {
-                router_policy_config: Some(policy.path().display().to_string()),
-                ..router_config()
-            };
-            let mut placement = seeded_placement(&replay_args(), config, 2, true);
-            occupy_worker_1(&mut placement, 0);
-            placement
-                .router
-                .on_kv_events(vec![target_prefix_in_g2(1, 0)])
-                .unwrap();
-            let placed = place_now(&mut placement, &kv_fetch_target(1), 0.0);
-            assert_eq!(
-                (placed.scheduler_id, placed.kv_hints),
-                (0, hint),
-                "hints {hints:?}"
-            );
-        }
+        let placed = place_now(&mut placement, &kv_fetch_target(1), 0.0);
+        assert_eq!((placed.scheduler_id, placed.kv_hints), (0, fetch_hint(1)));
     }
 
     #[test]
     fn replay_rejects_the_roles_the_live_router_rejects() {
-        // A listed `kv_fetch` over an index that retains no chain (approximate, remote
-        // or predict-on-route), and a `kvcr` selection whose copies no hint policy sends.
-        let unsent_copies = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            unsent_copies.path(),
-            "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {shared_cache_multiplier: 0.5}\n    hints: []\n",
-        )
-        .unwrap();
+        // Copy credit over an index that retains no chain (approximate, remote or
+        // predict-on-route) is rejected. Without copy credit, `kvcr`'s attached `kv.fetch`
+        // is passive over the same index: the router starts and sends no fetch.
         use dynamo_kv_router::plugins::host::PluginConfigError;
-        let no_chain = |config| (with_kv_fetch_hints(config), true);
-        for (case, (config, copy_sources_unavailable)) in [
-            no_chain(KvRouterConfig {
+        let copy_credit = kvcr_policy("shared_cache_multiplier: 0.5");
+        let no_copy_credit = kvcr_policy("shared_cache_multiplier: 0.0");
+        let no_chain = [
+            KvRouterConfig {
                 use_kv_events: false,
                 ..router_config()
-            }),
-            no_chain(KvRouterConfig {
+            },
+            KvRouterConfig {
                 use_remote_indexer: true,
                 ..router_config()
-            }),
-            no_chain(KvRouterConfig {
+            },
+            KvRouterConfig {
                 router_predicted_ttl_secs: Some(1.0),
                 ..router_config()
-            }),
-            (
-                KvRouterConfig {
-                    router_policy_config: Some(unsent_copies.path().display().to_string()),
-                    ..router_config()
-                },
-                false,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let Err(error) = KvRouterPlacement::new_with_selector_seed(
-                &replay_args(),
-                Some(config),
-                None,
-                &topology(2, 1, true),
-                Some(0),
-                WorkerType::Aggregated,
-                None,
-            ) else {
+            },
+        ];
+        for (case, index) in no_chain.into_iter().enumerate() {
+            let build = |policy: &tempfile::NamedTempFile| {
+                KvRouterPlacement::new_with_selector_seed(
+                    &replay_args(),
+                    Some(KvRouterConfig {
+                        router_policy_config: Some(policy.path().display().to_string()),
+                        ..index.clone()
+                    }),
+                    None,
+                    &topology(2, 1, true),
+                    Some(0),
+                    WorkerType::Aggregated,
+                    None,
+                )
+            };
+            let Err(error) = build(&copy_credit) else {
                 panic!("case {case} was accepted")
             };
-            let expected = match error.downcast_ref::<PluginConfigError>() {
-                Some(PluginConfigError::CopySourcesUnavailable { .. }) => copy_sources_unavailable,
-                Some(PluginConfigError::UnsentCopies { .. }) => !copy_sources_unavailable,
-                _ => false,
-            };
-            assert!(expected, "case {case}: {error}");
+            assert!(
+                matches!(
+                    error.downcast_ref::<PluginConfigError>(),
+                    Some(PluginConfigError::CopyOffersUnavailable { .. })
+                ),
+                "case {case}: {error}"
+            );
+            if let Err(error) = build(&no_copy_credit) {
+                panic!("case {case} without copy credit was rejected: {error}");
+            }
         }
     }
 

@@ -23,7 +23,7 @@ pub use crate::replication::{
 };
 pub use crate::selection::SelectionError;
 pub use crate::selection::core::{
-    HostCache, HostHints, HostLoad, HostReplication, HostTelemetry, KvIndexSource, Selected,
+    HostCache, HostLoad, HostReplication, HostTelemetry, KvIndexSource, Selected,
     SelectionAdmission, SelectionCore, SelectionHost, SelectionOperation, SelectionOutcome,
     SelectionPartition, SelectionRun, SelectionScheduler, SessionBinding,
 };

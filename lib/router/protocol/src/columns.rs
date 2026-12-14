@@ -47,8 +47,8 @@ impl WorkerInputs {
     /// | `ACTIVE_REQUESTS` | No | No | Yes | Rejected |
     /// | `KV_COPY` | No | Yes | No | The booked worker's copy source |
     ///
-    /// A scorer that reads it commits the selected worker to its offer: the copy becomes the
-    /// booking's committed copy, which the role's `Commitments::KV_COPY` hint policy sends.
+    /// A hint attached to the picker receives the booked worker's copy after booking, whether or
+    /// not a scorer read it.
     pub const KV_COPY: Self = Self(1 << 6);
 
     #[inline]

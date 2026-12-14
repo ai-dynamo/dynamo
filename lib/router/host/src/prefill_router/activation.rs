@@ -408,11 +408,6 @@ impl PrefillRouter {
                     .await?,
             )
         } else {
-            crate::check_hint_policies_route_on_kv_path(
-                prefill_router_mode,
-                &routing.kv_router_config.unwrap_or_default(),
-                &[dynamo_router_protocol::worker_type::WorkerType::Prefill],
-            )?;
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
                 routing.session_affinity_mode,

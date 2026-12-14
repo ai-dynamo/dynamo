@@ -1,117 +1,90 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The booking-time call into the hint stage, shared by selections and replayed reservations.
+//! The booking-time build of the hints a selection decided, shared by selections and replayed
+//! reservations.
 
 use super::*;
-use crate::hint_policy::runtime::{BookedCopy, HintInputs, compose_kv_hint};
 use crate::kv_hints::{KvCopySource, kv_copy_locations};
+use dynamo_kv_hints::KvHintAction;
+use dynamo_worker_selection::experimental::hint::{BookedWorkerHintContext, Hints};
 
-/// One booking's facts the hint stage reads.
+/// One booking's facts the hints' payloads read.
 pub(super) struct BookingHint<'a> {
     pub(super) request_id: &'a str,
     pub(super) worker: WorkerWithDpRank,
     pub(super) isl_tokens: usize,
     pub(super) session_context: Option<&'a SessionContext>,
-    /// The booked worker's best copy source, when selection found one. When the partition's
-    /// selection commits copies, this is the selected worker's offer, and the booking commits to
-    /// it.
+    /// The booked worker's copy, when selection found one: the copy its cost counted when a
+    /// scorer reads copy offers, and otherwise the copy found for the booked worker after the
+    /// pick.
     pub(super) kv_copy_source: Option<KvCopySource>,
     /// The request's retained block chain and cache-owner snapshot.
     pub(super) kv_transfer_candidates: Option<&'a KvTransferCandidates>,
+    /// The hints the selection's attached rules decided for the booked worker.
+    pub(super) hints: &'a Hints,
 }
 
-/// Compose a booking's KV hint from the partition's hint policies before the booking is handed
-/// off.
+/// Build the booked worker's KV hint from the hints the selection decided, before the booking is
+/// handed off.
 ///
-/// Fails, so the caller releases the booking, when the hint policy that sends committed copies
-/// returns nothing for one. A committed copy the booked worker can no longer take, because its
-/// source left or the worker stopped advertising `router_hint`, is dropped with a warning instead,
-/// and the booking proceeds without it, as main proceeds without a fetch.
-pub(super) fn booking_hint(
+/// Each hint's payload is built with what the router knows about the booked worker, and its
+/// action is numbered `a1`, `a2`, and so on in attach order. A hint whose payload is `None` sends
+/// nothing. A payload that isn't a JSON object, or would take the hint past its action limit, is
+/// dropped with a warning. Workers that don't advertise `router_hint` get no hint.
+pub(super) fn build_kv_hint_for_booked_worker(
     entry: &SelectionEntry,
     booking: BookingHint<'_>,
-) -> Result<Option<KvHint>, SelectionError> {
-    let committed = entry.responsibilities.commit_kv_copy && booking.kv_copy_source.is_some();
+) -> Option<KvHint> {
     // No worker in the partition advertises `router_hint`, so the booked worker takes no hint.
-    if !entry.hint_capable_workers.load(Ordering::Relaxed) {
-        if committed {
-            warn_dropped_copy(
-                booking.request_id,
-                booking.worker,
-                "no worker advertises router_hint",
-            );
-        }
-        return Ok(None);
+    if booking.hints.is_empty() || !entry.hint_capable_workers.load(Ordering::Relaxed) {
+        return None;
     }
-    let policies = &entry.responsibilities.run_hint_policies;
-    if policies.is_empty() {
-        return Ok(None);
-    }
-    // Read the worker snapshot here and release its lock before any hint policy runs, so a slow
-    // policy can't hold up worker updates for the partition.
-    let (worker_accepts_hints, booked_copy) = {
+    // Read the worker snapshot here and release its lock before any payload is built, so a slow
+    // hint can't hold up worker updates for the partition.
+    let (worker_accepts_hints, kv_copy) = {
         let workers = entry.workers_tx.borrow();
         let worker_accepts_hints = workers
             .get(&booking.worker.worker_id)
             .and_then(|config| config.kv_hint_transfer_metadata_for_dp_rank(booking.worker.dp_rank))
             .is_some();
-        let booked_copy = booking
+        let kv_copy = booking
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
-            .map(|copy| {
-                let locations = booking
-                    .kv_transfer_candidates
-                    .and_then(|candidates| kv_copy_locations(&*workers, candidates, &copy));
-                BookedCopy::new(copy, locations)
-            });
-        (worker_accepts_hints, booked_copy)
+            .zip(booking.kv_transfer_candidates)
+            .and_then(|(copy, candidates)| kv_copy_locations(&*workers, candidates, &copy));
+        (worker_accepts_hints, kv_copy)
     };
     if !worker_accepts_hints {
-        if committed {
-            warn_dropped_copy(
-                booking.request_id,
-                booking.worker,
-                "the booked worker no longer advertises router_hint",
-            );
-        }
-        return Ok(None);
+        return None;
     }
-    // A selection that reads copy offers commits the booked worker to its offer, which the
-    // role's copy consumer sends. Otherwise the copy source is best effort.
-    let (committed_kv_copy, kv_copy_source) = if entry.responsibilities.commit_kv_copy {
-        let committed_kv_copy = booked_copy.filter(|copy| copy.locations().is_some());
-        if committed && committed_kv_copy.is_none() {
-            warn_dropped_copy(
-                booking.request_id,
-                booking.worker,
-                "its source is no longer reachable",
+    let context = BookedWorkerHintContext::new(
+        booking.request_id,
+        booking.worker,
+        booking.isl_tokens,
+        entry.block_size,
+        booking.session_context,
+        kv_copy.as_ref(),
+    );
+    let mut hint = KvHint::for_request(booking.request_id);
+    for built in booking.hints.build(&context) {
+        let outcome = built.payload.and_then(|payload| {
+            let action = KvHintAction::unnumbered(
+                built.action_type,
+                built.action_version,
+                payload.into_iter().collect(),
+            );
+            hint.append_numbered(vec![action])
+                .map_err(|error| error.to_string())
+        });
+        if let Err(reason) = outcome {
+            tracing::warn!(
+                request_id = booking.request_id,
+                action_type = built.action_type,
+                reason,
+                "Dropping a hint action"
             );
         }
-        (committed_kv_copy, None)
-    } else {
-        (None, booked_copy)
-    };
-    let inputs = HintInputs {
-        request_id: booking.request_id,
-        worker: booking.worker,
-        isl_tokens: booking.isl_tokens,
-        block_size: entry.block_size,
-        worker_accepts_hints,
-        session_context: booking.session_context,
-        committed_kv_copy,
-        kv_copy_source,
-    };
-    compose_kv_hint(policies, &inputs).map_err(|error| SelectionError::Internal(error.to_string()))
-}
-
-/// Log a committed copy that a booking proceeds without.
-fn warn_dropped_copy(request_id: &str, worker: WorkerWithDpRank, reason: &str) {
-    tracing::warn!(
-        request_id,
-        worker_id = worker.worker_id,
-        dp_rank = worker.dp_rank,
-        reason,
-        "Booking without its committed KV copy"
-    );
+    }
+    (!hint.is_empty()).then_some(hint)
 }

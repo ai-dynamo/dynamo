@@ -825,9 +825,9 @@ pub struct SelectResponse {
     /// selections (`SelectRequest::advisory`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_load: Option<SelectionWorkerLoad>,
-    /// The KV hint for a booking: the role's hint policies' actions in the
-    /// router's envelope. Present only for bookings to a worker that
-    /// advertises `router_hint`, when some policy returned an action.
+    /// The KV hint for a booking: the actions of the picker's attached hints in
+    /// the router's envelope. Present only for bookings to a worker that
+    /// advertises `router_hint`, when some hint built an action.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_hint: Option<KvHint>,
 }

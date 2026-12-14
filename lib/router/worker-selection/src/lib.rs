@@ -131,4 +131,34 @@ pub trait WorkerPicker: Send + Sync {
         request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError>;
+
+    /// [`Self::pick`], with the hints the attached rules decided. Only a picker from
+    /// [`experimental::hint::AttachHint::attach_hint`] returns any. The token keeps this to this crate: a
+    /// plugin can neither call nor override it.
+    #[doc(hidden)]
+    fn pick_with_hints(
+        &self,
+        request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+        _: sealed::PickerToken,
+    ) -> Result<(usize, experimental::hint::Hints), WorkerSelectionPolicyError> {
+        Ok((
+            self.pick(request, input)?,
+            experimental::hint::Hints::default(),
+        ))
+    }
+
+    /// The action types of the attached hint rules, in attach order.
+    #[doc(hidden)]
+    fn hint_types(&self, _: sealed::PickerToken) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
+
+mod sealed {
+    /// Only this crate constructs one, so only it calls the [`super::WorkerPicker`] methods that
+    /// take it, and a plugin can't write their signature to override them.
+    #[derive(Clone, Copy)]
+    pub struct PickerToken(pub(crate) ());
+}
+pub(crate) use sealed::PickerToken;

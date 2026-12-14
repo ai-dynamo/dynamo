@@ -304,8 +304,8 @@ fn prompt_request(selection_id: &str) -> SelectAndReserveRequest {
     request
 }
 
-/// `kvcr` credits worker 2 for the six blocks it can copy from worker 1, books it, and commits
-/// it to that copy; `kv_fetch`, on by default under `kvcr`, sends the copy as `kv.fetch@1.0`.
+/// `kvcr` credits worker 2 for the six blocks it can copy from worker 1 and books it; the
+/// `kv.fetch` hint its picker attaches sends that copy as `kv.fetch@1.0`.
 #[tokio::test]
 async fn kvcr_books_a_copy_that_kv_fetch_sends() {
     let (service, _policy_file) = kvcr_service(
@@ -345,83 +345,37 @@ worker_selection:
     );
 }
 
-/// `kvcr` commits copies, so its role needs a hint that sends them: the default `kv_fetch` when the
-/// entry lists no `hints`, or a listed `kv_fetch`. Listing `hints` without one fails the
-/// partition's setup, and the worker can't be scheduled, with the reason naming the fix.
+/// `kvcr`'s `kv.fetch` sends the booked worker's copy whether or not the selection scored copies,
+/// and sends nothing when no peer holds a longer prefix than the booked worker.
 #[tokio::test]
-async fn kvcr_partitions_need_a_hint_that_sends_copies() {
-    for (hints, sends_copies) in [
-        ("", true),
-        ("    hints:\n      - type: kv_fetch\n", true),
-        ("    hints: []\n", false),
-    ] {
-        let policy_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            policy_file.path(),
-            format!(
-                "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {{shared_cache_multiplier: 0.5}}\n{hints}"
-            ),
-        )
-        .unwrap();
-        let config = KvRouterConfig {
-            use_kv_events: true,
-            router_queue_threshold: None,
-            router_policy_config: Some(policy_file.path().display().to_string()),
-            ..Default::default()
-        };
-        let mut registry = default_registry();
-        register(&mut registry).unwrap();
-        let service = SelectionServiceBuilder::new(config, WorkerType::Aggregated, registry)
-            .indexer_threads(1)
-            .build()
-            .await
-            .unwrap();
-        let record = service
-            .upsert_worker(WorkerRequest {
-                kv_events_endpoint: Some("tcp://127.0.0.1:5557".to_string()),
-                ..worker(1)
-            })
-            .await
-            .unwrap();
-        let reasons = record.not_schedulable_reasons.join("; ");
-        assert_eq!(
-            reasons.contains(
-                "commits KV copies, but none of the hints in worker_selection.aggregated.hints sends them"
-            ),
-            !sends_copies,
-            "hints={hints:?}: {reasons}"
-        );
-    }
-}
-
-/// `kv_fetch` sends a fetch `kvcr` didn't commit only when it adds at least
-/// `min_additional_blocks` beyond the booked worker's own prefix, and always sends a committed one.
-/// Without copy credit, `kvcr` commits nothing.
-#[tokio::test]
-async fn kv_fetch_holds_only_uncommitted_fetches_to_min_additional_blocks() {
-    // Booked on worker 2, a fetch from worker 1 adds 8 - 2 = 6 blocks.
-    for (multiplier, min_additional_blocks, sends) in
-        [(0.0, 6, true), (0.0, 7, false), (0.5, 7, true)]
-    {
+async fn kvcr_fetches_the_booked_workers_copy_when_it_adds_blocks() {
+    // Worker 1 holds all 8 blocks and worker 2 the first 2.
+    for (multiplier, booked, sends) in [(0.0, 2, true), (0.5, 2, true), (0.0, 1, false)] {
         let (service, _policy_file) = kvcr_service(&format!(
             r#"
 worker_selection:
   aggregated:
     type: kvcr
     parameters: {{shared_cache_multiplier: {multiplier}}}
-    hints:
-      - type: kv_fetch
-        parameters: {{min_additional_blocks: {min_additional_blocks}}}
 "#
         ))
         .await;
         let mut request = prompt_request("pinned");
-        request.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
+        request.pinned_worker = Some(WorkerWithDpRank::new(booked, 0));
         let response = service.select_and_reserve(request).await.unwrap();
+        let case = format!("multiplier={multiplier} booked={booked}");
+        let Some(hint) = response.kv_hint else {
+            assert!(!sends, "{case}: no hint");
+            continue;
+        };
+        assert!(sends, "{case}: {hint:?}");
         assert_eq!(
-            response.kv_hint.is_some(),
-            sends,
-            "multiplier={multiplier} min_additional_blocks={min_additional_blocks}"
+            serde_json::to_value(&hint.actions[0].payload).unwrap(),
+            serde_json::json!({
+                "source_control_endpoint": "tcp://worker-1:9000",
+                "block_hashes": prompt_hashes(),
+            }),
+            "{case}"
         );
     }
 }
