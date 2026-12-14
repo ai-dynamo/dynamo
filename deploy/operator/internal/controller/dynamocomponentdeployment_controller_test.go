@@ -20,7 +20,7 @@
 package controller
 
 import (
-	"cmp"
+	stdcmp "cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -216,7 +216,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Create a DCD whose checkpointRef names a PodSnapshot that no longer exists")
 			ctx := context.Background()
-			dcd := multinodeLWSTestDCD(t, cmp.Or(tt.dcdName, "worker"))
+			dcd := multinodeLWSTestDCD(t, stdcmp.Or(tt.dcdName, "worker"))
 			if !tt.multinode {
 				dcd.Spec.Multinode = nil
 			}
