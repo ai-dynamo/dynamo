@@ -64,6 +64,7 @@ impl McsReplicaDirectory {
         Ok(Self(SliceDirectory::new(
             Api::namespaced(client, &service.namespace),
             mcs::IMPORTED_SELECTOR.to_owned(),
+            format!("router Service {}/{}", service.namespace, service.name),
             ReplicaNaming {
                 service: service.name.clone(),
                 port_name: service.port_name.clone(),
@@ -324,8 +325,10 @@ mod tests {
     #[tokio::test]
     async fn one_directory_lists_routers_from_every_naming_scheme() {
         // Named the Karmada way, from `ohio`, and the standard way, from
-        // `west`; another Service's slice; and Karmada's names on a slice that
-        // another controller manages, which is no import.
+        // `west`; another Service's slice; Karmada's names on a slice that
+        // another controller manages, which is no import; and the standard
+        // labels on a slice of Kubernetes' own controller, which the selector
+        // leaves out.
         let mut other_service = standard_slice("west", "g5h6i", &[("10.43.0.6", Some(true), None)]);
         other_service
             .metadata
@@ -337,6 +340,15 @@ mod tests {
         unrelated.metadata.labels.as_mut().unwrap().insert(
             MANAGED_BY_LABEL.to_owned(),
             "endpointslice-controller.example.com".to_owned(),
+        );
+        let mut native = standard_slice(
+            "east",
+            "m9n0p",
+            &[("10.45.0.5", Some(true), Some("global-router-0"))],
+        );
+        native.metadata.labels.as_mut().unwrap().insert(
+            MANAGED_BY_LABEL.to_owned(),
+            "endpointslice-controller.k8s.io".to_owned(),
         );
         let slices = [
             slice(
@@ -351,6 +363,7 @@ mod tests {
             ),
             other_service,
             unrelated,
+            native,
         ];
         // The fake API applies the directory's selector, so a selector for
         // one naming scheme would leave the other's router out.

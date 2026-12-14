@@ -76,10 +76,15 @@ impl McsPoolDirectory {
         regions: ClusterRegions,
     ) -> anyhow::Result<Self> {
         frontends.check(&pool_service_suffix)?;
+        let wanted = format!(
+            "pool Services <DGD>{pool_service_suffix} and <DGD>{}",
+            frontends.suffix
+        );
         Ok(Self {
             slices: SliceDirectory::new(
                 Api::all(imports),
                 mcs::IMPORTED_SELECTOR.to_owned(),
+                wanted,
                 PoolNaming {
                     pool_service_suffix,
                     frontends,

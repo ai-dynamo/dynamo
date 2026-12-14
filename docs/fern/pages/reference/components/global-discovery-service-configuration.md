@@ -85,6 +85,9 @@ way it is named. A slice with the standard `multicluster.kubernetes.io/source-cl
 `multicluster.kubernetes.io/service-name` labels is read by them. A slice without them that Karmada
 manages, named `imported-<cluster>-<source slice>` for a Service named `derived-<service>`, is read by
 those names. The service ignores every other slice, and needs read access to `endpointslices` only.
+Let one MCS implementation import Dynamo's Services into the cluster that the service reads. Where
+two do, as while moving from one implementation to another, the service reads both, so a cluster that
+they name differently has its pools and router replicas listed twice, once under each name.
 Some implementations, such as Karmada, import a Service as `derived-<name>`, which must fit a
 63-character label value, so an exported Service name has at most 55 characters: DGD names up to 44
 with the default `-pool-relay` suffix.
@@ -141,13 +144,21 @@ The `--dynamodb-*` flags and `--lease-skew-secs` apply only with `--registration
 
 ## Upgrade from `--pool-discovery karmada`
 
-`--pool-discovery karmada` is deprecated. It works as `mcs`, which reads the EndpointSlices that
-Karmada imports as well as those with the standard labels, and the service logs a warning at startup.
-Set `--pool-discovery mcs` instead. The service no longer reads Karmada's `Cluster` objects, so before
-you upgrade, give `--cluster-region` for each member whose `Cluster`'s `spec.region` placed its pools,
-or they are listed under the cluster's name. You can then remove the read access to
-`clusters.cluster.karmada.io` that earlier versions needed. With `mcs`, the service now refuses a
-`--router-service` longer than 55 characters, as it did with `karmada`.
+> [!WARNING]
+> **Deprecated.** `--pool-discovery karmada` is deprecated, and stays accepted for at least one more
+> release. It works as `mcs`, which reads the EndpointSlices that Karmada imports as well as those
+> with the standard labels, and the service logs a warning at startup. Set `--pool-discovery mcs`
+> instead.
+
+The service no longer reads Karmada's `Cluster` objects, so before you upgrade, give
+`--cluster-region` for each member whose `Cluster`'s `spec.region` placed its pools, or they are
+listed under the cluster's name. You can then remove the read access to `clusters.cluster.karmada.io`
+that earlier versions needed. With `mcs`, the service now refuses a `--router-service` longer than 55
+characters, as it did with `karmada`.
+
+To roll back to Dynamo 1.8.0, set `--pool-discovery karmada` again before you change the image:
+1.8.0's `mcs` reads only slices with the standard labels, so it would list no pools or router replicas
+that Karmada imports. Also remove `--cluster-region`, which 1.8.0 does not take.
 
 ## Upgrade from a version whose registrations named a model
 
@@ -158,9 +169,12 @@ pools, and its Global Routers take pools only from `--pool`. From 1.7.0, set up 
 deployment.
 
 1. Upgrade the Global Routers.
-2. Upgrade the Global Discovery Service.
+2. Upgrade the Global Discovery Service. The steps for `mcs` apply to the deprecated `karmada` too.
    - With `mcs`, first remove every flag listed above under the `registrations` and
      `dynamodb` headings: these now stop the service at startup.
+   - With `mcs`, `--router-service` may have at most 55 characters, as with `karmada` before: a longer
+     name now stops the service at startup. Give such a router Service a shorter name and export it
+     first.
    - With `mcs`, also give `--cluster-region` for each cluster, unless the MCS implementation labels
      its slices with the region, as Karmada does not: otherwise its pools are listed under the
      cluster's name, not the region their Pool Relays registered. In

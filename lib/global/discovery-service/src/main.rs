@@ -267,6 +267,16 @@ impl PoolDiscovery {
     fn is_mcs(self) -> bool {
         matches!(self, Self::Mcs | Self::Karmada)
     }
+
+    /// The warning that a deprecated value logs at startup.
+    fn deprecation(self) -> Option<&'static str> {
+        (self == Self::Karmada).then_some(
+            "--pool-discovery karmada is deprecated: it works as --pool-discovery mcs, which also \
+             reads the EndpointSlices that Karmada imports; set --pool-discovery mcs instead. \
+             Regions come from the slices' topology.kubernetes.io/region label or \
+             --cluster-region, never from Karmada Cluster objects",
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -516,11 +526,8 @@ fn router_service(args: &Args) -> Option<ExportedService> {
 async fn main() -> Result<()> {
     dynamo_runtime::logging::init();
     let args = parse_args(std::env::args_os()).unwrap_or_else(|error| error.exit());
-    if args.pool_discovery == PoolDiscovery::Karmada {
-        tracing::warn!(
-            "--pool-discovery karmada is deprecated: it works as --pool-discovery mcs, which also \
-             reads the EndpointSlices that Karmada imports; set --pool-discovery mcs instead"
-        );
+    if let Some(warning) = args.pool_discovery.deprecation() {
+        tracing::warn!("{warning}");
     }
     // Listen for SIGTERM before building the backend, which may wait for
     // DynamoDB or the Kubernetes API server. As PID 1 in its container, the
@@ -1192,6 +1199,12 @@ mod tests {
         let parsed = parse_args(args.clone()).unwrap();
         assert_eq!(parsed.pool_discovery, PoolDiscovery::Karmada);
         assert!(parsed.pool_discovery.is_mcs());
+        // Only the deprecated value warns, and the warning says where regions come from.
+        let warning = PoolDiscovery::Karmada.deprecation().unwrap();
+        assert!(warning.contains("set --pool-discovery mcs"), "{warning}");
+        assert!(warning.contains("--cluster-region"), "{warning}");
+        assert_eq!(PoolDiscovery::Mcs.deprecation(), None);
+        assert_eq!(PoolDiscovery::Registrations.deprecation(), None);
         // It refuses and needs the flags that `mcs` does.
         args.push(ROUTER);
         assert_refused(&args, "router", "registrations");

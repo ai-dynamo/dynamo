@@ -3,9 +3,9 @@
 
 //! How MCS implementations name the EndpointSlices they import. Each slice is
 //! read the way its labels call for: by the standard labels, or by Karmada's
-//! names through the [`karmada`] adapter, the only code here that names a
-//! product. The slices hold the endpoints, their readiness, the source cluster,
-//! and optionally that cluster's region.
+//! names through the [`karmada`] adapter, the only production code that names
+//! a product. The slices hold the endpoints, their readiness, the source
+//! cluster, and optionally that cluster's region.
 
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 
@@ -69,9 +69,9 @@ pub fn warn_unknown_cluster(slice: &EndpointSlice, service: &str) {
     tracing::warn!(
         slice = slice.metadata.name.as_deref().unwrap_or_default(),
         service,
-        "skipping an imported EndpointSlice that does not say which cluster it came from: it needs \
-         a non-empty multicluster.kubernetes.io/source-cluster label, or, named the Karmada way, \
-         the name imported-<cluster>-<service>-<suffix>"
+        "skipping an imported EndpointSlice that does not say which cluster it came from: it has \
+         no non-empty multicluster.kubernetes.io/source-cluster label, and its name does not name \
+         a cluster the way its MCS implementation names imports"
     );
 }
 
@@ -90,7 +90,8 @@ pub fn source_region(slice: &EndpointSlice) -> Option<&str> {
 
 /// Karmada names the imported Service `derived-<service>` and each slice
 /// `imported-<source cluster>-<source slice>`, and sets no MCS labels. Only
-/// [`Import::from_slice`] calls this adapter, so it can be removed in one piece.
+/// [`Import::from_slice`] calls this adapter, so removing it changes no other
+/// production code.
 pub mod karmada {
     use std::collections::BTreeMap;
 

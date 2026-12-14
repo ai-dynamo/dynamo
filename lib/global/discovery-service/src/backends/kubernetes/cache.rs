@@ -601,6 +601,7 @@ impl<I: SliceIndex> SliceCache<I> {
 async fn watch_slices<I: SliceIndex>(
     slices: Api<EndpointSlice>,
     selector: String,
+    wanted: String,
     cache: Arc<SliceCache<I>>,
     stop: CancellationToken,
 ) {
@@ -615,13 +616,14 @@ async fn watch_slices<I: SliceIndex>(
             .any_semantic()
             .timeout(WATCH_TIMEOUT_SECS)
     };
-    follow(retried(watcher(slices, config)), &selector, &cache, &stop).await;
+    follow(retried(watcher(slices, config)), &wanted, &cache, &stop).await;
 }
 
-/// Applies `events` to `cache` until they end or `stop` is cancelled.
+/// Applies `events` to `cache` until they end or `stop` is cancelled. `wanted`
+/// names what the directory lists, in its logs.
 pub(super) async fn follow<I: SliceIndex>(
     events: impl Stream<Item = watcher::Result<watcher::Event<EndpointSlice>>>,
-    selector: &str,
+    wanted: &str,
     cache: &SliceCache<I>,
     stop: &CancellationToken,
 ) {
@@ -643,7 +645,7 @@ pub(super) async fn follow<I: SliceIndex>(
             Some(Ok(event)) => {
                 if cache.apply(event) {
                     tracing::warn!(
-                        %selector,
+                        wanted,
                         "the EndpointSlices list nothing: check that MCS imports the expected Services into this cluster, under the expected names"
                     );
                 }
@@ -654,11 +656,11 @@ pub(super) async fn follow<I: SliceIndex>(
             Some(Err(error)) => {
                 let failing_for = cache.failed();
                 if failing_for < STALE_AFTER {
-                    tracing::warn!(%error, %selector, "EndpointSlice watch error");
+                    tracing::warn!(%error, wanted, "EndpointSlice watch error");
                 } else {
                     tracing::error!(
                         %error,
-                        %selector,
+                        wanted,
                         ?failing_for,
                         "EndpointSlice watch still failing"
                     );
@@ -688,16 +690,24 @@ fn retried<K>(
 pub(super) struct SliceDirectory<I: SliceIndex> {
     slices: Api<EndpointSlice>,
     selector: String,
+    /// What the directory lists, for its logs: every directory may share one selector.
+    wanted: String,
     cache: Arc<SliceCache<I>>,
     watching: OnceLock<()>,
     stop: CancellationToken,
 }
 
 impl<I: SliceIndex> SliceDirectory<I> {
-    pub(super) fn new(slices: Api<EndpointSlice>, selector: String, rules: I::Rules) -> Self {
+    pub(super) fn new(
+        slices: Api<EndpointSlice>,
+        selector: String,
+        wanted: String,
+        rules: I::Rules,
+    ) -> Self {
         Self {
             slices,
             selector,
+            wanted,
             cache: Arc::new(SliceCache::new(rules)),
             watching: OnceLock::new(),
             stop: CancellationToken::new(),
@@ -710,6 +720,7 @@ impl<I: SliceIndex> SliceDirectory<I> {
             tokio::spawn(watch_slices(
                 self.slices.clone(),
                 self.selector.clone(),
+                self.wanted.clone(),
                 Arc::clone(&self.cache),
                 self.stop.clone(),
             ));
@@ -721,6 +732,7 @@ impl<I: SliceIndex> fmt::Debug for SliceDirectory<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SliceDirectory")
             .field("selector", &self.selector)
+            .field("wanted", &self.wanted)
             .finish_non_exhaustive()
     }
 }
