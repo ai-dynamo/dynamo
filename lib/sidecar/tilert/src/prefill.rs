@@ -71,18 +71,19 @@ pub(crate) fn build_request(request: PrefillRequest) -> Result<pb::GenerateReque
             ids: request.token_ids,
         })),
         temperature: Some(request.temperature),
-        // The decode stage samples without top-k or top-p. Left unset, vLLM
-        // would sample the first token with the model's generation defaults.
+        // The decode stage samples without top-k, top-p, min-p or a repetition
+        // penalty. vLLM reads an unset value, and a repetition penalty of 0, as
+        // "use the model's generation defaults" for the first token.
         sampling: Some(pb::RandomSampling {
             num_sequences: 1,
             top_k: Some(0),
             top_p: Some(1.0),
-            min_p: None,
+            min_p: Some(0.0),
             seed: request.seed,
         }),
         decoding: Some(pb::DecodingParameters {
             presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            repetition_penalty: request.repetition_penalty.unwrap_or(0.0),
+            repetition_penalty: request.repetition_penalty.unwrap_or(1.0),
             ..Default::default()
         }),
         stopping: Some(pb::StoppingCriteria {

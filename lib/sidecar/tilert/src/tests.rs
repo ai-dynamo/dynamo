@@ -857,6 +857,28 @@ async fn cache_namespace_salts_the_prefill() {
     );
 }
 
+/// vLLM reads an unset min_p, or a repetition penalty of 0, as the model's
+/// generation default, which the decode stage would not apply.
+#[tokio::test]
+async fn prefill_sends_neutral_sampling_explicitly() {
+    let fakes = start_fakes().await;
+    let engine = started_engine(&fakes, &[]).await;
+
+    let mut spelled_out = request(2);
+    spelled_out.sampling_options.min_p = Some(0.0);
+    spelled_out.sampling_options.repetition_penalty = Some(1.0);
+    for neutral in [request(2), spelled_out] {
+        collect(&engine, neutral).await;
+    }
+
+    let shared = fakes.shared.lock().unwrap();
+    assert_eq!(shared.prefill_requests.len(), 2);
+    for prefill in &shared.prefill_requests {
+        assert_eq!(prefill.sampling.as_ref().unwrap().min_p, Some(0.0));
+        assert_eq!(prefill.decoding.as_ref().unwrap().repetition_penalty, 1.0);
+    }
+}
+
 #[tokio::test]
 async fn penalties_reach_both_engines_when_the_decode_supports_them() {
     let fakes = start_fakes().await;
