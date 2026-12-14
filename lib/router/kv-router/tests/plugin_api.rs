@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead,
+    DispatchDecision, DispatchGate, DispatchHead, LaneKey,
 };
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
@@ -98,20 +98,45 @@ impl RequestClassifier for ContractClassifier {
         Ok(request)
     }
 
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::OUTPUT_HASHES
+    }
+
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
+            fn prepare(
+                &self,
+                can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {
+                    if can_dispatch(LaneKey::new(lane), request, None) {
+                        break;
+                    }
+                }
+            }
+
             fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
                 let info: RequestInfo<'_> = head.info();
                 let _: Option<&str> = info.request_id();
                 let _: Option<u32> = info.expected_output_tokens();
                 let _: f64 = info.priority_jump();
                 let _: u32 = info.strict_priority();
-                DispatchDecision::Go { target: None }
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(10),
+                }
             }
         }
         Some(Arc::new(Open))
     }
+}
+
+fn _assert_request_inputs_reexported(progress: &RequestProgress) {
+    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
+    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
+    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
+    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(

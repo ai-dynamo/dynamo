@@ -96,6 +96,7 @@ impl SelectionCore {
             .prepare_selection_inputs(
                 &entry,
                 &req.prompt.view(),
+                None,
                 Some(
                     self.config
                         .assume_kv_reuse(req.router_config_override.as_ref()),
