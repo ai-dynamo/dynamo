@@ -38,9 +38,10 @@ fn argmin_index<T>(entries: &[T], cost: impl Fn(&T) -> f64) -> usize {
 /// Sample one index from `entries` using range-normalized softmax over `cost(entry)`.
 ///
 /// Costs are normalized by `(max - min)` before dividing by `temperature`, so probabilities depend
-/// only on relative gaps between candidates rather than absolute cost scale. A cost span whose
-/// difference overflows `f64` is rescaled by the largest magnitude first. Non-finite costs or
-/// degenerate softmax weights fall back to deterministic argmin.
+/// only on relative gaps between candidates rather than absolute cost scale. A cost span that
+/// overflows `f64`, or is too small for its reciprocal to be finite, is rescaled by the largest
+/// magnitude first. Non-finite costs or degenerate softmax weights fall back to deterministic
+/// argmin.
 pub(crate) fn softmax_sample_index<T>(
     entries: &[T],
     cost: impl Fn(&T) -> f64,
@@ -64,9 +65,8 @@ pub(crate) fn softmax_sample_index<T>(
     if min_cost == max_cost {
         probabilities.resize(entries.len(), 1.0 / entries.len() as f64);
     } else {
-        let range = max_cost - min_cost;
-        if range.is_finite() {
-            let scale = -1.0 / (range * temperature);
+        let scale = -1.0 / ((max_cost - min_cost) * temperature);
+        if scale.is_normal() {
             let max_scaled = min_cost * scale;
             probabilities.extend(
                 entries
@@ -74,6 +74,8 @@ pub(crate) fn softmax_sample_index<T>(
                     .map(|entry| (cost(entry) * scale - max_scaled).exp()),
             );
         } else {
+            // The span overflowed, or is so small that its reciprocal did: rescale the costs by
+            // their largest magnitude so the gaps keep their proportions.
             let magnitude = min_cost.abs().max(max_cost.abs());
             let min_normalized = min_cost / magnitude;
             let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
@@ -417,6 +419,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn subnormal_cost_gaps_sample_like_the_same_relative_gaps() {
+        // The reciprocal of this span overflows `f64`.
+        let tiny = [0.0, 1e-310, 2e-310];
+        let unit = [0.0, 1.0, 2.0];
+        let mut probs = Vec::new();
+        let picks = |costs: &[f64; 3], probs: &mut Vec<f64>| -> Vec<usize> {
+            (0..10)
+                .map(|i| softmax_sample_index(costs, |&c| c, 1.0, (i as f64 + 0.5) / 10.0, probs))
+                .collect()
+        };
+        assert_eq!(picks(&unit, &mut probs), vec![0, 0, 0, 0, 0, 1, 1, 1, 2, 2]);
+        assert_eq!(picks(&tiny, &mut probs), picks(&unit, &mut probs));
     }
 
     #[test]
