@@ -84,16 +84,19 @@ def _model_config(server_args: Any) -> Any:
 def sglang_model_has_recurrent_layers(server_args: Any) -> bool:
     """Whether SGLang serves this model with a MAMBA radix-cache component.
 
-    Heuristic, in order: the architecture is in SGLang's MAMBA radix-cache
-    list; SGLang's linear-attention registry knows the model; the HF text
-    config lists a recurrent layer type or a ``linear_attn_config``.
+    SGLang can select the Mamba cache through a model-specific override
+    (e.g. Inkling). Keep the config checks for versions without that flag
+    and for hybrid models with the radix cache disabled.
     """
+    if getattr(server_args, "uses_mamba_radix_cache", False) is True:
+        return True
     model_config = _model_config(server_args)
     hf_config = getattr(model_config, "hf_config", None)
     architectures = list(getattr(hf_config, "architectures", None) or [])
     if any(arch in sglang_mamba_radix_cache_archs() for arch in architectures):
         return True
-    if getattr(model_config, "linear_attn_registry_result", None) is not None:
+    registered = getattr(model_config, "linear_attn_registry_result", None)
+    if registered is not None and registered[0].uses_mamba_radix_cache:
         return True
     text_config = getattr(model_config, "hf_text_config", None) or hf_config
     for attr in ("layer_types", "layers_block_type"):

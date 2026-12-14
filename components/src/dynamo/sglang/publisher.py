@@ -253,6 +253,10 @@ class DynamoSglangPublisher:
         self.engine = engine
         self.server_args = config.server_args
         self.dynamo_args = config.dynamo_args
+        # A missing or null publisher skips init_kv_event_publish entirely.
+        self._recurrent_layout = sglang_recurrent_kv_layout(
+            self.server_args, enabled=recurrent_kv_events_enabled()
+        )
         self.generate_endpoint = generate_endpoint
         self.kv_worker_id = kv_worker_id
         self.metrics_publisher = WorkerMetricsPublisher()
@@ -402,9 +406,7 @@ class DynamoSglangPublisher:
             List of KvEventPublisher instances if KV event publishing is enabled,
             empty list otherwise.
         """
-        recurrent_layout = sglang_recurrent_kv_layout(
-            self.server_args, enabled=recurrent_kv_events_enabled()
-        )
+        recurrent_layout = self._recurrent_layout
         if inventory_sources(self.engine):
             # The versioned state agent consumes the mixed framework/KVCR
             # stream. The legacy normalizer rejects independently owned events.
