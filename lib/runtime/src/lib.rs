@@ -42,6 +42,9 @@ pub mod system_health;
 pub mod telemetry;
 #[cfg(test)]
 mod test_utils;
+#[cfg(test)]
+#[path = "test_utils/tests.rs"]
+mod test_utils_tests;
 pub mod tls_utils;
 pub mod traits;
 pub mod transports;

@@ -6641,6 +6641,12 @@ pub(super) fn get_model_readiness(
     let status = if readiness.ready {
         StatusCode::OK
     } else {
+        tracing::warn!(
+            status = %StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            model = %model_id,
+            reason = readiness.reason.as_deref().unwrap_or("model is not ready"),
+            "Model is not ready"
+        );
         StatusCode::SERVICE_UNAVAILABLE
     };
     Ok((status, Json(readiness)).into_response())
