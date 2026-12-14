@@ -9,10 +9,13 @@ Two rules apply, and a type can be under both.
 - **Anything a worker or router sends or receives follows N-2** in both directions (see `lib/frontend/llm/AGENTS.md`). That is everything under `worker`, and also the client request types: a text-input worker and the Triton sidecar deserialize `openai` and `tensor` requests as they are, with `nvext` inside them.
 - **Anything a client sends or receives follows the public API**: additive only. Read the [protocol field handling contract](../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/frontend/protocol-field-handling.md) before changing a field.
 
+**`experimental` is exempt from both rules.** A type there has no compatibility guarantee: Dynamo can change or remove it in any release, including its wire format between a frontend and a worker, so a frontend and a worker must run the same version to use it. The N-2 rules in `lib/frontend/llm/AGENTS.md` name this exception. Each experimental API has its own submodule, and `types::experimental` re-exports it, so that code depending on it names it.
+
 | Module | Holds | Other party |
 |--------|-------|-------------|
 | `openai`, `anthropic`, `tensor`, `nvext`, `codec` | Client requests and responses with their validation, strict schema, tool handling, stream parsing and aggregation; `nvext` is Dynamo's extension field and the header policy that fills it | Clients, and the workers that receive the request types |
 | `worker` | The frontend-to-worker contract: `PreprocessedRequest`, `LLMEngineOutput`, `BackendOutput`, sampling, stop and output options, routing hints, `AgentContext`, `RoutingData`, `TimingInfo`, metadata upload, decoded media; and what builds or checks it (the option provider traits, guided-decoding validation) | Dynamo workers and standalone routers at other versions |
+| `experimental` | APIs with no compatibility guarantee. `actions`: `ActionFrame` and `ActionResponse`, the frames of a robot action-policy session, relayed opaque | Engines and workers at the frontend's own version |
 | `request_state` | `RequestTracker`, `RequestPhase`, `MigrationState` | None. Messages carry these in `#[serde(skip)]` fields |
 | `annotations` | `LLMMetricAnnotation`, exchanged between the frontend's own stages on the response stream | None |
 | `agents`, `types`, `unified`, `systemone`, `response_merge` | Agent header capture and input-trigger classification, each API's request and response types (their engine aliases are in `dynamo_discovery::types`), the unified request view, SystemOne messages | As the messages they describe |
@@ -26,7 +29,7 @@ A frontend and its workers run at different versions during a rolling upgrade, t
 - **Adding an enum variant.** An older peer rejects a variant it does not know (`FinishReason`, `MultimodalData`). Add the variant to readers first and emit it one N-2 window later.
 - **Renaming, removing, retyping, or making a field required.** Not inside the N-2 window. A planned change waits until every version that needs the old shape is out of the window, with a `TODO(vX.Y)` naming the release, as `worker/preprocessor.rs` does for `input_trigger`.
 - **Tests.** Add a cross-version test next to the type for every change: the old shape deserializes into the new type, and the new type's output deserializes into the old shape.
-- **Where a type lives.** A type the worker contract carries is defined under `worker`, also when the client extension uses it too (`RouterParams`, `WorkerIdInfo`, `TimingInfo`); `nvext` imports it. State that stays in the frontend process goes in `request_state`, behind a `#[serde(skip)]` field.
+- **Where a type lives.** A type the worker contract carries is defined under `worker`, also when the client extension uses it too (`RouterParams`, `WorkerIdInfo`, `TimingInfo`); `nvext` imports it. State that stays in the frontend process goes in `request_state`, behind a `#[serde(skip)]` field. A type of an experimental API goes under `experimental`, not `worker`, also when a worker reads or writes it.
 
 ## Test
 

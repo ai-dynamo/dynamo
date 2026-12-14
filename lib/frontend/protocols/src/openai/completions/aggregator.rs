@@ -184,6 +184,8 @@ impl From<DeltaChoice> for dynamo_protocols::types::Choice {
         let finish_reason = delta.finish_reason.map(Into::into);
 
         let mut choice = dynamo_protocols::types::Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             index: delta.index,
             text: delta.text,
             finish_reason,
@@ -257,6 +259,8 @@ mod tests {
             usage: None,
             system_fingerprint: None,
             choices: vec![dynamo_protocols::types::Choice {
+                prompt_token_ids: None,
+                token_ids: None,
                 index,
                 text: text.to_string(),
                 finish_reason,
@@ -326,10 +330,6 @@ mod tests {
         let choice = &response.inner.choices[0];
         assert_eq!(choice.index, 0);
         assert_eq!(choice.text, "Hello,".to_string());
-        assert_eq!(
-            choice.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Length)
-        );
         assert_eq!(
             choice.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Length)
@@ -413,12 +413,16 @@ mod tests {
             system_fingerprint: None,
             choices: vec![
                 dynamo_protocols::types::Choice {
+                    prompt_token_ids: None,
+                    token_ids: None,
                     index: 0,
                     text: "Choice 0".to_string(),
                     finish_reason: Some(dynamo_protocols::types::CompletionFinishReason::Stop),
                     logprobs: None,
                 },
                 dynamo_protocols::types::Choice {
+                    prompt_token_ids: None,
+                    token_ids: None,
                     index: 1,
                     text: "Choice 1".to_string(),
                     finish_reason: Some(dynamo_protocols::types::CompletionFinishReason::Stop),
@@ -462,18 +466,10 @@ mod tests {
             choice0.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Stop)
         );
-        assert_eq!(
-            choice0.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Stop)
-        );
 
         let choice1 = &response.inner.choices[1];
         assert_eq!(choice1.index, 1);
         assert_eq!(choice1.text, "Choice 1".to_string());
-        assert_eq!(
-            choice1.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Stop)
-        );
         assert_eq!(
             choice1.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Stop)
