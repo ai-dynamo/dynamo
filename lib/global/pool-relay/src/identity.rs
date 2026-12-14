@@ -184,11 +184,17 @@ pub(crate) enum KvQueryHashFormat {
 }
 
 impl KvQueryHashFormat {
-    pub(crate) const fn from_enable_eagle(enable_eagle: bool) -> Self {
-        if enable_eagle {
-            Self::DynamoEagleV1
-        } else {
-            Self::DynamoStandardV1
+    /// Format for a worker whose block hashes also cover `lookahead_tokens` tokens after
+    /// each block. Only plain (0) and Eagle (1) windows have a query format.
+    pub(crate) const fn from_lookahead_tokens(
+        lookahead_tokens: u32,
+    ) -> Result<Self, KvQuerySemanticsError> {
+        match lookahead_tokens {
+            0 => Ok(Self::DynamoStandardV1),
+            1 => Ok(Self::DynamoEagleV1),
+            _ => Err(KvQuerySemanticsError::UnsupportedHashLookahead(
+                lookahead_tokens,
+            )),
         }
     }
 
@@ -250,6 +256,8 @@ impl<'de> Deserialize<'de> for KvQuerySemantics {
 pub(crate) enum KvQuerySemanticsError {
     #[error("KV query block size must be nonzero")]
     ZeroBlockSize,
+    #[error("KV hash lookahead of {0} tokens has no query format; only 0 and 1 are supported")]
+    UnsupportedHashLookahead(u32),
 }
 
 /// Worker role declared by a model deployment card for one serving endpoint.
@@ -529,8 +537,12 @@ mod tests {
             Err(KvQuerySemanticsError::ZeroBlockSize)
         );
 
-        let standard = KvQueryHashFormat::from_enable_eagle(false);
-        let eagle = KvQueryHashFormat::from_enable_eagle(true);
+        let standard = KvQueryHashFormat::from_lookahead_tokens(0).unwrap();
+        let eagle = KvQueryHashFormat::from_lookahead_tokens(1).unwrap();
+        assert_eq!(
+            KvQueryHashFormat::from_lookahead_tokens(3),
+            Err(KvQuerySemanticsError::UnsupportedHashLookahead(3))
+        );
         assert_eq!(standard, KvQueryHashFormat::DynamoStandardV1);
         assert_eq!(eagle, KvQueryHashFormat::DynamoEagleV1);
         assert_eq!(standard.identity_version(), 1);

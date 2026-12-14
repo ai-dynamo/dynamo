@@ -274,7 +274,12 @@ class _TextPrefill:
         self._committed = False
         self._updated = asyncio.Event()
         self.task: asyncio.Task[HeldTextRequest | None] = asyncio.create_task(
-            factory(messages, self.updates(), tool_options or {})
+            factory(
+                messages,
+                self.updates(),
+                tool_options or {},
+                lambda: self._committed,
+            )
         )
 
     async def updates(self) -> AsyncGenerator[str, None]:
