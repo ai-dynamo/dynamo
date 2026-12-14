@@ -68,15 +68,15 @@ impl Controller {
         // below exit_threshold although no worker has a free slot, and a wave can fill the cache-hit
         // workers before the imbalance reaches enter_threshold. A full worker therefore both engages
         // and holds the loop.
-        let configured_capacity = self.params.slot_capacity.map(u64::from);
         let saturated = snapshot
             .active_requests
             .iter()
             .enumerate()
             .any(|(idx, &active)| {
-                let capacity = configured_capacity
-                    .or_else(|| snapshot.slot_capacities.get(idx).copied().flatten());
-                capacity.is_some_and(|slots| active >= slots as f64 * self.params.saturation_hold)
+                let advertised = snapshot.slot_capacities.get(idx).copied().flatten();
+                self.params
+                    .saturation_requests(advertised)
+                    .is_some_and(|full| active >= full)
             });
 
         // Hysteresis with dwell: enter above enter_threshold or on a full worker, leave below

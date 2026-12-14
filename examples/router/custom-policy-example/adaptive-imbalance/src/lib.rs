@@ -214,12 +214,14 @@ impl Parameters {
         Duration::from_millis(self.stale_after_ms)
     }
 
-    /// In-flight requests at which a worker counts as full when `slot_capacity` is explicitly
-    /// configured, or `None` when falling back to each worker's advertised `max_num_seqs`.
-    #[cfg(test)]
-    pub(crate) fn saturation_requests(&self) -> Option<f64> {
+    /// In-flight requests at which a worker counts as full: `saturation_hold` of its sequence
+    /// slots, which are `slot_capacity` when the YAML sets it and the worker's `advertised`
+    /// `max_num_seqs` otherwise. `None` when neither is known, so that worker is never full.
+    pub(crate) fn saturation_requests(&self, advertised: Option<u64>) -> Option<f64> {
         self.slot_capacity
-            .map(|slots| f64::from(slots) * self.saturation_hold)
+            .map(u64::from)
+            .or(advertised)
+            .map(|slots| slots as f64 * self.saturation_hold)
     }
 
     /// The baseline cost weights and temperature: the router configuration with any overrides
@@ -425,15 +427,21 @@ mod tests {
     }
 
     #[test]
-    fn yaml_slot_hold_is_off_by_default_and_set_from_slot_capacity() {
+    fn yaml_slot_capacity_overrides_the_advertised_slots_in_the_full_threshold() {
         let defaults = parse("{}").unwrap();
         assert_eq!(defaults.slot_capacity, None);
-        assert_eq!(defaults.saturation_requests(), None);
+        assert_eq!(defaults.saturation_requests(None), None);
+        assert_eq!(defaults.saturation_requests(Some(64)), Some(64.0 * 0.85));
 
         let held = parse("slot_capacity: 32").unwrap();
-        assert_eq!(held.saturation_requests(), Some(32.0 * 0.85));
+        assert_eq!(held.saturation_requests(None), Some(32.0 * 0.85));
+        assert_eq!(
+            held.saturation_requests(Some(64)),
+            Some(32.0 * 0.85),
+            "the YAML value wins over the advertised one"
+        );
         let custom = parse("slot_capacity: 32\nsaturation_hold: 0.5").unwrap();
-        assert_eq!(custom.saturation_requests(), Some(16.0));
+        assert_eq!(custom.saturation_requests(None), Some(16.0));
         assert!(parse("slot_capacity: -1").is_err());
     }
 
