@@ -242,3 +242,24 @@ class TestInputParamManagerReasoningInjection:
         called_messages = tokenizer.apply_chat_template.call_args[0][0]
         assert called_messages[0]["reasoning_content"] == "thinking..."
         assert called_messages[0]["content"] == "Hi."
+
+
+class TestInputParamManagerNullTemplateKwargs:
+    """A null chat_template_kwargs / chat_template_args means "not set"."""
+
+    @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
+    def test_null_template_kwargs_are_ignored(self, key):
+        from unittest.mock import MagicMock
+
+        from dynamo.common.utils.input_params import InputParamManager
+
+        tokenizer = MagicMock()
+        tokenizer.chat_template = ""
+        tokenizer.apply_chat_template = MagicMock(return_value="rendered")
+
+        mgr = InputParamManager(tokenizer)
+        request = {"messages": [{"role": "user", "content": "Hi"}], key: None}
+
+        assert mgr.get_input_param(request, use_tokenizer=True) == "rendered"
+        extra = tokenizer.apply_chat_template.call_args[1]
+        assert extra == {"tokenize": False, "add_generation_prompt": True}
