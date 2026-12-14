@@ -195,6 +195,6 @@ spec:
         volumes:
         - name: shared-model-cache
           persistentVolumeClaim:
-            claimName: shared-model-cache
+            claimName: dsv41-flash-1017-model-cache
         - name: vllm-cache
           emptyDir: {}

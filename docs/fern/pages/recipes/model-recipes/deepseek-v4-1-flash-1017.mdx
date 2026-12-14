@@ -143,7 +143,7 @@ kubectl create secret generic hf-token-secret \
   -n ${NAMESPACE}
 ```
 
-Create the model cache and download the checkpoint. Edit `storageClassName` in `model-cache.yaml` to a ReadWriteMany class on your cluster. The Job pins snapshot `1bae0e1088993b9b82de08f59de5be5a34e42170`, which the workers also load by revision.
+Create the model cache and download the checkpoint. The PVC is `dsv41-flash-1017-model-cache`, separate from the DeepSeek-V4.1-Flash recipe's `shared-model-cache`, so both recipes can run in one namespace. Edit `storageClassName` in `model-cache.yaml` to a ReadWriteMany class on your cluster. The Job pins snapshot `1bae0e1088993b9b82de08f59de5be5a34e42170`, which the workers also load by revision.
 
 ```bash
 kubectl apply -f recipes/deepseek-v4.1-flash-1017/model-cache/model-cache.yaml -n ${NAMESPACE}

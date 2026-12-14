@@ -16,7 +16,7 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: shared-model-cache
+  name: dsv41-flash-1017-model-cache
 spec:
   accessModes:
     - ReadWriteMany

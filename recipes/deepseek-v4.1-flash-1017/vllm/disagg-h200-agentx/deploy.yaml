@@ -205,8 +205,10 @@ spec:
           - prefill
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557","enable_kv_cache_events":true}'
+          # vLLM reads kv_load_failure_policy only from this outer config: a failed pool load recomputes the
+          # prefix instead of failing the request (the NIXL producer never loads).
           - --kv-transfer-config
-          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true}}]}}'
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true}}]}}'
           - --model
           - deepseek-ai/DeepSeek-V4.1-Flash-1017
           - --revision
@@ -299,7 +301,7 @@ spec:
         volumes:
         - name: model-cache
           persistentVolumeClaim:
-            claimName: shared-model-cache
+            claimName: dsv41-flash-1017-model-cache
         - name: pip-cache
           emptyDir: {}
         - name: mooncake-client
@@ -440,7 +442,7 @@ spec:
         volumes:
         - name: model-cache
           persistentVolumeClaim:
-            claimName: shared-model-cache
+            claimName: dsv41-flash-1017-model-cache
         - name: vllm-cache
           emptyDir: {}
         - name: pip-cache

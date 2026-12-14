@@ -192,7 +192,7 @@ spec:
           resourceClaimTemplateName: dsv41-flash-gb300-disagg-compute-domain-channel
         volumes:
         - name: shared-model-cache
-          persistentVolumeClaim: {claimName: shared-model-cache}
+          persistentVolumeClaim: {claimName: dsv41-flash-1017-model-cache}
   - name: DecodeWorker
     type: decode
     runtimeVersionOverride: 1.7.0
@@ -309,5 +309,5 @@ spec:
           resourceClaimTemplateName: dsv41-flash-gb300-disagg-compute-domain-channel
         volumes:
         - name: shared-model-cache
-          persistentVolumeClaim: {claimName: shared-model-cache}
+          persistentVolumeClaim: {claimName: dsv41-flash-1017-model-cache}
 
