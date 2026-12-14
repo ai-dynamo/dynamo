@@ -1248,6 +1248,26 @@ navigation:
         contents:
           - page: Overview
             path: ../pages-v1.6.0/reference/nixl-connect/overview.mdx
+      - section: Enterprise Support
+        icon: badge-check
+        slug: enterprise
+        collapsed: true
+        contents:
+          - page: Overview
+            path: ../pages-v1.6.0/enterprise/overview.mdx
+            slug: overview
+          - page: Supported Artifacts
+            path: ../pages-dev/reference/general/enterprise-supported-artifacts.mdx
+            slug: supported-artifacts
+          - page: Install
+            path: ../pages-v1.6.0/enterprise/install.mdx
+            slug: install
+          - page: Support Coverage
+            path: ../pages-v1.6.0/enterprise/support-coverage.mdx
+            slug: support-coverage
+          - page: Scope Boundaries
+            path: ../pages-v1.6.0/enterprise/scope-boundaries.mdx
+            slug: scope-boundaries
   - tab: blog
     layout:
       # Three siblings at the top of the tab: the partner list, the papers, and
