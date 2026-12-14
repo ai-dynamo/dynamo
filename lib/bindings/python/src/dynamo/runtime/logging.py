@@ -297,13 +297,16 @@ class NonBlockingStreamHandler(logging.StreamHandler):
         done.wait(max(0.0, deadline - time.monotonic()))
 
     def close(self) -> None:
-        if not self._writes_directly():
-            try:
-                self._queue.put_nowait(self._STOP)
-            except queue.Full:
-                # The writer exits once it has drained the queue.
-                pass
-        self._closed = True
+        # handle() holds self.lock around emit(), so taking it here keeps a
+        # record that emit() is about to queue from landing behind _STOP.
+        with self.lock:
+            if not self._writes_directly():
+                try:
+                    self._queue.put_nowait(self._STOP)
+                except queue.Full:
+                    # The writer exits once it has drained the queue.
+                    pass
+            self._closed = True
         super().close()
 
 

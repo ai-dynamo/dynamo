@@ -427,6 +427,39 @@ def test_flush_waits_for_queued_lines(make_handler):
     assert stream.getvalue().count("\n") == 1000
 
 
+def test_close_does_not_strand_a_record_being_queued(make_handler):
+    """A record that emit() is queueing when close() runs is still written."""
+    stream = io.StringIO()
+    handler = make_handler(stream)
+    in_put = threading.Event()
+    release = threading.Event()
+
+    put_nowait = handler._queue.put_nowait
+
+    def pausing_put_nowait(item):
+        # Hold a log line between emit()'s closed check and the actual put.
+        if isinstance(item, str):
+            in_put.set()
+            assert release.wait(timeout=5)
+        put_nowait(item)
+
+    handler._queue.put_nowait = pausing_put_nowait
+    logged = _log_in_thread(handler, [_record(0)])
+    assert in_put.wait(timeout=5)
+
+    closer = threading.Thread(target=handler.close, daemon=True)
+    closer.start()
+    # Without the lock, close() queues _STOP ahead of the record and returns.
+    closer.join(timeout=0.5)
+    release.set()
+    assert logged.wait(timeout=5)
+    closer.join(timeout=5)
+    assert not closer.is_alive()
+    handler._thread.join(timeout=5)
+
+    assert stream.getvalue() == VllmColorFormatter().format(_record(0)) + "\n"
+
+
 def test_exit_flush_is_bounded_on_stalled_stream(
     gated_stream, make_handler, monkeypatch
 ):
