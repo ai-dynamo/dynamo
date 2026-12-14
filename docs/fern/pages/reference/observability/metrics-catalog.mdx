@@ -372,7 +372,7 @@ The `reason` values of `dynamo_component_kv_publisher_zmq_filtered_events_total`
 | `unsupported_ownership` | The event's `ownership` is `kvcr`. The KV state agent publishes those events, not the worker's own publisher. |
 | `unknown_ownership` | The event's `ownership` value is not recognized. |
 | `ambiguous_cache_namespace` | A store that takes its cache namespace from a parent block stored under conflicting namespaces. |
-| `non_main_attention_kind` | The event names a KV cache group kind that the Router does not index, such as a sliding-window group or a recurrent group. |
+| `non_main_attention_kind` | The event names a KV cache group kind that the router does not index, such as a sliding-window group or a recurrent group. |
 | `non_main_attention_group` | The same, for an event that names only its group index. The kind comes from an earlier store of that group. |
 | `unknown_kind` | The event's KV cache group kind is not recognized. |
 | `unlearned_group_idx` | The event names only a group index, and no earlier store gave that group's kind. |
