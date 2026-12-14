@@ -2354,45 +2354,23 @@ async def test_prefill_emits_attempt_cache_reuse(monkeypatch, cached_tokens, n):
     "shutting_down", [True, False], ids=["planned-shutdown", "engine-crash"]
 )
 async def test_prefill_engine_dead_during_iteration_exits_only_outside_shutdown(
-    monkeypatch, shutting_down
+    monkeypatch, shutting_down, prefill_probe_handler
 ):
     # The engine call starts when the prefill generator is first iterated, so
     # the error must be caught around the loop, not only around its creation.
-    handler = mod.PrefillWorkerHandler.__new__(mod.PrefillWorkerHandler)
+    handler = prefill_probe_handler
     request = {"token_ids": [1, 2, 3]}
 
-    async def dead_responses():
+    async def dead_responses(*args, **kwargs):
         raise EngineDeadError("engine dead")
         yield
 
-    handler._multimodal_request_processor = SimpleNamespace(
-        prepare_input=AsyncMock(
-            return_value=PreparedMultimodalInput(
-                request=request, multi_modal_data=None, mm_processor_kwargs=None
-            )
-        ),
-    )
-    handler._build_prompt_from_request = MagicMock(
-        return_value={"prompt_token_ids": request["token_ids"]}
-    )
-    handler.default_sampling_params = {}
-    handler.model_max_len = 128
-    handler.config = SimpleNamespace(enable_rl=False)
-    handler.engine_client = MagicMock()
-    handler._resolve_lora_request = MagicMock(return_value=None)
-    handler._to_local_dp_rank = MagicMock(return_value=None)
-    handler._abort_monitor = MagicMock(return_value=nullcontext())
-    handler._generate_with_lora_admission_lock = MagicMock(
-        return_value=dead_responses()
-    )
+    handler.engine_client.generate.side_effect = dead_responses
     handler.runtime = MagicMock()
     handler.shutdown_event = asyncio.Event()
     if shutting_down:
         handler.shutdown_event.set()
     monkeypatch.setattr(mod, "make_kv_connector_protocol", lambda _: MagicMock())
-    monkeypatch.setattr(
-        mod, "build_sampling_params", lambda *args, **kwargs: mod.SamplingParams()
-    )
     exit_mock = MagicMock(side_effect=SystemExit(1))
     monkeypatch.setattr(mod.os, "_exit", exit_mock)
 
