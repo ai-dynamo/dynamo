@@ -932,7 +932,6 @@ mod tests {
 
     #[test]
     fn a_case_applies_allowed_workers_taints_and_unobserved_load() {
-        #[derive(Debug)]
         struct ObservedWorker {
             load_available: bool,
             preferred_taint_multiplier: Option<f64>,
@@ -954,7 +953,6 @@ mod tests {
             ) -> Result<usize, WorkerSelectionPolicyError> {
                 let loads = input.load().expect("declared LOAD");
                 let mut seen = self.seen.lock().unwrap();
-                seen.clear();
                 for (row, candidate) in input.candidates().iter().enumerate() {
                     seen.insert(
                         candidate.worker().worker_id,
