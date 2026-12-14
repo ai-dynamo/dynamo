@@ -5,21 +5,16 @@
 
 mod inputs;
 mod progress;
-pub mod runtime;
-mod view;
+mod runtime;
+
 pub use inputs::RequestClassifierContext;
 pub use progress::{RequestProgress, RequestProgressUpdater};
 pub use runtime::{ClassificationError, RequestClassifierRuntime, RequestLifecycle};
-#[cfg(test)]
-pub(crate) use view::NoWorkers;
-pub use view::{WorkerCacheView, WorkerLoadView, WorkerView};
 
-use crate::placement::LaneKey;
 use std::error::Error;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dynamo_tokens::SequenceHash;
 use tokio::time::Instant;
 
 use dynamo_router_protocol::columns::WorkerInputs;
@@ -27,7 +22,11 @@ use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::BusyThresholds;
+use dynamo_tokens::SequenceHash;
+use dynamo_worker_selection::host::{CallerHints, request_info};
+use dynamo_worker_selection::{RequestInfo, WorkerCandidates};
 
+use crate::lane_key::LaneKey;
 use crate::queue::QueueSnapshot;
 
 #[derive(Debug)]
@@ -43,7 +42,8 @@ pub struct ClassifyRequest {
     progress: RequestProgress,
     session_context: Option<SessionContext>,
     pinned_worker: Option<WorkerWithDpRank>,
-    reject_thresholds: Option<BusyThresholds>,
+    caller_hints: CallerHints,
+    reject_thresholds: BusyThresholds,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,86 +58,24 @@ pub struct ClassificationOverrides {
 }
 
 impl ClassifyRequest {
-    #[cfg(test)]
-    pub fn new(input_tokens: usize, initial_cached_tokens: usize) -> Self {
-        Self::with_timing(input_tokens, initial_cached_tokens, Instant::now())
-    }
-
-    /// A classification input for plugin tests and benchmarks: `input_tokens` with no cached
-    /// prefix, an optional request id, and an optional session.
-    #[cfg(any(test, feature = "testing", feature = "bench"))]
-    pub fn for_test(
-        input_tokens: usize,
-        request_id: Option<&str>,
-        session_context: Option<SessionContext>,
-    ) -> Self {
-        let mut request = Self::with_timing(input_tokens, 0, Instant::now());
-        request.request_id = request_id.map(str::to_owned);
-        request.session_context = session_context;
-        request
-    }
-
-    pub fn with_timing(
-        input_tokens: usize,
-        initial_cached_tokens: usize,
-        ingress_at: Instant,
-    ) -> Self {
-        Self {
-            classification_id: 0,
-            request_id: None,
-            policy_class: None,
-            overrides: ClassificationOverrides::default(),
-            ingress_at,
-            input_tokens,
-            initial_cached_tokens,
-            sequence_hashes: None,
-            progress: RequestProgress::new(input_tokens).0,
-            session_context: None,
-            pinned_worker: None,
-            reject_thresholds: None,
-        }
-    }
-
-    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
-        self.request_id = Some(request_id.into());
-        self
-    }
-
-    pub fn with_initial_policy_class(mut self, policy_class: impl Into<String>) -> Self {
-        self.policy_class = Some(policy_class.into());
-        self
-    }
-
-    pub fn with_session_context(mut self, session_context: SessionContext) -> Self {
-        self.session_context = Some(session_context);
-        self
-    }
-
-    pub fn with_pinned_worker(mut self, pinned_worker: Option<WorkerWithDpRank>) -> Self {
-        self.pinned_worker = pinned_worker;
-        self
-    }
-
-    /// Copy tracking hashes into storage owned by this classification attempt.
-    pub fn with_sequence_hashes(mut self, hashes: Option<&[SequenceHash]>) -> Self {
-        self.sequence_hashes = hashes.map(<[SequenceHash]>::to_vec);
-        self
-    }
-
-    /// The router-wide busy thresholds read when classification started.
-    pub fn with_busy_thresholds(mut self, reject: BusyThresholds) -> Self {
-        self.reject_thresholds = Some(reject);
-        self
-    }
-
     /// Router-wide busy thresholds, read when classification started. Selection skips a
     /// worker past them and rejects the request when none remains.
     pub fn reject_thresholds(&self) -> BusyThresholds {
-        self.reject_thresholds.unwrap_or_default()
+        self.reject_thresholds
     }
 
-    pub fn request_id(&self) -> Option<&str> {
-        self.request_id.as_deref()
+    /// The request facts every stage reads: the request id, the input length, the session,
+    /// the pinned worker, and the caller's expected output length and priorities. A view over
+    /// this request's own fields; nothing is copied.
+    #[inline]
+    pub fn info(&self) -> RequestInfo<'_> {
+        request_info(
+            self.request_id.as_deref(),
+            self.input_tokens,
+            self.session_context.as_ref(),
+            self.pinned_worker,
+            &self.caller_hints,
+        )
     }
 
     pub fn policy_class(&self) -> Option<&str> {
@@ -149,11 +87,6 @@ impl ClassifyRequest {
 
     pub fn set_policy_class(&mut self, policy_class: impl Into<String>) {
         self.overrides.policy_class = Some(policy_class.into());
-    }
-
-    /// Input sequence length in tokens, the size the scheduler uses.
-    pub fn isl_tokens(&self) -> usize {
-        self.input_tokens
     }
 
     /// Return the request's ordered active-tracking sequence hashes.
@@ -181,7 +114,9 @@ impl ClassifyRequest {
 
     /// Live context high-water mark, initialized from `input_tokens()` and raised
     /// by host observations of prompt plus generated tokens. This is not physical
-    /// KV occupancy. The host alone updates this request's counter.
+    /// KV occupancy. The host alone updates this request's counter. The same handle later
+    /// reports how the reply ended ([`RequestProgress::reply_tool_call`] and
+    /// [`RequestProgress::reply_single_choice_stop`]).
     pub fn progress(&self) -> &RequestProgress {
         &self.progress
     }
@@ -231,10 +166,6 @@ impl ClassifyRequest {
         self.overrides.worker_selection_target = Some(None);
     }
 
-    pub fn session_context(&self) -> Option<&SessionContext> {
-        self.session_context.as_ref()
-    }
-
     /// Queue the request in the lane keyed by `key` within its class, rather than in the
     /// class's shared heap or its worker's lane. Requests that share a key share a lane: one
     /// order, and a head that cannot dispatch holds only that lane. A classifier that returns a
@@ -244,32 +175,119 @@ impl ClassifyRequest {
     pub fn set_lane_key(&mut self, key: &str) {
         self.overrides.lane_key = Some(LaneKey::new(key));
     }
+}
 
-    /// The lane key set by [`Self::set_lane_key`], if any.
-    pub fn lane_key(&self) -> Option<LaneKey> {
+impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
+    fn with_timing(input_tokens: usize, initial_cached_tokens: usize, ingress_at: Instant) -> Self {
+        Self {
+            classification_id: 0,
+            request_id: None,
+            policy_class: None,
+            overrides: ClassificationOverrides::default(),
+            ingress_at,
+            input_tokens,
+            initial_cached_tokens,
+            sequence_hashes: None,
+            progress: RequestProgress::new(input_tokens).0,
+            session_context: None,
+            pinned_worker: None,
+            caller_hints: CallerHints::default(),
+            reject_thresholds: BusyThresholds::default(),
+        }
+    }
+
+    fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
+    }
+
+    fn with_initial_policy_class(mut self, policy_class: impl Into<String>) -> Self {
+        self.policy_class = Some(policy_class.into());
+        self
+    }
+
+    fn with_session_context(mut self, session_context: SessionContext) -> Self {
+        self.session_context = Some(session_context);
+        self
+    }
+
+    fn with_pinned_worker(mut self, pinned_worker: Option<WorkerWithDpRank>) -> Self {
+        self.pinned_worker = pinned_worker;
+        self
+    }
+
+    fn with_caller_hints(mut self, caller_hints: CallerHints) -> Self {
+        self.caller_hints = caller_hints;
+        self
+    }
+
+    fn with_sequence_hashes(mut self, hashes: Option<&[SequenceHash]>) -> Self {
+        self.sequence_hashes = hashes.map(<[SequenceHash]>::to_vec);
+        self
+    }
+
+    fn with_busy_thresholds(mut self, reject: BusyThresholds) -> Self {
+        self.reject_thresholds = reject;
+        self
+    }
+
+    fn lane_key(&self) -> Option<LaneKey> {
         self.overrides.lane_key
     }
 
-    /// Exact worker/rank required by the caller. A classifier's soft selection
-    /// target cannot override this pin.
-    pub fn pinned_worker(&self) -> Option<WorkerWithDpRank> {
-        self.pinned_worker
-    }
-
-    /// Only the explicit overrides feed the queue: cache eligibility is
-    /// recomputed from the current workers at enqueue, because worker state
-    /// may have changed while the classification was pending.
-    pub fn into_queue_inputs(self) -> ClassificationOverrides {
+    fn into_queue_inputs(self) -> ClassificationOverrides {
         self.overrides
     }
 }
 
 /// Error returned by [`RequestClassifier::classify`].
-pub type ClassifierError = dyn Error + Send + Sync + 'static;
+pub type RequestClassifierError = dyn Error + Send + Sync + 'static;
 
 /// Cause delivered to the classifier when a request aborts. Produced by the
 /// router or the worker path, not by the classifier.
 pub type AbortCause = dyn Error + Send + Sync + 'static;
+
+/// Optional per-request inputs a [`RequestClassifier`] declares.
+///
+/// The host reads [`RequestClassifier::required_request_inputs`] once at install and
+/// collects only the declared inputs, so classifiers that leave them unset pay zero
+/// overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestInputs(u8);
+
+impl RequestInputs {
+    /// Request no optional per-request inputs.
+    pub const NONE: Self = Self(0);
+    /// Request stable content hashes for complete prompt blocks and streamed output blocks
+    /// of choice 0. [`RequestProgress::prompt_sequence_hashes`] and
+    /// [`RequestProgress::output_sequence_hashes`] share the configured public or keyed
+    /// domain even when active-sequence load tracking is disabled or randomized.
+    pub const OUTPUT_HASHES: Self = Self(1 << 0);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl std::ops::BitOr for RequestInputs {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
 
 /// Request lifecycle events, delivered to [`RequestClassifier::on_event`] one
 /// at a time in lifecycle order. A terminal event can arrive without a prior
@@ -329,11 +347,11 @@ pub trait RequestClassifier: Send + 'static {
 
     /// `workers` covers every worker rank eligible for this request under its pin, allowed
     /// workers, availability, and routing constraints, in unspecified order, with the groups
-    /// [`Self::required_worker_inputs`] declares (`CACHE` and `LOAD`; other groups are
-    /// selection's and read as `None` here); it is empty when that is
-    /// [`WorkerInputs::NONE`]. Overloaded workers are included. Values come from the row
-    /// builder worker selection uses, so each group means the same thing here as in a filter
-    /// or scorer.
+    /// [`Self::required_worker_inputs`] declares; it is empty when that is
+    /// [`WorkerInputs::NONE`]. Overloaded workers are included. It is the same view of the same
+    /// rows that a worker-selection filter or scorer reads, so a value added to an input group
+    /// is readable here as well. A group that only a selection supplies (`KV_COPY`, resident
+    /// block counts) reads as `None`.
     ///
     /// The view is a snapshot taken for this call and is lent only for its duration: the host
     /// frees the rows when `classify` returns. Worker selection takes its own snapshot when it
@@ -344,12 +362,20 @@ pub trait RequestClassifier: Send + 'static {
     fn classify(
         &mut self,
         request: ClassifyRequest,
-        _workers: &dyn WorkerView,
-    ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+        _workers: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
         Ok(request)
     }
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
+
+    /// Declare optional per-request inputs the host should capture for this classifier.
+    ///
+    /// Read once at install. Defaults to [`RequestInputs::NONE`] so deployments pay zero
+    /// overhead when the active classifier does not request them.
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::NONE
+    }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router
     /// asks it about each queue head before dispatch and keeps a held head queued. Key the lane
@@ -367,16 +393,16 @@ pub trait RequestClassifier: Send + 'static {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct DispatchHead<'a> {
-    request_id: Option<&'a str>,
-    session_context: Option<&'a SessionContext>,
-    isl_tokens: usize,
-    pinned_worker: Option<WorkerWithDpRank>,
+    info: RequestInfo<'a>,
     policy_class: &'a str,
     queued_at: Instant,
 }
 
 impl<'a> DispatchHead<'a> {
-    /// Builds a head view. Hosts build one per queue head; plugin tests build them directly.
+    /// Builds a head view for a plugin's tests, with no expected output length and no
+    /// priority from the caller. To set them, build the head from a described request with
+    /// `SelectionCase::dispatch_head` in `dynamo_kv_router::plugins::testing`. The router
+    /// builds each head from the queued request through `host::dispatch_head`.
     pub fn new(
         request_id: Option<&'a str>,
         session_context: Option<&'a SessionContext>,
@@ -386,31 +412,36 @@ impl<'a> DispatchHead<'a> {
         queued_at: Instant,
     ) -> Self {
         Self {
-            request_id,
-            session_context,
-            isl_tokens,
-            pinned_worker,
+            info: request_info(
+                request_id,
+                isl_tokens,
+                session_context,
+                pinned_worker,
+                &CallerHints::NONE,
+            ),
             policy_class,
             queued_at,
         }
     }
 
-    pub fn request_id(&self) -> Option<&'a str> {
-        self.request_id
+    pub(crate) fn from_info(
+        info: RequestInfo<'a>,
+        policy_class: &'a str,
+        queued_at: Instant,
+    ) -> Self {
+        Self {
+            info,
+            policy_class,
+            queued_at,
+        }
     }
 
-    pub fn session_context(&self) -> Option<&'a SessionContext> {
-        self.session_context
-    }
-
-    /// Input sequence length in tokens, the size the scheduler uses.
-    pub fn isl_tokens(&self) -> usize {
-        self.isl_tokens
-    }
-
-    /// Exact worker/rank required by the caller. A `Go` target cannot override this pin.
-    pub fn pinned_worker(&self) -> Option<WorkerWithDpRank> {
-        self.pinned_worker
+    /// The request facts every stage reads: the request id, the input length, the session,
+    /// the pinned worker, which a `Go` target cannot override, and the caller's expected
+    /// output length and priorities.
+    #[inline]
+    pub fn info(&self) -> RequestInfo<'a> {
+        self.info
     }
 
     /// Name of the policy class whose queue holds this head.
@@ -429,14 +460,28 @@ impl<'a> DispatchHead<'a> {
 pub enum DispatchDecision {
     /// Dispatch now. `target` replaces the request's soft affinity target unless the request
     /// carries a hard pin; a custom selector may still pick another eligible worker, and
-    /// `Sent` reports the result.
-    Go { target: Option<WorkerWithDpRank> },
+    /// `Sent` reports the result. `backend_priority`, when `Some`, overrides the request's
+    /// engine-facing priority at dispatch time (after queue wait).
+    Go {
+        target: Option<WorkerWithDpRank>,
+        backend_priority: Option<i32>,
+    },
     /// Keep the head queued. The host asks again when [`DispatchRecheck::notify`] is called,
     /// when the worker set changes, and no later than `until` when it is set. A worker freeing
     /// capacity does not re-ask a held head: the gate knows what it waits for and must `notify`
     /// when that happens. An `until` that is not in the future arms no timer: the head waits for
     /// a `notify`.
     Hold { until: Option<Instant> },
+}
+
+impl DispatchDecision {
+    /// Convenience constructor for a `Go` decision without a dispatch-time backend priority.
+    pub const fn go(target: Option<WorkerWithDpRank>) -> Self {
+        Self::Go {
+            target,
+            backend_priority: None,
+        }
+    }
 }
 
 /// Wakes the router queue to ask the gate about its held heads again. Cheap to clone and to
@@ -478,6 +523,16 @@ impl std::fmt::Debug for DispatchRecheck {
 /// the host takes the head out of the queue to admit it; admission can still fail, and the
 /// request's lifecycle then ends with [`ClassifyEvent::Aborted`] as for any other failure.
 pub trait DispatchGate: Send + Sync + 'static {
+    /// Before a dispatch pass, a gate that ranks keyed lanes can probe candidates in
+    /// preference order. The host accepts only the current head with room on its target.
+    /// Pass the key used to classify the request and stop at the first accepted candidate.
+    /// A readiness probe can run this hook too. Only a dispatch pass wakes the chosen lane.
+    fn prepare(
+        &self,
+        _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+    ) {
+    }
+
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision;
 
     /// The host took `head` out of the queue for admission with `target`, the `Go` target

@@ -17,13 +17,14 @@ from dynamo.common.kv_state_agent import (
     validate_advertise_host,
     worker_raw_topic,
 )
+from dynamo.common.utils.env import env_bool
 from dynamo.llm import KvStateAttachmentOwner, WorkerType
 from dynamo.runtime import Endpoint
 
 from .cache_info import get_configured_kv_event_block_size
 from .constants import DisaggregationMode
 from .dp_topology import get_dp_range_for_worker
-from .kv_hints import resolve_kv_transfer_hint_sources
+from .kv_hints import kvcr_inventory_is_process_local, resolve_kv_transfer_hint_sources
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,10 @@ def state_agent_settings_from_engine_args(
 def validate_state_agent_worker(config: Any) -> None:
     if state_agent_settings(config) is None:
         return
+    if env_bool("DYN_VLLM_RECURRENT_KV_EVENTS"):
+        raise ValueError(
+            "Recurrent KV events require a direct publisher; state-agent capability negotiation is not supported yet"
+        )
     unsupported = None
     if config.headless:
         unsupported = "headless"
@@ -172,6 +177,9 @@ async def start_attachment_owner(
     kv_state_endpoint = config.kv_state_endpoint or (
         f"{config.namespace}/{config.component}/{config.endpoint}"
     )
+    # Without a KVCR memory service the pool dies with this engine, so the
+    # state agent must drop its inventory when the engine detaches.
+    process_local_inventory = kvcr_inventory_is_process_local(config.engine_args)
     descriptors = []
     for rank in sorted(expected_ranks):
         cache_owner_id = settings.cache_owner_ids[rank]
@@ -193,6 +201,7 @@ async def start_attachment_owner(
                 "raw_topic": raw_topic,
                 "image_token_id": image_token_id,
                 "video_token_id": video_token_id,
+                "process_local_inventory": process_local_inventory,
                 "router_hint_source": (
                     {
                         "source_control_endpoint": kv_transfer_hint_source.source_control_endpoint,

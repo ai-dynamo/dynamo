@@ -21,7 +21,7 @@ retained beyond the deployment ledger.
 
 ```bash
 kubectl --context "${KUBE_CONTEXT}" get namespace "${NAMESPACE}"
-# CRD presence gate: a Forbidden here is tolerated because deploy-dynamo-recipe's server
+# CRD presence gate: a Forbidden here is tolerated because dynamo-deploy-recipe's server
 # dry-run re-checks it authoritatively; a confirmed absence stops before any mutation.
 crds="$(kubectl --context "${KUBE_CONTEXT}" get crd 2>&1 || true)"
 case "${crds}" in
@@ -53,13 +53,13 @@ kubectl --context "${KUBE_CONTEXT}" get pvc -n "${NAMESPACE}"
 Run model download and validation jobs when present. Read each Job name from its manifest's `metadata.name`; never infer
 the resource name from the filename. A recipe may ship variant-specific download manifests (for example
 `model-download-fp8.yaml` and `model-download-nvfp4.yaml`); select the one matching the assigned DGD and copy it into
-`applied_manifests/` as `model-download.yaml`, per `deploy-dynamo-recipe`. Skip a block when the recipe ships no such
+`applied_manifests/` as `model-download.yaml`, per `dynamo-deploy-recipe`. Skip a block when the recipe ships no such
 job.
 
 ```bash
 kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-download.yaml" -n "${NAMESPACE}"
 # Poll the job true condition with a bounded loop (Complete -> proceed, Failed -> exit 1); a Failed job must
-# fail fast, not burn the timeout. Use the scripted poll block from deploy-dynamo-recipe SKILL.md.
+# fail fast, not burn the timeout. Use the scripted poll block from dynamo-deploy-recipe SKILL.md.
 
 kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-validate.yaml" -n "${NAMESPACE}"
 # Same bounded Complete/Failed poll as the download job (60 min bound).
@@ -94,7 +94,7 @@ Find the frontend service:
 kubectl --context "${KUBE_CONTEXT}" get svc -n "${NAMESPACE}" | grep frontend
 ```
 
-Port-forward and smoke-test using the single gated script in `deploy-dynamo-recipe`'s SKILL.md ("Run the
+Port-forward and smoke-test using the single gated script in `dynamo-deploy-recipe`'s SKILL.md ("Run the
 port-forward and the smoke test in ONE shell session"): it backgrounds the port-forward with a readiness poll and
 trap teardown, captures HTTP status codes separately from response bodies, stores the bodies under
 `${DEPLOY_ROOT}/smoke/`, and exits non-zero on any failed gate. Do not reconstruct the smoke test from memory;
