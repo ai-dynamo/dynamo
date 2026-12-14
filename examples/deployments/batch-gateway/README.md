@@ -148,3 +148,53 @@ If `model` is a served alias, also set `readinessModel` to the primary served na
 For error and cancellation examples, run `run_example.py` without `--success-only`. Cancelling a job does not interrupt inference requests already accepted by Dynamo.
 
 Keep inference workers ready for this example. Async checks model readiness before dispatching requests, but this chart does not add backlog-driven Planner scaling or scale-from-zero.
+
+## Run Nemotron Parse 3.5
+
+`profile-parse.yaml` connects Batch to a Nemotron Parse 3.5 DGD that you deploy separately; this example doesn't include a Parse DGD. The setup below was tested with model revision `62cb1e4ba153d113ff64aaf2be6e068c377cf53c`, the `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0` image (vLLM 0.33.0) for the frontend and workers, and Docker-hosted workers rather than an operator-managed DGD. Runs of up to 769 pages used Batch Gateway v1.0.1 and Async v1.0.0; with the versions this chart pins, Parse was tested only on small runs. Newer vLLM versions, including the one in this checkout, are untested with Parse.
+
+The model's vLLM plugin (the `nemotron-parse` package in the model repository) must be installed in the worker image. At the tested revision it checks for vLLM `>=0.25.0,<0.33`, transformers `>=5.14.1,<5.20` and huggingface-hub `>=1.24.0,<2`, and stops the worker if any version is outside its range. On vLLM 0.33.0 the plugin needs two changes: widen the vLLM bound, and make its `SpeculativeConfig.hf_config_override` wrapper accept and forward the extra arguments that vLLM 0.33 passes.
+
+Mount `nemotron-parse-chat-template.jinja` into the worker and start it with the model's reference settings plus the Dynamo-specific ones:
+
+```bash
+python3 -m dynamo.vllm \
+  --model nvidia/Nemotron-3.5-Parse \
+  --revision 62cb1e4ba153d113ff64aaf2be6e068c377cf53c \
+  --served-model-name nvidia/Nemotron-3.5-Parse \
+  --trust-remote-code \
+  --dtype bfloat16 \
+  --distributed-executor-backend uni \
+  --max-model-len 16384 \
+  --max-num-seqs 192 \
+  --max-num-batched-tokens 16384 \
+  --no-enable-prefix-caching \
+  --limit-mm-per-prompt '{"image":1}' \
+  --enable-multimodal \
+  --custom-jinja-template /path/to/nemotron-parse-chat-template.jinja
+```
+
+- `--served-model-name nvidia/Nemotron-3.5-Parse`: clients such as NeMo Retriever choose the Parse 3.5 request format from this name. The profile's `model` must match it.
+- `--enable-multimodal`: without it, requests with images fail with HTTP 400.
+- `--custom-jinja-template`: the frontend tokenizes the prompt itself, and the template shipped with the model only echoes text content, so vLLM fails the request with HTTP 500. The template in this directory emits `<pad>\n` for the image, then the text, which matches the prompt that `vllm serve` builds.
+- On H100 GPUs, the model's serving guide also adds `--attention-config '{"flash_attn_version":3}'`. Leave it out on GPUs without FlashAttention 3 support, such as L40S. Lower `--max-num-seqs` if the GPU has less memory.
+
+Add `--batch-gateway-url` to the frontend as described in [Use an Existing DGD](#use-an-existing-dgd). The profile targets a DGD named `nemotron-parse` in the `dynamo-batch-parse` namespace; change both to match your deployment, and install the release in the same namespace. Create the `dynamo-batch-storage` Secret in that namespace as described in [Set Up](#set-up), with a metadata database that other DGDs don't use. Set the bucket and access key ID in `profile-parse.yaml`, then render and install the release from this directory:
+
+```bash
+helm dependency build chart
+python3 render_values.py profile-parse.yaml --output-dir /tmp/dynamo-batch-parse-values
+helm upgrade --install parse-batch ./chart \
+  --namespace dynamo-batch-parse \
+  --values /tmp/dynamo-batch-parse-values/dynamo-batch-values.yaml --wait --timeout 5m
+```
+
+Build Batch input files with these limits in mind. The sizes below come from pages rendered at up to 1664x2048 pixels; clients that send smaller images produce smaller requests.
+
+- Send one page image per request. A page request is about 1 MB of JSONL; the largest tested page was 8.4 MB.
+- 64 pages per input file kept every tested file under the 200 MiB limit; the largest was 132 MB. Limit each file by bytes as well as by page count.
+- Check each result's `finish_reason`. In a 769-page public test set, 2–4% of pages, mostly dense scans, reached the token limit (`"length"`).
+
+The chart sets a 2 GiB Async memory limit for every profile, because Async holds request bodies while they are in flight. In testing with Async v1.0.0, the 512 MiB default stopped Async with out-of-memory errors at `asyncConcurrency` 64 on a set of scanned and image-heavy PDFs, and at 128 on the full test set. Peak use at 64 was 546 MiB. Raise the limit further if you raise concurrency.
+
+If the frontend becomes unreachable while a job runs, for example during a restart, Async does not retry the failed connections. The error file reports those requests with an empty `custom_id`, so they can't be matched to your input, and with Batch Gateway v1.0.1 the job still finishes as `completed`. Compare the output file's `custom_id` values with your input and resubmit the requests that have no successful result. With the pinned Batch Gateway 0.6.0, requests cancelled after dispatch also return an empty `custom_id`.
