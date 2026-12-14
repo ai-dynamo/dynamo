@@ -4283,21 +4283,6 @@ impl OpenAIPreprocessor {
                 "thinking_token_budget is not supported with GPT-OSS structured output on SGLang",
             ));
         }
-        // kimi_k3 emits its reasoning channel inline, so a stop string quoted inside
-        // reasoning must not terminate
-        // generation. Tell the frontend decoder to ignore user stop strings until the
-        // reasoning-closer marker has passed.
-        if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
-            self.tool_call_parser.as_deref(),
-            self.runtime_config.reasoning_parser.as_deref(),
-        ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
-        {
-            stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
-        }
-
-        builder.stop_conditions(stop_conditions);
-        builder.sampling_options(request.extract_sampling_options()?);
-
         // Some parsers rely on `<|tool_call>`, `<|channel>`, etc. being
         // visible in the decoded text. The default `skip_special_tokens=true`
         // strips them and silently bypasses parsing. Mirror upstream's
@@ -4335,6 +4320,22 @@ impl OpenAIPreprocessor {
                 );
             });
         }
+
+        // kimi_k3 emits reasoning inline, so a stop string quoted in reasoning must not
+        // end generation: the decoder ignores user stop strings until the reasoning
+        // closer passes. This only works if decoding preserves the markers, so an
+        // explicit skip_special_tokens=true keeps normal matching.
+        if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
+            self.tool_call_parser.as_deref(),
+            self.runtime_config.reasoning_parser.as_deref(),
+        ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
+            && output_options.skip_special_tokens != Some(true)
+        {
+            stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
+        }
+
+        builder.stop_conditions(stop_conditions);
+        builder.sampling_options(request.extract_sampling_options()?);
         builder.output_options(output_options);
         builder.annotations(request.annotations().unwrap_or_default());
         builder.mdc_sum(Some(self.envelope.mdcsum.clone()));
@@ -12328,6 +12329,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_requires_preserved_markers() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+        // Unset and explicit false keep the exemption (decoding preserves the markers);
+        // explicit true strips them, so the exemption could never exit and must not start.
+        for (skip_special_tokens, expected_exempt) in
+            [(None, true), (Some(false), true), (Some(true), false)]
+        {
+            let mut value = serde_json::json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "answer"}]
+            });
+            if let Some(skip) = skip_special_tokens {
+                value["skip_special_tokens"] = serde_json::json!(skip);
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until.is_some(),
+                expected_exempt,
+                "skip_special_tokens={skip_special_tokens:?}"
+            );
         }
     }
 
