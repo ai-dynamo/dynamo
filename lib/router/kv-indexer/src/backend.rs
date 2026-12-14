@@ -1981,7 +1981,7 @@ mod tests {
                     cache_namespace: None,
                     request_cache_salt: Default::default(),
                     block_mm_infos: None,
-                    is_eagle: None,
+                    lookahead_tokens: None,
                     group_idx: Some(group_idx),
                     kv_cache_spec_kind: Some(kind),
                     kv_cache_spec_sliding_window: None,

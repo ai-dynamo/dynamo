@@ -3,7 +3,11 @@
 
 """Unit tests for Planner's AISimulate performance-model adapter."""
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
 import pytest
+from aisim_core.data.fetch import HfTransport
 
 try:
     from dynamo.common.forward_pass_metrics import (
@@ -752,3 +756,153 @@ def test_two_rank_regression_model_answers_decode_capacity():
 
     assert capacity is not None
     assert capacity.rps > 0
+
+
+def _decode_sla_config(**settings) -> PlannerConfig:
+    return PlannerConfig(
+        mode="decode",
+        optimization_target="sla",
+        ais_perf_model={
+            "model": "Qwen/Qwen3-32B",
+            "system": "h200_sxm",
+            "backend": "vllm",
+            **settings,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"estimation_mode": "auto"},
+        {"estimation_mode": "op_level", "fallback_policy": "allow"},
+        {"estimation_mode": "op_level", "fallback_policy": "regression"},
+    ],
+)
+def test_missing_op_latency_data_follows_fallback_policy(
+    no_op_latency_data, caplog, settings
+):
+    model = PlannerEnginePerfModel(
+        worker_type="decode",
+        config=_decode_sla_config(**settings),
+        capabilities=_caps(),
+    )
+
+    assert model._engine_diagnostics()["source"] == "fallback_regression"
+    assert "falling back to estimation_mode=fpm_regression" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "settings,advice",
+    [
+        pytest.param(
+            {"estimation_mode": "op_level", "fallback_policy": "deny"},
+            "or set fallback_policy: allow",
+            id="deny",
+        ),
+        # fpm_regression cannot model ngram speculation.
+        pytest.param(
+            {
+                "estimation_mode": "auto",
+                "speculation": {
+                    "kind": "ngram",
+                    "params": {"num_speculative_tokens": 2},
+                },
+            },
+            "the fpm_regression fallback, which needs no op-latency data, "
+            "cannot serve this config",
+            id="fallback-cannot-serve",
+        ),
+    ],
+)
+def test_missing_op_latency_data_without_fallback_reports_recovery(
+    no_op_latency_data, caplog, settings, advice
+):
+    model = PlannerEnginePerfModel(
+        worker_type="decode",
+        config=_decode_sla_config(**settings),
+        capabilities=_caps(),
+    )
+
+    assert model._engine_model is None
+    assert "op-latency data ai-dynamo/aisim-data@" in caplog.text
+    assert "To recover, pre-seed AISIM_DATA_CACHE" in caplog.text
+    assert advice in caplog.text
+
+
+@pytest.mark.parametrize(
+    "settings,expected_source",
+    [
+        pytest.param(
+            {"estimation_mode": "op_level", "fallback_policy": "allow"},
+            "fallback_regression",
+            id="allow",
+        ),
+        pytest.param(
+            {"estimation_mode": "op_level", "fallback_policy": "deny"},
+            None,
+            id="deny",
+        ),
+    ],
+)
+@pytest.mark.parametrize("client_module", ["httpx", "httpx2"])
+@pytest.mark.timeout(30)
+def test_hub_disconnect_is_handled_as_missing_op_latency_data(
+    no_op_latency_data, monkeypatch, caplog, settings, expected_source, client_module
+):
+    client = pytest.importorskip(client_module)
+
+    class DisconnectHandler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.close_connection = True
+
+    monkeypatch.delenv("AISIM_DATA_OFFLINE")
+    monkeypatch.setattr(HfTransport, "file_size", lambda *args, **kwargs: None)
+    with (
+        HTTPServer(("127.0.0.1", 0), DisconnectHandler) as server,
+        client.Client(timeout=2, trust_env=False) as connection,
+    ):
+        thread = Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+
+        def disconnect(*args, **kwargs):
+            connection.head(f"http://127.0.0.1:{server.server_port}/dataset")
+
+        monkeypatch.setattr(HfTransport, "open_file", disconnect)
+        try:
+            model = PlannerEnginePerfModel(
+                worker_type="decode",
+                config=_decode_sla_config(**settings),
+                capabilities=_caps(),
+            )
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+    if expected_source is None:
+        assert model._engine_model is None
+        assert "To recover, pre-seed AISIM_DATA_CACHE" in caplog.text
+    else:
+        assert model._engine_diagnostics()["source"] == expected_source
+        assert "falling back to estimation_mode=fpm_regression" in caplog.text
+    assert "Server disconnected" in caplog.text
+
+
+def test_explicit_dataset_pin_reports_failed_regression_recovery(
+    no_op_latency_data, monkeypatch, caplog
+):
+    pin = "ai-dynamo/aisim-data@c231f32bf3510fcd1addfe613d14619a79a4c24e"
+    monkeypatch.setenv("AISIM_DATASET", pin)
+    model = PlannerEnginePerfModel(
+        worker_type="decode",
+        config=_decode_sla_config(estimation_mode="op_level", fallback_policy="allow"),
+        capabilities=_caps(),
+    )
+
+    assert model._engine_model is None
+    assert "the fpm_regression fallback also could not load" in caplog.text
+    assert f"AISIM_DATASET={pin} remains authoritative" in caplog.text
+    assert "populate that dataset in AISIM_DATA_CACHE" in caplog.text
+    assert "or set fallback_policy: allow" not in caplog.text
