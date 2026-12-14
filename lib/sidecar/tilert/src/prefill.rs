@@ -29,6 +29,8 @@ use crate::error::backend_error;
 const INFERENCE_SERVICE: &str = "vllm.Inference";
 // The request's slot stays taken while its abort is in flight.
 const ABORT_RPC_DEADLINE: Duration = Duration::from_secs(5);
+// Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
+const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
 
 #[derive(Clone, Debug)]
 pub(crate) struct PrefillRequest {
@@ -39,6 +41,8 @@ pub(crate) struct PrefillRequest {
     pub ignore_eos: bool,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
+    /// `routing.cache_namespace`: requests with different ones never share cached prefix blocks.
+    pub cache_salt: Option<String>,
     pub decode_kv_host: String,
     pub decode_ctrl_port: u16,
 }
@@ -92,6 +96,10 @@ pub(crate) fn build_request(request: PrefillRequest) -> Result<pb::GenerateReque
             ..Default::default()
         }),
         kv: Some(pb::KvCacheParameters {
+            cache_salt: request
+                .cache_salt
+                .map(|salt| format!("{DYNAMO_CACHE_SALT_PREFIX}{salt}"))
+                .unwrap_or_default(),
             kv_transfer_params: Some(kv_transfer_params),
             ..Default::default()
         }),

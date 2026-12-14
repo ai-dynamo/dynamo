@@ -61,6 +61,7 @@ pub(crate) struct RequestPlan {
     pub ignore_eos: bool,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
+    pub cache_salt: Option<String>,
 }
 
 impl RequestPlan {
@@ -115,6 +116,8 @@ impl RequestPlan {
             ignore_eos,
             repetition_penalty,
             presence_penalty,
+            cache_salt: (request.routing.as_ref())
+                .and_then(|routing| routing.cache_namespace.clone()),
         })
     }
 
@@ -133,6 +136,7 @@ impl RequestPlan {
             ignore_eos: self.ignore_eos,
             repetition_penalty: self.repetition_penalty,
             presence_penalty: self.presence_penalty,
+            cache_salt: self.cache_salt.clone(),
             decode_kv_host: decode_kv_host.to_string(),
             decode_ctrl_port,
         }
@@ -451,6 +455,7 @@ async fn probe(
             ignore_eos: false,
             repetition_penalty: None,
             presence_penalty: None,
+            cache_salt: None,
             decode_kv_host: decode_kv_host.to_string(),
             decode_ctrl_port,
         })

@@ -17,6 +17,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
+use dynamo_backend_common::engine::RoutingHints;
 use dynamo_backend_common::testing::{mock_context, run_conformance};
 use dynamo_backend_common::transport::HttpEndpoint;
 use dynamo_backend_common::{
@@ -824,6 +825,36 @@ async fn unsupported_requests_are_refused_before_any_engine_call() {
         .expect("logprobs are refused");
     assert!(is_kind(&error, BackendError::InvalidArgument), "{error}");
     assert!(fakes.shared.lock().unwrap().prefill_requests.is_empty());
+}
+
+/// With prefix caching on, vLLM shares cached blocks only between requests
+/// that carry the same salt.
+#[tokio::test]
+async fn cache_namespace_salts_the_prefill() {
+    let fakes = start_fakes().await;
+    let engine = started_engine(&fakes, &[]).await;
+
+    for namespace in [Some("tenant-a"), Some("tenant-b"), None] {
+        let mut salted = request(2);
+        salted.routing = namespace.map(|namespace| RoutingHints {
+            cache_namespace: Some(namespace.to_string()),
+            ..Default::default()
+        });
+        collect(&engine, salted).await;
+    }
+
+    let shared = fakes.shared.lock().unwrap();
+    let salts: Vec<_> = (shared.prefill_requests.iter())
+        .map(|prefill| prefill.kv.as_ref().unwrap().cache_salt.as_str())
+        .collect();
+    assert_eq!(
+        salts,
+        [
+            "dynamo-cache-salt:tenant-a",
+            "dynamo-cache-salt:tenant-b",
+            ""
+        ]
+    );
 }
 
 #[tokio::test]
