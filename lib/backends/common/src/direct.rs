@@ -48,6 +48,7 @@ use dynamo_runtime::pipeline::{
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::future::BoxFuture;
+use futures::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
@@ -327,13 +328,6 @@ async fn serve_engines(
     factory: DirectEngineFactory,
     shutdown_drain: Duration,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
-    if !drt.discovery_is_process_local() {
-        return Err(error(
-            ErrorType::Backend(BackendError::InvalidArgument),
-            "direct mode needs process-local discovery (--discovery-backend mem); \
-             engines are listed, not discovered",
-        ));
-    }
     if specs.is_empty() {
         return Err(error(
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -350,6 +344,31 @@ async fn serve_engines(
         }
     }
 
+    let dispatch = register_dispatch(drt)?;
+    for spec in specs {
+        let host = DirectEngineHost {
+            drt: drt.clone(),
+            instance_id: instance_id_for_url(&spec.url),
+            spec,
+            factory: factory.clone(),
+            dispatch: dispatch.clone(),
+            shutdown_drain,
+        };
+        dispatch
+            .supervisors
+            .spawn(host.supervise(drt.primary_token()).in_current_span());
+    }
+    dispatch.supervisors.close();
+    Ok(dispatch)
+}
+
+fn register_dispatch(drt: &DistributedRuntime) -> Result<Arc<DirectDispatch>, DynamoError> {
+    if !drt.discovery_is_process_local() {
+        return Err(error(
+            ErrorType::Backend(BackendError::InvalidArgument),
+            "direct mode needs process-local discovery (--discovery-backend mem)",
+        ));
+    }
     // Before any engine is published: routers check for this dispatch once,
     // when the first model card builds them.
     let dispatch = Arc::new(DirectDispatch::default());
@@ -363,20 +382,80 @@ async fn serve_engines(
             format!("register the direct dispatch: {register_error}"),
         )
     })?;
-    let shutdown = drt.primary_token();
-    for spec in specs {
-        let host = DirectEngineHost {
-            drt: drt.clone(),
-            instance_id: instance_id_for_url(&spec.url),
-            spec,
-            factory: factory.clone(),
-            dispatch: dispatch.clone(),
-            shutdown_drain,
-        };
-        dispatch
-            .supervisors
-            .spawn(host.supervise(shutdown.clone()).in_current_span());
-    }
+    Ok(dispatch)
+}
+
+/// Serve one native gRPC listener per ready Pod. The Pod UID distinguishes
+/// replacements even when Kubernetes reuses the same address.
+pub fn serve_engine_pods(
+    drt: &DistributedRuntime,
+    pods: impl Stream<Item = Vec<(String, std::net::IpAddr)>> + Send + 'static,
+    port: u16,
+    factory: DirectEngineFactory,
+) -> Result<Arc<DirectDispatch>, DynamoError> {
+    let dispatch = register_dispatch(drt)?;
+    let active = dispatch.clone();
+    let drt = drt.clone();
+    let watch = async move {
+        let shutdown = drt.primary_token();
+        let shutdown_drain = dynamo_runtime::config::http_graceful_shutdown_timeout();
+        let mut running: HashMap<_, (CancellationToken, tokio::task::JoinHandle<()>)> =
+            HashMap::new();
+        tokio::pin!(pods);
+        loop {
+            let snapshot = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                Some(snapshot) = pods.next() => snapshot,
+            };
+            let desired: HashSet<_> = snapshot.into_iter().collect();
+            running.retain(|key, (cancel, task)| {
+                if !desired.contains(key) {
+                    cancel.cancel();
+                }
+                !cancel.is_cancelled() || !task.is_finished()
+            });
+            for key in desired {
+                if running
+                    .get(&key)
+                    .is_some_and(|(cancel, _)| !cancel.is_cancelled())
+                {
+                    continue;
+                }
+                let address = std::net::SocketAddr::new(key.1, port);
+                let host = DirectEngineHost {
+                    drt: drt.clone(),
+                    instance_id: dynamo_runtime::discovery::hash_pod_name(&format!(
+                        "{}:{address}",
+                        key.0
+                    )),
+                    spec: DirectEngineSpec {
+                        url: format!("http://{address}"),
+                    },
+                    factory: factory.clone(),
+                    dispatch: active.clone(),
+                    shutdown_drain,
+                };
+                // Serialize a readiness flap with this Pod's cleanup only.
+                // A slow probe must not block changes to the rest of the pool.
+                let previous = running.remove(&key);
+                let cancel = shutdown.child_token();
+                let stop = cancel.clone();
+                let task = active.supervisors.spawn(
+                    async move {
+                        if let Some((_, task)) = previous {
+                            let _ = task.await;
+                        }
+                        if !stop.is_cancelled() {
+                            host.supervise(stop).await;
+                        }
+                    }
+                    .in_current_span(),
+                );
+                running.insert(key, (cancel, task));
+            }
+        }
+    };
+    dispatch.supervisors.spawn(watch.in_current_span());
     dispatch.supervisors.close();
     Ok(dispatch)
 }
@@ -421,6 +500,7 @@ impl DirectEngineHost {
         &self,
         engine: EngineKind,
         config: &WorkerConfig,
+        shutdown: &CancellationToken,
     ) -> Result<HostedEngine, ProbeError> {
         validate_direct_engine(&engine, config).map_err(ProbeError::NotRegistered)?;
         let records = match engine.start(self.instance_id).await {
@@ -438,6 +518,13 @@ impl DirectEngineHost {
             }
         };
 
+        if shutdown.is_cancelled() {
+            self.cleanup(&engine).await;
+            return Err(ProbeError::NotServing(error(
+                ErrorType::Backend(BackendError::EngineShutdown),
+                "engine withdrawn during startup",
+            )));
+        }
         let engine_cleanup = CancellationToken::new();
         match &engine {
             EngineKind::Llm(llm) => {
@@ -527,13 +614,14 @@ impl DirectEngineHost {
             let hosted = loop {
                 let probe = match (self.factory)(&self.spec).await {
                     Ok(build) => match single_engine(build) {
-                        Ok((engine, config)) => self.start(engine, &config).await,
+                        Ok((engine, config)) => self.start(engine, &config, &shutdown).await,
                         Err(rejected) => Err(ProbeError::NotRegistered(rejected)),
                     },
                     Err(build_error) => Err(ProbeError::NotServing(build_error)),
                 };
                 match probe {
                     Ok(hosted) => break hosted,
+                    Err(_) if shutdown.is_cancelled() => return,
                     Err(ProbeError::NotServing(probe_error)) => {
                         tracing::warn!(
                             url = %self.spec.url,
@@ -577,6 +665,11 @@ impl DirectEngineHost {
                 lost = &mut engine_lost => Some(lost),
             };
             let Some(lost) = lost else {
+                if !self.drt.primary_token().is_cancelled() {
+                    // Pod withdrawal stops admission immediately.
+                    self.stop(hosted).await;
+                    return;
+                }
                 // The same token starts the HTTP service's drain. The requests
                 // it has admitted, in flight here or still to be routed, need
                 // the engine until that drain ends; cleanup would fail them
@@ -1085,6 +1178,77 @@ mod tests {
             self.state.cleanups.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pod_membership_handles_relist_replacement_and_scale_to_zero() {
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(EngineState {
+            up: AtomicBool::new(true),
+            ..EngineState::default()
+        });
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let build = fake_factory(&state, WorkerConfig::default());
+        let probing = Arc::new(Notify::new());
+        let started = probing.clone();
+        let factory: DirectEngineFactory = Arc::new(move |spec| {
+            if spec.url == "http://10.0.0.2:30001" {
+                started.notify_one();
+                return async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Err(error(
+                        ErrorType::Backend(BackendError::CannotConnect),
+                        "timeout",
+                    ))
+                }
+                .boxed();
+            }
+            build(spec)
+        });
+        let dispatch = serve_engine_pods(&drt, rx, 30001, factory).unwrap();
+        let snapshot = |uid: &str| vec![(uid.to_string(), "10.0.0.1".parse().unwrap())];
+        let wait_for = |uid: Option<&str>| {
+            let expected = uid.map(|id| {
+                dynamo_runtime::discovery::hash_pod_name(&format!("{id}:10.0.0.1:30001"))
+            });
+            let dispatch = dispatch.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !dispatch.adapters.read().keys().copied().eq(expected) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        tx.unbounded_send(vec![]).unwrap();
+        // A withdrawn Pod still probing must not delay the next Pod.
+        tx.unbounded_send(vec![("slow".into(), "10.0.0.2".parse().unwrap())])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), probing.notified())
+            .await
+            .unwrap();
+        tx.unbounded_send(snapshot("a")).unwrap();
+        wait_for(Some("a")).await;
+        tx.unbounded_send(snapshot("a")).unwrap();
+        tx.unbounded_send(snapshot("b")).unwrap();
+        wait_for(Some("b")).await;
+        tx.unbounded_send(vec![]).unwrap();
+        wait_for(None).await;
+        tx.unbounded_send(snapshot("b")).unwrap();
+        wait_for(Some("b")).await;
+        assert_eq!(state.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(state.cleanups.load(Ordering::SeqCst), 2);
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(600), dispatch.stopped())
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
