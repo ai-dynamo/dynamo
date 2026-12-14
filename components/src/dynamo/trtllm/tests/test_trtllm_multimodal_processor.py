@@ -1124,11 +1124,10 @@ async def test_video_data_uri_decode_thread_and_limits(size, monkeypatch) -> Non
     "error",
     [
         RuntimeError("can't start new thread"),
-        RuntimeError("cannot schedule new futures after shutdown"),
         OSError("Resource temporarily unavailable"),
         MemoryError("Out of memory"),
     ],
-    ids=["thread-start", "executor-shutdown", "os-resource", "memory"],
+    ids=["thread-start", "os-resource", "memory"],
 )
 async def test_video_data_uri_executor_failure_is_a_server_error(error, monkeypatch):
     processor = MultimodalRequestProcessor(

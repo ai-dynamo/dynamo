@@ -287,6 +287,5 @@ async def test_reads_a_long_data_uri_off_the_event_loop(monkeypatch) -> None:
     assert await read_local_media_bytes(large, policy) == raw
     assert seen[0] == threading.current_thread().name
     assert seen[1].startswith("mm-data-url")
-    # An error raised on the data-URL thread reaches the caller unchanged.
     with pytest.raises(UrlValidationError, match="Malformed base64"):
         await read_local_media_bytes(large + "!", policy)

@@ -207,7 +207,15 @@ class VideoLoader:
         # able to decode it. Reading is gated by the same url policy the vLLM
         # connector below uses, so this adds no local-read surface.
         if is_local_media_url(normalized_url):
-            content = await read_local_media_bytes(normalized_url, self._url_policy)
+            try:
+                content = await read_local_media_bytes(normalized_url, self._url_policy)
+            except (RuntimeError, OSError, MemoryError) as exc:
+                if urlparse(normalized_url).scheme != "data":
+                    raise
+                source = describe_media_source(normalized_url)
+                raise HttpStatusError(
+                    500, f"Failed to read video ({source}): {exc}", source
+                ) from exc
             return await self._decode_video_bytes(content, media_io, normalized_url)
 
         connector = self._get_vllm_media_connector()
