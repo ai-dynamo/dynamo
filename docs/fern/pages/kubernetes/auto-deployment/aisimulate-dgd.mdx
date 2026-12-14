@@ -5,15 +5,16 @@ title: Generate a DGD with AISim
 subtitle: Run an offline recommendation and export the selected configuration as a manifest or Kustomize bundle
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Use AISim's `recommend` command with NVIDIA Dynamo's `dgd` output adapter to generate a
 `DynamoGraphDeployment` (DGD) before deploying it to Kubernetes. The search runs offline; it does
 not create cluster resources. You inspect the generated manifest and apply it yourself.
 
-<Warning>
-**Experimental.** The AISim CLI and output-adapter contracts may change without a standard
-deprecation period. Simulation results are estimates; validate the selected deployment on your
+AISim is experimental, and its results are estimates: validate the selected deployment on your
 hardware before relying on its performance.
-</Warning>
 
 For an operator-managed search with persistent Requests, Runs, and Candidates, use
 [Search with DGDR v1beta2](dgdr-v1beta2.md).
