@@ -96,7 +96,6 @@ examples:
   - 'scripts/validate-recipe-kustomization.py'
   - 'tests/test_generate_kustomize_openapi.py'
   - 'tests/test_kustomize_matrix.py'
-  - 'tests/test_worker_manifest_shutdown.py'
   - 'docs/tests/**'
   # Recipe and benchmark catalogs: docs/tests runs validate.py over them.
   - 'docs/fern/pages/recipes/**/_catalog/**'
