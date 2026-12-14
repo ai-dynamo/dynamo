@@ -1547,6 +1547,8 @@ mod row_source_tests {
 
     #[test]
     fn picker_rows_are_bounds_checked() {
+        use crate::experimental::hint::{AttachHint, BookedWorkerHintContext, SelectionHint};
+
         struct OutOfRange;
 
         impl WorkerPicker for OutOfRange {
@@ -1559,17 +1561,37 @@ mod row_source_tests {
             }
         }
 
-        let policy = WorkerSelectionPolicy::new("test", Vec::new(), Box::new(OutOfRange));
-        let table = Table::new(vec![rank(0, 0, 0.0)]);
+        struct Never;
 
-        assert!(matches!(
-            policy.select_rows(&request(), &table, None, None),
-            Err(SelectionFailure::Policy(
-                WorkerSelectionPolicyError::InvalidPickerRow {
-                    row: 1,
-                    candidate_count: 1,
-                }
-            ))
-        ));
+        impl SelectionHint for Never {
+            const TYPE: &'static str = "test.never";
+            const VERSION: &'static str = "1";
+            type Payload = ();
+
+            fn payload(&self, _context: &BookedWorkerHintContext<'_>) -> Option<()> {
+                None
+            }
+        }
+
+        // An attached rule never sees the out-of-range row.
+        let hinted = OutOfRange.attach_hint(WorkerInputs::NONE, |_, _, _| -> Option<Never> {
+            panic!("the rule ran on an out-of-range row")
+        });
+        let table = Table::new(vec![rank(0, 0, 0.0)]);
+        for picker in [
+            Box::new(OutOfRange) as Box<dyn WorkerPicker>,
+            Box::new(hinted),
+        ] {
+            let policy = WorkerSelectionPolicy::new("test", Vec::new(), picker);
+            assert!(matches!(
+                policy.select_rows(&request(), &table, None, None),
+                Err(SelectionFailure::Policy(
+                    WorkerSelectionPolicyError::InvalidPickerRow {
+                        row: 1,
+                        candidate_count: 1,
+                    }
+                ))
+            ));
+        }
     }
 }

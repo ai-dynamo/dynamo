@@ -138,7 +138,6 @@ fn fetch_policy() -> WorkerSelectionPolicyFactory {
     })
 }
 
-/// A core whose policy is [`fetch_policy`].
 fn fetch_core(config: RouterConfig) -> SelectionCore {
     core_with(
         config,
@@ -570,7 +569,7 @@ async fn hint_fixture_with(
 }
 
 /// Like [`hint_fixture`], with the worker-selection policy `policy_factory`.
-async fn hint_policy_fixture(
+async fn attached_hint_fixture(
     policy_factory: WorkerSelectionPolicyFactory,
     configure: impl Fn(&mut WorkerRequest),
 ) -> (SelectionCore, Arc<SelectionEntry>, Vec<u32>) {
@@ -4979,7 +4978,7 @@ mod attached_hints {
     async fn a_booking_builds_its_hints_once_and_a_preview_never_does() {
         let _serial = SERIAL.lock().await;
         let (core, _entry, tokens) =
-            hint_policy_fixture(policy(overlap, record), hint_capable).await;
+            attached_hint_fixture(policy(overlap, record), hint_capable).await;
         let before = RECORDED.load(Ordering::SeqCst);
         let mut preview = select_request();
         preview.prompt = prompt_of(&tokens);
@@ -4999,7 +4998,7 @@ mod attached_hints {
     async fn a_booked_worker_without_router_hint_gets_no_hint() {
         let _serial = SERIAL.lock().await;
         // Worker 1 can receive hints, so the partition builds them; worker 2 cannot.
-        let (core, _entry, tokens) = hint_policy_fixture(policy(overlap, record), |request| {
+        let (core, _entry, tokens) = attached_hint_fixture(policy(overlap, record), |request| {
             if request.worker_id == 1 {
                 hint_capable(request);
             }
@@ -5015,7 +5014,7 @@ mod attached_hints {
     async fn replayed_reservations_build_hints_for_the_booked_worker() {
         let _serial = SERIAL.lock().await;
         let (core, _entry, tokens) =
-            hint_policy_fixture(policy(overlap, record), hint_capable).await;
+            attached_hint_fixture(policy(overlap, record), hint_capable).await;
         let before = RECORDED.load(Ordering::SeqCst);
         let mut select = select_request();
         select.selection_id = Some("two-phase".to_string());
@@ -5045,7 +5044,7 @@ mod attached_hints {
     async fn concurrent_bookings_get_their_own_context() {
         let _serial = SERIAL.lock().await;
         let (core, _entry, _tokens) =
-            hint_policy_fixture(policy(overlap, record), hint_capable).await;
+            attached_hint_fixture(policy(overlap, record), hint_capable).await;
         let core = Arc::new(core);
         let bookings = (1..=8usize).map(|blocks| {
             let core = Arc::clone(&core);
@@ -5082,7 +5081,7 @@ mod attached_hints {
                 .attach_hint(WorkerInputs::NONE, |_, _, _| Some(Recorder))
         }
         let (core, _entry, tokens) =
-            hint_policy_fixture(policy(overlap, fetch_then_record), hint_capable).await;
+            attached_hint_fixture(policy(overlap, fetch_then_record), hint_capable).await;
         let to_2 = reserve_pinned(&core, "to-worker-2", &tokens, 2).await;
         assert_eq!(
             actions(&to_2.kv_hint.expect("both hints")),
@@ -5159,7 +5158,7 @@ mod attached_hints {
     #[tokio::test]
     async fn a_scored_copy_goes_to_its_fetch() {
         let (core, _entry, tokens) =
-            hint_policy_fixture(policy(copy_offers, fetch), hint_capable).await;
+            attached_hint_fixture(policy(copy_offers, fetch), hint_capable).await;
         // Worker 2 can copy both blocks from worker 1, so the scorer picks it.
         let response = reserve(&core, "copy", &tokens).await;
         assert_eq!(response.worker_id, 2);
@@ -5173,7 +5172,7 @@ mod attached_hints {
     #[tokio::test]
     async fn a_reservation_sends_the_copy_its_selection_scored() {
         let (core, _entry, tokens) =
-            hint_policy_fixture(policy(copy_offers, fetch), hint_capable).await;
+            attached_hint_fixture(policy(copy_offers, fetch), hint_capable).await;
         let mut select = select_request();
         select.selection_id = Some("two-phase".to_string());
         select.prompt = prompt_of(&tokens);
@@ -5196,7 +5195,7 @@ mod attached_hints {
     #[tokio::test]
     async fn a_copy_whose_source_left_books_without_it() {
         let (core, _entry, tokens) =
-            hint_policy_fixture(policy(copy_offers, fetch), hint_capable).await;
+            attached_hint_fixture(policy(copy_offers, fetch), hint_capable).await;
         let mut select = select_request();
         select.selection_id = Some("source-left".to_string());
         select.prompt = prompt_of(&tokens);

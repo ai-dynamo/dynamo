@@ -408,7 +408,6 @@ impl SelectionCore {
                 prefill_load_hint,
                 worker,
             })?;
-        // A replayed selection builds the hints it decided for the booked worker.
         let kv_hint = match &replay {
             Some(pending) => build_kv_hint_for_booked_worker(
                 &entry,

@@ -105,7 +105,6 @@ fn policy_with_rng(
     let picker = picker::DefaultPicker::new(parameters.router_temperature, rng);
     let (scorer, picker): (_, Box<dyn WorkerPicker>) = match preset {
         Preset::Default => (scorer::build(&parameters, worker_label), Box::new(picker)),
-        // kvcr sends the booked worker a fetch of its KV copy.
         Preset::Kvcr => (
             kvcr::build(&parameters, worker_label),
             Box::new(picker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(KvFetch))),

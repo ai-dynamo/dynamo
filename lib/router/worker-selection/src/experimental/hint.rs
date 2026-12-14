@@ -246,6 +246,10 @@ where
         token: PickerToken,
     ) -> Result<(usize, Hints), WorkerSelectionPolicyError> {
         let (row, mut hints) = self.inner.pick_with_hints(request, input, token)?;
+        // The router rejects an out-of-range row after the pick; don't hand it to the rule.
+        if row >= input.len() {
+            return Ok((row, hints));
+        }
         if let Some(hint) = (self.rule)(request, input, row) {
             hints.push(hint);
         }

@@ -128,7 +128,6 @@ fn copy_credit_policy_factory(copy_credit: f64) -> WorkerSelectionPolicyFactory 
     })
 }
 
-/// A core whose policy is [`copy_credit_policy_factory`].
 fn core_with_copy_credit(
     runtime: &tokio::runtime::Runtime,
     workers: u64,
