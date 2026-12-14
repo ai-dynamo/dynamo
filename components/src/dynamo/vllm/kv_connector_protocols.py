@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-connector PD-coordination strategies for dynamo's vLLM prefill handler.
+"""Per-connector PD-coordination strategies for dynamo's vLLM workers.
 
 vLLM's KV connectors disagree on the shape of ``kv_transfer_params``:
 NIXL is pull-based (decode reads block locations from the prefill
@@ -10,24 +10,36 @@ pre-allocated ``transfer_id``), and LMCache MP is cache-mediated (KV
 moves through a shared cache pool keyed by token hash, so no
 per-request params cross the PD boundary at all). This module isolates
 each protocol behind :class:`KvConnectorProtocol` so the handler stays
-connector-agnostic and new connectors are one class + one registry
-entry.
+connector-agnostic and new connectors can supply their own protocol. An installed
+connector package can declare a protocol in its pyproject.toml::
+
+    [project.entry-points."dynamo.vllm.kv_connector_protocols"]
+    MyConnector = "my_package.dynamo:MyProtocol"
+
+The entry point name matches ``KVTransferConfig.kv_connector``. Built-in
+names are reserved. Only matching entry points are loaded.
 """
 
 from __future__ import annotations
 
 import copy
+import inspect
 import uuid
 from abc import ABC, abstractmethod
+from functools import cache
+from importlib.metadata import entry_points
 from typing import Any, Dict, Optional, Tuple, Type
 
 
 class KvConnectorProtocol(ABC):
-    """One instance per prefill request; carries any per-request state."""
+    """One instance per request on the worker coordinating the transfer."""
 
     #: False for cache-mediated connectors; wrapper resolution then lets a
     #: transport child own PD coordination.
     produces_kv_transfer_params: bool = True
+
+    #: Opt in to receiving {"bootstrap_info": ...} before prefill completes.
+    supports_bootstrap_handoff: bool = False
 
     def __init__(self, vllm_config: Any) -> None:
         self._vllm_config = vllm_config
@@ -147,6 +159,36 @@ KV_CONNECTOR_PROTOCOLS: Dict[str, Type[KvConnectorProtocol]] = {
 MULTI_CONNECTOR_WRAPPERS: Tuple[str, ...] = ("MultiConnector", "PdConnector")
 
 
+_ENTRY_POINT_GROUP = "dynamo.vllm.kv_connector_protocols"
+
+
+@cache
+def _external_protocol(name: str) -> Type[KvConnectorProtocol] | None:
+    # Cache misses too: wrappers may contain save-only children with no protocol.
+    matches = entry_points(group=_ENTRY_POINT_GROUP, name=name)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise ValueError(f"Multiple {_ENTRY_POINT_GROUP} entry points named {name!r}")
+    protocol = next(iter(matches)).load()
+    if (
+        not isinstance(protocol, type)
+        or not issubclass(protocol, KvConnectorProtocol)
+        or inspect.isabstract(protocol)
+    ):
+        raise TypeError(
+            f"Entry point {_ENTRY_POINT_GROUP}:{name} must provide a concrete "
+            "KvConnectorProtocol subclass"
+        )
+    return protocol
+
+
+def _protocol_class(name: str) -> Type[KvConnectorProtocol] | None:
+    if not isinstance(name, str) or not name:
+        raise ValueError("kv_connector must be a non-empty string")
+    return KV_CONNECTOR_PROTOCOLS.get(name) or _external_protocol(name)
+
+
 def disable_hybrid_kv_cache_manager_for_incompatible_pd_connector(
     vllm_config: Any,
 ) -> None:
@@ -180,26 +222,50 @@ def make_kv_connector_protocol(vllm_config: Any) -> KvConnectorProtocol:
     delegate to its protocol. Non-PD sub-connectors (e.g. MooncakeStore in
     ``load_async`` mode) ride along as save-only side effects inside vLLM.
     """
-    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
-    name = getattr(kv_cfg, "kv_connector", None) if kv_cfg is not None else None
-    if name is None:
-        return NixlConnectorProtocol(vllm_config)
-    if name in MULTI_CONNECTOR_WRAPPERS:
-        return _resolve_multi_connector_protocol(vllm_config, kv_cfg)
-    cls = KV_CONNECTOR_PROTOCOLS.get(name)
-    if cls is None:
-        raise ValueError(
-            f"Unsupported kv_connector={name!r} for PD. Supported names: "
-            f"{sorted(KV_CONNECTOR_PROTOCOLS)}. If this is a typo or a "
-            f"renamed vLLM connector, fix the kv_transfer_config; if this "
-            f"is a new connector, add it to KV_CONNECTOR_PROTOCOLS."
+    cls, sub_config = _resolve_protocol(vllm_config)
+    if sub_config is not None:
+        vllm_config = _child_vllm_config(
+            vllm_config, vllm_config.kv_transfer_config, sub_config
         )
     return cls(vllm_config)
 
 
+class _UnknownProtocol(ValueError):
+    """No PD protocol is registered for the configured connector."""
+
+
+def bootstrap_handoff_supported(vllm_config: Any) -> bool:
+    """Read the decode capability without constructing a per-request protocol."""
+    try:
+        cls, _ = _resolve_protocol(vllm_config)
+    except _UnknownProtocol:
+        return False
+    return cls.supports_bootstrap_handoff
+
+
+def _resolve_protocol(
+    vllm_config: Any,
+) -> tuple[Type[KvConnectorProtocol], dict | None]:
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    name = getattr(kv_cfg, "kv_connector", None) if kv_cfg is not None else None
+    if name is None:
+        return NixlConnectorProtocol, None
+    if name in MULTI_CONNECTOR_WRAPPERS:
+        return _resolve_multi_connector_protocol(kv_cfg)
+    cls = _protocol_class(name)
+    if cls is None:
+        raise _UnknownProtocol(
+            f"Unsupported kv_connector={name!r} for PD. Built-in names: "
+            f"{sorted(KV_CONNECTOR_PROTOCOLS)}. If this is a typo or a "
+            f"renamed vLLM connector, fix the kv_transfer_config; if this "
+            f"is a new connector, register a {_ENTRY_POINT_GROUP} entry point."
+        )
+    return cls, None
+
+
 def _resolve_multi_connector_protocol(
-    vllm_config: Any, kv_cfg: Any
-) -> KvConnectorProtocol:
+    kv_cfg: Any,
+) -> tuple[Type[KvConnectorProtocol], dict]:
     """Delegate a wrapper connector to its single PD-capable sub-connector.
 
     Validates the wrapper config shape up front so a malformed
@@ -222,6 +288,7 @@ def _resolve_multi_connector_protocol(
             f"be a list of connector configs, got {type(sub_configs).__name__}."
         )
     sub_names = []
+    matches = []
     for sub in sub_configs:
         if not isinstance(sub, dict):
             raise ValueError(
@@ -229,38 +296,34 @@ def _resolve_multi_connector_protocol(
                 f"kv_connector_extra_config['connectors'] must be a dict, "
                 f"got {type(sub).__name__}."
             )
-        sub_names.append(sub.get("kv_connector"))
-    matches = [
-        (name, sub)
-        for name, sub in zip(sub_names, sub_configs)
-        if name in KV_CONNECTOR_PROTOCOLS
-    ]
+        name = sub.get("kv_connector")
+        sub_names.append(name)
+        protocol = _protocol_class(name)
+        if protocol is not None:
+            matches.append((protocol, sub))
     if not matches:
-        raise ValueError(
+        raise _UnknownProtocol(
             f"{wrapper} has no PD-capable sub-connector. Sub-connectors: "
-            f"{sub_names}. Supported PD connectors: "
+            f"{sub_names}. Built-in PD connectors: "
             f"{sorted(KV_CONNECTOR_PROTOCOLS)}."
         )
     # Transport (param-producing) children take precedence; a cache-mediated
     # child owns PD coordination only when it is the only match.
     producing = [
-        (name, sub)
-        for name, sub in matches
-        if KV_CONNECTOR_PROTOCOLS[name].produces_kv_transfer_params
+        (protocol, sub)
+        for protocol, sub in matches
+        if protocol.produces_kv_transfer_params
     ]
     if producing:
         matches = producing
     if len(matches) > 1:
         raise ValueError(
             f"{wrapper} has multiple PD-capable sub-connectors "
-            f"({[name for name, _ in matches]}); vLLM forbids more than one "
+            f"({[sub['kv_connector'] for _, sub in matches]}); vLLM forbids more than one "
             f"connector from producing kv_transfer_params, so dynamo cannot "
             f"pick one unambiguously."
         )
-    name, sub_config = matches[0]
-    return KV_CONNECTOR_PROTOCOLS[name](
-        _child_vllm_config(vllm_config, kv_cfg, sub_config)
-    )
+    return matches[0]
 
 
 def _child_vllm_config(
