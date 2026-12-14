@@ -930,6 +930,14 @@ def keep_dynamo_root_logging() -> None:
     engine.configure_logger = configure_logger
 
 
+try:
+    from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
+except ImportError:
+    # SGLang 0.5.23 and the XPU 0.5.11 pin have no KV layout views, so there is
+    # nothing to patch. Remove when min supported version is 1.0.0+.
+    KVLayoutView = None
+
+
 def default_kv_view_follows_target_swa_ids() -> None:
     """Give SGLang 1.0.0's KV layout views ``follows_target_swa_ids = False``.
 
@@ -942,9 +950,7 @@ def default_kv_view_follows_target_swa_ids() -> None:
     draft pool, never on a fused view. Must run in each scheduler process.
     Remove once Dynamo pins an SGLang release whose views define the attribute.
     """
-    try:
-        from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
-    except ImportError:
+    if KVLayoutView is None:
         return
     if not hasattr(KVLayoutView, "follows_target_swa_ids"):
         KVLayoutView.follows_target_swa_ids = False
