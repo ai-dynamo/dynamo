@@ -151,7 +151,10 @@ Keep inference workers ready for this example. Async checks model readiness befo
 
 ## Run Nemotron Parse 3.5
 
-`profile-parse.yaml` connects Batch to a Nemotron Parse 3.5 DGD that you deploy separately; this example doesn't include a Parse DGD. The setup below was tested with model revision `62cb1e4ba153d113ff64aaf2be6e068c377cf53c`, the `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0` image (vLLM 0.33.0) for the frontend and workers, and Docker-hosted workers rather than an operator-managed DGD. Runs of up to 769 pages used Batch Gateway v1.0.1 and Async v1.0.0; with the versions this chart pins, Parse was tested only on small runs. Newer vLLM versions, including the one in this checkout, are untested with Parse.
+> [!WARNING]
+> This section is a reference setup, not a validated deployment. It ran end to end only on single machines, with Dynamo 1.7.0 and Docker-hosted workers. It has not run on a Kubernetes cluster or an operator-managed DGD. It has not run on the vLLM version in this checkout, and the published Parse model plugin refuses to start on vLLM 0.33 or later unless you patch it as described below.
+
+`profile-parse.yaml` connects Batch to a Nemotron Parse 3.5 DGD that you deploy separately; this example doesn't include a Parse DGD. The setup below was tested with model revision `62cb1e4ba153d113ff64aaf2be6e068c377cf53c`, the `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0` image (vLLM 0.33.0) for the frontend and workers, and Docker-hosted workers. Runs of up to 769 pages used Batch Gateway v1.0.1 and Async v1.0.0; with the versions this chart pins, Parse was tested only on small runs.
 
 The model's vLLM plugin (the `nemotron-parse` package in the model repository) must be installed in the worker image. At the tested revision it checks for vLLM `>=0.25.0,<0.33`, transformers `>=5.14.1,<5.20` and huggingface-hub `>=1.24.0,<2`, and stops the worker if any version is outside its range. On vLLM 0.33.0 the plugin needs two changes: widen the vLLM bound, and make its `SpeculativeConfig.hf_config_override` wrapper accept and forward the extra arguments that vLLM 0.33 passes.
 

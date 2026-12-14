@@ -16,6 +16,7 @@
 
 # Batch integration for a Nemotron Parse 3.5 DGD that you deploy separately.
 # Serve the model as nvidia/Nemotron-3.5-Parse; see "Run Nemotron Parse 3.5" in README.md.
+# Reference only: tested on single machines with Dynamo 1.7.0, not on a cluster or this checkout's vLLM.
 targetDGD:
   name: nemotron-parse
   namespace: dynamo-batch-parse
