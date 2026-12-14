@@ -24,11 +24,24 @@ use dynamo_runtime::pipeline::{
 };
 use futures::StreamExt;
 use std::sync::Arc;
+use std::time::Instant;
 
 // Poll through EOF so the route is recorded as completed and releases its occupancy permit.
 async fn unary_reply(mut stream: ManyOut<ActionResponse>) -> Option<ActionFrame> {
     let reply = stream.next().await?.0.data;
     stream.next().await.is_none().then_some(reply).flatten()
+}
+
+fn is_fast_retryable_reject(frame: &ActionFrame) -> bool {
+    if frame.kind != ActionFrameKind::Text {
+        return false;
+    }
+    matches!(
+        frame.data.as_ref(),
+        b"policy scheduler: deadline_exceeded"
+            | b"policy scheduler: busy"
+            | b"policy scheduler: unavailable"
+    )
 }
 
 /// The frontend owns the OpenPI connection. Only individual operations reserve a worker.
@@ -60,14 +73,40 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error> fo
         let stop = context.clone();
         let stream = async_stream::stream! {
             yield ActionResponse::from_data(metadata);
-            let replies = policy_replies(input, session, |observation| {
+            let replies = policy_replies(input, session, |mut observation| {
                 let router = &router;
                 async move {
                     let request_id = observation.tagged.then(|| observation.request_id.clone());
-                    let operation = SingleIn::new(PolicyOperation::Predict(observation));
-                    if let Ok(replies) = router.generate(operation).await
-                        && let Some(frame) = unary_reply(replies).await {
-                        return frame;
+                    let started = Instant::now();
+                    for attempt in 0..2 {
+                        let op = SingleIn::new(PolicyOperation::Predict(observation.clone()));
+                        if let Ok(replies) = router.generate(op).await
+                            && let Some(frame) = unary_reply(replies).await
+                        {
+                            let elapsed_ms = started.elapsed().as_millis() as u32;
+                            if attempt == 0
+                                && elapsed_ms < 25
+                                && is_fast_retryable_reject(&frame)
+                            {
+                                let can_retry = match observation.remaining_ms {
+                                    Some(rem) => {
+                                        let left = rem.saturating_sub(elapsed_ms);
+                                        if left >= 40 {
+                                            observation.remaining_ms = Some(left);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    None => true,
+                                };
+                                if can_retry {
+                                    continue;
+                                }
+                            }
+                            return frame;
+                        }
+                        break;
                     }
                     match request_id {
                         Some(id) => tagged_policy_reply(&id, "unavailable", &[]),

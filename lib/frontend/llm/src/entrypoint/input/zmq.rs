@@ -33,6 +33,7 @@ use dynamo_discovery::ModelManager;
 use dynamo_discovery::types::experimental::actions::{
     ActionBidirectionalEngine, ActionFrame, ActionFrameKind, ActionResponse,
 };
+use dynamo_frontend_protocols::experimental::policy::peek_map_model;
 use dynamo_http_server::lifecycle::InflightPermit;
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_model_card::local_model::LocalModel;
@@ -142,6 +143,7 @@ enum Event {
 
 struct Session {
     generation: u64,
+    model: Option<String>,
     requests: mpsc::Sender<ActionFrame>,
     context: Arc<dyn AsyncEngineContext>,
     last_seen: Instant,
@@ -265,9 +267,12 @@ impl Relay {
             }
             _ => return Some((peer, close(CLOSE_UNSUPPORTED, "unknown message kind"))),
         };
-        if !self.sessions.contains_key(&peer)
-            && let Err(close) = self.open(&peer, None)
-        {
+        let req_model = peer.req.then(|| peek_map_model(&frame.data)).flatten();
+        let need_open = match self.sessions.get(&peer) {
+            None => true,
+            Some(s) => peer.req && req_model.is_some() && s.model != req_model,
+        };
+        if need_open && let Err(close) = self.open(&peer, req_model.as_deref()) {
             return Some((peer, close));
         }
         let session = self.sessions.get_mut(&peer)?;
@@ -324,6 +329,7 @@ impl Relay {
             peer.clone(),
             Session {
                 generation: self.generation,
+                model: model.map(str::to_owned),
                 requests,
                 context,
                 last_seen: Instant::now(),
@@ -422,7 +428,22 @@ async fn send(socket: &mut tmq::router::Router, peer: &Peer, frame: ActionFrame)
 }
 
 fn req_error(reason: &str) -> Bytes {
-    rmp_serde::to_vec_named(&serde_json::json!({"error": reason, "error_type": "RuntimeError"}))
+    let code = if reason.contains("deadline_exceeded") {
+        Some("deadline_exceeded")
+    } else if reason.contains("busy") || reason.contains("overloaded") {
+        Some("overloaded")
+    } else if reason.contains("unavailable") {
+        Some("unavailable")
+    } else {
+        None
+    };
+    let body = match code {
+        Some(c) => {
+            serde_json::json!({"error": reason, "error_code": c, "error_type": "RuntimeError"})
+        }
+        None => serde_json::json!({"error": reason, "error_type": "RuntimeError"}),
+    };
+    rmp_serde::to_vec_named(&body)
         .expect("serializing a string map")
         .into()
 }

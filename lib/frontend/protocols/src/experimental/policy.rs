@@ -60,6 +60,82 @@ struct Envelope<'a> {
 const UNSUPPORTED_DATA: u16 = 1003;
 const INVALID_PAYLOAD: u16 = 1007;
 
+/// Leading optional metadata peeked from a top-level MessagePack map without scanning payload bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MapEnvelopeMeta {
+    pub model: Option<String>,
+    pub remaining_ms: Option<u32>,
+    pub session_id: Option<String>,
+}
+
+/// Peek optional leading `"model"`, `"remaining_ms"`, and `"session_id"` keys from a top-level
+/// MessagePack map. Stops as soon as a non-scalar payload field (such as `"data"`) is reached so
+/// large image arrays are never scanned.
+pub fn peek_map_meta(bytes: &[u8]) -> MapEnvelopeMeta {
+    let mut out = MapEnvelopeMeta::default();
+    let mut cur = bytes;
+    let Ok(n) = rmp::decode::read_map_len(&mut cur) else {
+        return out;
+    };
+    for _ in 0..n.min(12) {
+        let Ok(klen) = rmp::decode::read_str_len(&mut cur) else {
+            break;
+        };
+        let Some((key_bytes, rest)) = cur.split_at_checked(klen as usize) else {
+            break;
+        };
+        cur = rest;
+        let Ok(key) = std::str::from_utf8(key_bytes) else {
+            break;
+        };
+        if key == "data" || key == "observation" {
+            break;
+        }
+        let Some(&first) = cur.first() else { break };
+        match Marker::from_u8(first) {
+            Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32 => {
+                let Ok(vlen) = rmp::decode::read_str_len(&mut cur) else {
+                    break;
+                };
+                let Some((val_bytes, rest)) = cur.split_at_checked(vlen as usize) else {
+                    break;
+                };
+                cur = rest;
+                if let Ok(s) = std::str::from_utf8(val_bytes) {
+                    if key == "model" && !s.is_empty() {
+                        out.model = Some(s.to_owned());
+                    } else if key == "session_id" && !s.is_empty() {
+                        out.session_id = Some(s.to_owned());
+                    }
+                }
+            }
+            Marker::FixPos(_) | Marker::U8 | Marker::U16 | Marker::U32 | Marker::U64 => {
+                let Ok(v) = rmp::decode::read_int::<u64, _>(&mut cur) else {
+                    break;
+                };
+                if key == "remaining_ms" && v > 0 {
+                    out.remaining_ms = u32::try_from(v).ok();
+                }
+            }
+            Marker::FixNeg(_) | Marker::I8 | Marker::I16 | Marker::I32 | Marker::I64 => {
+                if rmp::decode::read_int::<i64, _>(&mut cur).is_err() {
+                    break;
+                }
+            }
+            Marker::Null | Marker::True | Marker::False => {
+                cur = &cur[1..];
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Convenience helper returning just the leading `"model"` string from a MessagePack map.
+pub fn peek_map_model(bytes: &[u8]) -> Option<String> {
+    peek_map_meta(bytes).model
+}
+
 impl PolicyObservation {
     pub fn decode(frame: ActionFrame, session: &str, tick: u64) -> Result<Self, ActionFrame> {
         match frame.kind {
@@ -96,13 +172,15 @@ impl PolicyObservation {
                 replan_interval_ms: envelope.replan_interval_ms,
             })
         } else {
+            let meta = peek_map_meta(&frame.data);
+            let robot = meta.session_id.unwrap_or_else(|| session.to_owned());
             Ok(Self {
                 tagged,
                 request_id: tick.to_string(),
-                robot: session.into(),
+                robot,
                 episode: session.into(),
                 tick,
-                remaining_ms: None,
+                remaining_ms: meta.remaining_ms,
                 observation: frame.data,
                 client_rtt_ms: None,
                 replan_interval_ms: None,
@@ -156,4 +234,30 @@ where
 
 fn close(code: u16, reason: &str) -> ActionFrame {
     ActionFrame::close(Some(code), Some(reason.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peek_map_meta_reads_leading_fields_and_stops_at_data() {
+        let mut buf = Vec::new();
+        rmp::encode::write_map_len(&mut buf, 5).unwrap();
+        rmp::encode::write_str(&mut buf, "model").unwrap();
+        rmp::encode::write_str(&mut buf, "policy-a").unwrap();
+        rmp::encode::write_str(&mut buf, "remaining_ms").unwrap();
+        rmp::encode::write_uint(&mut buf, 233).unwrap();
+        rmp::encode::write_str(&mut buf, "session_id").unwrap();
+        rmp::encode::write_str(&mut buf, "client-0").unwrap();
+        rmp::encode::write_str(&mut buf, "data").unwrap();
+        rmp::encode::write_bin(&mut buf, &[0u8; 64]).unwrap();
+        rmp::encode::write_str(&mut buf, "ignored").unwrap();
+        rmp::encode::write_str(&mut buf, "x").unwrap();
+
+        let meta = peek_map_meta(&buf);
+        assert_eq!(meta.model.as_deref(), Some("policy-a"));
+        assert_eq!(meta.remaining_ms, Some(233));
+        assert_eq!(meta.session_id.as_deref(), Some("client-0"));
+    }
 }
