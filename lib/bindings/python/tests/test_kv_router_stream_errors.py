@@ -30,6 +30,22 @@ async def _generate_error(_request, _context=None):
     yield
 
 
+class _EmptyEngineError(Exception):
+    """Like vLLM's `EngineGenerateError`: no message of its own."""
+
+
+_PROMPT = "user prompt text"
+
+
+async def _generate_chained_error(_request, _context=None):
+    # vLLM's chain: an empty `EngineGenerateError`, over the HF-processor wrapper
+    # whose text embeds the prompt, over the real failure.
+    wrapper = ValueError(f"Failed to apply Processor on data={{'text': '{_PROMPT}'}}")
+    wrapper.__cause__ = RuntimeError("intentional KV-router failure " + "x" * 1000)
+    raise _EmptyEngineError() from wrapper
+    yield
+
+
 @dataclass
 class _Worker:
     """One endpoint served on its own runtime."""
@@ -103,9 +119,10 @@ async def router_runtime(temp_file_store):
 
 
 @pytest.fixture
-async def error_router_endpoint(router_runtime):
+async def error_router_endpoint(router_runtime, request):
+    handler = getattr(request, "param", _generate_error)
     async with _Worker.serve(
-        f"error-router-{uuid.uuid4().hex}.worker.generate"
+        f"error-router-{uuid.uuid4().hex}.worker.generate", handler
     ) as worker:
         endpoint = router_runtime.endpoint(worker.endpoint_path)
         await _wait_for_single_instance(endpoint)
@@ -127,6 +144,12 @@ async def worker_pair(router_runtime):
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("response_buffer_size", [0, 100])
+@pytest.mark.parametrize(
+    "error_router_endpoint",
+    [_generate_error, _generate_chained_error],
+    ids=["message", "chained_cause"],
+    indirect=True,
+)
 async def test_kv_router_propagates_stream_errors(
     error_router_endpoint, response_buffer_size, monkeypatch
 ):
@@ -139,8 +162,11 @@ async def test_kv_router_propagates_stream_errors(
         KvRouterConfig(use_kv_events=False),
     )
 
-    with pytest.raises(ValueError, match="intentional KV-router failure"):
+    with pytest.raises(ValueError, match="intentional KV-router failure") as excinfo:
         await _generate_and_collect(router, response_buffer_size)
+    assert _PROMPT not in str(excinfo.value)
+    # The innermost cause's text is capped.
+    assert "x" * 1000 not in str(excinfo.value)
 
 
 @pytest.mark.asyncio
@@ -205,3 +231,43 @@ async def test_generate_from_request_adds_to_an_upstream_arrival_stamp(
     stamped, unstamped = dispatched
     assert stamped >= 1500.0
     assert 0.0 <= unstamped < 1500.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_generate_from_request_preserves_binary_bootstrap_uuid(
+    router_runtime, monkeypatch
+):
+    monkeypatch.setenv("DYN_ROUTER_MIN_INITIAL_WORKERS", "1")
+    handoff_id = uuid.uuid4()
+    received = []
+
+    async def record(request, _context=None):
+        received.append(request["bootstrap_info"]["handoff_id"])
+        yield {"token_ids": [1], "finish_reason": "stop"}
+
+    async with _Worker.serve(
+        f"handoff-router-{uuid.uuid4().hex}.worker.generate", record
+    ) as worker:
+        endpoint = router_runtime.endpoint(worker.endpoint_path)
+        await _wait_for_single_instance(endpoint)
+        router = KvRouter(endpoint, 4, KvRouterConfig(use_kv_events=False))
+        for value in (handoff_id.bytes, str(handoff_id)):
+            stream = await router.generate_from_request(
+                {
+                    "model": "test-model",
+                    "token_ids": [1],
+                    "bootstrap_info": {
+                        "bootstrap_host": "localhost",
+                        "bootstrap_port": 8998,
+                        "bootstrap_room": 1,
+                        "handoff_id": value,
+                    },
+                }
+            )
+            async for _ in stream:
+                pass
+
+    assert len(received) == 2
+    assert received[0] == received[1]
+    assert received[0] in (handoff_id.bytes, str(handoff_id))

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use dynamo_kv_router::plugins::worker_selection::*;
 use parking_lot::Mutex;
+use xxhash_rust::xxh3::xxh3_64;
 
 /// Policy type selected under a `worker_selection` role.
 pub const POLICY_TYPE: &str = "dynamo-sticky-min-load";
@@ -65,7 +66,8 @@ struct StickyMinLoadPicker {
     eviction_interval: Duration,
     last_sweep: Instant,
     max_entries: usize,
-    bindings: HashMap<String, Binding>,
+    // A full-width XXH3 collision shares a binding, as in the session-affinity table.
+    bindings: HashMap<u64, Binding>,
 }
 
 impl StickyMinLoadPicker {
@@ -105,7 +107,8 @@ impl StickyMinLoadPicker {
         else {
             return Some(least_loaded(rows, &active_requests));
         };
-        if let Some(binding) = self.bindings.get_mut(session_id) {
+        let session_key = xxh3_64(session_id.as_bytes());
+        if let Some(binding) = self.bindings.get_mut(&session_key) {
             // The sweep runs only periodically, so an expired binding may still be present.
             let expired = now.saturating_duration_since(binding.last_access) > self.max_idle;
             binding.last_access = now;
@@ -120,7 +123,7 @@ impl StickyMinLoadPicker {
         // A full table leaves new sessions unbound until the idle sweep frees entries.
         if self.bindings.len() < self.max_entries {
             self.bindings.insert(
-                session_id.to_owned(),
+                session_key,
                 Binding {
                     worker: worker(row),
                     last_access: now,

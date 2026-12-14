@@ -76,9 +76,9 @@ use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_scheduler::host::{
-    AccountingAttribution, CacheHitWeights, KvSchedulerError, OverlapAnalysis, OverlapSignals,
-    RoutingConstraints, ScheduleMode, SchedulingRequest, WorkerConfigLike, WorkerSelectionInput,
-    WorkerSelector, classify_inputs, dispatch_head_of,
+    CacheHitWeights, KvSchedulerError, OverlapAnalysis, OverlapSignals, RoutingConstraints,
+    ScheduleMode, SchedulingRequest, WorkerConfigLike, WorkerSelectionInput, WorkerSelector,
+    classify_inputs, dispatch_head_of,
 };
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::{BusyThresholds, WorkerLoadProjection};
@@ -227,8 +227,6 @@ impl SelectionCase {
                 mode: ScheduleMode::QueryOnly { request_id: None },
                 token_seq: None,
                 isl_tokens,
-                lora_name: None,
-                accounting_attribution: AccountingAttribution::default(),
                 caller_hints: Default::default(),
                 affinity_target: None,
                 pinned_worker: None,

@@ -49,13 +49,15 @@ fn append_runtime_contract_checksum(
     let Some(value) = runtime_config.runtime_data.get(key) else {
         return;
     };
+    append_contract_checksum(bytes, key, value);
+}
+
+fn append_contract_checksum(bytes: &mut Vec<u8>, key: &str, value: &serde_json::Value) {
     let mut value = value.clone();
     canonicalize_json_object_keys(&mut value);
     let value = serde_json::to_vec(&value).expect("serializing serde_json::Value cannot fail");
 
-    // This contract controls model-visible media prompt expansion. Workers
-    // with different contracts must not share a cohort whose preprocessor is
-    // built from one representative card.
+    // Execution and preprocessing contracts are bound to one representative card.
     bytes.extend_from_slice(b"\0dynamo/model-card/runtime-contract/v1\0");
     bytes.extend_from_slice(&(key.len() as u64).to_be_bytes());
     bytes.extend_from_slice(key.as_bytes());
@@ -1145,20 +1147,6 @@ pub struct ModelDeploymentCard {
     #[builder(default)]
     pub architectural_max_context_length: Option<u32>,
 
-    /// Deprecated v1.2 MDC wire field.
-    ///
-    /// This is only a deserialization fallback and serialization projection. Canonical state
-    /// remains in `runtime_config.context_length` and `architectural_max_context_length`.
-    ///
-    /// TODO(v1.5): Remove after the temporary v1.2-to-v1.4 upgrade exception expires.
-    #[serde(
-        default,
-        rename = "context_length",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[builder(default, setter(skip))]
-    legacy_context_length: Option<u32>,
-
     /// Size of a KV cache block.
     /// Passed to the engine, KV router, and trace replay hash path.
     pub kv_cache_block_size: u32,
@@ -1266,6 +1254,18 @@ pub enum ScoringBackend {
 }
 
 impl ScoringBackend {
+    pub fn decision_capabilities(self) -> dynamo_decisions::Capabilities {
+        dynamo_decisions::Capabilities {
+            max_questions: dynamo_decisions::ParseOptions::default().max_questions,
+            max_candidates: self.max_candidates(),
+            supports_predicate: true,
+            supports_choice: true,
+            supports_score: true,
+            measured_cache_reads: true,
+            prompt_format_version: 1,
+        }
+    }
+
     pub fn format(self) -> &'static str {
         match self {
             Self::Sglang => "sglang",
@@ -1299,26 +1299,13 @@ impl ModelDeploymentCard {
         ModelDeploymentCardBuilder::default()
     }
 
-    /// Return this card's explicit worker role, with compatibility for legacy cards.
+    /// Return this card's worker role.
     ///
-    /// Before `worker_type` was added, prefill cards used `ModelType::Prefill`; every other
-    /// worker was a full-request worker.
+    /// A card without `worker_type` is bucketed as aggregated only so it has a key; the
+    /// serving-readiness gate still refuses to vouch for its namespace.
     pub fn effective_worker_type(&self) -> dynamo_router_protocol::worker_type::WorkerType {
-        Self::resolve_worker_type(self.worker_type, self.model_type)
-    }
-
-    /// Resolve an explicit or legacy worker role without constructing a model card.
-    pub fn resolve_worker_type(
-        worker_type: Option<dynamo_router_protocol::worker_type::WorkerType>,
-        model_type: ModelType,
-    ) -> dynamo_router_protocol::worker_type::WorkerType {
-        worker_type.unwrap_or_else(|| {
-            if model_type.supports_prefill() {
-                dynamo_router_protocol::worker_type::WorkerType::Prefill
-            } else {
-                dynamo_router_protocol::worker_type::WorkerType::Aggregated
-            }
-        })
+        self.worker_type
+            .unwrap_or(dynamo_router_protocol::worker_type::WorkerType::Aggregated)
     }
 
     /// Create a ModelDeploymentCard where only the name is filled in.
@@ -1373,13 +1360,11 @@ impl ModelDeploymentCard {
         self.runtime_config
             .context_length
             .or(self.architectural_max_context_length)
-            .or(self.legacy_context_length)
             .unwrap_or(0)
     }
 
     pub(crate) fn for_mdc_wire(&self) -> Self {
         let mut card = self.clone();
-        card.legacy_context_length = Some(self.effective_context_length());
         card.runtime_config.normalize_structural_tag_compatibility();
         card
     }
@@ -1395,6 +1380,45 @@ impl ModelDeploymentCard {
     /// create the directory; the resolve pipeline owns that.
     pub fn local_dir(&self) -> PathBuf {
         mdc_local_path(&self.slug, self.mdcsum())
+    }
+
+    pub fn supports_decisions(&self) -> bool {
+        self.decision_profile().is_some()
+    }
+
+    pub fn decision_profile(
+        &self,
+    ) -> Option<(
+        crate::decision::DecisionExecution,
+        dynamo_decisions::Capabilities,
+    )> {
+        use crate::decision::{DECISION_WORKER_V1, DecisionExecution, WorkerDecisionCapabilities};
+        if let Some(value) = self.runtime_config.runtime_data.get(DECISION_WORKER_V1) {
+            // Presence is authoritative: malformed or ambiguous metadata cannot fall back to causal scoring.
+            if self
+                .runtime_config
+                .supports_runtime_capability(SGLANG_SYSTEMONE_SERIAL_V1)
+                || self.runtime_config.supports_runtime_capability(
+                    crate::local_model::runtime_config::VLLM_CAUSAL_DECISION_V1,
+                )
+                || self.worker_type
+                    != Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated)
+                || !self.needs.is_empty()
+            {
+                return None;
+            }
+            let capabilities = WorkerDecisionCapabilities::parse(value).ok()?;
+            return Some((
+                DecisionExecution::WorkerCanonicalV1,
+                capabilities.decision_capabilities(),
+            ));
+        }
+        self.systemone_backend().map(|backend| {
+            (
+                DecisionExecution::DynamoFrontend(backend),
+                backend.decision_capabilities(),
+            )
+        })
     }
 
     pub fn is_systemone_serial_eligible(&self) -> bool {
@@ -1582,6 +1606,13 @@ impl ModelDeploymentCard {
                     }
                 }
 
+                if let Some(value) = self.runtime_config.runtime_data.get(crate::decision::DECISION_WORKER_V1) {
+                    let normalized = crate::decision::WorkerDecisionCapabilities::parse(value)
+                        .ok().and_then(|caps| serde_json::to_value(caps).ok())
+                        .unwrap_or_else(|| value.clone());
+                    append_contract_checksum(&mut bytes_to_hash, crate::decision::DECISION_WORKER_V1, &normalized);
+                }
+
                 // Opaque JSON cannot be dispatched to older workers that ignore it.
                 if self.runtime_config.runtime_flag_enabled(
                     crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
@@ -1618,6 +1649,12 @@ impl ModelDeploymentCard {
                 ) {
                     bytes_to_hash
                         .extend_from_slice(b"\0disagg_prefill_cancel_anytime_v1\0true");
+                }
+
+                if self.runtime_config.runtime_flag_enabled(
+                    crate::local_model::runtime_config::SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY,
+                ) {
+                    bytes_to_hash.extend_from_slice(b"\0sglang_ebnf_full_assistant\0true");
                 }
 
                 // TODO: Do we want any other user_data or runtime_config?
@@ -2462,7 +2499,6 @@ impl ModelDeploymentCard {
             chat_template_file,
             prompt_context: None, // TODO - auto-detect prompt context
             architectural_max_context_length,
-            legacy_context_length: None,
             kv_cache_block_size: 0, // set later
             migration_limit: 0,
             model_type: Default::default(),  // set later
@@ -4063,7 +4099,7 @@ mod ownership_tests {
                 serde_json::from_str(&card.to_json().unwrap()).unwrap();
             assert_eq!(
                 emitted["router_config"]["kv_router_config"]["router_prefill_load_model"],
-                "aic"
+                "ais"
             );
 
             for spelling in ["aic", "ais"] {
@@ -4095,18 +4131,21 @@ mod ownership_tests {
     }
 
     #[test]
-    fn context_length_wire_compatibility() {
+    fn top_level_context_length_is_ignored_and_not_written() {
         let card = ModelDeploymentCard::with_name_only("model");
-        let mut legacy_value = serde_json::to_value(&card).unwrap();
-        legacy_value["context_length"] = serde_json::json!(32_768);
+        let mut old_value = serde_json::to_value(&card).unwrap();
+        old_value["context_length"] = serde_json::json!(32_768);
 
-        let mut parsed: ModelDeploymentCard = serde_json::from_value(legacy_value).unwrap();
-        assert_eq!(parsed.effective_context_length(), 32_768);
+        // Older workers still send the top-level key; it must parse but carry no meaning.
+        let mut parsed: ModelDeploymentCard = serde_json::from_value(old_value).unwrap();
+        assert_eq!(parsed.effective_context_length(), 0);
 
         parsed.runtime_config.context_length = Some(8_192);
+        assert_eq!(parsed.effective_context_length(), 8_192);
         let wire_value: serde_json::Value =
             serde_json::from_str(&parsed.to_json().unwrap()).unwrap();
-        assert_eq!(wire_value["context_length"], 8_192);
+        assert!(wire_value.get("context_length").is_none());
+        assert_eq!(wire_value["runtime_config"]["context_length"], 8_192);
     }
 
     #[test]
@@ -4219,6 +4258,26 @@ mod ownership_tests {
     }
 
     #[test]
+    fn sglang_full_assistant_ebnf_isolates_worker_sets() {
+        use crate::local_model::runtime_config::SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY;
+
+        let missing = ModelDeploymentCard::with_name_only("model");
+        let mut disabled = ModelDeploymentCard::with_name_only("model");
+        disabled.runtime_config.runtime_data.insert(
+            SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY.to_string(),
+            false.into(),
+        );
+        let mut enabled = ModelDeploymentCard::with_name_only("model");
+        enabled.runtime_config.runtime_data.insert(
+            SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY.to_string(),
+            true.into(),
+        );
+
+        assert_eq!(missing.mdcsum(), disabled.mdcsum());
+        assert_ne!(missing.mdcsum(), enabled.mdcsum());
+    }
+
+    #[test]
     fn responses_reasoning_policy_isolates_worker_sets() {
         use crate::local_model::runtime_config::RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY;
 
@@ -4279,8 +4338,8 @@ mod ownership_tests {
         }
 
         let enabled = card(|_| {});
-        assert!(enabled.is_systemone_serial_eligible());
-        assert!(card(|card| card.migration_limit = 1).is_systemone_serial_eligible());
+        assert!(enabled.supports_decisions());
+        assert!(card(|card| card.migration_limit = 1).supports_decisions());
         let unsupported: [fn(&mut ModelDeploymentCard); 10] = [
             |card| {
                 card.runtime_config
@@ -4318,7 +4377,7 @@ mod ownership_tests {
         ];
         for configure in unsupported {
             let unsupported = card(configure);
-            assert!(!unsupported.is_systemone_serial_eligible());
+            assert!(!unsupported.supports_decisions());
             assert_ne!(enabled.mdcsum(), unsupported.mdcsum());
             let feature_off = card(|card| {
                 configure(card);
@@ -4341,14 +4400,14 @@ mod ownership_tests {
         card.runtime_config
             .runtime_data
             .insert("vllm_causal_decision_v1".into(), true.into());
-        assert!(card.is_systemone_serial_eligible());
+        assert!(card.supports_decisions());
         let checksum = card.mdcsum().to_string();
         for key in ["vllm_inference_v1_generate", "vllm_causal_decision_v1"] {
             let mut unsupported = ModelDeploymentCard::with_name_only("model");
             unsupported.worker_type = card.worker_type;
             unsupported.runtime_config = card.runtime_config.clone();
             unsupported.runtime_config.runtime_data.remove(key);
-            assert!(!unsupported.is_systemone_serial_eligible());
+            assert!(!unsupported.supports_decisions());
             assert_ne!(checksum, unsupported.mdcsum());
         }
     }
@@ -4715,5 +4774,69 @@ mod worker_type_tests {
         );
         let restored: ModelDeploymentCard = serde_json::from_value(serialized).unwrap();
         assert!(restored.indexer_identity.is_none());
+    }
+    #[test]
+    fn canonical_worker_profiles_normalize_descriptors_and_isolate_capabilities() {
+        use crate::decision::{DECISION_WORKER_V1, DecisionExecution};
+        fn card(value: serde_json::Value) -> ModelDeploymentCard {
+            let mut card = ModelDeploymentCard::with_name_only("generic-model");
+            card.model_input = ModelInput::Tokens;
+            card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+            card.runtime_config.max_num_seqs = Some(16);
+            card.runtime_config.data_parallel_size = 4;
+            card.runtime_config
+                .runtime_data
+                .insert(DECISION_WORKER_V1.into(), value);
+            card
+        }
+        let descriptor = serde_json::json!({"max_questions":8,"max_candidates":64,
+            "question_types":["Predicate","Choice"],"measured_cache_reads":false,
+            "prompt_format_version":1});
+        for input in [ModelInput::Tokens, ModelInput::Text, ModelInput::Tensor] {
+            let mut independent = card(descriptor.clone());
+            independent.model_input = input;
+            assert!(matches!(
+                independent.decision_profile(),
+                Some((DecisionExecution::WorkerCanonicalV1, _))
+            ));
+        }
+        let object = card(descriptor.clone());
+        let string = card(serde_json::json!(
+            serde_json::to_string(&descriptor).unwrap()
+        ));
+        let (execution, caps) = object.decision_profile().unwrap();
+        assert_eq!(execution, DecisionExecution::WorkerCanonicalV1);
+        assert_eq!(caps.max_candidates, 64);
+        assert!(caps.supports_choice && caps.supports_predicate && !caps.supports_score);
+        assert!(!caps.measured_cache_reads);
+        assert_eq!(object.mdcsum(), string.mdcsum());
+        let mut reordered = descriptor.clone();
+        reordered["question_types"] = serde_json::json!(["Choice", "Predicate"]);
+        assert_eq!(object.mdcsum(), card(reordered).mdcsum());
+        let mut smaller = descriptor.clone();
+        smaller["max_candidates"] = serde_json::json!(2);
+        assert_ne!(object.mdcsum(), card(smaller).mdcsum());
+        for invalid in [
+            serde_json::Value::Bool(true),
+            serde_json::json!({}),
+            {
+                let mut value = descriptor.clone();
+                value["max_questions"] = serde_json::json!(0);
+                value
+            },
+            {
+                let mut value = descriptor.clone();
+                value["unknown_field"] = serde_json::json!(true);
+                value
+            },
+        ] {
+            assert!(card(invalid).decision_profile().is_none());
+        }
+        let mut ambiguous = card(descriptor);
+        ambiguous
+            .runtime_config
+            .runtime_data
+            .insert("sglang_systemone_serial_v1".into(), true.into());
+        assert!(ambiguous.decision_profile().is_none());
     }
 }

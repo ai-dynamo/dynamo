@@ -638,7 +638,6 @@ mod tests {
             (30, SimpleWorkerConfig::default()),
         ]);
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -654,7 +653,6 @@ mod tests {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -942,7 +940,6 @@ mod tests {
             },
         )]);
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -958,7 +955,6 @@ mod tests {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1016,7 +1012,6 @@ mod tests {
             decode_blocks.insert(WorkerWithDpRank::from_worker_id(noisy_worker_id), 400_000);
 
             let request = SchedulingRequest {
-                accounting_attribution: Default::default(),
                 mode: ScheduleMode::QueryOnly {
                     request_id: Some("test".into()),
                 },
@@ -1032,7 +1027,6 @@ mod tests {
                 worker_loads: worker_loads_with_active_decode(decode_blocks),
                 track_prefill_tokens: true,
                 router_config_override: None,
-                lora_name: None,
                 caller_hints: Default::default(),
                 policy_class: None,
                 session_context: None,
@@ -1087,7 +1081,6 @@ mod tests {
         decode_blocks.insert(WorkerWithDpRank::from_worker_id(20), 90);
 
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1103,7 +1096,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1154,7 +1146,6 @@ mod tests {
         decode_blocks.insert(WorkerWithDpRank::from_worker_id(20), 100);
 
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1170,7 +1161,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1227,7 +1217,6 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1243,7 +1232,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1511,7 +1499,6 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1527,7 +1514,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,

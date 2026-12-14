@@ -17,7 +17,7 @@ KV cache reuse introduces complexity to LLM serving load balancing. While it can
 
 ## Cost Calculation
 
-![Request tokens are hashed and evaluated using KV indexer prefix hits and slot tracker active load before the router selects the lowest-cost worker. Worker KV events update the indexer through the event plane.](../../../../../assets/img/router-kv-routing-overview.jpg)
+![On the request path, the request's tokens are hashed into blocks. The slot tracker supplies each worker's active prefill and decode load, and the KV indexer supplies prefix hits per cache tier (device, host, disk, shared). The cost function adds prefill and decode cost and the router dispatches to the lowest-cost worker. On the cache event path, backend workers publish KV events (stored, removed, cleared) on the event plane, and the KV indexer applies them.](../../../../../assets/img/router-kv-routing-overview.svg)
 
 The cost function combines three worker-specific cost terms:
 
@@ -30,10 +30,11 @@ raw_prefill_blocks = active_prefill_blocks + incoming_prompt_blocks
 adjusted_prefill_blocks = max(0, raw_prefill_blocks - overlap_credit_blocks)
 potential_decode_blocks = active_decode_blocks + incoming_active_blocks
 active_request_blocks = decode_active_request_weight * active_requests
-cost = prefill_load_scale * adjusted_prefill_blocks + potential_decode_blocks + active_request_blocks
+prefix_affinity_blocks = prefix_affinity_weight * missing_prefix_blocks
+cost = prefill_load_scale * adjusted_prefill_blocks + potential_decode_blocks + active_request_blocks + prefix_affinity_blocks
 ```
 
-`overlap_credit_blocks` combines the configured device, host, disk, and shared-cache credits. `overlap_score_credit_decay` can reduce the device-local portion when a cache-rich worker has excess active prefill load. The adjusted prefill term is clamped at zero, so overlap credits never make it negative. `decode_active_request_weight` defaults to `0`, so the active-request term is opt-in. The router selects the lowest-cost eligible worker. For exact tuning behavior, see [Configuration and Tuning](configuration-and-tuning.md#tuning-guidelines).
+`overlap_credit_blocks` combines the configured device, host, disk, and shared-cache credits. `overlap_score_credit_decay` can reduce the device-local portion when a cache-rich worker has excess active prefill load. The adjusted prefill term is clamped at zero, so overlap credits never make it negative. `decode_active_request_weight` and `prefix_affinity_weight` default to `0`, so the active-request and prefix-affinity terms are opt-in; the latter charges each prompt block the worker does not hold on device, which keeps multi-turn sessions on their cache holder. The router selects the lowest-cost eligible worker. For exact tuning behavior, see [Configuration and Tuning](configuration-and-tuning.md#tuning-guidelines).
 
 The experimental conditional-disaggregation path uses a decode-worker exception when prefill tracking is disabled and overlap credit remains positive: `cost = max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`. This lets a cache-hot decode worker bypass the ordinary prefill path.
 
@@ -47,7 +48,7 @@ For prefill load, the router estimates each candidate worker's uncached prompt w
 
 By default, that effective prefill load remains charged at full value until the first output token marks prefill complete. With `--router-prefill-load-model ais`, the router also asks [AISimulate (AIS)](../ai-simulate-experimental/overview.md) for an expected prefill duration using the effective ISL and cached prefix length. The active load tracker uses the oldest active prefill as a time anchor and applies elapsed time to the worker's aggregate modeled prefill backlog. When the oldest request completes, the next active prefill becomes the anchor. If a modeled non-anchor request completes first, the tracker adjusts the anchor to keep the reported load continuous.
 
-![Timeline showing how AIS decays active prefill load across an aggregate modeled backlog, compared with static accounting until the first output token.](../../../../../assets/img/router-active-prefill-timeline.jpg)
+![Illustrative example with equal rates. At dispatch, a worker has two active prefills: A, modeled at 8 ms and 80 tokens, and B, modeled at 6 ms and 60 tokens, 14 ms in total. At t = 8 ms A emits its first token, is removed, and B becomes the anchor. At t = 10 ms, 10 ms of the 14 ms modeled backlog has elapsed, so 4 ms of B remain. The router's active_prefill_tokens signal falls continuously from 140 to 0 over 14 ms with the AIS model; with the default model it stays at 140 until A's first token at 8 ms, then 60 until B's at 14 ms. Steps: add the request with its effective prompt tokens and predicted prefill duration; decay from the oldest anchor, letting elapsed time spill into later modeled work; on first token, remove the prompt load and make the next active prefill the anchor.](../../../../../assets/img/router-active-prefill-timeline.svg)
 
 This model changes router-side prompt load accounting only; it does not change backend batching or execution.
 

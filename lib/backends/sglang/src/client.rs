@@ -18,7 +18,7 @@ pub(crate) use dynamo_backend_common::error::{
     stream_incomplete,
 };
 pub(crate) use dynamo_backend_common::transport::startup_deadline;
-use dynamo_backend_common::transport::v14::GrpcChannelPool;
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
 use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
 };
@@ -30,6 +30,7 @@ use tonic::transport::Channel;
 use crate::discovery::{self, Discovery, EngineInfo};
 use crate::proto as pb;
 use crate::proto::sglang_service_client::SglangServiceClient;
+use crate::protocol::TokenIdsPrompt;
 
 pub type Client = SglangServiceClient<Channel>;
 
@@ -383,10 +384,24 @@ pub(crate) fn client_from_channel(channel: Channel) -> Client {
         .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
 }
 
+/// Open a `/generate` stream on `channel`: `SglangServiceClient::generate`, with the prompt's
+/// token ids written in one pass.
+pub(crate) async fn generate(
+    channel: Channel,
+    request: pb::GenerateRequest,
+) -> Result<tonic::Response<tonic::Streaming<pb::GenerateStreamItem>>, tonic::Status> {
+    generate_stream::<TokenIdsPrompt, _>(
+        channel,
+        tonic::Request::new(request),
+        "/sglang.api.v1.SglangService/Generate",
+    )
+    .await
+}
+
 /// Fixed-size pool of independent HTTP/2 connections. Generation calls are
 /// round-robined so high concurrency does not funnel through one codec task.
 pub struct Pool {
-    clients: Vec<Client>,
+    channels: Vec<Channel>,
     next: AtomicUsize,
 }
 
@@ -397,27 +412,25 @@ impl Pool {
         deadline: Instant,
     ) -> Result<Self, DynamoError> {
         let pool = connect_pool(uri, *cfg, deadline).await?;
-        let clients = (0..pool.len())
-            .map(|_| client_from_channel(pool.next_channel()))
-            .collect();
+        let channels = (0..pool.len()).map(|_| pool.next_channel()).collect();
         Ok(Self {
-            clients,
+            channels,
             next: AtomicUsize::new(0),
         })
     }
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        self.clients.len()
+        self.channels.len()
     }
 
-    pub fn stream_client(&self) -> Client {
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
-        self.clients[index].clone()
+    pub fn stream_channel(&self) -> Channel {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.channels.len();
+        self.channels[index].clone()
     }
 
     pub fn control_client(&self) -> Client {
-        self.clients[0].clone()
+        client_from_channel(self.channels[0].clone())
     }
 
     #[cfg(test)]
@@ -426,7 +439,7 @@ impl Pool {
             .expect("a validated endpoint")
             .connect_lazy();
         Self {
-            clients: vec![client_from_channel(channel)],
+            channels: vec![channel],
             next: AtomicUsize::new(0),
         }
     }

@@ -17,8 +17,8 @@ use dynamo_model_card::{
 use dynamo_runtime::{
     config::environment_names::llm::{
         DYN_DISABLE_FRONTEND_NVEXT, DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION,
-        DYN_ENABLE_ANTHROPIC_API, DYN_ENABLE_STREAMING_TOOL_DISPATCH,
-        DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS,
+        DYN_ENABLE_STREAMING_TOOL_DISPATCH, DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
+        DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS,
     },
     error::{DynamoError, ErrorType as DynamoErrorType},
 };
@@ -37,8 +37,7 @@ mod scripted_chat_engine;
 use http_harness::{HarnessService, MODEL, load_agent_fixture};
 use scripted_chat_engine::{Script, ScriptedChatEngine};
 
-const BASE_ENV: [(&str, Option<&str>); 4] = [
-    (DYN_ENABLE_ANTHROPIC_API, Some("1")),
+const BASE_ENV: [(&str, Option<&str>); 3] = [
     (DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0")),
     (DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS, None),
     (DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, None),
@@ -152,7 +151,7 @@ async fn chat_custom_tools_unary_stream_and_replay_preserve_openai_shapes() {
             let captured = svc.engine.take_requests().await;
             assert_eq!(captured.len(),2);
             for request in &captured {
-                let worker = request.python_chat_processor_request_json(&Default::default()).unwrap();
+                let worker = request.python_chat_processor_request_json(Default::default()).unwrap();
                 assert_eq!(worker["tools"][0]["type"],"function");
                 assert!(worker["tools"][0].get("custom").is_none());
                 assert_eq!(worker["tools"][0]["function"]["parameters"]["properties"]["input"]["type"],"string");
@@ -245,6 +244,267 @@ async fn chat_custom_unsupported_grammar_and_wrong_choice_do_not_reach_engine() 
             .await;
         }
         assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn chat_deprecated_function_fields_are_client_errors() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start([]).await;
+        for streaming in [false, true] {
+            for (field, value, message) in [
+                (
+                    "functions",
+                    json!([{"name":"lookup","parameters":{"type":"object"}}]),
+                    "`functions` is deprecated",
+                ),
+                (
+                    "function_call",
+                    json!("auto"),
+                    "`function_call` is deprecated",
+                ),
+            ] {
+                let mut request = json!({"model":MODEL,"stream":streaming,
+                    "messages":[{"role":"user","content":"hi"}]});
+                request[field] = value;
+                assert_openai_error(
+                    post_json(&svc, "/v1/chat/completions", request).await,
+                    ExpectedError::UnsupportedContent,
+                    message,
+                )
+                .await;
+            }
+        }
+        for request_type in [RequestType::Unary, RequestType::Stream] {
+            assert_error_metrics(
+                &svc,
+                &Endpoint::ChatCompletions,
+                &request_type,
+                &[(ErrorType::NotImplemented, 2), (ErrorType::Internal, 0)],
+            );
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn conflicting_tool_schemas_are_checked_for_callable_tools() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let script = load_agent_fixture("text.sse").await.unwrap();
+        let svc = HarnessService::start(vec![script; 4]).await;
+        let first = json!({
+            "name":"lookup", "parameters":{"type":"object","properties":{"city":{"type":"string"}},
+            "required":["city"],"additionalProperties":false}
+        });
+        let second = json!({
+            "name":"lookup", "parameters":{"type":"object","properties":{"order_id":{"type":"integer"}},
+            "required":["order_id"],"additionalProperties":false}
+        });
+        for (path, mut body) in strict_tool_requests(first.clone()) {
+            let is_chat = path == "/v1/chat/completions";
+            let namespaced = body["tools"][0]["type"] == "namespace";
+            let tools = if namespaced { &mut body["tools"][0]["tools"] } else { &mut body["tools"] };
+            let mut added = second.clone();
+            if is_chat {
+                added = json!({"type":"function","function":added});
+            } else {
+                added["type"] = json!("function");
+            }
+            tools.as_array_mut().unwrap().push(added);
+            let named = if is_chat {
+                json!({"type":"function","function":{"name":"lookup"}})
+            } else {
+                json!({"type":"function","name":"lookup"})
+            };
+            for streaming in [false, true] {
+                body["stream"] = json!(streaming);
+                body["tool_choice"] = named.clone();
+                for _ in 0..2 {
+                    assert_openai_error(
+                        post_json(&svc, path, body.clone()).await,
+                        ExpectedError::Validation,
+                        if namespaced {
+                            "Conflicting definitions for tool 'utilities.lookup' in tools[0].tools[0] and tools[0].tools[1]: \
+                             parameter schemas or strict settings differ"
+                        } else {
+                            "Conflicting definitions for tool 'lookup' in tools[0] and tools[1]: \
+                             parameter schemas or strict settings differ"
+                        },
+                    ).await;
+                    let tools = if namespaced { &mut body["tools"][0]["tools"] } else { &mut body["tools"] };
+                    tools.as_array_mut().unwrap().reverse();
+                }
+            }
+
+            if is_chat {
+                body["stream"] = json!(false);
+                for choice in ["auto", "required"] {
+                    body["tool_choice"] = json!(choice);
+                    assert_openai_error(
+                        post_json(&svc, path, body.clone()).await,
+                        ExpectedError::Validation,
+                        "Conflicting definitions for tool 'lookup'",
+                    ).await;
+                }
+            }
+            assert!(svc.engine.take_requests().await.is_empty());
+
+            if !namespaced {
+                body["stream"] = json!(false);
+                let (other, choice) = if is_chat {
+                    (
+                        json!({"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}),
+                        json!({"type":"function","function":{"name":"weather"}}),
+                    )
+                } else {
+                    (
+                        json!({"type":"function","name":"weather","parameters":{"type":"object"}}),
+                        json!({"type":"function","name":"weather"}),
+                    )
+                };
+                body["tools"].as_array_mut().unwrap().push(other);
+                body["tool_choice"] = choice;
+                let response = post_json(&svc, path, body).await;
+                let status = response.status();
+                let body = bounded(response.text()).await.unwrap();
+                assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+                let requests = svc.engine.take_requests().await;
+                assert_eq!(requests.len(), 1);
+                assert!(matches!(
+                    &requests[0].inner.tool_choice,
+                    Some(dynamo_protocols::types::ChatCompletionToolChoiceOption::Named(choice))
+                        if choice.function.name == "weather"
+                ));
+            }
+        }
+        for request_type in [RequestType::Unary, RequestType::Stream] {
+            assert_error_metrics(
+                &svc,
+                &Endpoint::Responses,
+                &request_type,
+                &[(ErrorType::Validation, 4), (ErrorType::Internal, 0)],
+            );
+        }
+        let mut first = first;
+        let mut second = second;
+        first["type"] = json!("function");
+        second["type"] = json!("function");
+        for streaming in [false, true] {
+            let response = post_json(&svc, "/v1/responses", json!({
+                "model":MODEL,"input":"look up the record","stream":streaming,
+                "tools":[
+                    {"type":"namespace","name":"cities","description":"Cities","tools":[first]},
+                    {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
+                ],
+                "tool_choice":"auto"
+            })).await;
+            let status = response.status();
+            let body = bounded(response.text()).await.unwrap();
+            assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            let requests = svc.engine.take_requests().await;
+            assert_eq!(requests.len(), 1);
+            let tools = requests[0].inner.tools.as_ref().unwrap();
+            assert_eq!(tools.len(), 2);
+            assert_ne!(tools[0].function.name, tools[1].function.name);
+        }
+        assert_eq!(svc.engine.remaining_scripts().await, 0);
+        svc.shutdown().await;
+    }).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn responses_conflicts_keep_wire_paths_after_tool_selection_and_replay() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start([]).await;
+        let first = json!({
+            "type":"function","name":"lookup","parameters":{
+                "type":"object","properties":{"city":{"type":"string"}}
+            }
+        });
+        let second = json!({
+            "type":"function","name":"lookup","parameters":{
+                "type":"object","properties":{"order_id":{"type":"integer"}}
+            }
+        });
+        let cities = json!({"type":"namespace","name":"cities","description":"Cities","tools":[first]});
+        let allowed = json!({
+            "type":"allowed_tools","mode":"auto",
+            "tools":[{"type":"function","namespace":"orders","name":"lookup"}]
+        });
+        for (tools, input, locations) in [
+            (
+                json!([cities, {"type":"namespace","name":"orders","description":"Orders","tools":[first, second]}]),
+                json!("Look up an order."),
+                "tools[1].tools[0] and tools[1].tools[1]",
+            ),
+            (
+                json!([
+                    {"type":"tool_search","execution":"client","description":"Discover tools.",
+                        "parameters":{"type":"object","properties":{"query":{"type":"string"}},
+                            "required":["query"],"additionalProperties":false}},
+                    cities,
+                    {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
+                ]),
+                json!([
+                    {"role":"user","content":"Look up an order."},
+                    {"type":"additional_tools","tools":[
+                        {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
+                    ]},
+                    {"type":"tool_search_call","execution":"client","call_id":"search-1","status":"completed","arguments":{"query":"order lookup"}},
+                    {"type":"tool_search_output","execution":"client","call_id":"search-1","status":"completed","tools":[
+                        {"type":"namespace","name":"orders","description":"Orders","tools":[first]}
+                    ]}
+                ]),
+                "input[3].tools[0].tools[0] and input[1].tools[0].tools[0]",
+            ),
+        ] {
+            let response = post_json(&svc, "/v1/responses", json!({
+                "model":MODEL,"input":input,"tools":tools,"tool_choice":allowed
+            })).await;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = bounded(response.json()).await.unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains(&format!("Conflicting definitions for tool 'orders.lookup' in {locations}")), "{body}");
+            assert!(!message.contains("orders__lookup"), "{body}");
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    }).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn responses_backend_validation_diagnostics_remain_private() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let engine = Arc::new(ScriptedChatEngine::new((0..2).map(|_| {
+            Err(dynamo_error(
+                DynamoErrorType::InvalidArgument,
+                "PRIVATE_BACKEND_DIAGNOSTIC=/srv/worker/private",
+            ))
+        })));
+        let svc = HarnessService::start_with_engine(engine).await;
+        for stream in [false, true] {
+            let response = post_json(
+                &svc,
+                "/v1/responses",
+                json!({
+                    "model": MODEL, "input": "hello", "stream": stream
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = bounded(response.json()).await.unwrap();
+            assert_eq!(body["message"], "Invalid request");
+            assert!(!body.to_string().contains("PRIVATE_BACKEND_DIAGNOSTIC"));
+        }
+        assert_eq!(svc.engine.take_requests().await.len(), 2);
         svc.shutdown().await;
     })
     .await;

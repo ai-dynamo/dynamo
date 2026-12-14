@@ -36,7 +36,7 @@ which transport gets used.
 
 ## IB / GPUDirect / NVLink capability checklist
 
-The `node` check probes these read-only; here is what each tells you:
+The `node` check runs these non-mutating probes in the worker pod; here is what each tells you:
 
 - **`/dev/infiniband` + `ibv_devinfo -l`** — RDMA devices are exposed to the
   pod. Empty means no RDMA (often a missing device plugin or `hostNetwork`/
@@ -52,15 +52,16 @@ The `node` check probes these read-only; here is what each tells you:
 
 ## Validating NIXL reachability
 
-Capabilities being present does not prove two workers can talk. To actually
-exercise the path, run a pairwise transfer between a prefill pod and a decode
-pod (different nodes for the RDMA path, same node for NVLink) using the NIXL
-test/bench tooling shipped in the worker image, e.g.:
+Capabilities being present does not prove two workers can talk. Start with
+`scripts/check_interconnect.py nixl --namespace "${NAMESPACE}" --pod <worker-pod>`,
+which only confirms NIXL tooling is present in the worker pod: it reports whether
+`nixlbench` or `nixl_test` respond to `--help` and whether `/usr/local/nixl`
+exists. It does not move data and does not print a transfer command.
 
-```bash
-# in the worker image; exact binary/flags depend on the NIXL build
-kubectl exec -n "${NAMESPACE}" <prefill-pod> -- nixlbench --help
-```
+Once tooling is confirmed, the follow-up step is a pairwise transfer between a
+prefill pod and a decode pod (different nodes for the RDMA path, same node for
+NVLink) using the NIXL bench tool shipped in the worker image. Its flags depend
+on the NIXL build, so read the tool's own help output in the image first.
 
 If the transfer fails or silently uses TCP, fix the env vars and capabilities
 above before trusting any disagg result. Set `NCCL_DEBUG=INFO` and inspect UCX

@@ -3,6 +3,8 @@
 
 //! Dynamo backend for TensorRT-LLM's OpenEngine (`openengine.v1`) gRPC server.
 
+use prost_types_v14 as prost_types;
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -113,7 +115,7 @@ pub struct TrtllmEngineOptions {
     /// context length and to derive a default `max_tokens` when a request
     /// omits one. It takes precedence over the context length
     /// `Control.GetModelInfo` reports; that report is used only when this is
-    /// unset, and a disagreement is logged at WARN.
+    /// unset, and a disagreement is logged at WARN. A zero is refused.
     pub context_length: Option<u32>,
     /// Shared secret for signed parent-session routing hints sent to OpenEngine.
     pub subagent_affinity_auth_key: Option<String>,
@@ -158,6 +160,12 @@ impl TrtllmEngineOptions {
         if self.subagent_affinity_auth_key.as_deref() == Some("") {
             return Err(client::invalid_argument(
                 "subagent-affinity-auth-key must not be empty",
+            ));
+        }
+        // It replaces the length the engine reports, and a zero would refuse every prompt.
+        if self.context_length == Some(0) {
+            return Err(client::invalid_argument(
+                "context-length must be greater than zero",
             ));
         }
         if self.worker.route_to_encoder
@@ -351,11 +359,8 @@ impl TrtllmEngine {
                     "encoder routing requires a nonempty OpenEngine instance_id",
                 ));
             }
-            if server.schema_release != include_str!("../proto/SCHEMA_RELEASE").trim() {
-                return Err(client::invalid_argument(
-                    "encoder routing requires the pinned OpenEngine schema release",
-                ));
-            }
+            crate::check_schema_release(&server.schema_release)
+                .map_err(client::invalid_argument)?;
             if (server.engine_role == pb::EngineRole::Encoder as i32) != self.mode.is_encode() {
                 return Err(client::invalid_argument(
                     "sidecar role does not match native encoder role",
