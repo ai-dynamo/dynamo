@@ -956,6 +956,8 @@ impl Decoder {
             tracker,
             jail_seed.unwrap_or_default(),
             Vec::new(),
+            None,
+            String::new(),
         )
     }
 
@@ -969,7 +971,7 @@ impl Decoder {
     fn new_with_checkpoint(tokenizer: Tokenizer, params: &DecoderParams) -> Result<Self> {
         // Every choice starts from the same carried-over checkpoint. This only matters for
         // `n == 1` migration retries in practice; a fresh decoder starts unseeded.
-        let (jail, pending_token_ids) = params
+        let (jail, pending_token_ids, checkpoint_in_reasoning, checkpoint_tail) = params
             .jail_seed
             .clone()
             .map(DecoderCheckpoint::into_parts)
@@ -1005,6 +1007,8 @@ impl Decoder {
             params.tracker.clone(),
             jail,
             pending_token_ids,
+            checkpoint_in_reasoning,
+            checkpoint_tail,
         ))
     }
 
@@ -1021,6 +1025,8 @@ impl Decoder {
         tracker: Option<Arc<RequestTracker>>,
         jail: String,
         pending_token_ids: Vec<TokenIdType>,
+        checkpoint_in_reasoning: Option<bool>,
+        mut checkpoint_tail: String,
     ) -> Self {
         let user_stop_ids: HashSet<TokenIdType> = stop_condition
             .stop_token_ids
@@ -1066,6 +1072,11 @@ impl Decoder {
         // original attempt would have, rather than leaking it or re-checking it as new text.
         let jailed_bytes = jail.len();
 
+        // Fresh requests start exempt; a migrated decoder resumes the checkpointed phase.
+        let starts_exempt = stop_condition.stop_exempt_until.is_some();
+        let in_reasoning = starts_exempt && checkpoint_in_reasoning.unwrap_or(true);
+        Self::maybe_drain_to_max_bytes(&mut checkpoint_tail, 64);
+
         Self {
             tokenizer,
             decode_stream,
@@ -1088,9 +1099,9 @@ impl Decoder {
             jailed_bytes,
             kmp_scratch: Vec::new(),
             kmp_pi_scratch: Vec::new(),
-            in_reasoning: stop_condition.stop_exempt_until.is_some(),
+            in_reasoning,
             stop_exempt_until: stop_condition.stop_exempt_until,
-            reasoning_tail: String::new(),
+            reasoning_tail: checkpoint_tail,
         }
     }
 
@@ -1335,15 +1346,25 @@ impl Decoder {
         flushed
     }
 
-    /// Snapshots stop-filter text and incremental token IDs without consuming either.
+    /// Snapshots stop-filter text, the inline-reasoning exemption phase, and incremental
+    /// token IDs without consuming either.
     ///
     /// A streaming caller can attach this to a chunk so [`Self::new_with_checkpoint`] can
     /// reconstruct the decoder if the attempt is abandoned and retried elsewhere. Returns
     /// `None` when neither layer has buffered state.
     pub(crate) fn checkpoint(&self) -> Option<DecoderCheckpoint> {
         let jailed_text = self.jailed_string().unwrap_or_default();
-        (!jailed_text.is_empty() || !self.pending_token_ids.is_empty())
-            .then(|| DecoderCheckpoint::new(jailed_text, self.pending_token_ids.clone()))
+        (!jailed_text.is_empty()
+            || !self.pending_token_ids.is_empty()
+            || self.stop_exempt_until.is_some())
+        .then(|| {
+            DecoderCheckpoint::with_reasoning_phase(
+                jailed_text,
+                self.pending_token_ids.clone(),
+                self.in_reasoning,
+                self.reasoning_tail.clone(),
+            )
+        })
     }
 
     /// Returns the length, in bytes, of the longest suffix of `self.jail` that is also a
@@ -2664,6 +2685,97 @@ mod tests {
         assert!(step.stop_trigger.is_none());
         let step = decoder
             .process_decoded_text(Some("hi </block> tail".to_string()))
+            .unwrap();
+        assert!(matches!(
+            step.stop_trigger,
+            Some(StopTrigger::HiddenStopSequenceDetected(_))
+        ));
+    }
+
+    /// Builds a migration retry decoder from the last checkpoint of `attempt`.
+    fn migrate(attempt: &Decoder, stops: StopConditions) -> Decoder {
+        let checkpoint = attempt
+            .checkpoint()
+            .expect("exemption state must be captured even with no jailed text");
+        let tokenizer = Tokenizer::from(Arc::new(CandidateDecoder) as Arc<dyn traits::Tokenizer>);
+        let params = DecoderParams {
+            prompt_token_ids: Arc::new(vec![]),
+            stop_conditions: stops,
+            skip_special_tokens: false,
+            include_stop_str_in_output: false,
+            no_stop_trim: false,
+            retain_model_stop_token_text: false,
+            tracker: None,
+            n: 1,
+            jail_seed: Some(checkpoint),
+            migration_possible: true,
+            nvtx_key: None,
+        };
+        Decoder::new_with_checkpoint(tokenizer, &params).expect("checkpoint restores")
+    }
+
+    #[test]
+    fn test_migration_restores_reasoning_exemption() {
+        let stops = StopConditions {
+            stop: Some(vec!["</block>".to_string()]),
+            stop_exempt_until: Some("<|close|>think".to_string()),
+            ..Default::default()
+        };
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let mut attempt = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            stops.clone(),
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        attempt
+            .process_decoded_text(Some(
+                "reasoning quotes </block> and ends <|close|>th".to_string(),
+            ))
+            .unwrap();
+        let mut retry = migrate(&attempt, stops);
+        // The closer split across the boundary completes from the restored tail.
+        let step = retry.process_decoded_text(Some("ink".to_string())).unwrap();
+        assert!(step.stop_trigger.is_none());
+        // The exemption then ends: stop strings in the answer channel match as usual.
+        let step = retry
+            .process_decoded_text(Some("answer </block> tail".to_string()))
+            .unwrap();
+        assert!(matches!(
+            step.stop_trigger,
+            Some(StopTrigger::HiddenStopSequenceDetected(_))
+        ));
+    }
+
+    #[test]
+    fn test_migration_after_reasoning_closer_stops_exempting() {
+        let stops = StopConditions {
+            stop: Some(vec!["</block>".to_string()]),
+            stop_exempt_until: Some("<|close|>think".to_string()),
+            ..Default::default()
+        };
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let mut attempt = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            stops.clone(),
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        attempt
+            .process_decoded_text(Some("reasoning quotes </block>".to_string()))
+            .unwrap();
+        attempt
+            .process_decoded_text(Some("<|close|>think".to_string()))
+            .unwrap();
+        let mut retry = migrate(&attempt, stops);
+        let step = retry
+            .process_decoded_text(Some("answer </block> tail".to_string()))
             .unwrap();
         assert!(matches!(
             step.stop_trigger,
