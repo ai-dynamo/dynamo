@@ -204,13 +204,26 @@ For parallel sampling, each single-choice child follows these steps.
   request ID, routing state and prefill/decode handoff. Single-choice, aggregated and query-only
   traffic, and requests without a prefill target, keep the existing path. This also applies with
   the Python chat processor.
-- An explicit seed becomes `seed + index`, matching vLLM's parallel sampler. All derived seeds
-  must fit a signed 64-bit integer; overflow is rejected before dispatch.
+- Prefill and decode workers must advertise `vllm_parallel_sampling_v1`, which preserves
+  validation of the parent's `n` against worker defaults and limits. Each selected worker is checked
+  before dispatch; unrelated workers in the same pool do not block compatible requests. If an
+  incompatible decode worker is selected after prefill, the stopped single-choice leg consumes its KV before
+  the request reports the compatibility error.
+- An explicit seed becomes `seed + index`, matching vLLM's parallel sampler; `-1` stays unspecified
+  for every child. All derived seeds must fit a signed 64-bit integer; overflow is rejected before
+  dispatch.
+- Before cloning children, estimated payload storage times `2*n + 1` must fit 256 MiB. The estimate
+  includes serialized bytes plus owned collection and JSON-tree storage, accounting for the parent,
+  decode children and prefill copies without allocating a serialized buffer.
+  Requests exceeding this budget return a payload-too-large error and must reduce `n` or payload
+  size. Shared token IDs are conservatively included in this estimate.
 - Each child passes through worker admission separately. Pending prefill activation is rejected
   before fan-out. The first child dispatch outcome opens the response stream or returns its
   error to the caller; later dispatch failures retain their typed errors in the stream.
 - The response stream restores the original choice indexes under the parent request and counts
-  the prompt once. Ready choices stream immediately while other choices are still dispatching.
+  the prompt once, using the minimum known cached-prompt count across choices. Ready choices
+  stream immediately while other choices are still dispatching. Fatal child finishes become
+  stream-level errors, so a locally stopped choice cannot hide a failure that cancels siblings.
   Client cancellation or a child failure stops siblings, while their tasks drain the existing
   handoff/cleanup paths; parent kill signals continue to reach draining children after the
   response stream is dropped. A worker-cancelled choice fails the response when the parent is
@@ -221,7 +234,8 @@ For parallel sampling, each single-choice child follows these steps.
   TTFT and ITL gauges: each choice has its own token clock, while request-level token accounting
   and latency metrics cover the merged response. The request span records choice zero's workers.
   This attribution flows through both Rust and Python chat processing, including tokens buffered
-  by tool parsing.
+  by tool parsing. Legacy tool-call parsing rejects `n > 1` with requested `worker_id`, because
+  its mixed-choice chunks cannot carry distinct worker identities.
 
 Independent prefill dispatch can increase prefill work compared with engine-local parallel sampling.
 

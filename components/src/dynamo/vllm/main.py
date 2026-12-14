@@ -69,6 +69,11 @@ from dynamo.llm import (
 from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.benchmark_additional_config import BenchmarkAdditionalConfig
+from dynamo.vllm.engine_generate import (
+    publish_engine_generate_capability,
+    publish_json_multimodal_capability,
+    publish_parallel_sampling_capability,
+)
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
@@ -100,10 +105,6 @@ from .embedding_worker_processes import (
     create_shared_embedding_engine_client,
     is_embedding_process_child,
     start_embedding_parent_watchdog,
-)
-from .engine_generate import (
-    publish_engine_generate_capability,
-    publish_json_multimodal_capability,
 )
 from .handlers import apply_data_parallel_runtime_config
 from .headless import run_dynamo_headless
@@ -1111,6 +1112,7 @@ async def register_vllm_model(
     publish_json_multimodal_capability(
         runtime_config, model_input, worker_type, config.enable_multimodal
     )
+    publish_parallel_sampling_capability(runtime_config, model_input, worker_type)
     publish_vllm_structural_tag_reasoning_policy(runtime_config, vllm_config)
     publish_vllm_llguidance_lark_grammar(runtime_config, vllm_config)
     publish_vllm_structural_tag_backend(runtime_config, vllm_config)

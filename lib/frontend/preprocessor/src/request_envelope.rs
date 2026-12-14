@@ -366,6 +366,7 @@ impl RequestScope {
             continuation: _,
 
             // Set after this point, by the router and the operators around it.
+            parallel_sampling_n: _,
             migration_state: _,
             staged_kv_cleanup: _,
             router_config_override: _,

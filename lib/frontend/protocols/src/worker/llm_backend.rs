@@ -38,6 +38,18 @@ impl DecoderCheckpoint {
         }
     }
 
+    /// Owned buffers copied when a retry request clones this checkpoint.
+    pub fn cloned_heap_bytes(&self) -> usize {
+        self.jailed_text
+            .len()
+            .saturating_add(
+                self.pending_token_ids
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TokenIdType>()),
+            )
+            .saturating_add(64)
+    }
+
     /// Splits the checkpoint into its stop-filter text and incremental-decoder state.
     pub fn into_parts(self) -> (String, Vec<TokenIdType>) {
         (self.jailed_text, self.pending_token_ids)

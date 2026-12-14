@@ -472,7 +472,6 @@ mod tests {
             (0, vec![102, 103], Some("visible"), Some("length")),
             (1, vec![], Some("buffered"), Some("length")),
         ]
-        .into_iter()
         .map(|(index, token_ids, content, finish_reason)| {
             step(serde_json::json!({
                 "index": index,
@@ -481,8 +480,7 @@ mod tests {
                 "finish_reason": finish_reason,
                 "routing_data": {"choice": choices[index]},
             }))
-        })
-        .collect();
+        });
         let (chunks, _) = respond_annotated(
             serde_json::json!({
                 "n": 2,
@@ -490,7 +488,7 @@ mod tests {
                 "stream_options": {"include_usage": true},
                 "nvext": {"extra_fields": ["worker_id"]},
             }),
-            items,
+            futures::stream::iter(items),
         )
         .await;
 
@@ -501,10 +499,20 @@ mod tests {
         {
             let data = chunk.data.as_ref().unwrap();
             let metrics = data.llm_metrics.as_ref().unwrap();
-            assert_eq!(
-                serde_json::to_value(&metrics.choice).unwrap(),
-                choices[index]
-            );
+            assert_eq!(metrics.choice_index, Some(index as u32));
+            let fields = serde_json::to_value(metrics).unwrap();
+            assert!(fields.get("choice").is_none());
+            for field in [
+                "prefill_worker_id",
+                "prefill_dp_rank",
+                "decode_worker_id",
+                "decode_dp_rank",
+            ] {
+                assert_eq!(fields[field], choices[index]["worker_id"][field]);
+            }
+            for field in ["prefill_worker_type", "decode_worker_type"] {
+                assert_eq!(fields[field], choices[index][field]);
+            }
             assert_eq!(metrics.input_tokens, 3);
             assert_eq!(metrics.chunk_tokens, chunk_tokens);
             assert_eq!(metrics.output_tokens, output_tokens);

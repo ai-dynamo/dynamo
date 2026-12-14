@@ -18,6 +18,7 @@ from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_re
 from dynamo.llm import HttpError, ModelInput, ModelRuntimeConfig, ModelType, WorkerType
 
 VLLM_GENERATE_CAPABILITY = "vllm_inference_v1_generate"
+VLLM_PARALLEL_SAMPLING_CAPABILITY = "vllm_parallel_sampling_v1"
 VLLM_GENERATE_CONTENT_PARTS_CAPABILITY = "vllm_generate_content_parts"
 VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY = "vllm_enable_tower_connector_lora"
 JSON_MULTIMODAL_CAPABILITY = "custom_json_v1"
@@ -39,6 +40,21 @@ def publish_json_multimodal_capability(
         # The frontend sends Generate content_parts only to workers that load them.
         runtime_config.set_engine_specific(
             VLLM_GENERATE_CONTENT_PARTS_CAPABILITY, json.dumps(True)
+        )
+
+
+def publish_parallel_sampling_capability(
+    runtime_config: ModelRuntimeConfig,
+    model_input: ModelInput,
+    worker_type: WorkerType,
+) -> None:
+    """Advertise parent validation for single-choice router fanout children."""
+    if model_input == ModelInput.Tokens and worker_type in (
+        WorkerType.Prefill,
+        WorkerType.Decode,
+    ):
+        runtime_config.set_engine_specific(
+            VLLM_PARALLEL_SAMPLING_CAPABILITY, json.dumps(True)
         )
 
 

@@ -880,9 +880,35 @@ pub struct WorkerMetricInfo<'a> {
 }
 
 #[derive(Default)]
-struct ChoiceResponseMetrics {
+struct WorkerResponseMetrics {
     last_response_time: Option<Duration>,
     decode_itl_gauge: Option<prometheus::Gauge>,
+}
+
+impl WorkerResponseMetrics {
+    fn observe(
+        &mut self,
+        isl: usize,
+        num_tokens: usize,
+        elapsed: Duration,
+        workers: WorkerMetricInfo<'_>,
+    ) {
+        if num_tokens == 0 {
+            return;
+        }
+        match self.last_response_time {
+            None => observe_worker_ttft(isl, elapsed, workers),
+            Some(previous) => {
+                if self.decode_itl_gauge.is_none() {
+                    self.decode_itl_gauge = decode_itl_gauge(workers);
+                }
+                if let Some(gauge) = &self.decode_itl_gauge {
+                    gauge.set((elapsed - previous).as_secs_f64() / num_tokens as f64);
+                }
+            }
+        }
+        self.last_response_time = Some(elapsed);
+    }
 }
 
 /// Track response-specific metrics
@@ -941,13 +967,13 @@ pub struct ResponseMetricCollector {
     decode_dp_rank: Option<u32>,
     // Decode worker type for Prometheus labeling - stored at routing time to avoid MDC lookup
     decode_worker_type: Option<String>,
-    // Cached per-worker ITL gauge handle. The decode-worker labels are latched once at
-    // routing time (`set_worker_info` only sets when unset), so this GaugeVec handle is
-    // resolved a single time and reused — the per-token observe path then does no label
-    // formatting or label hashing, only `set`.
-    decode_itl_gauge: Option<prometheus::Gauge>,
+    // Inline timing state for the ordinary request path; no choice-map lookup.
+    // The decode-worker labels are latched once at routing time (`set_worker_info`
+    // only sets when unset), so the ITL gauge handle is resolved once and reused.
+    // The per-token observe path does no label formatting or hashing, only `set`.
+    worker_metrics: WorkerResponseMetrics,
     // Choice IDs stay request-local; exported worker gauges keep their existing labels.
-    choice_metrics: HashMap<u32, ChoiceResponseMetrics>,
+    choice_metrics: HashMap<u32, WorkerResponseMetrics>,
 }
 
 impl Default for Metrics {
@@ -2327,7 +2353,7 @@ impl ResponseMetricCollector {
             decode_worker_id: None,
             decode_dp_rank: None,
             decode_worker_type: None,
-            decode_itl_gauge: None,
+            worker_metrics: WorkerResponseMetrics::default(),
             choice_metrics: HashMap::new(),
         }
     }
@@ -2500,7 +2526,7 @@ impl ResponseMetricCollector {
 
     /// Observe a response with input sequence length and number of new tokens
     pub fn observe_response(&mut self, isl: usize, num_tokens: usize) {
-        self.observe_response_at(isl, num_tokens, self.start_time.elapsed(), true);
+        self.observe_response_at(isl, num_tokens, self.start_time.elapsed());
     }
 
     /// Observe a choice's worker latency while counting its tokens once for the parent.
@@ -2528,32 +2554,33 @@ impl ResponseMetricCollector {
         workers: WorkerMetricInfo<'_>,
         elapsed: Duration,
     ) {
-        self.observe_response_at(isl, num_tokens, elapsed, false);
-        if num_tokens == 0 {
-            return;
+        self.observe_request_response_at(isl, num_tokens, elapsed);
+        if num_tokens != 0 {
+            self.choice_metrics
+                .entry(choice_index)
+                .or_default()
+                .observe(isl, num_tokens, elapsed, workers);
         }
-        let choice = self.choice_metrics.entry(choice_index).or_default();
-        match choice.last_response_time {
-            None => observe_worker_ttft(isl, elapsed, workers),
-            Some(previous) => {
-                if choice.decode_itl_gauge.is_none() {
-                    choice.decode_itl_gauge = decode_itl_gauge(workers);
-                }
-                if let Some(gauge) = &choice.decode_itl_gauge {
-                    gauge.set((elapsed - previous).as_secs_f64() / num_tokens as f64);
-                }
-            }
-        }
-        choice.last_response_time = Some(elapsed);
     }
 
-    fn observe_response_at(
-        &mut self,
-        isl: usize,
-        num_tokens: usize,
-        elapsed: Duration,
-        observe_workers: bool,
-    ) {
+    fn observe_response_at(&mut self, isl: usize, num_tokens: usize, elapsed: Duration) {
+        self.observe_request_response_at(isl, num_tokens, elapsed);
+        self.worker_metrics.observe(
+            isl,
+            num_tokens,
+            elapsed,
+            WorkerMetricInfo {
+                prefill_worker_id: self.prefill_worker_id,
+                prefill_dp_rank: self.prefill_dp_rank,
+                prefill_worker_type: self.prefill_worker_type.as_deref(),
+                decode_worker_id: self.decode_worker_id,
+                decode_dp_rank: self.decode_dp_rank,
+                decode_worker_type: self.decode_worker_type.as_deref(),
+            },
+        );
+    }
+
+    fn observe_request_response_at(&mut self, isl: usize, num_tokens: usize, elapsed: Duration) {
         self.request.observe_input_tokens(isl);
         self.request.add_output_tokens(num_tokens);
         if num_tokens == 0 {
@@ -2579,19 +2606,6 @@ impl ResponseMetricCollector {
             self.ttft_ms = Some(ttft * 1000.0);
             self.time_to_first_token.observe(ttft);
 
-            if observe_workers {
-                observe_worker_ttft(
-                    isl,
-                    elapsed,
-                    WorkerMetricInfo {
-                        prefill_worker_id: self.prefill_worker_id,
-                        prefill_dp_rank: self.prefill_dp_rank,
-                        prefill_worker_type: self.prefill_worker_type.as_deref(),
-                        ..Default::default()
-                    },
-                );
-            }
-
             // Publish ISL
             // TODO: publish ISL as soon as the tokenization process completes
             self.input_sequence_length.observe(isl as f64);
@@ -2610,20 +2624,6 @@ impl ResponseMetricCollector {
             }
             if histogram.get_sample_count() >= LOCAL_FLUSH_TOKENS {
                 histogram.flush();
-            }
-
-            if observe_workers {
-                if self.decode_itl_gauge.is_none() {
-                    self.decode_itl_gauge = decode_itl_gauge(WorkerMetricInfo {
-                        decode_worker_id: self.decode_worker_id,
-                        decode_dp_rank: self.decode_dp_rank,
-                        decode_worker_type: self.decode_worker_type.as_deref(),
-                        ..Default::default()
-                    });
-                }
-                if let Some(gauge) = &self.decode_itl_gauge {
-                    gauge.set(itl);
-                }
             }
         }
 
@@ -3700,7 +3700,8 @@ mod tests {
         );
 
         // First chunk: TTFT only, no ITL yet (no prior response time) -> gauge unset.
-        collector.observe_response(10, 1);
+        collector.observe_response_at(10, 0, Duration::ZERO);
+        collector.observe_response_at(10, 1, Duration::from_secs(1));
         let prefill_labels = &["24cb016ec", "0", WORKER_TYPE_PREFILL];
         assert_eq!(
             WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
@@ -3708,18 +3709,31 @@ mod tests {
                 .get(),
             10
         );
-        // Elapse measurable time so ITL > 0, then a second chunk drives the cached
-        // per-worker ITL gauge.
-        sleep(Duration::from_millis(2));
-        collector.observe_response(10, 1);
+        assert_eq!(
+            WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
+                .with_label_values(prefill_labels)
+                .get(),
+            1.0
+        );
+        // Metadata does not advance either clock. A later token batch drives
+        // the cached per-worker ITL gauge, just as on the per-choice path.
+        collector.observe_response_at(10, 0, Duration::from_secs(3));
+        collector.observe_response_at(10, 2, Duration::from_secs(5));
 
         let gauge =
             WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&["24cb016ea", "0", "decode"]);
-        assert!(
-            gauge.get() > 0.0,
-            "cached per-worker ITL gauge must record a positive ITL through the vec, got {}",
-            gauge.get()
-        );
+        assert_eq!(gauge.get(), 2.0);
+        collector.observe_response_at(10, 1, Duration::from_secs(9));
+        assert_eq!(gauge.get(), 4.0);
+        assert!(collector.choice_metrics.is_empty());
+        drop(collector);
+
+        let ttft = metrics.time_to_first_token.with_label_values(&[model]);
+        assert_eq!(ttft.get_sample_count(), 1);
+        assert_eq!(ttft.get_sample_sum(), 1.0);
+        let itl = metrics.inter_token_latency.with_label_values(&[model]);
+        assert_eq!(itl.get_sample_count(), 3);
+        assert_eq!(itl.get_sample_sum(), 8.0);
     }
 
     #[test]
