@@ -238,6 +238,9 @@ const (
 	// commands that must name an address rather than let a library guess one.
 	PodIPEnvVar = "POD_IP"
 
+	// RayAuthModeEnvVar selects Ray's authentication mode ("token" or "disabled").
+	RayAuthModeEnvVar = "RAY_AUTH_MODE"
+
 	// Metrics related constants
 	KubeAnnotationEnableMetrics  = "nvidia.com/enable-metrics"  // User-provided annotation to control metrics
 	KubeLabelMetricsEnabled      = "nvidia.com/metrics-enabled" // Controller-managed label for pod selection

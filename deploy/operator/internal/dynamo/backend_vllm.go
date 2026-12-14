@@ -54,6 +54,7 @@ func (b *VLLMBackend) UpdateContainer(container *corev1.Container, numberOfNodes
 
 	isMultinode := numberOfNodes > 1
 	annotations := GetPodTemplateAnnotations(component)
+	rayLaunch := false
 
 	if isMultinode {
 		preserveRoleLaunch := b.roleLaunchOwnership == roleLaunchOwnedByPodTemplate
@@ -71,7 +72,7 @@ func (b *VLLMBackend) UpdateContainer(container *corev1.Container, numberOfNodes
 			}
 
 			// Apply multinode-specific argument modifications.
-			updateVLLMMultinodeArgs(container, role, serviceName, multinodeDeployer, containerGPUs, numberOfNodes, annotations)
+			rayLaunch = updateVLLMMultinodeArgs(container, role, serviceName, multinodeDeployer, containerGPUs, numberOfNodes, annotations)
 		}
 
 		if roleTemplateMP || (!preserveRoleLaunch && shouldUseMpBackend(annotations)) {
@@ -96,6 +97,8 @@ func (b *VLLMBackend) UpdateContainer(container *corev1.Container, numberOfNodes
 		// follower pods created later have a cluster to join. Only the leader
 		// arm applies here: a lone pod is expanded as RoleMain, never RoleWorker.
 		if injectElasticEPRayLaunchFlags(container, role, serviceName, multinodeDeployer) {
+			rayLaunch = true
+
 			// Bind both addresses only when a Ray head was actually injected.
 			//
 			// Both resolve from status.podIP, which is the point: the Ray head
@@ -123,6 +126,15 @@ func (b *VLLMBackend) UpdateContainer(container *corev1.Container, numberOfNodes
 				{Name: commonconsts.VLLMDPMasterIPEnvVar, ValueFrom: podIPRef()},
 			})
 		}
+	}
+
+	// Ray 2.61.0 and later enable token authentication by default, and a head
+	// started without a token exits at once. The vLLM driver on the leader calls
+	// ray.init in the same container, so the mode must be a container env var
+	// rather than a prefix on `ray start`. It is a default so that a user who
+	// sets RAY_AUTH_MODE=token with a shared RAY_AUTH_TOKEN keeps that setting.
+	if rayLaunch && compatibility.RayAuthModeDisabled.Enabled(annotations) {
+		b.environment.appendDefaults(container, []corev1.EnvVar{{Name: commonconsts.RayAuthModeEnvVar, Value: "disabled"}})
 	}
 
 	return nil
@@ -353,7 +365,8 @@ func (b *VLLMBackend) shouldInjectVLLMMpWaitLeaderInit(podSpec *corev1.PodSpec, 
 
 // updateVLLMMultinodeArgs dispatches to the appropriate injection function based on
 // parallelism strategy (TP/PP distributed vs data-parallel) and executor backend (mp vs ray).
-func updateVLLMMultinodeArgs(container *corev1.Container, role Role, serviceName string, multinodeDeployer MultinodeDeployer, containerGPUs int64, numberOfNodes int32, annotations map[string]string) {
+// It returns true when it rewrote the container to run `ray start`.
+func updateVLLMMultinodeArgs(container *corev1.Container, role Role, serviceName string, multinodeDeployer MultinodeDeployer, containerGPUs int64, numberOfNodes int32, annotations map[string]string) bool {
 	args := parseVLLMLaunchArgs(getExpandedArgs(container))
 	needsDistributed := needsTensorParallelMultinodeLaunch(args, containerGPUs)
 
@@ -368,6 +381,7 @@ func updateVLLMMultinodeArgs(container *corev1.Container, role Role, serviceName
 		)
 	} else if needsDistributed {
 		injectRayDistributedLaunchFlags(container, role, serviceName, multinodeDeployer)
+		return role == RoleLeader || role == RoleWorker
 	} else if args.IsElasticEPEnabled {
 		// Elastic EP requires a single Ray cluster spanning all nodes.
 		// The operator's RPC-based DP coordination (--data-parallel-hybrid-lb) is
@@ -379,13 +393,14 @@ func updateVLLMMultinodeArgs(container *corev1.Container, role Role, serviceName
 		// worker's health-gate delaying its Ray join until dynamo.vllm is fully ready,
 		// only the leader node is in the Ray cluster when create_dp_placement_groups runs,
 		// so vLLM naturally places all initial DP workers on the leader node.
-		injectElasticEPRayLaunchFlags(container, role, serviceName, multinodeDeployer)
+		return injectElasticEPRayLaunchFlags(container, role, serviceName, multinodeDeployer)
 	} else if needsDataParallelMultinodeLaunch(args, containerGPUs) {
 		injectDataParallelLaunchFlags(container, role, serviceName, multinodeDeployer, containerGPUs, numberOfNodes, args)
 	} else {
 		logger := log.Log.WithName("vllm-backend")
 		logger.Info("No need to inject tensor or data parallel flags for multinode deployments", "args", strings.Join(container.Args, " "))
 	}
+	return false
 }
 
 // getExpandedArgs will expand the containers args in the case where
