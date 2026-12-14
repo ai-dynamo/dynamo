@@ -35,6 +35,8 @@ type pendingCascade struct {
 	pcsgName     string
 	replicaIndex string
 	targets      []podDeleteTarget
+	// deleted records whether any attempt has deleted a target.
+	deleted bool
 }
 
 type grovePodReplica struct {
@@ -62,6 +64,14 @@ func (p *pendingCascades) get(key types.NamespacedName, uid types.UID) (pendingC
 	return cascade, true
 }
 
+// lookup returns the pending cascade for a trigger Pod name, whatever Pod has that name now.
+func (p *pendingCascades) lookup(key types.NamespacedName) (pendingCascade, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cascade, ok := p.pending[key]
+	return cascade, ok
+}
+
 func (p *pendingCascades) set(key types.NamespacedName, cascade *pendingCascade) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -75,14 +85,20 @@ func (p *pendingCascades) set(key types.NamespacedName, cascade *pendingCascade)
 	p.pending[key] = *cascade
 }
 
-// deleteFrozenTargets deletes each target in order with a UID precondition. On failure
-// it returns the targets not yet deleted, starting with the one that failed.
-func deleteFrozenTargets(ctx context.Context, c client.Client, namespace string, targets []podDeleteTarget, opts ...client.DeleteOption) ([]podDeleteTarget, error) {
+// deleteFrozenTargets deletes each target in order with a UID precondition and reports
+// whether any delete succeeded. On failure it returns the targets not yet deleted,
+// starting with the one that failed.
+func deleteFrozenTargets(ctx context.Context, c client.Client, namespace string, targets []podDeleteTarget, opts ...client.DeleteOption) ([]podDeleteTarget, bool, error) {
+	deleted := false
 	for i, target := range targets {
 		uid := target.uid
 		deleteOpts := append([]client.DeleteOption{client.Preconditions{UID: &uid}}, opts...)
 		err := c.Delete(ctx, &corev1.Pod{Namespace: namespace, Name: target.name}, deleteOpts...)
-		if err == nil || apierrors.IsNotFound(err) {
+		if err == nil {
+			deleted = true
+			continue
+		}
+		if apierrors.IsNotFound(err) {
 			continue
 		}
 		if gone, checkErr := isTargetAlreadyGone(ctx, c, namespace, target, err); checkErr == nil && gone {
@@ -90,9 +106,9 @@ func deleteFrozenTargets(ctx context.Context, c client.Client, namespace string,
 		} else if checkErr != nil {
 			err = checkErr
 		}
-		return targets[i:], err
+		return targets[i:], deleted, err
 	}
-	return nil, nil
+	return nil, deleted, nil
 }
 
 func isTargetAlreadyGone(ctx context.Context, c client.Reader, namespace string, target podDeleteTarget, deleteErr error) (bool, error) {
@@ -108,13 +124,15 @@ func isTargetAlreadyGone(ctx context.Context, c client.Reader, namespace string,
 
 // freezeReplicaTargets keeps candidates owned by the scaling group UID and replica, peers
 // first and the trigger last, so a retry keeps the trigger alive until its peers are gone.
-func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.Pod, candidates []corev1.Pod, pcsgUID types.UID, replicaIndex string) ([]podDeleteTarget, error) {
+// Terminating candidates are skipped, unless keepGraceful is set and their deletion grace
+// period is positive, so that a zero-grace delete can shorten it.
+func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.Pod, candidates []corev1.Pod, pcsgUID types.UID, replicaIndex string, keepGraceful bool) ([]podDeleteTarget, error) {
 	verifiedCliques := make(map[types.UID]bool)
 	peers := make([]podDeleteTarget, 0, len(candidates))
 	var triggerTarget *podDeleteTarget
 	for i := range candidates {
 		member := &candidates[i]
-		if !member.DeletionTimestamp.IsZero() {
+		if !member.DeletionTimestamp.IsZero() && (!keepGraceful || !hasPositiveDeletionGrace(member)) {
 			continue
 		}
 		belongs, err := podBelongsToReplica(ctx, c, member, pcsgUID, replicaIndex, verifiedCliques)
@@ -135,6 +153,10 @@ func freezeReplicaTargets(ctx context.Context, c client.Reader, trigger *corev1.
 		peers = append(peers, *triggerTarget)
 	}
 	return peers, nil
+}
+
+func hasPositiveDeletionGrace(pod *corev1.Pod) bool {
+	return pod.DeletionGracePeriodSeconds != nil && *pod.DeletionGracePeriodSeconds > 0
 }
 
 // resolvePodReplica verifies the Pod -> PodClique -> PCSG -> PodCliqueSet -> DGD owner chain

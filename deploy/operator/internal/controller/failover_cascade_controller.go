@@ -54,28 +54,41 @@ type failoverCascadeReconciler struct {
 //
 // Targets must be Grove-owned by the trigger's scaling group UID and replica; they are
 // frozen and deleted with a UID precondition, so a retry after a partial failure does
-// not delete a replacement Pod. The frozen set is in memory: after an operator restart
-// the trigger is snapshotted again.
+// not delete a replacement Pod. A pending cascade is finished even if the trigger is
+// deleted or replaced meanwhile, and dropped if the trigger loses its member label.
+// The frozen set is in memory: after an operator restart the trigger is snapshotted again.
 func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
 	var pod corev1.Pod
+	triggerFound := true
 	if err := r.Get(ctx, req.NamespacedName, &pod); err != nil {
-		if apierrors.IsNotFound(err) {
-			r.pending.set(req.NamespacedName, nil)
-			return ctrl.Result{}, nil
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		triggerFound = false
 	}
 
-	cascade, hasPending := r.pending.get(req.NamespacedName, pod.UID)
+	cascade, hasPending := r.pending.lookup(req.NamespacedName)
+	sameTrigger := triggerFound && hasPending && pod.UID == cascade.triggerUID
+	if sameTrigger && pod.Labels[commonconsts.KubeLabelDynamoFailoverEngineGroupMember] != commonconsts.KubeLabelValueTrue {
+		// Unlabeling the trigger (e.g. manual quarantine) also stops a partly done cascade.
+		r.pending.set(req.NamespacedName, nil)
+		logger.Info("failover pod lost its engine-group-member label, dropping pending cascade",
+			"pod", pod.Name, "pcsg", cascade.pcsgName, "pcsgReplica", cascade.replicaIndex)
+		return ctrl.Result{}, nil
+	}
 	if !hasPending {
+		if !triggerFound {
+			return ctrl.Result{}, nil
+		}
 		frozen, ok, err := r.snapshotEngineGroup(ctx, &pod)
 		if err != nil || !ok {
 			return ctrl.Result{}, err
 		}
 		cascade = frozen
 		r.pending.set(req.NamespacedName, &cascade)
+		sameTrigger = true
 	}
 	podIndex := pod.Labels[groveLabelPodIndex]
 
@@ -85,14 +98,26 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// half-torn-down NCCL/CUDA IPC state and stale UDS sockets on the shared
 	// hostPath. We deliberately skip preStop hooks and the graceful shutdown
 	// window; do NOT soften this to a positive grace period.
-	remaining, err := deleteFrozenTargets(ctx, r.Client, pod.Namespace, cascade.targets, client.GracePeriodSeconds(0))
+	remaining, deleted, err := deleteFrozenTargets(ctx, r.Client, req.Namespace, cascade.targets, client.GracePeriodSeconds(0))
+	cascade.deleted = cascade.deleted || deleted
 	if err != nil {
 		cascade.targets = remaining
 		r.pending.set(req.NamespacedName, &cascade)
 		return ctrl.Result{}, fmt.Errorf("cascade-delete pod %s/%s (uid %s) in engine group (pcsg=%s, replica=%s, index=%s): %w",
-			pod.Namespace, remaining[0].name, remaining[0].uid, cascade.pcsgName, cascade.replicaIndex, podIndex, err)
+			req.Namespace, remaining[0].name, remaining[0].uid, cascade.pcsgName, cascade.replicaIndex, podIndex, err)
 	}
 	r.pending.set(req.NamespacedName, nil)
+
+	if !sameTrigger {
+		logger.Info("finished pending cascade after its trigger pod was deleted or replaced",
+			"trigger", req.Name,
+			"pcsg", cascade.pcsgName,
+			"pcsgReplica", cascade.replicaIndex,
+			"podsThisAttempt", len(cascade.targets),
+		)
+		// A Pod that now has the trigger's name is a different Pod; reconcile it on its own.
+		return ctrl.Result{Requeue: triggerFound}, nil
+	}
 
 	logger.Info("cascade-deleted engine group",
 		"trigger", pod.Name,
@@ -101,10 +126,12 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		"podIndex", podIndex,
 		"podsThisAttempt", len(cascade.targets),
 	)
-	r.recorder.Eventf(&pod, nil, corev1.EventTypeWarning, "FailoverCascade", "Delete",
-		"Pod %s terminated (phase=%s); cascade-deleted engine group (pcsg=%s, replica=%s, index=%s)",
-		pod.Name, pod.Status.Phase, cascade.pcsgName, cascade.replicaIndex, podIndex,
-	)
+	if cascade.deleted {
+		r.recorder.Eventf(&pod, nil, corev1.EventTypeWarning, "FailoverCascade", "Delete",
+			"Pod %s terminated (phase=%s); cascade-deleted engine group (pcsg=%s, replica=%s, index=%s)",
+			pod.Name, pod.Status.Phase, cascade.pcsgName, cascade.replicaIndex, podIndex,
+		)
+	}
 
 	return ctrl.Result{}, nil
 }
@@ -173,7 +200,9 @@ func (r *failoverCascadeReconciler) snapshotEngineGroup(ctx context.Context, pod
 	}); err != nil {
 		return pendingCascade{}, false, fmt.Errorf("list engine group pods: %w", err)
 	}
-	targets, err := freezeReplicaTargets(ctx, r.Client, pod, candidates.Items, replica.pcsg.UID, replica.replicaIndex)
+	// Peers already terminating with a positive grace period stay targets, so the
+	// zero-grace delete in Reconcile shortens their grace period.
+	targets, err := freezeReplicaTargets(ctx, r.Client, pod, candidates.Items, replica.pcsg.UID, replica.replicaIndex, true)
 	if err != nil || len(targets) == 0 {
 		return pendingCascade{}, false, err
 	}

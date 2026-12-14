@@ -78,7 +78,7 @@ func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctr
 		r.pending.set(req.NamespacedName, &cascade)
 	}
 
-	remaining, err := deleteFrozenTargets(ctx, r.Client, pod.Namespace, cascade.targets)
+	remaining, _, err := deleteFrozenTargets(ctx, r.Client, pod.Namespace, cascade.targets)
 	if err != nil {
 		cascade.targets = remaining
 		r.pending.set(req.NamespacedName, &cascade)
@@ -100,7 +100,7 @@ func (r *groveMultinodeRestartReconciler) snapshotReplicaTargets(ctx context.Con
 		return nil, fmt.Errorf("list Grove multinode group pods: %w", err)
 	}
 
-	return freezeReplicaTargets(ctx, r.Client, trigger, componentPods, replica.pcsg.UID, replica.replicaIndex)
+	return freezeReplicaTargets(ctx, r.Client, trigger, componentPods, replica.pcsg.UID, replica.replicaIndex, false)
 }
 
 func isOptedInMultinodeComponent(replica *grovePodReplica) bool {

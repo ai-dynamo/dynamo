@@ -180,6 +180,7 @@ func TestFailoverCascade_DifferentGroupUnaffected(t *testing.T) {
 	cliqueReplicaMismatch := newFailoverPod("clique-replica-mismatch", corev1.PodRunning, "0", "0")
 	cliqueReplicaMismatch.OwnerReferences = groveOwner(grovev1alpha1.SchemeGroupVersion.String(), "PodClique", otherReplicaClique.Name, otherReplicaClique.UID)
 
+	t.Log("Record the UID precondition and grace period of every delete")
 	deleteUIDs := map[string]types.UID{}
 	c := newCascadeTestClient(interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -323,6 +324,141 @@ func TestFailoverCascade_PartialDeleteRetriesSpareReplacement(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"wkr-a-0-new"}, remainingPodNames(t, c, cascadeTestNamespace))
 	assert.Equal(t, []types.UID{peerA.UID, peerB.UID, peerB.UID, trigger.UID}, deleteUIDs)
+}
+
+// startPartialCascade runs a first reconcile that deletes peer "wkr-a-0" and fails on
+// peer "wkr-b-0", leaving the trigger "ldr-0". Storing false in the returned flag lets
+// the next delete of "wkr-b-0" through.
+func startPartialCascade(t *testing.T) (*failoverCascadeReconciler, client.Client, *events.FakeRecorder, *atomic.Bool) {
+	t.Helper()
+	trigger := newFailoverPod("ldr-0", corev1.PodFailed, "0", "0")
+	peerA := newFailoverPod("wkr-a-0", corev1.PodRunning, "0", "0")
+	peerB := newFailoverPod("wkr-b-0", corev1.PodRunning, "0", "0")
+	blockPeerB := &atomic.Bool{}
+	blockPeerB.Store(true)
+	c := newCascadeTestClient(interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if obj.GetName() == peerB.Name && blockPeerB.Load() {
+				return errors.New("admission denied peer delete")
+			}
+			// The fake client ignores UID preconditions; enforce them as the API server does.
+			var deleteOptions client.DeleteOptions
+			deleteOptions.ApplyOptions(opts)
+			var current corev1.Pod
+			if deleteOptions.Preconditions != nil && deleteOptions.Preconditions.UID != nil &&
+				cl.Get(ctx, client.ObjectKeyFromObject(obj), &current) == nil && current.UID != *deleteOptions.Preconditions.UID {
+				return apierrors.NewConflict(corev1.Resource("pods"), obj.GetName(), errors.New("UID precondition failed"))
+			}
+			return cl.Delete(ctx, obj, opts...)
+		},
+	}, trigger, peerA, peerB)
+	recorder := events.NewFakeRecorder(16)
+	r := &failoverCascadeReconciler{Client: c, recorder: recorder}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: trigger.Name, Namespace: cascadeTestNamespace})
+	require.Error(t, err)
+	require.Equal(t, []string{"ldr-0", "wkr-b-0"}, remainingPodNames(t, c, cascadeTestNamespace))
+	require.NoError(t, c.Create(context.Background(), newFailoverPod("wkr-a-0-new", corev1.PodRunning, "0", "0")))
+	return r, c, recorder, blockPeerB
+}
+
+func TestFailoverCascade_PendingCascadeFinishesAfterTriggerDeleted(t *testing.T) {
+	r, c, recorder, blockPeerB := startPartialCascade(t)
+
+	t.Log("Another actor deletes the trigger before the retry")
+	require.NoError(t, c.Delete(context.Background(), &corev1.Pod{Name: "ldr-0", Namespace: cascadeTestNamespace}))
+
+	t.Log("Retry still deletes the frozen peer and spares the replacement")
+	blockPeerB.Store(false)
+	result, err := r.Reconcile(context.Background(), ctrl.Request{Name: "ldr-0", Namespace: cascadeTestNamespace})
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+	assert.Equal(t, []string{"wkr-a-0-new"}, remainingPodNames(t, c, cascadeTestNamespace))
+	assert.Empty(t, recorder.Events, "no event on a trigger that no longer exists")
+
+	t.Log("The pending cascade is gone")
+	_, hasPending := r.pending.lookup(types.NamespacedName{Name: "ldr-0", Namespace: cascadeTestNamespace})
+	assert.False(t, hasPending)
+}
+
+func TestFailoverCascade_RetrySparesSameNameReplacement(t *testing.T) {
+	r, c, recorder, blockPeerB := startPartialCascade(t)
+
+	t.Log("Peer B is replaced by a Pod with the same name and a new UID")
+	blockPeerB.Store(false)
+	require.NoError(t, c.Delete(context.Background(), &corev1.Pod{Name: "wkr-b-0", Namespace: cascadeTestNamespace}))
+	sameName := newFailoverPod("wkr-b-0", corev1.PodRunning, "0", "0")
+	sameName.UID = "wkr-b-0-new-uid"
+	require.NoError(t, c.Create(context.Background(), sameName))
+
+	t.Log("Retry spares the same-name replacement and still deletes the trigger")
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: "ldr-0", Namespace: cascadeTestNamespace})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"wkr-a-0-new", "wkr-b-0"}, remainingPodNames(t, c, cascadeTestNamespace))
+	var kept corev1.Pod
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "wkr-b-0", Namespace: cascadeTestNamespace}, &kept))
+	assert.Equal(t, sameName.UID, kept.UID)
+	assert.Len(t, recorder.Events, 1, "peer A was deleted, so the cascade is reported")
+}
+
+func TestFailoverCascade_UnlabeledTriggerDropsPendingCascade(t *testing.T) {
+	r, c, recorder, blockPeerB := startPartialCascade(t)
+
+	t.Log("An operator removes the trigger's member label to quarantine it")
+	var trigger corev1.Pod
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "ldr-0", Namespace: cascadeTestNamespace}, &trigger))
+	delete(trigger.Labels, commonconsts.KubeLabelDynamoFailoverEngineGroupMember)
+	require.NoError(t, c.Update(context.Background(), &trigger))
+
+	t.Log("Retry deletes nothing more")
+	blockPeerB.Store(false)
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: "ldr-0", Namespace: cascadeTestNamespace})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ldr-0", "wkr-a-0-new", "wkr-b-0"}, remainingPodNames(t, c, cascadeTestNamespace))
+	assert.Empty(t, recorder.Events)
+	_, hasPending := r.pending.lookup(types.NamespacedName{Name: "ldr-0", Namespace: cascadeTestNamespace})
+	assert.False(t, hasPending)
+}
+
+func TestFailoverCascade_NoEventWhenNothingDeleted(t *testing.T) {
+	trigger := newFailoverPod("ldr-0", corev1.PodFailed, "0", "0")
+	peer := newFailoverPod("wkr-0", corev1.PodRunning, "0", "0")
+	c := newCascadeTestClient(interceptor.Funcs{
+		Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+			return apierrors.NewNotFound(corev1.Resource("pods"), obj.GetName())
+		},
+	}, trigger, peer)
+	recorder := events.NewFakeRecorder(16)
+	r := &failoverCascadeReconciler{Client: c, recorder: recorder}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: trigger.Name, Namespace: cascadeTestNamespace})
+	require.NoError(t, err)
+	assert.Empty(t, recorder.Events)
+}
+
+func TestFailoverCascade_GracefullyTerminatingPeerIsForceDeleted(t *testing.T) {
+	now := metav1.Now()
+	trigger := newFailoverPod("ldr-0", corev1.PodFailed, "0", "0")
+	peer := newFailoverPod("wkr-0", corev1.PodRunning, "0", "0")
+	peer.DeletionTimestamp = &now
+	peer.DeletionGracePeriodSeconds = new(int64(30))
+	peer.Finalizers = []string{"test-finalizer"}
+	var deletes []string
+	c := newCascadeTestClient(interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			var deleteOptions client.DeleteOptions
+			deleteOptions.ApplyOptions(opts)
+			require.NotNil(t, deleteOptions.GracePeriodSeconds)
+			assert.Equal(t, int64(0), *deleteOptions.GracePeriodSeconds)
+			deletes = append(deletes, obj.GetName())
+			return cl.Delete(ctx, obj, opts...)
+		},
+	}, trigger, peer)
+	r := &failoverCascadeReconciler{Client: c, recorder: events.NewFakeRecorder(16)}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: trigger.Name, Namespace: cascadeTestNamespace})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"wkr-0", "ldr-0"}, deletes)
 }
 
 func TestFailoverCascade_MultipleFailedPodsAllDeleted(t *testing.T) {
