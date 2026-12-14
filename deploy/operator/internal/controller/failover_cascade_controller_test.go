@@ -289,8 +289,8 @@ func TestFailoverCascade_UnverifiedTriggerIsNoop(t *testing.T) {
 func TestFailoverCascade_PartialDeleteRetriesSpareReplacement(t *testing.T) {
 	t.Log("Build a failed trigger and two peers, and deny the second peer's delete once")
 	trigger := newFailoverPod("ldr-0", corev1.PodFailed, "0", "0")
-	peerA := newFailoverPod("a-wkr-0", corev1.PodRunning, "0", "0")
-	peerB := newFailoverPod("b-wkr-0", corev1.PodRunning, "0", "0")
+	peerA := newFailoverPod("wkr-a-0", corev1.PodRunning, "0", "0")
+	peerB := newFailoverPod("wkr-b-0", corev1.PodRunning, "0", "0")
 	var blockPeerB atomic.Bool
 	blockPeerB.Store(true)
 	var deleteUIDs []types.UID
@@ -311,17 +311,17 @@ func TestFailoverCascade_PartialDeleteRetriesSpareReplacement(t *testing.T) {
 	t.Log("First reconcile deletes peer A, fails on peer B, and keeps the trigger")
 	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: trigger.Name, Namespace: cascadeTestNamespace})
 	require.Error(t, err)
-	assert.Equal(t, []string{"b-wkr-0", "ldr-0"}, remainingPodNames(t, c, cascadeTestNamespace))
+	assert.Equal(t, []string{"ldr-0", "wkr-b-0"}, remainingPodNames(t, c, cascadeTestNamespace))
 
 	t.Log("Grove creates a replacement for peer A with the same labels and owner clique")
-	replacement := newFailoverPod("a-wkr-0-new", corev1.PodRunning, "0", "0")
+	replacement := newFailoverPod("wkr-a-0-new", corev1.PodRunning, "0", "0")
 	require.NoError(t, c.Create(context.Background(), replacement))
 
 	t.Log("Retry deletes only the frozen originals")
 	blockPeerB.Store(false)
 	_, err = r.Reconcile(context.Background(), ctrl.Request{Name: trigger.Name, Namespace: cascadeTestNamespace})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"a-wkr-0-new"}, remainingPodNames(t, c, cascadeTestNamespace))
+	assert.Equal(t, []string{"wkr-a-0-new"}, remainingPodNames(t, c, cascadeTestNamespace))
 	assert.Equal(t, []types.UID{peerA.UID, peerB.UID, peerB.UID, trigger.UID}, deleteUIDs)
 }
 

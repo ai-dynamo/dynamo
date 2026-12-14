@@ -53,7 +53,9 @@ type failoverCascadeReconciler struct {
 // terminal phase (see failoverCascadePredicate).
 //
 // Targets must be Grove-owned by the trigger's scaling group UID and replica; they are
-// frozen and deleted with a UID precondition, so a retry never deletes a replacement Pod.
+// frozen and deleted with a UID precondition, so a retry after a partial failure does
+// not delete a replacement Pod. The frozen set is in memory: after an operator restart
+// the trigger is snapshotted again.
 func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
@@ -97,7 +99,7 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		"pcsg", cascade.pcsgName,
 		"pcsgReplica", cascade.replicaIndex,
 		"podIndex", podIndex,
-		"pods", len(cascade.targets),
+		"podsThisAttempt", len(cascade.targets),
 	)
 	r.recorder.Eventf(&pod, nil, corev1.EventTypeWarning, "FailoverCascade", "Delete",
 		"Pod %s terminated (phase=%s); cascade-deleted engine group (pcsg=%s, replica=%s, index=%s)",
