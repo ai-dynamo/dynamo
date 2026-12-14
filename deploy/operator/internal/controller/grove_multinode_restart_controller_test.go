@@ -109,10 +109,10 @@ func newGroveRestartTestClient(t *testing.T, objs []client.Object, fns intercept
 	return c, &groveMultinodeRestartReconciler{Client: c, recorder: events.NewFakeRecorder(4)}
 }
 
-func remainingPodNames(t *testing.T, c client.Client) []string {
+func remainingPodNames(t *testing.T, c client.Client, namespace string) []string {
 	t.Helper()
 	var list corev1.PodList
-	require.NoError(t, c.List(t.Context(), &list, client.InNamespace("ns")))
+	require.NoError(t, c.List(t.Context(), &list, client.InNamespace(namespace)))
 	names := make([]string, 0, len(list.Items))
 	for i := range list.Items {
 		names = append(names, list.Items[i].Name)
@@ -156,7 +156,7 @@ func TestGroveMultinodeRestart_RecreatesOnlyOptedInReplica(t *testing.T) {
 			res, err := r.Reconcile(t.Context(), ctrl.Request{Namespace: "ns", Name: tc.trigger})
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantRequeue, res.RequeueAfter > 0)
-			assert.Equal(t, tc.wantRemaining, remainingPodNames(t, c))
+			assert.Equal(t, tc.wantRemaining, remainingPodNames(t, c, "ns"))
 		})
 	}
 }
@@ -186,12 +186,12 @@ func TestGroveMultinodeRestart_PartialDeleteRetries(t *testing.T) {
 		})
 		_, err := r.Reconcile(t.Context(), ctrl.Request{Namespace: "ns", Name: "wkr-0-ldr"})
 		require.Error(t, err)
-		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-0-ldr", "wkr-0-wkr", "wkr-1-ldr"}, remainingPodNames(t, c))
+		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-0-ldr", "wkr-0-wkr", "wkr-1-ldr"}, remainingPodNames(t, c, "ns"))
 
 		blockFollower.Store(false)
 		_, err = r.Reconcile(t.Context(), ctrl.Request{Namespace: "ns", Name: "wkr-0-ldr"})
 		require.NoError(t, err)
-		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-1-ldr"}, remainingPodNames(t, c))
+		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-1-ldr"}, remainingPodNames(t, c, "ns"))
 		assert.Equal(t, []types.UID{"wkr-uid-1", "wkr-uid-1", "ldr-uid-1"}, deleteUIDs)
 	})
 
@@ -215,7 +215,7 @@ func TestGroveMultinodeRestart_PartialDeleteRetries(t *testing.T) {
 		})
 		_, err := r.Reconcile(t.Context(), ctrl.Request{Namespace: "ns", Name: "wkr-0-ldr"})
 		require.Error(t, err)
-		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-0-ldr", "wkr-1-ldr"}, remainingPodNames(t, c))
+		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-0-ldr", "wkr-1-ldr"}, remainingPodNames(t, c, "ns"))
 
 		require.NoError(t, c.Create(t.Context(), &corev1.Pod{
 			Name: "wkr-0-wkr-new", Namespace: "ns", UID: "wkr-uid-2",
@@ -232,7 +232,7 @@ func TestGroveMultinodeRestart_PartialDeleteRetries(t *testing.T) {
 		blockLeader.Store(false)
 		_, err = r.Reconcile(t.Context(), ctrl.Request{Namespace: "ns", Name: "wkr-0-ldr"})
 		require.NoError(t, err)
-		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-0-wkr-new", "wkr-1-ldr"}, remainingPodNames(t, c))
+		assert.Equal(t, []string{"frontend", "spoofed-0", "wkr-0-wkr-new", "wkr-1-ldr"}, remainingPodNames(t, c, "ns"))
 		assert.Equal(t, []string{"wkr-0-wkr", "wkr-0-ldr"}, deletedNames)
 	})
 }

@@ -41,36 +41,91 @@ const (
 type failoverCascadeReconciler struct {
 	client.Client
 	recorder events.EventRecorder
+
+	pending pendingCascades
 }
 
-// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;delete;deletecollection
+// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=grove.io,resources=podcliques;podcliquescalinggroups;podcliquesets,verbs=get;list;watch
 
 // Reconcile is called whenever a failover-eligible pod transitions to a
 // terminal phase (see failoverCascadePredicate).
 //
-// DeleteAllOf is idempotent, so concurrent reconciles for multiple pods in the
-// same engine group are harmless — the first deletes the group and subsequent
-// calls are no-ops.
+// The trigger and every deletion target must be owned through Grove by the
+// same scaling group UID and replica; labels only narrow the lookup. The
+// verified targets are frozen on the first attempt and deleted one by one with
+// a UID precondition, so a retry after a partial failure never deletes a
+// replacement Pod. Concurrent reconciles for several pods in the same engine
+// group are harmless: Pods that are already gone or terminating are skipped.
 func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
 	var pod corev1.Pod
 	if err := r.Get(ctx, req.NamespacedName, &pod); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.pending.set(req.NamespacedName, nil)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
 
+	cascade, hasPending := r.pending.get(req.NamespacedName, pod.UID)
+	if !hasPending {
+		frozen, ok, err := r.snapshotEngineGroup(ctx, &pod)
+		if err != nil || !ok {
+			return ctrl.Result{}, err
+		}
+		cascade = frozen
+		r.pending.set(req.NamespacedName, &cascade)
+	}
+	podIndex := pod.Labels[groveLabelPodIndex]
+
+	// Force delete (grace=0) intentionally: the distributed inference group is
+	// already broken when we get here, so giving the surviving engines a SIGTERM
+	// window only delays Grove's recreation of the cohort and risks leaving
+	// half-torn-down NCCL/CUDA IPC state and stale UDS sockets on the shared
+	// hostPath. We deliberately skip preStop hooks and the graceful shutdown
+	// window; do NOT soften this to a positive grace period.
+	remaining, err := deleteFrozenTargets(ctx, r.Client, pod.Namespace, cascade.targets, client.GracePeriodSeconds(0))
+	if err != nil {
+		cascade.targets = remaining
+		r.pending.set(req.NamespacedName, &cascade)
+		return ctrl.Result{}, fmt.Errorf("cascade-delete pod %s/%s (uid %s) in engine group (pcsg=%s, replica=%s, index=%s): %w",
+			pod.Namespace, remaining[0].name, remaining[0].uid, cascade.pcsgName, cascade.replicaIndex, podIndex, err)
+	}
+	r.pending.set(req.NamespacedName, nil)
+
+	logger.Info("cascade-deleted engine group",
+		"trigger", pod.Name,
+		"pcsg", cascade.pcsgName,
+		"pcsgReplica", cascade.replicaIndex,
+		"podIndex", podIndex,
+		"pods", len(cascade.targets),
+	)
+	r.recorder.Eventf(&pod, nil, corev1.EventTypeWarning, "FailoverCascade", "Delete",
+		"Pod %s terminated (phase=%s); cascade-deleted engine group (pcsg=%s, replica=%s, index=%s)",
+		pod.Name, pod.Status.Phase, cascade.pcsgName, cascade.replicaIndex, podIndex,
+	)
+
+	return ctrl.Result{}, nil
+}
+
+// snapshotEngineGroup decides whether the trigger Pod starts a cascade and, if
+// so, returns the verified engine-group members to delete. It returns false
+// when the trigger is not an eligible, Grove-owned, terminal group member.
+func (r *failoverCascadeReconciler) snapshotEngineGroup(ctx context.Context, pod *corev1.Pod) (pendingCascade, bool, error) {
+	logger := log.FromContext(ctx)
+
 	if !isTerminalPhase(pod.Status.Phase) {
-		return ctrl.Result{}, nil
+		return pendingCascade{}, false, nil
 	}
 
 	// Between predicate evaluation and reconcile execution, another reconcile
 	// may have already cascade-deleted this pod. The pod still exists in the
 	// API server but is marked for deletion — skip it.
 	if pod.DeletionTimestamp != nil {
-		return ctrl.Result{}, nil
+		return pendingCascade{}, false, nil
 	}
 
 	// Defensive re-check of the engine-group-member label: the predicate
@@ -79,7 +134,7 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// delete a pod that has been explicitly unlabeled (e.g. an operator
 	// manually quarantining a pod).
 	if pod.Labels[commonconsts.KubeLabelDynamoFailoverEngineGroupMember] != commonconsts.KubeLabelValueTrue {
-		return ctrl.Result{}, nil
+		return pendingCascade{}, false, nil
 	}
 
 	pcsg := pod.Labels[groveLabelPCSG]
@@ -92,39 +147,44 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			groveLabelPCSGReplicaIndex, pcsgReplica,
 			groveLabelPodIndex, podIndex,
 		)
-		return ctrl.Result{}, nil
+		return pendingCascade{}, false, nil
 	}
 
-	groupLabels := client.MatchingLabels{
+	// The labels must name the scaling group and replica the owner chain proves;
+	// a Pod with copied labels and no Grove owner never starts a cascade.
+	replica, ok, err := resolvePodReplica(ctx, r.Client, pod)
+	if err != nil {
+		return pendingCascade{}, false, err
+	}
+	if !ok || replica.pcsg.Name != pcsg || replica.replicaIndex != pcsgReplica {
+		logger.Info("failover pod is not owned by its labeled Grove scaling group replica, skipping cascade",
+			"pod", pod.Name,
+			groveLabelPCSG, pcsg,
+			groveLabelPCSGReplicaIndex, pcsgReplica,
+		)
+		return pendingCascade{}, false, nil
+	}
+
+	// The label selector keeps GMS weight-server Pods (no member label) and
+	// other engine groups out; ownership then excludes Pods with copied labels.
+	var candidates corev1.PodList
+	if err := r.List(ctx, &candidates, client.InNamespace(pod.Namespace), client.MatchingLabels{
 		commonconsts.KubeLabelDynamoFailoverEngineGroupMember: commonconsts.KubeLabelValueTrue,
 		groveLabelPCSG:             pcsg,
 		groveLabelPCSGReplicaIndex: pcsgReplica,
 		groveLabelPodIndex:         podIndex,
+	}); err != nil {
+		return pendingCascade{}, false, fmt.Errorf("list engine group pods: %w", err)
+	}
+	targets, err := freezeReplicaTargets(ctx, r.Client, pod, candidates.Items, replica.pcsg.UID, replica.replicaIndex)
+	if err != nil || len(targets) == 0 {
+		return pendingCascade{}, false, err
 	}
 
-	// Force delete (grace=0) intentionally: the distributed inference group is
-	// already broken when we get here, so giving the surviving engines a SIGTERM
-	// window only delays Grove's recreation of the cohort and risks leaving
-	// half-torn-down NCCL/CUDA IPC state and stale UDS sockets on the shared
-	// hostPath. We deliberately skip preStop hooks and the graceful shutdown
-	// window; do NOT soften this to a positive grace period.
-	if err := r.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(pod.Namespace),
-		groupLabels, client.GracePeriodSeconds(0)); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to cascade-delete engine group: %w", err)
-	}
-
-	logger.Info("cascade-deleted engine group",
-		"trigger", pod.Name,
-		"pcsg", pcsg,
-		"pcsgReplica", pcsgReplica,
-		"podIndex", podIndex,
-	)
-	r.recorder.Eventf(&pod, nil, corev1.EventTypeWarning, "FailoverCascade", "Delete",
-		"Pod %s terminated (phase=%s); cascade-deleted engine group (pcsg=%s, replica=%s, index=%s)",
-		pod.Name, pod.Status.Phase, pcsg, pcsgReplica, podIndex,
-	)
-
-	return ctrl.Result{}, nil
+	return pendingCascade{
+		dgd: replica.dgd, triggerUID: pod.UID, pcsgName: replica.pcsg.Name,
+		replicaIndex: replica.replicaIndex, targets: targets,
+	}, true, nil
 }
 
 func (r *failoverCascadeReconciler) setupWithManager(mgr ctrl.Manager) error {
