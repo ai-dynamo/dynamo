@@ -1334,9 +1334,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         os._exit(1)
 
     def _shutdown_on_engine_dead(self, e: EngineDeadError) -> NoReturn:
-        # During planned shutdown the engine is stopped on purpose, so a request
-        # still in flight (often a health-check canary) is not an engine crash.
-        # Fail the request and let the graceful shutdown path exit the process.
+        # Planned shutdown stops the engine on purpose: fail the in-flight request
+        # and let graceful shutdown exit the process, not an exit with code 1.
         if self.shutdown_event is not None and self.shutdown_event.is_set():
             logger.warning(
                 "vLLM EngineDeadError while worker shutdown is in progress: %s", e
