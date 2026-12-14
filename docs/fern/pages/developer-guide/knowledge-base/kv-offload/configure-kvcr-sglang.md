@@ -84,7 +84,7 @@ Required flags: `--enable-hierarchical-cache`, `--hicache-storage-backend kvcr`,
 
 4. In the second response, `cached_tokens` is greater than 0 and a multiple of 64; the last partial page is recomputed. Worker 1 logs `HiCache prefetch success ... matched=0 loaded=<n>`: the `loaded` tokens came from worker 0 through KVCR. SGLang skips the KVCR lookup for prefixes shorter than its HiCache prefetch threshold (256 tokens by default), so use a long prompt.
 
-For per-transfer detail, add `"enable_telemetry": true` to the extra config. Worker 1 then logs `KVCR L3 operation` with `"direction":"deliver"` and `"failed_keys":[]`.
+To check transfer counters, add `"enable_telemetry": true` to the extra config. Worker 1 then logs `KVCR telemetry` counter lines about every 5 seconds. Check for `kvcr_transfer_blocks[remote_deliver].counter` greater than 0 with no `failed` entry.
 
 ## Size the Tiers
 
@@ -119,7 +119,7 @@ Fields of `--hicache-storage-backend-extra-config` in HiCache mode. Linker mode 
 | `local_dram_bytes` | No | 8 GiB | KVCR pool per rank, in bytes. Separate from the HiCache host tier. |
 | `enable_remote_hint` | No | `false` | Advertise this worker as a hint source. Set to `true` for peer reuse. |
 | `operation_timeout_ms`, `abandon_timeout_ms` | No | `30000`, `60000` | Transfer deadlines. |
-| `enable_telemetry` | No | `false` | Logs per-operation transfer records. |
+| `enable_telemetry` | No | `false` | Logs periodic KVCR telemetry counter lines about every 5 seconds. |
 
 ## Related Topics
 
