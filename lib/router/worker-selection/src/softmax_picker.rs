@@ -395,6 +395,18 @@ mod tests {
         assert!(counts[1] > 50, "counts={counts:?}");
         assert!(counts[2] > 50, "counts={counts:?}");
         assert!(counts[4] > 50, "counts={counts:?}");
+
+        // The unseeded path is the one production runs. Each tied row has a 1/3 chance per draw,
+        // so 300 draws miss one with probability about 1e-52.
+        let mut unseeded = [0usize; 5];
+        for _ in 0..300 {
+            unseeded[SoftmaxPicker::pick_index(&candidates, 0.0).unwrap()] += 1;
+        }
+        assert_eq!((unseeded[0], unseeded[3]), (0, 0));
+        assert!(
+            unseeded[1] > 0 && unseeded[2] > 0 && unseeded[4] > 0,
+            "unseeded={unseeded:?}"
+        );
     }
 
     #[test]
