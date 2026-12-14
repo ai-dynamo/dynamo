@@ -11,22 +11,37 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aisim_core::engine::{Backend, EngineConfig, TimingModel, TimingModelConfig};
-use anyhow::{Result, ensure};
+use aisim_core::{ForwardPassMetrics, ForwardPassPerfModel};
+use anyhow::{Context, Result, ensure};
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use super::ReplayPrefillLoadEstimator;
+use crate::common::perf_model::PerfModel;
 use crate::common::protocols::MockerConfig;
-use crate::engine_adapter::engine_components;
+use crate::engine_adapter::offline_replay_components;
 
-/// Build a prefill load estimator that prices a request the way the engine
-/// described by `args` prices it on an idle worker: one pass per prefill
-/// chunk, scaled by the engine's speedup ratio, plus SGLang's serial
+/// Build a prefill load estimator that prices a request the way the offline
+/// replay engine described by `args` prices it on an idle worker: one pass per
+/// prefill chunk, scaled by the engine's speedup ratio, plus SGLang's serial
 /// batch-selection time per pass.
 pub fn engine_prefill_load_estimator(args: &MockerConfig) -> Result<ReplayPrefillLoadEstimator> {
-    let components = engine_components(args.clone(), false, false)?;
+    let components = offline_replay_components(args)?;
     let rank = &components.rank;
     let timing = match components.timing {
-        Some(timing) => PassTiming::External(timing),
+        Some(timing) if timing.prices_phases() => PassTiming::External(timing),
+        // A fitted AIS model prices whole iterations only.
+        Some(_) => {
+            let PerfModel::Ais { callback } = components.args.perf_model.as_ref() else {
+                anyhow::bail!("iteration timing without a fitted AIS model");
+            };
+            let model = callback
+                .forward_pass_model()
+                .context("iteration timing without a fitted AIS model")?;
+            PassTiming::Fitted {
+                model,
+                attention_dp: components.args.dp_size.max(1) as usize,
+            }
+        }
         None => match &rank.timing_model {
             TimingModelConfig::Polynomial => PassTiming::Polynomial,
             TimingModelConfig::Fixed { prefill_ms, .. } => PassTiming::Fixed(*prefill_ms),
@@ -69,6 +84,12 @@ enum PassTiming {
     Polynomial,
     Fixed(f64),
     External(Arc<dyn TimingModel>),
+    /// A fitted AIS model, queried with the forward-pass metrics the replay
+    /// engine sends it for a pass that computes one prefill chunk.
+    Fitted {
+        model: Arc<ForwardPassPerfModel>,
+        attention_dp: usize,
+    },
 }
 
 impl PassTiming {
@@ -83,6 +104,28 @@ impl PassTiming {
             Self::Fixed(prefill_ms) => Ok(*prefill_ms),
             Self::External(timing) => {
                 timing.predict_prefill_totals_ms(1, new_tokens, prefix_tokens)
+            }
+            // aisim-core builds this query privately; the fitted engine-parity
+            // test below fails if the two drift apart. A model that reads no
+            // per-request detail ignores it.
+            Self::Fitted {
+                model,
+                attention_dp,
+            } => {
+                let mut ranks = vec![ForwardPassMetrics::default(); *attention_dp];
+                for (dp_rank, metrics) in ranks.iter_mut().enumerate() {
+                    metrics.dp_rank = u32::try_from(dp_rank)?;
+                }
+                let scheduled = &mut ranks[0].scheduled_requests;
+                scheduled.num_prefill_requests = 1;
+                scheduled.sum_prefill_tokens = u32::try_from(new_tokens)?;
+                scheduled.sum_prefill_kv_tokens = u32::try_from(prefix_tokens)?;
+                scheduled.extend_lengths = Some(vec![new_tokens as u64]);
+                scheduled.past_kv_lengths = Some(vec![prefix_tokens as u64]);
+                model
+                    .estimate_forward_pass_time_ms(&ranks)
+                    .context("fitted AIS prefill prediction failed")?
+                    .context("the fitted AIS model has no estimate for a prefill pass")
             }
         }
     }
@@ -242,6 +285,14 @@ mod tests {
         }));
         assert_eq!(predicted_ms(&args, 1_024), 7.0);
         assert_matches_engine(args, 1_024);
+    }
+
+    #[test]
+    fn fitted_estimate_matches_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::engine_adapter::tests::fitted_ais_args(dir.path(), true);
+        assert_eq!(predicted_ms(&args, 40), 10.0);
+        assert_matches_engine(args, 40);
     }
 
     #[test]
