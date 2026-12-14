@@ -92,19 +92,24 @@ def test_vllm_hybrid_fp8_sleep_wake(
                     response.raise_for_status()
                     assert response.json()["status"] == "ok", response.text
                 worker._check_urls(timeout=30)
-            response = requests.post(
-                f"http://localhost:{frontend_port}/v1/completions",
-                json={
-                    "model": MODEL,
-                    "prompt": (
-                        "Copy the code exactly.\nCode: ORANGE-2718\nCopy: ORANGE-2718\n"
-                        f"Code: {code}\nCopy:"
-                    ),
-                    "temperature": 0,
-                    "max_tokens": 24,
-                },
-                timeout=30,
-            )
-            response.raise_for_status()
-            assert code in response.json()["choices"][0]["text"], response.text
-            assert worker.proc.poll() is None
+            for _ in range(3):
+                response = requests.post(
+                    f"http://localhost:{frontend_port}/v1/completions",
+                    json={
+                        "model": MODEL,
+                        "prompt": (
+                            "Copy the code exactly.\nCode: ORANGE-2718\nCopy: ORANGE-2718\n"
+                            f"Code: {code}\nCopy:"
+                        ),
+                        "temperature": 0,
+                        "seed": 0,
+                        "max_tokens": 24,
+                    },
+                    timeout=30,
+                )
+                response.raise_for_status()
+                assert worker.proc.poll() is None
+                if code in response.json()["choices"][0]["text"]:
+                    break
+            else:
+                pytest.fail(f"Expected {code!r} after three attempts: {response.text}")

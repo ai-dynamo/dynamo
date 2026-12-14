@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 import transformers
 from vllm.config import VllmConfig
+from vllm.model_executor.model_loader import get_model_architecture
 
 from dynamo.llm import ModelRuntimeConfig
 
@@ -76,6 +77,34 @@ def _resolve_qwen_video_resize_mode() -> Optional[str]:
     return None
 
 
+def _resolve_vllm_qwen_video_placeholder_target(
+    vllm_config: VllmConfig, qwen_processor: type
+) -> Optional[str]:
+    """Return the Qwen3 video placeholder that vLLM replaces for the served model.
+
+    vLLM 0.35 derives the choice from the Transformers version and stores it in
+    a class attribute. vLLM 0.32 to 0.34 decide it in a static method that
+    checks the HF processor class. Returns None for any other form.
+    """
+    model_cls, _ = get_model_architecture(vllm_config.model_config)
+    # These are vLLM internals. A missing one means an unsupported vLLM version,
+    # or a model implementation without vLLM's Qwen3-VL processor, such as
+    # --model-impl transformers.
+    factories = getattr(model_cls, "_processor_factory", None)
+    processor_class = getattr(factories, "processor", None)
+    rule = getattr(processor_class, "_expands_only_video_token", None)
+    if callable(rule):
+        # vLLM 0.32 to 0.34 read only the type of the argument. Another
+        # signature means an unsupported vLLM version.
+        try:
+            rule = rule(object.__new__(qwen_processor))
+        except (AttributeError, TypeError):
+            return None
+    if not isinstance(rule, bool):
+        return None
+    return QWEN_VIDEO_TARGET_BARE if rule else QWEN_VIDEO_TARGET_WRAPPED
+
+
 def _resolve_qwen_video_processor_contract(
     vllm_config: VllmConfig,
 ) -> Optional[dict[str, str]]:
@@ -118,11 +147,17 @@ def _resolve_qwen_video_processor_contract(
             "Transformers package has no Qwen3 processor"
         )
         return None
-    mixin_impl = getattr(transformers.ProcessorMixin, "replace_video_token", None)
-    processor_impl = getattr(qwen_processor, "replace_video_token", None)
-    placeholder_target = QWEN_VIDEO_TARGET_WRAPPED
-    if processor_impl is not None and processor_impl is not mixin_impl:
-        placeholder_target = QWEN_VIDEO_TARGET_BARE
+    placeholder_target = _resolve_vllm_qwen_video_placeholder_target(
+        vllm_config, qwen_processor
+    )
+    if placeholder_target is None:
+        logger.warning(
+            "Exact video-aware KV routing disabled because vLLM's processor for "
+            "this model does not report its Qwen3 video placeholder in a known "
+            "form (an unsupported vLLM version, or a model implementation such "
+            "as --model-impl transformers)"
+        )
+        return None
     resize_mode = _resolve_qwen_video_resize_mode()
     if resize_mode is None:
         return None

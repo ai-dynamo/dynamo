@@ -5,14 +5,15 @@
 //! servers.
 //!
 //! Hosts [`dynamo_lpx::LpxEngine`] in a Dynamo worker beside an LPX engine: it
-//! parses the sidecar's command line into [`dynamo_lpx::LpxEngineOptions`] and
-//! connects the engine once the shared sidecar runner has started probes and
+//! parses the sidecar's command line into [`dynamo_lpx::LpxEngineOptions`], and
+//! builds the engine with the `lpx` plugin's factory, with those settings as
+//! its parameters, once the shared sidecar runner has started probes and
 //! connected the runtime. When one engine spans several Pods, only the sidecar
 //! on rank 0 serves; the others stand by.
 
 use std::num::NonZeroU32;
 
-use dynamo_lpx::LpxEngine;
+use dynamo_lpx::plugin::{self, LpxParameters};
 use dynamo_sidecar_common::SidecarStartupError;
 
 use args::Args;
@@ -37,5 +38,10 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     }
     let options = args.engine_options();
     options.validate()?;
-    dynamo_sidecar_common::run((options.worker.runtime.clone(), LpxEngine::connect(options)))
+    let factory = plugin::engine_factory(LpxParameters::from_options(&options));
+    dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
+        factory,
+        options.endpoint.as_str(),
+        options.worker,
+    ))
 }
