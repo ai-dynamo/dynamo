@@ -94,10 +94,10 @@ def probe_video_codec(data: bytes) -> str | None:
     return None
 
 
-def _iter_mp4_boxes(buf: memoryview):
-    """Yield ``(type, payload)`` for each complete ISO-BMFF box in ``buf``.
+def _iter_mp4_boxes(buf: memoryview, *, include_incomplete: bool = False):
+    """Yield ``(type, payload, complete)`` for ISO-BMFF boxes in ``buf``.
 
-    Stops at the first box whose header or body runs past the end of ``buf``.
+    Stops at a cut header or body; optionally yields the final cut body.
     """
     offset = 0
     while offset + 8 <= len(buf):
@@ -110,24 +110,28 @@ def _iter_mp4_boxes(buf: memoryview):
             header = 16
         elif size == 0:
             size = len(buf) - offset
-        if size < header or offset + size > len(buf):
+        if size < header:
             return
-        yield box_type, buf[offset + header : offset + size]
+        if offset + size > len(buf):
+            if include_incomplete:
+                yield box_type, buf[offset + header :], False
+            return
+        yield box_type, buf[offset + header : offset + size], True
         offset += size
 
 
 def _moov_indexes_a_sample(moov: memoryview) -> bool:
     """True if any ``trak`` in ``moov`` has a non-zero ``stsz``/``stz2`` count."""
-    for box, trak in _iter_mp4_boxes(moov):
+    for box, trak, _ in _iter_mp4_boxes(moov):
         if box != b"trak":
             continue
         stbl = trak
         for child in (b"mdia", b"minf", b"stbl"):
-            stbl = next((p for b, p in _iter_mp4_boxes(stbl) if b == child), None)
+            stbl = next((p for b, p, _ in _iter_mp4_boxes(stbl) if b == child), None)
             if stbl is None:
                 break
         else:
-            for box, payload in _iter_mp4_boxes(stbl):
+            for box, payload, _ in _iter_mp4_boxes(stbl):
                 # The sample count sits at payload offset 8 in both boxes.
                 if box in (b"stsz", b"stz2") and len(payload) >= 12:
                     if struct.unpack_from(">I", payload, 8)[0]:
@@ -171,24 +175,39 @@ def _is_mp4_video(data: bytes) -> bool:
 def _mp4_index_incomplete(data: bytes) -> bool:
     """True for MP4 bytes whose index ends before any sample can be located.
 
-    That is an MP4 with no complete ``moov`` box, or a fragmented MP4 (``moov``
+    That is an MP4 with no usable ``moov`` box, or a fragmented MP4 (``moov``
     holds ``mvex``) whose ``moov`` indexes no sample and that has no complete
     ``moof`` box. PyNvVideoCodec 2.2.4 does not raise on these: ``SimpleDecoder``
     kills the process while opening them (SIGSEGV, or SIGABRT from an uncaught
     C++ exception). A fragmented MP4 written without ``empty_moov`` keeps its
     first fragment's samples in ``moov`` and may have no ``moof``; it decodes.
+    A cut trailing ``udta`` or ``free`` box is allowed after a complete track
+    that indexes samples. Cuts inside the track are still refused.
     Leading padding/media boxes and MP4s without ``ftyp`` are recognized.
     AVIF and bytes without a recognizable MP4 header return False.
     """
     if not _is_mp4_video(data):
         return False
     moov_seen = moof_seen = False
-    for box, payload in _iter_mp4_boxes(memoryview(data)):
+    for box, payload, complete in _iter_mp4_boxes(
+        memoryview(data), include_incomplete=True
+    ):
+        if not complete:
+            return not (
+                box == b"moov"
+                and _moov_indexes_a_sample(payload)
+                and any(
+                    child in (b"udta", b"free") and not child_complete
+                    for child, _, child_complete in _iter_mp4_boxes(
+                        payload, include_incomplete=True
+                    )
+                )
+            )
         if box == b"moof":
             moof_seen = True
         elif box == b"moov" and not moov_seen:
             moov_seen = True
-            fragmented = any(b == b"mvex" for b, _ in _iter_mp4_boxes(payload))
+            fragmented = any(b == b"mvex" for b, _, _ in _iter_mp4_boxes(payload))
             if not fragmented or _moov_indexes_a_sample(payload):
                 return False
         if moov_seen and moof_seen:

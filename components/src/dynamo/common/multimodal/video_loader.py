@@ -232,14 +232,20 @@ class VideoLoader:
         ``media_io_kwargs`` contract, so it is reached for royalty-free codecs,
         or for every clip when ``DYN_DISABLE_NVDEC=1``.
         """
+        return await asyncio.to_thread(
+            self._decode_video_bytes_sync, content, media_io, source_url
+        )
+
+    def _decode_video_bytes_sync(
+        self, content: bytes, media_io: Any, source_url: str
+    ) -> tuple[np.ndarray, Dict[str, Any]]:
         # A cut moov can hide the codec marker. The fallback may also use
         # PyNvVideoCodec, so reject an incomplete index before choosing a decoder.
-        await asyncio.to_thread(_reject_incomplete_mp4, content)
+        _reject_incomplete_mp4(content)
         codec = probe_video_codec(content)
         if should_use_nvdec(codec):
             try:
-                return await asyncio.to_thread(
-                    decode_video_nvdec,
+                return decode_video_nvdec(
                     content,
                     **self._extract_nvdec_args(media_io),
                 )
@@ -250,7 +256,7 @@ class VideoLoader:
                     exc,
                 )
         try:
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            return media_io.load_bytes(content)
         except ImportError as exc:
             if not _attributable_to_cv2(exc):
                 raise

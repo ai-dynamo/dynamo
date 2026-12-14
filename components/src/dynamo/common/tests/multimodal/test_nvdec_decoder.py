@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -376,6 +377,36 @@ _FRAGMENTED_MOOV_WITH_SAMPLES = _box(
 )
 def test_mp4_index_incomplete(data, incomplete):
     assert nd._mp4_index_incomplete(data) is incomplete
+
+
+@pytest.mark.parametrize(
+    "tail,incomplete",
+    [
+        (_box(b"udta", b"metadata")[:-1], False),
+        (_box(b"free", b"padding")[:-1], False),
+        (_box(b"trak", b"index")[:-1], True),
+        (_box(b"mvex", _box(b"trex"))[:-1], True),
+        (_box(b"udta", b"metadata")[:7], True),
+    ],
+)
+def test_mp4_index_with_cut_moov_tail(tail, incomplete):
+    track = _box(b"trak", _box(b"mdia", _box(b"minf", _box(b"stbl", _STSZ_10))))
+    moov = _box(b"moov", track + tail)
+    # The outer box still declares the missing tail byte.
+    moov = (len(moov) + 1).to_bytes(4, "big") + moov[4:]
+    assert nd._mp4_index_incomplete(_FTYP + _box(b"mdat", b"x") + moov) is incomplete
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    ["triangle_240p_10.mp4", "triangle_240p_10_h264.mp4", "triangle_240p_10_h265.mp4"],
+)
+def test_mp4_index_accepts_cut_optional_metadata(fixture):
+    media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
+    data = (media / fixture).read_bytes()
+    assert not data.startswith(b"version")
+    assert not nd._mp4_index_incomplete(data[:-1])
+    assert nd._mp4_index_incomplete(data[: data.index(b"moov") + 100])
 
 
 @pytest.mark.parametrize(

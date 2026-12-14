@@ -116,6 +116,12 @@ def _decode_and_assert(codec: str) -> int:
     ]
     assert not np.array_equal(reference[0], reference[-1]), "fixture must vary"
     np.testing.assert_array_equal(frames, np.stack(reference))
+    if codec in ("h264", "hevc"):
+        # Only optional trailing udta metadata is missing; every frame still plays.
+        whole, _ = nd.decode_video_nvdec(data, num_frames=10)
+        trimmed, _ = nd.decode_video_nvdec(data[:-1], num_frames=10)
+        assert whole.shape[0] == 10
+        np.testing.assert_array_equal(trimmed, whole)
     return 0
 
 

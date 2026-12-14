@@ -380,6 +380,32 @@ async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_nvdec", [True, False])
+@pytest.mark.parametrize(
+    "fixture",
+    ["triangle_240p_10.mp4", "triangle_240p_10_h264.mp4", "triangle_240p_10_h265.mp4"],
+)
+async def test_decode_video_bytes_accepts_cut_optional_metadata(
+    monkeypatch, fixture, use_nvdec
+):
+    media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
+    data = (media / fixture).read_bytes()[:-1]
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
+    media_io = _RecordingMediaIO(np.zeros((10, 2, 2, 3), dtype=np.uint8))
+    nvdec_calls = []
+
+    def decode(content, **kwargs):
+        nvdec_calls.append(content)
+        return media_io.result
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    result = await VideoLoader()._decode_video_bytes(data, media_io)
+    assert result is media_io.result
+    assert nvdec_calls == ([data] if use_nvdec else [])
+    assert media_io.calls == ([] if use_nvdec else [data])
+
+
+@pytest.mark.asyncio
 async def test_decode_video_bytes_keeps_avif_on_the_fallback_path(monkeypatch):
     data = b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1"
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
