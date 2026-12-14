@@ -65,32 +65,37 @@ pub(crate) fn softmax_sample_index<T>(
         probabilities.resize(entries.len(), 1.0 / entries.len() as f64);
     } else {
         let range = max_cost - min_cost;
-        let magnitude = if range.is_finite() {
-            1.0
+        if range.is_finite() {
+            let scale = -1.0 / (range * temperature);
+            let max_scaled = min_cost * scale;
+            probabilities.extend(
+                entries
+                    .iter()
+                    .map(|entry| (cost(entry) * scale - max_scaled).exp()),
+            );
         } else {
-            min_cost.abs().max(max_cost.abs())
-        };
-        let min_normalized = min_cost / magnitude;
-        let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
-        let max_scaled = min_normalized * scale;
-        probabilities.extend(
-            entries
-                .iter()
-                .map(|entry| (cost(entry) / magnitude * scale - max_scaled).exp()),
-        );
+            let magnitude = min_cost.abs().max(max_cost.abs());
+            let min_normalized = min_cost / magnitude;
+            let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
+            let max_scaled = min_normalized * scale;
+            probabilities.extend(
+                entries
+                    .iter()
+                    .map(|entry| (cost(entry) / magnitude * scale - max_scaled).exp()),
+            );
+        }
     }
 
     let sum: f64 = probabilities.iter().sum();
     if !(sum.is_finite() && sum > 0.0) {
         return argmin_index(entries, &cost);
     }
-    for probability in probabilities.iter_mut() {
-        *probability /= sum;
-    }
+    // Scale the draw to the weights instead of dividing every weight by their sum.
+    let target = sample * sum;
     let mut cumulative = 0.0;
-    for (row, probability) in probabilities.iter().enumerate() {
-        cumulative += probability;
-        if sample <= cumulative {
+    for (row, weight) in probabilities.iter().enumerate() {
+        cumulative += weight;
+        if target <= cumulative {
             return row;
         }
     }
