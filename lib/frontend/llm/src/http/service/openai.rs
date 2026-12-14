@@ -9573,7 +9573,6 @@ mod tests {
                 assert_eq!(response.0, status);
             }
 
-            // A capacity rejection that arrives as the first backend event.
             let event = Annotated::<serde_json::Value> {
                 data: None,
                 id: None,

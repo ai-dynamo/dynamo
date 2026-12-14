@@ -67,12 +67,12 @@ impl GrpcTuningConfig {
     }
 }
 
-use crate::grpc::service::dispatch_error_status;
 use crate::grpc::service::openai::completion_response_stream;
 use crate::grpc::service::tensor::{
     ExtendedNvCreateTensorResponse, data_type_to_kserve, kserve_metadata_shape,
     tensor_response_stream, tensor_unary_response,
 };
+use crate::grpc::service::{dispatch_error_status, log_fold_error};
 use std::convert::{TryFrom, TryInto};
 use tonic::{Request, Response, Status, transport::Server};
 
@@ -597,7 +597,7 @@ impl InferRequest {
                     NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
                         .await
                         .map_err(|e| {
-                            tracing::error!("Failed to fold completions stream: {:?}", e);
+                            log_fold_error(&e);
                             dispatch_error_status(&e, "Failed to fold completions stream")
                         })?;
                 completion_response.try_into().map_err(|e| {
@@ -699,10 +699,7 @@ impl InferRequest {
                         let completion_response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
                             .await
                             .map_err(|e| {
-                                tracing::error!(
-                                    "Failed to fold completions stream: {:?}",
-                                    e
-                                );
+                                log_fold_error(&e);
                                 dispatch_error_status(&e, "Failed to fold completions stream")
                             })?;
 

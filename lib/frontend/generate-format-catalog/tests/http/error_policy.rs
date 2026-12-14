@@ -39,6 +39,62 @@ impl AsyncEngine<Input, Output, Error> for ErrorEngine {
     }
 }
 
+#[tokio::test]
+async fn unary_stream_503_logs_numeric_status() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::Duration;
+
+    let mut output = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_current_span(true)
+        .with_writer(output.try_clone().unwrap())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    for kind in [Backend::WorkerOverloaded, Backend::WorkerUnavailable] {
+        let public_id = uuid::Uuid::new_v4().to_string();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            respond(
+                state(),
+                sglang(),
+                Arc::new(ErrorEngine(vec![kind], true)),
+                serde_json::json!({"input_ids": [1], "stream": false, "rid": public_id}),
+                HeaderMap::new(),
+            ),
+        )
+        .await
+        .expect("Generate unary error did not finish");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = tokio::time::timeout(Duration::from_secs(5), json(response))
+            .await
+            .expect("Generate error body did not finish");
+        assert_eq!(
+            body["error"]["message"],
+            if kind == Backend::WorkerOverloaded {
+                "Service temporarily overloaded"
+            } else {
+                "Service temporarily unavailable"
+            }
+        );
+
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let record = logs
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| {
+                record["fields"]["message"] == "generate stream failed"
+                    && record["span"]["x_request_id"] == public_id
+            })
+            .unwrap_or_else(|| panic!("missing Generate cause for {public_id}: {logs}"));
+        assert_eq!(record["level"], "WARN");
+        assert_eq!(record["fields"]["status"], "503");
+    }
+}
+
 // Literal outcomes from the two handlers at 5235cfc93d. Each row gives
 // dispatch, SGLang response-stream, and vLLM response-stream outcomes.
 #[tokio::test]

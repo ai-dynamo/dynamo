@@ -11,7 +11,9 @@ use dynamo_runtime::engine::AsyncEngineContext;
 use futures::{Stream, StreamExt};
 use tonic::Status;
 
-use dynamo_error::{http::SanitizedError, request_was_unavailable};
+use dynamo_error::{
+    http::SanitizedError, request_was_cancelled, request_was_rejected, request_was_unavailable,
+};
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_http_server::disconnect::ConnectionHandle;
 use dynamo_metrics::request::InflightGuard;
@@ -31,6 +33,16 @@ pub(crate) fn dispatch_error_status(
         return Status::unavailable(SanitizedError::Unavailable.to_string());
     }
     Status::internal(format!("{internal_context}: {error}"))
+}
+
+pub(super) fn log_fold_error(error: &(dyn std::error::Error + 'static)) {
+    if request_was_cancelled(error) {
+        tracing::debug!(error = ?error, "Failed to fold completions stream");
+    } else if request_was_unavailable(error) || request_was_rejected(error) {
+        tracing::warn!(error = ?error, "Failed to fold completions stream");
+    } else {
+        tracing::error!(error = ?error, "Failed to fold completions stream");
+    }
 }
 
 /// This method will consume an AsyncEngineStream and monitor for disconnects or context cancellation.
