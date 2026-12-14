@@ -9506,6 +9506,13 @@ mod tests {
     /// Only faults log at ERROR, across the cause, access and request lines.
     #[test]
     fn server_error_responses_log_their_cause() {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::server_error_responses_log_their_cause"),
+            &[(dynamo_env_names::llm::DYN_HTTP_OVERLOAD_STATUS_CODE, "503")],
+        ) {
+            return;
+        }
+
         use dynamo_admission::host::{QueueLimitKind, QueueRejection};
         use dynamo_runtime::error::ErrorType as DynamoErrorType;
         use std::io::{Read, Seek, SeekFrom};

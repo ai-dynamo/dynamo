@@ -395,7 +395,13 @@ async fn handler(
                 }
                 _ => StatusCode::NOT_FOUND,
             };
-            return reject(error_response(format, status, &error.to_string()));
+            let message = error.to_string();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                dispatch_span.in_scope(|| {
+                    tracing::warn!(status = %status.as_u16(), error_message = %message, "Service unavailable");
+                });
+            }
+            return reject(error_response(format, status, &message));
         }
     };
     let image_routing = selection.image_routing.as_deref().map(GenerateImageRouting);
