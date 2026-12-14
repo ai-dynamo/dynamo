@@ -5494,11 +5494,15 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 for message in messages:
                     if message["role"] == "tool":
                         tool_index += 1
+                        index_attr = (
+                            ""
+                            if profile == "missing_index"
+                            else f' index="{tool_index}"'
+                        )
                         header = (
                             f'message role="tool" tool="read_{message["tool_call_id"]}"'
+                            f"{index_attr}"
                         )
-                        if profile != "missing_index":
-                            header += f' index="{tool_index}"'
                         ids += self.tag(header) + self.encode(message["content"])
                     else:
                         if message["role"] == "assistant":
