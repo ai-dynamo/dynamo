@@ -264,8 +264,7 @@ fn provider(
             context.worker_type().as_str(),
             vec![Box::new(scorer::AdaptiveScorer::new(
                 Arc::clone(&shared),
-                params.interval(),
-                params.stale_after(),
+                &params,
             ))],
             Box::new(picker::AdaptivePicker::new(temperature)),
         )
@@ -459,7 +458,8 @@ mod tests {
         (set, temperature)
     }
 
-    /// The adaptive scorer and picker wired into a policy, plus the state they share.
+    /// The adaptive scorer and picker wired into a policy, plus the state they share, with the
+    /// default parameters apart from the publish interval.
     fn adaptive_policy(
         baseline: (math::WeightSet, f64),
         interval: Duration,
@@ -468,17 +468,31 @@ mod tests {
     }
 
     fn adaptive_policy_with_view_ttl(
-        (set, temperature): (math::WeightSet, f64),
+        baseline: (math::WeightSet, f64),
         interval: Duration,
         view_ttl: Duration,
+    ) -> (Arc<state::SharedState>, WorkerSelectionPolicy) {
+        adaptive_policy_for(
+            baseline,
+            &Parameters {
+                interval_ms: interval.as_millis() as u64,
+                stale_after_ms: view_ttl.as_millis() as u64,
+                ..Parameters::default()
+            },
+        )
+    }
+
+    /// The scorer the provider builds for `params`, with a seeded picker.
+    fn adaptive_policy_for(
+        (set, temperature): (math::WeightSet, f64),
+        params: &Parameters,
     ) -> (Arc<state::SharedState>, WorkerSelectionPolicy) {
         let shared = Arc::new(state::SharedState::new(state::Weights::baseline(set)));
         let policy = WorkerSelectionPolicy::new(
             "test",
             vec![Box::new(scorer::AdaptiveScorer::new(
                 Arc::clone(&shared),
-                interval,
-                view_ttl,
+                params,
             ))],
             Box::new(picker::AdaptivePicker::with_seed(temperature, PICKER_SEED)),
         );
@@ -551,8 +565,8 @@ mod tests {
 
     #[test]
     fn scorer_publishes_each_observed_worker_with_its_advertised_max_num_seqs() {
-        let (shared, policy) =
-            adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
+        // No `slot_capacity` in the YAML: the loop needs each worker's advertised value.
+        let (shared, policy) = adaptive_policy_for(load_aware_baseline(0.0), &parse("{}").unwrap());
 
         let worker = || CaseWorker::new().total_kv_blocks(1024);
         SelectionCase::new(16, 16)
@@ -579,6 +593,29 @@ mod tests {
             published,
             vec![(5.0, Some(64)), (7.0, None), (30.0, Some(32))],
             "each observed worker's load is paired with its own capacity; worker 4 is unobserved"
+        );
+    }
+
+    #[test]
+    fn scorer_reads_no_capacity_when_the_yaml_sets_slot_capacity() {
+        let (shared, policy) = adaptive_policy_for(
+            load_aware_baseline(0.0),
+            &parse("slot_capacity: 32").unwrap(),
+        );
+
+        let worker = || CaseWorker::new().total_kv_blocks(1024).max_num_seqs(32);
+        SelectionCase::new(16, 16)
+            .worker(1, worker().active_requests(30))
+            .worker(2, worker().active_requests(5))
+            .select(&policy)
+            .unwrap();
+
+        let snapshot = shared.load_snapshot();
+        assert_eq!(sorted_sample(&shared), vec![5.0, 30.0]);
+        assert!(
+            snapshot.slot_capacities.is_empty(),
+            "the YAML value overrides the advertised ones, so the scorer must not look them up: {:?}",
+            snapshot.slot_capacities
         );
     }
 

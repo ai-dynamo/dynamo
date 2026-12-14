@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use dynamo_kv_router::plugins::worker_selection::*;
 
+use crate::Parameters;
 use crate::math::cost_for;
 use crate::state::SharedState;
 
@@ -34,18 +35,25 @@ pub struct AdaptiveScorer {
     largest_view: AtomicUsize,
     /// Nanoseconds after `epoch` when a request last saw `largest_view` candidates, or `NEVER`.
     largest_view_ns: AtomicU64,
+    /// Whether a sample carries each worker's advertised `max_num_seqs`. The loop reads them only
+    /// when the YAML sets no `slot_capacity`, and reading one is a worker-config lookup.
+    publish_capacities: bool,
 }
 
 impl AdaptiveScorer {
-    pub fn new(shared: Arc<SharedState>, interval: Duration, view_ttl: Duration) -> Self {
+    /// A scorer for `params` that publishes into `shared`: a sample at most once per
+    /// `interval_ms`, the largest candidate set kept as the reference for `stale_after_ms`, and
+    /// advertised capacities only when the YAML sets no `slot_capacity`.
+    pub fn new(shared: Arc<SharedState>, params: &Parameters) -> Self {
         Self {
             shared,
-            interval,
+            interval: params.interval(),
             epoch: Instant::now(),
             last_publish_ns: AtomicU64::new(NEVER),
-            view_ttl,
+            view_ttl: params.stale_after(),
             largest_view: AtomicUsize::new(0),
             largest_view_ns: AtomicU64::new(NEVER),
+            publish_capacities: params.slot_capacity.is_none(),
         }
     }
 
@@ -154,13 +162,17 @@ impl WorkerScorer for AdaptiveScorer {
         }
         if self.claim_publish(now) {
             let mut active = Vec::with_capacity(observed);
-            let mut capacities = Vec::with_capacity(observed);
+            // An empty `Vec` does not allocate.
+            let mut capacities =
+                Vec::with_capacity(if self.publish_capacities { observed } else { 0 });
             for candidate in candidates.iter() {
                 if let Some(load) = candidate.load()
                     && load.is_available()
                 {
                     active.push(load.active_requests() as f64);
-                    capacities.push(candidate.info().max_num_seqs());
+                    if self.publish_capacities {
+                        capacities.push(candidate.info().max_num_seqs());
+                    }
                 }
             }
             self.shared.publish_load(active, capacities);

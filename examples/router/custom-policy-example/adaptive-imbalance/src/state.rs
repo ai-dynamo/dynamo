@@ -33,7 +33,8 @@ impl Weights {
 #[derive(Clone, Debug, Default)]
 pub struct LoadSnapshot {
     pub active_requests: Vec<f64>,
-    /// Each observed worker's advertised `max_num_seqs`, when reported by `WorkerInfo`.
+    /// Each observed worker's advertised `max_num_seqs`, when reported by `WorkerInfo`, in the
+    /// order of `active_requests`. Empty when the YAML sets `slot_capacity`, which overrides them.
     pub slot_capacities: Vec<Option<u64>>,
     pub taken_at: Option<Instant>,
 }
