@@ -425,14 +425,7 @@ impl SelectionCase {
             rank,
             signals.effective_overlap_blocks.get(&rank).copied(),
         );
-        match worker.load {
-            Some(load) => {
-                self.request.worker_loads.insert(rank, load);
-            }
-            None => {
-                self.request.worker_loads.remove(&rank);
-            }
-        }
+        set_rank(&mut self.request.worker_loads, rank, worker.load);
         self.workers.insert(
             worker_id,
             CaseWorkerConfig {
@@ -498,7 +491,7 @@ impl SelectionCase {
     }
 }
 
-/// Set `rank`'s entry in one of the request's per-rank overlap maps, or clear it.
+/// Set `rank`'s entry in one of the request's per-rank maps, or clear it.
 fn set_rank<V>(map: &mut FxHashMap<WorkerWithDpRank, V>, rank: WorkerWithDpRank, value: Option<V>) {
     match value {
         Some(value) => {
