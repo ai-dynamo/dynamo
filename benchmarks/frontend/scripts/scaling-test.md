@@ -126,7 +126,7 @@ spec:
         mainContainer:
           image: <your-image>
           command: ["/bin/sh", "-c"]
-          args: ["python3 -m dynamo.frontend --router-mode round-robin --http-port 8000"]
+          args: ["exec python3 -m dynamo.frontend --router-mode round-robin --http-port 8000"]
           env:
             - name: DYN_TOKENIZER
               value: "default"
@@ -162,7 +162,7 @@ spec:
           command: ["/bin/sh", "-c"]
           args:
             - >-
-              python3 -m dynamo.vllm
+              exec python3 -m dynamo.vllm
               --model /model-store/hub/models--openai--gpt-oss-20b/snapshots/main
               --served-model-name openai/gpt-oss-20b
               --tensor-parallel-size 2
