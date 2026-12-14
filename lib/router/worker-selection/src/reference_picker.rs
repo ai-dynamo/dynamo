@@ -11,6 +11,8 @@ use parking_lot::{Mutex, MutexGuard};
 
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
+use crate::softmax_picker::softmax_sample_index;
+
 pub struct DefaultWorkerPicker {
     // Preserve the reference selector's Sync contract. Zero-temperature picks never lock it.
     softmax_scratch: Mutex<SoftmaxScratch>,
@@ -157,57 +159,6 @@ impl DefaultPick<'_> {
             }
         }
     }
-}
-
-fn softmax_sample_index<T>(
-    entries: &[T],
-    cost: impl Fn(&T) -> f64,
-    temperature: f64,
-    sample: f64,
-    probabilities: &mut Vec<f64>,
-) -> usize {
-    assert!(!entries.is_empty(), "Empty entries for softmax sampling");
-    debug_assert_ne!(temperature, 0.0);
-
-    let (min_cost, max_cost) = entries
-        .iter()
-        .map(&cost)
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), cost| {
-            (lo.min(cost), hi.max(cost))
-        });
-
-    probabilities.clear();
-    if min_cost == max_cost {
-        probabilities.resize(entries.len(), 1.0 / entries.len() as f64);
-    } else {
-        let range = max_cost - min_cost;
-        let magnitude = if range.is_finite() {
-            1.0
-        } else {
-            min_cost.abs().max(max_cost.abs())
-        };
-        let min_normalized = min_cost / magnitude;
-        let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
-        let max_scaled = min_normalized * scale;
-        probabilities.extend(
-            entries
-                .iter()
-                .map(|entry| (cost(entry) / magnitude * scale - max_scaled).exp()),
-        );
-    }
-
-    let sum: f64 = probabilities.iter().sum();
-    for probability in probabilities.iter_mut() {
-        *probability /= sum;
-    }
-    let mut cumulative = 0.0;
-    for (row, probability) in probabilities.iter().enumerate() {
-        cumulative += probability;
-        if sample <= cumulative {
-            return row;
-        }
-    }
-    entries.len() - 1
 }
 
 #[cfg(test)]

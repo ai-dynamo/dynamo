@@ -225,6 +225,18 @@ impl WorkerPicker for LowestCostPicker {
 
 Candidate order is unspecified, so inspect explicit values instead of relying on row order. Dynamo rejects an out-of-range index before accounting or reservation.
 
+If your custom scorer needs Dynamo's standard picking behavior—uniform random tie-breaking among lowest-cost rows at temperature `0.0` and range-normalized softmax sampling at positive temperatures—reuse `SoftmaxPicker` directly from `dynamo_kv_router::plugins::worker_selection` instead of implementing softmax yourself:
+
+```rust
+use dynamo_kv_router::plugins::worker_selection::SoftmaxPicker;
+
+let picker = Box::new(SoftmaxPicker::new(
+    context.selection_config().router_temperature(),
+));
+```
+
+`SoftmaxPicker` is the same lock-free picker used by Dynamo's built-in `default` policy. Call `.with_request_temperature_override(true)` when a policy wants to honor `WorkerSelectionRequest::router_temperature_override()`, use `SoftmaxPicker::with_seed(temperature, seed)` for reproducible tests, or call `SoftmaxPicker::pick_index(input.candidates(), temperature)` from inside a custom picker that adds its own affinity logic or per-request temperature calculation.
+
 ### Parse Parameters and Create the Factory
 
 The provider runs once at startup. Parse and validate all parameters there, then capture the validated values in the factory:

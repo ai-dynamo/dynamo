@@ -5,7 +5,6 @@
 
 mod controller;
 mod math;
-mod picker;
 mod scorer;
 mod state;
 mod ticker;
@@ -267,7 +266,7 @@ fn provider(
                 params.interval(),
                 params.stale_after(),
             ))],
-            Box::new(picker::AdaptivePicker::new(temperature)),
+            Box::new(SoftmaxPicker::new(temperature).with_request_temperature_override(true)),
         )
     }))
 }
@@ -499,7 +498,10 @@ mod tests {
                 interval,
                 view_ttl,
             ))],
-            Box::new(picker::AdaptivePicker::with_seed(temperature, PICKER_SEED)),
+            Box::new(
+                SoftmaxPicker::with_seed(temperature, PICKER_SEED)
+                    .with_request_temperature_override(true),
+            ),
         );
         (shared, policy)
     }
