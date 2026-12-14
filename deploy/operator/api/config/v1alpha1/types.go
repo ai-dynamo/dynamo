@@ -74,9 +74,17 @@ type OperatorConfiguration struct {
 	// +required
 	Discovery DiscoveryConfiguration `json:"discovery"`
 
+	// MultiCluster configures exporting Global Router pools to other clusters.
+	// +optional
+	MultiCluster MultiClusterConfiguration `json:"multiCluster,omitempty"`
+
 	// GPU discovery configuration
 	// +required
 	GPU GPUConfiguration `json:"gpu"`
+
+	// DGDR configures profiling Jobs created for v1beta1 deployment requests.
+	// +optional
+	DGDR DGDRConfiguration `json:"dgdr,omitempty"`
 
 	// Logging configuration
 	// +required
@@ -89,6 +97,28 @@ type OperatorConfiguration struct {
 	// LPX scheduler integration and model-registry configuration.
 	// +required
 	LPX LPXConfiguration `json:"lpx"`
+}
+
+// DefaultDGDROutputCopierImage is used when no output-copier image is configured.
+const DefaultDGDROutputCopierImage = "bitnami/kubectl:latest"
+
+// DGDRConfiguration holds operator-wide profiling Job settings.
+type DGDRConfiguration struct {
+	// OutputCopierImage is a complete image reference for the output-copier sidecar.
+	// Empty uses the bundled kubectl image. The image must provide
+	// /bin/sh with set -o pipefail support, kubectl and the copier's shell utilities.
+	// Per-request profiling Job container image overrides take precedence.
+	// Existing Jobs keep their image.
+	// +optional
+	OutputCopierImage string `json:"outputCopierImage,omitempty"`
+}
+
+// EffectiveOutputCopierImage resolves an omitted image to the bundled default.
+func (c DGDRConfiguration) EffectiveOutputCopierImage() string {
+	if c.OutputCopierImage != "" {
+		return c.OutputCopierImage
+	}
+	return DefaultDGDROutputCopierImage
 }
 
 // ServerConfiguration holds server bind addresses and ports.
@@ -485,6 +515,33 @@ type DiscoveryConfiguration struct {
 	// +optional
 	Backend DiscoveryBackend `json:"backend"`
 }
+
+// MultiClusterConfiguration configures how the operator exports Global Router
+// pools through the Kubernetes Multi-Cluster Services (MCS) API, for the Global
+// Discovery Service's Kubernetes stores. The operator exports a pool only when
+// MCSImplementation is set and a DynamoPoolRelay with its DGD's name exists.
+type MultiClusterConfiguration struct {
+	// MCSImplementation is the MCS implementation that imports the exports. Empty,
+	// the default, exports nothing: Global Router pools are then discovered without
+	// Kubernetes. Clearing it leaves earlier exports in place until their
+	// DynamoPoolRelays are deleted.
+	// +optional
+	MCSImplementation MCSImplementation `json:"mcsImplementation,omitempty"`
+}
+
+// MCSImplementation identifies an implementation of the Multi-Cluster Services API.
+type MCSImplementation string
+
+const (
+	// MCSImplementationNone exports nothing.
+	MCSImplementationNone MCSImplementation = ""
+	// MCSImplementationStandard is an implementation of the SIG Multicluster API that
+	// imports Services into ServiceImports and EndpointSlices with the standard labels.
+	MCSImplementationStandard MCSImplementation = "mcs"
+	// MCSImplementationKarmada is Karmada, which reads the same ServiceExport in
+	// member clusters but names imported EndpointSlices after the source cluster.
+	MCSImplementationKarmada MCSImplementation = "karmada"
+)
 
 // DiscoveryBackend is the type for the discovery backend.
 type DiscoveryBackend string

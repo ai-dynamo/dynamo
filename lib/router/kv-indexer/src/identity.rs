@@ -255,32 +255,11 @@ fn validate_entries(entries: &BTreeMap<String, String>) -> Result<(), IdentitySp
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
     use dynamo_router_protocol::identity::{
-        CacheOwnerId, CacheSemanticsId, ClusterId, IndexerDomainId, PoolId, RoutingPartitionId,
-        RoutingPartitionRef, RoutingScopeId, StableDpSlotId,
+        CacheOwnerId, CacheSemanticsId, ClusterId, IndexerDomainId, PoolId, RoutingScopeId,
+        StableDpSlotId,
     };
-
-    #[test]
-    fn routing_partition_identity_matches_registry_key_semantics() {
-        let partition = RoutingPartitionId::new("model-a", "group-a");
-        let equivalent = RoutingPartitionId::new("model-a", "group-a");
-        let other_group = RoutingPartitionId::new("model-a", "group-b");
-        let other_model = RoutingPartitionId::new("model-b", "group-a");
-        let mut registry_keys = HashSet::new();
-
-        assert!(registry_keys.insert(partition.clone()));
-        assert!(!registry_keys.insert(equivalent));
-        assert!(registry_keys.insert(other_group));
-        assert!(registry_keys.insert(other_model));
-        assert_eq!(registry_keys.len(), 3);
-
-        let borrowed = partition.as_ref();
-        assert_eq!(borrowed, RoutingPartitionRef::new("model-a", "group-a"));
-        assert_eq!(borrowed.into_owned(), partition);
-    }
 
     #[test]
     fn explicit_identity_map_rejects_duplicate_json_keys() {

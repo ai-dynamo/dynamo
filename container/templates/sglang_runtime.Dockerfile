@@ -8,6 +8,12 @@
 ##################################
 
 FROM ${RUNTIME_IMAGE}:${RUNTIME_IMAGE_TAG} AS pre_runtime
+{% if variant == "enterprise" %}
+# The NIM base image ends as its non-root `nim` user.
+USER root
+# Dynamo resets the NIM entrypoint and never starts the NIM nginx proxy.
+RUN rm -rf /opt/nim/.local/nginx
+{% endif %}
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
@@ -83,9 +89,23 @@ RUN apt-get update && \
 {% endif %}
 
 # Create dynamo user with group 0 for OpenShift compatibility
+{%- if variant == "enterprise" %}
+# The NIM base already occupies UID 1000 with its own service account. Rename it
+# instead of deleting it so the files it owns keep a valid owner; `-d` without
+# `-m` repoints HOME and leaves the NIM home in place. The occupant is resolved
+# by UID because its name has changed across base releases.
+RUN occupant="$(getent passwd 1000 | cut -d: -f1 || true)" \
+    && if [ -z "${occupant}" ]; then \
+        useradd -u 1000 -m -s /bin/bash -g 0 dynamo; \
+    elif [ "${occupant}" != "dynamo" ]; then \
+        usermod -l dynamo -d /home/dynamo -s /bin/bash -g 0 "${occupant}"; \
+    fi \
+    && [ "$(id -u dynamo)" -eq 1000 ] \
+{%- else %}
 RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     && useradd -m -s /bin/bash -g 0 dynamo \
     && [ `id -u dynamo` -eq 1000 ] \
+{%- endif %}
     && mkdir -p /home/dynamo/.cache /opt/dynamo \
     # Non-recursive chown - only the directories themselves, not contents
     && chown dynamo:0 /home/dynamo /home/dynamo/.cache /opt/dynamo /workspace \
@@ -102,19 +122,18 @@ RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')
 
 {% if device == "xpu" %}
 {# XPU runtime: NIXL + UCX are needed for P2P transport on Intel GPUs.
-   CUDA sglang runtime does NOT include NIXL/UCX (matching upstream main);
-   those are only added in the dev stage for build-time linking. #}
+   CUDA sglang runtime uses the NIXL wheel from upstream lmsysorg/sglang. #}
 ENV NIXL_PREFIX=/opt/intel/intel_nixl
 ENV NIXL_LIB_DIR=$NIXL_PREFIX/lib/x86_64-linux-gnu
 ENV NIXL_PLUGIN_DIR=$NIXL_LIB_DIR/plugins
 
-# Copy UCX and NIXL from wheel_builder
-COPY --from=wheel_builder /usr/local/ucx /usr/local/ucx
-COPY --chown=dynamo:0 --from=wheel_builder $NIXL_PREFIX $NIXL_PREFIX
-COPY --chown=dynamo:0 --from=wheel_builder /opt/intel/intel_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
+# Copy UCX and NIXL from nixl_builder
+COPY --from=nixl_builder /usr/local/ucx /usr/local/ucx
+COPY --chown=dynamo:0 --from=nixl_builder $NIXL_PREFIX $NIXL_PREFIX
+COPY --chown=dynamo:0 --from=nixl_builder /opt/intel/intel_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
 
-COPY --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
-COPY --chown=dynamo:0 --from=wheel_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
+COPY --chown=dynamo:0 --from=nixl_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
+COPY --chown=dynamo:0 --from=nixl_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
 
 # Install RDMA libraries required for UCX to find RDMA devices
 RUN apt-get update && \
@@ -292,7 +311,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tm
 # CUDA only. On XPU the codec-bearing wheels from the SGLang install are not
 # purged yet; both devices get the in-tree VP9 ffmpeg below. Matches the
 # equivalent purge in vllm_runtime.Dockerfile.
-{% if device == "cuda" %}
+{% if device == "cuda" and variant != "enterprise" %}{# The enterprise base's own PyAV and LGPL FFmpeg libraries are kept as shipped. #}
 RUN set -eux; \
     # The upstream runtime image installs Ubuntu's full GPL/LGPL ffmpeg
     # dependency closure. Remove the packages (and their dpkg metadata) before
@@ -349,6 +368,20 @@ RUN set -eux; \
         -o -name 'libaacplus*.so*' \) -delete; \
     ldconfig
 {% endif %}
+{% if device == "cuda" and variant == "enterprise" %}
+# The base's torchcodec imports but cannot load libtorchcodec, because its FFmpeg
+# libraries carry a -nimlgpl suffix. Dynamo treats an importable torchcodec as a
+# working software decoder and skips NVDEC, so remove it as the purge above does.
+# pip skips distributions outside the NIM venv, so delete from the module's own
+# site-packages.
+RUN set -eux; \
+    for mod in torchcodec decord decord2; do \
+        site="$(python3 -c "import importlib.util,os; s=importlib.util.find_spec('${mod}'); print(os.path.dirname(s.submodule_search_locations[0]) if s else '')")"; \
+        [ -n "${site}" ] || continue; \
+        rm -rf "${site}/${mod}" "${site}/${mod}.libs" "${site}/${mod}"-*.dist-info; \
+    done; \
+    python3 -c "import importlib.util,sys; sys.exit(1 if any(importlib.util.find_spec(m) for m in ('torchcodec','decord','decord2')) else 0)"
+{% endif %}
 
 # Drop the Nsight efa_metrics plugin the CUDA floor carries: a Go NIC sampler
 # nothing in the serving path loads. On this image it arrives under Nsight
@@ -396,20 +429,21 @@ RUN python3 -c 'from dynamo.llm import MediaDecoder; assert hasattr(MediaDecoder
 ENV IMAGEIO_FFMPEG_EXE=
 {% endif %}
 
-{% if device != "xpu" and target not in ("dev", "local-dev") %}
+{% if device != "xpu" %}
 # Add generic UCX aliases beside NIXL's private libraries so native consumers
 # use the same implementation without breaking UCX's $ORIGIN-based core and
 # module lookup. The wheel's auditwheel dependency directory is deliberately
 # placed first for every process; it contains only hash-mangled dependencies
 # plus the two generic UCX aliases. No existing wheel file or ELF metadata is
-# modified. The same script publishes NIXL's C API directory at the second path
-# below and registers it with the runtime linker, so the bare dlopen of
-# libnixl_capi.so in nixl-sys resolves. Both paths are passed explicitly because
-# the ENV on the next line has to name the same two directories.
+# modified. Then register NIXL's C API directory with the loader and expose it
+# at /opt/dynamo/nixl. Both paths are passed explicitly because the ENV on the
+# next line has to name the same two directories.
 RUN --mount=type=bind,source=./container/deps/sglang/install_nixl_ucx_compat.sh,target=/tmp/install_nixl_ucx_compat.sh,readonly \
     --mount=type=bind,source=./container/deps/sglang/discover_nixl_ucx_layout.py,target=/tmp/discover_nixl_ucx_layout.py,readonly \
-    bash /tmp/install_nixl_ucx_compat.sh /opt/dynamo/nixl-ucx-compat /opt/dynamo/nixl-capi
-ENV LD_LIBRARY_PATH=/opt/dynamo/nixl-ucx-compat:/opt/dynamo/nixl-capi${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+    --mount=type=bind,source=./container/deps/register_nixl_libs.py,target=/tmp/register_nixl_libs.py,readonly \
+    bash /tmp/install_nixl_ucx_compat.sh /opt/dynamo/nixl-ucx-compat && \
+    python3 /tmp/register_nixl_libs.py --link /opt/dynamo/nixl
+ENV LD_LIBRARY_PATH=/opt/dynamo/nixl-ucx-compat:/opt/dynamo/nixl${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 {% endif %}
 
 # Copy tests, deploy and components for CI with correct ownership
@@ -423,7 +457,7 @@ COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/sglang /workspace/compon
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/mocker /workspace/components/src/dynamo/mocker
 COPY --chmod=775 --chown=dynamo:0 recipes/ /workspace/recipes/
 # The vllm and trtllm images already copy lib/; sglang did not, so its tests had
-# no lib/llm/tests/data/media fixtures and any test needing a local media clip
+# no lib/frontend/llm/tests/data/media fixtures and any test needing a local media clip
 # could only skip. ~32 MB, negligible here and it keeps the three consistent.
 COPY --chown=dynamo:0 lib /workspace/lib
 COPY --chmod=664 --chown=dynamo:0 LICENSE /workspace/

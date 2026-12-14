@@ -48,6 +48,8 @@ from dynamo.common.backend.agent_context import session_id_from_request
 from dynamo.common.backend.engine import is_generation_stage
 from dynamo.common.constants import DisaggregationMode as CommonDisaggregationMode
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
+from dynamo.common.output_token_limit import cap_output_tokens
+from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.structural_tag import serialize_structural_tag
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.health_check import HEALTH_CHECK_KEY
@@ -64,7 +66,10 @@ from dynamo.trtllm.conversation_affinity import (
 )
 from dynamo.trtllm.engine import TensorRTLLMEngine
 from dynamo.trtllm.engine_monitor import exit_worker_on_fatal_error
-from dynamo.trtllm.errors import guided_decoding_error_to_invalid_argument
+from dynamo.trtllm.errors import (
+    guided_decoding_error_to_invalid_argument,
+    reports_engine_death,
+)
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT
 from dynamo.trtllm.logits_processing.adapter import create_trtllm_adapters
 from dynamo.trtllm.metrics import AdditionalMetricsCollector
@@ -306,6 +311,7 @@ class RequestHandlerConfig:
     encoder_cache_capacity_gb: float = 0  # Encoder cache capacity in GB
     additional_metrics: Optional["AdditionalMetricsCollector"] = None
     max_seq_len: Optional[int] = None
+    max_output_tokens: Optional[int] = None
     disagg_machine_id: int = 0  # 10-bit machine_id for snowflake disagg_request_id
     # Force conversation-affinity ADP routing regardless of engine config detection.
     conversation_affinity: bool = False
@@ -326,9 +332,12 @@ class HandlerBase(BaseGenerativeHandler):
     across all generative handlers (LLM, video, image).
     """
 
+    max_output_tokens: Optional[int] = None
+
     def __init__(self, config: RequestHandlerConfig):
         self.engine = config.engine
         self.default_sampling_params = config.default_sampling_params
+        self.max_output_tokens = config.max_output_tokens
         self.publisher = config.publisher
         self.metrics_collector = config.metrics_collector
         self.disaggregation_mode = config.disaggregation_mode
@@ -366,6 +375,7 @@ class HandlerBase(BaseGenerativeHandler):
         self._no_inflight_requests.set()
         self._pause_controller = TRTLLMEnginePauseController(config.engine)
         self._reject_new_requests = False
+        self._engine_death_shutdown: Optional[asyncio.Task] = None
 
     def check_error(self, result: dict) -> bool:
         """
@@ -1018,6 +1028,27 @@ class HandlerBase(BaseGenerativeHandler):
         logging.warning(f"Initiating graceful shutdown due to: {error}")
         await asyncio.to_thread(exit_worker_on_fatal_error, self.engine, self.runtime)
 
+    def _end_request_on_engine_death(
+        self, request_id: str, error: Exception
+    ) -> EngineShutdown:
+        """Start the worker exit and return the error that ends this request.
+
+        EngineShutdown lets the frontend migrate the request. The exit runs in
+        the background because it ends in os._exit(), which would stop the
+        error from reaching the client.
+        """
+        logging.error(
+            "Request %s: engine failed (%s): %s",
+            request_id,
+            type(error).__name__,
+            error,
+        )
+        if self._engine_death_shutdown is None:
+            self._engine_death_shutdown = asyncio.create_task(
+                self._initiate_shutdown(error)
+            )
+        return EngineShutdown(f"Engine failed during generation: {error}")
+
     async def generate_locally(
         self,
         request: dict,
@@ -1038,12 +1069,25 @@ class HandlerBase(BaseGenerativeHandler):
                 "token_ids": [],
             }
             return
+        # prefill / decode / aggregated all run through here, so one pair of
+        # request-scoped NVTX ranges covers every role. Built inside the try so a
+        # failure cannot skip _mark_request_finished(); arguments only when enabled.
+        nvtx_stages: Any = _nvtx.NO_STAGES
         try:
+            if _nvtx.REQUEST_ENABLED:
+                nvtx_stages = _nvtx.handler_stages(
+                    self.disaggregation_mode.name.lower(), context.id()
+                )
             async for chunk in self._generate_locally_impl(
-                request, context, embeddings, ep_disaggregated_params
+                request,
+                context,
+                embeddings,
+                ep_disaggregated_params,
+                nvtx_stages=nvtx_stages,
             ):
                 yield chunk
         finally:
+            nvtx_stages.close()
             await self._mark_request_finished()
 
     async def _generate_locally_impl(
@@ -1052,6 +1096,7 @@ class HandlerBase(BaseGenerativeHandler):
         context: Context,
         embeddings: Optional[Union[torch.Tensor, dict]] = None,
         ep_disaggregated_params: Optional[DisaggregatedParams] = None,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
     ) -> AsyncGenerator[dict, None]:
         """
         Generate responses based on the disaggregation mode in the request.
@@ -1235,6 +1280,14 @@ class HandlerBase(BaseGenerativeHandler):
                 no_stop_trim=(output_options or {}).get("no_stop_trim", False),
             )
 
+        sampling_params.max_tokens = cap_output_tokens(
+            sampling_params.max_tokens,
+            self.max_output_tokens,
+            sampling_params.min_tokens
+            if self.disaggregation_mode != DisaggregationMode.PREFILL
+            else None,
+        )
+
         # TensorRT-LLM 1.4.0rc2 imports the prefill token without checking max_tokens.
         # Cap decode output and drain the rest so KV frees normally; drop once fixed.
         is_generation_only = (
@@ -1261,6 +1314,13 @@ class HandlerBase(BaseGenerativeHandler):
         prefill_prompt_tokens_details = (
             prefill_result.get("prompt_tokens_details") if prefill_result else None
         )
+        num_input_tokens = len(request.get("token_ids", []))
+        prompt_tokens_details = (
+            dict(prefill_prompt_tokens_details)
+            if prefill_prompt_tokens_details
+            else None
+        )
+        early_usage_attached = False
 
         # Build trace headers for distributed tracing
         trace_headers = context.trace_headers()
@@ -1364,9 +1424,16 @@ class HandlerBase(BaseGenerativeHandler):
                 "cache_salt": cache_salt,
             }
             generate_async = self.engine.llm.generate_async
+            nvtx_stages.end_prepare()
             try:
                 generation_result = generate_async(**generate_kwargs)
             except RequestError as e:
+                if (
+                    self._engine_death_shutdown is not None
+                    or reports_engine_death(e)
+                    or self.engine.get_health_check_fatal_error() is not None
+                ):
+                    raise self._end_request_on_engine_death(context.id(), e) from e
                 # The engine owns request validation, including its token budget.
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e
@@ -1418,6 +1485,13 @@ class HandlerBase(BaseGenerativeHandler):
                 else None,
             )
 
+            # Opened after submission because the executor client id is only
+            # known now; it is the engine-side id for this request.
+            _client_id = getattr(generation_result, "request_id", None)
+            nvtx_stages.start_first_output(
+                str(_client_id) if _client_id is not None else None
+            )
+
             # In disagg decode mode with remote prefill, wrap abort() to defer
             # until the first token is received (KV transfer complete).
             abort_guard = (
@@ -1433,6 +1507,8 @@ class HandlerBase(BaseGenerativeHandler):
                 abort_guard or generation_result, context
             ):
                 async for res in generation_result:
+                    if nvtx_stages.first_output_pending:
+                        nvtx_stages.first_output()
                     # Signal first token to deferred abort guard
                     if abort_guard is not None:
                         abort_guard.signal_first_token()
@@ -1527,7 +1603,32 @@ class HandlerBase(BaseGenerativeHandler):
                             if params_dict is not None:
                                 out["disaggregated_params"] = params_dict
 
-                        if out.get("finish_reason") or res.finished:
+                        if isinstance(processed_input, dict):
+                            # Multimodal placeholders expand in the engine.
+                            num_input_tokens = max(
+                                num_input_tokens, len(res.prompt_token_ids or [])
+                            )
+
+                        # Publish prompt details once they are safe to show.
+                        # The Rust frontend may stop_generating() before the
+                        # finishing chunk, which used to drop the only
+                        # completion_usage (#15386). Generation-only waits for
+                        # KV reuse metrics so transferred prompt KV is not
+                        # reported as local cache reuse.
+                        if prompt_tokens_details is None:
+                            is_generation_only = (
+                                getattr(disaggregated_params, "request_type", None)
+                                == "generation_only"
+                            )
+                            prompt_tokens_details = _early_prompt_tokens_details(
+                                res, num_input_tokens, is_generation_only
+                            )
+
+                        is_finished_chunk = bool(
+                            out.get("finish_reason") or res.finished
+                        )
+
+                        if is_finished_chunk:
                             if not out.get("finish_reason"):
                                 out["finish_reason"] = "unknown"
                                 logging.warning(
@@ -1540,7 +1641,6 @@ class HandlerBase(BaseGenerativeHandler):
                                     "prompt_logprobs"
                                 ] = prompt_logprobs_payload
 
-                            num_input_tokens = len(request.get("token_ids", []))
                             total_completion_tokens = sum(
                                 len(o.token_ids)
                                 if output_token_cap is None
@@ -1587,6 +1687,26 @@ class HandlerBase(BaseGenerativeHandler):
                                 ),
                                 "prompt_tokens_details": prompt_tokens_details,
                             }
+                        elif (
+                            not early_usage_attached
+                            and prompt_tokens_details is not None
+                        ):
+                            # Sparse early usage matches the other backends.
+                            # Count tokens already yielded plus this delta so
+                            # later choices in this response are not included
+                            # before they are yielded.
+                            total_completion_tokens = _streamed_completion_tokens(
+                                output_tokens_per_choice, len(out["token_ids"])
+                            )
+                            out["completion_usage"] = {
+                                "prompt_tokens": int(num_input_tokens),
+                                "completion_tokens": int(total_completion_tokens),
+                                "total_tokens": int(
+                                    num_input_tokens + total_completion_tokens
+                                ),
+                                "prompt_tokens_details": prompt_tokens_details,
+                            }
+                            early_usage_attached = True
 
                         # Yield the chunk to the client and update the token
                         # count for this output choice.
@@ -1658,8 +1778,15 @@ class HandlerBase(BaseGenerativeHandler):
                 logging.debug("Additional metrics (request abort): %s", e)
             return  # Just stop, no error response
 
-        # 2. Per-request errors - send to client, don't shutdown
+        # 2. Per-request errors - send to client, don't shutdown, unless the
+        #    engine itself died: then end the request so it can migrate
         except RequestError as e:
+            if (
+                self._engine_death_shutdown is not None
+                or reports_engine_death(e)
+                or self.engine.get_health_check_fatal_error() is not None
+            ):
+                raise self._end_request_on_engine_death(context.id(), e) from e
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
             if not output_tokens_per_choice:
@@ -1677,6 +1804,12 @@ class HandlerBase(BaseGenerativeHandler):
 
         # 4. ALL OTHER ERRORS - graceful shutdown
         except Exception as e:
+            if (
+                self._engine_death_shutdown is not None
+                or reports_engine_death(e)
+                or self.engine.get_health_check_fatal_error() is not None
+            ):
+                raise self._end_request_on_engine_death(context.id(), e) from e
             error_type = type(e).__name__
             error_msg = str(e)
             logging.error(
@@ -1809,8 +1942,6 @@ def _kv_cache_hit_engine_data(res, num_input_tokens: int) -> dict:
 
 def _prompt_tokens_details(res, num_input_tokens: int, generation_only: bool) -> dict:
     engine_reported = int(res.cached_tokens or 0)
-    # Clamp to prompt size: image token_ids are unexpanded placeholders, so the
-    # engine count (measured over the expanded prompt) can exceed it.
     details: dict = {"cached_tokens": min(num_input_tokens, engine_reported)}
     if not generation_only:
         # On context paths the engine value is the KV manager's prepopulated
@@ -1837,6 +1968,35 @@ def _prompt_tokens_details(res, num_input_tokens: int, generation_only: bool) ->
     details["cached_tokens"] = min(max(num_input_tokens - 1, 0), from_kv)
     details["_engine_reported"] = engine_reported
     return details
+
+
+def _early_prompt_tokens_details(
+    res, num_input_tokens: int, generation_only: bool
+) -> Optional[dict]:
+    """Prompt details that are safe to attach before the finishing chunk.
+
+    Returns None for a generation-only response until KV reuse block counters
+    have rewritten cached_tokens. `_prompt_tokens_details` records that rewrite
+    by setting `_engine_reported`. Without it, cached_tokens is the transferred
+    prompt length, not local reuse, and an early stop would keep the wrong value.
+    """
+    details = _prompt_tokens_details(res, num_input_tokens, generation_only)
+    reuse_metrics_applied = "_engine_reported" in details
+    details.pop("_engine_reported", None)
+    if generation_only and not reuse_metrics_applied:
+        return None
+    return details
+
+
+def _streamed_completion_tokens(
+    yielded_tokens_per_choice: dict[int, int], current_delta: int
+) -> int:
+    """Tokens already sent to the client, including this chunk's delta.
+
+    yielded_tokens_per_choice holds each choice's cumulative length and is
+    updated after the chunk is yielded, so it does not include current_delta.
+    """
+    return sum(yielded_tokens_per_choice.values()) + current_delta
 
 
 def _call_signature_accepts_kwargs(callable_obj: Any, kwargs: dict[str, Any]) -> bool:

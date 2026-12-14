@@ -24,6 +24,7 @@ use dynamo_session_affinity::AffinityBindingEvent;
 #[cfg(feature = "ingest-zmq")]
 use super::zmq_ingress::ZmqDirectIngress;
 use crate::plugins::RouterPluginRegistry;
+use crate::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_router_protocol::WorkerType;
 #[cfg(feature = "ingest-zmq")]
 use dynamo_scheduler::host::HostCache;
@@ -32,14 +33,17 @@ use dynamo_scheduler::host::KvIndexSource;
 use dynamo_scheduler::host::SelectionCacheConfig;
 use dynamo_scheduler::host::SelectionError;
 use dynamo_scheduler::host::{
-    ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse, PotentialLoadsRequest,
-    ReadyResponse, ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
-    SelectResponse, WorkerCatalogRecord, WorkerPatchRequest, WorkerRequest,
+    ModelLoadInspection, ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse,
+    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
+    SelectAndReserveRequest, SelectRequest, SelectResponse, WorkerCatalogRecord,
+    WorkerPatchRequest, WorkerRequest,
 };
 use dynamo_scheduler::host::{SelectionCore, SelectionHost};
 use dynamo_session_affinity::{SessionAffinityConfig, SessionAffinityMode};
 
 pub struct SelectionServiceBuilder {
+    #[cfg(feature = "ingest-zmq")]
+    zmq_ingress: Option<Arc<ZmqDirectIngress>>,
     kv_router_config: KvRouterConfig,
     indexer_threads: usize,
     #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
@@ -85,7 +89,11 @@ impl SelectionServiceBuilder {
         worker_type: WorkerType,
         plugin_registry: RouterPluginRegistry,
     ) -> Self {
+        #[cfg(feature = "ingest-zmq")]
+        let zmq_ingress = Arc::new(ZmqDirectIngress::default());
         Self {
+            #[cfg(feature = "ingest-zmq")]
+            zmq_ingress: Some(zmq_ingress.clone()),
             kv_router_config,
             indexer_threads: 4,
             #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
@@ -103,7 +111,7 @@ impl SelectionServiceBuilder {
             #[cfg(feature = "ingest-zmq")]
             host: SelectionHost {
                 cache: HostCache {
-                    index: KvIndexSource::Owned(Arc::new(ZmqDirectIngress::default())),
+                    index: KvIndexSource::Owned(zmq_ingress),
                     ..HostCache::default()
                 },
                 ..SelectionHost::default()
@@ -131,6 +139,10 @@ impl SelectionServiceBuilder {
     /// What the embedding host supplies to every partition this service creates.
     pub fn host(mut self, host: SelectionHost) -> Self {
         self.host = host;
+        #[cfg(feature = "ingest-zmq")]
+        {
+            self.zmq_ingress = None;
+        }
         self
     }
 
@@ -220,7 +232,7 @@ impl SelectionServiceBuilder {
             None => self
                 .plugin_registry
                 .resolve_for_worker_type(&self.kv_router_config, self.worker_type)?
-                .ok_or(crate::plugins::WorkerSelectionPolicyRegistryError::MissingDefault)?,
+                .ok_or(crate::plugins::worker_selection::WorkerSelectionPolicyRegistryError::MissingDefault)?,
         };
         // Hint policies are a peer plugin role, resolved independently of worker selection.
         if self.host.hints.policies.is_none() {
@@ -282,12 +294,24 @@ impl SelectionServiceBuilder {
 
         #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
         if !self.indexer_peers.is_empty() {
-            match crate::services::indexer::recovery::recover_from_peers(
-                &self.indexer_peers,
-                core.index_registry(),
-            )
-            .await
+            let recovered = if let Some(listeners) = self
+                .zmq_ingress
+                .as_ref()
+                .and_then(|ingress| ingress.listeners())
             {
+                crate::services::indexer::recovery::recover_raw_from_peers(
+                    &self.indexer_peers,
+                    listeners,
+                )
+                .await
+            } else {
+                crate::services::indexer::recovery::recover_from_peers(
+                    &self.indexer_peers,
+                    core.index_registry(),
+                )
+                .await
+            };
+            match recovered {
                 Ok(true) => tracing::info!("Selection indexer recovery completed"),
                 Ok(false) => {
                     tracing::warn!(
@@ -327,6 +351,8 @@ impl SelectionServiceBuilder {
 
         startup_guard.disarm();
         Ok(SelectionService {
+            #[cfg(feature = "ingest-zmq")]
+            zmq_ingress: self.zmq_ingress,
             core,
             session_binding_rx,
             #[cfg(feature = "replica-sync-zmq")]
@@ -470,6 +496,12 @@ impl Drop for StartupGuard {
 }
 
 pub struct SelectionService {
+    #[cfg(feature = "ingest-zmq")]
+    #[cfg_attr(
+        not(any(feature = "http", feature = "peer-recovery")),
+        allow(dead_code)
+    )]
+    zmq_ingress: Option<Arc<ZmqDirectIngress>>,
     core: Arc<SelectionCore>,
     /// `None` when replication is disabled; the inner `None` once taken.
     session_binding_rx: Option<Mutex<Option<mpsc::Receiver<AffinityBindingEvent>>>>,
@@ -546,7 +578,9 @@ impl SelectionService {
         indexer_threads: usize,
     ) -> Self {
         let cancel_token = CancellationToken::new();
+        let zmq_ingress = Arc::new(ZmqDirectIngress::default());
         Self {
+            zmq_ingress: Some(zmq_ingress.clone()),
             session_binding_rx: None,
             core: Arc::new(
                 local_selection_core_with_host(
@@ -554,15 +588,15 @@ impl SelectionService {
                     indexer_threads,
                     cancel_token.clone(),
                     SelectionCacheConfig::default(),
-                    std::sync::Arc::new(|config, role, _| {
+                    std::sync::Arc::new(|context| {
                         dynamo_worker_selection::WorkerSelectionPolicy::reference(
-                            config.clone(),
-                            role.default_selector_label(),
+                            context.selection_config().clone(),
+                            context.worker_type().default_selector_label(),
                         )
                     }),
                     SelectionHost {
                         cache: HostCache {
-                            index: KvIndexSource::Owned(Arc::new(ZmqDirectIngress::default())),
+                            index: KvIndexSource::Owned(zmq_ingress),
                             ..HostCache::default()
                         },
                         ..SelectionHost::default()
@@ -682,6 +716,18 @@ impl SelectionService {
         self.core.loads(model_name, routing_group)
     }
 
+    /// [`Self::loads`] with each worker's oldest request age and each partition's
+    /// expired-request count, for `GET /loads`. Scans the active requests of every worker
+    /// that has one, so do not call it from a periodic publisher or on an async worker
+    /// thread.
+    pub fn inspect_loads(
+        &self,
+        model_name: Option<&str>,
+        routing_group: Option<&str>,
+    ) -> Vec<ModelLoadInspection> {
+        self.core.inspect_loads(model_name, routing_group)
+    }
+
     pub async fn potential_loads(
         &self,
         req: PotentialLoadsRequest,
@@ -725,6 +771,41 @@ impl SelectionService {
             .unwrap_or_default()
     }
 
+    /// Subscribe to a worker's prefill and request completion events.
+    /// Events update local and replicated reservations without being republished.
+    /// Requires replica sync. Returns `true` if the subscription was added.
+    #[cfg(feature = "replica-sync-zmq")]
+    pub async fn register_worker_publisher(
+        &self,
+        endpoint: String,
+    ) -> Result<bool, ReplicaPeerError> {
+        let peer_manager = self
+            .peer_manager
+            .as_ref()
+            .ok_or(ReplicaPeerError::Disabled)?;
+        peer_manager.register_worker_publisher(endpoint).await
+    }
+
+    #[cfg(feature = "replica-sync-zmq")]
+    pub async fn deregister_worker_publisher(
+        &self,
+        endpoint: String,
+    ) -> Result<bool, ReplicaPeerError> {
+        let peer_manager = self
+            .peer_manager
+            .as_ref()
+            .ok_or(ReplicaPeerError::Disabled)?;
+        peer_manager.deregister_worker_publisher(endpoint).await
+    }
+
+    #[cfg(feature = "replica-sync-zmq")]
+    pub fn list_worker_publishers(&self) -> Vec<String> {
+        self.peer_manager
+            .as_ref()
+            .map(|peer_manager| peer_manager.list_worker_publishers())
+            .unwrap_or_default()
+    }
+
     // Only the HTTP server's replica-peer routes read it.
     #[cfg(all(
         feature = "http",
@@ -739,12 +820,30 @@ impl SelectionService {
     /// The registry in the HTTP dump format the peer-recovery endpoint serves.
     #[cfg(all(feature = "http", feature = "ingest-zmq"))]
     pub async fn indexer_snapshot(&self) -> serde_json::Value {
+        if let Some(listeners) = self
+            .zmq_ingress
+            .as_ref()
+            .and_then(|ingress| ingress.listeners())
+        {
+            return listeners
+                .dump_with_normalization()
+                .await
+                .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
+        }
         crate::services::indexer::server::dump_registry(self.core.index_registry()).await
     }
 
     /// Replay `peers`' indexer state into this service's index.
     #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
     pub async fn recover_indexer_from_peers(&self, peers: &[String]) -> anyhow::Result<bool> {
+        if let Some(listeners) = self
+            .zmq_ingress
+            .as_ref()
+            .and_then(|ingress| ingress.listeners())
+        {
+            return crate::services::indexer::recovery::recover_raw_from_peers(peers, listeners)
+                .await;
+        }
         crate::services::indexer::recovery::recover_from_peers(peers, self.core.index_registry())
             .await
     }
@@ -800,10 +899,10 @@ mod tests {
     }
 
     fn test_registry() -> RouterPluginRegistry {
-        RouterPluginRegistry::default().with_default_factory(Arc::new(|config, role, _| {
+        RouterPluginRegistry::default().with_default_factory(Arc::new(|context| {
             dynamo_worker_selection::WorkerSelectionPolicy::reference(
-                config.clone(),
-                role.default_selector_label(),
+                context.selection_config().clone(),
+                context.worker_type().default_selector_label(),
             )
         }))
     }
@@ -821,8 +920,8 @@ mod tests {
             panic!("missing default accepted")
         };
         assert!(matches!(
-            error.downcast_ref::<crate::plugins::WorkerSelectionPolicyRegistryError>(),
-            Some(crate::plugins::WorkerSelectionPolicyRegistryError::MissingDefault)
+            error.downcast_ref::<crate::plugins::worker_selection::WorkerSelectionPolicyRegistryError>(),
+            Some(crate::plugins::worker_selection::WorkerSelectionPolicyRegistryError::MissingDefault)
         ));
     }
 
