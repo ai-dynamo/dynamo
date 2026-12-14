@@ -61,6 +61,7 @@ for fields and missing-data behavior.
 | `simple-filter-score-pick` | One filter, one scorer, and one picker show the complete policy flow |
 | `disagg-filter-score-pick` | Prefill and decode workers each need the complete policy flow |
 | `simple-stacked-score-pick` | Multiple scorer costs compose before one picker runs |
+| [`adaptive-imbalance`](adaptive-imbalance/README.md) | Adaptive routing policy that uses a control loop on pool-level load imbalance to adjust the cost-function weights at runtime |
 
 The `simple-filter-score-pick` policy filters on minimum device overlap and scores active requests above the least-loaded worker. Its picker normally selects the lowest cost. Tool-result turns select the worker with the most device overlap through `info().session_context().input_trigger()`.
 
@@ -105,6 +106,8 @@ Each policy stage has one job:
 | Picker (`picker.rs`) | Selects one row from the scored candidates |
 
 Each example keeps its implemented stages in these matching files. `lib.rs` parses parameters, composes the stages, and registers the policy. The stacked example keeps each scorer implementation in a separate file under [`scorer/`](simple-stacked-score-pick/src/scorer/).
+
+A policy that wants Dynamo's standard pick has no `picker.rs`: it passes `SoftmaxPicker` from `dynamo_kv_router::plugins::worker_selection`, the picker the built-in `default` policy uses. It takes the lowest cost with random tie-breaks at temperature `0.0` and samples a softmax at a positive temperature. [`adaptive-imbalance`](adaptive-imbalance/README.md) does this.
 
 Read the [custom worker-selection guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx) for input groups, method contracts, and error handling.
 
@@ -227,6 +230,7 @@ cargo test \
   -p dynamo-custom-policy-example-simple-filter-score-pick \
   -p dynamo-custom-policy-example-disagg-filter-score-pick \
   -p dynamo-custom-policy-example-simple-stacked-score-pick \
+  -p dynamo-custom-policy-example-adaptive-imbalance \
   -p dynamo-custom-policy-example-catalog
 cargo build -p dynamo-custom-policy-example-epp
 ```

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 #[cfg(feature = "ais-forward-pass")]
 pub(super) struct RustAisCallback {
-    model: ForwardPassPerfModel,
+    model: Arc<ForwardPassPerfModel>,
     nextn: u32,
 }
 
@@ -116,6 +116,10 @@ impl AisCallback for RustAisCallback {
         }
         Ok(total)
     }
+
+    fn forward_pass_model(&self) -> Option<Arc<ForwardPassPerfModel>> {
+        Some(Arc::clone(&self.model))
+    }
 }
 
 #[cfg(feature = "ais-forward-pass")]
@@ -133,11 +137,15 @@ impl PrefillLoadEstimator for RustAisCallback {
 }
 
 #[cfg(feature = "ais-forward-pass")]
-fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
-    let config: ForwardPassPerfModelConfig =
-        serde_json::from_value(config.clone()).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
-        })?;
+fn build_model(py: Python<'_>, config: &serde_json::Value) -> PyResult<RustAisCallback> {
+    let config = py.import("dynamo._internal.ais")?.call_method1(
+        "resolve_config_systems_paths",
+        (pythonize::pythonize(py, config)?,),
+    )?;
+    let config: serde_json::Value = pythonize::depythonize(&config)?;
+    let config: ForwardPassPerfModelConfig = serde_json::from_value(config).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
+    })?;
     let nextn = match config.speculation.as_ref() {
         None => config.nextn,
         Some(spec) if spec.kind == "ngram" => spec
@@ -173,7 +181,10 @@ fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
             "AIS canonical FPM queries do not yet support speculative FPM interpolation; use op_level",
         ));
     }
-    Ok(RustAisCallback { model, nextn })
+    Ok(RustAisCallback {
+        model: Arc::new(model),
+        nextn,
+    })
 }
 
 #[cfg_attr(not(feature = "ais-forward-pass"), allow(unused_variables))]
@@ -183,7 +194,7 @@ pub(super) fn create_ais_callback(
 ) -> PyResult<Arc<dyn AisCallback>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(config)?))
+        Ok(Arc::new(build_model(_py, config)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -198,7 +209,7 @@ pub(super) fn create_ais_prefill_load_estimator(
 ) -> PyResult<Arc<dyn PrefillLoadEstimator>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(config)?))
+        Ok(Arc::new(build_model(_py, config)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
