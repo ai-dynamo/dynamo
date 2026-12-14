@@ -131,6 +131,7 @@ targets:
   - session-affinity
   - kv-events
   - fp8-kv-cache
+  - host-kv-cache
   - prefix-caching
   - 1m-context
   workload:
@@ -144,7 +145,7 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=6800: 3,554.6 system tok/s/GPU @ decode p50 57.0 tok/s/user, TTFT p50 641 ms (synthetic DSpark acceptance 3.4).'
+    summary: 'C=6800: 3,648.6 system tok/s/GPU @ decode p50 60.1 tok/s/user, TTFT p50 613 ms (synthetic DSpark acceptance 3.4).'
 - id: agg-gb300-agentx
   recommended: false
   badge: optimized

@@ -18,6 +18,8 @@
 # rest locally (also when the prefill worker holds 32 requests); decode workers admit that local prefill every 8th step.
 # FlashMLA MEGA attention on both roles; a 32 GiB frontend tokenizer cache keeps the frontend from binding at ~90 req/s.
 # DSpark (5 draft tokens, same config on both roles), AgentX trace replay.
+# Each decode worker keeps a 48 GiB per GPU host KV tier (SimpleCPUOffloadConnector, lazy offload) behind the NIXL
+# consumer, so prefixes evicted from GPU stay reusable for the turns it prefills locally; its memory request covers the tier.
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
@@ -246,7 +248,7 @@ spec:
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557","enable_kv_cache_events":true}'
           - --kv-transfer-config
-          - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":51539607552,"lazy_offload":true}}]}}'
           - --model
           - deepseek-ai/DeepSeek-V4.1-Flash-1017
           - --revision
@@ -336,11 +338,11 @@ spec:
           resources:
             requests:
               cpu: '32'
-              memory: 400Gi
+              memory: 600Gi
               nvidia.com/gpu: '4'
             limits:
               cpu: '64'
-              memory: 600Gi
+              memory: 800Gi
               nvidia.com/gpu: '4'
           securityContext:
             runAsUser: 0
