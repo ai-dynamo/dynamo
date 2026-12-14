@@ -9724,7 +9724,7 @@ mod tests {
                 .build();
             let response = ErrorMessage::from_semantic_error(&error).unwrap();
             log_pre_commit_error("json-first-event", &response);
-            ErrorMessage::from_anyhow(
+            let response = ErrorMessage::from_anyhow(
                 anyhow::Error::new(QueueRejection {
                     policy_class: "latency".to_string(),
                     limit_kind: QueueLimitKind::Requests,
@@ -9733,6 +9733,8 @@ mod tests {
                 }),
                 BACKUP_ERROR_MESSAGE,
             );
+            assert_eq!(response.0, overload_status_code());
+            assert_eq!(response.1.metric_error_type, Some(ErrorType::Overload));
         });
         output.seek(SeekFrom::Start(0)).unwrap();
         let mut logs = String::new();
