@@ -310,7 +310,7 @@ Each `deploy.yaml` contains:
 ```yaml
 # In deploy.yaml under worker args:
 args:
-  - exec python3 -m dynamo.vllm --model <your-model-path> --served-model-name <name>
+  - python3 -m dynamo.vllm --model <your-model-path> --served-model-name <name>
 ```
 
 **GPU Resources:**
@@ -333,7 +333,7 @@ services:
 ```yaml
 # In Frontend args:
 args:
-  - exec python3 -m dynamo.frontend --router-mode kv --http-port 8000
+  - python3 -m dynamo.frontend --router-mode kv --http-port 8000
 # Options: round-robin, kv (KV-aware routing)
 ```
 

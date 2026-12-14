@@ -20,7 +20,7 @@ spec:
           - -lc
           args:
           - |
-            exec python3 -m dynamo.frontend \
+            python3 -m dynamo.frontend \
               --router-mode kv \
               --router-kv-events \
               --kv-cache-block-size 256 \
@@ -111,7 +111,7 @@ spec:
             set -Eeuo pipefail
             ulimit -l unlimited
             ulimit -n 1048576
-            exec python3 -m dynamo.vllm \
+            python3 -m dynamo.vllm \
               --model nvidia/DeepSeek-V4-Pro-NVFP4 \
               --served-model-name nvidia/DeepSeek-V4-Pro-NVFP4 \
               --trust-remote-code \
@@ -231,7 +231,7 @@ spec:
             set -Eeuo pipefail
             ulimit -l unlimited
             ulimit -n 1048576
-            exec python3 -m dynamo.vllm \
+            python3 -m dynamo.vllm \
               --model nvidia/DeepSeek-V4-Pro-NVFP4 \
               --served-model-name nvidia/DeepSeek-V4-Pro-NVFP4 \
               --trust-remote-code \

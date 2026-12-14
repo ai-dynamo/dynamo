@@ -57,7 +57,7 @@ spec:
               topologyKey: kubernetes.io/hostname
         mainContainer:
           args:
-          - exec python3 -m dynamo.frontend --router-mode round-robin --http-port 8000
+          - python3 -m dynamo.frontend --router-mode round-robin --http-port 8000
           command:
           - /bin/sh
           - -c
@@ -84,7 +84,7 @@ spec:
         mainContainer:
           args:
           - |
-            exec python3 -m dynamo.trtllm \
+            python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "${MODEL_PATH}" \
               --extra-engine-args "${ENGINE_ARGS}" \

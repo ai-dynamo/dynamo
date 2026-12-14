@@ -142,7 +142,7 @@ spec:
               value: /model-cache
           args:
           - |
-            exec python3 -m dynamo.frontend --http-port 8000
+            python3 -m dynamo.frontend --http-port 8000
           command:
           - /bin/sh
           - -c
@@ -191,7 +191,7 @@ spec:
           - -c
           args:
           - >-
-            exec python3 -m dynamo.trtllm
+            python3 -m dynamo.trtllm
             --model-path /model-cache/deepseek-r1-fp4
             --served-model-name deepseek-ai/DeepSeek-R1
             --extra-engine-args /config/prefill_config.yaml
@@ -249,7 +249,7 @@ spec:
           - -c
           args:
           - >-
-            exec python3 -m dynamo.trtllm
+            python3 -m dynamo.trtllm
             --model-path /model-cache/deepseek-r1-fp4
             --served-model-name deepseek-ai/DeepSeek-R1
             --extra-engine-args /config/decode_config_dep32.yaml

@@ -20,7 +20,7 @@ spec:
           - -lc
           args:
           - |
-            DYN_ROUTER_MODE=kv exec python3 -m dynamo.frontend --trust-remote-code
+            DYN_ROUTER_MODE=kv python3 -m dynamo.frontend --trust-remote-code
           name: main
           volumeMounts:
           - name: model-cache
@@ -65,7 +65,7 @@ spec:
           - -lc
           args:
           - |
-            exec python3 -m dynamo.vllm \
+            python3 -m dynamo.vllm \
               --model deepseek-ai/DeepSeek-V4-Pro \
               --served-model-name deepseek-ai/DeepSeek-V4-Pro \
               --trust-remote-code \

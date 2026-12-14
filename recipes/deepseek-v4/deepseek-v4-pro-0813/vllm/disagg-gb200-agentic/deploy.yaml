@@ -77,7 +77,7 @@ spec:
                 - -lc
               args:
                 - |
-                  exec python3 -m dynamo.frontend \
+                  python3 -m dynamo.frontend \
                     --trust-remote-code \
                     --http-host 0.0.0.0 \
                     --http-port 8000

@@ -99,40 +99,13 @@ Please follow steps below to create this task
 |ETCD_ENDPOINTS|Value|http://IP_ADDRESS:2379|
 |NATS_SERVER|Value|nats://IP_ADDRESS:4222|
 - Docker configuration
-Set **Entry point** to `sh,-c`. The console's **Command** field takes a single line, so create this task from [`task_definition_frontend.json`](https://github.com/ai-dynamo/dynamo/blob/main/examples/deployments/ECS/task_definition_frontend.json) with **Create new task definition with JSON** instead of typing the command. Its command runs the following script, which forwards shutdown signals to both processes and waits for them to exit.
-
-```bash
-cd examples/backends/vllm || exit
-frontend_pid=
-worker_pid=
-shutdown() {
-    trap '' TERM INT
-    for pid in "$frontend_pid" "$worker_pid"; do
-        [ -n "$pid" ] || continue
-        kill -TERM "$pid" 2>/dev/null || true
-    done
-    for pid in "$frontend_pid" "$worker_pid"; do
-        [ -n "$pid" ] || continue
-        wait "$pid" || true
-    done
-}
-trap 'shutdown; exit 0' TERM INT
-python -m dynamo.frontend --router-mode kv &
-frontend_pid=$!
-python3 -m dynamo.vllm --model Qwen/Qwen3-0.6B --enforce-eager &
-worker_pid=$!
-wait "$worker_pid"
-status=$?
-worker_pid=
-shutdown
-exit "$status"
-```
+Add `sh,-c` in **Entry point** and `cd examples/backends/vllm && python -m dynamo.frontend --router-mode kv & python3 -m dynamo.vllm --model Qwen/Qwen3-0.6B --enforce-eager` in **Command**
 
 2. Dynamo vLLM PrefillWorker Task
 Create the PrefillWorker task same as the frontend worker, except for following changes
 - Set container name as `dynamo-prefill`
 - No container port mapping
-- Docker configuration with command `cd examples/backends/vllm && exec python3 -m dynamo.vllm --model Qwen/Qwen3-0.6B --enforce-eager --disaggregation-mode prefill`
+- Docker configuration with command `cd examples/backends/vllm && python3 -m dynamo.vllm --model Qwen/Qwen3-0.6B --enforce-eager --disaggregation-mode prefill`
 
 </Step>
 <Step title="Task Deployment" id="5-task-deployment">

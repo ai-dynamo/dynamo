@@ -103,7 +103,7 @@ spec:
           # Nemotron-H on TRT-LLM has block reuse disabled, so KV-overlap
           # routing does not provide a real cache reuse benefit.
           args:
-          - exec python3 -m dynamo.frontend --router-mode round-robin --http-port 8000
+          - python3 -m dynamo.frontend --router-mode round-robin --http-port 8000
           command:
           - /bin/sh
           - -c
@@ -146,7 +146,7 @@ spec:
           - -c
           args:
           - |
-            exec python3 -m dynamo.trtllm \
+            python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "${MODEL_PATH}" \
               --extra-engine-args "${ENGINE_ARGS}" \
@@ -198,7 +198,7 @@ spec:
           - -c
           args:
           - |
-            exec python3 -m dynamo.trtllm \
+            python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "${MODEL_PATH}" \
               --extra-engine-args "${ENGINE_ARGS}" \

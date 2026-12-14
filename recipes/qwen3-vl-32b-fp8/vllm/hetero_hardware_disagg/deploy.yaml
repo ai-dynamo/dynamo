@@ -95,7 +95,7 @@ spec:
             - |-
               ulimit -l unlimited
               TRANSFER_LOCAL=0 \
-              exec python -m dynamo.vllm \
+              python -m dynamo.vllm \
               --model $MODEL_PATH \
               --served-model-name $SERVED_MODEL_NAME \
               --enable-multimodal \
@@ -170,7 +170,7 @@ spec:
             - |-
               ulimit -l unlimited
               TRANSFER_LOCAL=0 CUDA_VISIBLE_DEVICES=0 \
-              exec python -m dynamo.vllm \
+              python -m dynamo.vllm \
               --model $MODEL_PATH \
               --served-model-name $SERVED_MODEL_NAME \
               --enable-multimodal \

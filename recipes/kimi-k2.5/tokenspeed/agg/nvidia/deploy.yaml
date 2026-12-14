@@ -161,7 +161,7 @@ spec:
             - /bin/sh
             - -c
           args:
-            - exec python3 -m dynamo.frontend --router-mode kv --http-port 8000
+            - python3 -m dynamo.frontend --router-mode kv --http-port 8000
           env:
             - name: ETCD_ENDPOINTS
               value: http://kimi-k25-tokenspeed-etcd:2379
@@ -236,7 +236,7 @@ spec:
             - -c
           args:
             - |
-              exec python3 -m dynamo.tokenspeed \
+              python3 -m dynamo.tokenspeed \
                 --discovery-backend etcd \
                 --request-plane tcp \
                 --event-plane nats \
