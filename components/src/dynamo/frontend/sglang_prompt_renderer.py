@@ -286,7 +286,94 @@ class KimiK3PromptRenderer:
             )
         except (TemplateError, TypeError) as exc:
             raise PreprocessError(str(exc)) from exc
-        return RenderedPrompt(_normalize_prompt_token_ids(rendered))
+        token_ids = _normalize_prompt_token_ids(rendered)
+        # Rust sends the corrections with the positional history it computed them
+        # from, and preprocessing renders that history.
+        result_indices = request.get("positional_tool_result_indices")
+        if result_indices and request.get("positional_tool_history") is not None:
+            token_ids = _apply_kimi_k3_tool_result_indices(
+                self._tokenizer,
+                token_ids,
+                result_indices,
+                result_count=sum(
+                    message.get("role") == "tool" for message in template_messages
+                ),
+            )
+        return RenderedPrompt(token_ids)
+
+
+def _apply_kimi_k3_tool_result_indices(
+    tokenizer: Any,
+    token_ids: list[int],
+    result_indices: list[list[int]],
+    *,
+    result_count: int,
+) -> list[int]:
+    """Give tool result headers their call's index, like Rust
+    ``ToolResultIndices::apply``.
+
+    The K3 encoder numbers tool results by their order after the assistant
+    message, so a result for only the second call renders ``index="1"``.
+    ``result_indices`` pairs a 0-based result ordinal over the whole prompt with
+    the 1-based index of the call it answers. The encoder encodes each header
+    piece on its own and allows special tokens only for the tag delimiters, so
+    a tool result header is ``<|open|>``, the encodings of ``message``,
+    `` role``, ``="``, ``tool``, ``"``, more attributes ending with `` index``,
+    ``="``, the index and ``"``, then ``<|sep|>``.
+    """
+    open_id, sep_id = tokenizer.convert_tokens_to_ids(["<|open|>", "<|sep|>"])
+    tool_header = [
+        token
+        for piece in ("message", " role", '="', "tool", '"')
+        for token in tokenizer.encode(piece)
+    ]
+    index_key = tokenizer.encode(" index") + tokenizer.encode('="')
+    quote = tokenizer.encode('"')
+    corrections = {int(ordinal): int(index) for ordinal, index in result_indices}
+
+    updated: list[int] = []
+    copied = 0
+    ordinal = 0
+    start = None
+    for position, token in enumerate(token_ids):
+        if token == open_id:
+            start = position + 1
+            continue
+        if token != sep_id or start is None:
+            continue
+        header_start, start = start, None
+        if token_ids[header_start : header_start + len(tool_header)] != tool_header:
+            continue
+        index = corrections.get(ordinal)
+        ordinal += 1
+        if index is None:
+            continue
+        # The encoder escapes quotes in the tool name, so the last ` index="`
+        # in the header is the index attribute.
+        value_end = position - len(quote)
+        value_start = next(
+            (
+                key + len(index_key)
+                for key in range(value_end - len(index_key), header_start - 1, -1)
+                if token_ids[key : key + len(index_key)] == index_key
+            ),
+            None,
+        )
+        if (
+            value_start is None
+            or value_end <= value_start
+            or token_ids[value_end:position] != quote
+        ):
+            raise PreprocessError("positional tool result is missing its index")
+        updated.extend(token_ids[copied:value_start])
+        updated.extend(tokenizer.encode(str(index)))
+        copied = value_end
+    if ordinal != result_count:
+        raise PreprocessError(
+            "positional prompt rendered an unexpected number of tool results"
+        )
+    updated.extend(token_ids[copied:])
+    return updated
 
 
 class DeepSeekPromptRenderer:

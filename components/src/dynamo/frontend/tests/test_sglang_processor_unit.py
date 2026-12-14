@@ -5456,6 +5456,111 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
         assert request["response_format"] == original_response_format
 
+    @pytest.mark.parametrize(
+        ("profile", "results", "result_indices", "expected_index"),
+        [
+            ("sparse", ["b"], [[0, 2]], ["2"]),
+            ("canonical", ["a", "b"], None, ["1", "2"]),
+            # Rust sorts reversed results into call order, so nothing is corrected.
+            ("reversed", ["a", "b"], None, ["1", "2"]),
+            ("missing_index", ["b"], [[0, 2]], None),
+        ],
+    )
+    def test_kimi_k3_tool_result_keeps_call_index(
+        self, profile, results, result_indices, expected_index
+    ):
+        open_id, sep_id = 1_000_001, 1_000_002
+
+        class SegmentTokenizer:
+            """Encodes like K3: one id per character, tag delimiters special."""
+
+            chat_template = None
+
+            def convert_tokens_to_ids(self, tokens):
+                return [{"<|open|>": open_id, "<|sep|>": sep_id}[t] for t in tokens]
+
+            def encode(self, text):
+                return [ord(ch) for ch in text]
+
+            def decode(self, ids):
+                special = {open_id: "<|open|>", sep_id: "<|sep|>"}
+                return "".join(special.get(i, chr(i)) for i in ids)
+
+            def tag(self, header):
+                return [open_id, *self.encode(header), sep_id]
+
+            def apply_chat_template(self, messages, **kwargs):
+                ids, tool_index = [], 0
+                for message in messages:
+                    if message["role"] == "tool":
+                        tool_index += 1
+                        header = (
+                            f'message role="tool" tool="read_{message["tool_call_id"]}"'
+                        )
+                        if profile != "missing_index":
+                            header += f' index="{tool_index}"'
+                        ids += self.tag(header) + self.encode(message["content"])
+                    else:
+                        if message["role"] == "assistant":
+                            tool_index = 0
+                        ids += self.tag(f'message role="{message["role"]}"')
+                return ids
+
+        calls = [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": f"read_{call_id}", "arguments": "{}"},
+            }
+            for call_id in ("a", "b")
+        ]
+        tool_messages = [
+            {"role": "tool", "tool_call_id": call_id, "content": f"result {call_id}"}
+            for call_id in results
+        ]
+        history = [
+            {"role": "user", "content": "Read both files"},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+        ]
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": history
+            + (tool_messages[::-1] if profile == "reversed" else tool_messages),
+            "positional_tool_history": history + tool_messages,
+            "chat_template_kwargs": {"thinking": False},
+        }
+        if result_indices is not None:
+            request["positional_tool_result_indices"] = result_indices
+
+        tokenizer = SegmentTokenizer()
+        if expected_index is None:
+            with pytest.raises(PreprocessError, match="missing its index"):
+                preprocess_chat_request(
+                    request,
+                    tokenizer=tokenizer,
+                    tool_call_parser_name=None,
+                    reasoning_parser_name="kimi_k3",
+                )
+            return
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+
+        prompt = tokenizer.decode(result.prompt_token_ids)
+        tool_results = [
+            tag
+            for tag in prompt.split("<|open|>")
+            if tag.startswith('message role="tool"')
+        ]
+        assert tool_results == [
+            f'message role="tool" tool="read_{call_id}" index="{index}"<|sep|>'
+            f"result {call_id}"
+            for call_id, index in zip(results, expected_index)
+        ]
+
 
 @pytest.mark.multimodal
 @pytest.mark.parametrize("mode", ["inline", "worker"])
