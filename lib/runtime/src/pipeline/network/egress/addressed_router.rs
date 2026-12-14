@@ -1685,8 +1685,6 @@ mod tests {
 
     #[test]
     fn request_envelope_matches_two_part_wire_bytes() {
-        use crate::pipeline::network::codec::TwoPartMessage;
-
         let context = Context::new(());
         let payload = "x".repeat(1024 * 1024);
         let conn = || ConnectionInfo {
@@ -1714,10 +1712,18 @@ mod tests {
                 let body = request
                     .map(|r| codec.encode(r).unwrap())
                     .unwrap_or_default();
-                let expected = TwoPartCodec::default()
-                    .encode_message(TwoPartMessage::from_parts(header.into(), body.into()))
-                    .unwrap();
-                assert_eq!(frame, expected);
+                // Both encoders share the prefix writer, so check the wire layout independently.
+                assert_eq!(&frame[..8], &(header.len() as u64).to_be_bytes());
+                assert_eq!(&frame[8..16], &(body.len() as u64).to_be_bytes());
+                let (wire_header, wire_body) = frame[24..].split_at(header.len());
+                assert_eq!(wire_header, header.as_slice());
+                assert_eq!(wire_body, body.as_slice());
+                let checksum = if cfg!(debug_assertions) {
+                    xxhash_rust::xxh3::xxh3_64(&frame[24..])
+                } else {
+                    0
+                };
+                assert_eq!(&frame[16..24], &checksum.to_be_bytes());
             }
         }
     }
