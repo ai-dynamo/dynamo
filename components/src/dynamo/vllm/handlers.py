@@ -457,6 +457,21 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
     )
 
 
+def _wants_engine_prompt_token_ids(request: Dict[str, Any]) -> bool:
+    """Return True iff the frontend asked for the engine-expanded prompt ids.
+
+    The frontend sets ``output_options.return_prompt_token_ids`` only when it
+    cannot derive the sequence itself -- today, a multimodal prompt, where the
+    engine expands each placeholder token into its full feature span. An older
+    frontend omits the field and an engine that cannot answer simply does not
+    set the response key.
+    """
+    output_options = request.get("output_options")
+    if not isinstance(output_options, dict):
+        return False
+    return bool(output_options.get("return_prompt_token_ids"))
+
+
 # Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 _DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
 
@@ -3440,6 +3455,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         session_id=None,
         report_kv_cache_hit=True,
         want_engine_data=False,
+        want_engine_prompt_token_ids=False,
         kv_hints=None,
         artifact_session=None,
         emit_routed_experts=True,
@@ -3488,11 +3504,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             # the final chunk instead of reading res.prompt_logprobs there.
             prompt_logprobs_payload: Optional[list] = None
             engine_prompt_token_ids: Optional[list[int]] = None
+            engine_prompt_token_ids_sent = False
             async for res in gen:
                 # res is vllm's RequestOutput
                 if nvtx_stages.first_output_pending:
                     nvtx_stages.first_output()
-                if want_engine_data and engine_prompt_token_ids is None:
+                if (
+                    want_engine_data or want_engine_prompt_token_ids
+                ) and engine_prompt_token_ids is None:
                     engine_prompt_token_ids = res.prompt_token_ids
                 if (
                     prompt_logprobs_payload is None
@@ -3582,6 +3601,25 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     if top_logprobs is not None:
                         out["top_logprobs"] = top_logprobs
 
+                    # Rides the FIRST chunk, not the finish chunk, for two
+                    # reasons. The frontend can end a choice itself on a `stop`
+                    # string it never forwarded to vLLM, and then no chunk of
+                    # ours ever carries a finish_reason for it to read. And after
+                    # a request migration the frontend appends the tokens it
+                    # already delivered to `token_ids`, so a retried attempt's
+                    # `res.prompt_token_ids` is prompt plus replay -- only the
+                    # first attempt's first chunk reports the prompt alone.
+                    # `mm_placeholders` rides the first chunk for the same reason.
+                    if (
+                        want_engine_prompt_token_ids
+                        and not engine_prompt_token_ids_sent
+                        and engine_prompt_token_ids is not None
+                    ):
+                        out.setdefault("engine_data", {})[
+                            "engine_prompt_token_ids"
+                        ] = list(engine_prompt_token_ids)
+                        engine_prompt_token_ids_sent = True
+
                     # The frontend retains prompt/cache metadata and counts output
                     # tokens itself. Send changes and final totals, not per-token usage.
                     if (
@@ -3598,10 +3636,15 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
                     if finish_reason:
                         out["finish_reason"] = normalized_finish_reason
-                        if engine_prompt_token_ids is not None:
-                            out["engine_data"] = {
-                                "prompt_token_ids": list(engine_prompt_token_ids)
-                            }
+                        if want_engine_data and engine_prompt_token_ids is not None:
+                            # The nvext payload keeps its finish-chunk placement,
+                            # like every other `engine_data` key. It is a separate
+                            # key from the one above because it is ALSO filled
+                            # from the REQUEST's (unexpanded) prompt elsewhere, so
+                            # a reader cannot tell whose sequence it holds.
+                            out.setdefault("engine_data", {})[
+                                "prompt_token_ids"
+                            ] = list(engine_prompt_token_ids)
                         # With n > 1, later samples hit the prompt blocks earlier
                         # ones just cached, and vLLM keeps the first buffered
                         # sample's count when it merges outputs, so no sample's
@@ -4232,6 +4275,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # `NvExtResponseFieldSelection.engine_data` so this payload
                 # only reaches clients that asked for it.
                 want_engine_data = _nvext_extra_field_requested(request, "engine_data")
+                want_engine_prompt_token_ids = _wants_engine_prompt_token_ids(request)
                 # Fallback when the engine does not report prompt IDs. MITO
                 # image expansion can change these during engine preprocessing.
                 request_prompt_token_ids = (
@@ -4260,6 +4304,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
                         want_engine_data=want_engine_data or return_token_ids,
+                        want_engine_prompt_token_ids=want_engine_prompt_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         nvtx_stages=nvtx_stages,

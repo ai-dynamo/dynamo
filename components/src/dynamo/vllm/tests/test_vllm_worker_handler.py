@@ -944,8 +944,93 @@ async def test_engine_data_uses_effective_engine_prompt(
         assert metadata["prompt_token_ids"] == engine_ids
         assert metadata["completion_token_ids"] == [11, 12]
         assert metadata["completion_logprobs"] == pytest.approx([-0.1, -0.2])
+        # The nvext opt-in alone must not emit the return_token_ids key: the two
+        # are independent in both directions.
+        assert "engine_prompt_token_ids" not in metadata
     else:
         assert "engine_data" not in chunks[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "also_wants_engine_data",
+    [False, True],
+    ids=["requested", "requested-with-engine-data"],
+)
+async def test_return_prompt_token_ids_emits_engine_only_key(also_wants_engine_data):
+    """``output_options.return_prompt_token_ids`` publishes the engine's own
+    prompt under its own key.
+
+    The frontend needs a sequence it can prove came from the engine. It cannot
+    use ``engine_data.prompt_token_ids`` for that, because that key is also
+    filled from the request's unexpanded prompt, so the two must not be
+    conflated: asking for one must never emit the other.
+
+    The two also ride different chunks. The nvext payload keeps its finish-chunk
+    placement; this key rides the first chunk, because a response the frontend
+    ends itself has no finish chunk to read.
+    """
+    input_ids = [1, 99, 2]
+    engine_ids = [1, 99, 99, 99, 2]
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    request = {
+        "token_ids": input_ids,
+        "sampling_options": {},
+        "stop_conditions": {"max_tokens": 2},
+        "output_options": {"return_prompt_token_ids": True},
+    }
+    if also_wants_engine_data:
+        request["nvext"] = {"extra_fields": ["engine_data"]}
+    handler._multimodal_request_processor.prepare_input = AsyncMock(
+        return_value=PreparedMultimodalInput(
+            request=request, multi_modal_data=None, mm_processor_kwargs=None
+        )
+    )
+    handler._build_prompt_from_request = MagicMock(
+        return_value=PatchedTokensPrompt(prompt_token_ids=input_ids)
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def fake_generate(*args, **kwargs):
+        for i, token in enumerate([11, 12]):
+            yield RequestOutput(
+                request_id="req-engine-exact",
+                prompt=None,
+                prompt_token_ids=engine_ids,
+                prompt_logprobs=None,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="",
+                        token_ids=[token],
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason="stop" if i else None,
+                        stop_reason=None,
+                    )
+                ],
+                finished=bool(i),
+            )
+
+    handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
+    chunks = [
+        chunk
+        async for chunk in handler._generate_token_mode(
+            request, MagicMock(), "req-engine-exact"
+        )
+    ]
+    # On the FIRST chunk: the frontend may end a choice on a stop string vLLM
+    # never saw, and then no chunk of ours carries a finish_reason at all.
+    assert chunks[0]["engine_data"]["engine_prompt_token_ids"] == engine_ids
+    assert "engine_prompt_token_ids" not in chunks[-1].get(
+        "engine_data", {}
+    ), "once per request, not once per chunk"
+
+    if also_wants_engine_data:
+        assert chunks[-1]["engine_data"]["prompt_token_ids"] == engine_ids
+    else:
+        assert "prompt_token_ids" not in chunks[-1].get("engine_data", {})
 
 
 @pytest.mark.asyncio
