@@ -225,7 +225,7 @@ impl WorkerPicker for LowestCostPicker {
 
 Candidate order is unspecified, so inspect explicit values instead of relying on row order. Dynamo rejects an out-of-range index before accounting or reservation.
 
-If your custom scorer needs Dynamo's standard picking behavior—uniform random tie-breaking among lowest-cost rows at temperature `0.0` and range-normalized softmax sampling at positive temperatures—reuse `SoftmaxPicker` directly from `dynamo_kv_router::plugins::worker_selection` instead of implementing softmax yourself:
+If your policy needs Dynamo's standard picking behavior, reuse `SoftmaxPicker` from `dynamo_kv_router::plugins::worker_selection` instead of implementing softmax yourself. At temperature `0.0` it picks a lowest-cost row, breaking ties uniformly at random; at a positive temperature it samples a range-normalized softmax:
 
 ```rust
 use dynamo_kv_router::plugins::worker_selection::SoftmaxPicker;
