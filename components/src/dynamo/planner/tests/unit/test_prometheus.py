@@ -23,9 +23,11 @@ from prometheus_api_client import PrometheusApiClientException
 from requests import ConnectionError as RequestsConnectionError
 
 from dynamo import prometheus_names
-from dynamo.planner.core.throughput_scaling import ThroughputScalingMixin
+from dynamo.planner.core.throughput_scaling import (
+    PoolThroughput,
+    ThroughputScalingMixin,
+)
 from dynamo.planner.monitoring.traffic_metrics import (
-    FrontendMetric,
     FrontendMetricContainer,
     Metrics,
     PrometheusAPIClient,
@@ -57,7 +59,10 @@ class _ThroughputScalingHarness(ThroughputScalingMixin):
             min_endpoint=1,
             prefill_min_endpoint=None,
             decode_min_endpoint=None,
+            throughput_require_eligible_capacity=False,
+            throughput_target_utilization=1.0,
         )
+        self._throughput_pools = {"prefill": PoolThroughput()}
         self._prefill_regression = _FixedPrefillCapacity(engine_rps)
         self._diag_throughput_metadata_available = {}
         self._diag_throughput_reason = None
@@ -193,29 +198,6 @@ def test_metrics_keep_missing_idle_averages_invalid():
         "request_duration",
     ]
     assert not metrics.is_valid()
-
-
-def test_frontend_metric_with_partial_data():
-    """Test FrontendMetric with partial data (optional fields)"""
-    test_data = {
-        "container": "main",
-        "model": "qwen/qwen3-0.6b",
-        "namespace": "dynamo-system",
-    }
-
-    metric = FrontendMetric.model_validate(test_data)
-
-    # Assert provided fields
-    assert metric.container == "main"
-    assert metric.model == "qwen/qwen3-0.6b"
-    assert metric.namespace == "dynamo-system"
-
-    # Assert optional fields are None
-    assert metric.dynamo_namespace is None
-    assert metric.endpoint is None
-    assert metric.instance is None
-    assert metric.job is None
-    assert metric.pod is None
 
 
 @patch("dynamo.planner.monitoring.traffic_metrics.PrometheusConnect")

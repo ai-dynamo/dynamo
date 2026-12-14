@@ -160,7 +160,7 @@ fn normalize_with(
 ) -> Result<NormalizedPrompt, SelectionError> {
     request.view().normalize_for_selection(
         4,
-        false,
+        0,
         Some(TrackingHashInput {
             context,
             scope: TrackingHashScope {
@@ -512,7 +512,7 @@ fn prompt_normalization_uses_mm_routing_info_and_eagle_hashing() {
         isl_tokens: None,
         lora_name: Some("adapter".to_string()),
         cache_namespace: Some("tenant-a".to_string()),
-        is_eagle: Some(true),
+        lookahead_tokens: Some(1),
     };
 
     let normalized = normalize_prompt(&request);
@@ -523,7 +523,7 @@ fn prompt_normalization_uses_mm_routing_info_and_eagle_hashing() {
             block_mm_infos: Some(&mm_infos),
             lora_name: Some("adapter"),
             cache_namespace: Some("tenant-a"),
-            is_eagle: Some(true),
+            lookahead_tokens: Some(1),
         },
     );
     assert_eq!(normalized.block_hashes, expected_block_hashes);
@@ -541,12 +541,12 @@ fn prompt_carrying_requests_read_top_level_prompt_fields() {
         "worker_id": 7,
         "token_ids": [1, 2, 3],
         "cache_salt": "tenant-a",
-        "is_eagle": true,
+        "is_eagle": 1,
     });
     let assert_prompt = |prompt: &PromptRequest| {
         assert_eq!(prompt.token_ids.as_deref(), Some(&[1, 2, 3][..]));
         assert_eq!(prompt.cache_namespace.as_deref(), Some("tenant-a"));
-        assert_eq!(prompt.is_eagle, Some(true));
+        assert_eq!(prompt.lookahead_tokens, Some(1));
     };
 
     let select: SelectRequest = serde_json::from_value(body.clone()).unwrap();
@@ -664,7 +664,7 @@ fn keyed_reservation_hashes_directly_from_tokens() {
     let normalized = request
         .view()
         .normalize_for_reservation(
-            false,
+            0,
             TrackingHashInput {
                 context: &context,
                 scope,
@@ -713,7 +713,7 @@ fn keyed_hash_only_inputs_remain_trusted_for_selection_and_reservation() {
     let reservation = request
         .view()
         .normalize_for_reservation(
-            false,
+            0,
             TrackingHashInput {
                 context: &context,
                 scope,
@@ -739,25 +739,28 @@ fn randomized_reservation_uses_canonical_complete_block_count() {
     let config = test_config();
     let context = tracking_hash_context(&config).unwrap();
     let cases = [
-        (Vec::new(), false, 0),
-        (vec![1, 2, 3], false, 0),
-        (vec![1, 2, 3, 4], false, 1),
-        (vec![1, 2, 3, 4], true, 0),
-        (vec![1, 2, 3, 4, 5], true, 1),
-        (vec![1, 2, 3, 4, 5, 6, 7, 8], true, 1),
-        (vec![1, 2, 3, 4, 5, 6, 7, 8, 9], true, 2),
+        (Vec::new(), 0, 0),
+        (vec![1, 2, 3], 0, 0),
+        (vec![1, 2, 3, 4], 0, 1),
+        (vec![1, 2, 3, 4], 1, 0),
+        (vec![1, 2, 3, 4, 5], 1, 1),
+        (vec![1, 2, 3, 4, 5, 6, 7, 8], 1, 1),
+        (vec![1, 2, 3, 4, 5, 6, 7, 8, 9], 1, 2),
+        (vec![1, 2, 3, 4, 5], 2, 0),
+        (vec![1, 2, 3, 4, 5, 6], 2, 1),
+        (vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 2, 2),
     ];
 
-    for (token_ids, is_eagle, expected_blocks) in cases {
+    for (token_ids, lookahead_tokens, expected_blocks) in cases {
         let request: PromptRequest = serde_json::from_value(serde_json::json!({
             "token_ids": token_ids,
-            "is_eagle": is_eagle
+            "lookahead_tokens": lookahead_tokens
         }))
         .unwrap();
         let normalized = request
             .view()
             .normalize_for_reservation(
-                false,
+                0,
                 TrackingHashInput {
                     context: &context,
                     scope: TrackingHashScope {
@@ -929,6 +932,58 @@ async fn select_echoes_selection_id_and_does_not_book_load() {
     assert_eq!(loads_response.status(), StatusCode::OK);
     let loads = response_json(loads_response).await;
     assert_eq!(loads[0]["loads"][0]["active_requests"], 0);
+}
+
+#[tokio::test]
+async fn loads_reports_request_age_only_while_a_request_is_active() {
+    async fn loads(app: Router) -> serde_json::Value {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/loads")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response_json(response).await
+    }
+    let app = app();
+    assert_eq!(
+        register_worker(app.clone(), None).await.status(),
+        StatusCode::CREATED
+    );
+    let idle = loads(app.clone()).await;
+    assert_eq!(idle[0]["expired_requests"], 0);
+    assert!(idle[0]["loads"][0].get("oldest_request_age_secs").is_none());
+
+    let reserved = post(
+        app.clone(),
+        "/select_and_reserve",
+        r#"{"model_name":"model","token_ids":[1,2,3,4],"selection_id":"req-1"}"#,
+    )
+    .await;
+    assert_eq!(reserved.status(), StatusCode::OK);
+    let active = loads(app.clone()).await;
+    assert_eq!(active[0]["loads"][0]["active_requests"], 1);
+    assert!(active[0]["loads"][0]["oldest_request_age_secs"].is_u64());
+
+    let freed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/reservations/req-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(freed.status(), StatusCode::OK);
+    let idle = loads(app).await;
+    assert_eq!(idle[0]["loads"][0]["active_requests"], 0);
+    assert!(idle[0]["loads"][0].get("oldest_request_age_secs").is_none());
 }
 
 #[tokio::test]

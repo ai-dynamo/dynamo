@@ -22,7 +22,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "pytest-timeout>=2.4.0"]
+analysis = ["ijson>=3.3"]
+# ijson: the Autoscaling Gym's report builder streams the saved results.
+test = ["pytest>=8.0", "pytest-timeout>=2.4.0", "ijson>=3.3"]
 jev = ["httpx>=0.27,<1"]
 # Match Planner's forecasting dependencies in container/deps/requirements.planner.txt.
 # Install Dynamo itself from this checkout with scripts/setup_simulation_env.sh.
@@ -41,8 +43,9 @@ sim = [
 where = ["src"]
 
 # Keep this standalone suite independent of Dynamo's GPU/backend pytest plugins.
+# leaderboards/60traces holds the tests of the Autoscaling Gym's report builder.
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "leaderboards/60traces"]
 addopts = [
     "-ra",
     "--strict-markers",

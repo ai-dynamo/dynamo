@@ -25,7 +25,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.llmapi import DisaggregatedParams
 from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
@@ -439,6 +439,7 @@ class TestDeferredAbortGuard:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.conversation_affinity = False
         return _ConcreteHandler(config)
@@ -648,6 +649,7 @@ class TestMultimodalGuard:
 
     def _make_handler(self, multimodal_processor=None) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.multimodal_processor = multimodal_processor
         config.shutdown_event = None
         config.conversation_affinity = False
@@ -730,6 +732,7 @@ class TestPrefillPromptMetadata:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.multimodal_processor = MagicMock()
         config.shutdown_event = None
         config.conversation_affinity = False
@@ -802,6 +805,7 @@ class TestDisaggRequestId:
 
     def _make_prefill_handler(self, machine_id: int = 42) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disagg_machine_id = machine_id
         config.conversation_affinity = False
@@ -811,6 +815,7 @@ class TestDisaggRequestId:
 
     def _make_decode_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         handler = _ConcreteHandler(config)
         handler.disaggregation_mode = DisaggregationMode.DECODE
@@ -962,8 +967,48 @@ class TestGenerateLocally:
     at DEFAULT_REQUEST_PRIORITY (0.5) otherwise.
     """
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+    async def test_output_ceiling_reaches_engine(self, requested):
+        handler = self._make_handler()
+        handler.max_output_tokens = 131072
+        handler.default_sampling_params = SamplingParams(max_tokens=131072)
+        result = self._make_mock_generation_result()
+        handler.engine.llm.generate_async = MagicMock(return_value=result)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": requested, "ignore_eos": True},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+        assert chunks
+        params = handler.engine.llm.generate_async.call_args.kwargs["sampling_params"]
+        assert params.max_tokens == (
+            131072 if requested is None else min(requested, 131072)
+        )
+        assert params.ignore_eos is True
+
+    @pytest.mark.asyncio
+    async def test_output_ceiling_rejects_floor_before_engine_submission(self):
+        handler = self._make_handler()
+        handler.max_output_tokens = 131072
+        handler.default_sampling_params = SamplingParams(max_tokens=131072)
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 1000000, "min_tokens": 131073},
+            "sampling_options": {},
+        }
+        with pytest.raises(InvalidArgument):
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+        handler.engine.llm.generate_async.assert_not_called()
+
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
@@ -973,6 +1018,7 @@ class TestGenerateLocally:
         handler.additional_metrics = None
         handler.max_seq_len = None
         handler.default_sampling_params = MockSamplingParams()
+        handler.engine.get_health_check_fatal_error.return_value = None
         return handler
 
     def _make_mock_generation_result(self, prompt_logprobs=None):
@@ -982,7 +1028,10 @@ class TestGenerateLocally:
         return self._make_mock_generation_result_sequence([prompt_logprobs])
 
     def _make_mock_generation_result_sequence(
-        self, prompt_logprobs_per_chunk, cached_tokens=mock.sentinel.unset
+        self,
+        prompt_logprobs_per_chunk,
+        cached_tokens=mock.sentinel.unset,
+        prompt_token_ids=(1, 2, 3),
     ):
         """Mock GenerationResult with cumulative output across streaming chunks."""
         results = []
@@ -997,6 +1046,9 @@ class TestGenerateLocally:
 
             res = MagicMock()
             res.outputs = [output]
+            res.prompt_token_ids = (
+                None if prompt_token_ids is None else list(prompt_token_ids)
+            )
             res.finished = index == last_index
             if cached_tokens is not mock.sentinel.unset:
                 res.cached_tokens = cached_tokens
@@ -1086,6 +1138,279 @@ class TestGenerateLocally:
         ]
 
         assert chunks[-1].get("engine_data", {}).get("kv_cache_hit") == expected
+
+    @pytest.mark.multimodal
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            DisaggregationMode.AGGREGATED,
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ],
+    )
+    async def test_usage_counts_expanded_multimodal_prompt(self, mode):
+        handler = self._make_handler()
+        handler.disaggregation_mode = mode
+        expanded_ids = list(range(104))
+        handler._prepare_input_for_generation = mock.AsyncMock(
+            return_value={"prompt_token_ids": expanded_ids, "multi_modal_data": None}
+        )
+        params = SimpleNamespace(
+            request_type="generation_only"
+            if mode == DisaggregationMode.DECODE
+            else "context_only",
+            disagg_request_id=None,
+        )
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(params, None, {})
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result_sequence(
+                [[]], cached_tokens=96, prompt_token_ids=expanded_ids
+            )
+        )
+        request = {
+            "token_ids": [1, 91, 2],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+        usage = chunks[-1]["completion_usage"]
+        assert usage["prompt_tokens"] == 104
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 96
+        assert usage["total_tokens"] == 105
+
+    @pytest.mark.core
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_ids", "engine_prompt_ids"),
+        [
+            ([42], [2, 0]),
+            ([11, 12, 13, 14, 15], [2, 0]),
+            ([11, 12, 13, 14, 15], [11, 12, 13, 14, 15]),
+            ([11, 12, 13, 14, 15], None),
+        ],
+        ids=["encoder-decoder-short", "encoder-decoder", "text", "no-engine-prompt"],
+    )
+    async def test_usage_keeps_request_length_for_text_prompt(
+        self, request_ids, engine_prompt_ids
+    ):
+        # An encoder-decoder engine prompt is only the decoder start tokens.
+        handler = self._make_handler()
+        cached_tokens = len(request_ids) - 1
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result_sequence(
+                [[]], cached_tokens=cached_tokens, prompt_token_ids=engine_prompt_ids
+            )
+        )
+        request = {
+            "token_ids": list(request_ids),
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = [
+            chunk
+            async for chunk in handler.generate_locally(request, self._make_context())
+        ]
+        usage = chunks[-1]["completion_usage"]
+        assert usage["prompt_tokens"] == len(request_ids)
+        assert usage["prompt_tokens_details"]["cached_tokens"] == cached_tokens
+        assert usage["total_tokens"] == len(request_ids) + 1
+
+    @pytest.mark.asyncio
+    async def test_first_chunk_carries_completion_usage_cached_tokens(self):
+        """Frontend may stop_generating before the finishing chunk (#15386)."""
+        handler = self._make_handler()
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._make_mock_generation_result_sequence(
+                [[], []], cached_tokens=2
+            )
+        )
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        first = await gen.__anext__()
+        await gen.aclose()
+
+        assert first.get("finish_reason") is None
+        usage = first.get("completion_usage")
+        assert usage is not None
+        assert usage["prompt_tokens"] == 3
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 2
+
+    def _open_generation_result(self, responses):
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def mock_aiter(self_mock):
+            for res in responses:
+                yield res
+
+        generation_result.__aiter__ = mock_aiter
+        return generation_result
+
+    def _engine_output(
+        self, token_ids, index=0, finish_reason=None, kv_cache_metrics=None
+    ):
+        output = MagicMock()
+        output.token_ids = list(token_ids)
+        output.index = index
+        output.finish_reason = finish_reason
+        output.stop_reason = None
+        output.prompt_logprobs = []
+        if kv_cache_metrics is None:
+            output.request_perf_metrics = None
+        else:
+            output.request_perf_metrics = SimpleNamespace(
+                kv_cache_metrics=SimpleNamespace(**kv_cache_metrics)
+            )
+        return output
+
+    def _engine_response(self, outputs, cached_tokens, finished=False):
+        res = MagicMock()
+        res.outputs = outputs
+        res.finished = finished
+        res.cached_tokens = cached_tokens
+        return res
+
+    @pytest.mark.asyncio
+    async def test_generation_only_early_cached_tokens_use_kv_reuse_metrics(self):
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(
+                SimpleNamespace(request_type="generation_only", disagg_request_id=None),
+                None,
+                {},
+            )
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        # 1 reused / 1 missed over 4 prompt tokens -> 2, not the transferred 4.
+        metrics = {"num_reused_blocks": 1, "num_missed_blocks": 1}
+        first = self._engine_response(
+            [self._engine_output([42], kv_cache_metrics=metrics)],
+            cached_tokens=4,
+            finished=False,
+        )
+        finished = self._engine_response(
+            [self._engine_output([42, 43], finish_reason="stop")],
+            cached_tokens=4,
+            finished=True,
+        )
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._open_generation_result([first, finished])
+        )
+        request = {
+            "token_ids": [1, 2, 3, 4],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        chunk = await gen.__anext__()
+        await gen.aclose()
+
+        usage = chunk.get("completion_usage")
+        assert usage is not None
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 2
+        assert "_engine_reported" not in usage["prompt_tokens_details"]
+
+    @pytest.mark.asyncio
+    async def test_early_completion_tokens_count_yielded_choices_only(self):
+        """n>1 must not floor scheduler progress with choices not yet yielded."""
+        handler = self._make_handler()
+        first = self._engine_response(
+            [
+                self._engine_output([10, 11, 12], index=0),
+                self._engine_output([20, 21], index=1),
+            ],
+            cached_tokens=1,
+            finished=False,
+        )
+        finished = self._engine_response(
+            [
+                self._engine_output([10, 11, 12, 13], index=0, finish_reason="stop"),
+                self._engine_output([20, 21, 22], index=1, finish_reason="stop"),
+            ],
+            cached_tokens=1,
+            finished=True,
+        )
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._open_generation_result([first, finished])
+        )
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        first_chunk = await gen.__anext__()
+        second_chunk = await gen.__anext__()
+        await gen.aclose()
+
+        usage = first_chunk.get("completion_usage")
+        assert usage is not None
+        assert usage["completion_tokens"] == 3
+        assert usage["total_tokens"] == 6
+        assert second_chunk.get("completion_usage") is None
+
+    @pytest.mark.asyncio
+    async def test_generation_only_attaches_when_kv_metrics_arrive_later(self):
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        handler._setup_disaggregated_params_for_mode = MagicMock(
+            return_value=(
+                SimpleNamespace(request_type="generation_only", disagg_request_id=None),
+                None,
+                {},
+            )
+        )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        metrics = {"num_reused_blocks": 1, "num_missed_blocks": 1}
+        responses = [
+            self._engine_response(
+                [self._engine_output([42])], cached_tokens=4, finished=False
+            ),
+            self._engine_response(
+                [self._engine_output([42, 43], kv_cache_metrics=metrics)],
+                cached_tokens=4,
+                finished=False,
+            ),
+            self._engine_response(
+                [self._engine_output([42, 43, 44], finish_reason="stop")],
+                cached_tokens=4,
+                finished=True,
+            ),
+        ]
+        handler.engine.llm.generate_async = MagicMock(
+            return_value=self._open_generation_result(responses)
+        )
+        request = {
+            "token_ids": [1, 2, 3, 4],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+        gen = handler.generate_locally(request, self._make_context())
+        first = await gen.__anext__()
+        second = await gen.__anext__()
+        await gen.aclose()
+
+        assert first.get("completion_usage") is None
+        usage = second.get("completion_usage")
+        assert usage is not None
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 2
+        assert usage["completion_tokens"] == 2
 
     @pytest.mark.asyncio
     @pytest.mark.multimodal
@@ -1526,6 +1851,40 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.core
+    @pytest.mark.parametrize("shutdown_started", [False, True])
+    async def test_presubmit_request_error_after_engine_death_is_migratable(
+        self, shutdown_started
+    ):
+        """A submission refused because the engine already died migrates the
+        request instead of returning 400, and starts the worker exit once."""
+        handler = self._make_handler()
+        fatal_error = RuntimeError("CUDA error: unspecified launch failure")
+        if not shutdown_started:
+            handler.engine.get_health_check_fatal_error.return_value = fatal_error
+        error = RequestError("CUDA error: unspecified launch failure")
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+        handler._initiate_shutdown = mock.AsyncMock()
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
     async def test_long_encoder_prompt_reaches_engine(self):
         """Let the engine validate decoder length after encoder preprocessing."""
         handler = self._make_handler()
@@ -1668,6 +2027,93 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
+        "yield_token", [False, True], ids=["before-token", "after-token"]
+    )
+    @pytest.mark.parametrize(
+        "error, engine_fatal_error, shutdown_started",
+        [
+            (
+                RequestError(
+                    "Event loop terminated with error: void "
+                    "tensorrt_llm::batch_manager::kv_cache_manager::KVCacheManager::"
+                    "discardPendingStats(): KV cache manager is unusable. "
+                    "CUDA driver error: 719 (unspecified launch failure)"
+                ),
+                None,
+                False,
+            ),
+            (
+                RequestError("request failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+                False,
+            ),
+            (EngineDeadError(RuntimeError("MPI worker rank 0 exited")), None, False),
+            (
+                RuntimeError("executor failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+                False,
+            ),
+            (RequestError("request failed"), None, True),
+            (RuntimeError("executor failed"), None, True),
+        ],
+        ids=[
+            "event-loop-error",
+            "engine-fatal-state",
+            "engine-dead-error",
+            "catch-all-fatal-state",
+            "request-error-after-shutdown",
+            "catch-all-after-shutdown",
+        ],
+    )
+    async def test_engine_death_during_iteration_is_migratable(
+        self, error, engine_fatal_error, shutdown_started, yield_token
+    ):
+        """An engine-level failure ends the request with EngineShutdown, which
+        the frontend migrates, and starts the worker exit once."""
+        handler = self._make_handler()
+        handler.engine.get_health_check_fatal_error.return_value = engine_fatal_error
+        token_result = self._make_mock_generation_result_sequence([[], []])
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def raise_during_iteration(self_mock):
+            if yield_token:
+                async for result in token_result:
+                    yield result
+                    break
+            raise error
+
+        generation_result.__aiter__ = raise_during_iteration
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        handler._initiate_shutdown = mock.AsyncMock()
+        fatal_error = RuntimeError("earlier engine failure")
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = []
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+
+        assert [chunk["token_ids"] for chunk in chunks] == (
+            [[42]] if yield_token else []
+        )
+        assert all("finish_reason" not in chunk for chunk in chunks)
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
         "error_msg",
         [
             'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
@@ -1795,16 +2241,13 @@ class TestGenerateLocally:
             "sampling_options": {},
         }
         try:
-            chunks = [
-                chunk
-                async for chunk in handler.generate_locally(
-                    request, self._make_context()
-                )
-            ]
+            with pytest.raises(EngineShutdown):
+                async for _ in handler.generate_locally(request, self._make_context()):
+                    pass
+            await handler._engine_death_shutdown
         finally:
             release.set()
 
-        assert chunks == [{"finish_reason": {"error": str(error)}, "token_ids": []}]
         assert exit_calls == [1]
         handler.runtime.shutdown.assert_called_once()
         engine.shutdown.assert_not_called()
@@ -2234,6 +2677,7 @@ class TestConversationAffinity:
         dp_rank_source: str = "engine",
     ) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
@@ -2526,6 +2970,7 @@ class TestEngineIdMapLogging:
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
+        config.max_output_tokens = None
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
