@@ -22,7 +22,7 @@ Engine-native offloading, and connectors such as LMCache, keep a cache for one w
 
 ## Run KVCR on One Host
 
-The local KVCR guides run the Dynamo frontend with the KV router and KVCR-enabled workers on one host with two GPUs, one GPU per peer. They need a runtime with matching Dynamo, engine, KVCR, and NIXL builds. Dynamo release images do not include the KVCR package yet, so each guide names the image to build, starting from the KVCR quick start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) or [SGLang](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md). The quick-start images use file-based discovery and TCP and ZeroMQ transports, so no etcd or NATS is needed on one host.
+The local KVCR guides run the Dynamo frontend with the KV router and KVCR-enabled workers on one host with two GPUs, one GPU per peer. They need a runtime with matching Dynamo, engine, KVCR, and NIXL builds. Dynamo release images do not include the KVCR package yet, so each guide names the image to build, starting from the KVCR quick start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-vllm.md) or [SGLang](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-sglang.md). The quick-start images use file-based discovery and TCP and ZeroMQ transports, so no etcd or NATS is needed on one host.
 
 | Engine | Guide | Notes |
 |---|---|---|

@@ -6,13 +6,13 @@ subtitle: Run two SGLang workers on one GPU server that share KV cache through K
 ---
 
 > [!WARNING]
-> Preview. Needs an SGLang build with the KVCR HiCache backend, which is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet, and KVCR v0.2.0. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)). HiCache mode on one node only.
+> Preview. Needs an SGLang build with the KVCR HiCache backend, which is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet, and KVCR 0.2.1. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)). HiCache mode on one node only.
 
 KVCR runs inside SGLang as a HiCache storage backend. SGLang stages KV in HiCache host memory; KVCR keeps it in its own KVCR pool and sends it to another worker when the Dynamo KV router attaches a source hint. HiCache mode is the main way to run KVCR with SGLang. To load KV straight into GPU memory instead, see [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md). SGLang does not support Guard yet, so the KVCR pool is lost when a worker restarts.
 
 ## Before You Begin
 
-- A runtime image built with `Dockerfile.quick-start-sglang` and `QS_MODE=hicache` from the [KVCR SGLang quick start](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md), which pins matching SGLang and Dynamo revisions. No release image contains it. The image sets file-based discovery and TCP/ZMQ planes, so no etcd or NATS is needed on one host; this matches the tested setup.
+- A runtime image built with `Dockerfile.quick-start-sglang` and `QS_MODE=hicache` from the [KVCR SGLang quick start](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-sglang.md), which pins matching SGLang and Dynamo revisions. No release image contains it. The image sets file-based discovery and TCP/ZMQ planes, so no etcd or NATS is needed on one host; this matches the tested setup.
 - Two GPUs, one per worker.
 
 ## Start the Frontend
@@ -36,8 +36,8 @@ CUDA_VISIBLE_DEVICES=0 DYN_SYSTEM_PORT=24001 python3 -m dynamo.sglang \
   --enable-hierarchical-cache --hicache-ratio 1.5 \
   --hicache-mem-layout page_first --hicache-write-policy write_through \
   --hicache-storage-backend kvcr --hicache-storage-prefetch-policy wait_complete \
-  --hicache-storage-backend-extra-config '{"control_advertise_host": "127.0.0.1", "control_port": 24100, "nixl_listen_port": 24200, "local_dram_bytes": 8589934592}' \
-  --kv-events-config '{"publisher": "zmq", "topic": "", "endpoint": "tcp://*:24020"}'
+  --hicache-storage-backend-extra-config '{"control_advertise_host": "127.0.0.1", "control_port": 24100, "nixl_listen_port": 24200, "local_dram_bytes": 8589934592, "enable_remote_hint": true}' \
+  --kv-events-config '{"publisher": "zmq", "topic": "", "endpoint": "tcp://*:24020", "format": "dynamo"}'
 ```
 
 Worker 1:
@@ -49,8 +49,8 @@ CUDA_VISIBLE_DEVICES=1 DYN_SYSTEM_PORT=24002 python3 -m dynamo.sglang \
   --enable-hierarchical-cache --hicache-ratio 1.5 \
   --hicache-mem-layout page_first --hicache-write-policy write_through \
   --hicache-storage-backend kvcr --hicache-storage-prefetch-policy wait_complete \
-  --hicache-storage-backend-extra-config '{"control_advertise_host": "127.0.0.1", "control_port": 24132, "nixl_listen_port": 24232, "local_dram_bytes": 8589934592}' \
-  --kv-events-config '{"publisher": "zmq", "topic": "", "endpoint": "tcp://*:24021"}'
+  --hicache-storage-backend-extra-config '{"control_advertise_host": "127.0.0.1", "control_port": 24132, "nixl_listen_port": 24232, "local_dram_bytes": 8589934592, "enable_remote_hint": true}' \
+  --kv-events-config '{"publisher": "zmq", "topic": "", "endpoint": "tcp://*:24021", "format": "dynamo"}'
 ```
 
 Required flags: `--enable-hierarchical-cache`, `--hicache-storage-backend kvcr`, `--hicache-mem-layout page_first` (or `page_first_direct`), and `--kv-events-config`, plus `--router-mode kv` on the frontend. For more than one host, set `control_advertise_host` to an address the other workers can reach.
@@ -84,7 +84,7 @@ Required flags: `--enable-hierarchical-cache`, `--hicache-storage-backend kvcr`,
 
 4. In the second response, `cached_tokens` is greater than 0 and a multiple of 64; the last partial page is recomputed. Worker 1 logs `HiCache prefetch success ... matched=0 loaded=<n>`: the `loaded` tokens came from worker 0 through KVCR. SGLang skips the KVCR lookup for prefixes shorter than its HiCache prefetch threshold (256 tokens by default), so use a long prompt.
 
-For per-transfer detail, add `"diagnostic_telemetry": true` to the extra config. Worker 1 then logs `KVCR L3 operation` with `"direction":"deliver"` and `"failed_keys":[]`.
+For per-transfer detail, add `"enable_telemetry": true` to the extra config. Worker 1 then logs `KVCR L3 operation` with `"direction":"deliver"` and `"failed_keys":[]`.
 
 ## Size the Tiers
 
@@ -117,9 +117,9 @@ Fields of `--hicache-storage-backend-extra-config` in HiCache mode. Linker mode 
 | `control_port` | No; unique per worker on a host | `32100` | Base port. Each rank uses `control_port + dp_rank * tp * cp * pp + rank offset`, so leave a gap between workers. |
 | `nixl_listen_port` | No; unique per worker on a host | `control_port + 1024` | Same offsets. Must not overlap control ports. |
 | `local_dram_bytes` | No | 8 GiB | KVCR pool per rank, in bytes. Separate from the HiCache host tier. |
-| `enable_remote_hint` | No | `true` | Advertise this worker as a hint source. |
+| `enable_remote_hint` | No | `false` | Advertise this worker as a hint source. Set to `true` for peer reuse. |
 | `operation_timeout_ms`, `abandon_timeout_ms` | No | `30000`, `60000` | Transfer deadlines. |
-| `diagnostic_telemetry` | No | `false` | Logs per-operation transfer records. |
+| `enable_telemetry` | No | `false` | Logs per-operation transfer records. |
 
 ## Related Topics
 

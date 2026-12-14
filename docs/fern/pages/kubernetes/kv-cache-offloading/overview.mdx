@@ -28,7 +28,7 @@ The KVCR examples need:
 
 - GPU nodes with an RDMA resource, because KVCR moves blocks between workers over NIXL.
 - The Dynamo operator with the Grove workload provider.
-- A runtime image with matching Dynamo, engine, KVCR, and NIXL builds. Dynamo release images do not include the KVCR package yet; build one from the KVCR quick start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) or [SGLang](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
+- A runtime image with matching Dynamo, engine, KVCR, and NIXL builds. Dynamo release images do not include the KVCR package yet; build one from the KVCR quick start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-vllm.md) or [SGLang](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-sglang.md).
 - The frontend's KV router (`--router-mode kv`). KVCR fetches are planned by the router.
 
 Each deployment page lists its exact requirements.

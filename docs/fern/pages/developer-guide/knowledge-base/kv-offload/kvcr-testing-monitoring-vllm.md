@@ -75,7 +75,7 @@ SGLang does not export KVCR metrics. Check the target worker's log:
 
 On Kubernetes, port-forward the frontend and each worker's metrics port (`9090` in the Pod) to the same local ports first: `kubectl port-forward -n "$NAMESPACE" pod/<frontend-pod> 8000 &`, then `pod/<worker-0-pod> 8081:9090 &` and `pod/<worker-1-pod> 8082:9090 &`. The vLLM Kubernetes examples use a block size of 16.
 
-If the target reports 0 cached tokens, see [Troubleshoot KVCR](troubleshoot-kvcr.mdx#no-transfer-happens). For a scripted end-to-end check that also compares outputs, see the KVCR Quick Start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) and [SGLang](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
+If the target reports 0 cached tokens, see [Troubleshoot KVCR](troubleshoot-kvcr.mdx#no-transfer-happens). For a scripted end-to-end check that also compares outputs, see the KVCR Quick Start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-vllm.md) and [SGLang](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-sglang.md).
 
 ## Monitor
 
@@ -105,7 +105,7 @@ SGLang workers do not export KVCR metrics to `/metrics`. KVCR reports to the wor
 | Setting | Mode | What the worker logs |
 |---|---|---|
 | `"enable_telemetry": true` | Linker | `KVCR telemetry` every 5 seconds, with `kvcr_transfer_blocks[source_write]` on the source and the same `kvcr_transfer_blocks[remote_deliver]` count on the target. Linker mode counts one block per page per layer. |
-| `"diagnostic_telemetry": true` | HiCache | `KVCR L3 operation` for each transfer, with `"direction":"deliver"` and `"failed_keys":[]` on the target. |
+| `"enable_telemetry": true` | HiCache | `KVCR L3 operation` for each transfer, with `"direction":"deliver"` and `"failed_keys":[]` on the target. |
 
 </Tab>
 </Tabs>

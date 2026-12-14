@@ -13,7 +13,7 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 - Each worker publishes KV events (`--kv-events-config` on vLLM) and sets `"self_describing_kv_events": true`.
 - Each vLLM worker's `router_capabilities` includes `router_hint`.
 - The frontend's `dynamo_component_kv_cache_events_applied` metric is increasing, so the router is indexing the workers' blocks.
-- The image has matching Dynamo, engine, KVCR v0.2.0, and NIXL builds. Dynamo release images do not include KVCR yet; build one from the KVCR quick start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) or [SGLang](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
+- The image has matching Dynamo, engine, KVCR 0.2.1, and NIXL builds. Dynamo release images do not include KVCR yet; build one from the KVCR quick start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-vllm.md) or [SGLang](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-sglang.md).
 
 ## The Worker Does Not Start
 

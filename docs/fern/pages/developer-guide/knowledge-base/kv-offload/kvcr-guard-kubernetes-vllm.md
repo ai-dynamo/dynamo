@@ -23,7 +23,7 @@ This example uses Kubernetes discovery; it does not need etcd.
 - Two GPU nodes, each with one free GPU and two shares of an RDMA resource (`rdma/shared_ib` by default; one for each container).
 - The Dynamo operator with the Grove workload provider, and `kubectl` set to the target cluster context.
 - An `hf-token-secret` in the target namespace.
-- A runtime image with matching Dynamo, vLLM, KVCR v0.2.0, and NIXL builds (see [Configure KVCR for vLLM](configure-kvcr-vllm.md#before-you-begin)). Its tag must contain a Dynamo release version, pinned by digest, for example `vllm-runtime:1.7.1@sha256:<digest>`; `deploy.sh` does not set `runtimeVersionOverride`.
+- A runtime image with matching Dynamo, vLLM, KVCR 0.2.1, and NIXL builds (see [Configure KVCR for vLLM](configure-kvcr-vllm.md#before-you-begin)). Its tag must contain a Dynamo release version, pinned by digest, for example `vllm-runtime:1.7.1@sha256:<digest>`; `deploy.sh` does not set `runtimeVersionOverride`.
 
 ## Deploy
 

@@ -94,7 +94,7 @@ Local disk (`g3`) extends capacity beyond host memory and is experimental; see t
 
 | Framework | Status |
 |---|---|
-| vLLM | Supported with KVCR v0.2.0 and a vLLM build with the KVCR adapter. |
+| vLLM | Supported with KVCR 0.2.1 and a vLLM build with the KVCR adapter. |
 | SGLang | Preview. The Dynamo side is merged. HiCache mode is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet; one node: see [Configure KVCR for SGLang](configure-kvcr-sglang.md). Linker mode needs an unmerged SGLang change ([#45650](https://github.com/sgl-project/sglang/pull/45650)): see [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md). Neither mode supports Guard yet. |
 | TensorRT-LLM | Planned. |
 

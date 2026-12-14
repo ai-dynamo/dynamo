@@ -6,13 +6,13 @@ subtitle: Load KV from other workers straight into GPU memory on one GPU server
 ---
 
 > [!WARNING]
-> Preview: needs SGLang with the KVCR Linker ([#45650](https://github.com/sgl-project/sglang/pull/45650), not merged) and KVCR v0.2.0. The Dynamo side is merged ([#17655](https://github.com/ai-dynamo/dynamo/pull/17655)). One host only.
+> Preview: needs SGLang with the KVCR Linker ([#45650](https://github.com/sgl-project/sglang/pull/45650), not merged) and KVCR 0.2.1. The Dynamo side is merged ([#17655](https://github.com/ai-dynamo/dynamo/pull/17655)). One host only.
 
 In Linker mode, KVCR loads KV pages directly between GPU memory and its own host-memory pool, layer by layer. Unlike HiCache mode ([Configure KVCR for SGLang](configure-kvcr-sglang.md)), there is no HiCache host tier in between. Most SGLang deployments use HiCache mode. Linker mode does not support Guard yet.
 
 ## Before You Begin
 
-- A runtime with matching Dynamo, SGLang (with the KVCR Linker), KVCR `v0.2.0`, and NIXL builds. No release image contains them; build one with `Dockerfile.quick-start-sglang` and `QS_MODE=linker` from the [KVCR SGLang quick start](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md), which pins matching SGLang and Dynamo revisions.
+- A runtime with matching Dynamo, SGLang (with the KVCR Linker), KVCR 0.2.1, and NIXL builds. No release image contains them; build one with `Dockerfile.quick-start-sglang` and `QS_MODE=linker` from the [KVCR SGLang quick start](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-sglang.md), which pins matching SGLang and Dynamo revisions.
 - Two GPUs, one per worker.
 - On one host without etcd or NATS, set `DYN_DISCOVERY_BACKEND=file DYN_FILE_KV=/tmp/dynamo-kvcr DYN_REQUEST_PLANE=tcp DYN_RESPONSE_PLANE=tcp DYN_EVENT_PLANE=zmq` in every terminal; this list matches the tested setup. Without RDMA, also set `UCX_TLS=sm,self,cuda_copy,cuda_ipc,tcp`.
 

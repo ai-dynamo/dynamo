@@ -10,7 +10,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 <DeploymentPathSwitch />
 
 > [!WARNING]
-> Preview. Needs an SGLang build with the KVCR HiCache backend, which is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet, and KVCR v0.2.0. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)).
+> Preview. Needs an SGLang build with the KVCR HiCache backend, which is on SGLang main ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but not in an SGLang release yet, and KVCR 0.2.1. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)).
 
 The worker's liveness probe allows 10 minutes, because SGLang builds a kernel on its first request and the default probe restarts the worker before it finishes.
 
@@ -23,7 +23,7 @@ This example uses Kubernetes discovery; it does not need etcd.
 - Two GPU nodes, each with one free GPU and one share of an RDMA resource (`rdma/shared_ib` by default).
 - The Dynamo operator with the Grove workload provider, and `kubectl` set to the target cluster context.
 - An `hf-token-secret` in the target namespace.
-- A runtime image built with `Dockerfile.quick-start-sglang` and `QS_MODE=hicache` from KVCR v0.2.0; see [Configure KVCR for SGLang](configure-kvcr-sglang.md#before-you-begin).
+- A runtime image built with `Dockerfile.quick-start-sglang` and `QS_MODE=hicache` from KVCR 0.2.1; see [Configure KVCR for SGLang](configure-kvcr-sglang.md#before-you-begin).
 
 ## Deploy
 

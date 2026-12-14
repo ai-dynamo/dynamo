@@ -14,7 +14,7 @@ These commands run the Dynamo frontend and a vLLM worker with a KVCR tier on one
 ## Before You Begin
 
 - A Linux host with two NVIDIA GPUs.
-- A runtime with matching Dynamo, vLLM, KVCR v0.2.0, and NIXL builds. Dynamo release images do not include the KVCR package yet; build one with the [KVCR vLLM quick start](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) (`Dockerfile.quick-start-vllm`) and run the commands below inside it.
+- A runtime with matching Dynamo, vLLM, KVCR 0.2.1, and NIXL builds. Dynamo release images do not include the KVCR package yet; build one with the [KVCR vLLM quick start](https://github.com/ai-dynamo/kvcr/blob/release/0.2.1/docs/quick-start-vllm.md) (`Dockerfile.quick-start-vllm`) and run the commands below inside it.
 - Enough `/dev/shm` for vLLM's CPU cache (`cpu_bytes_to_use` for every rank) and any Guard pools. The quick start gives the container 8 GB, which covers the KVCR pool example; for the Guard example, start the container with about 35 GB of `/dev/shm` per worker (`docker run --shm-size`).
 - These environment variables, for one host without etcd or NATS. The quick-start image already sets them:
 
