@@ -237,6 +237,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
     kserve_grpc_server: bool
     grpc_metrics_port: int
+    zmq_endpoint: Optional[str]
     dump_config_to: Optional[str]
 
     discovery_backend: str
@@ -330,6 +331,22 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             raise ValueError(
                 "--tls-client-ca-cert-path requires --tls-cert-path and --tls-key-path"
             )
+        if self.zmq_endpoint is not None:
+            if self.interactive or self.kserve_grpc_server:
+                mode_flag = (
+                    "--interactive" if self.interactive else "--kserve-grpc-server"
+                )
+                raise ValueError(f"--zmq-endpoint cannot be combined with {mode_flag}")
+            if not (self.direct and self.direct_backend == "policy-scheduler"):
+                raise ValueError(
+                    "--zmq-endpoint serves robot action policies, so it requires "
+                    "--direct --direct-backend policy-scheduler"
+                )
+            if self.batch_gateway_url is not None:
+                raise ValueError(
+                    "--batch-gateway-url is only supported by the HTTP frontend, "
+                    "so it cannot be combined with --zmq-endpoint"
+                )
         if self.frontend_route_extensions and (
             self.interactive or self.kserve_grpc_server
         ):
@@ -790,6 +807,20 @@ class FrontendArgGroup(ArgGroup):
                 "Defaults to 8788."
             ),
             arg_type=int,
+            env=self.env,
+        )
+
+        add_argument(
+            g,
+            flag_name="--zmq-endpoint",
+            env_var="DYN_ZMQ_ENDPOINT",
+            default=None,
+            help=(
+                "Experimental: serve robot action-policy sessions on a ZeroMQ ROUTER socket "
+                "bound at this endpoint (for example tcp://0.0.0.0:5600) in place of the "
+                "HTTP API. /health, /live and /metrics stay on --http-port. Requires "
+                "--direct --direct-backend policy-scheduler."
+            ),
             env=self.env,
         )
 

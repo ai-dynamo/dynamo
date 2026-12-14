@@ -2656,8 +2656,10 @@ def run_input(
 ) -> asyncio.Future[None]:
     """Start an engine, connect it to an input, and run until stopped.
 
-    ``frontend_route_extensions`` supplies additional HTTP routes to the
-    frontend (HTTP input only); see ``FrontendRoute``.
+    ``input`` is ``http``, ``grpc``, ``text``, ``stdin``, or the experimental
+    ``zmq:<endpoint>`` robot action-policy input. ``frontend_route_extensions``
+    supplies additional HTTP routes to the frontend (HTTP, gRPC, and ZMQ
+    inputs); see ``FrontendRoute``.
     """
     ...
 

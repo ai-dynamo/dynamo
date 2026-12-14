@@ -101,7 +101,7 @@ const DOWN: u64 = u64::MAX;
 
 struct TestServer {
     url: String,
-    client: Client,
+    client: Channel,
     model: Arc<Mutex<String>>,
     estimate: Arc<AtomicU64>,
     last_obs: Arc<Mutex<Option<Observation>>>,
@@ -125,7 +125,11 @@ async fn spawn_server(name: &'static [u8], delay: u64) -> TestServer {
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let url = format!("http://{address}");
-    let client = Client::connect(url.clone()).await.unwrap();
+    let client = Endpoint::from_shared(url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
     TestServer {
         url,
         client,
@@ -143,12 +147,12 @@ async fn started_replica(server: &TestServer) -> PolicyReplica {
 }
 
 /// A client whose every connection attempt is refused: a call on it fails as unavailable.
-fn down() -> Client {
+fn down() -> Channel {
     let connector = tower::service_fn(|_: tonic::transport::Uri| async {
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         Err::<hyper_util::rt::TokioIo<tokio::net::TcpStream>, _>(refused)
     });
-    Client::new(Endpoint::from_static("http://replica").connect_with_connector_lazy(connector))
+    Endpoint::from_static("http://replica").connect_with_connector_lazy(connector)
 }
 
 #[tokio::test]
@@ -511,7 +515,7 @@ async fn a_tagged_budget_covers_a_connection_that_is_not_ready() {
     let channel = Endpoint::from_static("http://replica").connect_with_connector_lazy(never);
     let frame = tagged("request-1", Some(50), "observation");
     let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-    let reply = tokio::time::timeout(BUDGET, request.predict(Client::new(channel), BUDGET))
+    let reply = tokio::time::timeout(BUDGET, request.predict(channel, BUDGET))
         .await
         .expect("the request's budget must bound the whole call");
     let (_, _, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
@@ -566,4 +570,28 @@ fn rejects_malformed_and_unknown_envelopes() {
         assert_eq!(reply.kind, ActionFrameKind::Close);
         assert_eq!(reply.code, Some(1007));
     }
+}
+
+#[tokio::test]
+async fn large_predict_reaches_the_scheduler_intact_and_preserves_errors() {
+    let server = spawn_server(b"action", 0).await;
+    let frame = stock(&"x".repeat(300_000));
+    let expected = frame.data.clone();
+    let request = PolicyRequest::decode(frame, "robot", 42).unwrap();
+    let reply = request.predict(server.client.clone(), BUDGET).await;
+    assert_eq!(reply.data.as_ref(), b"action");
+    let received = server.last_obs.lock().unwrap().take().unwrap();
+    assert_eq!(received.observation, expected);
+    assert_eq!(received.tick, 42);
+
+    let script = format!("{}busy", "x".repeat(300_000));
+    let frame = tagged("large", Some(5000), &script);
+    let request = PolicyRequest::decode(frame, "robot", 43).unwrap();
+    let reply = request.predict(server.client, BUDGET).await;
+    let (_, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
+        rmp_serde::from_slice(&reply.data).unwrap();
+    assert_eq!((id, status), ("large", "busy"));
+    let received = server.last_obs.lock().unwrap().take().unwrap();
+    assert_eq!(received.observation.as_ref(), script.as_bytes());
+    assert_eq!(received.remaining_ms, Some(5000));
 }
