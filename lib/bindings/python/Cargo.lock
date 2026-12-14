@@ -2290,6 +2290,7 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
+ "dynamo-robot-policy",
  "dynamo-sglang",
 ]
 
@@ -2341,6 +2342,7 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-decisions",
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-kv-hashing",
@@ -2797,6 +2799,7 @@ dependencies = [
  "bitflags 2.13.0",
  "blake3",
  "derive_builder",
+ "dynamo-decisions",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
@@ -2889,9 +2892,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.17"
+version = "0.10.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e149aeb14b21198ccc98ee33522ab607bc6b8065f89d65c3e00b0b7b01f9a49"
+checksum = "861dcd33305a30bdeec67aa91bc9017be7fbb90defe8d1353944f65cdf6cfde5"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -3048,6 +3051,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "dashmap",
@@ -3074,7 +3078,6 @@ dependencies = [
  "dynamo-parsers",
  "dynamo-pool-relay",
  "dynamo-preprocessor",
- "dynamo-robot-policy",
  "dynamo-router-host",
  "dynamo-router-policies",
  "dynamo-router-protocol",
@@ -3101,6 +3104,7 @@ dependencies = [
  "serde",
  "serde-transcode",
  "serde_json",
+ "sha2 0.11.0",
  "thiserror 2.0.18",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
@@ -3159,6 +3163,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-runtime",
  "futures",
+ "parking_lot",
  "prost 0.13.5",
  "rmp",
  "rmp-serde",
@@ -3302,6 +3307,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rmp-serde",
+ "rustc-hash 2.1.2",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -3371,6 +3377,7 @@ dependencies = [
  "blake3",
  "dashmap",
  "dynamo-router-protocol",
+ "dynamo-state-sync-core",
  "serde",
  "thiserror 2.0.18",
  "tokio",
@@ -3467,6 +3474,7 @@ dependencies = [
  "blake3",
  "bytes",
  "dashmap",
+ "dynamo-env-names",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",

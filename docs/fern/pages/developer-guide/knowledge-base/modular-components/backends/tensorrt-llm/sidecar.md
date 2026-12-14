@@ -46,7 +46,7 @@ For image encoder disaggregation (E+PD and E+P+D), see the
 See [`lib/sidecar/trtllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/trtllm/deploy)
 for all manifests. For example, aggregated serving:
 
-Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../../../concepts/system-architecture/sidecar-backends.md#container-packaging), and `tensorrtllm-runtime`) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). Create the `hf-token-secret` Secret that the manifest reads.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../../../concepts/system-architecture/sidecar-backends.md#container-packaging)) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). Create the `hf-token-secret` Secret that the manifest reads.
 
 ```bash
 kubectl create secret generic hf-token-secret -n <namespace> \
