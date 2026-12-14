@@ -51,15 +51,13 @@ pub(crate) fn softmax_sample_index<T>(
     assert!(!entries.is_empty(), "Empty entries for softmax sampling");
     debug_assert!(temperature.is_finite() && temperature > 0.0);
 
-    let mut min_cost = f64::INFINITY;
-    let mut max_cost = f64::NEG_INFINITY;
-    for entry in entries {
-        let c = cost(entry);
-        if !c.is_finite() {
-            return argmin_index(entries, &cost);
-        }
-        min_cost = min_cost.min(c);
-        max_cost = max_cost.max(c);
+    // The finiteness flag rides the fold: returning from inside the scan slowed sampled picks.
+    let (min_cost, max_cost, all_finite) = entries.iter().map(&cost).fold(
+        (f64::INFINITY, f64::NEG_INFINITY, true),
+        |(lo, hi, all_finite), cost| (lo.min(cost), hi.max(cost), all_finite & cost.is_finite()),
+    );
+    if !all_finite {
+        return argmin_index(entries, &cost);
     }
 
     probabilities.clear();
