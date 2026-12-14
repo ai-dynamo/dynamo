@@ -345,7 +345,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::http`, `dynamo_llm::http::service`, or one of the modules in the table must also name `dynamo_http_server` or the new target, for example `dynamo_http_server=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
 
-<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `worker_selection.instances` in the router policy YAML** in favor of writing each role's policy inline. A role (`aggregated`, `prefill`, `decode`, `encode`) is now a policy type name, or a mapping with `type` and `parameters`. The `instances` list and name references still load with a warning and are scheduled for removal in v1.8.0. `DYN_ROUTER_WORKER_SELECTION_POLICY`, `DYN_ROUTER_PREFILL_POLICY`, and `DYN_ROUTER_DECODE_POLICY` now accept a policy type as well as an instance name.
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `worker_selection.instances` in the router policy YAML** in favor of writing each role's policy inline. A role (`aggregated`, `prefill`, `decode`, `encode`) is now a policy type name, or a mapping with `type` and `parameters`. The `instances` list and name references still load with a warning and are scheduled for removal in v1.9.0. `DYN_ROUTER_WORKER_SELECTION_POLICY`, `DYN_ROUTER_PREFILL_POLICY`, and `DYN_ROUTER_DECODE_POLICY` now accept a policy type as well as an instance name.
 
   > **Migrate:** Replace `aggregated: my-instance` plus its `instances` entry with `aggregated: {type: <type>, parameters: {...}}`, or just `aggregated: <type>` when the type needs no parameters.
 
