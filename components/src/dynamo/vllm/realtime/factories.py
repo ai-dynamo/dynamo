@@ -33,9 +33,16 @@ ChatCompletionFactory = Callable[
 #: Prefill cumulative user-text updates alongside committed chat history, and
 #: return the engine request holding that prefix once updates end. Cancellation
 #: must complete engine cleanup before returning. Takes the same tool options as
-#: ``ChatCompletionFactory`` so both render one prefix.
+#: ``ChatCompletionFactory`` so both render one prefix. The last argument reports
+#: whether the turn was committed; once it is, the prefill must not feed more
+#: text, because the final answer sends whatever the held request lacks.
 TextPrefillFactory = Callable[
-    [list[dict[str, Any]], AsyncGenerator[str, None], dict[str, Any]],
+    [
+        list[dict[str, Any]],
+        AsyncGenerator[str, None],
+        dict[str, Any],
+        Callable[[], bool],
+    ],
     Coroutine[Any, Any, "HeldTextRequest | None"],
 ]
 
@@ -475,6 +482,7 @@ def build_realtime_text_factories(
         messages: list[dict[str, Any]],
         updates: AsyncGenerator[str, None],
         tool_options: dict[str, Any],
+        committed: Callable[[], bool],
     ) -> HeldTextRequest | None:
         held: HeldTextRequest | None = None
         try:
@@ -486,9 +494,18 @@ def build_realtime_text_factories(
                     [*messages, {"role": "user", "content": text}],
                     tool_options,
                 )
+                # A commit during the render handed the turn to the answer. A
+                # chunk fed now would run as its own engine step that the answer
+                # waits for, so keep the held prefix and let the answer send the
+                # rest. Check again after any await before feed(), so commit()
+                # cannot land between the check and the feed.
+                if committed():
+                    break
                 if held is not None and not held.extends(token_ids):
                     await held.close()
                     held = None
+                    if committed():
+                        break
                 if held is None:
                     # EngineCore's decoder needs a bool here; resolve the nullable
                     # field as the answer does so the held request can be reused.
