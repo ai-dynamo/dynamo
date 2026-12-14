@@ -626,7 +626,7 @@ def test_direct_agentic_dynamo_trace_rejects_replay_concurrency():
         / "pi_request_trace.jsonl.gz"
     )
 
-    with pytest.raises(Exception, match="not supported with replay_concurrency"):
+    with pytest.raises(Exception, match="does not support concurrency load"):
         run_trace_replay(
             trace_path,
             extra_engine_args=_vllm_args(),
@@ -915,14 +915,15 @@ def test_run_synthetic_trace_replay_rejects_online_session_accumulation():
 
 
 @pytest.mark.parametrize(
-    ("input_tokens", "output_tokens", "expected_message"),
+    ("input_tokens", "output_tokens", "inter_turn_delay_ms", "expected_message"),
     [
-        (0, 2, "input_tokens must be at least 1"),
-        (2, 0, "output_tokens must be at least 1"),
+        (0, 2, 0.0, "isl must be positive"),
+        (2, 0, 0.0, "osl must be positive"),
+        (2, 2, float("nan"), "inter_turn_delay_ms must be a finite non-negative"),
     ],
 )
-def test_run_synthetic_trace_replay_workload_validates_zero_token_lengths(
-    input_tokens, output_tokens, expected_message
+def test_run_synthetic_trace_replay_validates_token_lengths_and_turn_delay(
+    input_tokens, output_tokens, inter_turn_delay_ms, expected_message
 ):
     with pytest.raises(Exception, match=expected_message):
         run_synthetic_trace_replay(
@@ -935,6 +936,31 @@ def test_run_synthetic_trace_replay_workload_validates_zero_token_lengths(
             router_mode="kv_router",
             arrival_interval_ms=1.0,
             turns_per_session=2,
+            inter_turn_delay_ms=inter_turn_delay_ms,
+        )
+
+
+@pytest.mark.parametrize("name", ["shared_prefix_ratio", "arrival_speedup_ratio"])
+def test_run_synthetic_trace_replay_rejects_a_non_finite_ratio(name):
+    with pytest.raises(ValueError, match=f"{name} must be a finite number"):
+        run_synthetic_trace_replay(
+            64,
+            2,
+            2,
+            extra_engine_args=_vllm_args(),
+            arrival_interval_ms=1.0,
+            **{name: float("nan")},
+        )
+
+
+def test_run_trace_replay_rejects_a_non_finite_trace_shared_prefix_ratio(tmp_path):
+    with pytest.raises(ValueError, match="trace_shared_prefix_ratio must be a finite"):
+        run_trace_replay(
+            _write_applied_compute_agentic_trace(tmp_path),
+            extra_engine_args=_vllm_args(),
+            replay_concurrency=2,
+            trace_format="applied_compute_agentic",
+            trace_shared_prefix_ratio=float("inf"),
         )
 
 

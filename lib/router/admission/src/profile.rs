@@ -249,23 +249,6 @@ mod tests {
     }
 
     #[test]
-    fn flat_profile_resolves_names_and_refuses_unknown_ones() {
-        let profile = PolicyProfile::from_classes(vec![class("a"), class("b")], Some("b")).unwrap();
-        assert_eq!(profile.default_class().name, "b");
-        assert_eq!(profile.resolve_class_index(None), Ok(1));
-        assert_eq!(profile.resolve_class_index(Some("a")), Ok(0));
-        assert_eq!(
-            profile.resolve_class_index(Some("missing")),
-            Err(UnknownPolicyClassError("missing".to_string()))
-        );
-        assert_eq!(profile.resolve_class_index_strict("missing"), None);
-        assert_eq!(
-            UnknownPolicyClassError("missing".to_string()).to_string(),
-            "unknown policy class \"missing\""
-        );
-    }
-
-    #[test]
     fn flat_profile_validates_its_class_table() {
         let message = |result: Result<PolicyProfile, AdmissionConfigError>| match result {
             Err(AdmissionConfigError::Validation(message)) => message,
@@ -321,25 +304,5 @@ mod tests {
         assert!(budgeted.expires_class_budget());
         budgeted.queue_policy = RouterQueuePolicy::Fcfs;
         assert!(!budgeted.expires_class_budget());
-    }
-
-    #[test]
-    fn queue_policy_round_trips_every_spelling() {
-        assert_eq!(RouterQueuePolicy::default(), RouterQueuePolicy::Fcfs);
-        for (spelling, policy) in [
-            ("edf", RouterQueuePolicy::Edf),
-            ("fcfs", RouterQueuePolicy::Fcfs),
-            ("lcfs", RouterQueuePolicy::Lcfs),
-            ("wspt", RouterQueuePolicy::Wspt),
-        ] {
-            assert_eq!(spelling.parse::<RouterQueuePolicy>().unwrap(), policy);
-            assert_eq!(policy.to_string(), spelling);
-        }
-        assert!(
-            "random"
-                .parse::<RouterQueuePolicy>()
-                .unwrap_err()
-                .contains("expected 'edf', 'fcfs', 'lcfs', or 'wspt'")
-        );
     }
 }

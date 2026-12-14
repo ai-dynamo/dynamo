@@ -17,11 +17,9 @@ use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::routing::{
     BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
 };
+use dynamo_kv_hints::KvHintAction;
 use dynamo_kv_indexer::KvIndexerInterface;
 use dynamo_kv_router::config::KvRouterConfig;
-use dynamo_kv_router::plugins::experimental::hints::{
-    Commitments, HintContext, HintPolicy, HintPolicyConstructor, HintPolicyError, KvHintAction,
-};
 use dynamo_kv_router::plugins::host::HintPolicyFactory;
 use dynamo_kv_router::plugins::worker_selection::{
     WorkerCandidates, WorkerInputView, WorkerInputs, WorkerPicker, WorkerScorer,
@@ -35,6 +33,9 @@ use dynamo_scheduler::RoutingConstraints;
 use dynamo_scheduler::host::{
     HostHints, HostLoad, PromptRequest, SelectAndReserveRequest, SelectionCacheConfig,
     SelectionCore, SelectionHost, WorkerRequest,
+};
+use dynamo_scheduler::{
+    Commitments, HintContext, HintPolicy, HintPolicyConstructor, HintPolicyError,
 };
 use dynamo_scheduler::{RejectThresholdsProvider, WorkerSelectionPolicyFactory};
 use dynamo_slot_tracker::BusyThresholds;

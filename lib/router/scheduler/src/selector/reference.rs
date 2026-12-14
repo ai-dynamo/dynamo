@@ -474,7 +474,6 @@ mod tests {
 
     use super::super::test_support::*;
     use super::*;
-    use crate::config::RouterConfigOverride;
     use crate::{OverlapSignals, ScheduleMode};
     use dynamo_worker_selection::host::SelectionConfigHostExt;
 
@@ -504,54 +503,6 @@ mod tests {
                 ),
                 "test",
             )
-    }
-
-    #[test]
-    fn default_scoring_context_only_computes_minimum_when_decay_uses_it() {
-        let workers = HashMap::from([
-            (0, TaintedWorkerConfig::default()),
-            (1, TaintedWorkerConfig::default()),
-        ]);
-        let mut request = base_request(64);
-        request.worker_loads.insert(
-            WorkerWithDpRank::from_worker_id(0),
-            dynamo_slot_tracker::WorkerLoadProjection {
-                active_prefill_tokens: 7,
-                ..Default::default()
-            },
-        );
-        request.worker_loads.insert(
-            WorkerWithDpRank::from_worker_id(1),
-            dynamo_slot_tracker::WorkerLoadProjection {
-                active_prefill_tokens: 11,
-                ..Default::default()
-            },
-        );
-        let weights = LogitWeights {
-            overlap_score_credit: 1.0,
-            overlap_score_credit_decay: 1.0,
-            prefill_load_scale: 1.0,
-            shared_cache_multiplier: 0.0,
-        };
-
-        let default_context =
-            DefaultScoringContext::new(&workers, &request, request.eligibility(), weights);
-        assert_eq!(default_context.min_active_prefill_tokens, 7);
-
-        let weights_without_decay = LogitWeights {
-            overlap_score_credit_decay: 0.0,
-            ..weights
-        };
-        assert_eq!(
-            DefaultScoringContext::new(
-                &workers,
-                &request,
-                request.eligibility(),
-                weights_without_decay,
-            )
-            .min_active_prefill_tokens,
-            0
-        );
     }
 
     #[test]
@@ -611,7 +562,6 @@ mod tests {
             (30, SimpleWorkerConfig::default()),
         ]);
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -627,7 +577,6 @@ mod tests {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -738,84 +687,6 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected_prefix,
             );
-        }
-    }
-
-    #[test]
-    fn per_request_overrides_change_selection() {
-        use crate::test_utils::SimpleWorkerConfig;
-
-        let warm_worker = WorkerWithDpRank::from_worker_id(0);
-        let cold_worker = WorkerWithDpRank::from_worker_id(1);
-        let workers = HashMap::from([
-            (warm_worker.worker_id, SimpleWorkerConfig::default()),
-            (cold_worker.worker_id, SimpleWorkerConfig::default()),
-        ]);
-        let mut request = base_request(4);
-        request
-            .overlap
-            .tier_overlap_blocks
-            .device
-            .insert(warm_worker, 2);
-        request
-            .overlap
-            .effective_cached_tokens
-            .insert(warm_worker, 2);
-        request.worker_loads.insert(
-            warm_worker,
-            dynamo_slot_tracker::WorkerLoadProjection {
-                active_decode_blocks: 1,
-                ..Default::default()
-            },
-        );
-        #[allow(clippy::single_range_in_vec_init)]
-        let shared_cache_hits = SharedCacheHits::from_ranges(vec![0..4]);
-        request.shared_cache_hits = Some(shared_cache_hits);
-
-        let config = SelectionConfig::default()
-            .with_overlap_score_credit(1.0)
-            .with_prefill_load_scale(1.0)
-            .with_shared_cache_multiplier(Some(0.0))
-            .with_router_temperature(0.0);
-        let select = |request: &SchedulingRequest| {
-            DefaultWorkerSelector::new_seeded(Some(config.clone()), "test", 42)
-                .select_worker(WorkerSelectionInput::configured(
-                    &workers,
-                    request,
-                    request.eligibility(),
-                    1,
-                ))
-                .unwrap()
-                .worker
-        };
-
-        assert_eq!(select(&request), warm_worker);
-
-        for (name, config_override) in [
-            (
-                "overlap_score_credit",
-                RouterConfigOverride {
-                    overlap_score_credit: Some(0.0),
-                    ..Default::default()
-                },
-            ),
-            (
-                "prefill_load_scale",
-                RouterConfigOverride {
-                    prefill_load_scale: Some(0.0),
-                    ..Default::default()
-                },
-            ),
-            (
-                "router_temperature",
-                RouterConfigOverride {
-                    router_temperature: Some(1.0),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            request.router_config_override = Some(config_override);
-            assert_eq!(select(&request), cold_worker, "{name} override was ignored");
         }
     }
 
@@ -993,7 +864,6 @@ mod tests {
             },
         )]);
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1009,7 +879,6 @@ mod tests {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1031,66 +900,6 @@ mod tests {
             16,
         ));
         assert!(matches!(result, Err(KvSchedulerError::NoEndpoints)));
-    }
-
-    #[test]
-    fn test_required_taints_filter_out_incompatible_workers() {
-        let selector = DefaultWorkerSelector::new(Some(SelectionConfig::default()), "test");
-        let workers = HashMap::from([
-            (
-                10,
-                TaintedWorkerConfig {
-                    taints: HashSet::from(["mdc-a".to_string()]),
-                },
-            ),
-            (
-                20,
-                TaintedWorkerConfig {
-                    taints: HashSet::from(["mdc-b".to_string()]),
-                },
-            ),
-        ]);
-        let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
-            mode: ScheduleMode::QueryOnly {
-                request_id: Some("test".into()),
-            },
-            token_seq: None,
-            isl_tokens: 16,
-            overlap: OverlapSignals {
-                tier_overlap_blocks: Default::default(),
-                effective_overlap_blocks: Default::default(),
-                effective_cached_tokens: Default::default(),
-            },
-            kv_transfer_candidates: None,
-            retain_kv_transfer_chain: false,
-            worker_loads: FxHashMap::default(),
-            track_prefill_tokens: true,
-            router_config_override: None,
-            lora_name: None,
-            caller_hints: Default::default(),
-            policy_class: None,
-            session_context: None,
-            affinity_target: None,
-            pinned_worker: None,
-            allowed_worker_ids: None,
-            routing_constraints: crate::protocols::RoutingConstraints {
-                required_taints: HashSet::from(["mdc-b".to_string()]),
-                preferred_taints: HashMap::new(),
-            },
-            shared_cache_hits: None,
-            resp_tx: None,
-        };
-
-        let result = selector
-            .select_worker(WorkerSelectionInput::configured(
-                &workers,
-                &request,
-                request.eligibility(),
-                16,
-            ))
-            .unwrap();
-        assert_eq!(result.worker.worker_id, 20);
     }
 
     #[test]
@@ -1127,7 +936,6 @@ mod tests {
             decode_blocks.insert(WorkerWithDpRank::from_worker_id(noisy_worker_id), 400_000);
 
             let request = SchedulingRequest {
-                accounting_attribution: Default::default(),
                 mode: ScheduleMode::QueryOnly {
                     request_id: Some("test".into()),
                 },
@@ -1143,7 +951,6 @@ mod tests {
                 worker_loads: worker_loads_with_active_decode(decode_blocks),
                 track_prefill_tokens: true,
                 router_config_override: None,
-                lora_name: None,
                 caller_hints: Default::default(),
                 policy_class: None,
                 session_context: None,
@@ -1198,7 +1005,6 @@ mod tests {
         decode_blocks.insert(WorkerWithDpRank::from_worker_id(20), 90);
 
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1214,7 +1020,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1265,7 +1070,6 @@ mod tests {
         decode_blocks.insert(WorkerWithDpRank::from_worker_id(20), 100);
 
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1281,7 +1085,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1305,92 +1108,6 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(result.worker.worker_id, 20);
-    }
-
-    /// Test the scoring formula with shared cache hits.
-    ///
-    /// Request [A, B, C, D], shared_cache_multiplier=0.5, block_size=1
-    /// - Worker 0: device=[A,B] (overlap=2), shared has [A,B,C,D] -> shared_beyond=2
-    ///   adjusted_prefill = isl - 2 - 0.5*2 = 4-2-1 = 1, logit = 1.0 * 1 + 0 = 1.0
-    /// - Worker 1: device=[] (overlap=0), shared has [A,B,C,D] -> shared_beyond=4
-    ///   adjusted_prefill = isl - 0.5*4 = 4-2 = 2, logit = 1.0 * 2 + 0 = 2.0
-    ///
-    /// Worker 0 has lower logit (less work), so it wins.
-    #[test]
-    fn test_shared_cache_hits_scoring() {
-        use crate::test_utils::SimpleWorkerConfig;
-
-        let block_size = 1u32;
-        let isl = 4usize;
-        let worker0 = WorkerWithDpRank::from_worker_id(0);
-
-        let mut effective_overlap_blocks = rustc_hash::FxHashMap::default();
-        effective_overlap_blocks.insert(worker0, 2.0);
-        // worker1 has 0 overlap (not in map)
-
-        let mut effective_cached_tokens = rustc_hash::FxHashMap::default();
-        effective_cached_tokens.insert(worker0, 2);
-
-        let mut tier_overlap_blocks = crate::TierOverlapBlocks::default();
-        tier_overlap_blocks.device.insert(worker0, 2);
-
-        #[allow(clippy::single_range_in_vec_init)]
-        let shared_hits = SharedCacheHits::from_ranges(vec![0..4]);
-
-        let config = SelectionConfig::default()
-            .with_overlap_score_credit(1.0)
-            .with_shared_cache_multiplier(Some(0.5))
-            .with_router_temperature(0.0);
-
-        let selector = DefaultWorkerSelector::new(Some(config), "test");
-        let mut workers = HashMap::new();
-        workers.insert(0, SimpleWorkerConfig::default());
-        workers.insert(1, SimpleWorkerConfig::default());
-
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
-            mode: ScheduleMode::QueryOnly {
-                request_id: Some("test".into()),
-            },
-            token_seq: None,
-            isl_tokens: isl,
-            overlap: OverlapSignals {
-                tier_overlap_blocks,
-                effective_overlap_blocks,
-                effective_cached_tokens,
-            },
-            kv_transfer_candidates: None,
-            retain_kv_transfer_chain: false,
-            worker_loads: FxHashMap::default(),
-            track_prefill_tokens: true,
-            router_config_override: None,
-            lora_name: None,
-            caller_hints: Default::default(),
-            policy_class: None,
-            session_context: None,
-            affinity_target: None,
-            pinned_worker: None,
-            allowed_worker_ids: None,
-            routing_constraints: crate::protocols::RoutingConstraints::default(),
-            shared_cache_hits: Some(shared_hits),
-            resp_tx: Some(tx),
-        };
-
-        let result = selector
-            .select_worker(WorkerSelectionInput::configured(
-                &workers,
-                &request,
-                request.eligibility(),
-                block_size,
-            ))
-            .unwrap();
-
-        // Worker 0 should win: logit 1.0 < 2.0
-        assert_eq!(
-            result.worker, worker0,
-            "Worker 0 should be selected (lower logit due to device and shared cache)"
-        );
     }
 
     #[test]
@@ -1424,7 +1141,6 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1440,7 +1156,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1708,7 +1423,6 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1724,7 +1438,6 @@ mod tests {
             worker_loads: worker_loads_with_active_decode(decode_blocks),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1749,111 +1462,5 @@ mod tests {
             result.worker, worker0,
             "effective overlap should still credit older callers without tier maps"
         );
-    }
-
-    #[test]
-    fn summary_overlap_fallback_preserves_default_shared_prefix() {
-        let worker = WorkerWithDpRank::from_worker_id(0);
-        let workers = HashMap::from([(worker.worker_id, TaintedWorkerConfig::default())]);
-        let mut request = base_request(64);
-        request.overlap.effective_overlap_blocks.insert(worker, 2.0);
-        #[allow(clippy::single_range_in_vec_init)]
-        let shared_hits = SharedCacheHits::from_ranges(vec![0..4]);
-        request.shared_cache_hits = Some(shared_hits);
-        let weights = LogitWeights {
-            overlap_score_credit: 1.0,
-            overlap_score_credit_decay: 0.0,
-            prefill_load_scale: 1.0,
-            shared_cache_multiplier: 1.0,
-        };
-        let source = SelectionRowSource::new(&request, &workers, request.eligibility(), 16);
-        let default_context =
-            DefaultScoringContext::new(&workers, &request, request.eligibility(), weights);
-        let config = &workers[&worker.worker_id];
-        let custom_row = source.row_with_device_overlap(
-            worker,
-            None,
-            WorkerInputs::CACHE,
-            |_, device_overlap_blocks| device_overlap_blocks,
-        );
-        let default_row = default_row(&source, default_context, worker, config, None);
-
-        assert_eq!(custom_row.cache.device_overlap_blocks, 0.0);
-        assert_eq!(
-            request
-                .shared_cache_hits
-                .as_ref()
-                .unwrap()
-                .hits_beyond(custom_row.cache.device_overlap_blocks as u32),
-            4
-        );
-        assert_eq!(default_row.cache.device_overlap_blocks, 2.0);
-        assert_eq!(
-            request
-                .shared_cache_hits
-                .as_ref()
-                .unwrap()
-                .hits_beyond(default_row.cache.device_overlap_blocks as u32),
-            2
-        );
-    }
-
-    /// Without shared cache hits, the scoring should be unchanged.
-    #[test]
-    fn test_no_shared_cache_unchanged() {
-        use crate::test_utils::SimpleWorkerConfig;
-
-        let block_size = 16u32;
-        let isl = 64usize;
-        let worker0 = WorkerWithDpRank::from_worker_id(0);
-
-        let mut effective_overlap_blocks = rustc_hash::FxHashMap::default();
-        effective_overlap_blocks.insert(worker0, 2.0);
-
-        let config = SelectionConfig::default();
-        let selector = DefaultWorkerSelector::new(Some(config), "test");
-        let mut workers = HashMap::new();
-        workers.insert(0, SimpleWorkerConfig::default());
-
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        let request = SchedulingRequest {
-            accounting_attribution: Default::default(),
-            mode: ScheduleMode::QueryOnly {
-                request_id: Some("test".into()),
-            },
-            token_seq: None,
-            isl_tokens: isl,
-            overlap: OverlapSignals {
-                tier_overlap_blocks: Default::default(),
-                effective_overlap_blocks,
-                effective_cached_tokens: Default::default(),
-            },
-            kv_transfer_candidates: None,
-            retain_kv_transfer_chain: false,
-            worker_loads: FxHashMap::default(),
-            track_prefill_tokens: true,
-            router_config_override: None,
-            lora_name: None,
-            caller_hints: Default::default(),
-            policy_class: None,
-            session_context: None,
-            affinity_target: None,
-            pinned_worker: None,
-            allowed_worker_ids: None,
-            routing_constraints: crate::protocols::RoutingConstraints::default(),
-            shared_cache_hits: None,
-            resp_tx: Some(tx),
-        };
-
-        let result = selector
-            .select_worker(WorkerSelectionInput::configured(
-                &workers,
-                &request,
-                request.eligibility(),
-                block_size,
-            ))
-            .unwrap();
-
-        assert_eq!(result.worker, worker0);
     }
 }

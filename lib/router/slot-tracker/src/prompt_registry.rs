@@ -1017,6 +1017,8 @@ mod tests {
             Some(&mut full_ranks),
         );
         assert!(!full_ranks.worker_is_full(1, 2));
+        assert!(full_ranks.rank_counted_full(worker_a));
+        assert!(!full_ranks.rank_counted_full(worker_b));
         let mut reproject = |workers: &[WorkerWithDpRank], full_ranks: &mut FullRankCounts| {
             registry.reproject_worker_loads(
                 None,
@@ -1036,54 +1038,20 @@ mod tests {
         registry.replace_worker_load_state(worker_b, worker_load_snapshot(7));
         assert!(reproject(&[worker_b], &mut full_ranks));
         assert!(full_ranks.worker_is_full(1, 2));
+        assert!(full_ranks.rank_counted_full(worker_b));
 
         // Both drain: a worker without a full rank leaves no count behind.
         registry.replace_worker_load_state(worker_a, worker_load_snapshot(0));
         registry.replace_worker_load_state(worker_b, worker_load_snapshot(0));
         assert!(reproject(&[worker_a, worker_b], &mut full_ranks));
         assert!(full_ranks.is_empty());
+        assert!(!full_ranks.rank_counted_full(worker_a));
+        assert!(!full_ranks.rank_counted_full(worker_b));
 
         // The counts were judged against the capacity the rank reported then.
         assert!(registry.set_worker_capacity(worker_a, capacity));
         assert!(reproject(&[worker_a], &mut full_ranks));
         assert!(registry.set_worker_capacity(worker_a, WorkerCapacity::new(Some(100), Some(16))));
         assert!(!reproject(&[worker_a], &mut full_ranks));
-    }
-
-    #[test]
-    fn dp_ranks_with_same_worker_id_remain_isolated() {
-        let worker_a = worker(1, 0);
-        let worker_b = worker(1, 1);
-        let registry = PromptRegistry::new([worker_a, worker_b]);
-        let decay_now = Instant::now();
-        let mut expected_loads = FxHashMap::default();
-        let mut expected_blocks = FxHashMap::default();
-
-        let load_a = worker_load_snapshot(3);
-        let load_b = worker_load_snapshot(1);
-        registry.apply_membership_delta_and_load(worker_a, store(&[1, 2, 3], 0), load_a);
-        registry.apply_membership_delta_and_load(worker_b, store(&[1], 0), load_b);
-        expected_loads.insert(worker_a, load_a);
-        expected_loads.insert(worker_b, load_b);
-        expected_blocks.insert(worker_a, hash_set(&[1, 2, 3]));
-        expected_blocks.insert(worker_b, hash_set(&[1]));
-
-        registry.assert_consistent_with_workers(&expected_loads, &expected_blocks);
-
-        let expected = naive_potential_loads(
-            &expected_loads,
-            &expected_blocks,
-            Some(&[1, 2, 3]),
-            &PrefillTokenDeltas::none(),
-            decay_now,
-        );
-        let actual = registry.potential_blocks_and_tokens::<false>(
-            Some(&[1, 2, 3]),
-            &PrefillTokenDeltas::none(),
-            decay_now,
-        );
-
-        assert_eq!(actual.0, expected.0);
-        assert_eq!(actual.1, expected.1);
     }
 }

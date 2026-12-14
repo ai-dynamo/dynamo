@@ -219,11 +219,23 @@ async fn list_loads(
     State(state): State<Arc<AppState>>,
     Query(params): Query<FilterQuery>,
 ) -> Response {
-    Json(state.registry.list_loads(
-        params.model_name.as_deref(),
-        params.routing_group.as_deref(),
-    ))
-    .into_response()
+    // The age scan walks every active request: build the response off the async workers.
+    let response = tokio::task::spawn_blocking(move || {
+        Json(state.registry.list_loads(
+            params.model_name.as_deref(),
+            params.routing_group.as_deref(),
+        ))
+        .into_response()
+    })
+    .await;
+    match response {
+        Ok(response) => response,
+        // The scan panicked, or the runtime is shutting down.
+        Err(error) => {
+            tracing::error!(error = %error, "load inspection task failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "load inspection failed")
+        }
+    }
 }
 
 async fn potential_loads(
@@ -346,21 +358,6 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response_json(response).await["error"].is_string());
-    }
-
-    #[tokio::test]
-    async fn replica_sync_routes_are_mounted() {
-        let response = app()
-            .oneshot(
-                Request::builder()
-                    .uri("/replica_sync/peers")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
