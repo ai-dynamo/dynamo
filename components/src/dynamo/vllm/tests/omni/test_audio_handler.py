@@ -61,7 +61,7 @@ pytestmark = [
 ]
 
 
-def _make_audio_handler(**config_overrides):
+def _make_audio_handler(engine_client=None, **config_overrides):
     """Create an AudioGenerationHandler with mocked dependencies."""
     config = MagicMock()
     config.model = "test-tts-model"
@@ -74,8 +74,9 @@ def _make_audio_handler(**config_overrides):
     for k, v in config_overrides.items():
         setattr(config, k, v)
 
-    engine_client = MagicMock()
-    engine_client.model_config.hf_config = MagicMock(spec=[])
+    if engine_client is None:
+        engine_client = MagicMock()
+        engine_client.model_config.hf_config = MagicMock(spec=[])
 
     handler = AudioGenerationHandler(
         config=config,
@@ -371,15 +372,15 @@ async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
         (tmp_path / "speech_tokenizer" / "config.json").write_text(
             '{"output_sample_rate": 24000, "encode_downsample_rate": 1920}'
         )
-    handler = _make_audio_handler()
     stage = MagicMock()
     stage.model_stage = "qwen3_tts"
-    handler.engine_client.stage_list = [stage]
-    handler.engine_client.model_config.model = str(tmp_path)
-    handler.engine_client.model_config.revision = None
-    handler.engine_client.model_config.hf_config = SimpleNamespace(
-        tts_model_type="base"
-    )
+    engine_client = MagicMock()
+    engine_client.stage_list = [stage]
+    engine_client.model_config.model = str(tmp_path)
+    engine_client.model_config.revision = None
+    engine_client.model_config.hf_config = SimpleNamespace(tts_model_type="base")
+    # The handler reads the codec frame rate when it is built.
+    handler = _make_audio_handler(engine_client=engine_client)
     handler._tts_tokenizer = MagicMock(return_value={"input_ids": list(range(8))})
 
     async def build(samples, extra_args=None):

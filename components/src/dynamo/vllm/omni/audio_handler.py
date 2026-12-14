@@ -104,9 +104,6 @@ class AudioGenerationHandler:
         self.media_output_fs = media_output_fs
         self.media_output_http_url = media_output_http_url
         self._tts_tokenizer: Any = None
-        # Loaded on the first request with ref_audio (see _codec_frame_rate).
-        self._tts_codec_frame_rate_loaded = False
-        self._tts_codec_frame_rate: float | None = None
         self.audex = AudexRequestAdapter(config, engine_client)
         # The DYN_MM_* media URL policy, which ImageLoader applies too.
         self._url_policy = UrlValidationPolicy.from_env()
@@ -126,6 +123,10 @@ class AudioGenerationHandler:
                 len(self._tts_supported_languages),
                 sorted(self._tts_supported_languages),
             )
+        # Read here so a request never waits on a speech tokenizer config fetch.
+        self._tts_codec_frame_rate: float | None = (
+            self._load_codec_frame_rate() if self._is_tts_model(warn=False) else None
+        )
 
     # -- TTS capability loading from model config -----------------------------
 
@@ -194,11 +195,13 @@ class AudioGenerationHandler:
 
     # -- TTS model detection --------------------------------------------------
 
-    def _is_tts_model(self) -> bool:
+    def _is_tts_model(self, warn: bool = True) -> bool:
         """Check if the loaded model is a Qwen3-TTS-style model.
 
         Searches for a TTS model_stage in the engine's stage list,
         stage configs, or model config. Supports multiple vLLM-Omni versions.
+        ``warn=False`` skips the warning for start-up checks, where most
+        models are not TTS.
         """
         stages = engine_model_stages(self.engine_client)
         if stages & _TTS_MODEL_STAGES:
@@ -213,10 +216,11 @@ class AudioGenerationHandler:
         except (AttributeError, TypeError) as e:
             logger.debug("_is_tts_model: hf_config fallback failed: %s", e)
 
-        logger.warning(
-            "_is_tts_model: could not detect TTS model. engine model stages=%s",
-            sorted(stages),
-        )
+        if warn:
+            logger.warning(
+                "_is_tts_model: could not detect TTS model. engine model stages=%s",
+                sorted(stages),
+            )
         return False
 
     # -- Audio engine input construction --------------------------------------
@@ -363,7 +367,7 @@ class AudioGenerationHandler:
             tts_params["ref_audio"] = [[wav_list, sr]]
             # Set before the passthrough merge so a client value cannot replace it.
             # An empty clip gets no length, so the estimator refuses it.
-            codec_frame_rate = self._codec_frame_rate()
+            codec_frame_rate = self._tts_codec_frame_rate
             if codec_frame_rate is not None and wav_list:
                 tts_params["ref_code_length"] = [
                     math.ceil(len(wav_list) / sr * codec_frame_rate)
@@ -538,7 +542,7 @@ class AudioGenerationHandler:
         # bare descriptor.
         return wav_data.mean(axis=1).tolist(), int(sr)
 
-    def _codec_frame_rate(self) -> float | None:
+    def _load_codec_frame_rate(self) -> float | None:
         """Qwen3-TTS codec frames per second, or None if the model does not say.
 
         Mirrors vLLM-Omni's ``load_codec_frame_rate``: the speech tokenizer's
@@ -546,10 +550,6 @@ class AudioGenerationHandler:
         ``hf_config.codec_frame_rate_hz``. That helper is not imported because
         its package pulls in vLLM-Omni's whole OpenAI API server.
         """
-        if self._tts_codec_frame_rate_loaded:
-            return self._tts_codec_frame_rate
-        self._tts_codec_frame_rate_loaded = True
-
         model_config = self.engine_client.model_config
         rate = None
         try:
@@ -571,14 +571,13 @@ class AudioGenerationHandler:
             rate = getattr(model_config.hf_config, "codec_frame_rate_hz", None)
 
         if rate is not None and rate > 0:
-            self._tts_codec_frame_rate = float(rate)
-            logger.info("Qwen3-TTS codec frame rate: %s Hz", self._tts_codec_frame_rate)
-        else:
-            logger.warning(
-                "Could not load the Qwen3-TTS codec frame rate; Base voice "
-                "cloning from ref_audio will be refused"
-            )
-        return self._tts_codec_frame_rate
+            logger.info("Qwen3-TTS codec frame rate: %s Hz", float(rate))
+            return float(rate)
+        logger.warning(
+            "Could not load the Qwen3-TTS codec frame rate; Base voice "
+            "cloning from ref_audio will be refused"
+        )
+        return None
 
     def _estimate_tts_prompt_len(self, tts_params: Dict[str, Any]) -> int:
         """Estimate Qwen3-TTS prompt length using its tokenizer.
