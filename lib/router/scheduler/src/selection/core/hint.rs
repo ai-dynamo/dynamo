@@ -36,22 +36,8 @@ pub(super) fn build_kv_hint_for_booked_worker(
     entry: &SelectionEntry,
     booking: BookingHint<'_>,
 ) -> Option<KvHint> {
-    if booking.hints.is_empty() {
-        return None;
-    }
-    // The selection's cost counted this copy, so a booking that can't send it is logged.
-    // TODO: the router can't tell whether an attached hint sends the counted copy, so it logs
-    // whenever the picker attaches any hint.
-    let counted = entry.responsibilities.score_kv_copy && booking.kv_copy_source.is_some();
     // No worker in the partition advertises `router_hint`, so the booked worker takes no hint.
-    if !entry.hint_capable_workers.load(Ordering::Relaxed) {
-        if counted {
-            warn_dropped_copy(
-                booking.request_id,
-                booking.worker,
-                "no worker advertises router_hint",
-            );
-        }
+    if booking.hints.is_empty() || !entry.hint_capable_workers.load(Ordering::Relaxed) {
         return None;
     }
     // Read the worker snapshot here and release its lock before any payload is built, so a slow
@@ -89,21 +75,7 @@ pub(super) fn build_kv_hint_for_booked_worker(
         (worker_accepts_hints, kv_copy)
     };
     if !worker_accepts_hints {
-        if counted {
-            warn_dropped_copy(
-                booking.request_id,
-                booking.worker,
-                "the booked worker no longer advertises router_hint",
-            );
-        }
         return None;
-    }
-    if counted && kv_copy.is_none() {
-        warn_dropped_copy(
-            booking.request_id,
-            booking.worker,
-            "its source is no longer reachable",
-        );
     }
     let context = BookedWorkerHintContext::new(
         booking.request_id,
@@ -134,15 +106,4 @@ pub(super) fn build_kv_hint_for_booked_worker(
         }
     }
     (!hint.is_empty()).then_some(hint)
-}
-
-/// Log a counted copy that a booking proceeds without.
-fn warn_dropped_copy(request_id: &str, worker: WorkerWithDpRank, reason: &str) {
-    tracing::warn!(
-        request_id,
-        worker_id = worker.worker_id,
-        dp_rank = worker.dp_rank,
-        reason,
-        "Booking without its committed KV copy"
-    );
 }
