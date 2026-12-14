@@ -296,20 +296,15 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                 .startup_recovery
                 .as_ref()
                 .and_then(|_| Expected::from_status(status, worker, view));
-            self.reconcile_key(
-                (worker.worker_id, worker.dp_rank),
-                status.clone(),
-                ready,
-                expected,
-            )
-            .await;
+            self.reconcile_key((worker.worker_id, worker.dp_rank), status, ready, expected)
+                .await;
         }
     }
 
     async fn reconcile_key(
         self: &Arc<Self>,
         key: RecoveryKey,
-        mut status: KvSourceStatus,
+        status: &KvSourceStatus,
         ready: Option<&HashSet<KvSourceId>>,
         expected: Option<Expected>,
     ) {
@@ -326,13 +321,6 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             gate.expect(WorkerWithDpRank::new(key.0, key.1), expected);
             slot.startup_expected = expected;
         }
-        if let Some(ready) = ready
-            && status
-                .active_source()
-                .is_some_and(|source| !ready.contains(&source.source_id()))
-        {
-            status = KvSourceStatus::Missing;
-        }
         if matches!(status, KvSourceStatus::Suppressed) {
             let deactivated = self.deactivate_locked(key, &mut slot).await;
             let reset_source = slot.pending_reset.take().or(deactivated);
@@ -346,10 +334,13 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             return;
         }
 
-        let selected = status.active_source().cloned();
-        if let (Some(active), Some(selected)) = (&slot.active, &selected)
-            && active.source_id == selected.source_id()
+        let selected = status.active_source();
+        if let (Some(active), Some(source)) = (&slot.active, selected)
+            && active.source_id.publisher_id == source.publisher_id
+            && active.source_id.key.worker == source.worker
+            && active.source_id.key.kv_state_endpoint == source.kv_state_endpoint
             && slot.pending_reset.is_none()
+            && ready.is_none_or(|ready| ready.contains(&active.source_id))
         {
             return;
         }
@@ -368,7 +359,9 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             return;
         };
         let source_id = source.source_id();
-        if slot.rejected_source.as_ref() == Some(&source_id) {
+        if ready.is_some_and(|ready| !ready.contains(&source_id))
+            || slot.rejected_source.as_ref() == Some(&source_id)
+        {
             return;
         }
         slot.rejected_source = None;
@@ -381,12 +374,13 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                     attachment_generation: None,
                     versioned: false,
                 },
+                None,
             )
         });
         let binding = Arc::new(SourceBinding {
             startup_attempt,
             lifetime: self.cancellation_token.child_token(),
-            source,
+            source: source.clone(),
             source_id,
         });
         slot.rank.activate(binding.recovery_target().is_some());

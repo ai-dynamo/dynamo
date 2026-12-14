@@ -396,9 +396,9 @@ impl Drop for KvEventSubscriptionHandle {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn start_subscriber(
+pub(crate) async fn start_subscriber(
     endpoint: Endpoint,
-    indexer: Indexer,
+    indexer: &Indexer,
     membership_watch: KvSourceMembershipWatch,
     block_size: u32,
     model: String,
@@ -455,10 +455,10 @@ pub async fn start_subscriber(
         endpoint.id(),
         cancel.child_token(),
     );
-    let startup_membership = watch::Receiver::clone(&membership_watch);
+    let warmup = startup_recovery.map(|gate| (gate, watch::Receiver::clone(&membership_watch)));
     let wait_for_warmup = async {
-        if let Some(gate) = startup_recovery {
-            gate.wait(startup_membership, &cancel).await?;
+        if let Some((gate, membership)) = warmup {
+            gate.wait(membership, &cancel).await?;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => anyhow::bail!("cancelled while applying initial recovery"),
