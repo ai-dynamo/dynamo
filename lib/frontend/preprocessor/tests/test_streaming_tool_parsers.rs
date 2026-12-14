@@ -1409,6 +1409,7 @@ mod tests {
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                 role: Some(dynamo_protocols::types::Role::Assistant),
@@ -2192,6 +2193,7 @@ fn make_glm47_chunk(
         reasoning_content: None,
     };
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta,
         finish_reason,
@@ -2415,6 +2417,7 @@ fn deepseek_v4_partial_invoke_chunk() -> Annotated<NvCreateChatCompletionStreamR
                 created: 0,
                 model: "m".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                         role: Some(dynamo_protocols::types::Role::Assistant),

@@ -543,6 +543,7 @@ mod tests {
         ] {
             #[allow(deprecated)]
             let choice = ChatChoiceStream {
+                token_ids: None,
                 index: 0,
                 delta: ChatCompletionStreamResponseDelta {
                     role: None,
@@ -591,6 +592,7 @@ mod tests {
         let mut stream_queue_guard = None;
         #[allow(deprecated)]
         let stream_choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -653,6 +655,7 @@ mod tests {
 
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -1365,6 +1368,7 @@ mod tests {
 
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: Some(ChatCompletionMessageContent::Text(content.to_string())),
@@ -1695,6 +1699,7 @@ mod tests {
                 reasoning_content: None,
             };
             let choice = dynamo_protocols::types::ChatChoiceStream {
+                token_ids: None,
                 index: 0,
                 delta,
                 finish_reason: finish,
