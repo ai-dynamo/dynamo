@@ -364,6 +364,10 @@ def test_tts_prompt_len_propagates_estimator_errors(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(
+    audio_handler_module.Qwen3TTSPromptEmbedsBuilder is None,
+    reason="vLLM-Omni build has no Qwen3-TTS prompt estimator",
+)
 @pytest.mark.parametrize("has_codec_config", [True, False])
 async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
     """Base cloning runs vLLM-Omni's real estimator, which needs the ref code length."""

@@ -365,7 +365,6 @@ class AudioGenerationHandler:
         if req.ref_audio is not None:
             wav_list, sr = await self._resolve_ref_audio(req.ref_audio)
             tts_params["ref_audio"] = [[wav_list, sr]]
-            # Set before the passthrough merge so a client value cannot replace it.
             # An empty clip gets no length, so the estimator refuses it.
             codec_frame_rate = self._tts_codec_frame_rate
             if codec_frame_rate is not None and wav_list:
