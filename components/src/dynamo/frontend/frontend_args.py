@@ -822,7 +822,7 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Dial inference engines directly over their native API, with no "
                 "Dynamo sidecar beside them, instead of discovering Dynamo workers. "
-                "Requires --engine-url. For SGLang, routing, disaggregated prefill/decode serving "
+                "Requires --engine-url. Routing, disaggregated prefill/decode serving "
                 "and request migration work as they do with sidecars. Uses in-process "
                 "discovery, so --discovery-backend is ignored. The switch is explicit so that a "
                 "stray DYN_ENGINE_URLS fails startup instead of changing how the "
