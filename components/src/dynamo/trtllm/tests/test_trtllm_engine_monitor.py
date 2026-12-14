@@ -100,9 +100,22 @@ class _RankDeathEngine(_FakeEngine):
         self.passed_checks = 0
         self.dead_rank_check_threads = []
         self.fatal_error_thread = None
+        self._count_lock = threading.Lock()
+        self._running_checks = 0
+        self.max_running_checks = 0
 
     def check_health(self):
-        self.check_count += 1
+        with self._count_lock:
+            self.check_count += 1
+            self._running_checks += 1
+            self.max_running_checks = max(self.max_running_checks, self._running_checks)
+        try:
+            return self._check_health()
+        finally:
+            with self._count_lock:
+                self._running_checks -= 1
+
+    def _check_health(self):
         if not self.rank_dead.is_set():
             self.passed_checks += 1
             return True
@@ -371,15 +384,63 @@ def test_watchdog_exits_when_event_loop_is_blocked(monkeypatch, stop_method):
 
 
 _OVERDUE_CHECK_THREAD = "trtllm-overdue-health-check"
+_OVERDUE_WARNING = "No TRT-LLM health check has run for"
 
 
-async def _wait_for_passed_check(engine, timeout=1.0):
+def _record_overdue_attempts(monkeypatch):
+    """Record each time the watchdog finds a check overdue by time."""
+    attempts = []
+    run_overdue = TrtllmEngineMonitor._run_overdue_health_check
+
+    def record(self, wait):
+        attempts.append(time.monotonic())
+        run_overdue(self, wait)
+
+    monkeypatch.setattr(TrtllmEngineMonitor, "_run_overdue_health_check", record)
+    return attempts
+
+
+def _block_loop_until(condition, timeout=5.0):
+    """Block the calling thread, and so its event loop, until ``condition()``."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise AssertionError("timed out waiting with the event loop blocked")
+        time.sleep(0.01)
+
+
+async def _wait_until(condition, timeout=5.0):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    while engine.passed_checks < 1:
+    while not condition():
         if loop.time() >= deadline:
-            raise AssertionError("timed out waiting for a passing health check")
-        await asyncio.sleep(0)
+            raise AssertionError("timed out waiting with the event loop running")
+        await asyncio.sleep(0.01)
+
+
+def _record_async_checks(monkeypatch):
+    """Count the async monitor's health checks as they start and finish."""
+    counts = {"started": 0, "finished": 0}
+    run_health_check = TrtllmEngineMonitor._run_health_check
+
+    async def record(self):
+        counts["started"] += 1
+        try:
+            return await run_health_check(self)
+        finally:
+            counts["finished"] += 1
+
+    monkeypatch.setattr(TrtllmEngineMonitor, "_run_health_check", record)
+    return counts
+
+
+async def _wait_for_async_monitor_between_checks(async_checks):
+    """Wait until the async monitor has finished a check and not started the
+    next. Blocking the loop then leaves every later check to the watchdog."""
+    await _wait_until(
+        lambda: async_checks["finished"] >= 1
+        and async_checks["started"] == async_checks["finished"]
+    )
 
 
 @pytest.mark.timeout(10)
@@ -392,6 +453,7 @@ def test_watchdog_runs_overdue_health_check_when_event_loop_is_blocked(
     watchdog must run it and end the process, unless the worker is stopping."""
     monkeypatch.setattr(engine_monitor_module, "_OVERDUE_MARGIN_SECONDS", 0.1)
     exit_calls = _record_exit(monkeypatch)
+    async_checks = _record_async_checks(monkeypatch)
     engine = _RankDeathEngine()
     runtime = _FakeRuntime()
 
@@ -404,7 +466,7 @@ def test_watchdog_runs_overdue_health_check_when_event_loop_is_blocked(
             interval=0.1,
             shutdown_timeout=60.0,
         )
-        await _wait_for_passed_check(engine)
+        await _wait_for_async_monitor_between_checks(async_checks)
         if stop_method == "shutdown_event":
             shutdown_event.set()
         elif stop_method == "monitor_stop":
@@ -437,7 +499,7 @@ def test_watchdog_runs_overdue_health_check_when_event_loop_is_blocked(
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_watchdog_leaves_health_checks_to_a_running_event_loop(monkeypatch):
-    monkeypatch.setattr(engine_monitor_module, "_OVERDUE_MARGIN_SECONDS", 0.3)
+    monkeypatch.setattr(engine_monitor_module, "_OVERDUE_MARGIN_SECONDS", 0.5)
     engine = _FakeEngine([True])
     check_threads = []
     check_health = engine.check_health
@@ -449,11 +511,11 @@ async def test_watchdog_leaves_health_checks_to_a_running_event_loop(monkeypatch
     monkeypatch.setattr(engine, "check_health", record_thread)
     monitor = TrtllmEngineMonitor(engine, interval=0.2, shutdown_timeout=0.01)
 
-    # Longer than the 0.5 s after which a check would be overdue.
-    await asyncio.sleep(0.8)
+    # Five checks span at least four 0.2 s intervals, longer than the 0.7 s
+    # after which a check would be overdue.
+    await _wait_until(lambda: len(check_threads) >= 5)
     await monitor.stop()
 
-    assert len(check_threads) >= 3
     assert _OVERDUE_CHECK_THREAD not in check_threads
 
 
@@ -461,15 +523,18 @@ async def test_watchdog_leaves_health_checks_to_a_running_event_loop(monkeypatch
 def test_watchdog_runs_one_overdue_health_check_at_a_time(monkeypatch):
     monkeypatch.setattr(engine_monitor_module, "_OVERDUE_MARGIN_SECONDS", 0.1)
     exit_calls = _record_exit(monkeypatch)
+    attempts = _record_overdue_attempts(monkeypatch)
+    async_checks = _record_async_checks(monkeypatch)
     engine = _RankDeathEngine(records_fatal_error=False)
 
     async def block_loop_while_check_hangs():
         monitor = TrtllmEngineMonitor(engine, interval=0.1, shutdown_timeout=60.0)
-        await _wait_for_passed_check(engine)
+        await _wait_for_async_monitor_between_checks(async_checks)
         engine.rank_dead.set()
-        # Long enough for three overdue checks if they were not serialized.
-        time.sleep(0.6)
+        # The first overdue check hangs; wait for two more attempts.
+        _block_loop_until(lambda: len(attempts) >= 3)
         overdue_checks = engine.dead_rank_check_threads.count(_OVERDUE_CHECK_THREAD)
+        assert engine.max_running_checks == 1
         engine.release.set()
         await monitor.stop()
         return overdue_checks
@@ -485,15 +550,19 @@ def test_watchdog_runs_one_overdue_health_check_at_a_time(monkeypatch):
 def test_watchdog_logs_an_overdue_health_check_that_raises(monkeypatch, caplog):
     monkeypatch.setattr(engine_monitor_module, "_OVERDUE_MARGIN_SECONDS", 0.1)
     exit_calls = _record_exit(monkeypatch)
+    async_checks = _record_async_checks(monkeypatch)
     engine = _RankDeathEngine(
         records_fatal_error=False, error=RuntimeError("health check failed")
     )
 
     async def block_loop_while_check_raises():
         monitor = TrtllmEngineMonitor(engine, interval=0.1, shutdown_timeout=60.0)
-        await _wait_for_passed_check(engine)
+        await _wait_for_async_monitor_between_checks(async_checks)
         engine.rank_dead.set()
-        time.sleep(0.4)
+        _block_loop_until(
+            lambda: "TRT-LLM health check from the watchdog thread raised."
+            in caplog.text
+        )
         # Stop before the loop resumes, so the async monitor does not run a
         # raising check of its own.
         await monitor.stop()
@@ -503,6 +572,75 @@ def test_watchdog_logs_an_overdue_health_check_that_raises(monkeypatch, caplog):
     assert _OVERDUE_CHECK_THREAD in engine.dead_rank_check_threads
     assert "TRT-LLM health check from the watchdog thread raised." in caplog.text
     assert exit_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_watchdog_does_not_count_a_running_check_as_overdue(monkeypatch, caplog):
+    """A check that is still running is not overdue: while it runs, the
+    watchdog must not start another or warn that no check has run."""
+    monkeypatch.setattr(engine_monitor_module, "_OVERDUE_MARGIN_SECONDS", 0.1)
+    _record_exit(monkeypatch)
+    attempts = _record_overdue_attempts(monkeypatch)
+    engine = _RankDeathEngine(records_fatal_error=False)
+    # Every check hangs until released.
+    engine.rank_dead.set()
+    monitor = TrtllmEngineMonitor(
+        engine, interval=0.1, check_timeout=10.0, shutdown_timeout=0.01
+    )
+    try:
+        await _wait_until(lambda: engine.dead_rank_check_threads)
+        caplog.clear()
+        seen = len(attempts)
+        # The running check started no later than the monitor; the watchdog
+        # finds it overdue by time 0.2 s after that, once per poll.
+        await _wait_until(lambda: len(attempts) >= seen + 2)
+
+        assert len(engine.dead_rank_check_threads) == 1
+        assert _OVERDUE_WARNING not in caplog.text
+    finally:
+        # Stop before releasing, so the released check's False result does not
+        # reach the async monitor and shut the worker down.
+        await monitor.stop()
+        engine.release.set()
+
+
+@pytest.mark.timeout(10)
+def test_async_check_waits_for_a_running_overdue_check(monkeypatch):
+    """When the loop recovers while an overdue check is still running, the
+    async monitor's check must wait for it, not run TRT-LLM's check alongside
+    it; if it cannot start within check_timeout, the worker exits."""
+    monkeypatch.setattr(engine_monitor_module, "_OVERDUE_MARGIN_SECONDS", 0.1)
+    exit_calls = _record_exit(monkeypatch)
+    async_checks = _record_async_checks(monkeypatch)
+    engine = _RankDeathEngine(records_fatal_error=False)
+
+    async def recover_loop_while_overdue_check_hangs():
+        monitor = TrtllmEngineMonitor(
+            engine, interval=0.1, check_timeout=10.0, shutdown_timeout=60.0
+        )
+        await _wait_for_async_monitor_between_checks(async_checks)
+        # Only the next async check, which finds the overdue one hung, should
+        # time out; the passing checks before it must not.
+        monitor.check_timeout = 0.3
+        engine.rank_dead.set()
+        _block_loop_until(
+            lambda: _OVERDUE_CHECK_THREAD in engine.dead_rank_check_threads
+        )
+        await _wait_for_exit(exit_calls, timeout=5.0)
+        checks_while_hung = list(engine.dead_rank_check_threads)
+        engine.release.set()
+        await monitor.stop()
+        return checks_while_hung
+
+    try:
+        checks_while_hung = asyncio.run(recover_loop_while_overdue_check_hangs())
+
+        assert checks_while_hung == [_OVERDUE_CHECK_THREAD]
+        assert engine.max_running_checks == 1
+        assert exit_calls == [1]
+    finally:
+        engine.release.set()
 
 
 def test_fatal_exit_runs_once(monkeypatch):

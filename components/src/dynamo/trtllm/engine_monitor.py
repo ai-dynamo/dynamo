@@ -156,11 +156,12 @@ class TrtllmEngineMonitor:
         self.shutdown_timeout = health_config.shutdown_timeout
         self._monitor_task: Optional[asyncio.Task[None]] = None
         self._stop_watchdog = threading.Event()
-        # Monotonic time of the last health check started or finished by either
-        # the async monitor or the watchdog; the watchdog reads it to find an
-        # overdue check.
+        # Held while the async monitor or the watchdog runs a health check, so
+        # the two never overlap and a running check is never overdue.
+        self._check_lock = threading.Lock()
+        # Monotonic time the last health check finished; the watchdog reads it
+        # to find an overdue check.
         self._last_health_check = time.monotonic()
-        self._overdue_check: Optional[threading.Thread] = None
 
         if not engine.supports_health_check():
             logger.info(
@@ -203,13 +204,11 @@ class TrtllmEngineMonitor:
                     )
                     break
 
-                self._last_health_check = time.monotonic()
                 try:
                     healthy = await self._run_health_check()
                 except Exception as exc:
                     logger.error("TRT-LLM health check raised: %r", exc, exc_info=True)
                     healthy = False
-                self._last_health_check = time.monotonic()
 
                 if not healthy:
                     fatal_error = self.engine.get_health_check_fatal_error()
@@ -268,44 +267,63 @@ class TrtllmEngineMonitor:
     def _run_overdue_health_check(self, wait: float) -> None:
         """Run the health check the blocked async monitor cannot run.
 
-        TRT-LLM's check records a dead rank as the executor's fatal error, then
-        aborts pending requests and signals the remaining ranks, which can
-        block. So the check runs on its own thread, and the watchdog waits
-        until the check returns or records a fatal error, at most ``wait``
-        seconds.
+        Does nothing while a check is already running on either path. TRT-LLM's
+        check records a dead rank as the executor's fatal error, then aborts
+        pending requests and signals the remaining ranks, which can block. So
+        the check runs on its own thread, and the watchdog waits until the
+        check returns or records a fatal error, at most ``wait`` seconds.
         """
-        if self._overdue_check is not None and self._overdue_check.is_alive():
+        if not self._check_lock.acquire(blocking=False):
             return
         logger.warning(
             "No TRT-LLM health check has run for %.1f s; running one from the "
             "watchdog thread.",
             time.monotonic() - self._last_health_check,
         )
-        self._last_health_check = time.monotonic()
-        self._overdue_check = threading.Thread(
+        check = threading.Thread(
             target=self._check_health_off_loop,
             name="trtllm-overdue-health-check",
             daemon=True,
         )
-        self._overdue_check.start()
+        check.start()
         deadline = time.monotonic() + wait
         while (
-            self._overdue_check.is_alive()
+            check.is_alive()
             and self.engine.get_health_check_fatal_error() is None
             and time.monotonic() < deadline
         ):
-            self._overdue_check.join(_WATCHDOG_MIN_POLL_SECONDS)
+            check.join(_WATCHDOG_MIN_POLL_SECONDS)
 
     def _check_health_off_loop(self) -> None:
         try:
-            self.engine.check_health()
+            self._check_health_and_release()
         except Exception:
             # Re-raising would only reach threading.excepthook. The watchdog
             # acts on the fatal error the check records, not on its result.
             logger.exception("TRT-LLM health check from the watchdog thread raised.")
 
+    def _check_health_and_release(self) -> bool:
+        """Run ``engine.check_health()``; the caller holds ``_check_lock``."""
+        try:
+            return self.engine.check_health()
+        finally:
+            self._last_health_check = time.monotonic()
+            self._check_lock.release()
+
+    def _check_health_when_free(self) -> bool:
+        # Wait, at most check_timeout, for a check the watchdog is running
+        # instead of overlapping it.
+        timeout = (
+            min(self.check_timeout, threading.TIMEOUT_MAX)
+            if self.check_timeout > 0
+            else -1
+        )
+        if not self._check_lock.acquire(timeout=timeout):
+            raise TimeoutError("an earlier TRT-LLM health check is still running")
+        return self._check_health_and_release()
+
     async def _run_health_check(self) -> bool:
-        health_check = asyncio.to_thread(self.engine.check_health)
+        health_check = asyncio.to_thread(self._check_health_when_free)
         if self.check_timeout > 0:
             return await asyncio.wait_for(health_check, timeout=self.check_timeout)
         return await health_check
