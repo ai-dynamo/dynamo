@@ -699,14 +699,13 @@ async fn isolated(test: &str) -> bool {
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", test_name, "--nocapture"])
+        .env_clear()
+        .envs(dynamo_runtime::distributed_test_utils::isolated_test_env())
         .env("DYNAMO_ROUTING_HOP_TEST", test_name)
         .env("DYN_TCP_RPC_HOST", "127.0.0.1")
         .env("DYN_TCP_RPC_PORT", "0")
         .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
         .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
-        // CI's Datadog harness reruns a test in the same process, where the shared TCP
-        // listener stopped with the first run's runtime. Leave reruns to the parent.
-        .env("DD_CIVISIBILITY_ENABLED", "false")
         .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(30), child.output())
         .await

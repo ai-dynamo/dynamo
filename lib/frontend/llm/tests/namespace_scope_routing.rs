@@ -55,15 +55,14 @@ async fn in_fresh_process(name: &str) -> bool {
     let output = tokio::time::timeout(
         Duration::from_secs(45),
         tokio::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .envs(dynamo_runtime::distributed_test_utils::isolated_test_env())
             .args(["--exact", name, "--nocapture"])
             .env("DYNAMO_NAMESPACE_SCOPE_TEST", name)
             .env("DYN_TCP_RPC_HOST", "127.0.0.1")
             .env("DYN_TCP_RPC_PORT", "0")
             .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
             .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
-            // CI's Datadog harness reruns a test in the same process, where the shared TCP
-            // listener stopped with the first run's runtime. Leave reruns to the parent.
-            .env("DD_CIVISIBILITY_ENABLED", "false")
             .kill_on_drop(true)
             .output(),
     )

@@ -911,6 +911,8 @@ mod tests {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", test_name, "--nocapture"])
+                .env_clear()
+                .envs(dynamo_runtime::distributed_test_utils::isolated_test_env())
                 .env("DYNAMO_ROUTING_HOP_TEST", test_name)
                 // The debug routing future exceeds libtest's default 2 MiB stack.
                 .env("RUST_MIN_STACK", (4 * 1024 * 1024).to_string())
@@ -918,9 +920,6 @@ mod tests {
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
-                // CI's Datadog harness reruns a test in the same process, where the shared TCP
-                // listener stopped with the first run's runtime. Leave reruns to the parent.
-                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
@@ -1286,13 +1285,14 @@ mod tests {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", test_name, "--nocapture"])
+                .env_clear()
+                .envs(dynamo_runtime::distributed_test_utils::isolated_test_env())
                 .env("DYNAMO_ROUTING_HOP_TEST", test_name)
                 .env("RUST_MIN_STACK", (4 * 1024 * 1024).to_string())
                 .env("DYN_TCP_RPC_HOST", "127.0.0.1")
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
-                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
@@ -1638,13 +1638,14 @@ mod tests {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", test_name, "--nocapture"])
+                .env_clear()
+                .envs(dynamo_runtime::distributed_test_utils::isolated_test_env())
                 .env("DYNAMO_ROUTING_HOP_TEST", test_name)
                 .env("RUST_MIN_STACK", (4 * 1024 * 1024).to_string())
                 .env("DYN_TCP_RPC_HOST", "127.0.0.1")
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
-                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
@@ -2249,13 +2250,14 @@ mod tests {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", test_name, "--nocapture"])
+                .env_clear()
+                .envs(dynamo_runtime::distributed_test_utils::isolated_test_env())
                 .env("DYNAMO_ROUTING_HOP_TEST", test_name)
                 .env("RUST_MIN_STACK", (4 * 1024 * 1024).to_string())
                 .env("DYN_TCP_RPC_HOST", "127.0.0.1")
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
-                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             // Longer than the three scenarios' timed waits (up to 25 s each), so a
             // hang in one of them fails inside the child, whose output shows where
@@ -2293,13 +2295,14 @@ mod tests {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", test_name, "--nocapture"])
+                .env_clear()
+                .envs(dynamo_runtime::distributed_test_utils::isolated_test_env())
                 .env("DYNAMO_ROUTING_HOP_TEST", test_name)
                 .env("RUST_MIN_STACK", (4 * 1024 * 1024).to_string())
                 .env("DYN_TCP_RPC_HOST", "127.0.0.1")
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
-                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await

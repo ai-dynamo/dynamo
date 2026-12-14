@@ -1488,6 +1488,14 @@ mod nats_enablement_tests {
 pub mod distributed_test_utils {
     //! Common test helper functions for DistributedRuntime tests
 
+    /// Carry execution support into an isolated child, without test runner configuration.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn isolated_test_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+        ["PATH", "LD_LIBRARY_PATH", "HOME", "TMPDIR", "RUST_BACKTRACE"]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+    }
+
     /// Helper function to create a DRT instance for integration-only tests.
     /// Uses from_current to leverage existing tokio runtime
     /// Note: Settings are read from environment variables inside DistributedRuntime::from_settings
