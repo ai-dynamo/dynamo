@@ -22,6 +22,9 @@
 #
 # The pool is 8 GiB per GPU rank (16 ranks, 128 GiB) over TCP. The Mooncake master below must run in the same
 # namespace as the workers; apply this file as a whole.
+# Each decode worker also keeps a 32 GiB per GPU host KV tier (SimpleCPUOffloadConnector, lazy offload) after the
+# NIXL consumer and the pool connector, so prefixes evicted from GPU stay reusable for the turns it prefills
+# locally; its memory request covers the tier.
 #
 # The master is a bare Pod, as in the measured deployment. A restarted master starts with an empty pool, so a
 # Deployment would not keep the pool alive across a node loss; if you prefer one, wrap this spec in a Deployment with
@@ -326,7 +329,7 @@ spec:
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557","enable_kv_cache_events":true}'
           - --kv-transfer-config
-          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"save_decode_cache":true,"enable_lookup":false}}]}}'
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"save_decode_cache":true,"enable_lookup":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":34359738368,"lazy_offload":true}}]}}'
           - --model
           - deepseek-ai/DeepSeek-V4.1-Flash-1017
           - --revision
@@ -407,11 +410,11 @@ spec:
           resources:
             requests:
               cpu: '6'
-              memory: 240Gi
+              memory: 400Gi
               nvidia.com/gpu: '4'
             limits:
               cpu: '64'
-              memory: 640Gi
+              memory: 800Gi
               nvidia.com/gpu: '4'
           securityContext:
             runAsUser: 0
