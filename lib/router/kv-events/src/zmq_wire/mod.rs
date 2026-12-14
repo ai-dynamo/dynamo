@@ -97,13 +97,10 @@ pub struct ZmqEventNormalizer {
     full_block_workers: FxHashSet<WorkerWithDpRank>,
     /// Tokens after each block that the worker's registered block hashes
     /// cover. `None` when the source declares no lookahead; then every store
-    /// passes. See [`Self::with_hash_lookahead_tokens`]. The registered
-    /// source sets it, so a snapshot leaves it out.
-    #[serde(skip)]
+    /// passes. See [`Self::with_hash_lookahead_tokens`].
     hash_lookahead_tokens: Option<u32>,
     /// Workers already warned about a store with a different lookahead, so
     /// each worker warns once.
-    #[serde(skip)]
     lookahead_mismatch_workers: FxHashSet<WorkerWithDpRank>,
 }
 
