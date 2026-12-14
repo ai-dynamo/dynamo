@@ -417,6 +417,8 @@ jobs:
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       inline_compliance: true
+      extra_build_args: |
+        DYNAMO_VERSION=1.7.1-nemotron-3.5-decision-8b-post.1
       artifact_retention_days: '7'
       # Include cold multi-arch compilation and the later test-image/compliance stages.
       build_timeout_minutes: 90
