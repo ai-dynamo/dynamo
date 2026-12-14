@@ -696,17 +696,19 @@ fn worker_projection(c: &mut Criterion) {
 /// shared prefix, as a common system prompt leaves it. `overlap` passes the request's blocks,
 /// so the pass also finds each rank's overlap with its active prompts, which only `LOAD` rows
 /// read; `no_overlap` reads each rank's load alone, as the scheduler does when no policy
-/// component declares `LOAD`.
+/// component declares `LOAD`. Prompts are 2k, 8k and 128k tokens of 16-token blocks, the first
+/// half of each the shared prefix.
 fn worker_projection_active_prompts(c: &mut Criterion) {
-    const SHARED_BLOCKS: u64 = 64;
-    const SUFFIX_BLOCKS: u64 = 64;
     const REQUESTS_PER_RANK: u64 = 8;
 
     let mut group = c.benchmark_group("worker_projection_active_prompts");
     group.warm_up_time(Duration::from_secs(2));
     group.measurement_time(Duration::from_secs(5));
     group.sample_size(50);
-    for count in [2_048, 8_192] {
+    for (half_blocks, count) in [64, 256, 4_096]
+        .into_iter()
+        .flat_map(|half_blocks| [(half_blocks, 2_048), (half_blocks, 8_192)])
+    {
         let slots = dynamo_slot_tracker::ActiveSequencesMultiWorker::new(
             dynamo_slot_tracker::NoopSequencePublisher,
             16,
@@ -716,11 +718,11 @@ fn worker_projection_active_prompts(c: &mut Criterion) {
             "bench",
         );
         let now = tokio::time::Instant::now();
-        let shared: Vec<u64> = (0..SHARED_BLOCKS).collect();
-        let mut next_hash = SHARED_BLOCKS;
+        let shared: Vec<u64> = (0..half_blocks).collect();
+        let mut next_hash = half_blocks;
         let mut prompt = || {
-            let suffix = next_hash..next_hash + SUFFIX_BLOCKS;
-            next_hash += SUFFIX_BLOCKS;
+            let suffix = next_hash..next_hash + half_blocks;
+            next_hash += half_blocks;
             shared.iter().copied().chain(suffix).collect::<Vec<_>>()
         };
         for worker_id in 0..count {
@@ -743,7 +745,8 @@ fn worker_projection_active_prompts(c: &mut Criterion) {
         let query = prompt();
         let mut projections = FxHashMap::default();
         for (name, token_sequence) in [("overlap", Some(query.as_slice())), ("no_overlap", None)] {
-            group.bench_function(BenchmarkId::new(name, count), |b| {
+            let function = format!("{name}/{}k_tokens", half_blocks * 32 / 1024);
+            group.bench_function(BenchmarkId::new(function, count), |b| {
                 b.iter(|| {
                     slots.project_worker_loads_into(token_sequence, now, &mut projections, None);
                     black_box(&projections);
