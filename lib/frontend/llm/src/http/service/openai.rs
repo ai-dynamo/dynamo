@@ -684,6 +684,7 @@ impl ErrorMessage {
     pub fn _service_unavailable() -> ErrorResponse {
         let code = StatusCode::SERVICE_UNAVAILABLE;
         record_local_failure(ErrorClass::Unavailable);
+        tracing::warn!(status = %code, "Service is not ready");
         (
             code,
             Json(ErrorMessage {
@@ -706,6 +707,7 @@ impl ErrorMessage {
     pub fn service_unavailable_with_body(message: String) -> ErrorResponse {
         let code = StatusCode::SERVICE_UNAVAILABLE;
         record_local_failure(ErrorClass::Unavailable);
+        tracing::warn!(status = %code, %message, "Service unavailable");
         (
             code,
             Json(ErrorMessage {
@@ -1914,10 +1916,9 @@ async fn completions_single(
         // as Backend(InvalidArgument) and must remain an HTTP 400.
         let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
             .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
-                error_response
+            .inspect_err(|error_response| {
+                log_pre_commit_error(&request_id, error_response);
+                inflight_guard.mark_error(extract_error_type_from_response(error_response));
             })?;
 
         // Spans the whole fold, so it includes worker time.
@@ -3893,19 +3894,29 @@ pub(super) async fn until_client_disconnects<T>(
 
 /// Log a failed pre-commit check.
 ///
-/// A client that hung up is an expected outcome rather than a backend fault, so
-/// it must not raise the log level on a busy frontend.
+/// A client that hung up and a worker that sheds load are expected outcomes
+/// rather than backend faults, so they must not log at `error!` on a busy
+/// frontend.
 pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorResponse) {
     if error_response.1.metric_error_type == Some(ErrorType::Cancelled) {
         tracing::debug!(
             request_id,
             "Client disconnected before the first backend event"
         );
+    } else if error_response.1.is_overload() {
+        tracing::warn!(
+            request_id,
+            status = %error_response.0,
+            error_type = %error_response.1.error_type,
+            message = %error_response.1.message,
+            "Backend error detected"
+        );
     } else {
         tracing::error!(
             request_id,
             status = %error_response.0,
             error_type = %error_response.1.error_type,
+            message = %error_response.1.message,
             "Backend error detected"
         );
     }
@@ -5176,10 +5187,9 @@ async fn chat_completions(
         // Check first event for backend errors before aggregating (non-streaming only)
         let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
             .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
-                error_response
+            .inspect_err(|error_response| {
+                log_pre_commit_error(&request_id, error_response);
+                inflight_guard.mark_error(extract_error_type_from_response(error_response));
             })?;
 
         // Spans the whole fold, so it includes worker time; the per-token frontend
@@ -6030,10 +6040,9 @@ async fn responses(
         // Check first event for backend errors before aggregating (non-streaming only)
         let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
             .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
-                error_response
+            .inspect_err(|error_response| {
+                log_pre_commit_error(&request_id, error_response);
+                inflight_guard.mark_error(extract_error_type_from_response(error_response));
             })?;
 
         let response =
@@ -9494,11 +9503,14 @@ mod tests {
 
     /// Every server-error response logs its cause at the default level:
     /// capacity rejections at WARN, faults at ERROR, client errors below WARN.
+    /// Only faults log at ERROR, across the cause, access and request lines.
     #[test]
     fn server_error_responses_log_their_cause() {
         use dynamo_admission::host::{QueueLimitKind, QueueRejection};
         use dynamo_runtime::error::ErrorType as DynamoErrorType;
         use std::io::{Read, Seek, SeekFrom};
+        use std::time::Duration;
+        use tower_http::classify::ServerErrorsFailureClass;
 
         let _interest_guard = crate::test_utils::tracing_interest_guard();
         let mut output = tempfile::tempfile().unwrap();
@@ -9546,6 +9558,67 @@ mod tests {
                 let response = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
                 assert_eq!(response.0, status);
             }
+
+            // A capacity rejection that arrives as the first backend event.
+            let event = Annotated::<serde_json::Value> {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: None,
+                error: Some(
+                    DynamoError::builder()
+                        .error_type(DynamoErrorType::WorkerOverloaded)
+                        .message("first event: worker at capacity")
+                        .build(),
+                ),
+            };
+            let response = futures::executor::block_on(check_for_backend_error(
+                futures::stream::iter([event]),
+                BackendErrorCheck::UntilFirstEvent,
+            ))
+            .err()
+            .expect("a capacity rejection is an error");
+            assert_eq!(response.0, overload_status_code());
+            log_pre_commit_error("first-event-overload", &response);
+
+            // The access line, the tower-http failure hook, and the request
+            // record that follow an overload 503 and a fault.
+            for status in [overload_status_code(), StatusCode::SERVICE_UNAVAILABLE] {
+                let response = axum::http::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                crate::frontend_input::log_http_response(
+                    &response,
+                    Duration::ZERO,
+                    &tracing::Span::none(),
+                );
+                crate::frontend_input::log_http_failure(
+                    ServerErrorsFailureClass::StatusCode(status),
+                    Duration::ZERO,
+                    &tracing::Span::none(),
+                );
+            }
+            crate::frontend_input::log_http_failure(
+                ServerErrorsFailureClass::Error("body stream broke".to_string()),
+                Duration::ZERO,
+                &tracing::Span::none(),
+            );
+            let metrics = Arc::new(dynamo_metrics::request::Metrics::new());
+            for (request_id, error_type) in [
+                ("overloaded-request", ErrorType::Overload),
+                ("faulted-request", ErrorType::Internal),
+            ] {
+                metrics
+                    .clone()
+                    .create_inflight_guard(
+                        "model",
+                        dynamo_metrics::request::Endpoint::ChatCompletions,
+                        false,
+                        request_id,
+                    )
+                    .mark_error(error_type);
+            }
         });
         output.seek(SeekFrom::Start(0)).unwrap();
         let mut logs = String::new();
@@ -9578,6 +9651,44 @@ mod tests {
         assert!(fault.contains("status=500"), "{fault}");
 
         assert!(!logs.contains("bad sampling parameter"), "{logs}");
+
+        let first_event = line("Backend error detected");
+        assert!(
+            first_event.trim_start().starts_with("WARN"),
+            "{first_event}"
+        );
+        assert!(
+            first_event.contains("first-event-overload"),
+            "{first_event}"
+        );
+
+        let access: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("http response sent"))
+            .collect();
+        assert_eq!(access.len(), 2, "{logs}");
+        assert!(
+            access
+                .iter()
+                .all(|line| line.trim_start().starts_with("WARN")),
+            "{logs}"
+        );
+
+        let broken = line("body stream broke");
+        assert!(broken.trim_start().starts_with("ERROR"), "{broken}");
+        assert!(broken.contains("response failed"), "{broken}");
+
+        let overloaded = line("request completed request_id=overloaded-request");
+        assert!(overloaded.trim_start().starts_with("WARN"), "{overloaded}");
+        let faulted = line("request completed request_id=faulted-request");
+        assert!(faulted.trim_start().starts_with("ERROR"), "{faulted}");
+
+        // Only the faults log at ERROR.
+        let errors: Vec<_> = logs
+            .lines()
+            .filter(|line| line.trim_start().starts_with("ERROR"))
+            .collect();
+        assert_eq!(errors, [fault, broken, faulted], "{logs}");
     }
 
     #[test]

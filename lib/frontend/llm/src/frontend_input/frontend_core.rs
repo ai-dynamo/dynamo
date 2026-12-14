@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::Response;
+use axum::http::{Response, StatusCode};
 use dynamo_discovery::ModelManager;
 use dynamo_discovery::lora::register_lora_allocation_metrics;
 use dynamo_http_server::lifecycle::{InflightPermit, ServiceObserver};
@@ -477,7 +477,15 @@ pub(crate) fn log_http_response(
 ) {
     let status = response.status();
     let latency_ms = latency.as_millis();
-    if status.is_server_error() || status.is_client_error() {
+    // Load-shed and not-ready statuses are expected under load. The status
+    // cannot tell them from a fault (`DYN_HTTP_OVERLOAD_STATUS_CODE` may be
+    // 503), so the request's cause line carries the level for a fault.
+    if status == dynamo_error::http::overload_status_code()
+        || status == StatusCode::SERVICE_UNAVAILABLE
+        || status == StatusCode::TOO_MANY_REQUESTS
+    {
+        tracing::warn!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
+    } else if status.is_server_error() || status.is_client_error() {
         tracing::error!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
     } else {
         tracing::info!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");

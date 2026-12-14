@@ -2124,18 +2124,34 @@ impl Drop for InflightGuard {
                     // without a panic in a `Drop` impl.
                     ErrorType::None | ErrorType::Cancelled => "unknown error",
                 };
-                tracing::error!(
-                    request_id = %self.request_id,
-                    model = %self.model,
-                    endpoint = %self.endpoint,
-                    request_type = %self.request_type,
-                    status = %status_str,
-                    error_type = %self.error_type,
-                    error_detail = %detail,
-                    finish_reason = finish_reason.as_deref(),
-                    elapsed_ms = %elapsed_ms,
-                    "request completed"
-                );
+                // Load shedding is expected under load; keep `error!` for faults.
+                if self.error_type == ErrorType::Overload {
+                    tracing::warn!(
+                        request_id = %self.request_id,
+                        model = %self.model,
+                        endpoint = %self.endpoint,
+                        request_type = %self.request_type,
+                        status = %status_str,
+                        error_type = %self.error_type,
+                        error_detail = %detail,
+                        finish_reason = finish_reason.as_deref(),
+                        elapsed_ms = %elapsed_ms,
+                        "request completed"
+                    );
+                } else {
+                    tracing::error!(
+                        request_id = %self.request_id,
+                        model = %self.model,
+                        endpoint = %self.endpoint,
+                        request_type = %self.request_type,
+                        status = %status_str,
+                        error_type = %self.error_type,
+                        error_detail = %detail,
+                        finish_reason = finish_reason.as_deref(),
+                        elapsed_ms = %elapsed_ms,
+                        "request completed"
+                    );
+                }
             }
             RequestCompletion::Cancelled => {
                 tracing::info!(

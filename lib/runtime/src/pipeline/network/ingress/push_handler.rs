@@ -1606,7 +1606,9 @@ mod tests {
 
         for (error_type, expected) in [
             (ErrorType::WorkerOverloaded, tracing::Level::WARN),
+            (ErrorType::InvalidArgument, tracing::Level::WARN),
             (ErrorType::Cancelled, tracing::Level::DEBUG),
+            (ErrorType::DeadlineExceeded, tracing::Level::DEBUG),
             (ErrorType::Internal, tracing::Level::ERROR),
         ] {
             let levels = GenerateFailureLevels::default();
