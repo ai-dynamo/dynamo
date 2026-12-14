@@ -366,6 +366,8 @@ class AudioGenerationHandler:
             wav_list, sr = await self._resolve_ref_audio(req.ref_audio)
             if len(wav_list) < sr:
                 raise ValueError("Reference audio must be at least 1 second long")
+            if not 1000 <= sr <= 200000 or len(wav_list) < 1024:
+                raise ValueError("Invalid reference sample rate or sample count")
             tts_params["ref_audio"] = [[wav_list, sr]]
             codec_frame_rate = self._tts_codec_frame_rate
             if codec_frame_rate is not None:

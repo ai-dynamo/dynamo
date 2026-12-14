@@ -387,8 +387,8 @@ async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
     handler = _make_audio_handler(engine_client=engine_client)
     handler._tts_tokenizer = MagicMock(return_value={"input_ids": list(range(8))})
 
-    async def build(samples, extra_args=None):
-        wav = TestResolveRefAudio._wav_bytes(samples=samples, rate=24000)
+    async def build(samples, extra_args=None, rate=24000):
+        wav = TestResolveRefAudio._wav_bytes(samples=samples, rate=rate)
         req = NvCreateAudioSpeechRequest(
             input="A new sentence rendered from the reference voice.",
             task_type="Base",
@@ -403,6 +403,10 @@ async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
     for samples in (0, 768, 23999):
         with pytest.raises(ValueError, match="at least 1 second"):
             await build(samples, client_override)
+
+    for samples, rate in ((1000, 1000), (1023, 1000), (1024, 999), (384000, 384000)):
+        with pytest.raises(ValueError, match="sample rate or sample count"):
+            await build(samples, client_override, rate=rate)
 
     if not has_codec_config:
         # An unknown frame rate is still a client error, never a made-up length.
@@ -419,6 +423,9 @@ async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
         len(long_prompt["prompt_token_ids"]) - len(short_prompt["prompt_token_ids"])
         == 41
     )
+    for samples, rate in ((1024, 1000), (200000, 200000)):
+        prompt = await build(samples, rate=rate)
+        assert prompt["additional_information"]["ref_code_length"] == [13]
 
 
 class TestEngineInputsFromAudio:
