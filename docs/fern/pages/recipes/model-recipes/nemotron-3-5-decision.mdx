@@ -10,8 +10,8 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 <RecipeStyles />
 
 Serve Nemotron 3.5 Decision 8B through NVIDIA Dynamo's `/v1/decisions` and
-`/v1/systemone` APIs. One single-GPU vLLM worker prepares model inputs and scores
-decisions.
+`/v1/systemone` [decision APIs](../../reference/api/decision-apis.md).
+One single-GPU vLLM worker prepares model inputs and scores decisions.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -349,23 +349,24 @@ immutable.
 
 ### Reference Measurements
 
+The recipes target Dynamo’s `vllm-runtime:1.7.1-nemotron-3.5-decision-8b-post.1` image.
 Each point used AIPerf `0.13.0`, one GPU,
 one aggregated worker (TP1), concurrency **64**, a **4096-token state**, **8 questions with 4 choices each**
 per request, **64 warmups**, and **512 measured requests**.
 All 512 measured requests succeeded at every point. Batch-invariant mode and
-prefix caching were disabled.
+prefix caching were disabled. Latencies cover a complete eight-question request.
 
 <table className="dynamo-variant-table">
 <thead>
-<tr><th>GPU</th><th>Precision</th><th>Packing</th><th>Questions/s/GPU</th></tr>
+<tr><th>GPU</th><th>Precision</th><th>Packing</th><th>Questions/s/GPU</th><th>Request p50 (s)</th><th>Request p99 (s)</th></tr>
 </thead>
 <tbody>
-<tr data-highlight-sku="gb300"><td>GB300</td><td>NVFP4</td><td>Packed</td><td>214.39</td></tr>
-<tr data-highlight-sku="gb300"><td>GB300</td><td>NVFP4</td><td>Unpacked</td><td>39.93</td></tr>
-<tr data-highlight-sku="rtx6000-pro"><td>RTX PRO 6000</td><td>NVFP4</td><td>Packed</td><td>43.27</td></tr>
-<tr data-highlight-sku="rtx6000-pro"><td>RTX PRO 6000</td><td>NVFP4</td><td>Unpacked</td><td>6.58</td></tr>
-<tr data-highlight-sku="h100"><td>H100</td><td>BF16</td><td>Packed</td><td>56.29</td></tr>
-<tr data-highlight-sku="h100"><td>H100</td><td>BF16</td><td>Unpacked</td><td>8.78</td></tr>
+<tr data-highlight-sku="gb300"><td>GB300</td><td>NVFP4</td><td>Packed</td><td>239.30</td><td>2.048</td><td>3.103</td></tr>
+<tr data-highlight-sku="gb300"><td>GB300</td><td>NVFP4</td><td>Unpacked</td><td>40.26</td><td>12.641</td><td>13.394</td></tr>
+<tr data-highlight-sku="rtx6000-pro"><td>RTX PRO 6000</td><td>NVFP4</td><td>Packed</td><td>61.34</td><td>8.006</td><td>11.207</td></tr>
+<tr data-highlight-sku="rtx6000-pro"><td>RTX PRO 6000</td><td>NVFP4</td><td>Unpacked</td><td>10.13</td><td>50.339</td><td>53.357</td></tr>
+<tr data-highlight-sku="h100"><td>H100</td><td>BF16</td><td>Packed</td><td>56.68</td><td>8.818</td><td>13.136</td></tr>
+<tr data-highlight-sku="h100"><td>H100</td><td>BF16</td><td>Unpacked</td><td>8.83</td><td>57.799</td><td>61.206</td></tr>
 </tbody>
 </table>
 
@@ -373,11 +374,14 @@ prefix caching were disabled.
 
 The Decision Index 0.3 public suite was evaluated through Dynamo's
 `/v1/systemone` API on one GB300 GPU. Each run covered all **140,178 cases** across **43 datasets**, with no request errors.
+The runs used `state_sees_own_question` (unpacked), with batch-invariant mode disabled.
+The checkpoint revisions below identify these reference accuracy measurements.
+Packed accuracy is not reported here.
 
-| Precision | Public Score |
-| --- | --- |
-| BF16 | **70.80** |
-| NVFP4 | **70.32** |
+| Precision | Checkpoint Revision | Public Score |
+| --- | --- | --- |
+| BF16 | `9a84cf33bffc715b9b7cf2fb2004c19a0ea62507` | **70.80** |
+| NVFP4 | `6570924e067f8855e55c3ac971d67403351b0ff0` | **70.32** |
 
 ## Notes
 

@@ -43,6 +43,7 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
 <input className="dynamo-filter-input" type="radio" id="hardware-h200" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-gb200" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-gb300" name="hardware" />
+<input className="dynamo-filter-input" type="radio" id="hardware-rtx6000-pro" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-b200" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-b300" name="hardware" />
 
@@ -90,7 +91,8 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
 <label className="dynamo-recipe-chip" htmlFor="hardware-b200">B200</label>
 <label className="dynamo-recipe-chip" htmlFor="hardware-b300">B300</label>
 <label className="dynamo-recipe-chip" htmlFor="hardware-gb200">GB200</label>
-<label className="dynamo-recipe-chip" htmlFor="hardware-gb300">GB300</label></div></div>
+<label className="dynamo-recipe-chip" htmlFor="hardware-gb300">GB300</label>
+<label className="dynamo-recipe-chip" htmlFor="hardware-rtx6000-pro">RTX PRO 6000</label></div></div>
 </div>
 
 <div className="dynamo-model-grid" data-recipe-card-grid>
@@ -257,7 +259,7 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>TRT-LLM</span><span>2-8x GPU</span><span>Static ISL-OSL</span></div>
   <a className="dynamo-card-link" href="qwen3-32b-fp8.mdx" aria-label="Open the Qwen3-32B FP8 recipe">Open recipe</a>
   </div>
-  <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="vllm" data-hardware="gb300 blackwell h100" data-technique="aggregated" data-workload="decision" data-targets="vllm-agg-gb300-nvfp4 vllm-agg-rtx6000-pro-nvfp4 vllm-agg-h100-bf16">
+  <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="vllm" data-hardware="gb300 rtx6000-pro h100" data-technique="aggregated" data-workload="decision" data-targets="vllm-agg-gb300-nvfp4 vllm-agg-rtx6000-pro-nvfp4 vllm-agg-h100-bf16">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/nvidia.webp" alt="" />
       <div><h3>Nemotron 3.5 Decision 8B</h3><p>NVIDIA</p></div>

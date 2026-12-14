@@ -70,6 +70,7 @@ These recipes demonstrate aggregated or disaggregated serving:
 | **[Kimi-K2.6](kimi-k2.6/vllm/)** | vLLM | Aggregated | 4x B200 / 8x H200 | ✅ | ✅ | MoE, NVFP4+FP8 KV (B200) / INT4 (H200), TP4/TP8, EAGLE3 MLA spec decode, LMCache CPU offload; text+image, chat + agentic profiles | ❌ |
 | **[Inkling 2 Mini](inkling-2-mini/README.md)** | SGLang | Agg + Disagg | 2x / 4x B200; 2x / 4x VR200 | ✅ | ❌ | Multimodal thinking MoE, NVFP4; see the Fern recipe page | ❌ |
 | **[Mistral Large 4](mistral-large-4/README.md)** | vLLM | Agg + Disagg | 8x / 16x GB300; 4x / 8x VR200 | ✅ | ❌ | 1051B-A54B MoE, NVFP4, 1M ctx, DSpark, native CPU KV offload, KV-aware routing with session affinity, Mistral tool-call and reasoning parsers; GB300 recipes run the hybrid KV cache manager off | ❌ |
+| **[Nemotron 3.5 Decision 8B](nemotron-3.5-decision/)** | vLLM | Aggregated | 1x GB300 / RTX PRO 6000 / H100 | ✅ | ✅ | NVFP4 on GB300 and RTX PRO 6000; BF16 on H100. Native decision scoring; requires a custom runtime image. | ❌ |
 | **[Nemotron-3-Super](nemotron-3-super/vllm/)** | vLLM | Aggregated | 4x B200 / 4x H200 | ✅ | ✅ | ~120B hybrid Mamba/Attention/MoE (~12B active), NVFP4 (B200) / FP8 (H200) + FP8 KV, TP4+EP, MTP, KV-aware routing; chat + agentic profiles | ❌ |
 | **[Nemotron-3-Ultra](nemotron-3-ultra/vllm/)** | vLLM | Agg + Disagg | B200 / GB200 / H200 | ✅ | ✅ | Optimized agentic profiles for native 256K and opt-in 1M context; NVFP4 + FP8, MTP, and KV-aware routing |
 | **[Qwen3.8-Flash-Next](qwen3.8-flash-next/)** | vLLM | Agg + Disagg | 4x B200 / 8x B200 / 12x B200 | ✅ | ✅ | Multimodal (text+image+video) ultra-sparse MoE (125B / 6B active) with GDN+QSA hybrid attention, 51B N-gram embedding offload to host RAM, Inferact NVFP4 weights, TP4+EP, MTP3 spec decode, KV-aware routing, reasoning + tool calling (`qwen3_coder`); agentic profile | ❌ |
@@ -99,7 +100,6 @@ These recipes are under active development and may require additional setup step
 
 | Model | Framework | Mode | GPUs | Deployment | Notes |
 |-------|-----------|------|------|------------|-------|
-| **[Nemotron 3.5 Decision 8B](nemotron-3.5-decision/)** | vLLM | Aggregated | 1x GB300 / RTX PRO 6000 / H100 | ✅ | NVFP4 on GB300 and RTX PRO 6000; BF16 on H100. Native decision scoring; requires a custom runtime image. |
 | **[Kimi-K3.1-Pro](kimi-k3.1-pro/)** | vLLM / SGLang | Aggregated / Disaggregated | 16x B200 / 8–24x GB300 / 16–24x VR200 | ✅ | vLLM text benchmarks; GB300 multimodal overlays; B200/VR200 DSpark with separate synthetic-acceptance benchmark variants. SGLang is GB300-only and functional-only. |
 | **[Motif-3 NVFP4](motif-3/)** | vLLM | Aggregated / Disaggregated 3P1D | 2x / 8x B200 | ✅ | TP2 per worker, expert parallelism, MTP2, FP8 KV cache; KV-aware routing and NIXL for disaggregation |
 | **[Gemma-4-31B](gemma4-31b/)** | TensorRT-LLM | Aggregated | 8x B200 / 8x GB200 / 8x H200 | ✅ | NVFP4 + FP8 KV on B200/GB200; BF16 + 16-bit KV and TP4 on H200; KV-aware routing; MTP on B200/GB200, not yet verified on H200; agentic profile |

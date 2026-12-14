@@ -9,8 +9,8 @@ model:
   name: NVIDIA-Nemotron-3.5-Decision-8B
   hf_id: nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4
   precision: NVFP4 or BF16
-status: experimental
-maintainer: null
+status: validated
+maintainer: Fadi Saady
 targets:
 - id: vllm-agg-gb300-nvfp4
   recommended: false
@@ -37,7 +37,7 @@ targets:
     asset: recipes/nemotron-3.5-decision/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'Measured at concurrency 64: 214.39 questions/s packed and 39.93 unpacked;
+    summary: 'Measured at concurrency 64: 239.30 questions/s packed and 40.26 unpacked;
       one GPU, 4096-token state, eight questions/request.'
 - id: vllm-agg-rtx6000-pro-nvfp4
   recommended: false
@@ -64,9 +64,8 @@ targets:
     asset: recipes/nemotron-3.5-decision/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'Measured at concurrency 64: 43.27 questions/s packed and 6.58 unpacked; one
-      GPU, 4096-token state, eight questions/request.
-      Software thermal throttling was observed.'
+    summary: 'Measured at concurrency 64: 61.34 questions/s packed and 10.13 unpacked; one
+      GPU, 4096-token state, eight questions/request.'
 - id: vllm-agg-h100-bf16
   recommended: false
   badge: functional
@@ -92,12 +91,6 @@ targets:
     asset: recipes/nemotron-3.5-decision/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'Measured at concurrency 64: 56.29 questions/s packed and 8.78 unpacked; one
+    summary: 'Measured at concurrency 64: 56.68 questions/s packed and 8.83 unpacked; one
       GPU, 4096-token state, eight questions/request.'
 related_benchmarks: []
-gaps:
-- Pin the published multi-architecture digest for release 1.7.1-nemotron-3.5-decision-8b-post.1.
-- The portable manifests require qualification with the final release images and cluster overlays.
-- The RTX PRO 6000 serving configuration was exercised outside Kubernetes; its DGD requires target-cluster
-  validation.
-- Maintainer not assigned.
