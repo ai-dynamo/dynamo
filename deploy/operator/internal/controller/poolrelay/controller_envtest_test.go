@@ -417,6 +417,29 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 			t.Fatalf("clusterId %q with globalDiscovery set = %v: want valid = %v, got %v", tc.clusterID, tc.globalDiscovery != nil, tc.valid, err)
 		}
 	}
+	t.Log("The API server takes export unset, None or ServiceExport, and no product name or other spelling")
+	for _, tc := range []struct {
+		export v1alpha1.DynamoPoolRelayExport
+		valid  bool
+	}{
+		{"", true},
+		{v1alpha1.DynamoPoolRelayExportNone, true},
+		{v1alpha1.DynamoPoolRelayExportServiceExport, true},
+		{"none", false},
+		{"serviceexport", false},
+		{"ServiceExports", false},
+		{" ServiceExport", false},
+		{"mcs", false},
+		{"karmada", false},
+		{"Karmada", false},
+	} {
+		candidate := relay.DeepCopy()
+		candidate.Name = "export"
+		candidate.Spec.Export = tc.export
+		if err := apiClient.Create(ctx, candidate, client.DryRunAll); tc.valid && err != nil || !tc.valid && !apierrors.IsInvalid(err) {
+			t.Fatalf("export %q: want valid = %v, got %v", tc.export, tc.valid, err)
+		}
+	}
 	dgdMeta := metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}
 	dgd := &v1beta1.DynamoGraphDeployment{
 		ObjectMeta: dgdMeta,

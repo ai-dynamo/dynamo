@@ -273,16 +273,14 @@ dynamo-operator:
         # when tlsMode is "MUTUAL".
         caCertificates: ""
 
-    # Exports of Global Router pools through the Kubernetes Multi-Cluster
-    # Services (MCS) API, for the Global Discovery Service's Kubernetes stores.
+    # The deprecated setting that exported Global Router pools before each
+    # DynamoPoolRelay's `spec.export` said whether its pool is exported.
     multiCluster:
-      # -- MCS implementation that imports the exports: "mcs" for the SIG
-      # Multicluster API or "karmada". For each DGD with a DynamoPoolRelay of
-      # the same name, the operator then creates a ServiceExport for
-      # `<DGD name>-pool-relay` and for each frontend component's Service.
-      # Needs the multicluster.x-k8s.io/v1alpha1 ServiceExport API in this
-      # cluster. Empty exports nothing; clearing it leaves earlier exports in
-      # place until their DynamoPoolRelays are deleted.
+      # -- Deprecated: set `spec.export: ServiceExport` on each DynamoPoolRelay
+      # instead. Set to either of its values, it exports each DynamoPoolRelay
+      # that leaves `spec.export` unset, and the operator then refuses to start
+      # without the multicluster.x-k8s.io ServiceExport API. Clearing it
+      # withdraws those exports.
       mcsImplementation: ""
 
     # Metrics configuration

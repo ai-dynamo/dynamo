@@ -20,12 +20,13 @@ through `POST /routers`.
 - `registrations` (default): the pools that Pool Relays register while their leases last. Router
   replicas come from repeated `--router <id>=<url>` flags by default. Set
   `--router-discovery registrations` for leased router self-registration.
-- `karmada` or `mcs`: the EndpointSlices that Multi-Cluster Services imports, named the Karmada way or
-  the standard way. A pool is listed while MCS imports a Ready Pool Relay endpoint for it. MCS
-  supplies the addresses. The region comes from the imported slice's `topology.kubernetes.io/region`
-  label when the MCS implementation sets it, then from the member `Cluster`'s `spec.region` with
-  Karmada, then from `--cluster-region`, and is otherwise the cluster's name. These modes take no
-  registrations: `POST /pools` answers 501, and `GET /routers` tells Pool Relays not to call it. A pool
+- `mcs`: the EndpointSlices that Multi-Cluster Services imports, read by their standard
+  `multicluster.kubernetes.io` labels, or by the names of an implementation that sets none, such as
+  Karmada. A pool is listed while MCS imports a Ready Pool Relay endpoint for it. MCS supplies the
+  addresses. The region comes from the imported slice's `topology.kubernetes.io/region` label when
+  the MCS implementation sets it, then from `--cluster-region`, and is otherwise the cluster's name.
+  This mode takes no registrations: `POST /pools` answers 501, and `GET /routers` tells Pool Relays
+  not to call it. The deprecated value `karmada` works as `mcs`, with a warning at startup. A pool
   or router that leaves stays listed for a minute. If MCS deleted its EndpointSlices one at a time
   within a minute, with no update or relist in between, it stays listed as it was before the first
   deletion. A list is partial while the MCS watch keeps failing, and for a minute after it empties
@@ -37,8 +38,8 @@ through `POST /routers`.
 Enable `--pool-discovery registrations --router-discovery registrations` to accept
 `POST /routers`. The body is `{"replica":"cluster/pod-uid","url":"http://10.42.0.5:50051"}`;
 the reply is the same heartbeat interval and lease as `POST /pools`. Static `--router` flags
-conflict with this mode. MCS/Karmada continue discovering router endpoints through EndpointSlices
-and return 501 for router registration.
+conflict with this mode. `--pool-discovery mcs` discovers router endpoints through EndpointSlices
+and returns 501 for router registration.
 
 ```bash
 global-discovery-service --pool-discovery registrations --router-discovery registrations \
@@ -111,4 +112,4 @@ cargo run -p dynamo-global-discovery-service -- \
 - [Configuration reference](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/reference/components/global-discovery-service-configuration.md):
   every flag, the HTTP endpoints, and the DynamoDB item layout.
 - Example manifest: [`container/global-discovery-service.yaml`](../../../container/global-discovery-service.yaml)
-  (pools from Karmada).
+  (pools from MCS, such as Karmada).

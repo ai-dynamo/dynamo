@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // MultiClusterExport exports the PoolRelay and frontend Services of each DGD
@@ -17,28 +19,43 @@ import (
 // Experimental since: v1.7.0
 // Beta since: N/A
 // GA since: N/A
-// Configuration: multiCluster.mcsImplementation, and a DynamoPoolRelay named
-// after each pool's DGD
-// Auto-detection: N/A; API availability is verified when an implementation is configured
-// Requires: an MCS implementation, such as Karmada, serving
-// multicluster.x-k8s.io/v1alpha1 ServiceExport resources
-// Default: false
+// Configuration: spec.export of each DynamoPoolRelay; the deprecated
+// multiCluster.mcsImplementation exports the relays that leave it unset
+// Auto-detection: multicluster.x-k8s.io ServiceExport resources at v1beta1 or v1alpha1
+// Requires: an MCS implementation serving multicluster.x-k8s.io ServiceExport resources
+// Default: true when the ServiceExport API is detected; false otherwise
 const MultiClusterExport Name = "multiClusterExport"
 
-// resolveMultiClusterExport verifies API availability for a configured MCS
-// implementation and returns the multicluster.x-k8s.io version at which the
-// cluster serves ServiceExports. A nil config retains the native
-// discovery-unavailable error.
-func resolveMultiClusterExport(ctx context.Context, config *rest.Config) (string, error) {
-	// Every supported implementation reads the SIG Multicluster ServiceExport.
-	const version = "v1alpha1"
-	available, err := detectAPIAvailability(ctx, config, "multicluster.x-k8s.io", version, "serviceexports")
-	if err != nil {
-		return "", err
+// serviceExportVersions are the multicluster.x-k8s.io versions of ServiceExport
+// that the operator can read and write, most preferred first.
+var serviceExportVersions = []string{"v1beta1", "v1alpha1"}
+
+// resolveMultiClusterExport returns the most preferred version at which the
+// cluster serves ServiceExports, or "" when it serves none. The deprecated
+// setting multiCluster.mcsImplementation, when set, requires one. A nil config
+// retains the native discovery-unavailable error.
+func resolveMultiClusterExport(
+	ctx context.Context,
+	config *rest.Config,
+	implementation configv1alpha1.MCSImplementation,
+) (string, error) {
+	if implementation != configv1alpha1.MCSImplementationNone {
+		log.FromContext(ctx).Info("multiCluster.mcsImplementation is deprecated and will be removed: set spec.export "+
+			"to ServiceExport on each DynamoPoolRelay that is to stay exported, then clear the setting",
+			"mcsImplementation", implementation)
 	}
-	if !available {
-		return "", errors.New("multiCluster.mcsImplementation is set but the multicluster.x-k8s.io/v1alpha1 " +
-			"ServiceExport API was not detected in the cluster")
+	for _, version := range serviceExportVersions {
+		available, err := detectAPIAvailability(ctx, config, "multicluster.x-k8s.io", version, "serviceexports")
+		if err != nil {
+			return "", err
+		}
+		if available {
+			return version, nil
+		}
 	}
-	return version, nil
+	if implementation != configv1alpha1.MCSImplementationNone {
+		return "", errors.New("multiCluster.mcsImplementation is set but the multicluster.x-k8s.io " +
+			"ServiceExport API was not detected in the cluster at v1beta1 or v1alpha1")
+	}
+	return "", nil
 }

@@ -106,12 +106,15 @@ func newExportTestDGD(name string, frontends ...string) *v1beta1.DynamoGraphDepl
 	return dgd
 }
 
-// newExportTestRelay returns the Relay that makes dgd a pool of cluster east.
+// newExportTestRelay returns the Relay that makes dgd a pool of cluster east,
+// exported with ServiceExports.
 func newExportTestRelay(dgd *v1beta1.DynamoGraphDeployment) *v1alpha1.DynamoPoolRelay {
-	return &v1alpha1.DynamoPoolRelay{
+	relay := &v1alpha1.DynamoPoolRelay{
 		Name: dgd.Name, Namespace: dgd.Namespace, UID: uuid.NewUUID(),
 		Spec: relaySpec("east"),
 	}
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
+	return relay
 }
 
 // ownedExport returns the export at version of the Service named name that relay
@@ -180,23 +183,17 @@ func exportNames(exports []unstructured.Unstructured) []string {
 	return names
 }
 
-// newExportTestReconciler returns the Relay controller with the pool's exports on
-// for implementation, reading and writing exports at version through c.
-func newExportTestReconciler(
-	c client.WithWatch,
-	recorder events.EventRecorder,
-	implementation configv1alpha1.MCSImplementation,
-	version string,
-) *reconciler {
+// newExportTestReconciler returns the Relay controller with the pool's exports on,
+// reading and writing exports at version through c, without the deprecated
+// setting multiCluster.mcsImplementation.
+func newExportTestReconciler(c client.WithWatch, recorder events.EventRecorder, version string) *reconciler {
 	return &reconciler{
-		Client: c,
-		scheme: c.Scheme(),
+		Client:   c,
+		scheme:   c.Scheme(),
+		recorder: recorder,
 		exports: &exportSettings{
-			cache:    c,
-			recorder: recorder,
-			config: &configv1alpha1.OperatorConfiguration{
-				MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: implementation},
-			},
+			cache:  c,
+			config: &configv1alpha1.OperatorConfiguration{},
 			runtimeConfig: &commoncontroller.RuntimeConfig{
 				Gate: features.Gates{MultiClusterExport: true, ServiceExportVersion: version},
 			},
@@ -236,17 +233,17 @@ func countReasons(recorded []string, reason string) int {
 }
 
 func TestReconcileExports(t *testing.T) {
-	// <name>-pool-relay is 56 characters, one more than Karmada imports;
-	// <name>-frontend is 54.
+	// <name>-pool-relay is 56 characters, one more than some MCS implementations
+	// import; <name>-frontend is 54. <limit>-pool-relay is 55.
 	longName := strings.Repeat("a", 45)
+	limit := strings.Repeat("a", 44)
 
 	for _, tc := range []struct {
-		name           string
-		dgdName        string
-		frontends      []string
-		implementation configv1alpha1.MCSImplementation
-		ownedBefore    []string
-		foreign        []string
+		name        string
+		dgdName     string
+		frontends   []string
+		ownedBefore []string
+		foreign     []string
 		// ownedByAnother are exports that another Relay controls.
 		ownedByAnother []string
 		// elsewhere are a user's exports in namespace other.
@@ -265,93 +262,82 @@ func TestReconcileExports(t *testing.T) {
 		{
 			name:    "a pool exports its PoolRelay and frontend Services",
 			dgdName: "green", frontends: []string{"Frontend"},
-			implementation: configv1alpha1.MCSImplementationKarmada,
-			wantOwned:      []string{"green-pool-relay", "green-frontend"},
-			wantReasons:    []string{"CreateServiceExport", "CreateServiceExport"},
-			wantCondition:  reasonExported,
+			wantOwned:     []string{"green-pool-relay", "green-frontend"},
+			wantReasons:   []string{"CreateServiceExport", "CreateServiceExport"},
+			wantCondition: reasonExported,
 		},
 		{
 			name:    "each frontend component's Service is exported under its own name",
 			dgdName: "green", frontends: []string{"Frontend", "Web.v2"},
-			implementation: configv1alpha1.MCSImplementationStandard,
-			wantOwned:      []string{"green-pool-relay", "green-frontend", "green-web-v2"},
-			wantReasons:    []string{"CreateServiceExport", "CreateServiceExport", "CreateServiceExport"},
-			wantCondition:  reasonExported,
+			wantOwned:     []string{"green-pool-relay", "green-frontend", "green-web-v2"},
+			wantReasons:   []string{"CreateServiceExport", "CreateServiceExport", "CreateServiceExport"},
+			wantCondition: reasonExported,
 		},
 		{
 			name:    "a renamed frontend's export moves to its new Service",
 			dgdName: "green", frontends: []string{"Web"},
-			implementation: configv1alpha1.MCSImplementationKarmada,
-			ownedBefore:    []string{"green-pool-relay", "green-frontend"},
-			wantOwned:      []string{"green-pool-relay", "green-web"},
-			wantReasons:    []string{"CreateServiceExport", "DeleteServiceExport"},
-			wantCondition:  reasonExported,
+			ownedBefore:   []string{"green-pool-relay", "green-frontend"},
+			wantOwned:     []string{"green-pool-relay", "green-web"},
+			wantReasons:   []string{"CreateServiceExport", "DeleteServiceExport"},
+			wantCondition: reasonExported,
 		},
 		{
-			name:           "a pool without a frontend exports its PoolRelay Service and warns",
-			dgdName:        "green",
-			implementation: configv1alpha1.MCSImplementationStandard,
-			wantOwned:      []string{"green-pool-relay"},
-			wantReasons:    []string{"CreateServiceExport", reasonNoFrontend},
-			wantCondition:  reasonNoFrontend,
+			name:          "a pool without a frontend exports its PoolRelay Service and warns",
+			dgdName:       "green",
+			wantOwned:     []string{"green-pool-relay"},
+			wantReasons:   []string{"CreateServiceExport", reasonNoFrontend},
+			wantCondition: reasonNoFrontend,
 		},
 		{
 			// A Service name has at most 63 characters, and the operator does not
 			// shorten the names of the frontends' Services.
 			name:    "a frontend Service name that no Service can have is not exported",
 			dgdName: "green", frontends: []string{"Frontend", strings.Repeat("w", 60)},
-			implementation: configv1alpha1.MCSImplementationKarmada,
-			wantOwned:      []string{"green-pool-relay", "green-frontend"},
-			wantReasons:    []string{"CreateServiceExport", "CreateServiceExport", reasonInvalidServiceName},
-			wantCondition:  reasonInvalidServiceName,
+			wantOwned:     []string{"green-pool-relay", "green-frontend"},
+			wantReasons:   []string{"CreateServiceExport", "CreateServiceExport", reasonInvalidServiceName},
+			wantCondition: reasonInvalidServiceName,
 		},
 		{
 			name:    "an export a user created is neither adopted nor deleted",
 			dgdName: "green", frontends: []string{"Frontend"},
-			implementation: configv1alpha1.MCSImplementationKarmada,
-			foreign:        []string{"green-frontend"},
-			wantOwned:      []string{"green-pool-relay"},
-			wantReasons:    []string{"CreateServiceExport"},
-			wantCondition:  reasonExported,
+			foreign:       []string{"green-frontend"},
+			wantOwned:     []string{"green-pool-relay"},
+			wantReasons:   []string{"CreateServiceExport"},
+			wantCondition: reasonExported,
 		},
 		{
 			name:    "another Relay's export of a Service the pool no longer has is left alone",
 			dgdName: "green", frontends: []string{"Frontend"},
-			implementation: configv1alpha1.MCSImplementationStandard,
 			ownedByAnother: []string{"green-old"},
 			wantOwned:      []string{"green-pool-relay", "green-frontend"},
 			wantReasons:    []string{"CreateServiceExport", "CreateServiceExport"},
 			wantCondition:  reasonExported,
 		},
 		{
-			name:    "Karmada skips a Service name it cannot import",
+			name:    "a Service name longer than some MCS implementations import is not exported",
 			dgdName: longName, frontends: []string{"Frontend"},
-			implementation: configv1alpha1.MCSImplementationKarmada,
-			wantOwned:      []string{longName + "-frontend"},
-			wantReasons:    []string{"CreateServiceExport", reasonServiceNameTooLong},
-			wantCondition:  reasonServiceNameTooLong,
+			wantOwned:     []string{longName + "-frontend"},
+			wantReasons:   []string{"CreateServiceExport", reasonServiceNameTooLong},
+			wantCondition: reasonServiceNameTooLong,
 		},
 		{
-			name:    "standard MCS exports the same long names",
-			dgdName: longName, frontends: []string{"Frontend"},
-			implementation: configv1alpha1.MCSImplementationStandard,
-			wantOwned:      []string{longName + "-pool-relay", longName + "-frontend"},
-			wantReasons:    []string{"CreateServiceExport", "CreateServiceExport"},
-			wantCondition:  reasonExported,
+			name:    "a Service name of 55 characters is exported",
+			dgdName: limit, frontends: []string{"Frontend"},
+			wantOwned:     []string{limit + "-pool-relay", limit + "-frontend"},
+			wantReasons:   []string{"CreateServiceExport", "CreateServiceExport"},
+			wantCondition: reasonExported,
 		},
 		{
-			name:    "Karmada withdraws the Relay's export of a Service name it cannot import",
+			name:    "the Relay withdraws its export of a Service name longer than some MCS implementations import",
 			dgdName: longName, frontends: []string{"Frontend"},
-			implementation: configv1alpha1.MCSImplementationKarmada,
-			ownedBefore:    []string{longName + "-pool-relay", longName + "-frontend"},
-			wantOwned:      []string{longName + "-frontend"},
-			wantReasons:    []string{"DeleteServiceExport", reasonServiceNameTooLong},
-			wantCondition:  reasonServiceNameTooLong,
+			ownedBefore:   []string{longName + "-pool-relay", longName + "-frontend"},
+			wantOwned:     []string{longName + "-frontend"},
+			wantReasons:   []string{"DeleteServiceExport", reasonServiceNameTooLong},
+			wantCondition: reasonServiceNameTooLong,
 		},
 		{
 			name:    "a PoolRelay Service that the Relay does not control is not exported",
 			dgdName: "green", frontends: []string{"Frontend"},
-			implementation:  configv1alpha1.MCSImplementationStandard,
 			foreignServices: []string{"green-pool-relay"},
 			wantOwned:       []string{"green-frontend"},
 			wantReasons:     []string{"CreateServiceExport", reasonServiceNotOwned},
@@ -360,7 +346,6 @@ func TestReconcileExports(t *testing.T) {
 		{
 			name:    "the Relay withdraws its export of a PoolRelay Service that it no longer controls",
 			dgdName: "green", frontends: []string{"Frontend"},
-			implementation:  configv1alpha1.MCSImplementationKarmada,
 			ownedBefore:     []string{"green-pool-relay", "green-frontend"},
 			foreignServices: []string{"green-pool-relay"},
 			wantOwned:       []string{"green-frontend"},
@@ -370,7 +355,6 @@ func TestReconcileExports(t *testing.T) {
 		{
 			name:    "a Service that does not exist yet is not exported",
 			dgdName: "green", frontends: []string{"Frontend"},
-			implementation:  configv1alpha1.MCSImplementationStandard,
 			missingServices: []string{"green-frontend"},
 			wantOwned:       []string{"green-pool-relay"},
 			wantReasons:     []string{"CreateServiceExport"},
@@ -379,11 +363,10 @@ func TestReconcileExports(t *testing.T) {
 		{
 			name:    "exports of the same names in another namespace do not count",
 			dgdName: "green", frontends: []string{"Frontend"},
-			implementation: configv1alpha1.MCSImplementationStandard,
-			elsewhere:      []string{"green-pool-relay", "green-frontend"},
-			wantOwned:      []string{"green-pool-relay", "green-frontend"},
-			wantReasons:    []string{"CreateServiceExport", "CreateServiceExport"},
-			wantCondition:  reasonExported,
+			elsewhere:     []string{"green-pool-relay", "green-frontend"},
+			wantOwned:     []string{"green-pool-relay", "green-frontend"},
+			wantReasons:   []string{"CreateServiceExport", "CreateServiceExport"},
+			wantCondition: reasonExported,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -417,7 +400,7 @@ func TestReconcileExports(t *testing.T) {
 
 			t.Log("Reconcile the pool's exports, as the Relay controller does when it publishes the Relay")
 			recorder := events.NewFakeRecorder(20)
-			r := newExportTestReconciler(fakeClient, recorder, tc.implementation, exportTestVersion)
+			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 			g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
 			first := eventReasons(drainEvents(recorder))
 			g.Expect(first).To(gomega.ConsistOf(tc.wantReasons))
@@ -529,7 +512,7 @@ func TestFrontendServicesAreExportedByName(t *testing.T) {
 
 			t.Log("Reconcile: the Relay exports its PoolRelay Service and the frontend's Service")
 			recorder := events.NewFakeRecorder(20)
-			r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 			g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
 			g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf("CreateServiceExport", "CreateServiceExport"))
 			before := map[string]string{}
@@ -590,7 +573,7 @@ func TestWithdrawExports(t *testing.T) {
 
 	t.Log("Withdraw the Relay's exports, as the Relay controller does when it withdraws the Relay")
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 	g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
 	g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf("DeleteServiceExport", "DeleteServiceExport"))
 	g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).
@@ -605,6 +588,155 @@ func TestWithdrawExports(t *testing.T) {
 	g.Expect(condition.Reason).To(gomega.Equal(reasonWithdrawn))
 }
 
+func TestPoolExportsFollowTheRelaysExport(t *testing.T) {
+	both := []string{"green-pool-relay", "green-frontend"}
+	for _, tc := range []struct {
+		name   string
+		export v1alpha1.DynamoPoolRelayExport
+		// exportUnsetRelays is the deprecated setting multiCluster.mcsImplementation
+		// being set, and unserved a cluster that served no ServiceExport API as the
+		// operator started.
+		exportUnsetRelays bool
+		unserved          bool
+		// withdrawn withdraws the Relay's Service instead of publishing it.
+		withdrawn bool
+		// ownedBefore are the Relay's exports, and conditionBefore the reason of its
+		// Exported condition, before the first reconcile.
+		ownedBefore     []string
+		conditionBefore string
+		wantOwned       []string
+		// wantReasons are the reasons of the events of the first reconcile; the
+		// second changes nothing, so it records none.
+		wantReasons []string
+		// wantCondition is the reason of the Relay's Exported condition, or empty
+		// when it has none.
+		wantCondition string
+	}{
+		{
+			name:      "ServiceExport exports the pool",
+			export:    v1alpha1.DynamoPoolRelayExportServiceExport,
+			wantOwned: both, wantReasons: []string{"CreateServiceExport", "CreateServiceExport"}, wantCondition: reasonExported,
+		},
+		{name: "None exports nothing", export: v1alpha1.DynamoPoolRelayExportNone},
+		{
+			name:   "None withdraws the pool's exports and removes the condition",
+			export: v1alpha1.DynamoPoolRelayExportNone, ownedBefore: both, conditionBefore: reasonExported,
+			wantReasons: []string{"DeleteServiceExport", "DeleteServiceExport"},
+		},
+		{name: "unset exports nothing without the deprecated setting"},
+		{
+			name:        "unset withdraws the exports made while the deprecated setting was set",
+			ownedBefore: both, conditionBefore: reasonExported,
+			wantReasons: []string{"DeleteServiceExport", "DeleteServiceExport"},
+		},
+		{
+			name:              "unset exports the pool while the deprecated setting is set",
+			exportUnsetRelays: true,
+			wantOwned:         both, wantReasons: []string{"CreateServiceExport", "CreateServiceExport"}, wantCondition: reasonExported,
+		},
+		{
+			name:   "None withdraws the pool's exports despite the deprecated setting",
+			export: v1alpha1.DynamoPoolRelayExportNone, exportUnsetRelays: true, ownedBefore: both, conditionBefore: reasonExported,
+			wantReasons: []string{"DeleteServiceExport", "DeleteServiceExport"},
+		},
+		{
+			name:   "ServiceExport in a cluster without the ServiceExport API is reported",
+			export: v1alpha1.DynamoPoolRelayExportServiceExport, unserved: true,
+			wantReasons: []string{reasonServiceExportUnavailable}, wantCondition: reasonServiceExportUnavailable,
+		},
+		{
+			name:   "None in a cluster without the ServiceExport API removes the condition",
+			export: v1alpha1.DynamoPoolRelayExportNone, unserved: true, conditionBefore: reasonServiceExportUnavailable,
+		},
+		{
+			name:   "a withdrawn Relay that asks for export reports the withdrawal",
+			export: v1alpha1.DynamoPoolRelayExportServiceExport, withdrawn: true, ownedBefore: both, conditionBefore: reasonExported,
+			wantReasons: []string{"DeleteServiceExport", "DeleteServiceExport"}, wantCondition: reasonWithdrawn,
+		},
+		{
+			name:   "a withdrawn Relay that does not ask for export has no condition",
+			export: v1alpha1.DynamoPoolRelayExportNone, withdrawn: true, ownedBefore: both, conditionBefore: reasonExported,
+			wantReasons: []string{"DeleteServiceExport", "DeleteServiceExport"},
+		},
+		{
+			name:   "a withdrawn Relay in a cluster without the ServiceExport API reports the missing API",
+			export: v1alpha1.DynamoPoolRelayExportServiceExport, withdrawn: true, unserved: true,
+			wantReasons: []string{reasonServiceExportUnavailable}, wantCondition: reasonServiceExportUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewGomegaWithT(t)
+			ctx := context.Background()
+
+			t.Log("Create the Relay with the case's export, its DGD and Services, its exports and condition from before, " +
+				"and a user's export of another Service")
+			scheme := newExportTestScheme(t)
+			dgd := newExportTestDGD("green", "Frontend")
+			relay := newExportTestRelay(dgd)
+			relay.Spec.Export = tc.export
+			if tc.conditionBefore != "" {
+				status := metav1.ConditionFalse
+				if tc.conditionBefore == reasonExported {
+					status = metav1.ConditionTrue
+				}
+				meta.SetStatusCondition(&relay.Status.Conditions, metav1.Condition{
+					Type: conditionExported, Status: status, Reason: tc.conditionBefore, Message: "Reported before",
+				})
+			}
+			objects := append([]client.Object{relay, dgd}, poolServices(t, scheme, relay, dgd)...)
+			objects = append(objects, multicluster.RenderServiceExport(exportTestVersion, relay.Namespace, "green-web", relay.Name))
+			for _, name := range tc.ownedBefore {
+				objects = append(objects, ownedExport(t, scheme, exportTestVersion, relay, name))
+			}
+			fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, objects...)
+			recorder := events.NewFakeRecorder(20)
+			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
+			r.exportUnsetRelays = tc.exportUnsetRelays
+			if tc.unserved {
+				r.exports = nil
+			}
+
+			t.Log("Reconcile the pool's exports, as the Relay controller does when it publishes or withdraws the Relay")
+			if tc.withdrawn {
+				g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
+			} else {
+				g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
+			}
+			g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf(tc.wantReasons))
+
+			t.Log("Reconcile again: nothing changes, so nothing is recorded")
+			if tc.withdrawn {
+				g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
+			} else {
+				g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
+			}
+			g.Expect(drainEvents(recorder)).To(gomega.BeEmpty())
+
+			t.Log("Check the exports that the Relay controls, the user's export, which stays, and the Relay's Exported condition")
+			var owned, others []string
+			for _, export := range listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace) {
+				if metav1.IsControlledBy(&export, relay) {
+					owned = append(owned, export.GetName())
+				} else {
+					others = append(others, export.GetName())
+				}
+			}
+			g.Expect(owned).To(gomega.ConsistOf(tc.wantOwned))
+			g.Expect(others).To(gomega.ConsistOf("green-web"))
+			stored := &v1alpha1.DynamoPoolRelay{}
+			g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(relay), stored)).To(gomega.Succeed())
+			condition := meta.FindStatusCondition(stored.Status.Conditions, conditionExported)
+			if tc.wantCondition == "" {
+				g.Expect(condition).To(gomega.BeNil())
+				return
+			}
+			g.Expect(condition).NotTo(gomega.BeNil())
+			g.Expect(condition.Reason).To(gomega.Equal(tc.wantCondition))
+			g.Expect(condition.Status == metav1.ConditionTrue).To(gomega.Equal(tc.wantCondition == reasonExported))
+		})
+	}
+}
+
 func TestRelayControllerMaintainsThePoolsExports(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 	ctx := context.Background()
@@ -616,7 +748,7 @@ func TestRelayControllerMaintainsThePoolsExports(t *testing.T) {
 	poolRelayService := multicluster.PoolRelayServiceName(relay.Name)
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{},
 		append([]client.Object{relay, first}, poolServices(t, scheme, relay, first, poolRelayService)...)...)
-	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(50), configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(50), exportTestVersion)
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)}
 	serviceKey := client.ObjectKey{Namespace: relay.Namespace, Name: poolRelayService}
 
@@ -712,7 +844,7 @@ func TestPoolExportsDoNotWaitForTheRelaysDeployment(t *testing.T) {
 			return c.Create(ctx, obj, opts...)
 		},
 	}, append([]client.Object{relay, dgd}, poolServices(t, scheme, relay, dgd, multicluster.PoolRelayServiceName(relay.Name))...)...)
-	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(20), configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(20), exportTestVersion)
 
 	t.Log("Reconcile: the Deployment's failure is returned, and the pool's exports are created anyway")
 	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)})
@@ -738,7 +870,7 @@ func TestRelayControllerReturnsAFailedExportWrite(t *testing.T) {
 		},
 	}, append([]client.Object{relay, dgd}, poolServices(t, scheme, relay, dgd, multicluster.PoolRelayServiceName(relay.Name))...)...)
 	recorder := events.NewFakeRecorder(20)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 
 	t.Log("Reconcile: the Relay is published, and the failed export is returned for controller-runtime to retry with backoff")
 	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)})
@@ -761,7 +893,7 @@ func TestOwnershipConflictWithdrawsThePoolsExports(t *testing.T) {
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, relay, dgd, foreign,
 		ownedExport(t, scheme, exportTestVersion, relay, "green-pool-relay"),
 		ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"))
-	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(20), configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(20), exportTestVersion)
 
 	t.Log("Reconcile: the conflict withdraws the Relay, and the pool's exports with it")
 	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)})
@@ -783,7 +915,7 @@ func TestReconcileExportsUsesTheResolvedVersion(t *testing.T) {
 
 	t.Log("Reconcile with the gates resolved to that version: exports are listed, created and withdrawn at it")
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationKarmada, version)
+	r := newExportTestReconciler(fakeClient, recorder, version)
 	g.Expect(r.reconcileExports(context.Background(), relay, dgd)).To(gomega.Succeed())
 	g.Expect(recorder.Events).To(gomega.HaveLen(3))
 	exports := listServiceExports(t, fakeClient, version, dgd.Namespace)
@@ -809,7 +941,7 @@ func TestReconcileExportsToleratesAStaleCache(t *testing.T) {
 
 	t.Log("Reconcile: AlreadyExists is no error, and nothing is announced")
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 	g.Expect(r.reconcileExports(context.Background(), relay, dgd)).To(gomega.Succeed())
 	g.Expect(recorder.Events).To(gomega.BeEmpty())
 }
@@ -818,6 +950,10 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 	unavailable := apierrors.NewServiceUnavailable("the API server is restarting")
 	for _, tc := range []struct {
 		name string
+		// export is the Relay's spec.export, and exportsBefore are its exports
+		// before the failed write.
+		export        v1alpha1.DynamoPoolRelayExport
+		exportsBefore []string
 		// failOnce fails the first write of the case's kind.
 		failOnce func(failed *bool) interceptor.Funcs
 		// withdraw withdraws the exports instead of reconciling them.
@@ -826,9 +962,13 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 		// does not hold back the other export's write.
 		wantAfterFailure []string
 		want             []string
+		// wantCondition is the reason of the Relay's Exported condition after the
+		// retry, or empty when it has none.
+		wantCondition string
 	}{
 		{
-			name: "a failed create",
+			name:   "a failed create",
+			export: v1alpha1.DynamoPoolRelayExportServiceExport,
 			failOnce: func(failed *bool) interceptor.Funcs {
 				return interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -842,9 +982,12 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 			},
 			wantAfterFailure: []string{"green-frontend"},
 			want:             []string{"green-pool-relay", "green-frontend"},
+			wantCondition:    reasonExported,
 		},
 		{
-			name: "a failed delete",
+			name:          "a failed delete",
+			export:        v1alpha1.DynamoPoolRelayExportServiceExport,
+			exportsBefore: []string{"green-pool-relay", "green-frontend"},
 			failOnce: func(failed *bool) interceptor.Funcs {
 				return interceptor.Funcs{
 					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -858,26 +1001,43 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 			},
 			withdraw:         true,
 			wantAfterFailure: []string{"green-frontend"},
+			wantCondition:    reasonWithdrawn,
+		},
+		{
+			name:          "a failed delete of a pool that is not to be exported",
+			export:        v1alpha1.DynamoPoolRelayExportNone,
+			exportsBefore: []string{"green-pool-relay", "green-frontend"},
+			failOnce: func(failed *bool) interceptor.Funcs {
+				return interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if !*failed {
+							*failed = true
+							return unavailable
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}
+			},
+			wantAfterFailure: []string{"green-frontend"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := gomega.NewGomegaWithT(t)
 			ctx := context.Background()
 
-			t.Log("Create a Relay whose exports are to be created or withdrawn, and fail the first such write")
+			t.Log("Create a Relay with the case's export and exports, and fail the first write to an export")
 			scheme := newExportTestScheme(t)
 			dgd := newExportTestDGD("green", "Frontend")
 			relay := newExportTestRelay(dgd)
+			relay.Spec.Export = tc.export
 			objects := append([]client.Object{relay, dgd}, poolServices(t, scheme, relay, dgd)...)
-			if tc.withdraw {
-				objects = append(objects,
-					ownedExport(t, scheme, exportTestVersion, relay, "green-pool-relay"),
-					ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"))
+			for _, name := range tc.exportsBefore {
+				objects = append(objects, ownedExport(t, scheme, exportTestVersion, relay, name))
 			}
 			failed := false
 			fakeClient := newExportTestClient(scheme, exportTestVersion, tc.failOnce(&failed), objects...)
 			recorder := events.NewFakeRecorder(10)
-			r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 
 			t.Log("The failure is returned, for controller-runtime to retry with backoff, and is announced")
 			var err error
@@ -889,6 +1049,11 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 			g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("restarting")))
 			g.Expect(drainEvents(recorder)).To(gomega.ContainElement(gomega.HavePrefix(corev1.EventTypeWarning + " " + reasonExportFailed)))
 			g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).To(gomega.ConsistOf(tc.wantAfterFailure))
+			stored := &v1alpha1.DynamoPoolRelay{}
+			g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(relay), stored)).To(gomega.Succeed())
+			condition := meta.FindStatusCondition(stored.Status.Conditions, conditionExported)
+			g.Expect(condition).NotTo(gomega.BeNil())
+			g.Expect(condition.Reason).To(gomega.Equal(reasonExportFailed))
 
 			t.Log("The retry runs once the API server answers: the exports converge with no other change")
 			if tc.withdraw {
@@ -898,6 +1063,16 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 			}
 			g.Expect(err).To(gomega.Succeed())
 			g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).To(gomega.ConsistOf(tc.want))
+
+			t.Log("The Relay's Exported condition reports the converged exports, or is gone when the pool is not to be exported")
+			g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(relay), stored)).To(gomega.Succeed())
+			condition = meta.FindStatusCondition(stored.Status.Conditions, conditionExported)
+			if tc.wantCondition == "" {
+				g.Expect(condition).To(gomega.BeNil())
+				return
+			}
+			g.Expect(condition).NotTo(gomega.BeNil())
+			g.Expect(condition.Reason).To(gomega.Equal(tc.wantCondition))
 		})
 	}
 }
@@ -957,7 +1132,7 @@ func TestPoolExportsAreRepaired(t *testing.T) {
 
 			t.Log("Reconcile: the export is repaired, and the repair is recorded")
 			recorder := events.NewFakeRecorder(10)
-			r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 			g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
 			g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf("RepairServiceExport"))
 
@@ -998,7 +1173,7 @@ func TestPoolExportsBeingDeletedAreLeftAlone(t *testing.T) {
 
 	t.Log("Reconcile: while its deletion is pending, the export is neither repaired nor created again")
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
 	g.Expect(drainEvents(recorder)).To(gomega.BeEmpty())
 	current := multicluster.NewServiceExport(exportTestVersion)
@@ -1029,7 +1204,7 @@ func staleCacheSetUp(t *testing.T) (
 		relay, dgd, relayExport.DeepCopy(), frontendExport.DeepCopy(),
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(apiServer, recorder, configv1alpha1.MCSImplementationKarmada, exportTestVersion)
+	r := newExportTestReconciler(apiServer, recorder, exportTestVersion)
 	r.exports.cache = cache
 	return relay, dgd, apiServer, r, recorder, scheme
 }
@@ -1203,7 +1378,7 @@ func TestPoolExportsCheckTheClusterID(t *testing.T) {
 			}
 			fakeClient := newExportTestClient(scheme, exportTestVersion, funcs, objects...)
 			recorder := events.NewFakeRecorder(10)
-			r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 			r.exports.clusterPropertyWatched = tc.watched
 
 			t.Log("Reconcile the pool's exports, and look for the mismatch warning")
@@ -1243,7 +1418,7 @@ func TestPoolsFollowTheClusterIDProperty(t *testing.T) {
 	objects = append(objects, poolServices(t, scheme, blueRelay, blue)...)
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, objects...)
 	recorder := events.NewFakeRecorder(20)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 	r.exports.clusterPropertyWatched = true
 	pools := []ctrl.Request{
 		{NamespacedName: client.ObjectKeyFromObject(greenRelay)},
@@ -1341,7 +1516,7 @@ func TestPoolExportsConvergePastAFailedWrite(t *testing.T) {
 		ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"),
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 	r.exports.clusterPropertyWatched = true
 
 	t.Log("Reconcile: the refused create is returned, but the stale export is withdrawn, which frees the quota, " +
@@ -1373,7 +1548,7 @@ func TestPoolExportProblemsAreReportedPastAFailedWithdrawal(t *testing.T) {
 		ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"),
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 	r.exports.clusterPropertyWatched = true
 
 	t.Log("Reconcile: the refused delete is returned, the new exports are created, and the mismatch is still reported")
@@ -1404,7 +1579,7 @@ func TestPoolExportsSurviveAFailedServiceRead(t *testing.T) {
 		ownedExport(t, scheme, exportTestVersion, relay, "green-pool-relay"),
 		ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"),
 	}, poolServices(t, scheme, relay, dgd)...)...)
-	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(10), configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(10), exportTestVersion)
 
 	t.Log("Reconcile: the failure is returned, and the exports stay until the Services can be read again")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.MatchError(gomega.ContainSubstring("restarting")))
@@ -1423,7 +1598,7 @@ func TestPoolExportWarningsFollowTheExportedCondition(t *testing.T) {
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{},
 		append([]client.Object{relay, dgd}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 
 	t.Log("Reconcile: the condition reports the problem, and its Warning is recorded once")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
@@ -1449,28 +1624,43 @@ func TestPoolExportWarningsFollowTheExportedCondition(t *testing.T) {
 	condition := meta.FindStatusCondition(relay.Status.Conditions, conditionExported)
 	g.Expect(condition).NotTo(gomega.BeNil())
 	g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
-	g.Expect(condition.Message).To(gomega.Equal("Exported Services green-pool-relay, green-frontend through MCS implementation mcs"))
+	g.Expect(condition.Message).To(gomega.Equal("Exported Services green-pool-relay, green-frontend to the ClusterSet"))
 }
 
 func TestMapServiceToRelays(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 	ctx := context.Background()
 
-	t.Log("Create two pools in namespace inference, one with a frontend named Frontend")
+	t.Log("Create two exported pools in namespace inference, one with a frontend named Frontend, and two pools " +
+		"with frontends whose Relays set export to None or leave it unset")
 	scheme := newExportTestScheme(t)
 	green := newExportTestDGD("green", "Frontend")
 	blue := newExportTestDGD("blue")
+	red := newExportTestDGD("red", "Frontend")
+	redRelay := newExportTestRelay(red)
+	redRelay.Spec.Export = v1alpha1.DynamoPoolRelayExportNone
+	white := newExportTestDGD("white", "Frontend")
+	whiteRelay := newExportTestRelay(white)
+	whiteRelay.Spec.Export = ""
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{},
-		green, blue, newExportTestRelay(green), newExportTestRelay(blue))
-	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(1), configv1alpha1.MCSImplementationStandard, exportTestVersion)
+		green, blue, red, white, newExportTestRelay(green), newExportTestRelay(blue), redRelay, whiteRelay)
+	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(1), exportTestVersion)
 
-	t.Log("A Service requeues the Relays whose DGD exports a Service of its name")
+	t.Log("A Service requeues the Relays that ask for export and whose DGD exports a Service of its name")
 	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "green-frontend", Namespace: "inference"})).
 		To(gomega.ConsistOf(ctrl.Request{Namespace: "inference", Name: "green"}))
 	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "blue-pool-relay", Namespace: "inference"})).
 		To(gomega.ConsistOf(ctrl.Request{Namespace: "inference", Name: "blue"}))
 	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "blue-frontend", Namespace: "inference"})).To(gomega.BeEmpty())
 	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "green-frontend", Namespace: "other"})).To(gomega.BeEmpty())
+	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "red-frontend", Namespace: "inference"})).To(gomega.BeEmpty())
+	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "white-frontend", Namespace: "inference"})).To(gomega.BeEmpty())
+
+	t.Log("While the deprecated setting multiCluster.mcsImplementation is set, the Relay that leaves export unset asks for it too")
+	r.exportUnsetRelays = true
+	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "white-frontend", Namespace: "inference"})).
+		To(gomega.ConsistOf(ctrl.Request{Namespace: "inference", Name: "white"}))
+	g.Expect(r.mapServiceToRelays(ctx, &corev1.Service{Name: "red-frontend", Namespace: "inference"})).To(gomega.BeEmpty())
 
 	t.Log("A Service's creation and deletion count, and an update only when it changes the Service's controller")
 	scheme = newExportTestScheme(t)
@@ -1499,7 +1689,7 @@ func TestMapServiceExportToRelays(t *testing.T) {
 	ctx := context.Background()
 
 	t.Log("Create pools green and one with a dot in its name, a DGD without a Relay, a pool in another namespace, " +
-		"and a pool there whose frontend Service has the name of green's PoolRelay Service")
+		"a pool there whose frontend Service has the name of green's PoolRelay Service, and a pool that is no longer exported")
 	scheme := newExportTestScheme(t)
 	green := newExportTestDGD("green", "Frontend", "Web")
 	dotted := newExportTestDGD("green3-0.6b", "Frontend")
@@ -1508,11 +1698,14 @@ func TestMapServiceExportToRelays(t *testing.T) {
 	elsewhere.Namespace = "other"
 	sameServiceName := newExportTestDGD("green-pool", "Relay")
 	sameServiceName.Namespace = "other"
+	unexported := newExportTestDGD("purple", "Frontend")
 	greenRelay := newExportTestRelay(green)
+	unexportedRelay := newExportTestRelay(unexported)
+	unexportedRelay.Spec.Export = v1alpha1.DynamoPoolRelayExportNone
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{},
-		green, dotted, unpooled, elsewhere, sameServiceName,
-		greenRelay, newExportTestRelay(dotted), newExportTestRelay(elsewhere), newExportTestRelay(sameServiceName))
-	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(1), configv1alpha1.MCSImplementationStandard, exportTestVersion)
+		green, dotted, unpooled, elsewhere, sameServiceName, unexported,
+		greenRelay, newExportTestRelay(dotted), newExportTestRelay(elsewhere), newExportTestRelay(sameServiceName), unexportedRelay)
+	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(1), exportTestVersion)
 
 	t.Log("Create an export that a Deployment named blue controls")
 	controlledByDeployment := multicluster.RenderServiceExport(exportTestVersion, "inference", "blue-cache", "blue")
@@ -1562,6 +1755,15 @@ func TestMapServiceExportToRelays(t *testing.T) {
 			name:   "an export that another kind controls",
 			export: controlledByDeployment,
 		},
+		{
+			name:   "an export that a Relay controls after its pool stopped being exported, which it withdraws",
+			export: ownedExport(t, scheme, exportTestVersion, unexportedRelay, "purple-frontend"),
+			want:   []ctrl.Request{request(unexported)},
+		},
+		{
+			name:   "a user's export of a Service of a pool that is not exported",
+			export: multicluster.RenderServiceExport(exportTestVersion, "inference", "purple-pool-relay", "purple"),
+		},
 	} {
 		t.Log("Map an event for " + tc.name + " in namespace inference to the Relays it concerns")
 		g.Expect(r.mapServiceExportToRelays(ctx, tc.export)).To(gomega.ConsistOf(tc.want), tc.name)
@@ -1571,20 +1773,33 @@ func TestMapServiceExportToRelays(t *testing.T) {
 func TestMapClusterPropertyToRelays(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 
-	t.Log("Create Relays in two namespaces and one in an ephemeral namespace")
+	t.Log("Create exported Relays in two namespaces and one in an ephemeral namespace, and two Relays that set " +
+		"export to None or leave it unset")
 	scheme := newExportTestScheme(t)
 	green := newExportTestRelay(newExportTestDGD("green"))
 	blue := newExportTestRelay(newExportTestDGD("blue"))
 	blue.Namespace = "team-b"
 	ephemeral := newExportTestRelay(newExportTestDGD("red"))
 	ephemeral.Namespace = "inference-ephemeral"
-	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, green, blue, ephemeral)
-	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(1), configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	unexported := newExportTestRelay(newExportTestDGD("purple"))
+	unexported.Spec.Export = v1alpha1.DynamoPoolRelayExportNone
+	unset := newExportTestRelay(newExportTestDGD("white"))
+	unset.Spec.Export = ""
+	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, green, blue, ephemeral, unexported, unset)
+	r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(1), exportTestVersion)
 
-	t.Log("An event of the cluster ID property requeues every Relay that the operator manages")
+	t.Log("An event of the cluster ID property requeues every Relay that asks for export and that the operator manages")
 	g.Expect(r.mapClusterPropertyToRelays(context.Background(), newClusterIDProperty("east"))).To(gomega.ConsistOf(
 		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(green)},
 		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(blue)},
+	))
+
+	t.Log("While the deprecated setting multiCluster.mcsImplementation is set, the Relay that leaves export unset asks for it too")
+	r.exportUnsetRelays = true
+	g.Expect(r.mapClusterPropertyToRelays(context.Background(), newClusterIDProperty("east"))).To(gomega.ConsistOf(
+		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(green)},
+		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(blue)},
+		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(unset)},
 	))
 }
 
@@ -1672,29 +1887,33 @@ func TestWatchExportsChecksTheClusterIDOnlyWhereItCan(t *testing.T) {
 	aboutAPI := meta.NewDefaultRESTMapper(nil)
 	aboutAPI.Add(multicluster.ClusterPropertyGVK, meta.RESTScopeRoot)
 	for _, tc := range []struct {
-		name           string
+		name string
+		// implementation is the deprecated operator setting, which plays no part.
 		implementation configv1alpha1.MCSImplementation
 		mapper         meta.RESTMapper
 		wantWatched    bool
 		wantError      string
 	}{
 		{
-			name:           "standard MCS in a cluster that serves the About API checks the cluster ID",
+			name:   "a cluster that serves the About API checks the cluster ID without the deprecated setting",
+			mapper: aboutAPI, wantWatched: true,
+		},
+		{
+			name:           "the deprecated mcs setting checks it the same way",
 			implementation: configv1alpha1.MCSImplementationStandard, mapper: aboutAPI, wantWatched: true,
 		},
 		{
-			name:           "Karmada names its member clusters itself, so it does not check",
-			implementation: configv1alpha1.MCSImplementationKarmada, mapper: aboutAPI,
+			name:           "the deprecated karmada setting checks it the same way",
+			implementation: configv1alpha1.MCSImplementationKarmada, mapper: aboutAPI, wantWatched: true,
 		},
 		{
-			name:           "without the About API, the controller starts without the check",
-			implementation: configv1alpha1.MCSImplementationStandard, mapper: meta.NewDefaultRESTMapper(nil),
+			name:   "without the About API, the controller starts without the check",
+			mapper: meta.NewDefaultRESTMapper(nil),
 		},
 		{
-			name:           "a failed discovery fails the start",
-			implementation: configv1alpha1.MCSImplementationStandard,
-			mapper:         failingRESTMapper{RESTMapper: meta.NewDefaultRESTMapper(nil)},
-			wantError:      "discovery is down",
+			name:      "a failed discovery fails the start",
+			mapper:    failingRESTMapper{RESTMapper: meta.NewDefaultRESTMapper(nil)},
+			wantError: "discovery is down",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1762,7 +1981,7 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 		relay, dgd, unlabeled, ownedExport(t, scheme, exportTestVersion, relay, "green-old"), newClusterIDProperty("west"),
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := &relatedRecorder{}
-	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
+	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 	r.exports.clusterPropertyWatched = true
 
 	t.Log("Reconcile: each event names the export it reports, or the DGD or property that its problem is about")
@@ -1784,9 +2003,8 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 		"ClusterIDMismatch ClusterProperty/"+multicluster.ClusterIDProperty,
 	))
 
-	t.Log("With Karmada, a Service name too long to import names the DGD too")
+	t.Log("A Service name longer than some MCS implementations import names the DGD too")
 	recorder.recorded = nil
-	r.exports.config.MultiCluster.MCSImplementation = configv1alpha1.MCSImplementationKarmada
 	long := newExportTestDGD(strings.Repeat("a", 45), "Frontend")
 	g.Expect(r.reconcileExports(ctx, relay, long)).To(gomega.Succeed())
 	g.Expect(recorder.recorded).To(gomega.ContainElement("ServiceNameTooLong DynamoGraphDeployment/" + long.Name))

@@ -46,7 +46,7 @@ pub(super) const REMOVAL_HOLD: Duration = Duration::from_secs(60);
 /// Each watch asks the server to end it after this long and starts again, so
 /// a server that stops answering fails within the client's read timeout
 /// rather than kube's default of nearly five minutes.
-pub(super) const WATCH_TIMEOUT_SECS: u32 = 50;
+const WATCH_TIMEOUT_SECS: u32 = 50;
 
 /// Slices are keyed by (namespace, name).
 pub(super) type SliceKey = (String, String);
@@ -555,35 +555,6 @@ impl<I: SliceIndex> SliceCache<I> {
             .min()
     }
 
-    /// Sends every watcher a `Resync` once `signal` resolves, unless `stop`
-    /// is cancelled first. Called from `Directory` methods, which run in a
-    /// Tokio runtime.
-    pub(super) fn resync_after(
-        self: &Arc<Self>,
-        signal: impl Future<Output = ()> + Send + 'static,
-        stop: CancellationToken,
-    ) {
-        let cache = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => {}
-                () = signal => cache.resync_watchers(),
-            }
-        });
-    }
-
-    /// Sends every watcher a `Resync` if the first list has completed; until
-    /// then, watchers wait for that list.
-    fn resync_watchers(&self) {
-        let now = Instant::now();
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(event) = state.resync(now) {
-            // No subscribers is not an error.
-            let _ = self.events.send(event);
-        }
-    }
-
     /// A watch stream that starts at the first full listing and ends when
     /// `cancel` (the caller's) or `stop` (the directory's) is cancelled.
     pub(super) fn subscribe(
@@ -704,7 +675,7 @@ pub(super) async fn follow<I: SliceIndex>(
 /// keeps failing would be retried every 800 ms. `Init` is dropped: the cache
 /// starts a relist at its first `InitApply` instead, which works because, with
 /// paging off, a list's objects arrive together.
-pub(super) fn retried<K>(
+fn retried<K>(
     events: impl Stream<Item = watcher::Result<watcher::Event<K>>>,
 ) -> impl Stream<Item = watcher::Result<watcher::Event<K>>> {
     events
@@ -743,12 +714,6 @@ impl<I: SliceIndex> SliceDirectory<I> {
                 self.stop.clone(),
             ));
         });
-    }
-
-    /// Sends every watcher a `Resync` once `signal` resolves, unless the
-    /// directory is dropped first.
-    pub(super) fn resync_after(&self, signal: impl Future<Output = ()> + Send + 'static) {
-        self.cache.resync_after(signal, self.stop.clone());
     }
 }
 

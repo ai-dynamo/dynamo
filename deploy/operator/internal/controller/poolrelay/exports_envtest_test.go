@@ -74,8 +74,9 @@ func testCRD(group, kind, plural, version string, scope apiextensionsv1.Resource
 }
 
 // startExportAPIServer starts an API server with the operator's CRDs and
-// stand-ins for the ServiceExport API, served at serviceExportVersion only, and
-// for the About API's ClusterProperty. It runs no garbage collector.
+// stand-ins for the ServiceExport API, served at serviceExportVersion only, or
+// not at all when it is empty, and for the About API's ClusterProperty. It runs
+// no garbage collector.
 func startExportAPIServer(t *testing.T, serviceExportVersion string) *rest.Config {
 	t.Helper()
 	// about.k8s.io is a protected API group, so its CRD needs the approval
@@ -85,13 +86,14 @@ func startExportAPIServer(t *testing.T, serviceExportVersion string) *rest.Confi
 	clusterProperties.Annotations = map[string]string{
 		apiextensionsv1.KubeAPIApprovedAnnotation: "https://github.com/kubernetes/enhancements/pull/3084",
 	}
+	crds := []*apiextensionsv1.CustomResourceDefinition{clusterProperties}
+	if serviceExportVersion != "" {
+		crds = append(crds, testCRD(multicluster.ServiceExportGroupKind.Group, multicluster.ServiceExportGroupKind.Kind,
+			"serviceexports", serviceExportVersion, apiextensionsv1.NamespaceScoped))
+	}
 	environment := &envtest.Environment{
-		CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
-		CRDs: []*apiextensionsv1.CustomResourceDefinition{
-			testCRD(multicluster.ServiceExportGroupKind.Group, multicluster.ServiceExportGroupKind.Kind,
-				"serviceexports", serviceExportVersion, apiextensionsv1.NamespaceScoped),
-			clusterProperties,
-		},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
+		CRDs:                  crds,
 		ErrorIfCRDPathMissing: true,
 	}
 	config, err := environment.Start()
@@ -109,8 +111,11 @@ func startExportAPIServer(t *testing.T, serviceExportVersion string) *rest.Confi
 // relayControllerOptions configures the Relay controller that a test starts.
 type relayControllerOptions struct {
 	// version is the multicluster.x-k8s.io version that the gate resolved: the
-	// one at which the API server serves ServiceExports.
+	// one at which the API server serves ServiceExports. Empty, the gate is off.
 	version string
+	// mcsImplementation is the deprecated operator setting, which exports the
+	// Relays that leave spec.export unset.
+	mcsImplementation configv1alpha1.MCSImplementation
 	// restricted is the namespace that a namespace-restricted operator manages,
 	// or empty for an operator that manages every namespace.
 	restricted string
@@ -118,9 +123,9 @@ type relayControllerOptions struct {
 	wrap func(client.Client) client.Client
 }
 
-// startRelayController starts a manager that runs the Relay controller with the
-// pool's exports on, for standard MCS, and returns a function that stops the
-// manager and waits for it.
+// startRelayController starts a manager that runs the Relay controller, with the
+// pool's exports on when options.version is set, and returns a function that
+// stops the manager and waits for it.
 func startRelayController(t *testing.T, config *rest.Config, options relayControllerOptions) func() {
 	t.Helper()
 	managerOptions := ctrl.Options{
@@ -146,10 +151,10 @@ func startRelayController(t *testing.T, config *rest.Config, options relayContro
 	}
 	if err := Setup(manager, &configv1alpha1.OperatorConfiguration{
 		Discovery:    configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes},
-		MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: configv1alpha1.MCSImplementationStandard},
+		MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: options.mcsImplementation},
 		Namespace:    configv1alpha1.NamespaceConfiguration{Restricted: options.restricted},
 	}, &commoncontroller.RuntimeConfig{
-		Gate: features.Gates{MultiClusterExport: true, ServiceExportVersion: options.version},
+		Gate: features.Gates{MultiClusterExport: options.version != "", ServiceExportVersion: options.version},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -318,6 +323,33 @@ func waitForExports(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRel
 	})
 }
 
+// setExport sets the Relay's spec.export to export.
+func setExport(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, export v1alpha1.DynamoPoolRelayExport) {
+	t.Helper()
+	patch := client.MergeFrom(relay.DeepCopy())
+	relay.Spec.Export = export
+	if err := c.Patch(context.Background(), relay, patch); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitForExportedCondition waits until the Relay's Exported condition has
+// reason, or until the Relay has no Exported condition when reason is empty.
+func waitForExportedCondition(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, reason string) {
+	t.Helper()
+	eventually(t, fmt.Sprintf("the Exported condition with reason %q", reason), func() (bool, error) {
+		current := &v1alpha1.DynamoPoolRelay{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(relay), current); err != nil {
+			return false, err
+		}
+		condition := meta.FindStatusCondition(current.Status.Conditions, conditionExported)
+		if reason == "" {
+			return condition == nil, nil
+		}
+		return condition != nil && condition.Reason == reason, nil
+	})
+}
+
 // waitForRelayService waits until the controller publishes the Relay's Service,
 // or withdraws it.
 func waitForRelayService(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, published bool) {
@@ -398,8 +430,9 @@ func TestRelayControllerFollowsAReplacedDGD(t *testing.T) {
 	}
 	stop := startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
 
-	t.Log("Create a DGD with a frontend component, and its DynamoPoolRelay from the checked-in sample")
+	t.Log("Create a DGD with a frontend component, and its DynamoPoolRelay from the checked-in sample, set to ask for export")
 	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	createNamespace(t, apiClient, relay.Namespace)
 	first := createDGD(t, apiClient, relay, "Frontend")
 	if err := apiClient.Create(ctx, relay); err != nil {
@@ -546,6 +579,7 @@ func TestRelayControllerRetriesFailedExports(t *testing.T) {
 
 	t.Log("Create a pool whose DGD reports a terminal workload failure, and wait until its Relay is Ready")
 	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	createNamespace(t, apiClient, relay.Namespace)
 	dgd := createDGD(t, apiClient, relay, "Frontend")
 	reportTerminalFailure(t, apiClient, dgd, "Grove is disabled")
@@ -588,8 +622,9 @@ func TestRelayControllerWorksAtTheResolvedVersion(t *testing.T) {
 	}
 	startRelayController(t, config, relayControllerOptions{version: version})
 
-	t.Log("Create a pool in a cluster that serves ServiceExports only at " + version)
+	t.Log("Create a pool that asks for export in a cluster that serves ServiceExports only at " + version)
 	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	createNamespace(t, apiClient, relay.Namespace)
 	createDGD(t, apiClient, relay, "Frontend")
 	if err := apiClient.Create(ctx, relay); err != nil {
@@ -637,9 +672,11 @@ func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
 		t.Fatal(err)
 	}
 	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	startRelayController(t, config, relayControllerOptions{version: exportTestVersion, restricted: relay.Namespace})
 
-	t.Log("Create a pool in the namespace that a namespace-restricted operator manages, in a cluster with no ID in its ClusterSet")
+	t.Log("Without the deprecated setting multiCluster.mcsImplementation, create a pool that asks for export in the " +
+		"namespace that a namespace-restricted operator manages, in a cluster with no ID in its ClusterSet")
 	createNamespace(t, apiClient, relay.Namespace)
 	createDGD(t, apiClient, relay, "Frontend")
 	if err := apiClient.Create(ctx, relay); err != nil {
@@ -680,6 +717,94 @@ func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "a ClusterIDMismatch event with the new ID", mismatchWith(relay.Spec.ClusterID+"-west"))
+}
+
+func TestRelayControllerExportsWhatTheRelayAsks(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is needed for the controller API test")
+	}
+	ctx := context.Background()
+	config := startExportAPIServer(t, exportTestVersion)
+	apiClient, err := client.New(config, client.Options{Scheme: newExportTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("An operator upgraded from 1.8 keeps the deprecated setting, with the value that named Karmada: " +
+		"it exports a pool whose Relay leaves export unset with the same ServiceExports as any other")
+	stop := startRelayController(t, config, relayControllerOptions{
+		version: exportTestVersion, mcsImplementation: configv1alpha1.MCSImplementationKarmada,
+	})
+	relay := readSampleRelay(t)
+	createNamespace(t, apiClient, relay.Namespace)
+	createDGD(t, apiClient, relay, "Frontend")
+	if err := apiClient.Create(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	poolRelayExport := multicluster.PoolRelayServiceName(relay.Name)
+	frontendExport := relay.Name + "-frontend"
+	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
+	waitForExportedCondition(t, apiClient, relay, reasonExported)
+
+	t.Log("Restart the operator without the setting: the Relay withdraws its exports and removes its Exported condition")
+	stop()
+	startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
+	waitForExports(t, apiClient, relay)
+	waitForExportedCondition(t, apiClient, relay, "")
+	waitForRelayService(t, apiClient, relay, true)
+
+	t.Log("Set export to ServiceExport: the pool is exported again")
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportServiceExport)
+	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
+	waitForExportedCondition(t, apiClient, relay, reasonExported)
+
+	t.Log("Set export to None: the Relay withdraws its exports and removes its Exported condition")
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportNone)
+	waitForExports(t, apiClient, relay)
+	waitForExportedCondition(t, apiClient, relay, "")
+	waitForRelayService(t, apiClient, relay, true)
+}
+
+func TestRelayControllerReportsAClusterWithoutServiceExports(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is needed for the controller API test")
+	}
+	ctx := context.Background()
+	config := startExportAPIServer(t, "")
+	scheme := newExportTestScheme(t)
+	if err := eventsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	apiClient, err := client.New(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRelayController(t, config, relayControllerOptions{})
+
+	t.Log("In a cluster that serves no ServiceExport API, create a pool whose Relay asks for export")
+	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
+	createNamespace(t, apiClient, relay.Namespace)
+	createDGD(t, apiClient, relay, "Frontend")
+	if err := apiClient.Create(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("The Relay publishes its Service, and reports with a Warning event that the pool cannot be exported")
+	waitForRelayService(t, apiClient, relay, true)
+	waitForExportedCondition(t, apiClient, relay, reasonServiceExportUnavailable)
+	eventually(t, "a ServiceExportUnavailable event that says how to fix it", func() (bool, error) {
+		for _, note := range relayEventNotes(t, apiClient, relay, reasonServiceExportUnavailable) {
+			if strings.Contains(note, "install a Multi-Cluster Services (MCS) implementation, then restart the operator") {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+
+	t.Log("Set export to None: the Relay removes its Exported condition")
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportNone)
+	waitForExportedCondition(t, apiClient, relay, "")
 }
 
 // relayEventNotes returns the notes of the events with reason that regard relay.

@@ -292,14 +292,14 @@ func New(
 		}
 	}
 
-	// Export Global Router pools only through a configured MCS implementation whose
-	// ServiceExport API this cluster serves, at the version it serves.
-	if config.MultiCluster.MCSImplementation != configv1alpha1.MCSImplementationNone {
-		if gates.ServiceExportVersion, err = resolveMultiClusterExport(ctx, mgr.GetConfig()); err != nil {
-			return Gates{}, err
-		}
-		gates.MultiClusterExport = true
+	// Export Global Router pools wherever the cluster serves the ServiceExport API, at
+	// the version it serves: each DynamoPoolRelay says whether its pool is exported.
+	if gates.ServiceExportVersion, err = resolveMultiClusterExport(
+		ctx, mgr.GetConfig(), config.MultiCluster.MCSImplementation,
+	); err != nil {
+		return Gates{}, err
 	}
+	gates.MultiClusterExport = gates.ServiceExportVersion != ""
 
 	logValues := make([]any, 0, 2*len(allNames))
 	for _, name := range allNames {

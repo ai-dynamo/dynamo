@@ -1,22 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! How each MCS implementation names imported EndpointSlices. Only the
-//! slices are read: they hold the endpoints, their readiness, the source
-//! cluster, and optionally that cluster's region.
+//! How MCS implementations name the EndpointSlices they import. Each slice is
+//! read the way its labels call for: by the standard labels, or by Karmada's
+//! names through the [`karmada`] adapter, the only code here that names a
+//! product. The slices hold the endpoints, their readiness, the source cluster,
+//! and optionally that cluster's region.
 
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-
-/// How the MCS implementation names imported EndpointSlices. Not
-/// `non_exhaustive`: the MCS backend handles every variant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum McsImplementation {
-    /// The `multicluster.kubernetes.io` labels (Submariner, Cilium, GKE).
-    Standard,
-    /// Karmada's own names: a `derived-<service>` Service, and slices named
-    /// `imported-<source cluster>-<source slice>`.
-    Karmada,
-}
 
 /// Standard MCS: About API cluster ID of the cluster a slice came from.
 pub const SOURCE_CLUSTER_LABEL: &str = "multicluster.kubernetes.io/source-cluster";
@@ -27,7 +18,7 @@ pub const SERVICE_NAME_LABEL: &str = "multicluster.kubernetes.io/service-name";
 /// Kubernetes well-known topology label: the region of the cluster a slice
 /// came from. Optional. A standard MCS controller that knows the exporting
 /// cluster's region sets it on the slices it imports, as
-/// `deploy/global-discovery-mcs` does. Karmada does not set it.
+/// `deploy/global-discovery-mcs` does. Not every implementation sets it.
 pub const REGION_LABEL: &str = "topology.kubernetes.io/region";
 
 /// Kubernetes: name of the Service a slice belongs to.
@@ -36,64 +27,38 @@ pub const KUBERNETES_SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 /// Kubernetes: the controller that manages a slice.
 pub const MANAGED_BY_LABEL: &str = "endpointslice.kubernetes.io/managed-by";
 
-/// Karmada: imported slices belong to a Service named `derived-<service>`,
-/// through the usual `kubernetes.io/service-name` label.
-pub const KARMADA_DERIVED_PREFIX: &str = "derived-";
+/// Label selector for the slices that MCS may have imported: every one that
+/// Kubernetes' own controllers do not manage. No one selector matches both
+/// naming schemes, so [`Import::from_slice`] filters the rest.
+pub const IMPORTED_SELECTOR: &str = "endpointslice.kubernetes.io/managed-by notin \
+     (endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)";
 
-/// Karmada names each imported slice `imported-<cluster>-<source slice>`.
-pub const KARMADA_IMPORTED_PREFIX: &str = "imported-";
+/// The longest Service name that every MCS implementation can import. Some
+/// import a Service as `derived-<name>`, which must fit a 63-character label
+/// value.
+pub const MAX_SERVICE_NAME: usize = 55;
 
-/// Karmada's `endpointslice.kubernetes.io/managed-by` value on the slices it
-/// collects.
-pub const KARMADA_SLICE_MANAGER: &str = "endpointslice-controller.karmada.io";
-
-/// Label selector for every imported slice. Narrowed further by name, since
-/// not every implementation copies `exportedLabels`.
-pub fn imported_selector(mcs: McsImplementation) -> String {
-    match mcs {
-        McsImplementation::Standard => SOURCE_CLUSTER_LABEL.to_owned(),
-        McsImplementation::Karmada => format!("{MANAGED_BY_LABEL}={KARMADA_SLICE_MANAGER}"),
-    }
+/// The Service an imported slice belongs to, and the cluster it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Import<'a> {
+    /// The Service's name as exported.
+    pub service: &'a str,
+    /// `None` when the slice does not say.
+    pub cluster: Option<&'a str>,
 }
 
-/// Label selector for one imported Service's slices.
-pub fn service_selector(mcs: McsImplementation, service: &str) -> String {
-    match mcs {
-        McsImplementation::Standard => format!("{SERVICE_NAME_LABEL}={service}"),
-        McsImplementation::Karmada => {
-            format!("{KUBERNETES_SERVICE_NAME_LABEL}={KARMADA_DERIVED_PREFIX}{service}")
-        }
-    }
-}
-
-/// The imported Service's name as exported, without Karmada's prefix.
-pub fn service_name(mcs: McsImplementation, slice: &EndpointSlice) -> Option<&str> {
-    let labels = slice.metadata.labels.as_ref()?;
-    match mcs {
-        McsImplementation::Standard => labels.get(SERVICE_NAME_LABEL).map(String::as_str),
-        McsImplementation::Karmada => labels
-            .get(KUBERNETES_SERVICE_NAME_LABEL)?
-            .strip_prefix(KARMADA_DERIVED_PREFIX),
-    }
-}
-
-/// The longest a Service name, or a label value, may be.
-const MAX_NAME_LENGTH: usize = 63;
-
-/// The longest Service name Karmada can import. Karmada names the imported
-/// Service `derived-<service>`, and puts that name in each imported slice's
-/// `kubernetes.io/service-name` label, so a longer name gets neither.
-pub const KARMADA_MAX_SERVICE_NAME: usize = MAX_NAME_LENGTH - KARMADA_DERIVED_PREFIX.len();
-
-impl McsImplementation {
-    /// Whether this implementation can import a Service of this name: with
-    /// Karmada, one of at most [`KARMADA_MAX_SERVICE_NAME`] characters. A
-    /// directory lists nothing for a Service it cannot import.
-    pub fn can_import(self, service: &str) -> bool {
-        match self {
-            Self::Standard => true,
-            Self::Karmada => service.len() <= KARMADA_MAX_SERVICE_NAME,
-        }
+impl<'a> Import<'a> {
+    /// From the standard labels when the slice has a source-cluster label,
+    /// else through the [`karmada`] adapter. `None` for any other slice.
+    pub fn from_slice(slice: &'a EndpointSlice) -> Option<Self> {
+        let labels = slice.metadata.labels.as_ref()?;
+        let Some(cluster) = labels.get(SOURCE_CLUSTER_LABEL) else {
+            return karmada::import(slice, labels);
+        };
+        Some(Self {
+            service: labels.get(SERVICE_NAME_LABEL)?,
+            cluster: Some(cluster.as_str()).filter(|cluster| !cluster.is_empty()),
+        })
     }
 }
 
@@ -104,46 +69,10 @@ pub fn warn_unknown_cluster(slice: &EndpointSlice, service: &str) {
     tracing::warn!(
         slice = slice.metadata.name.as_deref().unwrap_or_default(),
         service,
-        "skipping an imported EndpointSlice that does not say which cluster it came from; with Karmada, its name must be imported-<cluster>-<service>-<suffix>"
+        "skipping an imported EndpointSlice that does not say which cluster it came from: it needs \
+         a non-empty multicluster.kubernetes.io/source-cluster label, or, named the Karmada way, \
+         the name imported-<cluster>-<service>-<suffix>"
     );
-}
-
-/// The cluster the slice came from. With Karmada this is the Karmada member
-/// name, which must equal the About API cluster ID.
-///
-/// Karmada has no source-cluster label, so the cluster comes from the slice
-/// name: `imported-<cluster>-<source slice>`, where the source slice name
-/// starts with `<service>-`. The name is the same on the Karmada control
-/// plane and in member clusters. The `work.karmada.io/namespace` annotation
-/// is not used: it names the source cluster (`karmada-es-<cluster>`) only on
-/// the control plane, and the destination cluster on copies that Karmada
-/// propagates into members.
-pub fn source_cluster(mcs: McsImplementation, slice: &EndpointSlice) -> Option<&str> {
-    match mcs {
-        McsImplementation::Standard => slice
-            .metadata
-            .labels
-            .as_ref()?
-            .get(SOURCE_CLUSTER_LABEL)
-            .map(String::as_str),
-        McsImplementation::Karmada => {
-            let service = service_name(mcs, slice)?;
-            let rest = slice
-                .metadata
-                .name
-                .as_deref()?
-                .strip_prefix(KARMADA_IMPORTED_PREFIX)?;
-            // The last `-<service>-` ends the cluster name.
-            rest.rmatch_indices(service)
-                .find_map(|(start, _)| {
-                    let cluster = rest[..start].strip_suffix('-')?;
-                    rest[start + service.len()..]
-                        .starts_with('-')
-                        .then_some(cluster)
-                })
-                .filter(|cluster| !cluster.is_empty())
-        }
-    }
 }
 
 /// The region of the cluster the slice came from: its [`REGION_LABEL`], read
@@ -159,12 +88,76 @@ pub fn source_region(slice: &EndpointSlice) -> Option<&str> {
         .filter(|region| !region.is_empty())
 }
 
+/// Karmada names the imported Service `derived-<service>` and each slice
+/// `imported-<source cluster>-<source slice>`, and sets no MCS labels. Only
+/// [`Import::from_slice`] calls this adapter, so it can be removed in one piece.
+pub mod karmada {
+    use std::collections::BTreeMap;
+
+    use k8s_openapi::api::discovery::v1::EndpointSlice;
+
+    use super::{Import, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, MAX_SERVICE_NAME};
+
+    /// The `endpointslice.kubernetes.io/managed-by` value on the slices that
+    /// Karmada imports.
+    pub const SLICE_MANAGER: &str = "endpointslice-controller.karmada.io";
+
+    /// Imported slices belong to a Service named `derived-<service>`, through
+    /// the usual `kubernetes.io/service-name` label.
+    pub const DERIVED_PREFIX: &str = "derived-";
+
+    /// Each imported slice is named `imported-<cluster>-<source slice>`.
+    pub const IMPORTED_PREFIX: &str = "imported-";
+
+    // `derived-<service>` is a Service name and a label value.
+    const _: () = assert!(DERIVED_PREFIX.len() + MAX_SERVICE_NAME <= 63);
+
+    /// A slice that Karmada manages, of a `derived-` Service.
+    pub(super) fn import<'a>(
+        slice: &'a EndpointSlice,
+        labels: &'a BTreeMap<String, String>,
+    ) -> Option<Import<'a>> {
+        if labels.get(MANAGED_BY_LABEL).map(String::as_str) != Some(SLICE_MANAGER) {
+            return None;
+        }
+        let service = labels
+            .get(KUBERNETES_SERVICE_NAME_LABEL)?
+            .strip_prefix(DERIVED_PREFIX)?;
+        Some(Import {
+            service,
+            cluster: source_cluster(slice, service),
+        })
+    }
+
+    /// The member's name in Karmada, from the slice name, where the source
+    /// slice's name starts with `<service>-`. That name is the same on the
+    /// control plane and in members, unlike the `work.karmada.io/namespace`
+    /// annotation, which names the member it was propagated to.
+    fn source_cluster<'a>(slice: &'a EndpointSlice, service: &str) -> Option<&'a str> {
+        let rest = slice
+            .metadata
+            .name
+            .as_deref()?
+            .strip_prefix(IMPORTED_PREFIX)?;
+        // The last `-<service>-` ends the cluster name.
+        rest.rmatch_indices(service)
+            .find_map(|(start, _)| {
+                let cluster = rest[..start].strip_suffix('-')?;
+                rest[start + service.len()..]
+                    .starts_with('-')
+                    .then_some(cluster)
+            })
+            .filter(|cluster| !cluster.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
+    use super::karmada::{DERIVED_PREFIX, SLICE_MANAGER};
     use super::*;
 
     fn slice(name: &str, labels: &[(&str, &str)]) -> EndpointSlice {
@@ -189,38 +182,34 @@ mod tests {
         slice(
             name,
             &[
-                (MANAGED_BY_LABEL, KARMADA_SLICE_MANAGER),
+                (MANAGED_BY_LABEL, SLICE_MANAGER),
                 (
                     KUBERNETES_SERVICE_NAME_LABEL,
-                    &format!("{KARMADA_DERIVED_PREFIX}{service}"),
+                    &format!("{DERIVED_PREFIX}{service}"),
                 ),
             ],
         )
     }
 
-    #[test]
-    fn selectors() {
-        assert_eq!(
-            imported_selector(McsImplementation::Standard),
-            "multicluster.kubernetes.io/source-cluster"
-        );
-        assert_eq!(
-            imported_selector(McsImplementation::Karmada),
-            "endpointslice.kubernetes.io/managed-by=endpointslice-controller.karmada.io"
-        );
-        assert_eq!(
-            service_selector(McsImplementation::Standard, "pool-relay"),
-            "multicluster.kubernetes.io/service-name=pool-relay"
-        );
-        assert_eq!(
-            service_selector(McsImplementation::Karmada, "pool-relay"),
-            "kubernetes.io/service-name=derived-pool-relay"
-        );
+    fn import<'a>(service: &'a str, cluster: Option<&'a str>) -> Option<Import<'a>> {
+        Some(Import { service, cluster })
     }
 
     #[test]
-    fn standard_reads_labels() {
-        let slice = slice(
+    fn the_selector_takes_every_slice_that_kubernetes_does_not_manage() {
+        assert_eq!(
+            IMPORTED_SELECTOR,
+            format!(
+                "{MANAGED_BY_LABEL} notin \
+                 (endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)"
+            )
+        );
+    }
+
+    // Karmada's names as Karmada v1.19 created them in a two-cluster test.
+    #[test]
+    fn each_slice_is_read_the_way_its_labels_call_for() {
+        let standard = slice(
             "pool-relay-x7k2p",
             &[
                 (SOURCE_CLUSTER_LABEL, "west"),
@@ -228,65 +217,73 @@ mod tests {
             ],
         );
         assert_eq!(
-            service_name(McsImplementation::Standard, &slice),
-            Some("pool-relay")
+            Import::from_slice(&standard),
+            import("pool-relay", Some("west"))
         );
-        assert_eq!(
-            source_cluster(McsImplementation::Standard, &slice),
-            Some("west")
-        );
-    }
-
-    // Names as Karmada v1.19 created them in a two-cluster test.
-    #[test]
-    fn karmada_reads_service_and_cluster() {
-        let slice = karmada_slice(
+        let karmada = karmada_slice(
             "imported-aws-west-relay-mocker-west-1-28g2h",
             "relay-mocker-west-1",
         );
         assert_eq!(
-            service_name(McsImplementation::Karmada, &slice),
-            Some("relay-mocker-west-1")
+            Import::from_slice(&karmada),
+            import("relay-mocker-west-1", Some("aws-west"))
         );
-        assert_eq!(
-            source_cluster(McsImplementation::Karmada, &slice),
-            Some("aws-west")
+        // Karmada's names from another controller are not an import, and
+        // neither is a slice without labels.
+        let mut other = karmada.clone();
+        other.metadata.labels.as_mut().unwrap().insert(
+            MANAGED_BY_LABEL.to_owned(),
+            "endpointslice-controller.example.com".to_owned(),
         );
+        assert_eq!(Import::from_slice(&other), None);
+        let mut unlabelled = standard.clone();
+        unlabelled.metadata.labels = None;
+        assert_eq!(Import::from_slice(&unlabelled), None);
     }
 
     #[test]
-    fn karmada_cluster_name_may_contain_the_service_name() {
+    fn a_slice_with_both_shapes_is_read_by_its_standard_labels() {
+        let both = |cluster: &str| {
+            let mut slice = karmada_slice("imported-east-svc-x1y2z", "svc");
+            let labels = slice.metadata.labels.as_mut().unwrap();
+            labels.insert(SOURCE_CLUSTER_LABEL.to_owned(), cluster.to_owned());
+            labels.insert(SERVICE_NAME_LABEL.to_owned(), "other".to_owned());
+            slice
+        };
+        assert_eq!(
+            Import::from_slice(&both("west")),
+            import("other", Some("west"))
+        );
+        // An empty source-cluster label names no cluster.
+        assert_eq!(Import::from_slice(&both("")), import("other", None));
+    }
+
+    #[test]
+    fn a_karmada_cluster_name_may_contain_the_service_name() {
         let slice = karmada_slice("imported-a-svc-b-svc-x1y2z", "svc");
-        assert_eq!(
-            source_cluster(McsImplementation::Karmada, &slice),
-            Some("a-svc-b")
-        );
+        assert_eq!(Import::from_slice(&slice), import("svc", Some("a-svc-b")));
     }
 
     #[test]
-    fn karmada_rejects_unexpected_names() {
+    fn karmada_slices_with_unexpected_names_name_no_cluster() {
+        let service = "relay-mocker-west-1";
         // Not imported by Karmada.
-        let local = karmada_slice("relay-mocker-west-1-28g2h", "relay-mocker-west-1");
-        assert_eq!(source_cluster(McsImplementation::Karmada, &local), None);
+        let local = karmada_slice("relay-mocker-west-1-28g2h", service);
+        assert_eq!(Import::from_slice(&local), import(service, None));
         // The source slice is not named after the Service.
-        let misnamed = karmada_slice("imported-west-relay-mock-28g2h", "relay-mocker-west-1");
-        assert_eq!(source_cluster(McsImplementation::Karmada, &misnamed), None);
+        let misnamed = karmada_slice("imported-west-relay-mock-28g2h", service);
+        assert_eq!(Import::from_slice(&misnamed), import(service, None));
         // No cluster before the service name.
         let empty = karmada_slice("imported--svc-x1y2z", "svc");
-        assert_eq!(source_cluster(McsImplementation::Karmada, &empty), None);
+        assert_eq!(Import::from_slice(&empty), import("svc", None));
         // Not a derived Service.
         let plain = slice(
             "imported-west-svc-x1y2z",
-            &[(KUBERNETES_SERVICE_NAME_LABEL, "svc")],
+            &[
+                (MANAGED_BY_LABEL, SLICE_MANAGER),
+                (KUBERNETES_SERVICE_NAME_LABEL, "svc"),
+            ],
         );
-        assert_eq!(service_name(McsImplementation::Karmada, &plain), None);
-    }
-
-    #[test]
-    fn karmada_imports_names_of_up_to_55_characters() {
-        assert_eq!(KARMADA_MAX_SERVICE_NAME, 55);
-        assert!(McsImplementation::Karmada.can_import(&"a".repeat(55)));
-        assert!(!McsImplementation::Karmada.can_import(&"a".repeat(56)));
-        assert!(McsImplementation::Standard.can_import(&"a".repeat(56)));
+        assert_eq!(Import::from_slice(&plain), None);
     }
 }

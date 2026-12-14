@@ -7,8 +7,8 @@ subtitle: Keep pool registrations in memory or in a shared DynamoDB table
 
 **Experimental.** With `--pool-discovery registrations`, the Global Discovery Service lists the pools
 that [Pool Relays](pool-relay.md) register with `POST /pools`. The registration store decides where
-those registrations live. With `karmada` or `mcs`, the service lists the pools whose Pool Relay
-Services Multi-Cluster Services imports, takes no registrations, and needs no store; to take a store
+those registrations live. With `mcs`, the service lists the pools whose Pool Relay Services
+Multi-Cluster Services (MCS) imports, takes no registrations, and needs no store; to take a store
 away from such a service, follow
 [the upgrade steps](../../reference/components/global-discovery-service-configuration.md#upgrade-from-a-version-whose-registrations-named-a-model).
 This page
@@ -156,20 +156,21 @@ spec:
 > `--tls-key-path` encrypt the traffic (see
 > [Global Discovery Service Configuration](../../reference/components/global-discovery-service-configuration.md)).
 
-With Karmada, the service lists the pools that Karmada imports and keeps no registrations, so it takes
-none of these flags. The router Service's flags replace `--router`:
+With `--pool-discovery mcs`, the service lists the pools that an MCS implementation, such as Karmada,
+imports, and keeps no registrations, so it takes none of these flags. The router Service's flags
+replace `--router`:
 
 ```yaml
           args:
             - --listen=[::]:8080
-            - --pool-discovery=karmada
+            - --pool-discovery=mcs
             - --router-namespace=global-discovery
             - --router-service=global-router
             - --router-port-name=http
 ```
 
 Start from [`container/global-discovery-service.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/container/global-discovery-service.yaml),
-which grants the access this mode needs. With `--pool-discovery mcs`, only that flag changes. Each
+which grants the access this mode needs. The same flags work with every MCS implementation. Each
 replica reads the same imports, so run as many as you need, without a table.
 
 With `--registration-storage dynamodb`, at startup the service checks that the table exists (`DescribeTable`), that it can read the table (a

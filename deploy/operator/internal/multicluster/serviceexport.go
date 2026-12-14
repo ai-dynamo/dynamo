@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 
-	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
@@ -28,13 +27,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// ServiceExportGroupKind is the SIG Multicluster ServiceExport. Every supported
-// implementation reads it in the cluster that runs the Service, Karmada included:
-// its ServiceExport controller watches this kind in member clusters. Karmada
-// watches a member only while its control plane has propagated at least one
-// ServiceExport there, so keep one in place in each member. That setup is outside
-// the operator. The operator reads and writes it at the multicluster.x-k8s.io
-// version that the multiClusterExport feature gate resolved.
+// ServiceExportGroupKind is the SIG Multicluster ServiceExport (KEP-1645), which
+// an MCS implementation reads in the cluster that runs the Service. The operator
+// reads and writes it at the multicluster.x-k8s.io version that the
+// multiClusterExport feature gate resolved.
 var ServiceExportGroupKind = schema.GroupKind{
 	Group: "multicluster.x-k8s.io",
 	Kind:  "ServiceExport",
@@ -50,19 +46,20 @@ var ClusterPropertyGVK = schema.GroupVersionKind{
 
 const (
 	// ClusterIDProperty names the ClusterProperty that holds the cluster's ID in its
-	// ClusterSet. A standard MCS implementation labels the EndpointSlices it imports
-	// with that ID, and the Global Discovery Service takes a pool's cluster from the
-	// label.
+	// ClusterSet. An MCS implementation that follows the About API labels the
+	// EndpointSlices it imports with that ID, and the Global Discovery Service takes
+	// a pool's cluster from the label.
 	ClusterIDProperty = "cluster.clusterset.k8s.io"
 
 	// poolRelayServiceSuffix names a pool's PoolRelay Service, as the Global
 	// Discovery Service expects by default.
 	poolRelayServiceSuffix = "-pool-relay"
 
-	// maxKarmadaServiceNameLength is the longest Service name Karmada imports.
-	// Karmada labels each collected slice kubernetes.io/service-name:
-	// derived-<service>, and a label value has at most 63 characters.
-	maxKarmadaServiceNameLength = 55
+	// maxServiceNameLength is the longest Service name that the operator exports.
+	// Some MCS implementations import a Service under derived-<name>, which must
+	// fit in a 63-character label value, so the limit holds for every
+	// implementation.
+	maxServiceNameLength = 55
 )
 
 // PoolRelayServiceName returns the name of the PoolRelay Service of the DGD named
@@ -103,45 +100,29 @@ func ServiceNames(dgd *v1beta1.DynamoGraphDeployment) []string {
 	return names
 }
 
-// MaxServiceNameLength returns the longest Service name that implementation can
-// export with the cluster it came from. Standard implementations label imported
-// EndpointSlices with their source cluster, so any Service name works.
-func MaxServiceNameLength(implementation configv1alpha1.MCSImplementation) int {
-	if implementation == configv1alpha1.MCSImplementationKarmada {
-		return maxKarmadaServiceNameLength
-	}
-	return validation.DNS1035LabelMaxLength
-}
-
 // NameProblem is why a Service name cannot be exported.
 type NameProblem int
 
 const (
-	// NameExportable means that the implementation can export a Service of the name.
+	// NameExportable means that the operator exports a Service of the name.
 	NameExportable NameProblem = iota
 	// NameInvalid means that no Service can have the name.
 	NameInvalid
-	// NameTooLong means that the implementation imports no Service name that long.
+	// NameTooLong means that the name is longer than some MCS implementations import.
 	NameTooLong
 )
 
-// CheckServiceName returns whether implementation can export a Service named name
-// with the cluster it came from, and describes the problem when it cannot.
-func CheckServiceName(implementation configv1alpha1.MCSImplementation, name string) (NameProblem, string) {
+// CheckServiceName returns whether the operator exports a Service named name, and
+// describes the problem when it does not.
+func CheckServiceName(name string) (NameProblem, string) {
 	if problems := validation.IsDNS1035Label(name); len(problems) > 0 {
 		return NameInvalid, strings.Join(problems, "; ")
 	}
-	if maxLength := MaxServiceNameLength(implementation); len(name) > maxLength {
-		return NameTooLong, fmt.Sprintf("%s imports no Service name longer than %d characters", implementation, maxLength)
+	if len(name) > maxServiceNameLength {
+		return NameTooLong, fmt.Sprintf("Some MCS implementations import no Service name longer than %d characters",
+			maxServiceNameLength)
 	}
 	return NameExportable, ""
-}
-
-// UsesClusterSetID reports whether implementation labels the EndpointSlices it
-// imports with the cluster's ID in its ClusterSet, the ClusterIDProperty. Karmada
-// names its member clusters itself.
-func UsesClusterSetID(implementation configv1alpha1.MCSImplementation) bool {
-	return implementation == configv1alpha1.MCSImplementationStandard
 }
 
 // NewServiceExport returns an empty ServiceExport at version, to watch exports or

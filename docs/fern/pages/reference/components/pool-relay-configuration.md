@@ -26,8 +26,8 @@ see [Pool Relay Concepts](../../developer-guide/knowledge-base/modular-component
 | `--global-discovery-url` | `DYN_RELAY_GLOBAL_DISCOVERY_URL` | Unset | Root of the Global Discovery Service, such as `http://global-discovery:8080/`. The Relay reads the Global Router replica list from it every 5 seconds. When a read fails, it keeps the last list and reports why in the health field `global_routers_stale_reason`. When unset, the Relay reads no list. |
 | `--help` | None | — | Print CLI usage and exit. |
 | `--routing-pool` | `DYN_RELAY_ROUTING_POOL` | Unset | Publish this DGD's state to every discovered Global Router as `<cluster>/<Kubernetes namespace>/<DGD name>`. The cluster must match `--cluster-id`. Requires `--global-discovery-url` and `--bind`. |
-| `--routing-pool-region` | `DYN_RELAY_ROUTING_POOL_REGION` | Unset | Region the routing pool is registered in with Global Discovery, such as `us-east-1`. Requires `--routing-pool`. Needed when Global Discovery runs with `--pool-discovery registrations`: without it the pool is not registered. With `mcs` or `karmada`, Global Discovery takes no registrations, so this flag is not used: it places the pool by its cluster, from the region label of its imported EndpointSlices, the Karmada member `Cluster`'s `spec.region`, or its own `--cluster-region`. |
-| `--routing-pool-frontends` | `DYN_RELAY_ROUTING_POOL_FRONTENDS` | None | Comma-separated HTTP(S) frontend URLs that Global Routers send the routing pool's requests to. Requires `--routing-pool`. Set it when Global Discovery runs with `--pool-discovery registrations`: a pool without frontends receives no requests. With `mcs` or `karmada`, Global Discovery takes the frontends from MCS and ignores these. |
+| `--routing-pool-region` | `DYN_RELAY_ROUTING_POOL_REGION` | Unset | Region the routing pool is registered in with Global Discovery, such as `us-east-1`. Requires `--routing-pool`. Needed when Global Discovery runs with `--pool-discovery registrations`: without it the pool is not registered. With `mcs`, Global Discovery takes no registrations, so this flag is not used: it places the pool by its cluster, from the region label of its imported EndpointSlices or its own `--cluster-region`. |
+| `--routing-pool-frontends` | `DYN_RELAY_ROUTING_POOL_FRONTENDS` | None | Comma-separated HTTP(S) frontend URLs that Global Routers send the routing pool's requests to. Requires `--routing-pool`. Set it when Global Discovery runs with `--pool-discovery registrations`: a pool without frontends receives no requests. With `mcs`, Global Discovery takes the frontends from MCS and ignores these. |
 
 The protocol and gRPC server are included in the standard build. Omitting `--bind` disables only
 the WAN listener; local discovery and pool maintenance still run. Relay has no TLS flags or
@@ -43,9 +43,9 @@ While the Global Discovery Service takes registrations, as its `GET /routers`
 says with `--pool-discovery registrations`, the Relay also registers the routing
 pool with `POST /pools`, with its region and frontends, and renews the
 registration on the interval the service's lease sets. Global Discovery lists
-the pool only while the registration is current. With `mcs` or `karmada`, the
-service takes no registrations, so the Relay sends none: it lists the pools MCS
-imports, and `--cluster-id` must be the cluster name MCS uses.
+the pool only while the registration is current. With `mcs`, the service takes
+no registrations, so the Relay sends none: it lists the pools MCS imports, and
+`--cluster-id` must be the cluster name MCS uses.
 
 A registration does not name a model. In every mode, Global Routers route the
 pool for each model, alias and adapter its state stream reports ready, so a

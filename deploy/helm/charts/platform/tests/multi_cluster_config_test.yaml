@@ -5,13 +5,13 @@ suite: multi-cluster operator configuration
 templates:
   - charts/dynamo-operator/templates/operator-config.yaml
 tests:
-  - it: exports nothing by default
+  - it: sets no multiCluster configuration by default
     asserts:
       - notMatchRegex:
           path: data["config.yaml"]
           pattern: "multiCluster:"
 
-  - it: passes the MCS implementation to the operator
+  - it: passes the deprecated mcsImplementation setting to the operator, which still accepts it
     set:
       dynamo-operator.dynamo.multiCluster.mcsImplementation: karmada
     asserts:

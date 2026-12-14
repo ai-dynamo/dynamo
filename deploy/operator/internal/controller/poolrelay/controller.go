@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/csaupgrade"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -63,16 +64,27 @@ var errRegistrationEnvConflict = errors.New("remove it from the podTemplate; unt
 
 type reconciler struct {
 	client.Client
-	scheme *runtime.Scheme
+	scheme   *runtime.Scheme
+	recorder events.EventRecorder
+	// exportUnsetRelays is true while the deprecated operator setting
+	// multiCluster.mcsImplementation is set: a Relay that leaves spec.export unset
+	// is then exported, as before spec.export existed.
+	exportUnsetRelays bool
 	// exports configures the pool's ServiceExports, which the controller maintains
-	// when the multiClusterExport gate is on, and is nil otherwise.
+	// when the multiClusterExport gate is on. It is nil otherwise, when the cluster
+	// served no ServiceExport API as the operator started.
 	exports *exportSettings
 }
 
 // Setup registers the one-DGD Relay controller and its DGD dependency watch, and,
 // when the multiClusterExport gate is on, the watches of the pool's exports.
 func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runtimeConfig *commoncontroller.RuntimeConfig) error {
-	r := &reconciler{Client: mgr.GetClient(), scheme: mgr.GetScheme()}
+	r := &reconciler{
+		Client:            mgr.GetClient(),
+		scheme:            mgr.GetScheme(),
+		recorder:          mgr.GetEventRecorder("dynamo-pool-relay"),
+		exportUnsetRelays: config.MultiCluster.MCSImplementation != configv1alpha1.MCSImplementationNone,
+	}
 	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.DynamoPoolRelay{}).
 		WithEventFilter(eventFilter(config, runtimeConfig)).

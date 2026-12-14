@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -27,23 +26,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
-
-func TestMaxServiceNameLength(t *testing.T) {
-	for _, tc := range []struct {
-		implementation configv1alpha1.MCSImplementation
-		want           int
-	}{
-		{implementation: configv1alpha1.MCSImplementationStandard, want: 63},
-		{implementation: configv1alpha1.MCSImplementationKarmada, want: 55},
-	} {
-		t.Run(string(tc.implementation), func(t *testing.T) {
-			t.Log("Look up the longest Service name the implementation exports with its cluster")
-			if got := MaxServiceNameLength(tc.implementation); got != tc.want {
-				t.Errorf("MaxServiceNameLength(%q) = %d, want %d", tc.implementation, got, tc.want)
-			}
-		})
-	}
-}
 
 func TestServiceNames(t *testing.T) {
 	component := func(name string, componentType v1beta1.ComponentType) v1beta1.DynamoComponentDeploymentSharedSpec {
@@ -121,23 +103,25 @@ func TestRenderServiceExport(t *testing.T) {
 
 func TestCheckServiceName(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		implementation configv1alpha1.MCSImplementation
-		service        string
-		want           NameProblem
+		name    string
+		service string
+		want    NameProblem
+		// wantDetail is part of the detail of a name that is not exported.
+		wantDetail string
 	}{
-		{name: "a Service name", implementation: configv1alpha1.MCSImplementationKarmada, service: "qwen-pool-relay", want: NameExportable},
-		{name: "a dot", implementation: configv1alpha1.MCSImplementationStandard, service: "qwen3-0.6b-pool-relay", want: NameInvalid},
-		{name: "a leading digit", implementation: configv1alpha1.MCSImplementationStandard, service: "3b-frontend", want: NameInvalid},
-		{name: "longer than Karmada imports", implementation: configv1alpha1.MCSImplementationKarmada, service: strings.Repeat("a", 56), want: NameTooLong},
-		{name: "as long as a Service name gets", implementation: configv1alpha1.MCSImplementationStandard, service: strings.Repeat("a", 63), want: NameExportable},
-		{name: "longer than any Service name", implementation: configv1alpha1.MCSImplementationStandard, service: strings.Repeat("a", 64), want: NameInvalid},
+		{name: "a Service name", service: "qwen-pool-relay", want: NameExportable},
+		{name: "a dot", service: "qwen3-0.6b-pool-relay", want: NameInvalid, wantDetail: "DNS-1035"},
+		{name: "a leading digit", service: "3b-frontend", want: NameInvalid, wantDetail: "DNS-1035"},
+		{name: "as long as every implementation imports", service: strings.Repeat("a", 55), want: NameExportable},
+		{name: "one character longer", service: strings.Repeat("a", 56), want: NameTooLong, wantDetail: "longer than 55 characters"},
+		{name: "as long as a Service name gets", service: strings.Repeat("a", 63), want: NameTooLong, wantDetail: "longer than 55 characters"},
+		{name: "longer than any Service name", service: strings.Repeat("a", 64), want: NameInvalid, wantDetail: "no more than 63"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Check whether the implementation can export a Service of the name")
-			got, detail := CheckServiceName(tc.implementation, tc.service)
-			if got != tc.want || (got == NameExportable) != (detail == "") {
-				t.Errorf("CheckServiceName(%q) = %v, %q, want %v", tc.service, got, detail, tc.want)
+			t.Log("Check whether the operator exports a Service of the name, whichever MCS implementation imports it")
+			got, detail := CheckServiceName(tc.service)
+			if got != tc.want || (got == NameExportable) != (detail == "") || !strings.Contains(detail, tc.wantDetail) {
+				t.Errorf("CheckServiceName(%q) = %v, %q, want %v with %q", tc.service, got, detail, tc.want, tc.wantDetail)
 			}
 		})
 	}

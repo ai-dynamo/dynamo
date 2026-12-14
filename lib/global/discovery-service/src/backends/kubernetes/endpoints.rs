@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::cache::{Change, SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
-use super::mcs::{self, McsImplementation};
+use super::mcs::{self, Import, MAX_SERVICE_NAME};
 
 /// A Service exported through MCS, such as the Global Router's. It need not
 /// be headless: imported slices list every pod, and readers use slices, not
@@ -32,6 +32,22 @@ pub struct ExportedService {
     pub port_name: String,
 }
 
+impl ExportedService {
+    /// Every MCS implementation can import the Service: its name has at most
+    /// [`MAX_SERVICE_NAME`] characters.
+    pub fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.name.len() <= MAX_SERVICE_NAME,
+            "the Service name {:?} has {} characters, and a Service exported through MCS may have \
+             at most {MAX_SERVICE_NAME}: some implementations import it as derived-<name>, which \
+             must fit in 63",
+            self.name,
+            self.name.len(),
+        );
+        Ok(())
+    }
+}
+
 /// Ready replicas from a Service's imported slices, named
 /// `<source cluster>/<pod>`, or `<source cluster>/<address>` when a slice
 /// does not name the pod. A replica that leaves stays listed for a minute.
@@ -41,26 +57,18 @@ pub struct McsReplicaDirectory(SliceDirectory<ReplicaIndex>);
 impl McsReplicaDirectory {
     /// The Service's slices as MCS imports them into the cluster `client`
     /// reaches. The client's connect and read timeouts should add up to under
-    /// 90 s, so a server that stops answering shows up as failures. Logs an
-    /// error for a Service that `mcs` cannot import, since none of its
-    /// replicas would be listed.
-    pub fn new(client: Client, service: &ExportedService, mcs: McsImplementation) -> Self {
-        if !mcs.can_import(&service.name) {
-            tracing::error!(
-                service = %service.name,
-                karmada_max_service_name = mcs::KARMADA_MAX_SERVICE_NAME,
-                "the Service's name is too long for Karmada to import it, so none of its replicas will be listed"
-            );
-        }
-        Self(SliceDirectory::new(
+    /// 90 s, so a server that stops answering shows up as failures. Fails for
+    /// a Service that not every MCS implementation can import.
+    pub fn new(client: Client, service: &ExportedService) -> anyhow::Result<Self> {
+        service.check()?;
+        Ok(Self(SliceDirectory::new(
             Api::namespaced(client, &service.namespace),
-            mcs::service_selector(mcs, &service.name),
+            mcs::IMPORTED_SELECTOR.to_owned(),
             ReplicaNaming {
-                mcs,
                 service: service.name.clone(),
                 port_name: service.port_name.clone(),
             },
-        ))
+        )))
     }
 }
 
@@ -80,7 +88,6 @@ impl Directory<RouterReplica, RouterReplicaId> for McsReplicaDirectory {
 
 /// Turns one imported slice into replicas.
 struct ReplicaNaming {
-    mcs: McsImplementation,
     service: String,
     port_name: String,
 }
@@ -92,10 +99,8 @@ impl ReplicaNaming {
     /// hostnames. `None` for a slice of another Service, a slice whose source
     /// cluster is unknown, or one without the named port.
     fn replicas(&self, slice: &EndpointSlice) -> Option<Vec<RouterReplica>> {
-        if mcs::service_name(self.mcs, slice) != Some(self.service.as_str()) {
-            return None;
-        }
-        let Some(cluster) = mcs::source_cluster(self.mcs, slice) else {
+        let import = Import::from_slice(slice).filter(|import| import.service == self.service)?;
+        let Some(cluster) = import.cluster else {
             mcs::warn_unknown_cluster(slice, &self.service);
             return None;
         };
@@ -267,14 +272,18 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use futures::StreamExt;
     use k8s_openapi::api::core::v1::ObjectReference;
     use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use kube::runtime::watcher;
 
     use super::super::cache::{REMOVAL_HOLD, SliceCache};
+    use super::super::fake_api;
+    use super::super::mcs::karmada::SLICE_MANAGER;
     use super::super::mcs::{
-        KARMADA_SLICE_MANAGER, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL,
+        IMPORTED_SELECTOR, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, SERVICE_NAME_LABEL,
+        SOURCE_CLUSTER_LABEL,
     };
     use super::*;
     use crate::pool_discovery::{Completeness, WatchEvent};
@@ -283,10 +292,113 @@ mod tests {
 
     fn naming() -> ReplicaNaming {
         ReplicaNaming {
-            mcs: McsImplementation::Karmada,
             service: ROUTER.to_owned(),
             port_name: "state".to_owned(),
         }
+    }
+
+    fn router_service(name: String) -> ExportedService {
+        ExportedService {
+            namespace: "dynamo".to_owned(),
+            name,
+            port_name: "state".to_owned(),
+        }
+    }
+
+    /// Like [`slice`], with the standard MCS labels instead of Karmada's
+    /// names.
+    fn standard_slice(
+        cluster: &str,
+        suffix: &str,
+        endpoints: &[(&str, Option<bool>, Option<&str>)],
+    ) -> EndpointSlice {
+        let mut slice = slice(cluster, suffix, endpoints);
+        slice.metadata.name = Some(format!("{ROUTER}-{suffix}"));
+        slice.metadata.labels = Some(BTreeMap::from([
+            (SOURCE_CLUSTER_LABEL.to_owned(), cluster.to_owned()),
+            (SERVICE_NAME_LABEL.to_owned(), ROUTER.to_owned()),
+        ]));
+        slice
+    }
+
+    #[tokio::test]
+    async fn one_directory_lists_routers_from_every_naming_scheme() {
+        // Named the Karmada way, from `ohio`, and the standard way, from
+        // `west`; another Service's slice; and Karmada's names on a slice that
+        // another controller manages, which is no import.
+        let mut other_service = standard_slice("west", "g5h6i", &[("10.43.0.6", Some(true), None)]);
+        other_service
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(SERVICE_NAME_LABEL.to_owned(), "echo".to_owned());
+        let mut unrelated = slice("north", "j7k8l", &[("10.44.0.5", Some(true), None)]);
+        unrelated.metadata.labels.as_mut().unwrap().insert(
+            MANAGED_BY_LABEL.to_owned(),
+            "endpointslice-controller.example.com".to_owned(),
+        );
+        let slices = [
+            slice(
+                "ohio",
+                "a1b2c",
+                &[("10.42.0.5", Some(true), Some("global-router-0"))],
+            ),
+            standard_slice(
+                "west",
+                "d3e4f",
+                &[("10.43.0.5", Some(true), Some("global-router-0"))],
+            ),
+            other_service,
+            unrelated,
+        ];
+        // The fake API applies the directory's selector, so a selector for
+        // one naming scheme would leave the other's router out.
+        let (client, requests) = fake_api::serve(&slices).await;
+        let routers = McsReplicaDirectory::new(client, &router_service(ROUTER.to_owned())).unwrap();
+        let expected = [
+            (
+                "ohio/global-router-0".to_owned(),
+                "http://10.42.0.5:50051/".to_owned(),
+            ),
+            (
+                "west/global-router-0".to_owned(),
+                "http://10.43.0.5:50051/".to_owned(),
+            ),
+        ];
+        assert_eq!(replicas_of(routers.list().await.unwrap()), expected);
+        let mut watch = routers.list_and_watch(None).await.unwrap();
+        let watched = loop {
+            match watch.next().await {
+                Some(Ok(WatchEvent::Upserted(_))) => {}
+                Some(Ok(WatchEvent::Resync(snapshot))) => break replicas_of(snapshot),
+                other => panic!("expected the routers, got {other:?}"),
+            }
+        };
+        assert_eq!(watched, expected);
+
+        // Every request was for the Service's namespace, under one selector.
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests.len() >= 2, "{requests:?}");
+        for (path, selector) in requests {
+            assert_eq!(
+                path,
+                "/apis/discovery.k8s.io/v1/namespaces/dynamo/endpointslices"
+            );
+            assert_eq!(selector, IMPORTED_SELECTOR);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_router_service_that_not_every_implementation_imports_is_refused() {
+        // Never asked: the directory lists nothing until first used.
+        let client =
+            Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
+        let longest = router_service("r".repeat(MAX_SERVICE_NAME));
+        assert!(McsReplicaDirectory::new(client.clone(), &longest).is_ok());
+        let longer = router_service("r".repeat(MAX_SERVICE_NAME + 1));
+        let error = McsReplicaDirectory::new(client, &longer).unwrap_err();
+        assert!(error.to_string().contains("at most 55"), "{error}");
     }
 
     /// A Karmada-imported slice of the router Service from `cluster`, with
@@ -302,10 +414,7 @@ mod tests {
                 name: Some(format!("imported-{cluster}-{ROUTER}-{suffix}")),
                 namespace: Some("dynamo".to_owned()),
                 labels: Some(BTreeMap::from([
-                    (
-                        MANAGED_BY_LABEL.to_owned(),
-                        KARMADA_SLICE_MANAGER.to_owned(),
-                    ),
+                    (MANAGED_BY_LABEL.to_owned(), SLICE_MANAGER.to_owned()),
                     (
                         KUBERNETES_SERVICE_NAME_LABEL.to_owned(),
                         format!("derived-{ROUTER}"),
@@ -353,17 +462,20 @@ mod tests {
         RouterReplicaId(name.to_owned())
     }
 
-    /// Served replicas as (id, URL), sorted.
-    fn served(cache: &SliceCache<ReplicaIndex>) -> Vec<(String, String)> {
-        let mut replicas: Vec<(String, String)> = cache
-            .snapshot()
-            .expect("synced")
+    /// Listed replicas as (id, URL), sorted.
+    fn replicas_of(listed: Snapshot<RouterReplica>) -> Vec<(String, String)> {
+        let mut replicas: Vec<(String, String)> = listed
             .items
             .into_iter()
             .map(|endpoint| (endpoint.replica.0, endpoint.url.to_string()))
             .collect();
         replicas.sort();
         replicas
+    }
+
+    /// Served replicas as (id, URL), sorted.
+    fn served(cache: &SliceCache<ReplicaIndex>) -> Vec<(String, String)> {
+        replicas_of(cache.snapshot().expect("synced"))
     }
 
     #[test]

@@ -208,9 +208,10 @@ kubectl get dynamopoolrelays -A \
 ```
 
 Give each one a new `clusterId` in the
-[DNS-1123 format](#dynamopoolrelay-cluster-ids-are-dns-1123-subdomains). With MCS, use the name
-that the MCS implementation gives this cluster: its ID in its ClusterSet with `mcs`, or its member
-cluster name with `karmada`. Without MCS, any such name that is unique per cluster works. If the
+[DNS-1123 format](#dynamopoolrelay-cluster-ids-are-dns-1123-subdomains). With MCS, use the
+cluster's ID in its ClusterSet where the cluster serves the About API, and otherwise the name that
+the MCS implementation gives this cluster, such as its member cluster name in Karmada. Without MCS,
+any such name that is unique per cluster works. If the
 relay's `podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its
 cluster to the new `clusterId` in the same edit. A `clusterId` without `$` reaches the Relay
 unchanged before and after the upgrade.
@@ -226,6 +227,58 @@ kubectl logs -n <namespace> -l nvidia.com/relay-uid="$uid" --prefix --tail=-1 \
 Reuse it only if every Pod logged the same value and that value meets the rules above. A
 `clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed whenever the Pod was
 replaced, so there is no one name to keep.
+
+##### PoolRelay exports follow `spec.export`
+
+**Change:** A `DynamoPoolRelay`'s new `spec.export` says whether the operator exports its pool to
+the other clusters of its ClusterSet. `ServiceExport` exports the pool with standard
+`multicluster.x-k8s.io` ServiceExports, which every Multi-Cluster Services (MCS) implementation that
+reads them imports the same way, and `None` exports nothing. The operator setting
+`dynamo-operator.dynamo.multiCluster.mcsImplementation` is deprecated. Set to `mcs` or `karmada`, it
+still exports each relay that leaves `spec.export` unset, and the operator logs a deprecation
+warning when it starts. Both values now behave the same:
+
+- The operator exports no Service whose name is longer than 55 characters. With `mcs`, earlier
+  operators exported names of up to 63 characters.
+- The operator checks each relay's `clusterId` against the cluster's ID in its ClusterSet wherever
+  the cluster serves the About API. Earlier operators checked it only with `mcs`.
+- The operator writes ServiceExports at `v1beta1` where the cluster serves that version, and
+  otherwise at `v1alpha1`. Earlier operators always used `v1alpha1`.
+
+Clearing the setting now withdraws the exports of the relays that leave `spec.export` unset, and
+removes their `Exported` condition. Earlier operators left those exports in place, no longer
+maintained, until the relays were deleted.
+
+**Affected:**
+
+- With `mcs`, a pool Service whose name has 56 to 63 characters: `<dgd>-pool-relay` for a DGD name
+  of 45 to 52 characters, or a frontend component's `<dgd>-<component name>`. The operator
+  withdraws its export, and the relay's `Exported` condition reports `ServiceNameTooLong`.
+- With `karmada`, in a cluster that serves the About API, a relay whose `clusterId` differs from the
+  cluster's ID in its ClusterSet. Its `Exported` condition reports `ClusterIDMismatch`, and a
+  Warning event says so; its exports stay.
+- Exports that an earlier operator left in place after the setting was cleared, of relays that
+  leave `spec.export` unset. The operator withdraws them when it starts.
+
+**Action:** Before upgrading, list the exports of Service names longer than 55 characters:
+
+```bash
+kubectl get serviceexports.multicluster.x-k8s.io -A --no-headers \
+  -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name | awk 'length($2) > 55'
+```
+
+To keep such a Service exported, give its DGD or frontend component a shorter name. To move off the
+deprecated setting, set `spec.export: ServiceExport` on each relay that is to stay exported, and
+then clear the setting:
+
+```bash
+kubectl -n <namespace> patch dynamopoolrelay <name> --type merge -p '{"spec":{"export":"ServiceExport"}}'
+```
+
+**Existing deployments:** With the setting unchanged, the upgrade keeps every other export, and no
+relay's Pods restart: `spec.export` changes no Relay Deployment. In a cluster that serves the
+ServiceExport API, an operator without the setting now watches ServiceExports and Services too, and
+exports a pool once its relay sets `spec.export: ServiceExport`.
 
 ##### LPX units-only deployment contract
 
@@ -1243,7 +1296,7 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.dynamo.serviceMesh.istio.clientCertificate | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS certificate used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.privateKey | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS private key used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.caCertificates | string | `""` | Optional path (in the istio-proxy sidecar's filesystem) to CA certificates used to verify the EPP server certificate. Used only when tlsMode is "MUTUAL". |
-| dynamo-operator.dynamo.multiCluster.mcsImplementation | string | `""` | MCS implementation that imports the exports: "mcs" for the SIG Multicluster API or "karmada". For each DGD with a DynamoPoolRelay of the same name, the operator then creates a ServiceExport for `<DGD name>-pool-relay` and for each frontend component's Service. Needs the multicluster.x-k8s.io/v1alpha1 ServiceExport API in this cluster. Empty exports nothing; clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted. |
+| dynamo-operator.dynamo.multiCluster.mcsImplementation | string | `""` | Deprecated: set `spec.export: ServiceExport` on each DynamoPoolRelay instead. Set to either of its values, it exports each DynamoPoolRelay that leaves `spec.export` unset, and the operator then refuses to start without the multicluster.x-k8s.io ServiceExport API. Clearing it withdraws those exports. |
 | dynamo-operator.dynamo.metrics.prometheusEndpoint | string | `""` | Endpoint that services can use to retrieve metrics. If set, dynamo operator will automatically inject the PROMETHEUS_ENDPOINT environment variable into services it manages. Users can override the value of the PROMETHEUS_ENDPOINT environment variable by modifying the corresponding deployment's environment variables |
 | dynamo-operator.dynamo.mpiRun.secretName | string | `"mpi-run-ssh-secret"` | Name of the secret containing the SSH key for MPI Run |
 | dynamo-operator.webhook.certificateSecret.name | string | `"webhook-server-cert"` | Name of the Kubernetes secret containing webhook TLS certificates. The secret must contain three keys: tls.crt (server certificate), tls.key (server private key), and ca.crt (Certificate Authority certificate). |

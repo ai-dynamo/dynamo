@@ -154,12 +154,13 @@ spec:
   with commas, and the Relay splits them there. Like `url`, the Relay parses each frontend again
   when it starts, and does not start with one that it cannot parse, such as a URL with a port above
   65535.
-- `clusterId` becomes the first part of the pool name. With MCS, it must be the name that MCS gives
-  this cluster (see [Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs)); with a
-  Global Discovery Service run with `--pool-discovery registrations` and no MCS, any stable name
-  that is unique per cluster works. A relay that an earlier operator stored with a `clusterId`
-  outside the DNS-1123 format can keep it, but the API server rejects `globalDiscovery` on it until
-  its `clusterId` has the format.
+- `clusterId` becomes the first part of the pool name. With MCS, it must be the name under which
+  the Global Discovery Service lists this cluster's pools (see
+  [Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs)); with a Global Discovery
+  Service run with `--pool-discovery registrations` and no MCS, any stable name that is unique per
+  cluster works. A relay that an earlier operator stored with a `clusterId` outside the DNS-1123
+  format can keep it, but the API server rejects `globalDiscovery` on it until its `clusterId` has
+  the format.
 - With `globalDiscovery` set, `DYN_RELAY_GLOBAL_DISCOVERY_URL`, `DYN_RELAY_ROUTING_POOL`,
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
@@ -460,26 +461,52 @@ for message sizes, reconnect behavior, and error reasons.
 
 ### Export to Other Clusters with MCS
 
-When the operator is configured with a Multi-Cluster Services implementation
-(`dynamo-operator.dynamo.multiCluster.mcsImplementation`, `mcs` or `karmada`), a `DynamoPoolRelay`
-also makes its DGD a Global Router pool. The operator creates a `multicluster.x-k8s.io/v1alpha1`
-`ServiceExport` in the DGD's namespace for the PoolRelay Service, `<dgd>-pool-relay`, and for the
-Service of each frontend component, `<dgd>-<component name>` in lowercase with dots replaced by
-dashes. The Global Discovery Service reads the imported EndpointSlices of those Services to list the
-pool. It finds the frontends by a Service name suffix, `-frontend` by default, which matches a
-frontend component named `Frontend`. The operator does not know that suffix, so a frontend component
-with another name is exported but not found until the suffix matches it.
+To make a DGD a Global Router pool that other clusters reach through a Multi-Cluster Services (MCS)
+implementation, set `export: ServiceExport` on its `DynamoPoolRelay`:
 
-The exports must reach the cluster where the Global Discovery Service reads them. With `karmada`,
-Karmada imports a Service only into the clusters that its `ServiceImport` is propagated to, the pool's
-own cluster included, and it watches a member's `ServiceExport`s only while it has propagated at least
-one `ServiceExport` there. See the
+```yaml
+spec:
+  clusterId: example-cluster
+  export: ServiceExport
+```
+
+The operator then creates a standard `multicluster.x-k8s.io` `ServiceExport` in the DGD's namespace
+for the PoolRelay Service, `<dgd>-pool-relay`, and for the Service of each frontend component,
+`<dgd>-<component name>` in lowercase with dots replaced by dashes. The same exports work with
+every MCS implementation that reads standard `ServiceExport`s, so no setting names the
+implementation. The Global Discovery Service reads the imported EndpointSlices of those Services to
+list the pool. It finds the frontends by a Service name suffix, `-frontend` by default, which matches
+a frontend component named `Frontend`. The operator does not know that suffix, so a frontend
+component with another name is exported but not found until the suffix matches it.
+
+`export` takes one of these values:
+
+- `ServiceExport` exports the pool.
+- `None` exports nothing, and withdraws the exports that the relay controls.
+- Unset, the pool is exported only while the operator has the
+  [deprecated `mcsImplementation` setting](#move-off-the-deprecated-mcsimplementation-setting).
+
+The operator writes `ServiceExport`s at the version that the cluster serves: `v1beta1` where the
+cluster serves it, otherwise `v1alpha1`. It detects the API when it starts, so restart the operator
+after you install an MCS implementation. Until then, a relay that asks for export reports
+`ServiceExportUnavailable`.
+
+The exports must reach the cluster where the Global Discovery Service reads them. Some
+implementations import a Service only into the clusters that its `ServiceImport` is propagated to.
+Karmada, for example, imports a Service only into those clusters, the pool's own cluster included,
+and it watches a member's `ServiceExport`s only while it has propagated at least one
+`ServiceExport` there. See the
 [Global Discovery Service configuration](../../reference/components/global-discovery-service-configuration.md).
 
 The operator exports a Service only while it exists, and a Service that does not exist yet is
 exported once it does. It finds a frontend's Service by its name alone, whichever workload path
 created it, so it also exports a Service of that name that someone else created in the DGD's
 namespace. It exports the PoolRelay Service only while the relay controls it.
+
+The operator exports no Service whose name is longer than 55 characters, with any implementation.
+Some implementations import a Service under the name `derived-<name>`, which must fit in a
+63-character label value. To export the PoolRelay Service, `<dgd>-pool-relay`, keep the DGD's name
+to 44 characters or fewer.
 
 The `DynamoPoolRelay` owns these exports, so deleting it deletes them. They follow the relay's own
 Service: the operator withdraws them whenever it withdraws that Service, for example when the DGD is
@@ -488,35 +515,56 @@ under the relay's name. Renaming or removing a frontend component withdraws that
 While the relay is an export's controller, the operator restores the export's DGD label and
 controller reference if someone changes them. The operator leaves alone any `ServiceExport` that the
 relay does not control: one that a user created, or one whose controller reference someone removed
-or replaced. Such an export stays when the pool is withdrawn, and is not deleted with the relay; once
-it is deleted, the operator creates its own. Without a configured implementation, the operator
-creates no exports. Clearing the implementation leaves the exports that it created in place, no longer
-maintained, until their `DynamoPoolRelay`s are deleted.
+or replaced. Such an export stays when the pool is withdrawn or stops being exported, and is not
+deleted with the relay; once it is deleted, the operator creates its own.
 
-With MCS, set `clusterId` to the name that the MCS implementation gives this cluster. The Global
-Discovery Service lists the pool under that name, and Global Routers match the relay's state
-streams, which name the pool by its ID, to that listing.
+With MCS, set `clusterId` to the name under which the Global Discovery Service lists this cluster's
+pools. Global Routers match the relay's state streams, which name the pool by its ID, to that
+listing.
 
-- With `mcs`, use the cluster's ID in its ClusterSet, which the About API's `ClusterProperty`
-  `cluster.clusterset.k8s.io` holds.
-- With `karmada`, use this cluster's member cluster name in Karmada.
+- Where the cluster serves the About API, use the cluster's ID in its ClusterSet, which the
+  `ClusterProperty` `cluster.clusterset.k8s.io` holds. The operator checks `clusterId` against it.
+- Elsewhere, use the name that the MCS implementation gives this cluster, such as its member cluster
+  name in Karmada.
 
 The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
-`Ready` and `Conflict`; Karmada writes none. The operator reports on the pool's exports in the
-relay's `Exported` condition: `True` once the Services that the pool can export are exported,
-`False` with reason `Withdrawn` while the relay is withdrawn, and otherwise `False` with the reason of
-the pool's first problem below; its message lists every problem. When the condition changes, the
-operator also records a Warning event for each problem. `kubectl describe dynamopoolrelay <name>`
-shows both.
+`Ready` and `Conflict`; some implementations, such as Karmada, write none. While the relay asks for
+export, the operator reports on the pool's exports in the relay's `Exported` condition: `True` once
+the Services that the pool can export are exported, `False` with reason `Withdrawn` while the relay
+is withdrawn, and otherwise `False` with the reason of the pool's first problem below; its message
+lists every problem. When the condition changes, the operator also records a Warning event for each
+problem. `kubectl describe dynamopoolrelay <name>` shows both. Once a relay that does not ask for
+export has no exports left, the operator removes its `Exported` condition.
 
 | Reason | Meaning |
 | --- | --- |
+| `ServiceExportUnavailable` | The relay asks for export, but the cluster did not serve the `multicluster.x-k8s.io` `ServiceExport` API when the operator started. Install an MCS implementation, then restart the operator. |
 | `ServiceNotOwned` | A Service named `<dgd>-pool-relay` exists, but the relay does not control it, so it is not exported. |
 | `InvalidServiceName` | No Service can have a name that the pool needs, so that Service is not exported. For example, a frontend component's Service name, `<dgd>-<component name>`, is longer than 63 characters. |
-| `ServiceNameTooLong` | With `karmada`, a Service name is longer than 55 characters, which Karmada cannot import, so that Service is not exported. |
+| `ServiceNameTooLong` | A Service name is longer than 55 characters, which some MCS implementations cannot import, so that Service is not exported. |
 | `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
-| `ClusterIDMismatch` | With `mcs`, the relay's `clusterId` differs from the cluster's ID in its ClusterSet. Global Routers match the Relay's state stream to the pool only when the two are the same, so the pool gets no requests. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
+| `ClusterIDMismatch` | The relay's `clusterId` differs from the cluster's ID in its ClusterSet. Global Routers match the Relay's state stream to the pool only when the two are the same, so the pool gets no requests. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
 | `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
+
+#### Move Off the Deprecated mcsImplementation Setting
+
+> [!WARNING]
+> **Deprecated.** The operator setting `dynamo-operator.dynamo.multiCluster.mcsImplementation` is
+> deprecated and will be removed. Its two values, `mcs` and `karmada`, now do the same: the operator
+> exports each relay that leaves `export` unset, and refuses to start in a cluster that does not
+> serve the `ServiceExport` API. It logs a deprecation warning when it starts with the setting.
+
+To move off the setting:
+
+1. Set `export: ServiceExport` on each relay that is to stay exported:
+
+   ```bash
+   kubectl -n inference patch dynamopoolrelay green --type merge -p '{"spec":{"export":"ServiceExport"}}'
+   ```
+
+2. Clear `dynamo-operator.dynamo.multiCluster.mcsImplementation` and upgrade the Helm release. The
+   operator restarts without the setting and withdraws the exports of the relays that leave
+   `export` unset.
 
 ## Optional mTLS Sidecar
 

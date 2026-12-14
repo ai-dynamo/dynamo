@@ -67,6 +67,17 @@ spec:
                   minLength: 1
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                   type: string
+                export:
+                  description: |-
+                    Export says how the pool's PoolRelay and frontend Services reach the other clusters
+                    of the ClusterSet. ServiceExport exports each with a multicluster.x-k8s.io ServiceExport,
+                    which the cluster's Multi-Cluster Services (MCS) implementation imports into the others.
+                    None exports nothing and withdraws the exports that the relay controls. Unset, the pool
+                    is exported only while the deprecated operator setting multiCluster.mcsImplementation is set.
+                  enum:
+                    - None
+                    - ServiceExport
+                  type: string
                 globalDiscovery:
                   description: |-
                     GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a
@@ -8601,14 +8612,11 @@ spec:
                   type: integer
                 conditions:
                   description: |-
-                    Conditions includes Ready for listener availability, not model or KV readiness.
-                    Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,
-                    DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-                    InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.
-                    With multi-cluster export configured, Conditions also includes Exported: True
-                    with reason Exported once the pool's Services are exported, or False with
-                    reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,
-                    NoFrontend, ClusterIDMismatch, or ExportFailed.
+                    Conditions includes Ready for listener availability, not model or KV readiness, with reason ListenerAvailable,
+                    DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
+                    InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. While the pool is to be exported, Exported is
+                    True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,
+                    NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the exports are gone.
                   items:
                     description: Condition contains details for one aspect of the current state of this API Resource.
                     properties:

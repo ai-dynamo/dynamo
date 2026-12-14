@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::pool_discovery::{
     Directory, DiscoveryError, PoolListing, Snapshot, WatchEvent, WatchStream,
@@ -20,22 +20,18 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::cache::{Change, SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
-use super::mcs::{self, McsImplementation};
+use super::mcs::{self, Import};
 use super::regions::ClusterRegions;
 
 /// One pool per (source cluster, namespace, DGD name) from imported
 /// EndpointSlices, which MCS merges across clusters. One watch, started on
 /// first use, feeds a cache that serves `list` and every watcher; a pool that
-/// leaves stays listed for a minute. [`ClusterRegions`] places each pool as it
-/// is read, so a watcher sees a new region with the pool's next event.
+/// leaves stays listed for a minute. [`ClusterRegions`] places each pool whose
+/// slices name no region as it is read.
 #[derive(Debug)]
 pub struct McsPoolDirectory {
     slices: SliceDirectory<PoolIndex>,
     regions: Arc<ClusterRegions>,
-    /// Set by the first watch. A watch can start before the clusters' regions
-    /// are first read, placing pools without them, so watchers get a `Resync`
-    /// once they are read.
-    regions_resync: OnceLock<()>,
 }
 
 /// The Service in front of a pool's frontends, named `<DGD name><suffix>`
@@ -68,14 +64,13 @@ impl FrontendService {
 }
 
 impl McsPoolDirectory {
-    /// `imports` reaches the imported slices: the hub with standard MCS; with
-    /// Karmada, its control plane, or a member cluster with a `ServiceImport`
-    /// per pool. Each PoolRelay Service is `<DGD name><pool_service_suffix>`.
-    /// The client's connect and read timeouts should add up to under 90 s, so
-    /// a server that stops answering shows up as failures.
+    /// `imports` reaches the cluster where MCS imports the slices: a hub, a
+    /// control plane, or a member with a `ServiceImport` per pool. Each
+    /// PoolRelay Service is `<DGD name><pool_service_suffix>`. The client's
+    /// connect and read timeouts should add up to under 90 s, so a server
+    /// that stops answering shows up as failures.
     pub fn new(
         imports: Client,
-        mcs: McsImplementation,
         pool_service_suffix: String,
         frontends: FrontendService,
         regions: ClusterRegions,
@@ -84,9 +79,8 @@ impl McsPoolDirectory {
         Ok(Self {
             slices: SliceDirectory::new(
                 Api::all(imports),
-                mcs::imported_selector(mcs),
+                mcs::IMPORTED_SELECTOR.to_owned(),
                 PoolNaming {
-                    mcs,
                     pool_service_suffix,
                     frontends,
                     portless: Mutex::default(),
@@ -94,30 +88,14 @@ impl McsPoolDirectory {
                 },
             ),
             regions: Arc::new(regions),
-            regions_resync: OnceLock::new(),
         })
-    }
-
-    /// `read`, once the regions have been read for the first time. Both run
-    /// at once, so a caller that gives up early has still started the region
-    /// watch, and later callers do not wait for it again.
-    async fn with_regions<T>(
-        &self,
-        read: impl Future<Output = Result<T, DiscoveryError>>,
-    ) -> Result<T, DiscoveryError> {
-        let first_read = async {
-            self.regions.first_read().await;
-            Ok(())
-        };
-        let (value, ()) = tokio::try_join!(read, first_read)?;
-        Ok(value)
     }
 }
 
 #[async_trait]
 impl Directory<PoolListing, PoolKey> for McsPoolDirectory {
     async fn list(&self) -> Result<Snapshot<PoolListing>, DiscoveryError> {
-        let mut snapshot = self.with_regions(self.slices.list()).await?;
+        let mut snapshot = self.slices.list().await?;
         self.regions.locate(&mut snapshot.items);
         Ok(snapshot)
     }
@@ -126,14 +104,7 @@ impl Directory<PoolListing, PoolKey> for McsPoolDirectory {
         &self,
         cancel_token: Option<CancellationToken>,
     ) -> Result<WatchStream<PoolListing, PoolKey>, DiscoveryError> {
-        let events = self
-            .with_regions(self.slices.list_and_watch(cancel_token))
-            .await?;
-        self.regions_resync.get_or_init(|| {
-            if let Some(read) = self.regions.pending_read() {
-                self.slices.resync_after(read);
-            }
-        });
+        let events = self.slices.list_and_watch(cancel_token).await?;
         let regions = Arc::clone(&self.regions);
         Ok(Box::pin(events.map(move |event| {
             event.map(|event| match event {
@@ -153,7 +124,6 @@ impl Directory<PoolListing, PoolKey> for McsPoolDirectory {
 
 /// Turns imported slices into pool listings.
 struct PoolNaming {
-    mcs: McsImplementation,
     pool_service_suffix: String,
     frontends: FrontendService,
     /// Frontend slices without the named port, so each is warned about once.
@@ -187,25 +157,27 @@ impl PoolNaming {
             .remove(key);
     }
 
-    /// Source cluster from [`mcs::source_cluster`]; DGD name from the
-    /// Service name without `suffix`. `None` for imports of other Services,
-    /// and for a slice from an unknown cluster, which is logged.
-    fn pool_key(&self, slice: &EndpointSlice, suffix: &str) -> Option<PoolKey> {
-        let service = mcs::service_name(self.mcs, slice)?;
-        let dgd_name = service
+    /// The pool whose Service `<DGD name><suffix>` the slice imports. `None`
+    /// for imports of other Services, and for a slice from an unknown
+    /// cluster, which is logged.
+    fn pool_key(slice: &EndpointSlice, import: Import<'_>, suffix: &str) -> Option<PoolKey> {
+        let dgd_name = import
+            .service
             .strip_suffix(suffix)
             .filter(|name| !name.is_empty())?;
-        let Some(cluster) = mcs::source_cluster(self.mcs, slice) else {
-            mcs::warn_unknown_cluster(slice, service);
+        let Some(cluster) = import.cluster else {
+            mcs::warn_unknown_cluster(slice, import.service);
             return None;
         };
         let namespace = slice.metadata.namespace.as_deref()?;
         PoolKey::new(cluster, namespace, dgd_name).ok()
     }
 
-    /// A PoolRelay slice, or a frontend slice with the named port.
+    /// A PoolRelay slice, or a frontend slice with the named port, from
+    /// either naming scheme.
     fn slice(&self, slice: &EndpointSlice) -> Option<SliceEntry> {
-        if let Some(pool) = self.pool_key(slice, &self.pool_service_suffix) {
+        let import = Import::from_slice(slice)?;
+        if let Some(pool) = Self::pool_key(slice, import, &self.pool_service_suffix) {
             return Some(SliceEntry {
                 pool,
                 ready: ready_addresses(slice),
@@ -214,7 +186,7 @@ impl PoolNaming {
                 region: mcs::source_region(slice).and_then(PoolLocation::in_region),
             });
         }
-        let pool = self.pool_key(slice, &self.frontends.suffix)?;
+        let pool = Self::pool_key(slice, import, &self.frontends.suffix)?;
         let Some(port) = tcp_port(slice, &self.frontends.port_name) else {
             // The port name is misconfigured, or another Service's name ends
             // with the suffix. Every slice event would repeat the warning.
@@ -502,118 +474,16 @@ mod tests {
     use super::super::cache::{
         RECOVERED_AFTER, REMOVAL_HOLD, STALE_AFTER, SliceCache, follow, slice_key,
     };
-    use super::super::regions::FIRST_READ_WAIT;
+    use super::super::fake_api;
+    use super::mcs::karmada::SLICE_MANAGER;
     use super::mcs::{
-        KARMADA_SLICE_MANAGER, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, REGION_LABEL,
+        IMPORTED_SELECTOR, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, REGION_LABEL,
         SERVICE_NAME_LABEL, SOURCE_CLUSTER_LABEL,
     };
     use super::*;
     use crate::pool_discovery::Completeness;
 
     const SUFFIX: &str = "-pool-relay";
-
-    /// How the fake API answers lists of Karmada's `Cluster`s.
-    #[derive(Clone)]
-    enum Clusters {
-        /// These clusters, once `ready` is set; until then 503.
-        Listed {
-            items: serde_json::Value,
-            ready: Arc<std::sync::atomic::AtomicBool>,
-        },
-        /// This status. A 404 has the plain-text body an API server gives
-        /// for a resource it does not serve.
-        Status(u16),
-        /// Never.
-        Hang,
-    }
-
-    impl Clusters {
-        fn listed(items: serde_json::Value) -> Self {
-            Self::Listed {
-                items,
-                ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            }
-        }
-    }
-
-    /// A Kubernetes API that lists `slices`, or never answers for them
-    /// without, answers lists of Karmada's clusters as `clusters` says, and
-    /// holds every watch open. Also returns how many lists of clusters it has
-    /// been asked for.
-    async fn fake_api(
-        slices: Option<&[EndpointSlice]>,
-        clusters: Clusters,
-    ) -> (Client, Arc<std::sync::atomic::AtomicUsize>) {
-        use axum::response::IntoResponse;
-        use std::sync::atomic::Ordering::SeqCst;
-
-        let cluster_lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&cluster_lists);
-        let slices = slices.map(|slices| {
-            serde_json::json!({
-                "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList",
-                "metadata": {"resourceVersion": "1"}, "items": slices,
-            })
-        });
-        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
-            let (slices, clusters) = (slices.clone(), clusters.clone());
-            let counted = Arc::clone(&counted);
-            async move {
-                let query = request.uri().query().unwrap_or_default();
-                if query.contains("watch=true") {
-                    std::future::pending::<()>().await;
-                }
-                let karmada = request
-                    .uri()
-                    .path()
-                    .starts_with("/apis/cluster.karmada.io/");
-                if !karmada {
-                    let Some(slices) = slices else {
-                        return std::future::pending().await;
-                    };
-                    return axum::Json(slices).into_response();
-                }
-                counted.fetch_add(1, SeqCst);
-                let code = match clusters {
-                    Clusters::Listed { items, ready } if ready.load(SeqCst) => {
-                        let list = serde_json::json!({
-                            "apiVersion": "cluster.karmada.io/v1alpha1", "kind": "ClusterList",
-                            "metadata": {"resourceVersion": "1"}, "items": items,
-                        });
-                        return axum::Json(list).into_response();
-                    }
-                    Clusters::Listed { .. } => 503,
-                    Clusters::Status(code) => code,
-                    Clusters::Hang => return std::future::pending().await,
-                };
-                let status = axum::http::StatusCode::from_u16(code).unwrap();
-                if code == 404 {
-                    return (status, "404 page not found\n").into_response();
-                }
-                let body = serde_json::json!({
-                    "kind": "Status", "apiVersion": "v1", "status": "Failure", "code": code,
-                });
-                (status, axum::Json(body)).into_response()
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
-        (client, cluster_lists)
-    }
-
-    /// A directory of the pools `client` lists, placed by `regions`.
-    fn directory(client: Client, regions: ClusterRegions) -> McsPoolDirectory {
-        McsPoolDirectory::new(
-            client,
-            McsImplementation::Karmada,
-            SUFFIX.to_owned(),
-            naming().frontends,
-            regions,
-        )
-        .unwrap()
-    }
 
     /// Each pool's cluster and region, as listed.
     fn regions_of(listed: Snapshot<PoolListing>) -> HashMap<String, String> {
@@ -624,203 +494,66 @@ mod tests {
             .collect()
     }
 
-    /// Pools from clusters `east`, `west` and `north`.
-    fn three_clusters() -> [EndpointSlice; 3] {
-        ["east", "west", "north"]
-            .map(|cluster| slice(cluster, "mocker", "a1b2c", &[("10.43.0.1", true)]))
-    }
-
-    /// `--cluster-region` for `east` and `west`.
-    fn configured_regions() -> HashMap<String, PoolLocation> {
-        HashMap::from(
-            [("east", "eu-west-9"), ("west", "us-west-2")].map(|(cluster, region)| {
-                (cluster.to_owned(), PoolLocation::in_region(region).unwrap())
-            }),
+    #[tokio::test]
+    async fn one_directory_reads_every_naming_scheme_and_places_pools_by_one_rule() {
+        // Named the Karmada way, from `east`; named the standard way, from
+        // `west` with a region label and `north` without; and Karmada's names
+        // on a slice that another controller manages, which is no import.
+        let mut unrelated = slice("south", "mocker", "j7k8l", &[("10.40.0.1", true)]);
+        unrelated.metadata.labels.as_mut().unwrap().insert(
+            MANAGED_BY_LABEL.to_owned(),
+            "endpointslice-controller.example.com".to_owned(),
+        );
+        let slices = [
+            slice("east", "mocker", "a1b2c", &[("10.43.0.1", true)]),
+            standard_slice("west", "d3e4f", Some("us-west-2"), "10.42.0.1"),
+            standard_slice("north", "g5h6i", None, "10.41.0.1"),
+            unrelated,
+        ];
+        let (client, requests) = fake_api::serve(&slices).await;
+        // `--cluster-region` for `east` and `west`.
+        let configured = HashMap::from([("east", "us-east-2"), ("west", "eu-west-9")].map(
+            |(cluster, region)| (cluster.to_owned(), PoolLocation::in_region(region).unwrap()),
+        ));
+        let pools = McsPoolDirectory::new(
+            client,
+            SUFFIX.to_owned(),
+            naming().frontends,
+            ClusterRegions::new(configured),
         )
-    }
-
-    /// Lists pools from [`three_clusters`] through `clusters`, with
-    /// [`configured_regions`], and returns each cluster's listed region.
-    async fn listed_regions(clusters: Clusters) -> HashMap<String, String> {
-        let (client, _) = fake_api(Some(&three_clusters()), clusters).await;
-        let regions = ClusterRegions::new(configured_regions(), Some(client.clone()));
-        let pools = directory(client, regions);
-        let listed = tokio::time::timeout(Duration::from_secs(2), pools.list())
-            .await
-            .expect("a list waited for regions that cannot be read")
-            .unwrap();
-        regions_of(listed)
-    }
-
-    fn karmada_cluster(name: &str, region: &str) -> serde_json::Value {
-        serde_json::json!({"metadata": {"name": name}, "spec": {"region": region}})
-    }
-
-    #[tokio::test]
-    async fn a_listed_pool_takes_its_clusters_region() {
-        let karmada = serde_json::json!([karmada_cluster("east", "us-east-2")]);
-        let regions = listed_regions(Clusters::listed(karmada)).await;
-        // Karmada wins over the flag, which places the clusters Karmada
-        // leaves out; a cluster neither places is named after itself.
-        assert_eq!(regions["east"], "us-east-2");
-        assert_eq!(regions["west"], "us-west-2");
-        assert_eq!(regions["north"], "north");
-
-        // A member cluster serves no Cluster objects: the flag places what it
-        // can, and the list does not wait.
-        let regions = listed_regions(Clusters::Status(404)).await;
-        assert_eq!(regions["east"], "eu-west-9");
-        assert_eq!(regions["west"], "us-west-2");
-        assert_eq!(regions["north"], "north");
-    }
-
-    #[tokio::test]
-    async fn regions_read_late_reach_later_lists() {
-        // Karmada's clusters cannot be read at first, as while its API
-        // server starts, so the first list waits only `FIRST_READ_WAIT`.
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let clusters = Clusters::Listed {
-            items: serde_json::json!([karmada_cluster("east", "us-east-2")]),
-            ready: Arc::clone(&ready),
-        };
-        let (client, _) = fake_api(Some(&three_clusters()), clusters).await;
-        let regions = ClusterRegions::new(configured_regions(), Some(client.clone()));
-        let pools = directory(client, regions);
-        let first = regions_of(pools.list().await.unwrap());
-        assert_eq!(first["east"], "eu-west-9");
-
-        // Once the watch reads them, the next list places the pool there.
-        ready.store(true, std::sync::atomic::Ordering::SeqCst);
-        let placed = async {
-            loop {
-                let regions = regions_of(pools.list().await.unwrap());
-                if regions["east"] == "us-east-2" {
-                    return regions;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-        let regions = tokio::time::timeout(Duration::from_secs(30), placed)
-            .await
-            .expect("a list never took the region read late");
-        assert_eq!(regions["west"], "us-west-2");
-    }
-
-    #[tokio::test]
-    async fn regions_read_late_reach_watchers() {
-        // As above, for a watch that starts before Karmada's clusters are
-        // read: no pool changes, so only a `Resync` can bring their regions.
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let clusters = Clusters::Listed {
-            items: serde_json::json!([karmada_cluster("east", "us-east-2")]),
-            ready: Arc::clone(&ready),
-        };
-        let (client, _) = fake_api(Some(&three_clusters()), clusters).await;
-        let regions = ClusterRegions::new(configured_regions(), Some(client.clone()));
-        let pools = directory(client, regions);
+        .unwrap();
+        // A slice's region label comes first, then the flag, then the
+        // cluster's name.
+        let expected = HashMap::from(
+            [
+                ("east", "us-east-2"),
+                ("west", "us-west-2"),
+                ("north", "north"),
+            ]
+            .map(|(cluster, region)| (cluster.to_owned(), region.to_owned())),
+        );
+        assert_eq!(regions_of(pools.list().await.unwrap()), expected);
         let mut watch = pools.list_and_watch(None).await.unwrap();
-        // One `Upserted` per pool, then a `Resync` with them all.
-        let first = loop {
+        let watched = loop {
             match watch.next().await {
                 Some(Ok(WatchEvent::Upserted(_))) => {}
                 Some(Ok(WatchEvent::Resync(snapshot))) => break regions_of(snapshot),
                 other => panic!("expected the pools, got {other:?}"),
             }
         };
-        assert_eq!(first["east"], "eu-west-9");
+        assert_eq!(watched, expected);
 
-        ready.store(true, std::sync::atomic::Ordering::SeqCst);
-        let resync = tokio::time::timeout(Duration::from_secs(30), watch.next())
-            .await
-            .expect("the watch never took the region read late");
-        let Some(Ok(WatchEvent::Resync(snapshot))) = resync else {
-            panic!("expected Resync, got {resync:?}");
-        };
-        let regions = regions_of(snapshot);
-        assert_eq!(regions["east"], "us-east-2");
-        assert_eq!(regions["west"], "us-west-2");
-    }
-
-    #[tokio::test]
-    async fn the_region_watch_rarely_asks_where_no_cluster_objects_are_served() {
-        let (client, cluster_lists) = fake_api(Some(&[]), Clusters::Status(404)).await;
-        let regions = ClusterRegions::new(HashMap::new(), Some(client));
-        regions.first_read().await;
-        // kube's backoff would list again within about a second.
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert_eq!(cluster_lists.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn the_region_watch_retries_other_errors_soon() {
-        // A missing permission or an API server that is not ready yet is not
-        // an API server without Karmada's clusters.
-        for code in [403, 503] {
-            let (client, cluster_lists) = fake_api(Some(&[]), Clusters::Status(code)).await;
-            let regions = ClusterRegions::new(HashMap::new(), Some(client));
-            // Polled once, so the watch starts.
-            assert!(regions.first_read().now_or_never().is_none());
-            let retried = async {
-                while cluster_lists.load(std::sync::atomic::Ordering::SeqCst) < 2 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(10), retried)
-                .await
-                .unwrap_or_else(|_| panic!("{code}: the watch did not list again"));
+        // Every request was for EndpointSlices, all under one selector.
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests.len() >= 2, "{requests:?}");
+        for (path, selector) in requests {
+            assert_eq!(path, "/apis/discovery.k8s.io/v1/endpointslices");
+            assert_eq!(selector, IMPORTED_SELECTOR);
         }
-    }
-
-    #[tokio::test]
-    async fn a_cluster_list_that_hangs_holds_lists_back_once() {
-        let slices = [slice("east", "mocker", "a1b2c", &[("10.43.0.1", true)])];
-        let (client, cluster_lists) = fake_api(Some(&slices), Clusters::Hang).await;
-        let regions = ClusterRegions::new(HashMap::new(), Some(client.clone()));
-        let pools = directory(client, regions);
-        // A caller that gives up once the cluster list hangs, as a readiness
-        // probe does, does not keep later lists waiting.
-        let asked = async {
-            while cluster_lists.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::select! {
-            _ = pools.list() => panic!("a list did not wait for regions"),
-            () = asked => {}
-        }
-        tokio::time::sleep(FIRST_READ_WAIT).await;
-        let listed = tokio::time::timeout(FIRST_READ_WAIT / 2, pools.list())
-            .await
-            .expect("a list still waited for regions")
-            .unwrap();
-        assert_eq!(listed.items[0].location.region, "east");
-    }
-
-    #[tokio::test]
-    async fn a_list_starts_the_region_watch_before_its_slices_arrive() {
-        // The slice list never answers, so a caller gives up before it does.
-        let (client, cluster_lists) = fake_api(None, Clusters::Hang).await;
-        let regions = ClusterRegions::new(HashMap::new(), Some(client.clone()));
-        let pools = directory(client, regions);
-        let asked = async {
-            while cluster_lists.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let listing = async {
-            tokio::select! {
-                _ = pools.list() => panic!("a list answered without slices"),
-                () = asked => {}
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(5), listing)
-            .await
-            .expect("the region watch waited for the slices");
     }
 
     fn naming() -> PoolNaming {
         PoolNaming {
-            mcs: McsImplementation::Karmada,
             pool_service_suffix: SUFFIX.to_owned(),
             frontends: FrontendService {
                 suffix: "-frontend".to_owned(),
@@ -859,10 +592,7 @@ mod tests {
                 name: Some(format!("imported-{cluster}-{service}-{suffix}")),
                 namespace: Some("dynamo".to_owned()),
                 labels: Some(BTreeMap::from([
-                    (
-                        MANAGED_BY_LABEL.to_owned(),
-                        KARMADA_SLICE_MANAGER.to_owned(),
-                    ),
+                    (MANAGED_BY_LABEL.to_owned(), SLICE_MANAGER.to_owned()),
                     (
                         KUBERNETES_SERVICE_NAME_LABEL.to_owned(),
                         format!("derived-{service}"),
@@ -951,15 +681,6 @@ mod tests {
 
     fn cache() -> Arc<SliceCache<PoolIndex>> {
         Arc::new(SliceCache::new(naming()))
-    }
-
-    /// A cache of [`standard_slice`]s.
-    fn standard_cache() -> Arc<SliceCache<PoolIndex>> {
-        let standard = PoolNaming {
-            mcs: McsImplementation::Standard,
-            ..naming()
-        };
-        Arc::new(SliceCache::new(standard))
     }
 
     fn sync(cache: &SliceCache<PoolIndex>, slices: Vec<EndpointSlice>) {
@@ -1060,7 +781,7 @@ mod tests {
 
     #[test]
     fn the_region_label_names_the_pool_region() {
-        let cache = standard_cache();
+        let cache = cache();
         sync(
             &cache,
             vec![
@@ -1089,12 +810,12 @@ mod tests {
         let first_labelled = || standard_slice("west", "d3e4f", Some("us-west-1"), "10.43.0.2");
         let last_labelled = || standard_slice("west", "g5h6i", Some("us-west-2"), "10.43.0.3");
         // One instance saw the last slice alone first.
-        let first = standard_cache();
+        let first = cache();
         sync(&first, vec![last_labelled()]);
         first.apply(watcher::Event::Apply(unlabelled()));
         first.apply(watcher::Event::Apply(first_labelled()));
         // Another started later.
-        let second = standard_cache();
+        let second = cache();
         sync(
             &second,
             vec![unlabelled(), first_labelled(), last_labelled()],
@@ -1888,34 +1609,6 @@ mod tests {
         assert!(snapshot.items.is_empty());
         stop.cancel();
         following.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn watchers_get_a_resync_once_a_signal_comes() {
-        // As when Karmada's clusters are first read after watches started, so
-        // that watchers can place the pools in their regions.
-        let cache = cache();
-        sync(
-            &cache,
-            vec![slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)])],
-        );
-        let mut events = cache.events.subscribe();
-        let (signal, signalled) = tokio::sync::oneshot::channel::<()>();
-        cache.resync_after(
-            async move {
-                let _ = signalled.await;
-            },
-            CancellationToken::new(),
-        );
-        // The task runs, but sends nothing before the signal.
-        tokio::task::yield_now().await;
-        assert!(events.try_recv().is_err());
-        signal.send(()).unwrap();
-        let resync = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
-        let Ok(Ok(WatchEvent::Resync(snapshot))) = resync else {
-            panic!("expected Resync");
-        };
-        assert_eq!(snapshot.items, cache.snapshot().unwrap().items);
     }
 
     #[tokio::test(start_paused = true)]

@@ -9,8 +9,8 @@ Design for `--registration-storage dynamodb`, an alternative to `memory` with
 `--pool-discovery registrations`. It keeps pool registrations in one DynamoDB
 table so that any number of service replicas, in one region or across regions
 through a Global Table, serve the same pool list and survive restarts. With
-`karmada` or `mcs`, the service lists what MCS imports and keeps no
-registrations, so neither store applies.
+`mcs`, the service lists what MCS imports and keeps no registrations, so
+neither store applies.
 
 The service's contract does not change: `POST /pools` still answers a `Lease`,
 `GET /pools` still lists live pools with `complete`, and `GET /routers` still
@@ -304,7 +304,7 @@ impl DynamoDbPoolStore {
 `main.rs` gains the flags, a `RegistrationStorage::Dynamodb` variant and a
 match arm in `registration_storage`, which `registrations_backend` uses. The
 flags carry the `WITH_DYNAMODB` heading, and `parse_args` refuses a flag under
-it without `--registration-storage dynamodb`, and with `karmada` or `mcs`. The
+it without `--registration-storage dynamodb`, and with `mcs`. The
 `every_flag_says_what_it_works_with` test checks that every flag has a
 heading or works everywhere.
 
