@@ -123,7 +123,7 @@ impl PrefillLoadEstimator for EnginePrefillLoadEstimator {
             total_ms /= self.speedup_ratio;
         }
         total_ms += self.pass_overhead_ms * passes as f64;
-        Ok(Duration::from_secs_f64(total_ms / 1_000.0))
+        Ok(Duration::try_from_secs_f64(total_ms / 1_000.0)?)
     }
 }
 
@@ -242,6 +242,13 @@ mod tests {
         }));
         assert_eq!(predicted_ms(&args, 1_024), 7.0);
         assert_matches_engine(args, 1_024);
+    }
+
+    #[test]
+    fn tiny_speedup_ratio_is_an_error_not_a_panic() {
+        let args = args(serde_json::json!({ "speedup_ratio": 1e-300 }));
+        let estimator = engine_prefill_load_estimator(&args).unwrap();
+        assert!(estimator.predict_prefill_duration(1, 1_000, 0).is_err());
     }
 
     /// Prices a pass by the tokens it computes and the KV it reads, so a
