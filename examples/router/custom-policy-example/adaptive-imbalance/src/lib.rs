@@ -266,9 +266,15 @@ fn provider(
                 params.interval(),
                 params.stale_after(),
             ))],
-            Box::new(SoftmaxPicker::new(temperature).with_request_temperature_override(true)),
+            picker(SoftmaxPicker::new(temperature)),
         )
     }))
+}
+
+/// The picker of every adaptive-imbalance policy: `softmax`, set to honor a request's temperature
+/// override. The tests build their seeded picker here too, so they cover this setting.
+fn picker(softmax: SoftmaxPicker) -> Box<dyn WorkerPicker> {
+    Box::new(softmax.with_request_temperature_override(true))
 }
 
 /// Register the `adaptive-imbalance` policy type.
@@ -498,10 +504,7 @@ mod tests {
                 interval,
                 view_ttl,
             ))],
-            Box::new(
-                SoftmaxPicker::with_seed(temperature, PICKER_SEED)
-                    .with_request_temperature_override(true),
-            ),
+            picker(SoftmaxPicker::with_seed(temperature, PICKER_SEED)),
         );
         (shared, policy)
     }
