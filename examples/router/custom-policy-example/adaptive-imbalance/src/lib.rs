@@ -5,7 +5,6 @@
 
 mod controller;
 mod math;
-mod picker;
 mod scorer;
 mod state;
 mod ticker;
@@ -272,9 +271,15 @@ fn provider(
                 Arc::clone(&shared),
                 &params,
             ))],
-            Box::new(picker::AdaptivePicker::new(temperature)),
+            picker(SoftmaxPicker::new(temperature)),
         )
     }))
+}
+
+/// The picker of every adaptive-imbalance policy: `softmax`, set to honor a request's temperature
+/// override. The tests build their seeded picker here too, so they cover this setting.
+fn picker(softmax: SoftmaxPicker) -> Box<dyn WorkerPicker> {
+    Box::new(softmax.with_request_temperature_override(true))
 }
 
 /// Register the `adaptive-imbalance` policy type.
@@ -499,7 +504,7 @@ mod tests {
                 Arc::clone(&shared),
                 params,
             ))],
-            Box::new(picker::AdaptivePicker::with_seed(temperature, PICKER_SEED)),
+            picker(SoftmaxPicker::with_seed(temperature, PICKER_SEED)),
         );
         (shared, policy)
     }
