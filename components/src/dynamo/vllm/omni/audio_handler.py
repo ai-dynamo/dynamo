@@ -558,6 +558,8 @@ class AudioGenerationHandler:
                 "speech_tokenizer/config.json",
                 revision=getattr(model_config, "revision", None),
             )
+            if config_path is None:
+                raise OSError("speech_tokenizer/config.json was not found")
             with open(config_path) as f:
                 codec_config = json.load(f)
             rate = float(codec_config["output_sample_rate"]) / float(
