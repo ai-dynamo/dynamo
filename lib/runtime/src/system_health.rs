@@ -86,6 +86,8 @@ struct EndpointNotifiers {
 #[derive(Clone)]
 pub struct SystemHealth {
     system_health: HealthStatus,
+    /// Discovery role of an explicitly budgeted service. Standby is startup-complete.
+    pub(crate) replica_role: Option<&'static str>,
     endpoint_health: Arc<std::sync::RwLock<HashMap<String, HealthStatus>>>,
     /// Maps endpoint subject to health check target (instance + payload)
     health_check_targets: Arc<std::sync::RwLock<HashMap<String, HealthCheckTarget>>>,
@@ -131,6 +133,7 @@ impl SystemHealth {
 
         SystemHealth {
             system_health: starting_health_status,
+            replica_role: None,
             endpoint_health: Arc::new(std::sync::RwLock::new(endpoint_health)),
             health_check_targets: Arc::new(std::sync::RwLock::new(HashMap::new())),
             health_check_notifiers: Arc::new(std::sync::RwLock::new(HashMap::new())),

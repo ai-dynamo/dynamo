@@ -173,6 +173,8 @@ pub struct DistributedRuntime {
 
     // Service discovery client
     discovery_client: Arc<dyn discovery::Discovery>,
+    // Replica groups must transact on the same connection and lease as discovery.
+    pub(crate) discovery_etcd: Option<Arc<etcd::Client>>,
     endpoint_registrations: Arc<EndpointRegistrationManager>,
 
     // Discovery metadata (only used for Kubernetes backend)
@@ -293,6 +295,7 @@ impl DistributedRuntime {
             DiscoveryBackend::KvStore(kv::Selector::Memory)
         );
         // Initialize discovery client based on backend configuration
+        let mut discovery_etcd = None;
         let (discovery_client, discovery_metadata) = match discovery_backend {
             DiscoveryBackend::Kubernetes => {
                 tracing::info!("Initializing Kubernetes discovery backend");
@@ -316,6 +319,7 @@ impl DistributedRuntime {
                     kv::Selector::Etcd(etcd_config) => {
                         let etcd_client = etcd::Client::new(*etcd_config, runtime_clone).await.inspect_err(|err|
                             tracing::error!(%err, "Could not connect to etcd. Pass `--discovery-backend ..` to use a different backend or start etcd."))?;
+                        discovery_etcd = Some(Arc::new(etcd_client.clone()));
                         kv::Manager::etcd(etcd_client)
                     }
                     kv::Selector::File(root) => kv::Manager::file(runtime.primary_token(), root),
@@ -365,6 +369,7 @@ impl DistributedRuntime {
             quic_response_server: Arc::new(OnceCell::new()),
             system_status_server: Arc::new(OnceLock::new()),
             discovery_client,
+            discovery_etcd,
             endpoint_registrations,
             discovery_metadata,
             process_local_discovery,

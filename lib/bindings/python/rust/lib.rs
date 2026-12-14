@@ -1883,6 +1883,38 @@ impl DistributedRuntime {
         Ok(())
     }
 
+    /// Serve related endpoints under one etcd-backed discovery budget.
+    #[pyo3(signature = (handlers, replica_budget, metrics_labels=None))]
+    fn serve_replica_group<'p>(
+        &self,
+        py: Python<'p>,
+        handlers: Vec<(String, Py<PyAny>)>,
+        replica_budget: u32,
+        metrics_labels: Option<Vec<(String, String)>>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let budget = std::num::NonZeroU32::new(replica_budget).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("replica budget must be positive")
+        })?;
+        let builders = handlers
+            .into_iter()
+            .map(|(path, handler)| {
+                self.endpoint(path)?.prepare_endpoint(
+                    py,
+                    handler,
+                    metrics_labels.clone(),
+                    None,
+                    false,
+                    false,
+                )
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        crate::future_into_py(py, async move {
+            rs::component::EndpointConfigBuilder::serve_replica_group(builders, budget)
+                .await
+                .map_err(to_pyerr)
+        })
+    }
+
     /// Set the system-level health status (Ready / NotReady).
     fn set_health_status(&self, ready: bool) -> PyResult<()> {
         let status = if ready {
@@ -1895,37 +1927,16 @@ impl DistributedRuntime {
     }
 }
 
-#[pymethods]
 impl Endpoint {
-    /// Create one fail-open completion source for this serving endpoint.
-    fn first_token_source<'p>(
+    fn prepare_endpoint(
         &self,
-        py: Python<'p>,
-        worker_type: WorkerType,
-    ) -> PyResult<Bound<'p, PyAny>> {
-        let endpoint = self.inner.clone();
-        crate::future_into_py(py, async move {
-            Ok(
-                dynamo_backend_common::first_token::FirstTokenSource::for_endpoint(
-                    &endpoint,
-                    worker_type.into(),
-                )
-                .await
-                .map(|inner| PyFirstTokenSource { inner }),
-            )
-        })
-    }
-
-    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false))]
-    fn serve_endpoint<'p>(
-        &self,
-        py: Python<'p>,
+        py: Python<'_>,
         generator: Py<PyAny>,
-        graceful_shutdown: Option<bool>,
         metrics_labels: Option<Vec<(String, String)>>,
-        health_check_payload: Option<&Bound<'p, PyDict>>,
+        health_check_payload: Option<&Bound<'_, PyDict>>,
         track_response_completion: bool,
-    ) -> PyResult<Bound<'p, PyAny>> {
+        register_local: bool,
+    ) -> PyResult<rs::component::EndpointConfigBuilder> {
         // The network engines read the role per request, so one recorded later
         // by `register_model` takes effect from then on, through the gate of
         // the worker this endpoint serves for.
@@ -2036,11 +2047,55 @@ impl Endpoint {
             builder = builder.health_check_payload(payload);
         }
 
-        // Register the engine in the local endpoint registry for in-process calls
-        if let Some(engine) = local_engine {
+        // A discovery-only group has no local callers or canary. Do not expose
+        // standby handlers through the runtime's independent local registry.
+        if register_local && let Some(engine) = local_engine {
             builder = builder.register_local_engine(engine).map_err(to_pyerr)?;
         }
 
+        Ok(builder)
+    }
+}
+
+#[pymethods]
+impl Endpoint {
+    /// Create one fail-open completion source for this serving endpoint.
+    fn first_token_source<'p>(
+        &self,
+        py: Python<'p>,
+        worker_type: WorkerType,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let endpoint = self.inner.clone();
+        crate::future_into_py(py, async move {
+            Ok(
+                dynamo_backend_common::first_token::FirstTokenSource::for_endpoint(
+                    &endpoint,
+                    worker_type.into(),
+                )
+                .await
+                .map(|inner| PyFirstTokenSource { inner }),
+            )
+        })
+    }
+
+    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false))]
+    fn serve_endpoint<'p>(
+        &self,
+        py: Python<'p>,
+        generator: Py<PyAny>,
+        graceful_shutdown: Option<bool>,
+        metrics_labels: Option<Vec<(String, String)>>,
+        health_check_payload: Option<&Bound<'p, PyDict>>,
+        track_response_completion: bool,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let builder = self.prepare_endpoint(
+            py,
+            generator,
+            metrics_labels,
+            health_check_payload,
+            track_response_completion,
+            true,
+        )?;
         let graceful_shutdown = graceful_shutdown.unwrap_or(true);
         crate::future_into_py(py, async move {
             builder
