@@ -24,6 +24,9 @@ async-stream = { workspace = true }
 async-trait = { workspace = true }
 aws-config = { workspace = true }
 aws-sdk-dynamodb = { workspace = true }
+azure_core = { workspace = true }
+azure_data_cosmos = { workspace = true }
+azure_identity = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
 clap = { version = "4.5.49", features = ["derive"] }

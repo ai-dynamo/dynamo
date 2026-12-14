@@ -17,5 +17,6 @@ pub mod pool_discovery;
 pub mod service;
 
 pub use backends::clock::{Clock, ManualClock, SystemClock};
+pub use backends::cosmosdb::{CosmosCredential, CosmosDbConfig, CosmosDbPoolStore};
 pub use backends::dynamodb::{ConnectError, DynamoDbConfig, DynamoDbPoolStore};
 pub use service::{PoolDiscoveryBackend, Tls, routes, serve};
