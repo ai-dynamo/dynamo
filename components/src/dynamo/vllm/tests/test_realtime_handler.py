@@ -2354,6 +2354,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
     prefix, suffix = "The passcode ", "is ready now "
     render_started = asyncio.Event()
     release_render = asyncio.Event()
+    chunk_seen = asyncio.Event()
 
     def serving_init(self, **kwargs):
         self.default_sampling_params = {}
@@ -2379,6 +2380,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
     async def generate(prompt, sampling_params, request_id, **kwargs):
         async for chunk in prompt:
             chunks.append(chunk)
+            chunk_seen.set()
             answering = chunk.sampling_params is final
             yield SimpleNamespace(text="a", finished=answering)
 
@@ -2400,8 +2402,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
     async def run():
         prefill = _TextPrefill(messages=[], factory=prefill_text)
         prefill.append(prefix)
-        while not chunks:
-            await asyncio.sleep(0.001)
+        await chunk_seen.wait()
         prefill.append(suffix)
         await render_started.wait()
         prefill.commit()
@@ -2428,6 +2429,72 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
         full[len(prefix_ids) :],
     ]
     assert chunks[-1].sampling_params is final
+
+
+def test_text_prefill_commit_during_prefix_cleanup_stops_prefill(monkeypatch):
+    prefix, suffix = "The passcode ", "is ready now "
+    chunk_seen = asyncio.Event()
+    abort_started = asyncio.Event()
+    release_abort = asyncio.Event()
+
+    def serving_init(self, **kwargs):
+        self.default_sampling_params = {}
+
+    async def render_chat_request(self, request):
+        text = request.messages[-1]["content"]
+        token_ids = list(text.encode()) if text == prefix.rstrip() else [0]
+        return None, [{"prompt_token_ids": token_ids}]
+
+    monkeypatch.setattr(OpenAIServingChat, "__init__", serving_init)
+    monkeypatch.setattr(OpenAIServingChat, "render_chat_request", render_chat_request)
+    monkeypatch.setattr(
+        "vllm.renderers.online_renderer.OnlineRenderer", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.realtime.factories._build_models", lambda **kwargs: None
+    )
+
+    chunks = []
+
+    async def generate(prompt, sampling_params, request_id, **kwargs):
+        async for chunk in prompt:
+            chunks.append(chunk)
+            chunk_seen.set()
+            yield SimpleNamespace(text="a", finished=False)
+
+    async def abort(request_id):
+        abort_started.set()
+        await release_abort.wait()
+
+    engine = SimpleNamespace(
+        model_config=None, renderer=None, generate=generate, abort=abort
+    )
+    _, prefill_text = build_realtime_text_factories(
+        engine_client=engine,
+        model_name=TEXT_MODEL,
+        model_path=TEXT_MODEL,
+        chat_template_path=None,
+    )
+
+    async def run():
+        prefill = _TextPrefill(messages=[], factory=prefill_text)
+        prefill.append(prefix)
+        await chunk_seen.wait()
+        prefill.append(suffix)
+        await abort_started.wait()
+        prefill.commit()
+        release_abort.set()
+        held = await prefill.held()
+        try:
+            assert held is None
+        finally:
+            if held is not None:
+                await held.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+    assert [chunk.prompt["prompt_token_ids"] for chunk in chunks] == [
+        list(prefix.rstrip().encode())
+    ]
 
 
 def test_text_factories_configure_tool_and_reasoning_parsers(monkeypatch):
