@@ -1,9 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimum-cost worker picker with uniform random tie-breaking at temperature `0.0` and
-//! range-normalized softmax sampling at positive temperatures.
-
 use std::cell::Cell;
 use std::sync::Arc;
 
