@@ -3299,7 +3299,7 @@ impl OpenAIPreprocessor {
                     image_token_inputs.as_ref(),
                     contracts.qwen.is_some() || contracts.nemotron.is_some(),
                 ) {
-                    (Some((model_id, model_type, model_dir)), true) => {
+                    (Some((model_id, _, model_dir)), true) => {
                         match mm_routing::VideoRoutingProcessor::try_new(
                             model_dir,
                             tokenizer.clone(),
