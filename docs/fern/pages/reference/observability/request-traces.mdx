@@ -128,7 +128,8 @@ Set `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` to keep payload rows for only a fra
 A request that is not kept is not copied or serialized, so the ratio bounds frontend work as well as
 sink volume. Sampling does not affect the `request_end`, `tool`, and `router_selection` rows selected by
 `DYN_REQUEST_TRACE_RECORDS`.
-Rows do not record the ratio, so consumers that need true request rates must take it from the
+Rows do not record the ratio. Consumers that need true request rates can read it from the
+`payload_sample_ratio` field of the frontend's `Request trace initialized` startup log, or from the
 deployment configuration.
 
 Allowlisted headers appear at `payload.http_request_headers`. Matching is case-insensitive. Empty,
