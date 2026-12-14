@@ -22,7 +22,9 @@ use dynamo_runtime::error::{DynamoError, ErrorType};
 use dynamo_renderer::model::{
     ChatTemplateFile, FormatterKind, FormatterSelection, load_hf_template,
 };
-use dynamo_renderer::{ChatTemplateContentFormat, ContextMixins, MediaPlaceholders, PromptFormatter};
+use dynamo_renderer::{
+    ChatTemplateContentFormat, ContextMixins, MediaPlaceholders, PromptFormatter,
+};
 
 use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionRequest, completions::NvCreateCompletionRequest,
@@ -268,26 +270,25 @@ fn prompt_formatter_with_history_from_mdc_with(
         .map(str::to_lowercase)
         .as_deref()
         .and_then(audio_placeholder_for);
-    let (formatter, kind) = if let (None, Some(audio)) =
-        (mdc.chat_template_file.as_ref(), audio_placeholder)
-    {
-        let (template, context) = load_hf()?;
-        let content_format = ChatTemplateContentFormat::String(MediaPlaceholders {
-            audio: audio.to_string(),
-            ..Default::default()
-        });
-        (
-            PromptFormatter::from_parts_with_content_format(
-                template,
-                context,
-                mdc.runtime_config.exclude_tools_when_tool_choice_none,
-                content_format,
-            )?,
-            FormatterKind::HuggingFace,
-        )
-    } else {
-        selection.select(load_hf)?
-    };
+    let (formatter, kind) =
+        if let (None, Some(audio)) = (mdc.chat_template_file.as_ref(), audio_placeholder) {
+            let (template, context) = load_hf()?;
+            let content_format = ChatTemplateContentFormat::String(MediaPlaceholders {
+                audio: audio.to_string(),
+                ..Default::default()
+            });
+            (
+                PromptFormatter::from_parts_with_content_format(
+                    template,
+                    context,
+                    mdc.runtime_config.exclude_tools_when_tool_choice_none,
+                    content_format,
+                )?,
+                FormatterKind::HuggingFace,
+            )
+        } else {
+            selection.select(load_hf)?
+        };
     let history = if kind == FormatterKind::KimiK3 {
         PromptToolHistory::Positional
     } else {
