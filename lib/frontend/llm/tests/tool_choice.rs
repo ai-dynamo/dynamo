@@ -505,6 +505,7 @@ fn make_text_chunk(
         inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
             id: "test-named-parser".to_string(),
             choices: vec![ChatChoiceStream {
+                token_ids: None,
                 index: 0,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
