@@ -70,6 +70,7 @@ pub fn start(
                         overlap_score_credit = next.set.overlap_score_credit,
                         prefill_load_scale = next.set.prefill_load_scale,
                         decode_active_request_weight = next.set.decode_active_request_weight,
+                        reference_slots = ?next.reference_slots,
                         snapshot_age_ms = ?snapshot_age_ms,
                         saturated = update.saturated,
                         $message
@@ -108,6 +109,7 @@ mod tests {
             },
             imbalance: 0.0,
             split: 0.0,
+            reference_slots: None,
         }
     }
 

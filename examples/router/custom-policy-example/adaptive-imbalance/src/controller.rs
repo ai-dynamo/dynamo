@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use crate::Parameters;
-use crate::math::{imbalance, sigmoid, smooth, weights_for};
+use crate::math::{imbalance, largest_of_differing, sigmoid, smooth, weights_for};
 use crate::state::{LoadSnapshot, Weights};
 
 /// A change of the engaged state during one tick.
@@ -120,10 +120,18 @@ impl Controller {
             ),
             imbalance: self.smoothed,
             split,
+            // The spread compares request counts, which among workers of different sizes prefers a
+            // full small worker to a half-empty large one. Only an engaged loop with a spread weight
+            // has a spread to scale; without one the scorer's capacity lookups would add nothing.
+            reference_slots: if split > 0.0 && self.params.spread_active_request_weight > 0.0 {
+                largest_of_differing(&snapshot.slot_capacities)
+            } else {
+                None
+            },
         };
         // The set is deterministic in `split`, so an exact compare is enough.
         // A transition always moves the split between 0 and a positive sigmoid value, so it is never dropped here.
-        if next.split == self.last.split {
+        if next.split == self.last.split && next.reference_slots == self.last.reference_slots {
             return None;
         }
         self.last = next;
@@ -170,6 +178,7 @@ mod tests {
             },
             imbalance: 0.0,
             split: 0.0,
+            reference_slots: None,
         }
     }
     fn snap(v: &[f64], taken_at: Instant) -> LoadSnapshot {
@@ -605,6 +614,63 @@ mod tests {
                 "active={active:?} capacities={capacities:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_engaged_loop_publishes_the_largest_capacity_only_when_workers_differ() {
+        // 32 of 32 slots is full, 40 of 64 is not: one tick engages on the full worker.
+        let mut c = Controller::new(&params(), baseline());
+        let u = tick_advertised(&mut c, &[32.0, 40.0], &[Some(32), Some(64)])
+            .expect("a full worker engages the loop");
+        assert_eq!(u.weights.reference_slots, Some(64));
+
+        // Workers of one size need no scaling, so the scorer keeps skipping the capacity lookups.
+        let mut c = Controller::new(&params(), baseline());
+        let u = tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4])
+            .expect("a full worker engages the loop");
+        assert_eq!(u.weights.reference_slots, None);
+    }
+
+    #[test]
+    fn no_reference_capacity_is_published_without_a_spread_weight() {
+        // With spread_active_request_weight 0 the scaled term is zero for every worker, so the
+        // scorer must not be sent to look capacities up.
+        let p = Parameters {
+            spread_active_request_weight: 0.0,
+            ..params()
+        };
+        let mut c = Controller::new(&p, baseline());
+        let u = tick_advertised(&mut c, &[32.0, 40.0], &[Some(32), Some(64)])
+            .expect("a full worker engages the loop");
+        assert!(c.engaged());
+        assert_eq!(u.weights.reference_slots, None);
+    }
+
+    #[test]
+    fn a_disengaged_loop_publishes_nothing_for_differing_capacities() {
+        let mut c = Controller::new(&params(), baseline());
+        for _ in 0..5 {
+            assert!(tick_advertised(&mut c, &[5.0, 6.0], &[Some(32), Some(64)]).is_none());
+        }
+        assert!(!c.engaged());
+    }
+
+    #[test]
+    fn a_new_largest_capacity_is_published_while_the_split_holds() {
+        let mut c = Controller::new(&params(), baseline());
+        let engaged = tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4])
+            .expect("a full worker engages the loop");
+        // A 64-slot worker replaces a 32-slot one. Three workers are still full and the load is as
+        // even as before, so the split stays at its floor and only the reference changes.
+        let u = tick_advertised(
+            &mut c,
+            &FULL_EVEN,
+            &[Some(32), Some(32), Some(32), Some(64)],
+        )
+        .expect("the new reference must reach the scorer");
+        assert_eq!(u.weights.split, engaged.weights.split);
+        assert_eq!(u.weights.reference_slots, Some(64));
+        assert_eq!(u.transition, None);
     }
 
     #[test]

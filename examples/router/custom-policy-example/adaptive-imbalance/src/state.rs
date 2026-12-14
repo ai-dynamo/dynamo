@@ -17,6 +17,11 @@ pub struct Weights {
     /// The signals that produced this set, for logs.
     pub imbalance: f64,
     pub split: f64,
+    /// The largest `max_num_seqs` the observed workers advertise, while the loop is engaged with a
+    /// positive `spread_active_request_weight` and they advertise different ones; `None` otherwise.
+    /// With it the scorer counts a worker's requests in the spread relative to its slots, which
+    /// costs it one capacity lookup per candidate.
+    pub reference_slots: Option<u64>,
 }
 
 impl Weights {
@@ -25,6 +30,7 @@ impl Weights {
             set,
             imbalance: 0.0,
             split: 0.0,
+            reference_slots: None,
         }
     }
 }
@@ -85,6 +91,7 @@ mod tests {
             },
             imbalance: 0.0,
             split,
+            reference_slots: None,
         }
     }
 

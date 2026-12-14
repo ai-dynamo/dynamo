@@ -11,6 +11,8 @@ This policy keeps the default cost shape but moves the three cost weights from a
 cost[w] = prefill_load_scale(t) × max(0, prefill_backlog_blocks[w] + request_blocks − overlap_score_credit(t) × cached[w])
         + decode_blocks[w]
         + decode_active_request_weight(t) × active_requests[w]
+        + split(t) × spread_active_request_weight × active_requests[w] × (largest_slots / slots[w] − 1)
+          the last line only while workers advertise different max_num_seqs (see below)
 
 imbalance(t) = sqrt(max(0, variance − mean)) / mean of active_requests across workers, clamped to 0..1, smoothed
 split(t)     = sigmoid(imbalance(t); sigmoid_midpoint, sigmoid_slope)   when engaged, else 0
@@ -24,6 +26,8 @@ decode_active_request_weight(t) = baseline × (1 + gain × split(t)) + split(t) 
 Requests placed at random give each worker a count whose variance is about its mean, so `imbalance` subtracts the mean from the variance: a sparse pool (under one request per worker) that is uneven only by chance scores 0, while a spike piled on a few workers still scores high. Under heavy load the measure converges to the plain coefficient of variation.
 
 `request_blocks` and `prefill_backlog_blocks[w]` are token counts divided by the block size, as the default policy computes them, and the whole prefill term is zero for requests that do not track prefill tokens. The loop scales each load weight from its baseline. Scaling alone would keep a baseline `decode_active_request_weight` of 0 (the router default) at 0, and that is the only term that counts in-flight requests (sequence slots) rather than KV blocks, so the loop also adds `split(t) × spread_active_request_weight` to it. At split 0 the term is 0 and the weights equal the baseline.
+
+That added term counts requests, which among workers of different sizes prefers a full small worker to a half-empty large one: 32 requests on a 32-slot worker cost less than 40 on a 64-slot worker. When the observed workers advertise different `max_num_seqs`, an engaged loop therefore counts each request `largest_slots / slots[w]` times in the spread, where `largest_slots` is the largest advertised value in the last load sample, so the two compare as 64 against 40. Workers of one size, a worker that advertises nothing, and every worker under a YAML `slot_capacity` count requests as they are.
 
 ## Parameters
 
@@ -62,6 +66,7 @@ The cost omits these default-policy terms, so picks can differ from the default 
 
 Other gaps:
 
+- The imbalance and the load sample count requests, not the share of a worker's slots in use, so a pool whose workers advertise different `max_num_seqs` reads as uneven when each is equally full. Only the saturation rule and the spread use the capacity.
 - The load sample covers the workers a request may use. A request restricted to fewer workers than the largest set seen within `stale_after_ms` (allowed worker ids, affinity, taint constraints) neither publishes nor uses up the interval, so it cannot hide a hotspot; after `stale_after_ms` without a request that large, the smaller set counts as the pool. Workers that the router's busy or reject thresholds remove from every request are missing from the sample too, so with those thresholds a hotspot on full workers reads as smaller than it is.
 - Decode pools: decode requests routed after a disaggregated prefill do not track prefill tokens, so this policy drops their prefill term, as the default policy does. With normal disaggregation the default policy also forces `overlap_score_credit` to 0 for them, and its cost is then the same as this policy's. With conditional disaggregation the default policy keeps a positive credit and uses a decode-specific branch that subtracts cached blocks from the decode blocks; this policy does not reproduce that branch, so it ignores the cache for decode.
 
@@ -78,11 +83,11 @@ RUST_LOG=info \
 
 ## Request-path cost
 
-This policy is an exception to the rule of keeping shared state out of `score` and `pick`: the scorer takes one lock-free `arc-swap` guard read of the current weights per request. For requests with at least two observed workers, no pinned worker and no preview, the scorer also reads the clock once and compares the candidate count with the largest set seen (two relaxed atomic loads; a store only when that set changes or every quarter of `stale_after_ms`); at most once per `interval_ms` one of them wins a compare-and-swap and stores a new load sample (one `Vec` and one `Arc` allocation; with `slot_capacity` omitted, also a second `Vec` and one worker-config lookup per observed worker for its advertised `max_num_seqs`). The picker holds a short lock on its PRNG and a reused cost buffer while it picks, as the default picker does with its softmax scratch. The request path does not allocate otherwise.
+This policy is an exception to the rule of keeping shared state out of `score` and `pick`: the scorer takes one lock-free `arc-swap` guard read of the current weights per request. For requests with at least two observed workers, no pinned worker and no preview, the scorer also reads the clock once and compares the candidate count with the largest set seen (two relaxed atomic loads; a store only when that set changes or every quarter of `stale_after_ms`); at most once per `interval_ms` one of them wins a compare-and-swap and stores a new load sample (one `Vec` and one `Arc` allocation; with `slot_capacity` omitted, also a second `Vec` and one worker-config lookup per observed worker for its advertised `max_num_seqs`). While the loop is engaged over workers that advertise different `max_num_seqs`, scoring also makes that lookup for every candidate of every request; a disengaged loop, workers of one size, a YAML `slot_capacity`, and a `spread_active_request_weight` of 0 skip it. The picker holds a short lock on its PRNG and a reused cost buffer while it picks, as the default picker does with its softmax scratch. The request path does not allocate otherwise.
 
 ## Observability
 
-Engaging and disengaging each log one line at info level (`adaptive-imbalance: engaged` / `adaptive-imbalance: disengaged`); every other weight change logs one `adaptive-imbalance: weights updated` line at debug level. All three carry the same fields: the imbalance, split, the three weights and the age of the load sample. If no tokio runtime is present when the policy is created, a warning is logged and the weights stay at baseline. The loop also logs one warning (`slot_capacity is not set and some workers advertise no max_num_seqs`) the first time a load sample holds a worker whose sequence slots are unknown.
+Engaging and disengaging each log one line at info level (`adaptive-imbalance: engaged` / `adaptive-imbalance: disengaged`); every other weight change logs one `adaptive-imbalance: weights updated` line at debug level. All three carry the same fields: the imbalance, split, the three weights, `reference_slots` (the largest advertised `max_num_seqs` while the spread scales by capacity, otherwise `None`) and the age of the load sample. If no tokio runtime is present when the policy is created, a warning is logged and the weights stay at baseline. The loop also logs one warning (`slot_capacity is not set and some workers advertise no max_num_seqs`) the first time a load sample holds a worker whose sequence slots are unknown.
 
 ## Tests
 

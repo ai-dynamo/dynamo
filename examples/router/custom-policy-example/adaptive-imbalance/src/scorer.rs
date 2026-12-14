@@ -3,7 +3,8 @@
 
 //! Scores candidates with the current weights and feeds the per-worker load snapshot the loop reads.
 //! Per request it takes one guard read of the weights; it stores a new load sample at most once per
-//! `interval`, the rate at which the loop reads it.
+//! `interval`, the rate at which the loop reads it. While the loop is engaged over workers that
+//! advertise different capacities, it also looks up each candidate's capacity.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 use dynamo_kv_router::plugins::worker_selection::*;
 
 use crate::Parameters;
-use crate::math::cost_for;
+use crate::math::{capacity_spread_cost, cost_for};
 use crate::state::SharedState;
 
 /// `last_publish_ns` value before the first sample.
@@ -38,6 +39,8 @@ pub struct AdaptiveScorer {
     /// Whether a sample carries each worker's advertised `max_num_seqs`. The loop reads them only
     /// when the YAML sets no `slot_capacity`, and reading one is a worker-config lookup.
     publish_capacities: bool,
+    /// The YAML `spread_active_request_weight`, for the spread among workers of different sizes.
+    spread_active_request_weight: f64,
 }
 
 impl AdaptiveScorer {
@@ -54,6 +57,7 @@ impl AdaptiveScorer {
             largest_view: AtomicUsize::new(0),
             largest_view_ns: AtomicU64::new(NEVER),
             publish_capacities: params.slot_capacity.is_none(),
+            spread_active_request_weight: params.spread_active_request_weight,
         }
     }
 
@@ -113,6 +117,11 @@ impl WorkerScorer for AdaptiveScorer {
         let track_prefill = request.tracks_prefill_tokens();
         let block_size = request.block_size() as f64;
         let isl_tokens = request.info().isl_tokens();
+        // Set only while the loop is engaged over workers that advertise different capacities, so
+        // every other request skips the capacity lookup per candidate.
+        let capacity_spread = weights
+            .reference_slots
+            .map(|reference| (weights.split * self.spread_active_request_weight, reference));
         let mut observed = 0usize;
 
         for (candidate, cost) in candidates.iter().zip(costs) {
@@ -137,8 +146,7 @@ impl WorkerScorer for AdaptiveScorer {
             } else {
                 (isl_tokens, 0)
             };
-            // Preferred routing constraints scale the cost as in the default selector.
-            *cost = cost_for(
+            let mut worker_cost = cost_for(
                 weights.set,
                 request_tokens as f64 / block_size,
                 backlog_tokens as f64 / block_size,
@@ -146,7 +154,17 @@ impl WorkerScorer for AdaptiveScorer {
                 cache.device_overlap_blocks(),
                 load.decode_cost_blocks(),
                 active_requests,
-            ) * candidate.preferred_taint_multiplier().unwrap_or(1.0);
+            );
+            if let Some((spread_weight, reference_slots)) = capacity_spread {
+                worker_cost += capacity_spread_cost(
+                    spread_weight,
+                    active_requests,
+                    candidate.info().max_num_seqs(),
+                    reference_slots,
+                );
+            }
+            // Preferred routing constraints scale the cost as in the default selector.
+            *cost = worker_cost * candidate.preferred_taint_multiplier().unwrap_or(1.0);
         }
 
         // The loop reads this; publishing here needs no new router hook and costs one Arc store per interval.

@@ -43,6 +43,8 @@ pub(crate) struct Parameters {
     /// Active-request weight added at full split, in KV blocks per in-flight request; finite and
     /// non-negative. Scaling by `gain` keeps a baseline of 0 (the router default) at 0, and only this
     /// term counts in-flight requests (sequence slots) rather than KV blocks. 0 restores pure scaling.
+    /// Among workers that advertise different `max_num_seqs` it counts a worker's requests relative
+    /// to its slots.
     #[serde(default = "default_spread_active_request_weight")]
     pub(crate) spread_active_request_weight: f64,
     /// Minimum cycles in the current state before engaging or disengaging again; 0 disables the dwell.
@@ -619,6 +621,36 @@ mod tests {
             "the YAML value overrides the advertised ones, so the scorer publishes none: {:?}",
             snapshot.slot_capacities
         );
+    }
+
+    #[test]
+    fn engaged_spread_picks_the_emptier_worker_when_capacities_differ() {
+        // 32 of 32 slots against 40 of 64: by request count alone the full worker looks emptier.
+        let full = WorkerWithDpRank::from_worker_id(1);
+        let roomy = WorkerWithDpRank::from_worker_id(2);
+        let worker = || CaseWorker::new().total_kv_blocks(1024);
+        let case = SelectionCase::new(16, 16)
+            .worker(1, worker().max_num_seqs(32).active_requests(32))
+            .worker(2, worker().max_num_seqs(64).active_requests(40));
+
+        // A YAML `slot_capacity` counts every worker as that size, so it spreads by request count.
+        for (yaml, expected) in [("{}", roomy), ("slot_capacity: 32", full)] {
+            let params = parse(yaml).unwrap();
+            let (set, _) = load_aware_baseline(0.0);
+            let (shared, policy) = adaptive_policy_for((set, 0.0), &params);
+            // The first request publishes the sample. One tick then engages on the full worker and
+            // publishes the weights, as the ticker does.
+            case.select(&policy).unwrap();
+            let mut controller =
+                controller::Controller::new(&params, state::Weights::baseline(set));
+            let update = controller
+                .tick(&shared.load_snapshot(), std::time::Instant::now())
+                .expect("a full worker engages the loop");
+            assert!(update.saturated, "{yaml}");
+            shared.publish_weights(update.weights);
+
+            assert_eq!(case.select(&policy).unwrap(), expected, "{yaml}");
+        }
     }
 
     #[test]
