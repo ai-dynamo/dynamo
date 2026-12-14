@@ -9,16 +9,20 @@
 //! functions here, not methods on the contract types, so a plugin, which does not name this
 //! module, cannot call them. This list is the host contract.
 
+use std::sync::Arc;
+
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::WorkerLoadProjection;
+use parking_lot::Mutex;
 
 use crate::inputs::{ResidentBlockSource, WorkerCopyInput, WorkerLoadInput};
 use crate::policy::{
     CandidatePreparer, CandidateRowSource, PreparedRows, RowPick, SelectionFailure,
 };
 use crate::request::{RequestInfo, WorkerSelectionRequest};
+use crate::softmax_picker::SoftmaxPicker;
 
 pub use crate::request::CallerHints;
 
@@ -51,6 +55,20 @@ mod sealed {
 impl sealed::Sealed for WorkerSelectionRequest<'_> {}
 impl sealed::Sealed for WorkerSelectionPolicy {}
 impl sealed::Sealed for SelectionConfig {}
+impl sealed::Sealed for SoftmaxPicker {}
+
+/// How hosts and replay runners attach a shared seeded RNG handle to a [`SoftmaxPicker`].
+pub trait SoftmaxPickerHostExt: sealed::Sealed + Sized {
+    /// Construct a [`SoftmaxPicker`] backed by `rng` when `Some`, so replay and parity tests can
+    /// share one deterministic stream across runtime rebuilds. `None` matches [`SoftmaxPicker::new`].
+    fn with_rng(temperature: f64, rng: Option<Arc<Mutex<fastrand::Rng>>>) -> Self;
+}
+
+impl SoftmaxPickerHostExt for SoftmaxPicker {
+    fn with_rng(temperature: f64, rng: Option<Arc<Mutex<fastrand::Rng>>>) -> Self {
+        Self::from_rng(temperature, rng)
+    }
+}
 
 /// How the kernel builds the request view a policy reads. A plugin only reads a
 /// [`WorkerSelectionRequest`]; its tests get one through `dynamo_kv_router::plugins::testing`.

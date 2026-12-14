@@ -2704,18 +2704,20 @@ class TestForwardPassMetricsActivation:
         assert engine_cfg.scheduler_cls == "example.CustomScheduler"
         assert "InstrumentedScheduler will NOT be injected" in caplog.text
 
-    def test_trace_only_starts_relay_on_default_port(self, monkeypatch):
+    def test_trace_only_groups_worker_ranks_on_default_ports(self, monkeypatch):
         vllm_main = _load_vllm_main()
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         monkeypatch.setattr(
-            vllm_main, "get_dp_range_for_worker", lambda _config: (0, 1)
+            vllm_main, "get_dp_range_for_worker", lambda _config: (4, 2)
         )
 
         constructed = []
 
         class FakeRelay:
-            def __init__(self, **kwargs):
-                constructed.append(kwargs)
+            @classmethod
+            def for_ranks(cls, endpoint, first_rank, sockets):
+                constructed.append((endpoint, first_rank, sockets))
+                return cls()
 
         monkeypatch.setattr(dynamo_llm, "FpmEventRelay", FakeRelay, raising=False)
         dynamo_cfg = _make_dynamo_config(fpm_trace=True)
@@ -2726,10 +2728,7 @@ class TestForwardPassMetricsActivation:
         assert relays is not None
         assert len(relays) == 1
         assert constructed == [
-            {
-                "endpoint": endpoint,
-                "zmq_endpoint": "tcp://127.0.0.1:20380",
-            }
+            (endpoint, 4, ["tcp://127.0.0.1:20384", "tcp://127.0.0.1:20385"])
         ]
 
     @pytest.mark.parametrize(
