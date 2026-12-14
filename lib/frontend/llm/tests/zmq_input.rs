@@ -11,49 +11,64 @@ use async_trait::async_trait;
 use dynamo_backend_common::direct::{
     DirectEngineFactory, DirectEngineSpec, serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use dynamo_backend_common::experimental::actions::{
+    ActionEngine, ActionFrame, ActionResponse, OPENPI_PREDICTION_CONTRACT, PolicyOperation,
+};
 use dynamo_backend_common::plugins::EngineBuild;
 use dynamo_backend_common::{DynamoError, EngineConfig, EngineKind, WorkerConfig};
 use dynamo_llm::entrypoint::EngineConfig as FrontendEngineConfig;
 use dynamo_llm::entrypoint::input::{Input, run_input};
 use dynamo_model_card::local_model::LocalModelBuilder;
 use dynamo_runtime::distributed::DistributedConfig;
-use dynamo_runtime::pipeline::{AsyncEngineContextProvider, ManyIn, ManyOut, ResponseStream};
+use dynamo_runtime::pipeline::{AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn};
 use dynamo_runtime::{DistributedRuntime, Runtime};
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 
 const NAMESPACE: &str = "zmq-input";
 const POLICY: &str = "policy";
 
-/// Echoes every frame of a session, after a metadata frame, as a policy that
-/// sends its metadata first does.
+/// Echoes every prediction observation, after advertising a metadata frame.
 struct EchoPolicy;
 
 #[async_trait]
 impl ActionEngine for EchoPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        let contract = vec![POLICY.to_string(), "metadata-contract".to_string()];
         Ok(EngineConfig {
             model: POLICY.to_string(),
+            runtime_data: [(OPENPI_PREDICTION_CONTRACT.to_owned(), contract.into())].into(),
             ..EngineConfig::default()
         })
     }
 
     async fn generate(
         &self,
-        frames: ManyIn<ActionFrame>,
+        input: SingleIn<PolicyOperation>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        let context = frames.context();
-        let (frames, _) = frames.into_parts();
-        let frames = frames.take().expect("a session's frames are taken once");
-        let frames = frames.map(|frame| match frame.data.as_ref() {
-            b"test-text-error" => ActionFrame::text("policy scheduler: busy"),
-            b"test-close" => ActionFrame::close(Some(1011), Some("worker failed".into())),
-            _ => frame,
-        });
-        let metadata = futures::stream::once(async { ActionFrame::binary(&b"metadata"[..]) });
+        let (op, context) = input.into_parts();
+        let frame = match op {
+            PolicyOperation::Metadata => ActionFrame::binary(&b"metadata"[..]),
+            PolicyOperation::Predict(obs) => {
+                let is_busy = obs
+                    .observation
+                    .windows(b"test-text-error".len())
+                    .any(|w| w == b"test-text-error");
+                let is_close = obs
+                    .observation
+                    .windows(b"test-close".len())
+                    .any(|w| w == b"test-close");
+                if is_busy {
+                    ActionFrame::text("policy scheduler: busy")
+                } else if is_close {
+                    ActionFrame::close(Some(1011), Some("worker failed".into()))
+                } else {
+                    ActionFrame::binary(obs.observation)
+                }
+            }
+        };
         Ok(ResponseStream::new(
-            Box::pin(metadata.chain(frames).map(ActionResponse::from_data)),
-            context,
+            Box::pin(futures::stream::iter([ActionResponse::from_data(frame)])),
+            context.context(),
         ))
     }
 
@@ -181,15 +196,15 @@ async fn a_zmq_session_reaches_the_policy_through_the_router() {
             assert_eq!(req.recv_multipart(0).unwrap(), [payload]);
         }
 
-        client.send("binary", &[0xc1, 0xff]);
-        assert_eq!(client.recv(), ("binary".to_string(), vec![0xc1, 0xff]));
-        client.send("text", b"observation");
-        assert_eq!(client.recv(), ("text".to_string(), b"observation".to_vec()));
+        let valid_obs =
+            rmp_serde::to_vec_named(&serde_json::json!({"endpoint": "get_action"})).unwrap();
+        client.send("binary", &valid_obs);
+        assert_eq!(client.recv(), ("binary".to_string(), valid_obs.clone()));
 
         let mut close = 1000u16.to_be_bytes().to_vec();
         close.extend_from_slice(b"done");
         client.send("close", &close);
-        // The echo policy answers the client's close with that close.
+        // PolicySessions forwards the client's close frame back.
         assert_eq!(client.recv(), ("close".to_string(), close));
 
         // An unknown policy name is refused.
@@ -200,9 +215,9 @@ async fn a_zmq_session_reaches_the_policy_through_the_router() {
 
         // A first data frame opens a session with the sole policy.
         let other = Client::connect(&client_endpoint);
-        other.send("binary", b"obs");
+        other.send("binary", &valid_obs);
         assert_eq!(other.recv(), ("binary".to_string(), b"metadata".to_vec()));
-        assert_eq!(other.recv(), ("binary".to_string(), b"obs".to_vec()));
+        assert_eq!(other.recv(), ("binary".to_string(), valid_obs));
     })
     .await
     .unwrap();
@@ -248,8 +263,9 @@ async fn req_receives_msgpack_errors_and_reopens_after_close() {
             ("test-text-error", "policy scheduler: busy"),
             ("test-close", "worker failed"),
         ] {
-            let error: serde_json::Value =
-                rmp_serde::from_slice(&exchange(request.as_bytes())).unwrap();
+            let payload =
+                rmp_serde::to_vec_named(&serde_json::json!({"endpoint": request})).unwrap();
+            let error: serde_json::Value = rmp_serde::from_slice(&exchange(&payload)).unwrap();
             assert_eq!(error["error"], reason);
             assert_eq!(exchange(&ping), ping);
         }

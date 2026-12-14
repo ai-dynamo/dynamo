@@ -2358,8 +2358,10 @@ dependencies = [
  "minijinja",
  "parking_lot",
  "percent-encoding",
+ "rmp",
  "rmp-serde",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -3156,8 +3158,8 @@ dependencies = [
 name = "dynamo-robot-policy"
 version = "1.9.0"
 dependencies = [
- "async-stream",
  "async-trait",
+ "blake3",
  "bytes",
  "dynamo-backend-common",
  "dynamo-runtime",
@@ -3165,17 +3167,12 @@ dependencies = [
  "http-body 1.0.1",
  "parking_lot",
  "prost 0.13.5",
- "rmp",
- "rmp-serde",
- "serde",
- "serde_bytes",
  "tokio",
  "tokio-util",
  "tonic 0.13.1",
  "tonic-build 0.13.1",
  "tower",
  "tracing",
- "uuid",
 ]
 
 [[package]]
