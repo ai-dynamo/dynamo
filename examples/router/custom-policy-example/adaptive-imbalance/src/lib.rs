@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn scorer_reads_no_capacity_when_the_yaml_sets_slot_capacity() {
+    fn scorer_publishes_no_capacities_when_the_yaml_sets_slot_capacity() {
         let (shared, policy) = adaptive_policy_for(
             load_aware_baseline(0.0),
             &parse("slot_capacity: 32").unwrap(),
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(sorted_sample(&shared), vec![5.0, 30.0]);
         assert!(
             snapshot.slot_capacities.is_empty(),
-            "the YAML value overrides the advertised ones, so the scorer must not look them up: {:?}",
+            "the YAML value overrides the advertised ones, so the scorer publishes none: {:?}",
             snapshot.slot_capacities
         );
     }
