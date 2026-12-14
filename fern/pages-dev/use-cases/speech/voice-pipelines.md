@@ -83,7 +83,7 @@ time on a single host.
 
 Two DynamoGraphDeployment manifests serve Qwen3-ASR. For the request and response
 formats and the local launchers, see
-[Speech Recognition (ASR)](../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md#speech-recognition-asr)
+[Speech Recognition (ASR)](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#speech-recognition-asr)
 in the vLLM multimodal guide.
 
 | Manifest | Endpoint | Worker mode |

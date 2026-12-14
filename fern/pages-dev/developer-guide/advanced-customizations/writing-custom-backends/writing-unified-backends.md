@@ -49,12 +49,12 @@ After you implement the backend, package it into a runtime image with
 custom backend in a `DynamoGraphDeployment` and follow the
 [Model Deployment](../../../kubernetes/model-deployment/introduction.mdx).
 
+<Note>The unified backend API is experimental and may change between releases.</Note>
+
 <Tabs>
 <Tab title="Python" language="python">
 
 ## Python Implementation
-
-<Note>The unified backend API is experimental and may change between releases.</Note>
 
 This guide covers the unified backend infrastructure in
 [`dynamo.common.backend`](https://github.com/ai-dynamo/dynamo/tree/main/components/src/dynamo/common/backend):
@@ -782,8 +782,6 @@ Before shipping:
 <Tab title="Rust" language="rust">
 
 ## Rust Implementation
-
-<Note>The unified backend API is experimental and may change between releases.</Note>
 
 This guide covers the unified backend infrastructure in
 [`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common):
