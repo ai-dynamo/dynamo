@@ -8,7 +8,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_backend_common::transport::v14::GrpcChannelPool;
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
 use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
 };
@@ -24,6 +24,7 @@ pub(crate) use dynamo_backend_common::error::{
 pub(crate) use dynamo_backend_common::transport::startup_deadline;
 pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
 
+use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
 
 pub(crate) const CONTROL_SERVICE: &str = "vllm.Control";
@@ -170,20 +171,21 @@ impl VllmClient {
         request: pb::GenerateRequest,
         data_parallel_rank: Option<u32>,
     ) -> Result<tonic::Streaming<pb::GenerateResponse>, DynamoError> {
-        let mut client = pb::inference_client::InferenceClient::new(self.pool.next_channel())
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
         let mut request = tonic::Request::new(request);
         if let Some(rank) = data_parallel_rank {
             request
                 .metadata_mut()
                 .insert(DATA_PARALLEL_RANK_METADATA_KEY, MetadataValue::from(rank));
         }
-        client
-            .generate_stream(request)
-            .await
-            .map(tonic::Response::into_inner)
-            .map_err(|status| stream_status_to_dynamo("GenerateStream", status))
+        // `InferenceClient::generate_stream`, with the prompt's token ids written in one pass.
+        generate_stream::<TokenIdsPrompt, _>(
+            self.pool.next_channel(),
+            request,
+            "/vllm.Inference/GenerateStream",
+        )
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|status| stream_status_to_dynamo("GenerateStream", status))
     }
 
     pub(crate) async fn kv_event_sources(&self) -> Result<Vec<pb::KvEventSource>, DynamoError> {

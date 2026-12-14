@@ -152,13 +152,28 @@ def test_validate_rejects_unsupported_modes(not_a_child, monkeypatch):
         gateway.validate_gateway_mode(_server_args(4), _dyn(embedding_worker=True), 4)
     with pytest.raises(ValueError, match="enable-lora"):
         gateway.validate_gateway_mode(_server_args(4, enable_lora=True), _dyn(), 4)
-    with pytest.raises(ValueError, match="forward-pass-metrics"):
-        gateway.validate_gateway_mode(
-            _server_args(4, enable_forward_pass_metrics=True), _dyn(), 4
-        )
     monkeypatch.setenv("DYN_SNAPSHOT_CONTROL_DIR", "/snapshot-control")
     with pytest.raises(ValueError, match="snapshot"):
         gateway.validate_gateway_mode(_server_args(4), _dyn(), 4)
+
+
+@pytest.mark.parametrize("port", [None, "20380"])
+def test_forward_pass_metrics_gateway_guidance(not_a_child, monkeypatch, port):
+    if port is None:
+        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+    else:
+        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", port)
+
+    with pytest.raises(ValueError, match="forward-pass-metrics") as error:
+        gateway.validate_gateway_mode(
+            _server_args(4, enable_forward_pass_metrics=True), _dyn(), 4
+        )
+    message = str(error.value)
+    assert ("DYN_FORWARDPASS_METRIC_PORT" in message) == (port is not None)
+    assert "--gateway-workers 1" in message and "--tokenizer-worker-num 1" in message
+    gateway.validate_gateway_mode(
+        _server_args(1, enable_forward_pass_metrics=True), _dyn(), 1
+    )
 
 
 def test_validate_engine_routes_need_attach_api(monkeypatch):
@@ -277,6 +292,8 @@ def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
     import sglang.srt.managers.multi_tokenizer_mixin as mixin
     import sglang.srt.runtime_context as runtime_context
 
+    from dynamo.sglang import _compat as sglang_compat
+
     _child_env(monkeypatch)
     monkeypatch.setattr(
         gateway.sgl.Engine, "attach_tokenizer_worker", None, raising=False
@@ -298,7 +315,9 @@ def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
     monkeypatch.setattr(
         mixin, "read_from_shared_memory", lambda name: (port_args, server_args, info)
     )
-    monkeypatch.setattr(mixin, "get_tokenizer_worker_class", lambda sa: FakeWorker)
+    monkeypatch.setattr(
+        sglang_compat, "get_tokenizer_worker_class", lambda sa: FakeWorker
+    )
     monkeypatch.setattr(
         runtime_context, "publish", lambda sa, role: created.setdefault("role", role)
     )

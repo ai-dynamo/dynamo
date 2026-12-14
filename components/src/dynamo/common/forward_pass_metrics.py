@@ -194,6 +194,14 @@ class ForwardPassMetrics(
     # Requests that exist in the waiting queue but were not scheduled.
     queued_requests: QueuedRequestMetrics = QueuedRequestMetrics()
 
+    # Id of the engine iteration that this message reports, for a worker whose
+    # DP ranks step together: the messages of one iteration from all ranks
+    # carry the same id, and the id rises with each iteration and never
+    # repeats. None for heartbeats. Always None when the ranks of a worker
+    # step on their own, even if each rank counts its steps: equal ids are
+    # read as one iteration.
+    iteration_id: int | None = None
+
     def is_idle(self) -> bool:
         """Whether both scheduled and queued work are empty."""
         return (
