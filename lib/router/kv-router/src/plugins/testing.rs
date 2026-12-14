@@ -974,8 +974,9 @@ mod tests {
             }),
         );
 
+        // Worker 3 carries the taint but is not allowed; worker 4 is allowed but untainted.
         SelectionCase::new(16, 16)
-            .allowed_worker_ids([1, 2])
+            .allowed_worker_ids([1, 2, 4])
             .required_taint("gpu")
             .preferred_taint("fast", 1.0)
             .worker(1, CaseWorker::new().taint("gpu").taint("fast"))
