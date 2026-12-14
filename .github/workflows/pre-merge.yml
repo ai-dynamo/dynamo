@@ -125,7 +125,7 @@ jobs:
     needs: changed-files
     if: needs.changed-files.outputs.examples == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
