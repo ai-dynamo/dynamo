@@ -128,11 +128,8 @@ func (b *VLLMBackend) UpdateContainer(container *corev1.Container, numberOfNodes
 		}
 	}
 
-	// Ray 2.61.0 and later enable token authentication by default, and a head
-	// started without a token exits at once. The vLLM driver on the leader calls
-	// ray.init in the same container, so the mode must be a container env var
-	// rather than a prefix on `ray start`. It is a default so that a user who
-	// sets RAY_AUTH_MODE=token with a shared RAY_AUTH_TOKEN keeps that setting.
+	// Ray 2.61+ makes a tokenless head exit. Container env, not a `ray start` prefix:
+	// the leader's ray.init reads it too. A default, so a user's token mode wins.
 	if rayLaunch && compatibility.RayAuthModeDisabled.Enabled(annotations) {
 		b.environment.appendDefaults(container, []corev1.EnvVar{{Name: commonconsts.RayAuthModeEnvVar, Value: "disabled"}})
 	}

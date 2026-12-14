@@ -92,11 +92,8 @@ var (
 		MinOriginVersion: *semver.MustParse("1.8.0"),
 	}
 
-	// RayAuthModeDisabled sets RAY_AUTH_MODE=disabled on the vLLM pods whose
-	// Ray launch the operator generates. Ray 2.61.0 enables token
-	// authentication by default, and a head started without a token exits at
-	// once. Enabled for DGDs created by operator >= 1.8.0 so an upgrade does
-	// not roll existing Ray workloads.
+	// RayAuthModeDisabled sets RAY_AUTH_MODE=disabled on operator-generated vLLM Ray launches.
+	// Enabled for DGDs created by operator >= 1.8.0 so an upgrade does not roll Ray workloads.
 	RayAuthModeDisabled = Gate{
 		Name:             "RayAuthModeDisabled",
 		MinOriginVersion: *semver.MustParse("1.8.0"),

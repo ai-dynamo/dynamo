@@ -711,9 +711,8 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 			)},
 			expectProbesRemoved: true,
 		},
-		// Ray 2.61.0 enables token authentication by default. New DGDs get
-		// RAY_AUTH_MODE=disabled on every pod whose `ray start` the operator
-		// writes; older origins and non-Ray launches keep their environment.
+		// New DGDs get RAY_AUTH_MODE=disabled on every pod whose `ray start` the
+		// operator writes; older origins and non-Ray launches keep their environment.
 		{
 			name:          "new multinode ray leader disables ray token auth",
 			numberOfNodes: 2,
