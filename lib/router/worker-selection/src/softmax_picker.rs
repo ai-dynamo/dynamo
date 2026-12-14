@@ -205,8 +205,10 @@ impl SoftmaxPicker {
     ///
     /// Returns `None` when `candidates` is empty. Useful inside custom pickers that add affinity
     /// checks or compute a per-request temperature before delegating final selection. The draw
-    /// always comes from the thread-local RNG, so it does not replay: a custom picker that must
-    /// replay in its tests delegates to the [`WorkerPicker::pick`] of a [`Self::with_seed`] picker.
+    /// always comes from the thread-local RNG, so it does not replay. A custom picker that must
+    /// replay in its tests delegates to the [`WorkerPicker::pick`] of a [`Self::with_seed`] picker,
+    /// which samples at that picker's own temperature, or at the request's override when it
+    /// honors one: a picker that computes its temperature has no seeded route.
     pub fn pick_index(candidates: &[ScoredWorkerCandidate], temperature: f64) -> Option<usize> {
         (!candidates.is_empty()).then(|| pick_unseeded(candidates, temperature))
     }
