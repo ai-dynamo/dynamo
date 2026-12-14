@@ -3,9 +3,8 @@
 
 //! Common image-token accounting and placeholder resolution for MM-aware routing.
 //!
-//! The families that `dynamo-multimodal` plans use its planners, and Inkling 2
-//! uses a Dynamo-side planner. Other model types get no processor, so MM-aware
-//! routing is off for them.
+//! The families that `dynamo-multimodal` plans use its planners. Other model
+//! types get no processor, so MM-aware routing is off for them.
 
 use std::path::Path;
 

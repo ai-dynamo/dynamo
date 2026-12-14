@@ -4,7 +4,10 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use dynamo_multimodal::models::qwen_vl::SglangQwenVideoPreprocess;
+use dynamo_multimodal::models::qwen_vl::VideoPreResize;
+use dynamo_multimodal::video::sample::{
+    CountRule, FrameRule, Rounding, UniformFrames, plan_frames,
+};
 
 use super::{
     KvEventMmIdentity, QwenVideoPlaceholderTarget, QwenVideoProcessorContract, QwenVideoResizeMode,
@@ -17,7 +20,7 @@ pub(super) struct Qwen3VideoRoutingSpec {
     video: DmmQwenVideo,
     placeholder_target: QwenVideoPlaceholderTarget,
     runless_boundary_hash: QwenVideoRunlessBoundaryHash,
-    sglang_preprocess: Option<SglangQwenVideoPreprocess>,
+    sglang_preprocess: Option<SglangVideoPreprocess>,
     tokenizer: Arc<dyn Tokenizer>,
 }
 
@@ -29,21 +32,34 @@ struct PreparedVideoInput {
 }
 
 /// SGLang's frame pick and resize, from the worker's contract.
-fn sglang_preprocess(
-    contract: SglangQwenVideoPreprocessContract,
-) -> Result<SglangQwenVideoPreprocess> {
-    let preprocess = SglangQwenVideoPreprocess {
-        fps: contract.fps,
-        min_frames: contract.min_frames as u64,
-        max_frames: contract.max_frames as u64,
-        frame_factor: contract.frame_factor as u64,
-        image_factor: contract.image_factor,
-        min_pixels: contract.video_min_pixels,
-        max_pixels: contract.video_max_pixels,
-        total_pixels: contract.video_total_pixels,
+struct SglangVideoPreprocess {
+    frames: FrameRule,
+    resize: VideoPreResize,
+}
+
+fn sglang_preprocess(contract: SglangQwenVideoPreprocessContract) -> Result<SglangVideoPreprocess> {
+    let frame_factor = contract.frame_factor as u64;
+    let preprocess = SglangVideoPreprocess {
+        frames: FrameRule::Uniform(UniformFrames {
+            fps: contract.fps,
+            min_frames: contract.min_frames as u64,
+            max_frames: contract.max_frames as u64,
+            num_frames: None,
+            count: CountRule::FloorToFactor(frame_factor),
+            rounding: Rounding::TruncF64Unique,
+        }),
+        resize: VideoPreResize {
+            factor: contract.image_factor,
+            min_pixels: contract.video_min_pixels,
+            max_pixels: contract.video_max_pixels,
+            total_pixels: contract.video_total_pixels,
+            frame_factor,
+        },
     };
     preprocess
+        .frames
         .validate()
+        .and_then(|()| preprocess.resize.validate())
         .context("mm-routing: invalid SGLang Qwen video preprocessing contract")?;
     Ok(preprocess)
 }
@@ -133,8 +149,13 @@ impl Qwen3VideoRoutingSpec {
         } else {
             input.source_fps
         };
-        let frame_indices = preprocess.frame_indices(input.frame_count as u64, effective_fps)?;
-        let (height, width) = preprocess.resize(
+        let frame_indices = plan_frames(
+            &preprocess.frames,
+            input.frame_count as u64,
+            effective_fps,
+            None,
+        )?;
+        let (height, width) = preprocess.resize.resize(
             frame_indices.len(),
             input.height as usize,
             input.width as usize,

@@ -8,10 +8,8 @@
 // FFmpeg.
 #![cfg_attr(not(feature = "media-ffmpeg"), allow(dead_code))]
 
-mod config;
 pub(super) mod dmm;
 pub mod image;
-pub(super) mod inkling2;
 mod qwen3;
 
 use std::{path::Path, sync::Arc};

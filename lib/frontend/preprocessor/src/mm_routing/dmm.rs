@@ -8,6 +8,7 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Context, Result, bail};
 use dynamo_multimodal::MmError;
 use dynamo_multimodal::models::glm5_next::{Glm5NextImageSpec, Glm5NextProcessor};
+use dynamo_multimodal::models::inkling2::Inkling2Processor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::nemotron_vl::{
@@ -23,7 +24,6 @@ use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::{EncodeSegment, Encoding, traits::Tokenizer};
 
 use super::image::{ImagePromptKind, ImageRoutingRuntime};
-use super::inkling2::Inkling2Planner;
 use super::{VideoRoutingInput, VideoRoutingReplacement};
 
 enum Planner {
@@ -33,8 +33,6 @@ enum Planner {
     KimiK3(Box<KimiK3Processor>),
     /// Each request plans with its own context length.
     NemotronVl(Box<NemotronVlProcessor>),
-    /// `dynamo-multimodal` has no Inkling 2 planner.
-    Inkling2(Box<Inkling2Planner>),
 }
 
 /// Maps image dimensions to model-visible token counts with the checkpoint's
@@ -69,13 +67,6 @@ impl ImageRoutingProcessor {
     /// Switching to async would cascade through `OpenAIPreprocessor::new`
     /// and every caller of it.
     pub fn try_new(model_id: &str, model_dir: &Path) -> Result<Self> {
-        if let Some(planner) = Inkling2Planner::try_new(model_dir)? {
-            return Ok(Self {
-                image_token_id: planner.image_token_id,
-                planner: Planner::Inkling2(Box::new(planner)),
-                model_id: model_id.to_string(),
-            });
-        }
         let spec = spec_from_model_dir(model_dir).with_context(|| {
             format!("mm-routing: no dynamo-multimodal image planner for model_id={model_id:?}")
         })?;
@@ -92,6 +83,9 @@ impl ImageRoutingProcessor {
             }
             ProcessorSpec::NemotronVlVllm(spec) => {
                 Planner::NemotronVl(Box::new(NemotronVlProcessor::vllm(spec)?))
+            }
+            ProcessorSpec::Inkling2(spec) => {
+                Planner::Family(Box::new(Inkling2Processor::new(spec)?))
             }
             _ => bail!(
                 "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
@@ -132,7 +126,6 @@ impl ImageRoutingProcessor {
             Planner::NemotronVl(_) => {
                 self.count_tokens_for_images(&[(width, height)], u32::MAX as usize)?[0]
             }
-            Planner::Inkling2(planner) => planner.count_tokens(width, height)?,
         })
     }
 
@@ -191,14 +184,6 @@ impl ImageRoutingProcessor {
             }
             Planner::NemotronVl(processor) => {
                 processor.layout_with_context(&ids, &media, nemotron_context(max_model_len)?)?
-            }
-            Planner::Inkling2(_) => {
-                return dimensions
-                    .iter()
-                    .map(|&(width, height)| {
-                        Ok(vec![ImagePart::Features(self.count_tokens(width, height)?)])
-                    })
-                    .collect();
             }
         };
         let parts = layout
@@ -454,6 +439,9 @@ fn text_ids(encoding: anyhow::Result<Encoding>, text: &str) -> dynamo_multimodal
 pub(crate) mod tests {
     use super::*;
     use crate::mm_routing::image::resolve_exact_routing_image_token_id;
+    use crate::{MmRoutingEntry, OpenAIPreprocessor};
+    use dynamo_model_card::checked_file::CheckedFile;
+    use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfoType};
     use dynamo_tokenizers::traits::DecodeResult;
 
     fn write_json(dir: &Path, name: &str, value: &serde_json::Value) {
@@ -1186,5 +1174,137 @@ pub(crate) mod tests {
             );
         }
         assert!(video_spec(1.0).is_err());
+    }
+
+    fn inkling2_model_dir(model_type: &str, flat: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_json(
+            dir.path(),
+            "config.json",
+            &serde_json::json!({
+                "architectures": ["Inkling2LoopForConditionalGeneration"],
+                "model_type": model_type,
+                "eos_token_id": 200006
+            }),
+        );
+        let image = serde_json::json!({
+            "image_processor_type": "Inkling2ImageProcessor",
+            "size": {"height": 40, "width": 40}
+        });
+        if flat {
+            write_json(dir.path(), "preprocessor_config.json", &image);
+        } else {
+            write_json(
+                dir.path(),
+                "processor_config.json",
+                &serde_json::json!({
+                    "image_processor": image,
+                    "image_token": "<|unused_200054|>",
+                    "processor_class": "Inkling2Processor"
+                }),
+            );
+        }
+        write_json(
+            dir.path(),
+            "tokenizer.json",
+            &serde_json::json!({
+                "added_tokens": [
+                    {"id": 200005, "content": "<|content_image|>", "single_word": false,
+                     "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 200054, "content": "<|unused_200054|>", "single_word": false,
+                     "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+                ],
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"<|content_image|>": 200005, "<|unused_200054|>": 200054},
+                    "merges": []
+                }
+            }),
+        );
+        dir
+    }
+
+    #[test]
+    fn inkling2_counts_grid_patches_and_resolves_placeholder() {
+        for (model_type, flat) in [
+            ("inkling2_loop", false),
+            ("inkling2", false),
+            ("inkling2_loop", true),
+        ] {
+            let dir = inkling2_model_dir(model_type, flat);
+            let counter = counter(dir.path());
+            for ((w, h), expected) in [
+                ((1, 1), 1),
+                ((40, 40), 1),
+                ((80, 80), 4),
+                ((81, 40), 3),
+                ((1920, 1080), 48 * 27),
+            ] {
+                assert_eq!(counter.count_tokens(w, h).unwrap(), expected);
+            }
+            assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
+            assert_eq!(
+                resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
+                Some(200054)
+            );
+        }
+    }
+
+    #[test]
+    fn inkling2_unsupported_resize_disables_the_worker_placeholder() {
+        let dir = inkling2_model_dir("inkling2_loop", false);
+        let path = dir.path().join("processor_config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["image_processor"]["do_resize"] = true.into();
+        std::fs::write(path, config.to_string()).unwrap();
+        assert!(ImageRoutingProcessor::try_new("custom-checkpoint", dir.path()).is_err());
+        assert_eq!(
+            resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
+            None
+        );
+    }
+
+    #[test]
+    fn inkling2_preprocessor_routing_matches_worker_event_normalization() {
+        let dir = inkling2_model_dir("inkling2_loop", false);
+
+        let mut mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        mdc.model_info = Some(ModelInfoType::HfConfigJson(
+            CheckedFile::from_disk(dir.path().join("config.json")).unwrap(),
+        ));
+        mdc.kv_cache_block_size = 16;
+
+        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        assert_eq!(preprocessor.routing_image_token_id, Some(200054));
+
+        // Frontend renders `<|content_image|><|unused_200054|>` -> [200005, 200054].
+        let frontend_ids = [200000, 200005, 200054, 200010];
+        let mm_hash = 0xdead_beef_cafe_1234;
+        let entries = [MmRoutingEntry::Image {
+            mm_hash,
+            width: 80,
+            height: 80,
+        }];
+        let routing = preprocessor
+            .build_mm_exact_routing_info(&entries, &frontend_ids)
+            .unwrap();
+        assert_eq!(routing.expanded_prompt_len, 7);
+
+        // Worker strips the template seed pad and expands `<|content_image|>` to
+        // `[200005] + [200054] * 4` for an 80x80 image (2x2 patches of 40x40).
+        let worker_ids = [200000, 200005, 200054, 200054, 200054, 200054, 200010];
+        let (normalized_worker, runs) =
+            dynamo_kv_events::zmq_wire::normalize_mm_token_runs(&worker_ids, 200054, &[mm_hash])
+                .unwrap();
+        assert_eq!(runs, 1);
+        assert_eq!(
+            &routing.routing_token_ids[..routing.expanded_prompt_len],
+            normalized_worker.as_slice()
+        );
     }
 }
