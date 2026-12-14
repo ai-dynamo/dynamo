@@ -41,7 +41,7 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           args:
-          - python3 -m dynamo.frontend --router-mode kv --http-port 8000 --router-kv-events
+          - exec python3 -m dynamo.frontend --router-mode kv --http-port 8000 --router-kv-events
               --kv-cache-block-size 64
           securityContext:
             runAsUser: 0

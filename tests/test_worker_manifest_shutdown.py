@@ -9,12 +9,15 @@ import selectors
 import signal
 import subprocess
 from pathlib import Path
+from string import Template
 
 import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WORKER = re.compile(r"\bpython3? -m dynamo\.(vllm|sglang|trtllm|tokenspeed)\b")
+WORKER = re.compile(
+    r"\bpython3? -m dynamo\.(vllm|sglang|trtllm|tokenspeed|frontend|mocker)\b"
+)
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 
@@ -76,6 +79,9 @@ def test_recipe_and_gaie_workers_replace_the_shell():
         "recipes/deepseek-v4/deepseek-v4-flash/vllm/agg_b200/deploy.yaml",
         "recipes/deepseek-r1/trtllm/disagg/wide_ep/gb200/deploy.yaml",
         "recipes/kimi-k2.5/tokenspeed/agg/nvidia/deploy.yaml",
+        "benchmarks/frontend/dgd/templates/mocker.yaml",
+        "benchmarks/frontend/dgd/templates/vllm.yaml",
+        "benchmarks/frontend/dgd/templates/vllm-gpt-oss-20b.yaml",
     ],
 )
 def test_manifest_worker_receives_sigterm(manifest, tmp_path):
@@ -88,9 +94,18 @@ def test_manifest_worker_receives_sigterm(manifest, tmp_path):
         "print(json.dumps({'pid': os.getpid()}), flush=True)\n"
         "signal.pause()\n"
     )
-    for backend in ("vllm", "sglang", "trtllm", "tokenspeed"):
+    for backend in ("vllm", "sglang", "trtllm", "tokenspeed", "frontend", "mocker"):
         (package / f"{backend}.py").write_text(stub, encoding="utf-8")
-    resources = yaml.safe_load_all((REPO_ROOT / manifest).read_text(encoding="utf-8"))
+    text = (REPO_ROOT / manifest).read_text(encoding="utf-8")
+    if manifest.startswith("benchmarks/frontend/dgd/templates/"):
+        template = Template(text)
+        text = template.substitute(
+            {
+                name: "" if name.endswith("_BLOCK") else "1"
+                for name in template.get_identifiers()
+            }
+        )
+    resources = yaml.safe_load_all(text)
     containers = [
         container for resource in resources for container in worker_containers(resource)
     ]

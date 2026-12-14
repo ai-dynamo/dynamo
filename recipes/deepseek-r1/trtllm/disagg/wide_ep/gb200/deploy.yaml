@@ -142,7 +142,7 @@ spec:
               value: /model-cache
           args:
           - |
-            python3 -m dynamo.frontend --http-port 8000
+            exec python3 -m dynamo.frontend --http-port 8000
           command:
           - /bin/sh
           - -c

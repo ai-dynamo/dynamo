@@ -20,7 +20,7 @@ spec:
           - -lc
           args:
           - |
-            python3 -m dynamo.frontend \
+            exec python3 -m dynamo.frontend \
               --router-mode kv \
               --router-kv-events \
               --kv-cache-block-size 256 \

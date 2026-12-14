@@ -218,7 +218,7 @@ spec:
               topologyKey: kubernetes.io/hostname
         mainContainer:
           args:
-          - python3 -m dynamo.frontend --router-mode kv --http-port 8000
+          - exec python3 -m dynamo.frontend --router-mode kv --http-port 8000
           command:
           - /bin/sh
           - -c
