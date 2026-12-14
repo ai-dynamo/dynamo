@@ -397,9 +397,6 @@ impl RoutePlan {
 
     /// Give the route up before dispatch: abort the classifier lifecycle with
     /// `error` as its cause, release the booking, and drop the affinity hold.
-    // No non-test caller yet: the frontend dispatches every plan it makes. The
-    // EPP, which can give a reservation up, is the intended first one.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn abort(self, error: Option<&Error>) {
         let Self {
             booking, affinity, ..
@@ -745,20 +742,8 @@ impl RoutingHost {
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
-        let RoutePlan {
-            phase,
-            booking,
-            affinity,
-            budget,
-        } = plan;
-        match booking {
-            booking @ PlanBooking::Kv { .. } => {
-                let plan = RoutePlan {
-                    phase,
-                    booking,
-                    affinity,
-                    budget,
-                };
+        match &plan.booking {
+            PlanBooking::Kv { .. } => {
                 let metadata = match prepare(&mut request, plan.target()) {
                     Ok(metadata) => metadata,
                     Err(error) => {
@@ -769,10 +754,7 @@ impl RoutingHost {
                 let stream = self.dispatch_kv_plan(request, plan).await?;
                 Ok((metadata, stream))
             }
-            PlanBooking::Hosted(booking) => {
-                self.dispatch_builtin_plan(request, phase, booking, affinity, budget, prepare)
-                    .await
-            }
+            PlanBooking::Hosted(_) => self.dispatch_builtin_plan(request, plan, prepare).await,
         }
     }
 }

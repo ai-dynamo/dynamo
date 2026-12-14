@@ -502,8 +502,8 @@ impl
         // pick here, by skipping prefill handling and continuing as the
         // conditional-disaggregation branch below does; see "Handoff to the
         // frontend" in README.md.
-        if let Some(binding) = self.binding() {
-            require_direct_prefill_worker(&binding, &req)?;
+        if let Some(binding) = self.binding.load().as_ref() {
+            require_direct_prefill_worker(binding, &req)?;
         }
 
         let session_affinity = context

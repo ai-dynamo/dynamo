@@ -229,15 +229,33 @@ impl RoutingHost {
     pub(super) async fn dispatch_builtin_plan<M, F>(
         &self,
         mut request: SingleIn<PreprocessedRequest>,
-        phase: RequestPhase,
-        booking: HostedBooking,
-        mut affinity: Option<Hold>,
-        budget: CleanupBudget,
+        plan: RoutePlan,
         prepare: F,
     ) -> Result<(M, ManyOut<Annotated<LLMEngineOutput>>), Error>
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
+        let RoutePlan {
+            phase,
+            booking,
+            mut affinity,
+            budget,
+        } = plan;
+        let booking = match booking {
+            PlanBooking::Hosted(booking) => booking,
+            booking @ PlanBooking::Kv { .. } => {
+                let error =
+                    anyhow::anyhow!("a KV route plan cannot be dispatched as a built-in route");
+                let plan = RoutePlan {
+                    phase,
+                    booking,
+                    affinity,
+                    budget,
+                };
+                plan.abort(Some(&error)).await;
+                return Err(error);
+            }
+        };
         let HostedBooking {
             direct,
             explicit,
@@ -251,14 +269,7 @@ impl RoutingHost {
             mut guard,
         } = booking;
         let staged_kv = StagedKv::for_request(request.content());
-        let target_for_worker = |worker_id| {
-            AffinityTarget::new(
-                worker_id,
-                soft_affinity_target
-                    .filter(|target| target.worker_id == worker_id)
-                    .and_then(|target| target.dp_rank),
-            )
-        };
+        let target_for_worker = |worker_id| hosted_target(worker_id, soft_affinity_target);
         let tracker = request.tracker.clone();
         let request_context = request.context().clone();
 
@@ -456,22 +467,26 @@ pub(super) struct HostedBooking {
 impl HostedBooking {
     /// The selected worker. The send can still move to another instance.
     pub(super) fn target(&self) -> AffinityTarget {
-        self.target_constraint.unwrap_or_else(|| {
-            let worker_id = self.initial_worker;
-            AffinityTarget::new(
-                worker_id,
-                self.soft_affinity_target
-                    .filter(|target| target.worker_id == worker_id)
-                    .and_then(|target| target.dp_rank),
-            )
-        })
+        self.target_constraint
+            .unwrap_or_else(|| hosted_target(self.initial_worker, self.soft_affinity_target))
     }
 
     /// Give the route up before dispatch: release the guard's reservations.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn abort(mut self, error: Option<&Error>) {
         self.guard.abort(error.map(|error| error.as_ref())).await;
     }
+}
+
+/// The target of a built-in route sent to `worker_id` with no exact target
+/// constraint. The soft session-affinity DP rank applies only on the
+/// affinity worker; any other worker gets no rank.
+fn hosted_target(worker_id: u64, soft_affinity_target: Option<AffinityTarget>) -> AffinityTarget {
+    AffinityTarget::new(
+        worker_id,
+        soft_affinity_target
+            .filter(|target| target.worker_id == worker_id)
+            .and_then(|target| target.dp_rank),
+    )
 }
 
 #[cfg(test)]
