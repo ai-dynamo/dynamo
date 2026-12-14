@@ -40,10 +40,10 @@ use super::selector::{
     WorkerSelectionInput, WorkerSelector, request_info_of, worker_input_rows,
 };
 use super::types::{
-    AdvisorySchedulingResponse, AdvisoryWorkerLoad, AttemptId, AvailableWorkerIds,
-    KvSchedulerError, NonMaxOverlapSelection, NonMaxOverlapSelectionObserver,
-    OverloadedWorkerProvider, SchedulingContext, SchedulingRequest, SchedulingResponse,
-    WorkerAvailabilityProvider, WorkerIdSet,
+    AdmissionAttempt, AdmittedSchedulingResponse, AdvisorySchedulingResponse, AdvisoryWorkerLoad,
+    AttemptId, AvailableWorkerIds, KvSchedulerError, NonMaxOverlapSelection,
+    NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, SchedulingContext, SchedulingRequest,
+    SchedulingResponse, WorkerAvailabilityProvider, WorkerIdSet,
 };
 use crate::protocols::{WorkerConfigLike, WorkerSelectionResult};
 use crate::selector::WorkerCapacityExt;
@@ -127,6 +127,7 @@ pub struct ClassQueueStats {
 }
 
 struct QueuedRequest {
+    ingress_priority: Option<i32>,
     request: SchedulingRequest,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
@@ -142,6 +143,8 @@ struct QueuedRequest {
     /// The dispatch gate's last `Go` target for this head, written by the dispatch predicate
     /// and taken when the head leaves the queue. Only the actor touches it.
     gate_target: Cell<Option<WorkerWithDpRank>>,
+    /// Optional dispatch-time backend priority from the dispatch gate's last `Go` answer.
+    gate_backend_priority: Cell<Option<i32>>,
 }
 
 impl QueuedRequest {
@@ -330,6 +333,7 @@ struct AdmissionContext {
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    backend_priority: Option<i32>,
 }
 
 /// The host's reject thresholds as its provider reports them now, when any is configured.
@@ -407,6 +411,7 @@ enum AdmissionCommand {
         response: oneshot::Sender<Result<RuntimePolicyConfig, RuntimePolicyError>>,
     },
     Enqueue {
+        ingress_priority: Option<i32>,
         request: SchedulingRequest,
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
@@ -939,6 +944,9 @@ impl<
             return None;
         }
 
+        let ingress_priority = classified_request
+            .as_ref()
+            .and_then(ClassifyRequest::backend_priority);
         let queue_metadata = match classified_request {
             Some(classified) => self.validate_classification_with_refresh(
                 &mut request,
@@ -974,6 +982,7 @@ impl<
         let prepared = self.prepare_candidates(&request, eligibility_refresh.as_ref());
         let (ack_tx, ack_rx) = oneshot::channel();
         slot.send(AdmissionCommand::Enqueue {
+            ingress_priority,
             request,
             eligibility_refresh,
             attempt_tx,
@@ -1131,7 +1140,7 @@ impl<
             due_at,
             scheduling_cost_tokens,
             worker_selection_target,
-            // Returned with the admitted response; the queue does not use it.
+            // Carried into admission separately from queue placement.
             backend_priority: _,
         } = classified_request.into_queue_inputs();
 

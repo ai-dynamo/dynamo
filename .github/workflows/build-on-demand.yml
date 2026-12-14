@@ -61,7 +61,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.init.outputs.builder_name }}
       build_timeout_minutes: 60
@@ -115,7 +115,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       copy_timeout_minutes: 20
     secrets: inherit
 

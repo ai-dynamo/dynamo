@@ -16,12 +16,12 @@ ARG TARGETARCH
 # Match deploy/operator/Makefile and the Helm Chart Tests job.
 RUN set -eux; \
     case "${TARGETARCH}" in \
-        amd64) checksum=ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd ;; \
-        arm64) checksum=7944e3defd386c76fd92d9e6fec5c2d65a323f6fadc19bfb5e704e3eee10348e ;; \
+        amd64) checksum=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd ;; \
+        arm64) checksum=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d ;; \
         *) echo "Unsupported Helm architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl --fail --location --retry 5 --connect-timeout 30 --max-time 300 \
-        "https://get.helm.sh/helm-v3.17.3-linux-${TARGETARCH}.tar.gz" -o /tmp/helm.tar.gz; \
+        "https://get.helm.sh/helm-v3.22.2-linux-${TARGETARCH}.tar.gz" -o /tmp/helm.tar.gz; \
     echo "${checksum}  /tmp/helm.tar.gz" | sha256sum -c -; \
     mkdir /out; \
     tar -xzf /tmp/helm.tar.gz --strip-components=1 -C /out "linux-${TARGETARCH}/helm"

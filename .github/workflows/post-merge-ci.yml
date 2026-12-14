@@ -168,9 +168,9 @@ jobs:
             --build-arg DOCKER_PROXY=${ECR_HOSTNAME}/dockerhub/ \
             -f deploy/power-agent/Dockerfile deploy/power-agent
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Lint and test Helm chart
         run: make -C deploy/helm/charts/power-agent lint test
 
@@ -206,7 +206,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
@@ -231,7 +231,7 @@ jobs:
     with:
       framework: vllm
       target: dev
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       push_image: true
@@ -250,7 +250,7 @@ jobs:
       framework: vllm
       target: runtime
       platform: 'linux/amd64,linux/arm64'
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       make_efa: true
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
@@ -487,7 +487,7 @@ jobs:
       test_type: ${{ format('vLLM Sidecar {0}-GPU E2E Test', matrix.gpu_count) }}
       amd_runner_labels: ${{ format('["gpu-{0}","amd64","runner-version-v1","gpu-generic","us-west-2"]', matrix.gpu_count) }}
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]'
       run_sanity_check: false
       gpu_test_markers: ${{ format('post_merge and sidecar and vllm and gpu_{0}', matrix.gpu_count) }}
@@ -551,7 +551,7 @@ jobs:
       test_type: Test
       amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       run_cpu_only_tests: true
       cpu_only_test_markers: '(pre_merge or post_merge) and vllm and gpu_0'
@@ -576,7 +576,7 @@ jobs:
       test_type: 2-GPU Test
       amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: (pre_merge or post_merge) and vllm and gpu_2 and not sidecar
@@ -594,7 +594,7 @@ jobs:
       test_type: 4-GPU Test
       amd_runner_labels: '["gpu-4","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: (pre_merge or post_merge) and vllm and gpu_4
@@ -612,7 +612,7 @@ jobs:
       test_type: CPU Test
       amd_runner: prod-tester-amd-v2 # EFA image validation runs gpu_0 tests only
       target_tag_plain: ${{ needs.vllm-efa-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64", "arm64"]'
       run_cpu_only_tests: true
       cpu_only_test_markers: '(pre_merge or post_merge) and vllm and gpu_0'
@@ -839,7 +839,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]' # Deploy tests only use CUDA 13
+      cuda_version: '["13.2"]' # Deploy tests only use CUDA 13
       copy_timeout_minutes: 20
     secrets: inherit
 
@@ -849,7 +849,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.vllm-dev-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       override_arch: amd64 # We are using AMD64 images only on the rest of the clusters.
       copy_timeout_minutes: 20
     secrets: inherit
@@ -1663,17 +1663,3 @@ jobs:
       shell: bash
       run: |
         docker buildx rm b-${{ github.run_id }}-${{ github.run_attempt }} || true
-
-  ############################## SLACK NOTIFICATION ##############################
-
-  notify-slack:
-    if: always() && github.event_name != 'workflow_dispatch'
-    needs: [deploy-status-check, sidecar-build, sidecar-vllm-test, sidecar-sglang-test, sidecar-trtllm-test]
-    permissions:
-      contents: read
-      actions: read   # grant the reusable notifier read access to list this run's jobs
-    uses: $/.github/workflows/notify-slack.yml
-    with:
-      pipeline_name: Post-Merge
-      runs_on: ubuntu-slim
-    secrets: inherit

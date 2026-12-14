@@ -53,13 +53,12 @@ use dynamo_protocols::types::StopReason;
 use dynamo_tokenizers::{DecodeStream, Tokenizer};
 
 /// Represents the output stream from the execution engine
-pub type ExecutionOutputStream = Annotated<LLMEngineOutput>;
+type ExecutionOutputStream = Annotated<LLMEngineOutput>;
 
 /// Context for executing LLM inference, engine consumes backend input and produces execution output stream
 pub type ExecutionContext = ServerStreamingEngine<PreprocessedRequest, ExecutionOutputStream>;
 
 /// Backend handles resource management and orchestrates LLM execution
-#[allow(dead_code)]
 pub struct Backend {
     pub tokenizer: Option<Tokenizer>, // Handles token encoding/decoding
     validate_engine_decode: bool,     // Enable validation of engine decoding
@@ -90,7 +89,6 @@ fn needs_engine_stop(
 
 /// Internal state for managing token decoding and stream processing
 /// Supports n>1 (multiple choices) by maintaining per-choice decoders.
-#[allow(dead_code)]
 struct DecoderState<S> {
     stream: S,
     decoders: HashMap<u32, Decoder>,
@@ -795,7 +793,6 @@ impl
 /// The [`Decoder`] object could be a member of either the internal LLM engine or part of the
 /// postprocessor. If in the postprocessor, should be minimally in the same process or at very minimum
 /// on the same physical machine connected by an IPC.
-#[allow(dead_code)]
 pub struct Decoder {
     tokenizer: Option<Tokenizer>,
     decode_stream: DecodeStream,
@@ -856,10 +853,8 @@ pub struct Decoder {
     kmp_pi_scratch: Vec<usize>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub enum StopTrigger {
-    MaxTokensLimit,
     HiddenStopTokenDetected(TokenIdType),
     UserStopTokenDetected(TokenIdType),
     VisibleStopTokenDetected(TokenIdType),
@@ -870,7 +865,6 @@ pub enum StopTrigger {
 impl StopTrigger {
     fn reasons(&self) -> (FinishReason, Option<StopReason>) {
         match self {
-            Self::MaxTokensLimit => (FinishReason::Length, None),
             Self::HiddenStopTokenDetected(_) => (FinishReason::Stop, None),
             Self::UserStopTokenDetected(id) | Self::VisibleStopTokenDetected(id) => {
                 (FinishReason::Stop, Some(StopReason::Int((*id).into())))
@@ -923,7 +917,6 @@ pub struct SeqResult {
     pub stop_trigger: Option<StopTrigger>, // Reason for stopping generation, if any
 }
 
-#[allow(dead_code)]
 impl Decoder {
     /// Creates a decoder around an already-initialized stream.
     ///
