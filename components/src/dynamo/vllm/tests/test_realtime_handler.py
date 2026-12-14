@@ -2421,7 +2421,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
         await held.close()
         return outputs
 
-    assert asyncio.run(run()) == ["a"]
+    assert asyncio.run(asyncio.wait_for(run(), timeout=5)) == ["a"]
     prefix_ids = list(prefix.rstrip().encode())
     assert [chunk.prompt["prompt_token_ids"] for chunk in chunks] == [
         prefix_ids,
