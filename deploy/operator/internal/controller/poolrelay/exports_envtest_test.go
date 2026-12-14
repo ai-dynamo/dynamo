@@ -214,9 +214,8 @@ func createNamespace(t *testing.T, c client.Client, name string) {
 	}
 }
 
-// createDGD creates the DGD of the Relay's name with a worker and a frontend
-// component named frontend, and the frontend's Service, controlled by the DGD as
-// the DGD controller creates it, and returns the DGD.
+// createDGD creates the DGD of the Relay's name with a published worker namespace,
+// a frontend component named frontend, and its Service controlled by the DGD.
 func createDGD(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, frontend string) *v1beta1.DynamoGraphDeployment {
 	t.Helper()
 	dgd := &v1beta1.DynamoGraphDeployment{
@@ -229,6 +228,18 @@ func createDGD(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, f
 	if err := c.Create(context.Background(), dgd); err != nil {
 		t.Fatal(err)
 	}
+
+	// Publish the worker binding that the owning DGD controller supplies.
+	dgd.Status = v1beta1.DynamoGraphDeploymentStatus{
+		State: v1beta1.DGDStatePending,
+		Components: map[string]v1beta1.ComponentReplicaStatus{
+			"decode": {ComponentKind: v1beta1.ComponentKindDeployment, RuntimeNamespace: "published-worker-namespace"},
+		},
+	}
+	if err := c.Status().Update(context.Background(), dgd); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, name := range multicluster.FrontendServiceNames(dgd) {
 		service := &corev1.Service{
 			Name: name, Namespace: dgd.Namespace,
