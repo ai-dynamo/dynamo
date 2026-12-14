@@ -304,11 +304,13 @@ async fn builtin_route_plan_holds_its_reservation_until_aborted() {
     let load_context = test_load_context(&client).await;
     client.override_discovered_instances(vec![1, 2]);
     client.override_instance_avail(vec![1, 2]);
-    let host = RoutingHost::builder(client, RouterMode::LeastLoaded)
+    let mut host = RoutingHost::builder(client, RouterMode::LeastLoaded)
         .load_context(load_context)
         .build()
         .await
         .unwrap();
+    // Parallel tests must not share the process-global request counters.
+    host.request_metrics = host.request_metrics.with_isolated_counters_for_test();
 
     let started_before = host.request_metrics.requests_started_total.get();
     let request = Context::new(request());
@@ -428,12 +430,14 @@ async fn builtin_route_plan_prepares_for_the_worker_it_is_sent_to() {
     client.override_instance_avail(vec![101, 202]);
     let load_context = test_load_context(&client).await;
     let dispatch = Arc::new(CompletedBuiltinDispatch::default());
-    let host = RoutingHost::builder(client.clone(), RouterMode::RoundRobin)
+    let mut host = RoutingHost::builder(client.clone(), RouterMode::RoundRobin)
         .load_context(load_context)
         .dispatch(Arc::clone(&dispatch) as LlmDispatch)
         .build()
         .await
         .unwrap();
+    // Parallel tests must not share the process-global request counters.
+    host.request_metrics = host.request_metrics.with_isolated_counters_for_test();
 
     let started_before = host.request_metrics.requests_started_total.get();
     let request = Context::new(request());

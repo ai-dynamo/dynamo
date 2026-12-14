@@ -350,6 +350,14 @@ impl PickBookings {
         decode.abort(None).await;
     }
 
+    /// Release the prefill plan of a pick whose decode selection failed, with
+    /// that failure as the cause.
+    async fn abandon_prefill(prefill: Option<RoutePlan>, cause: &anyhow::Error) {
+        if let Some(plan) = prefill {
+            plan.abort(Some(cause)).await;
+        }
+    }
+
     /// Prefill finished: release its booking and mark the decode booking's
     /// prefill complete.
     async fn prefill_completed(&self, reservation_id: &str) -> Result<()> {
@@ -1727,10 +1735,13 @@ impl EndpointPicker for Router {
             policy_class.as_deref(),
             decode_router_config_override(is_disaggregated),
         );
-        let decode_plan = self
-            .route_decode(&decode_request, is_disaggregated)
-            .await
-            .map_err(decode_pick_error)?;
+        let decode_plan = match self.route_decode(&decode_request, is_disaggregated).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                PickBookings::abandon_prefill(prefill_plan, &error).await;
+                return Err(decode_pick_error(error));
+            }
+        };
         let select = select_started.elapsed();
         metrics::observe_stage(Stage::Select, select);
         let decode_worker = decode_plan.target();
@@ -3532,6 +3543,23 @@ mod tests {
         PickBookings::abandon(Some(prefill), decode).await;
         assert!(!holds_a_booking(&fixture.prefill_host).await);
         assert!(!holds_a_booking(&fixture.decode_host).await);
+
+        fixture.runtime.shutdown();
+    }
+
+    /// A failed decode selection releases the pick's prefill booking before
+    /// `pick` returns, not on a later drop.
+    #[tokio::test]
+    async fn failed_decode_selection_releases_the_prefill_plan() {
+        let fixture = pick_fixture().await;
+        let (prefill, decode) =
+            plan_pick(&fixture.prefill_host, &fixture.decode_host, "decode-failed").await;
+        decode.abort(None).await;
+        assert!(holds_a_booking(&fixture.prefill_host).await);
+
+        let cause = anyhow::anyhow!("decode selection failed");
+        PickBookings::abandon_prefill(Some(prefill), &cause).await;
+        assert!(!holds_a_booking(&fixture.prefill_host).await);
 
         fixture.runtime.shutdown();
     }
