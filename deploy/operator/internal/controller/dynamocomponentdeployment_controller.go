@@ -75,7 +75,7 @@ const (
 // DynamoComponentDeploymentReconciler reconciles a DynamoComponentDeployment object
 type DynamoComponentDeploymentReconciler struct {
 	client.Client
-	// APIReader is uncached; nil uses Client when the client has no informer cache.
+	// APIReader must be non-nil and uncached for the live DCD check.
 	APIReader             client.Reader
 	Recorder              events.EventRecorder
 	Config                *configv1alpha1.OperatorConfiguration
@@ -293,7 +293,6 @@ type ComponentReconcileResult struct {
 	message              string
 	serviceReplicaStatus *nvidiacomv1beta1.ComponentReplicaStatus
 	gpuShape             *dynamo.GPUShape
-	preserveReadiness    bool
 }
 
 func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
@@ -379,7 +378,6 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		// Reject stale DCD intent before the replica write, including a canceled drain.
 		current, checkErr := r.scaleDownTargetIsCurrent(ctx, dynamoComponentDeployment)
 		if checkErr != nil || !current {
-			result.preserveReadiness = true
 			return result, stderrors.Join(err, checkErr)
 		}
 		if found {
@@ -589,7 +587,6 @@ func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerS
 	// Check the live DCD once immediately before attempting the independent drains.
 	current, checkErr := r.scaleDownTargetIsCurrent(ctx, dcd)
 	if checkErr != nil || !current {
-		result.preserveReadiness = true
 		return result, stderrors.Join(renderErr, scaleErr, checkErr)
 	}
 	for _, set := range sets {
@@ -643,8 +640,8 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditionAndServiceReplic
 
 	meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, availableCondition)
 
-	// Replica counts can be observed even when a failed intent check leaves readiness unchanged.
-	if (reconciled || componentReconcileResult.serviceReplicaStatus != nil) && !componentReconcileResult.preserveReadiness {
+	// Failed reconciliation supplies no new readiness verdict, even with observed replica counts.
+	if reconciled {
 		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, componentReadyCondition)
 	}
 	if reconciled || componentReconcileResult.serviceReplicaStatus != nil {
@@ -729,12 +726,8 @@ func (r *DynamoComponentDeploymentReconciler) readOwnedWorkload(ctx context.Cont
 // The DCD can still change between this GET and a child patch; the child's resourceVersion
 // fences changes to that child only. Normal rendering handles subsequent scale-up.
 func (r *DynamoComponentDeploymentReconciler) scaleDownTargetIsCurrent(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment) (bool, error) {
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
 	live := &nvidiacomv1beta1.DynamoComponentDeployment{}
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(dcd), live); err != nil {
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(dcd), live); err != nil {
 		return false, err
 	}
 	return live.UID == dcd.UID && live.Generation == dcd.Generation &&

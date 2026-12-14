@@ -185,6 +185,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		legacyWorkload   bool // the LWS uses the legacy name, which is not selected while unready
 		renderable       bool // no checkpointRef, so rendering succeeds and only the create fails
 		readTimeout      bool // dependency read fails instead of reporting a missing snapshot
+		patchConflict    bool
 		replicas         int32
 		workloadOwner    string // "dcd", "other", or "" for no existing workload
 		workloadReplicas int32
@@ -203,6 +204,8 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		{name: "Deployment dependency timeout stays retryable at zero", readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
 		{name: "LeaderWorkerSet dependency timeout stays retryable at zero", multinode: true, readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
 		{name: "LeaderWorkerSet above a DCD target drains and keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
+		{name: "Deployment patch conflict preserves readiness", patchConflict: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "injected patch conflict", wantReplicas: 2},
+		{name: "LeaderWorkerSet patch conflict preserves readiness", multinode: true, patchConflict: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "injected patch conflict", wantReplicas: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -219,6 +222,12 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			dcd.Generation = 2
 			controller_common.AddFinalizer(dcd)
 			dcd.Status.ObservedGeneration = 1
+			priorReady := metav1.Condition{
+				Type:   v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+				Status: metav1.ConditionTrue, Reason: "ComponentReady", Message: "DynamoComponent is ready",
+			}
+			meta.SetStatusCondition(&dcd.Status.Conditions, priorReady)
+			priorReady = *meta.FindStatusCondition(dcd.Status.Conditions, priorReady.Type)
 			dcd.Spec.Replicas = new(tt.replicas)
 			if !tt.renderable {
 				dcd.Spec.Experimental = &v1beta1.ExperimentalSpec{
@@ -268,6 +277,12 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 				WithObjects(objects...).
 				WithStatusSubresource(objects...).
 				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if tt.patchConflict && obj.GetName() == workload.GetName() {
+							return k8serrors.NewConflict(schema.GroupResource{Resource: "workloads"}, obj.GetName(), errors.New("injected patch conflict"))
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok && tt.readTimeout {
 							return k8serrors.NewTimeoutError("injected snapshot read timeout", 1)
@@ -289,6 +304,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			recorder := events.NewFakeRecorder(100)
 			reconciler := &DynamoComponentDeploymentReconciler{
 				Client:        kubeClient,
+				APIReader:     kubeClient,
 				Recorder:      recorder,
 				Config:        &configv1alpha1.OperatorConfiguration{},
 				RuntimeConfig: &controller_common.RuntimeConfig{Gate: features.Gates{Checkpoint: true, LWS: true}},
@@ -303,6 +319,9 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
+			}
+			if tt.patchConflict {
+				require.True(t, k8serrors.IsConflict(err))
 			}
 
 			t.Log("Check the workload replicas")
@@ -345,6 +364,12 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			ready := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady)
 			require.NotNil(t, ready)
 			require.Zero(t, ready.ObservedGeneration)
+			if tt.wantErr != "" {
+				require.Equal(t, priorReady, *ready, "errors preserve the complete readiness condition")
+				require.Equal(t, int64(1), stored.Status.ObservedGeneration)
+			} else {
+				require.Equal(t, metav1.ConditionFalse, ready.Status, "a successful zero drain updates readiness")
+			}
 			require.Contains(t, available.Message, "missing-snapshot")
 
 			noChanges := false
@@ -1126,8 +1151,10 @@ func multinodeLWSTestReconciler(objects ...client.Object) *DynamoComponentDeploy
 			commonconsts.KubeLabelDynamoComponentPod: commonconsts.KubeLabelValueTrue,
 		},
 	})
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objects...).WithStatusSubresource(objects...).Build()
 	return &DynamoComponentDeploymentReconciler{
-		Client:        fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objects...).WithStatusSubresource(objects...).Build(),
+		Client:        kubeClient,
+		APIReader:     kubeClient,
 		Recorder:      events.NewFakeRecorder(100),
 		Config:        &configv1alpha1.OperatorConfiguration{},
 		RuntimeConfig: &controller_common.RuntimeConfig{},
@@ -4105,6 +4132,7 @@ func TestDCDZeroTargetDrainsBothLWSSetsDespitePatchConflict(t *testing.T) {
 			}
 			apiClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(dcd, legacy, bounded).Build()
 			reconciler := multinodeLWSTestReconciler()
+			reconciler.APIReader = apiClient
 			reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
 				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					if obj.GetName() == failing.Name {
