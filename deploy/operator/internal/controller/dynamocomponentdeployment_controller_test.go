@@ -186,6 +186,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		renderable       bool // no checkpointRef, so rendering succeeds and only the create fails
 		readTimeout      bool // dependency read fails instead of reporting a missing snapshot
 		patchConflict    bool
+		skipDrainStatus  bool // the failure occurred before an owned workload was observed
 		replicas         int32
 		workloadOwner    string // "dcd", "other", or "" for no existing workload
 		workloadReplicas int32
@@ -198,11 +199,11 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		{name: "Deployment above a DCD that still wants replicas is scaled down and keeps failing", replicas: 1, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
 		{name: "Deployment below a DCD that wants replicas is not scaled up", replicas: 1, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 0},
 		{name: "LeaderWorkerSet of a DCD that wants replicas keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
-		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", workloadReplicas: 1, wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
+		{name: "Deployment controlled by another object is not scaled down", skipDrainStatus: true, replicas: 0, workloadOwner: "other", workloadReplicas: 1, wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
 		{name: "unready legacy LeaderWorkerSet of a DCD scaled to zero is scaled down", dcdName: strings.Repeat("a", 49), multinode: true, legacyWorkload: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0},
-		{name: "failed create of a rendered Deployment stays an error", renderable: true, replicas: 0, wantErr: "injected create failure"},
-		{name: "Deployment dependency timeout stays retryable at zero", readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
-		{name: "LeaderWorkerSet dependency timeout stays retryable at zero", multinode: true, readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
+		{name: "failed create of a rendered Deployment stays an error", skipDrainStatus: true, renderable: true, replicas: 0, wantErr: "injected create failure"},
+		{name: "Deployment dependency timeout stays retryable at zero", skipDrainStatus: true, readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
+		{name: "LeaderWorkerSet dependency timeout stays retryable at zero", skipDrainStatus: true, multinode: true, readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
 		{name: "LeaderWorkerSet above a DCD target drains and keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
 		{name: "Deployment patch conflict preserves readiness", patchConflict: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "injected patch conflict", wantReplicas: 2},
 		{name: "LeaderWorkerSet patch conflict preserves readiness", multinode: true, patchConflict: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "injected patch conflict", wantReplicas: 2},
@@ -315,14 +316,16 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 
 			t.Log("Reconcile the DCD")
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
+			var stored v1beta1.DynamoComponentDeployment
+			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				require.Equal(t, &priorReady, meta.FindStatusCondition(stored.Status.Conditions, priorReady.Type), "errors preserve the complete readiness condition")
+				require.Equal(t, int64(1), stored.Status.ObservedGeneration)
 			} else {
 				require.NoError(t, err)
 			}
-			if tt.patchConflict {
-				require.True(t, k8serrors.IsConflict(err))
-			}
+			require.Equal(t, tt.patchConflict, k8serrors.IsConflict(err))
 
 			t.Log("Check the workload replicas")
 			if tt.workloadOwner != "" {
@@ -338,13 +341,11 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			if tt.readTimeout {
 				require.True(t, k8serrors.IsTimeout(err), "the original API read error stays visible")
 			}
-			if tt.workloadOwner == "other" || tt.renderable || tt.readTimeout {
+			if tt.skipDrainStatus {
 				return
 			}
 
 			t.Log("Check the DCD reports the scale-down with the render error and observes its generation")
-			var stored v1beta1.DynamoComponentDeployment
-			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
 			require.Equal(t, tt.wantErr == "", stored.Status.ObservedGeneration == dcd.Generation,
 				"only successful reconciliation observes the new generation")
 			require.NotNil(t, stored.Status.Component)
@@ -364,12 +365,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			ready := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady)
 			require.NotNil(t, ready)
 			require.Zero(t, ready.ObservedGeneration)
-			if tt.wantErr != "" {
-				require.Equal(t, priorReady, *ready, "errors preserve the complete readiness condition")
-				require.Equal(t, int64(1), stored.Status.ObservedGeneration)
-			} else {
-				require.Equal(t, metav1.ConditionFalse, ready.Status, "a successful zero drain updates readiness")
-			}
+			require.Equal(t, tt.wantErr == "", ready.Status == metav1.ConditionFalse, "only a successful zero drain updates readiness")
 			require.Contains(t, available.Message, "missing-snapshot")
 
 			noChanges := false
