@@ -203,8 +203,8 @@ async fn run() -> Result<()> {
     if !(args.headroom_factor >= 1.0 && args.headroom_factor.is_finite()) {
         bail!("--headroom-factor must be at least 1");
     }
-    if args.router_policy != RouterPolicy::Affinity && args.affinity.uses_dynamodb() {
-        bail!("--affinity-store dynamodb requires --router-policy affinity");
+    if args.router_policy != RouterPolicy::Affinity && args.affinity.uses_shared_store() {
+        bail!("--affinity-store dynamodb and cosmosdb require --router-policy affinity");
     }
     let selection_core_policy = (args.use_selection_core)
         .then(|| selection_core_policy(args.router_policy))
