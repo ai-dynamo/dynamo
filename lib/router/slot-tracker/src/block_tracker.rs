@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_tokens::SequenceHash;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::compressed_path_arena::{CompressedNodeId, CompressedPathArena};
 
@@ -36,12 +36,22 @@ impl BlockNodeMetadata {
 ///
 /// This type intentionally does not implement `Clone`. New request owners must
 /// be acquired through [`BlockTracker::acquire_prompt`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[must_use = "request block chains must be retained by a request and released through BlockTracker"]
 pub(super) struct RequestBlockChain {
     prompt_tail: Option<CompressedNodeId>,
     prompt_depth: usize,
     output_hashes: Vec<SequenceHash>,
+    // The first `fractional_output_len` entries of `output_hashes` carry `output_fraction`;
+    // the remaining tail entries were appended since the last fractional update and carry 1.0.
+    output_fraction: f64,
+    fractional_output_len: usize,
+}
+
+impl Default for RequestBlockChain {
+    fn default() -> Self {
+        Self::new(None, 0)
+    }
 }
 
 impl RequestBlockChain {
@@ -50,6 +60,16 @@ impl RequestBlockChain {
             prompt_tail,
             prompt_depth,
             output_hashes: Vec::new(),
+            output_fraction: 1.0,
+            fractional_output_len: 0,
+        }
+    }
+
+    fn output_weight_at(&self, index: usize) -> f64 {
+        if index < self.fractional_output_len {
+            self.output_fraction
+        } else {
+            1.0
         }
     }
 }
@@ -65,10 +85,9 @@ pub(super) struct ReleasedPromptPath {
 pub(super) struct BlockTracker {
     arena: CompressedPathArena<BlockNodeMetadata>,
     prompt_total: f64,
-    // Output hashes remain outside the prompt topology. They are unique per
-    // request, but retaining the map preserves active-hash diagnostics and
-    // fractional load accounting.
-    output_blocks: FxHashMap<SequenceHash, f64>,
+    // Output hashes remain outside the prompt topology. Per-request fractional
+    // weights live on `RequestBlockChain`, so this set tracks live ownership only.
+    output_blocks: FxHashSet<SequenceHash>,
     output_total: f64,
 }
 
@@ -186,7 +205,7 @@ impl BlockTracker {
             "random output hash unexpectedly collided with a live block"
         );
         assert!(
-            self.output_blocks.insert(hash, 1.0).is_none(),
+            self.output_blocks.insert(hash),
             "output block hash unexpectedly became live twice"
         );
         self.output_total += 1.0;
@@ -196,11 +215,18 @@ impl BlockTracker {
     /// Release outputs and the request terminal, returning the prompt suffix
     /// that became absent from the worker.
     pub(super) fn release(&mut self, chain: RequestBlockChain) -> Option<ReleasedPromptPath> {
-        for hash in chain.output_hashes {
-            let weight = self
-                .output_blocks
-                .remove(&hash)
-                .expect("request output hash is missing from active bookkeeping");
+        let weighted_len = chain.fractional_output_len;
+        let output_fraction = chain.output_fraction;
+        for (idx, hash) in chain.output_hashes.into_iter().enumerate() {
+            assert!(
+                self.output_blocks.remove(&hash),
+                "request output hash is missing from active bookkeeping"
+            );
+            let weight = if idx < weighted_len {
+                output_fraction
+            } else {
+                1.0
+            };
             self.output_total -= weight;
         }
         if self.output_blocks.is_empty() {
@@ -266,16 +292,23 @@ impl BlockTracker {
     /// Mark the request's structurally exclusive suffix as fractional.
     pub(super) fn set_unique_suffix_fractional(
         &mut self,
-        chain: &RequestBlockChain,
+        chain: &mut RequestBlockChain,
         fraction: f64,
     ) {
-        for hash in &chain.output_hashes {
-            let weight = self
-                .output_blocks
-                .get_mut(hash)
-                .expect("request output hash is missing from active bookkeeping");
-            let old_weight = std::mem::replace(weight, fraction);
-            self.output_total += fraction - old_weight;
+        let total_len = chain.output_hashes.len();
+        if total_len > 0 {
+            let weighted_len = chain.fractional_output_len;
+            let unweighted_len = total_len - weighted_len;
+            let weighted_delta = fraction - chain.output_fraction;
+            for _ in 0..weighted_len {
+                self.output_total += weighted_delta;
+            }
+            let unweighted_delta = fraction - 1.0;
+            for _ in 0..unweighted_len {
+                self.output_total += unweighted_delta;
+            }
+            chain.output_fraction = fraction;
+            chain.fractional_output_len = total_len;
         }
 
         let mut current = chain.prompt_tail;
@@ -304,7 +337,7 @@ impl BlockTracker {
 
     #[cfg(any(test, debug_assertions))]
     pub(super) fn contains_block(&self, hash: &SequenceHash) -> bool {
-        self.output_blocks.contains_key(hash)
+        self.output_blocks.contains(hash)
             || self
                 .arena
                 .nodes
@@ -317,12 +350,18 @@ impl BlockTracker {
         &self,
         chains: impl IntoIterator<Item = &'a RequestBlockChain>,
     ) {
-        use rustc_hash::FxHashSet;
-
         self.arena.assert_topology();
         let mut expected_terminals = FxHashMap::<CompressedNodeId, u32>::default();
         let mut expected_outputs = FxHashSet::default();
+        let mut expected_output_total = 0.0;
         for chain in chains {
+            assert!(
+                chain.fractional_output_len <= chain.output_hashes.len(),
+                "fractional output prefix exceeds tracked output hashes"
+            );
+            for idx in 0..chain.output_hashes.len() {
+                expected_output_total += chain.output_weight_at(idx);
+            }
             match chain.prompt_tail {
                 Some(tail) => {
                     let path = self.arena.path_from_root(tail);
@@ -359,8 +398,7 @@ impl BlockTracker {
             }
         }
         assert_eq!(
-            expected_outputs,
-            self.output_blocks.keys().copied().collect(),
+            expected_outputs, self.output_blocks,
             "output bookkeeping differs from request ownership"
         );
 
@@ -370,7 +408,6 @@ impl BlockTracker {
             .values()
             .map(|node| node.metadata.edge_weight(node.edge.len()))
             .sum::<f64>();
-        let expected_output_total = self.output_blocks.values().sum::<f64>();
         for (label, actual, expected) in [
             ("prompt", self.prompt_total, expected_prompt_total),
             ("output", self.output_total, expected_output_total),
@@ -400,7 +437,7 @@ impl BlockTracker {
         for node in self.arena.nodes.values() {
             hashes.extend_from_slice(&node.edge);
         }
-        hashes.extend(self.output_blocks.keys().copied());
+        hashes.extend(self.output_blocks.iter().copied());
         hashes.into_iter()
     }
 
@@ -517,10 +554,10 @@ mod tests {
     #[test]
     fn fractional_unique_suffix_preserves_shared_prefix() {
         let mut tracker = BlockTracker::default();
-        let (longer, _) = tracker.acquire_prompt(&[1, 2, 3]);
+        let (mut longer, _) = tracker.acquire_prompt(&[1, 2, 3]);
         let (shared, _) = tracker.acquire_prompt(&[1, 2]);
 
-        tracker.set_unique_suffix_fractional(&longer, 0.5);
+        tracker.set_unique_suffix_fractional(&mut longer, 0.5);
         assert_eq!(tracker.fraction_for(3), Some(0.5));
         assert_eq!(tracker.fraction_for(1), None);
         assert_eq!(tracker.active_blocks(), 3);
@@ -532,11 +569,11 @@ mod tests {
     #[test]
     fn fraction_mismatch_preserves_split_and_totals() {
         let mut tracker = BlockTracker::default();
-        let (longer, _) = tracker.acquire_prompt(&[1, 2, 3, 4]);
+        let (mut longer, _) = tracker.acquire_prompt(&[1, 2, 3, 4]);
         let longer_tail = longer.prompt_tail.unwrap();
         let (shorter, _) = tracker.acquire_prompt(&[1, 2]);
 
-        tracker.set_unique_suffix_fractional(&longer, 0.5);
+        tracker.set_unique_suffix_fractional(&mut longer, 0.5);
         assert_eq!(tracker.prompt_total, 3.0);
         assert_eq!(tracker.active_blocks(), 3);
 
@@ -554,9 +591,9 @@ mod tests {
     #[test]
     fn equal_fractional_edges_remain_split_and_preserve_child_handle() {
         let mut tracker = BlockTracker::default();
-        let (longer, _) = tracker.acquire_prompt(&[1, 2, 3, 4]);
+        let (mut longer, _) = tracker.acquire_prompt(&[1, 2, 3, 4]);
         let longer_tail = longer.prompt_tail.unwrap();
-        tracker.set_unique_suffix_fractional(&longer, 0.5);
+        tracker.set_unique_suffix_fractional(&mut longer, 0.5);
         let (shorter, _) = tracker.acquire_prompt(&[1, 2]);
 
         assert_eq!(tracker.arena.nodes.len(), 2);
@@ -587,12 +624,12 @@ mod tests {
         assert_eq!(tracker.output_total, 1.0);
         assert_eq!(tracker.active_blocks(), 5);
 
-        tracker.set_unique_suffix_fractional(&left, 0.5);
+        tracker.set_unique_suffix_fractional(&mut left, 0.5);
         assert_eq!(tracker.prompt_total, 3.5);
         assert_eq!(tracker.output_total, 0.5);
         assert_eq!(tracker.active_blocks(), 4);
 
-        tracker.set_unique_suffix_fractional(&left, 0.25);
+        tracker.set_unique_suffix_fractional(&mut left, 0.25);
         assert_eq!(tracker.prompt_total, 3.25);
         assert_eq!(tracker.output_total, 0.25);
         assert_eq!(tracker.active_blocks(), 4);
@@ -732,5 +769,104 @@ mod tests {
         assert_eq!(tracker.active_blocks(), DEPTH);
         assert_eq!(tracker.release(chain), released(&sequence, 0));
         assert_eq!(tracker.active_blocks(), 0);
+    }
+
+    #[test]
+    fn output_weight_updates_preserve_bit_exact_ieee754_parity() {
+        let mut tracker = BlockTracker::default();
+        let mut ref_weights: FxHashMap<SequenceHash, f64> = FxHashMap::default();
+        let mut ref_total = 0.0_f64;
+
+        let (mut chain_a, _) = tracker.acquire_prompt(&[1, 2, 3, 5]);
+        let (mut chain_b, _) = tracker.acquire_prompt(&[1, 2, 4]);
+
+        let mut next_hash = 10_000_u64;
+        let fractions = [0.75, 0.5, 1.0 / 3.0, 0.25, 0.0, 1.0];
+
+        for step in 0..32_usize {
+            for _ in 0..((step % 4) + 1) {
+                next_hash += 1;
+                tracker.append_output(&mut chain_a, next_hash);
+                ref_weights.insert(next_hash, 1.0);
+                ref_total += 1.0;
+            }
+            let frac_a = fractions[step % fractions.len()];
+            tracker.set_unique_suffix_fractional(&mut chain_a, frac_a);
+            for hash in &chain_a.output_hashes {
+                let prev = ref_weights.insert(*hash, frac_a).unwrap();
+                ref_total += frac_a - prev;
+            }
+
+            next_hash += 1;
+            tracker.append_output(&mut chain_b, next_hash);
+            ref_weights.insert(next_hash, 1.0);
+            ref_total += 1.0;
+            if step % 3 == 0 {
+                let frac_b = fractions[(step + 2) % fractions.len()];
+                tracker.set_unique_suffix_fractional(&mut chain_b, frac_b);
+                for hash in &chain_b.output_hashes {
+                    let prev = ref_weights.insert(*hash, frac_b).unwrap();
+                    ref_total += frac_b - prev;
+                }
+            }
+
+            assert_eq!(
+                tracker.output_total.to_bits(),
+                ref_total.to_bits(),
+                "step {step}: {} != {ref_total}",
+                tracker.output_total
+            );
+            assert_eq!(
+                tracker.active_blocks(),
+                (tracker.prompt_total + ref_total).round() as usize
+            );
+            tracker.assert_consistent([&chain_a, &chain_b]);
+        }
+
+        // Release chain_b while it holds an unweighted tail appended after its last update.
+        for hash in &chain_b.output_hashes {
+            ref_total -= ref_weights.remove(hash).unwrap();
+        }
+        tracker.release(chain_b);
+        assert_eq!(tracker.output_total.to_bits(), ref_total.to_bits());
+        assert_eq!(
+            tracker.active_blocks(),
+            (tracker.prompt_total + ref_total).round() as usize
+        );
+        tracker.assert_consistent([&chain_a]);
+
+        tracker.release(chain_a);
+        assert_eq!(tracker.output_total, 0.0);
+        assert_eq!(tracker.active_blocks(), 0);
+        tracker.assert_consistent([]);
+    }
+
+    #[test]
+    fn output_weight_rounding_boundaries_stay_consistent() {
+        // Near-half-integer sequential updates (29 outputs at 27/58) must not diverge
+        // between running total and reconstructed weight in `assert_consistent`.
+        let mut tracker = BlockTracker::default();
+        let mut chain = RequestBlockChain::default();
+        for h in 1..=29_u64 {
+            tracker.append_output(&mut chain, h);
+        }
+        tracker.set_unique_suffix_fractional(&mut chain, 27.0 / 58.0);
+        tracker.assert_consistent([&chain]);
+        assert_eq!(tracker.active_blocks(), 13);
+        tracker.release(chain);
+
+        // Interleaved release must preserve exact rounded load of surviving requests.
+        let mut req_a = RequestBlockChain::default();
+        let mut req_b = RequestBlockChain::default();
+        tracker.append_output(&mut req_a, 100);
+        tracker.set_unique_suffix_fractional(&mut req_a, 0.5);
+        tracker.append_output(&mut req_b, 200);
+        tracker.append_output(&mut req_b, 201);
+        tracker.set_unique_suffix_fractional(&mut req_b, 1.0 / 14.0);
+        tracker.release(req_b);
+        assert_eq!(tracker.output_total, 0.5);
+        assert_eq!(tracker.active_blocks(), 1);
+        tracker.assert_consistent([&req_a]);
+        tracker.release(req_a);
     }
 }
