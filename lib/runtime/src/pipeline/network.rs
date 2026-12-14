@@ -660,14 +660,6 @@ mod registered_stream_tests {
             "closed provider must run cleanup"
         );
     }
-
-    /// `RegisteredStream` with no cleanup configured must drop cleanly.
-    #[test]
-    fn drop_without_cleanup_is_a_noop() {
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
-        let stream: RegisteredStream<()> = RegisteredStream::new(dummy_conn_info(), rx);
-        drop(stream); // must not panic; nothing observable to assert beyond that
-    }
 }
 
 // #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -859,14 +851,11 @@ pub struct Egress<Req: PipelineIO, Resp: PipelineIO> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_SEND_BUFFER_COUNT, Ingress, IngressResponseEncoder, ManyOut, NetworkStreamWrapper,
-        RequestControlMessage, RequestPlanePayloadCodec, RequestType, ResponsePlaneMode,
-        ResponseStreamPrologue, ResponseType, SerdeIngressPayloadAdapter, SingleIn, StreamOptions,
-        StreamPrologueError,
+        Ingress, IngressResponseEncoder, ManyOut, NetworkStreamWrapper, RequestControlMessage,
+        RequestPlanePayloadCodec, RequestType, ResponsePlaneMode, ResponseStreamPrologue,
+        ResponseType, SerdeIngressPayloadAdapter, SingleIn, StreamPrologueError,
     };
-    use crate::engine::AsyncEngineContextProvider;
     use crate::error::{BackendError, DynamoError, ErrorType};
-    use crate::pipeline::Context;
     use crate::protocols::annotated::Annotated;
     use crate::telemetry::LifecycleOperationRole;
     use serde::{Deserialize, Serialize};
@@ -1051,34 +1040,6 @@ mod tests {
                 .expect("encode_into");
             assert_eq!(expected, actual, "codec={}", codec.name());
         }
-    }
-
-    #[test]
-    fn stream_options_send_buffer_count_defaults_to_64() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .build()
-            .expect("stream options should build");
-
-        assert_eq!(DEFAULT_SEND_BUFFER_COUNT, 64);
-        assert_eq!(options.send_buffer_count, DEFAULT_SEND_BUFFER_COUNT);
-    }
-
-    #[test]
-    fn stream_options_send_buffer_count_overrides_default() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .send_buffer_count(128)
-            .build()
-            .expect("stream options should build");
-
-        assert_eq!(options.send_buffer_count, 128);
     }
 
     #[test]

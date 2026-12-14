@@ -303,12 +303,12 @@ Use a class name from the [router policy configuration](configuration-and-tuning
 
 ## Hold Requests and Track Their Lifecycle
 
-`classify` cannot wait: it runs under the router-wide classifier lock and returns at once. A request that may become admissible later, such as when another request finishes or a paused session resumes, is held in the router queue by a dispatch gate. The queue keeps the request's order, class budget, expiry, and wakeups; the gate only answers whether the head of a lane may go now.
+`classify` cannot wait: it runs under the router-wide classifier lock and returns at once. A request that may become admissible later, such as when another request finishes or a paused session resumes, is held in the router queue by a dispatch gate. The queue keeps the request's order, class budget, expiry, and wakeups. The gate can rank lane heads and decide which may dispatch.
 
 ### Hold Queued Requests With a Dispatch Gate
 
 > [!NOTE]
-> The dispatch gate is experimental. `DispatchGate`, `DispatchDecision`, `DispatchHead`, and `DispatchRecheck` are in `plugins::experimental::dispatch_gate` and may change or be removed in any release while ThunderAgent is their only in-tree user. Classifying requests without a gate uses only `plugins::request_classifier`.
+> The dispatch gate is experimental. `DispatchGate`, `DispatchDecision`, `DispatchHead`, `DispatchRecheck`, and `LaneKey` are in `plugins::experimental::dispatch_gate` and may change or be removed in any release. Classifying requests without a gate uses only `plugins::request_classifier`.
 
 Implement `DispatchGate` and return it from `dispatch_gate`. In `classify`, give every request the gate may hold a lane key, so a hold blocks only that lane. Dynamo queues every request at once and asks the gate about each queue head before it dispatches:
 
@@ -340,10 +340,10 @@ impl DispatchGate for SessionGate {
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
         let info = head.info();
         match self.room_for(info.session_context(), info.isl_tokens()) {
-            Some(worker) => DispatchDecision::Go { target: Some(worker) },
+            Some(worker) => DispatchDecision::go(Some(worker)),
             // Held long enough: let it go and leave placement to the selector.
             None if Instant::now() >= head.queued_at() + self.max_hold => {
-                DispatchDecision::Go { target: None }
+                DispatchDecision::go(None)
             }
             None => DispatchDecision::Hold { until: Some(head.queued_at() + self.max_hold) },
         }
@@ -359,9 +359,10 @@ impl DispatchGate for SessionGate {
 }
 ```
 
+- If the gate ranks requests across lanes, implement the optional `prepare` method. Call `can_dispatch(lane_key, request_id, target)` in preference order, using a `LaneKey` derived from the same value passed to `set_lane_key`. The callback returns true when the request heads that lane and passes the router's capacity check for the proposed target. Stop at the first match. The router can call `prepare` to check readiness. It wakes the selected lane only when draining the queue. Record reservations in `dispatched`.
 - `check` runs inside the router's dispatch loop and may be asked more than once about the same head: keep it a read, with no waiting.
 - `Hold` keeps the request queued. Dynamo asks again when the gate calls `notify` on the handle it received in `attach`, when the worker set changes, and no later than `until`. A worker freeing capacity does not re-ask a held request, so call `notify` when what the gate waits for changes. An `until` that has already passed sets no timer, so return `Go` once a hold should end rather than a past `until`. A held request still spends its policy class's waiting budget.
-- `Go` lets the request through Dynamo's own capacity checks; `target` becomes its soft worker preference unless it carries a hard pin. `dispatched` runs once when Dynamo takes the request out of the queue, before selection. Admission can still fail, and the request's lifecycle then ends with `Aborted`.
+- `Go` lets the request through Dynamo's own capacity checks; `target` becomes its soft worker preference unless it carries a hard pin. Use `DispatchDecision::Go { target, backend_priority: Some(priority) }` to override the backend priority set during classification. `DispatchDecision::go(target)` preserves that priority. `dispatched` runs once when Dynamo takes the request out of the queue, before selection. Admission can still fail, and the request's lifecycle then ends with `Aborted`.
 - Lanes are the classifier's to assign: call `set_lane_key` in `classify`, with the session id, say, and requests that share a key wait in one lane of their own. Key every request the gate may hold: a held request without a lane key sits at the front of its class's shared queue and blocks the requests behind it. Without a key, a request waits in its pinned worker's lane or the shared queue, exactly as it does with no classifier installed.
 - A class with a zero queue limit never queues, so Dynamo admits its requests without asking the gate. The classifier learns of them from `Sent`. Do not give gated traffic such a class if every request must pass the gate.
 

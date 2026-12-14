@@ -17,6 +17,7 @@ from dynamo.profiler.utils.config import (
     get_component_name_by_type,
     get_main_container,
     get_worker_component_from_config,
+    remove_all_argument_occurrences,
     remove_valued_arguments,
     set_argument_value,
     set_unique_argument_value,
@@ -78,9 +79,41 @@ _LEGACY_CUDA_GRAPH_ARGS = {
 }
 
 
-def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
+# SGLang 1.0.0 removed --disable-cuda-graph in favor of per-phase flags.
+_SPLIT_DISABLE_CUDA_GRAPH_ARGS = (
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
+)
+
+
+def _uses_sglang_1_cli(image: str | None) -> bool:
+    # Published Dynamo 1.8 images are the first to ship SGLang 1.0.
+    # Custom images follow the current main runtime.
+    if not (image or "").startswith("nvcr.io/nvidia/ai-dynamo/sglang-runtime"):
+        return True
+    image_name = (image or "").partition("@")[0].rsplit("/", 1)[-1]
+    tag = image_name.rpartition(":")[2]
+    version = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:$|[-.])", tag)
+    return version is None or tuple(map(int, version.groups())) >= (1, 8, 0)
+
+
+def _rename_legacy_cuda_graph_args(
+    args: list[str], *, sglang_1_cli: bool = True
+) -> list[str]:
+    parsed_args = break_arguments(args)
     renamed: list[str] = []
-    for arg in break_arguments(args):
+    for arg in parsed_args:
+        if arg == "--disable-cuda-graph" and sglang_1_cli:
+            logger.info(
+                "Replacing removed SGLang arg --disable-cuda-graph with %s",
+                " ".join(_SPLIT_DISABLE_CUDA_GRAPH_ARGS),
+            )
+            renamed.extend(
+                flag
+                for flag in _SPLIT_DISABLE_CUDA_GRAPH_ARGS
+                if flag not in parsed_args and flag not in renamed
+            )
+            continue
         name, sep, value = arg.partition("=")
         new_name = _LEGACY_CUDA_GRAPH_ARGS.get(name)
         if new_name is not None:
@@ -90,11 +123,64 @@ def _rename_legacy_cuda_graph_args(args: list[str]) -> list[str]:
     return renamed
 
 
+def _positive_dp_size(args: list[str], keys: tuple[str, ...]) -> int:
+    size = 1
+    for idx, arg in enumerate(args):
+        for key in keys:
+            if arg != key and not arg.startswith(f"{key}="):
+                continue
+            value = (
+                arg.partition("=")[2]
+                if "=" in arg
+                else args[idx + 1]
+                if idx + 1 < len(args)
+                else ""
+            )
+            try:
+                size = int(value)
+            except ValueError as exc:
+                raise ValueError(
+                    "SGLang data parallel size must have an integer value, "
+                    f"got {value!r}"
+                ) from exc
+            if size <= 0:
+                raise ValueError(
+                    "SGLang data parallel size must be greater than zero, "
+                    f"got {size}"
+                )
+    return size
+
+
+def _translate_legacy_dp_attention_args(
+    args: list[str], *, sglang_1_cli: bool = True
+) -> list[str]:
+    if "--enable-dp-attention" not in args:
+        return args
+    dp_size = _positive_dp_size(args, _LEGACY_DP_ARGS)
+    attn_dp_size = _positive_dp_size(args, _ATTN_DP_ARGS)
+    if not sglang_1_cli:
+        return args
+    translated = [arg for arg in args if arg != "--enable-dp-attention"]
+    # SGLang migrates the legacy width only when attention DP is at its default.
+    # With an explicit width above one, legacy DP still counts replicas.
+    if attn_dp_size == 1:
+        for key in (*_LEGACY_DP_ARGS, *_ATTN_DP_ARGS):
+            translated = remove_all_argument_occurrences(translated, key)
+        logger.info(
+            "Translating removed SGLang arg --enable-dp-attention to "
+            "--attn-dp-size %s",
+            dp_size,
+        )
+        translated = append_argument(translated, ["--attn-dp-size", str(dp_size)])
+    return translated
+
+
 def _ensure_safe_prefill_cuda_graph_bs(args: list[str]) -> list[str]:
     args = list(args)
     parsed_args = break_arguments(args)
-    if _has_arg(parsed_args, "--cuda-graph-bs-decode") or _has_arg(
-        parsed_args, "--disable-cuda-graph"
+    if _has_arg(parsed_args, "--cuda-graph-bs-decode") or any(
+        _has_arg(parsed_args, key)
+        for key in ("--disable-cuda-graph", "--disable-decode-cuda-graph")
     ):
         return args
 
@@ -105,13 +191,17 @@ def _ensure_safe_prefill_cuda_graph_bs(args: list[str]) -> list[str]:
         return args
 
     if max_running_requests_int == 1:
-        dp_size = _int_arg_value(
-            parsed_args,
+        dp_keys = (
             _ATTN_DP_ARGS
             if any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS)
-            else _LEGACY_DP_ARGS,
-            default=1,
+            else _LEGACY_DP_ARGS
         )
+        if (
+            _has_arg(parsed_args, "--enable-dp-attention")
+            and _positive_dp_size(parsed_args, _ATTN_DP_ARGS) == 1
+        ):
+            dp_keys = _LEGACY_DP_ARGS
+        dp_size = _int_arg_value(parsed_args, dp_keys, default=1)
         safe_bs = max(1, dp_size)
         args = append_argument(args, ["--cuda-graph-bs-decode", str(safe_bs)])
     return args
@@ -121,10 +211,14 @@ def _normalize_prefill_dp_limits(args: list[str]) -> list[str]:
     """Keep SGLang's per-rank request limit positive under DP attention."""
     args = _ensure_safe_prefill_cuda_graph_bs(args)
     parsed_args = break_arguments(args)
-    if any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS):
+    if _has_arg(parsed_args, "--enable-dp-attention"):
+        dp_keys = (
+            _LEGACY_DP_ARGS
+            if _positive_dp_size(parsed_args, _ATTN_DP_ARGS) == 1
+            else _ATTN_DP_ARGS
+        )
+    elif any(_has_arg(parsed_args, key) for key in _ATTN_DP_ARGS):
         dp_keys = _ATTN_DP_ARGS
-    elif _has_arg(parsed_args, "--enable-dp-attention"):
-        dp_keys = _LEGACY_DP_ARGS
     else:
         return args
 
@@ -207,9 +301,6 @@ class SGLangConfigModifier(BaseConfigModifier):
     def _finalize_disagg_cli_args(
         cls, args: list[str], role: SubComponentType
     ) -> list[str]:
-        if role == SubComponentType.PREFILL:
-            # Rename before the prefill safety check so it sees generated values.
-            args = _normalize_prefill_dp_limits(_rename_legacy_cuda_graph_args(args))
         # SGLang treats a missing --disaggregation-mode as aggregated serving.
         finalized = set_unique_argument_value(
             break_arguments(args), "--disaggregation-mode", role.value
@@ -228,9 +319,16 @@ class SGLangConfigModifier(BaseConfigModifier):
         gpus: int,
         num_gpus_per_node: int | None = None,
     ) -> None:
+        sglang_1_cli = _uses_sglang_1_cli(get_main_container(component).image)
+        args = _translate_legacy_dp_attention_args(
+            _rename_legacy_cuda_graph_args(cli_args, sglang_1_cli=sglang_1_cli),
+            sglang_1_cli=sglang_1_cli,
+        )
+        if component.component_type == "prefill":
+            args = _normalize_prefill_dp_limits(args)
         super()._apply_worker_config(
             component,
-            _rename_legacy_cuda_graph_args(cli_args),
+            args,
             replicas,
             gpus,
             num_gpus_per_node=num_gpus_per_node,
@@ -389,6 +487,11 @@ class SGLangConfigModifier(BaseConfigModifier):
         args = remove_valued_arguments(args, "--dp-size")
         args = remove_valued_arguments(args, "--data-parallel-size")
 
+        # Pure TP has no attention DP.
+        for flag in _ATTN_DP_ARGS:
+            args = remove_all_argument_occurrences(args, flag)
+        args = [arg for arg in args if arg != "--enable-dp-attention"]
+
         get_main_container(worker_service).args = args
         setup_worker_component_resources(worker_service, tp_size, num_gpus_per_node)
         return cfg.model_dump()
@@ -426,9 +529,8 @@ class SGLangConfigModifier(BaseConfigModifier):
 
         # 4. Remove attention DP if present
         for flag in _ATTN_DP_ARGS:
-            args = remove_valued_arguments(args, flag)
-        if "--enable-dp-attention" in args:
-            args.remove("--enable-dp-attention")
+            args = remove_all_argument_occurrences(args, flag)
+        args = [arg for arg in args if arg != "--enable-dp-attention"]
 
         get_main_container(worker_service).args = args
         setup_worker_component_resources(worker_service, tep_size, num_gpus_per_node)

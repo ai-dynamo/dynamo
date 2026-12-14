@@ -41,7 +41,8 @@ class _MockDuplexOmni:
         return FakeDuplexSession(
             text=MOCK_TRANSCRIPT,
             response_numbers=self._response_numbers,
-            text_only="audio" not in config.modalities,
+            text_only=config.modalities is not None
+            and "audio" not in config.modalities,
         )
 
 
