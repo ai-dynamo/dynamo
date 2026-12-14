@@ -23,7 +23,7 @@ pub struct DefaultWorkerPicker {
 #[derive(Default)]
 struct SoftmaxScratch {
     entries: Vec<(WorkerWithDpRank, f64)>,
-    probabilities: Vec<f64>,
+    weights: Vec<f64>,
 }
 
 impl Default for DefaultWorkerPicker {
@@ -138,10 +138,7 @@ impl DefaultPick<'_> {
                 temperature,
                 mut scratch,
             } => {
-                let SoftmaxScratch {
-                    entries,
-                    probabilities,
-                } = &mut *scratch;
+                let SoftmaxScratch { entries, weights } = &mut *scratch;
                 if entries.is_empty() {
                     return None;
                 }
@@ -149,13 +146,8 @@ impl DefaultPick<'_> {
                     Some(mut rng) => rng.f64(),
                     None => fastrand::f64(),
                 };
-                let row = softmax_sample_index(
-                    entries,
-                    |(_, cost)| *cost,
-                    temperature,
-                    sample,
-                    probabilities,
-                );
+                let row =
+                    softmax_sample_index(entries, |(_, cost)| *cost, temperature, sample, weights);
                 Some(entries[row])
             }
         }

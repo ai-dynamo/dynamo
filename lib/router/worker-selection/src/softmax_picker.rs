@@ -52,7 +52,7 @@ pub(crate) fn softmax_sample_index<T>(
     cost: impl Fn(&T) -> f64,
     temperature: f64,
     sample: f64,
-    probabilities: &mut Vec<f64>,
+    weights: &mut Vec<f64>,
 ) -> usize {
     assert!(!entries.is_empty(), "Empty entries for softmax sampling");
     debug_assert!(temperature.is_finite() && temperature > 0.0);
@@ -72,11 +72,11 @@ pub(crate) fn softmax_sample_index<T>(
         return ((sample * rows as f64) as usize).min(rows - 1);
     }
 
-    probabilities.clear();
+    weights.clear();
     let scale = -1.0 / ((max_cost - min_cost) * temperature);
     if scale.is_normal() {
         let max_scaled = min_cost * scale;
-        probabilities.extend(
+        weights.extend(
             entries
                 .iter()
                 .map(|entry| (cost(entry) * scale - max_scaled).exp()),
@@ -88,14 +88,14 @@ pub(crate) fn softmax_sample_index<T>(
         let min_normalized = min_cost / magnitude;
         let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
         let max_scaled = min_normalized * scale;
-        probabilities.extend(
+        weights.extend(
             entries
                 .iter()
                 .map(|entry| (cost(entry) / magnitude * scale - max_scaled).exp()),
         );
     }
 
-    let sum: f64 = probabilities.iter().sum();
+    let sum: f64 = weights.iter().sum();
     if !(sum.is_finite() && sum > 0.0) {
         return argmin_index(entries, &cost);
     }
@@ -104,14 +104,14 @@ pub(crate) fn softmax_sample_index<T>(
     // not move on it.
     let target = sample * sum;
     let mut cumulative = 0.0;
-    for (row, weight) in probabilities.iter().enumerate() {
+    for (row, weight) in weights.iter().enumerate() {
         cumulative += weight;
         if target < cumulative {
             return row;
         }
     }
     // Only a draw of 1.0 or more gets here; it takes the last row that has weight.
-    probabilities
+    weights
         .iter()
         .rposition(|weight| *weight > 0.0)
         .unwrap_or(entries.len() - 1)
@@ -122,7 +122,7 @@ pub(crate) fn softmax_sample_index<T>(
 #[derive(Default)]
 struct SamplingBuffers {
     entries: Vec<(usize, f64)>,
-    probabilities: Vec<f64>,
+    weights: Vec<f64>,
 }
 
 thread_local! {
@@ -131,7 +131,7 @@ thread_local! {
     static SAMPLING_BUFFERS: Cell<SamplingBuffers> = const {
         Cell::new(SamplingBuffers {
             entries: Vec::new(),
-            probabilities: Vec::new(),
+            weights: Vec::new(),
         })
     };
 }
@@ -259,7 +259,7 @@ fn pick_unseeded(candidates: &[ScoredWorkerCandidate], temperature: f64) -> usiz
         |candidate| candidate.cost(),
         temperature,
         fastrand::f64(),
-        &mut buffers.probabilities,
+        &mut buffers.weights,
     );
     SAMPLING_BUFFERS.set(buffers);
     row
@@ -330,7 +330,7 @@ fn sample_seeded(
             |(_, cost)| *cost,
             temperature,
             sample,
-            &mut buffers.probabilities,
+            &mut buffers.weights,
         )
     };
     buffers.entries[selected].0
@@ -425,9 +425,11 @@ mod tests {
     fn softmax_spreads_across_cheap_workers_and_is_scale_invariant() {
         let small = [69.0, 70.0, 71.0, 124.0];
         let large = [690.0, 700.0, 710.0, 1240.0];
-        let mut probs = Vec::new();
+        let mut weights = Vec::new();
         let picks: Vec<usize> = (0..10)
-            .map(|i| softmax_sample_index(&small, |&c| c, 0.1, (i as f64 + 0.5) / 10.0, &mut probs))
+            .map(|i| {
+                softmax_sample_index(&small, |&c| c, 0.1, (i as f64 + 0.5) / 10.0, &mut weights)
+            })
             .collect();
         assert_eq!(picks, vec![0, 0, 0, 0, 1, 1, 1, 2, 2, 2]);
 
@@ -435,8 +437,8 @@ mod tests {
             let u = (i as f64 + 0.5) / 100.0;
             for temperature in [0.05, 0.5, 2.0] {
                 assert_eq!(
-                    softmax_sample_index(&small, |&c| c, temperature, u, &mut probs),
-                    softmax_sample_index(&large, |&c| c, temperature, u, &mut probs),
+                    softmax_sample_index(&small, |&c| c, temperature, u, &mut weights),
+                    softmax_sample_index(&large, |&c| c, temperature, u, &mut weights),
                     "u={u} temperature={temperature}"
                 );
             }
@@ -448,30 +450,35 @@ mod tests {
         // The reciprocal of this span overflows `f64`.
         let tiny = [0.0, 1e-310, 2e-310];
         let unit = [0.0, 1.0, 2.0];
-        let mut probs = Vec::new();
-        let picks = |costs: &[f64; 3], probs: &mut Vec<f64>| -> Vec<usize> {
+        let mut weights = Vec::new();
+        let picks = |costs: &[f64; 3], weights: &mut Vec<f64>| -> Vec<usize> {
             (0..10)
-                .map(|i| softmax_sample_index(costs, |&c| c, 1.0, (i as f64 + 0.5) / 10.0, probs))
+                .map(|i| softmax_sample_index(costs, |&c| c, 1.0, (i as f64 + 0.5) / 10.0, weights))
                 .collect()
         };
-        assert_eq!(picks(&unit, &mut probs), vec![0, 0, 0, 0, 0, 1, 1, 1, 2, 2]);
-        assert_eq!(picks(&tiny, &mut probs), picks(&unit, &mut probs));
+        assert_eq!(
+            picks(&unit, &mut weights),
+            vec![0, 0, 0, 0, 0, 1, 1, 1, 2, 2]
+        );
+        assert_eq!(picks(&tiny, &mut weights), picks(&unit, &mut weights));
     }
 
     #[test]
     fn equal_costs_are_picked_uniformly() {
         let costs = [5.0, 5.0, 5.0, 5.0];
-        let mut probs = Vec::new();
+        let mut weights = Vec::new();
         let picks: Vec<usize> = (0..8)
-            .map(|i| softmax_sample_index(&costs, |&c| c, 1.0, (i as f64 + 0.5) / 8.0, &mut probs))
+            .map(|i| {
+                softmax_sample_index(&costs, |&c| c, 1.0, (i as f64 + 0.5) / 8.0, &mut weights)
+            })
             .collect();
         assert_eq!(picks, vec![0, 0, 1, 1, 2, 2, 3, 3]);
         // The draw alone picks the row, so an all-tied pick makes no pass over the weights.
-        assert!(probs.is_empty());
+        assert!(weights.is_empty());
         // The ends of `[0, 1)`, and a draw of 1.0, which is outside it.
         for (sample, row) in [(0.0, 0), (1.0 - f64::EPSILON / 2.0, 3), (1.0, 3)] {
             assert_eq!(
-                softmax_sample_index(&costs, |&c| c, 1.0, sample, &mut probs),
+                softmax_sample_index(&costs, |&c| c, 1.0, sample, &mut weights),
                 row
             );
         }
@@ -479,11 +486,11 @@ mod tests {
 
     #[test]
     fn a_row_whose_weight_underflowed_to_zero_is_never_picked() {
-        let mut probs = Vec::new();
+        let mut weights = Vec::new();
         // At this temperature the cost-1 row's weight is exp(-1000), which is 0.0.
         let leading = [1.0, 0.0];
         assert_eq!(
-            softmax_sample_index(&leading, |&c| c, 0.001, 0.0, &mut probs),
+            softmax_sample_index(&leading, |&c| c, 0.001, 0.0, &mut weights),
             1
         );
         let trailing = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
@@ -493,44 +500,50 @@ mod tests {
                 |&c| c,
                 0.001,
                 1.0 - f64::EPSILON / 2.0,
-                &mut probs
+                &mut weights
             ),
             6
         );
         // A draw of 1.0 is outside `[0, 1)`; it still lands on a row that has weight.
         assert_eq!(
-            softmax_sample_index(&trailing, |&c| c, 0.001, 1.0, &mut probs),
+            softmax_sample_index(&trailing, |&c| c, 0.001, 1.0, &mut weights),
             6
         );
     }
 
     #[test]
     fn extreme_finite_and_non_finite_edge_cases_never_panic_or_pick_nan() {
-        let mut probs = Vec::new();
+        let mut weights = Vec::new();
         let extreme = [(0u64, -f64::MAX), (1u64, f64::MAX)];
         assert_eq!(
-            softmax_sample_index(&extreme, |(_, c)| *c, 1.0, 0.6, &mut probs),
+            softmax_sample_index(&extreme, |(_, c)| *c, 1.0, 0.6, &mut weights),
             0
         );
 
         let with_nan = [70.0, f64::NAN, -f64::NAN, 69.0, 124.0];
         for i in 0..10 {
             assert_eq!(
-                softmax_sample_index(&with_nan, |&c| c, 0.5, (i as f64 + 0.5) / 10.0, &mut probs),
+                softmax_sample_index(
+                    &with_nan,
+                    |&c| c,
+                    0.5,
+                    (i as f64 + 0.5) / 10.0,
+                    &mut weights
+                ),
                 3
             );
         }
 
         let all_inf = [f64::INFINITY; 4];
         assert_eq!(
-            softmax_sample_index(&all_inf, |&c| c, 0.5, 0.5, &mut probs),
+            softmax_sample_index(&all_inf, |&c| c, 0.5, 0.5, &mut weights),
             0
         );
 
         // Subnormal positive temperature overflows scale to -inf; must fall back to argmin.
         let costs = [10.0, 2.0, 5.0];
         assert_eq!(
-            softmax_sample_index(&costs, |&c| c, f64::MIN_POSITIVE / 1e10, 0.9, &mut probs),
+            softmax_sample_index(&costs, |&c| c, f64::MIN_POSITIVE / 1e10, 0.9, &mut weights),
             1
         );
 
