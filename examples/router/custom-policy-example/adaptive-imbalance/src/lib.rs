@@ -595,7 +595,8 @@ mod tests {
         assert_eq!(
             published,
             vec![(5.0, Some(64)), (7.0, None), (30.0, Some(32))],
-            "each observed worker's load is paired with its own capacity; worker 4 is unobserved"
+            "each observed worker's load is paired with its own capacity; worker 4 has no load \
+             observation, so it must not count as an idle worker"
         );
     }
 
@@ -645,36 +646,6 @@ mod tests {
             .select(&policy)
             .unwrap();
         assert_eq!(selected, WorkerWithDpRank::from_worker_id(29));
-    }
-
-    #[test]
-    fn workers_without_a_load_projection_stay_out_of_the_load_sample() {
-        let (shared, policy) =
-            adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
-
-        SelectionCase::new(16, 16)
-            .worker(
-                7,
-                CaseWorker::new().total_kv_blocks(1024).active_requests(3),
-            )
-            .worker(
-                8,
-                CaseWorker::new().total_kv_blocks(1024).active_requests(1),
-            )
-            .worker(
-                9,
-                CaseWorker::new()
-                    .total_kv_blocks(1024)
-                    .without_load_observation(),
-            )
-            .select(&policy)
-            .unwrap();
-
-        assert_eq!(
-            sorted_sample(&shared),
-            vec![1.0, 3.0],
-            "worker 9 has no load observation, so it must not count as an idle worker"
-        );
     }
 
     #[test]
