@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -133,6 +134,9 @@ async def test_gms_snapshot_pause_prepares_workers_after_sleep():
     ],
 )
 def test_restore_served_model_name(monkeypatch, tmp_path, restore_pod_name, expected):
+    # Restore clears every supported variable missing from the destination.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("SNAPSHOT_CONTROL_DIR", raising=False)
     monkeypatch.setenv("DYN_SNAPSHOT_CONTROL_DIR", str(tmp_path))
     refresh_environment = (
         f"DYN_SERVED_MODEL_NAME={restore_pod_name}\0".encode()

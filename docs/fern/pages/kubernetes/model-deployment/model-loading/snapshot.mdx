@@ -88,10 +88,9 @@ before capturing, especially if you retain multiple artifacts.
 
 For a test installation, enable the bundled Snapshot chart and the Dynamo
 integration together. The platform chart selects the matching Snapshot version;
-no separate Snapshot version is needed. For an external Snapshot installation,
-upgrade Snapshot to 0.3.2 or later before upgrading Dynamo. For bundled
-Snapshot 0.2.0 installations with custom timeouts, follow the
-[upgrade procedure](#upgrade-from-snapshot-020) before running Helm.
+no separate Snapshot version is needed. If you already use Snapshot 0.2.0,
+follow the [upgrade procedure](#upgrade-from-snapshot-020) before upgrading
+either Snapshot or Dynamo.
 
 ```bash
 helm upgrade --install dynamo-platform \
@@ -254,6 +253,35 @@ for reuse and retention rules.
 
 ## Upgrade from Snapshot 0.2.0
 
+Snapshot 0.3 requires security labels that Snapshot 0.2.0 did not record for
+AppArmor or SELinux. Dynamo therefore requires new captures. The upgraded
+operator can start a capture immediately, even if the worker image still
+expects the old restore context. On nodes with the restore proxy, that worker
+cannot read the destination environment.
+
+1. Before upgrading, save each affected DynamoGraphDeployment (DGD) manifest.
+   Remove `experimental.checkpoint` from every affected component and apply the
+   manifests. Wait for the cold-started workers to become ready and any
+   in-progress captures to finish.
+2. For an external installation, upgrade Snapshot to 0.3.2 or later first.
+   Upgrade the Dynamo platform, including the bundled Snapshot chart if you
+   use it. Follow the [timeout migration](#migrate-custom-timeouts) below
+   before running Helm if you set custom timeouts. Wait for the operators and
+   Snapshot agents to be ready.
+3. With checkpointing still disabled, roll out worker images from the matching
+   Dynamo release. Update any capture image overrides in the saved manifests
+   as well. Verify that the new workers are ready.
+4. Restore the checkpoint settings on workers that use automatic capture and
+   wait for new captures to finish. For explicit references, recapture with the upgraded
+   worker and operator, then set `checkpointRef` to the new PodSnapshot before
+   re-enabling the consumer. The operator rejects old references with
+   `unsupported Dynamo compatibility version`.
+
+Plan a maintenance window for `startupPolicy: WaitForCheckpoint`. The component
+has zero serving workers during recapture. With `Immediate`, workers start cold.
+
+### Migrate custom timeouts
+
 If you explicitly set either Snapshot timeout in a bundled 0.2.0 installation,
 export the release's user-supplied values before upgrading. Use your platform
 release name and namespace.
@@ -274,32 +302,31 @@ in place of `--reset-then-reuse-values`. This loads the new chart defaults and
 your edited overrides. Reusing the old release values would reintroduce the
 legacy keys, which Snapshot 0.3.2 rejects.
 
-The 0.3 series requires checkpoints to record security labels before restoring
-into a container with an AppArmor or SELinux profile. Snapshot 0.2.0 did not
-record these labels. The Dynamo operator requires new snapshots after the
-upgrade to Snapshot 0.3.2. Update the worker images in existing DGDs to the
-matching Dynamo release so new captures include the restore environment reader.
+### Review old automatic snapshots
 
-- Automatic captures are taken again after the operator upgrade. Until the new
-  capture is ready, a component with `startupPolicy: WaitForCheckpoint` has zero
-  serving workers, and a component with `Immediate` replaces its workers with
-  cold-started ones. Upgrade during a maintenance window if you use
-  `WaitForCheckpoint`.
-- The operator refuses a `checkpointRef` that names an older snapshot, with
-  `unsupported Dynamo compatibility version`. Take the snapshot again with the
-  upgraded operator, then point `checkpointRef` at the new PodSnapshot.
-
-Older automatic snapshots stay in Snapshot storage until their DGD is deleted.
-To free the space sooner, delete them once the new captures are ready:
+After you verify the replacement captures and restored workers, list the old
+`v2` automatic snapshots for this DGD. The command checks the current DGD's
+UID and includes only snapshots with deletion policy `Delete`.
 
 ```bash
-kubectl get podsnapshot -n "$NAMESPACE" -o json \
-  | jq -r '.items[]
-      | .metadata as $m
-      | select($m.annotations["nvidia.com/dynamo-auto-checkpoint"] == "true")
-      | select($m.annotations["nvidia.com/dynamo-snapshot-compatibility-version"] != "v3")
-      | $m.name' \
-  | xargs -r kubectl delete podsnapshot -n "$NAMESPACE"
+DGD_UID=$(kubectl get "dgd/$DGD" -n "$NAMESPACE" -o jsonpath='{.metadata.uid}')
+kubectl get podsnapshot -n "$NAMESPACE" \
+  -l "nvidia.com/dynamo-graph-deployment-name=$DGD" -o json \
+  | jq -r --arg uid "${DGD_UID:?Missing DGD UID}" '.items[].metadata
+      | .annotations as $a
+      | select($a["nvidia.com/dynamo-checkpoint-owner-uid"] == $uid)
+      | select($a["nvidia.com/dynamo-auto-checkpoint"] == "true")
+      | select($a["nvidia.com/dynamo-snapshot-compatibility-version"] == "v2")
+      | select($a["nvidia.com/dynamo-checkpoint-deletion-policy"] == "Delete")
+      | .name'
+```
+
+To reclaim space, verify that a listed snapshot is no longer in use. Set
+`OLD_SNAPSHOT` to that name and delete it individually. Keep snapshots marked
+`Retain`.
+
+```bash
+kubectl delete "podsnapshot/${OLD_SNAPSHOT:?Choose a verified snapshot}" -n "$NAMESPACE"
 ```
 
 ## Use a Custom Worker Entrypoint
@@ -337,10 +364,17 @@ The node agent writes `refresh-environment` into the control directory in both
 cases. Dynamo reads it after `restore-complete` to pick up the restore Pod's
 identity and runtime settings.
 
+Set `securityContext.runAsUser` and `securityContext.runAsGroup` on the worker
+container in both the capture and restore Pods to the UID and GID the worker
+runs as. Snapshot writes `refresh-environment` with mode `0600`, owned by the
+user the destination container starts as. If the entrypoint starts as root
+and drops privileges, the restored worker cannot read the file. See the
+[Snapshot workload contract](https://github.com/ai-dynamo/snapshot/blob/v0.3.2/docs/reference/workload-contract.md#refreshing-the-environment).
+
 ### Configure the component
 
-Enable checkpointing and set the custom `command`; nothing else changes compared
-with the Dynamo modules:
+Enable checkpointing and set the custom `command`. Replace the example UID
+and GID with the worker's IDs.
 
 ```yaml
 spec:
@@ -354,6 +388,9 @@ spec:
         spec:
           containers:
             - name: main
+              securityContext:
+                runAsUser: 1000
+                runAsGroup: 1000
               command: ["python3", "-m", "my_worker"]
 ```
 

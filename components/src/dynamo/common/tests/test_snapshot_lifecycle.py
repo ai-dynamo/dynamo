@@ -74,11 +74,10 @@ async def test_snapshot_lifecycle_applies_destination_offline_policy(
     monkeypatch, tmp_path, destination_policy
 ):
     """Clear the capture override, then apply the destination policy before parsing."""
+    # Restore clears every supported variable missing from the destination.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("SNAPSHOT_CONTROL_DIR", raising=False)
     monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
-    if destination_policy is None:
-        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    else:
-        monkeypatch.setenv("HF_HUB_OFFLINE", destination_policy)
     refresh_environment = (
         f"HF_HUB_OFFLINE={destination_policy}\0".encode()
         if destination_policy is not None
