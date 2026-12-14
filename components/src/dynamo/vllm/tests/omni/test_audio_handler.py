@@ -399,25 +399,26 @@ async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
         )
         return (await handler.build_engine_inputs(req)).prompt
 
+    client_override = {MEDIA_PASSTHROUGH_KEY: {"ref_code_length": 1}}
+    for samples in (0, 768, 23999):
+        with pytest.raises(ValueError, match="at least 1 second"):
+            await build(samples, client_override)
+
     if not has_codec_config:
         # An unknown frame rate is still a client error, never a made-up length.
         with pytest.raises(ValueError, match="requires either .voice_clone_prompt"):
-            await build(103680)
+            await build(103680, client_override)
         return
 
     # 12.5 Hz codec: 4.32 s is ceil(4.32 * 12.5) = 54 frames; the client's 1 loses.
-    client_override = {MEDIA_PASSTHROUGH_KEY: {"ref_code_length": 1}}
     long_prompt = await build(103680, client_override)
-    short_prompt = await build(1920)
+    short_prompt = await build(24000)
     assert long_prompt["additional_information"]["ref_code_length"] == [54]
-    assert short_prompt["additional_information"]["ref_code_length"] == [1]
+    assert short_prompt["additional_information"]["ref_code_length"] == [13]
     assert (
         len(long_prompt["prompt_token_ids"]) - len(short_prompt["prompt_token_ids"])
-        == 53
+        == 41
     )
-    # An empty clip gets no length, so the estimator refuses it as upstream does.
-    with pytest.raises(ValueError, match="requires either .voice_clone_prompt"):
-        await build(0)
 
 
 class TestEngineInputsFromAudio:

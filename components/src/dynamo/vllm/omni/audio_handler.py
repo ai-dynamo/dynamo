@@ -364,10 +364,11 @@ class AudioGenerationHandler:
 
         if req.ref_audio is not None:
             wav_list, sr = await self._resolve_ref_audio(req.ref_audio)
+            if len(wav_list) < sr:
+                raise ValueError("Reference audio must be at least 1 second long")
             tts_params["ref_audio"] = [[wav_list, sr]]
-            # An empty clip gets no length, so the estimator refuses it.
             codec_frame_rate = self._tts_codec_frame_rate
-            if codec_frame_rate is not None and wav_list:
+            if codec_frame_rate is not None:
                 tts_params["ref_code_length"] = [
                     math.ceil(len(wav_list) / sr * codec_frame_rate)
                 ]
@@ -381,6 +382,8 @@ class AudioGenerationHandler:
         # fields the handler already set win. A knob naming a path or a
         # policy control is refused here (see sanitize_media_passthrough).
         for key, value in sanitize_media_passthrough(req.extra_args).items():
+            if key == "ref_code_length":
+                continue
             tts_params.setdefault(key, [value])
 
         estimated_len = self._estimate_tts_prompt_len(tts_params)
