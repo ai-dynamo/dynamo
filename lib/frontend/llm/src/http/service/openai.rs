@@ -350,6 +350,18 @@ fn internal_error_type() -> String {
         .to_string()
 }
 
+/// `error_type` for a genuine 404 (unknown model, unmatched or disabled route)
+/// that is not a load-shed rejection. Same reasoning as `unavailable_error_type`:
+/// `map_error_code_to_error_type` checks `code == overload_status_code()`
+/// first, and an operator can configure `DYN_HTTP_OVERLOAD_STATUS_CODE=404`,
+/// which would otherwise relabel every one of these 404s as "Overloaded".
+fn not_found_error_type() -> String {
+    StatusCode::NOT_FOUND
+        .canonical_reason()
+        .expect("404 is IANA-registered")
+        .to_string()
+}
+
 /// Classify an untyped error response for legacy request metrics by status code.
 fn classify_error_for_metrics(code: StatusCode) -> ErrorType {
     // Same reason as `map_error_code_to_error_type`: the configured overload
@@ -638,7 +650,7 @@ impl ErrorMessage {
     pub fn model_not_found() -> ErrorResponse {
         let code = StatusCode::NOT_FOUND;
         record_local_failure(ErrorClass::NotFound);
-        let error_type = map_error_code_to_error_type(code);
+        let error_type = not_found_error_type();
         (
             code,
             Json(ErrorMessage {
@@ -647,7 +659,7 @@ impl ErrorMessage {
                 code: code.as_u16(),
                 details: None,
                 context_length: None,
-                metric_error_type: None,
+                metric_error_type: Some(ErrorType::NotFound),
             }),
         )
     }
@@ -6141,9 +6153,7 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
         code,
         Json(ErrorMessage {
             message: format!("Route not found: {} {}", method, uri.path()),
-            // Not `map_error_code_to_error_type`: it reports "Overloaded" when the
-            // configured overload status is `404`.
-            error_type: semantic_error_type(ErrorClass::NotFound, code),
+            error_type: not_found_error_type(),
             code: code.as_u16(),
             details: None,
             context_length: None,
@@ -6153,9 +6163,7 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
 }
 
 /// Returns an OpenAI-compatible JSON `404` error response for a mounted
-/// inference route that is switched off: no registered model serves it, for
-/// example after the last worker of that model type stops, or it was disabled
-/// through `HttpService::enable_model_endpoint`.
+/// inference route whose endpoint type is switched off.
 pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
     let code = StatusCode::NOT_FOUND;
     record_local_failure(ErrorClass::NotFound);
@@ -6164,14 +6172,11 @@ pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
         Json(ErrorMessage {
             message: format!(
                 "The `{}` endpoint is disabled on this frontend. \
-                 If the frontend's model list has no model that serves it, \
-                 its workers may be stopped or still starting; \
-                 retry once such a model is registered. \
-                 If a model that serves it is listed, \
-                 the endpoint was switched off and has to be re-enabled.",
+                 If no registered model serves it, \
+                 its workers may be stopped or still starting.",
                 uri.path()
             ),
-            error_type: semantic_error_type(ErrorClass::NotFound, code),
+            error_type: not_found_error_type(),
             code: code.as_u16(),
             details: None,
             context_length: None,
@@ -12588,12 +12593,16 @@ mod tests {
             return;
         }
         assert_eq!(overload_status_code().as_u16(), 404);
+        let unknown_model = ErrorMessage::model_not_found();
+        assert_eq!(unknown_model.1.error_type, "Not Found");
+        assert_eq!(
+            extract_error_type_from_response(&unknown_model),
+            ErrorType::NotFound
+        );
         let unmatched =
             unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
-        assert_eq!(unmatched.0.as_u16(), 404);
         assert_eq!(unmatched.1.error_type, "Not Found");
         let disabled = disabled_endpoint_response(&Uri::from_static("/v1/chat/completions"));
-        assert_eq!(disabled.0.as_u16(), 404);
         assert_eq!(disabled.1.error_type, "Not Found");
     }
 

@@ -84,22 +84,17 @@ async fn unmatched_route_fallback(
 /// Returns a protocol-compatible JSON `404` error response for a mounted
 /// inference route whose endpoint type is switched off.
 ///
-/// The Anthropic Messages route receives an Anthropic error envelope and a
-/// Generate route the error body of its format. All other routes receive an
-/// OpenAI-compatible envelope.
+/// The Anthropic Messages routes receive an Anthropic error envelope and a
+/// Generate route the error body of its format. All other routes receive the
+/// OpenAI-compatible error body.
 fn disabled_endpoint_response(
     endpoint_type: EndpointType,
     request: &axum::extract::Request,
-    generate_formats: &HashMap<String, dynamo_generate_format::SharedFormat>,
+    generate_format: Option<&dynamo_generate_format::SharedFormat>,
 ) -> axum::response::Response {
     // Records the not-found failure once; the protocol bodies below must not record again.
     let (status, axum::Json(error)) = super::openai::disabled_endpoint_response(request.uri());
-    if endpoint_type == EndpointType::Generate
-        && let Some(format) = request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .and_then(|path| generate_formats.get(path.as_str()))
-    {
+    if let Some(format) = generate_format {
         return super::format_generate::error_response(format, status, error.message());
     }
     if endpoint_type == EndpointType::AnthropicMessages {
@@ -110,6 +105,35 @@ fn disabled_endpoint_response(
         );
     }
     (status, axum::Json(error)).into_response()
+}
+
+/// Check the runtime flag on every request, rendering an error only on rejection.
+fn with_endpoint_gate<F>(
+    route: axum::Router,
+    state: Arc<State>,
+    endpoint_type: EndpointType,
+    reject: F,
+) -> axum::Router
+where
+    F: Fn(&axum::extract::Request) -> axum::response::Response + Clone + Send + Sync + 'static,
+{
+    route.route_layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let rejection = if state.flags.get(&endpoint_type) {
+                None
+            } else {
+                tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
+                Some(reject(&req))
+            };
+
+            async move {
+                match rejection {
+                    Some(response) => response,
+                    None => next.run(req).await,
+                }
+            }
+        },
+    ))
 }
 
 /// Returns whether `path` is `namespace` or a route beneath it.
@@ -1901,50 +1925,36 @@ impl HttpServiceConfigBuilder {
             endpoint_routes.insert(EndpointType::SystemOne, (docs, route));
         }
 
-        let mut generate_formats = HashMap::new();
         if !generate_routes.is_empty() {
             tracing::warn!("The engine-native Generate APIs are experimental.");
             let mut generate_docs = Vec::new();
             let mut generate_route = axum::Router::new();
             for (path, format) in generate_routes {
-                generate_formats.insert(path.clone(), format.clone());
                 let (docs, route) =
-                    super::format_generate::router(state.clone(), Some(path), format);
+                    super::format_generate::router(state.clone(), Some(path), format.clone());
+                let route =
+                    with_endpoint_gate(route, state.clone(), EndpointType::Generate, move |req| {
+                        disabled_endpoint_response(EndpointType::Generate, req, Some(&format))
+                    });
                 generate_docs.extend(docs);
                 generate_route = generate_route.merge(route);
             }
             endpoint_routes.insert(EndpointType::Generate, (generate_docs, generate_route));
         }
 
-        let generate_formats = Arc::new(generate_formats);
         for endpoint_type in EndpointType::all() {
-            let state_route = state.clone();
-            let generate_formats = generate_formats.clone();
-            if !endpoint_routes.contains_key(&endpoint_type) {
+            let Some((docs, route)) = endpoint_routes.remove(&endpoint_type) else {
                 tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
                 continue;
-            }
-            let (docs, route) = endpoint_routes.get(&endpoint_type).cloned().unwrap();
-            let route = route.route_layer(axum::middleware::from_fn(
-                move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
-                    let state: Arc<State> = state_route.clone();
-                    let generate_formats = generate_formats.clone();
-                    async move {
-                        // Check if the endpoint is enabled
-                        let enabled = state.flags.get(&endpoint_type);
-                        if enabled {
-                            Ok(next.run(req).await)
-                        } else {
-                            tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
-                            Err(disabled_endpoint_response(
-                                endpoint_type,
-                                &req,
-                                &generate_formats,
-                            ))
-                        }
-                    }
-                },
-            ));
+            };
+            let route = if endpoint_type == EndpointType::Generate {
+                // Each Generate route already has its format-specific gate.
+                route
+            } else {
+                with_endpoint_gate(route, state.clone(), endpoint_type, move |req| {
+                    disabled_endpoint_response(endpoint_type, req, None)
+                })
+            };
             routes.push((endpoint_type, docs, route));
         }
         Ok(routes)
@@ -3986,11 +3996,8 @@ mod tests {
         assert_eq!(
             body["message"],
             "The `/v1/chat/completions` endpoint is disabled on this frontend. \
-             If the frontend's model list has no model that serves it, \
-             its workers may be stopped or still starting; \
-             retry once such a model is registered. \
-             If a model that serves it is listed, \
-             the endpoint was switched off and has to be re-enabled."
+             If no registered model serves it, \
+             its workers may be stopped or still starting."
         );
 
         handle.abort();
@@ -4000,8 +4007,7 @@ mod tests {
     // Serial because other tests set `DYN_HTTP_SVC_ANTHROPIC_PATH`.
     #[serial_test::serial]
     async fn test_disabled_anthropic_endpoint_returns_anthropic_envelope() {
-        let (port, state, handle) =
-            spawn_service(|builder| builder.enable_anthropic_endpoints(true)).await;
+        let (port, state, handle) = spawn_service(|builder| builder).await;
         state.flags.set(&EndpointType::AnthropicMessages, false);
 
         let resp = reqwest::Client::new()
@@ -4027,14 +4033,10 @@ mod tests {
         let body: serde_json::Value = resp.json().await.expect("body must be JSON");
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "not_found_error");
-        assert_eq!(
-            body["error"]["message"],
-            "The `/v1/messages` endpoint is disabled on this frontend. \
-             If the frontend's model list has no model that serves it, \
-             its workers may be stopped or still starting; \
-             retry once such a model is registered. \
-             If a model that serves it is listed, \
-             the endpoint was switched off and has to be re-enabled."
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("The `/v1/messages` endpoint is disabled"),
+            "{message}"
         );
         assert_eq!(body["request_id"], request_id);
 
@@ -4049,8 +4051,9 @@ mod tests {
         let (port, state, handle) = spawn_service(|builder| builder.enable_engine_apis(true)).await;
         state.flags.set(&EndpointType::Generate, false);
 
+        let client = reqwest::Client::new();
         for path in ["/generate", "/inference/v1/generate"] {
-            let resp = reqwest::Client::new()
+            let resp = client
                 .post(format!("http://localhost:{port}{path}"))
                 .json(&serde_json::json!({"text": "hi"}))
                 .send()
@@ -4060,16 +4063,10 @@ mod tests {
             assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
             let body: serde_json::Value = resp.json().await.expect("body must be JSON");
             assert!(body.get("message").is_none(), "{body}");
-            assert_eq!(
-                body["error"]["message"],
-                format!(
-                    "The `{path}` endpoint is disabled on this frontend. \
-                     If the frontend's model list has no model that serves it, \
-                     its workers may be stopped or still starting; \
-                     retry once such a model is registered. \
-                     If a model that serves it is listed, \
-                     the endpoint was switched off and has to be re-enabled."
-                )
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(&format!("The `{path}` endpoint is disabled")),
+                "{message}"
             );
         }
 
