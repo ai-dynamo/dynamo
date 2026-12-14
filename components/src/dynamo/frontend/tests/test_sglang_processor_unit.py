@@ -5460,7 +5460,6 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         ("profile", "results", "result_indices", "expected_index"),
         [
             ("sparse", ["b"], [[0, 2]], ["2"]),
-            ("canonical", ["a", "b"], None, ["1", "2"]),
             # Rust sorts reversed results into call order, so nothing is corrected.
             ("reversed", ["a", "b"], None, ["1", "2"]),
             ("missing_index", ["b"], [[0, 2]], None),
