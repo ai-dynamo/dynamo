@@ -821,7 +821,6 @@ class MultimodalRequestProcessor:
                                         cause=str(exc),
                                     ) from exc
                                 except ValueError as exc:
-                                    # With cv2: a failed open or no frames.
                                     # Known containers keep the generic 400.
                                     if is_non_video(content, codec):
                                         raise unsupported_video_input(

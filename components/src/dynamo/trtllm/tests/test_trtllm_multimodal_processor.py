@@ -1208,29 +1208,47 @@ _NOT_A_VIDEO = b"<html><body>not a real video</body></html>" * 10
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "url, loader_error",
+    "url, body, loader_error, status, message",
     [
         pytest.param(
             "http://169.254.169.254/not_video.mp4",
+            _NOT_A_VIDEO,
             ImportError(
                 "OpenCV (cv2) is required for video decoding but is not installed."
             ),
+            415,
+            "Unsupported video media",
             id="no-cv2",
         ),
         pytest.param(
             "http://169.254.169.254/not_video.mp4",
+            _NOT_A_VIDEO,
             ValueError("Video '/tmp/x.mp4' could not be opened."),
+            415,
+            "Unsupported video media",
             id="cv2-failed-open",
         ),
         pytest.param(
             "data:video/mp4;base64," + base64.b64encode(_NOT_A_VIDEO).decode(),
+            _NOT_A_VIDEO,
             ImportError("OpenCV (cv2) is required for video decoding"),
+            415,
+            "Unsupported video media",
             id="data-uri",
+        ),
+        # A known container that fails to open is not reclassified.
+        pytest.param(
+            "http://169.254.169.254/video.mp4",
+            b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16,
+            ValueError("Video '/tmp/x.mp4' could not be opened."),
+            400,
+            "Failed to load video",
+            id="known-container-failed-open",
         ),
     ],
 )
 async def test_non_video_bytes_are_unsupported_media(
-    url, loader_error, monkeypatch
+    url, body, loader_error, status, message, monkeypatch
 ) -> None:
     """Bytes with no codec and no container signature are the client's input
     problem (415), not a missing decoder (500) or a generic bad request (400)."""
@@ -1241,7 +1259,7 @@ async def test_non_video_bytes_are_unsupported_media(
         max_file_size_mb=10,
         tokenizer=MagicMock(),
     )
-    monkeypatch.setattr(mmp, "fetch_bytes", AsyncMock(return_value=_NOT_A_VIDEO))
+    monkeypatch.setattr(mmp, "fetch_bytes", AsyncMock(return_value=body))
     monkeypatch.setattr(mmp, "async_load_video", AsyncMock(side_effect=loader_error))
 
     with pytest.raises(HttpStatusError) as exc_info:
@@ -1254,8 +1272,10 @@ async def test_non_video_bytes_are_unsupported_media(
             ep_disaggregated_params=None,
         )
 
-    assert exc_info.value.status == 415
-    assert exc_info.value.message == "Unsupported video media"
+    assert exc_info.value.status == status
+    assert exc_info.value.message.startswith(message)
+    # The 415 names the bounded source label, never an inline payload.
+    assert "base64," not in str(exc_info.value.url)
 
 
 @pytest.mark.asyncio
