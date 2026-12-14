@@ -65,7 +65,7 @@ spec:
           - -lc
           args:
           - |
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model nvidia/DeepSeek-V4-Pro-NVFP4 \
               --served-model-name nvidia/DeepSeek-V4-Pro-NVFP4 \
               --trust-remote-code \

@@ -96,7 +96,7 @@ spec:
         mainContainer:
           args:
           - |
-            python3 -m dynamo.trtllm \
+            exec python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "Qwen/Qwen3-235B-A22B-FP8" \
               --max-batch-size 512 \
@@ -206,7 +206,7 @@ spec:
         mainContainer:
           args:
           - |
-            python3 -m dynamo.trtllm \
+            exec python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "Qwen/Qwen3-235B-A22B-FP8" \
               --max-batch-size 2 \

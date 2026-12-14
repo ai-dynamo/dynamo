@@ -236,7 +236,7 @@ spec:
             - -c
           args:
             - |
-              python3 -m dynamo.tokenspeed \
+              exec python3 -m dynamo.tokenspeed \
                 --discovery-backend etcd \
                 --request-plane tcp \
                 --event-plane nats \

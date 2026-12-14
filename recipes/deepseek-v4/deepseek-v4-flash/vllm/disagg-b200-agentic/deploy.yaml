@@ -109,7 +109,7 @@ spec:
             set -Eeuo pipefail
             ulimit -l unlimited
             ulimit -n 1048576
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model nvidia/DeepSeek-V4-Flash-NVFP4 \
               --served-model-name nvidia/DeepSeek-V4-Flash-NVFP4 \
               --trust-remote-code \
@@ -230,7 +230,7 @@ spec:
             set -Eeuo pipefail
             ulimit -l unlimited
             ulimit -n 1048576
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model nvidia/DeepSeek-V4-Flash-NVFP4 \
               --served-model-name nvidia/DeepSeek-V4-Flash-NVFP4 \
               --trust-remote-code \

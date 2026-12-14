@@ -63,7 +63,7 @@ spec:
           - -lc
           args:
           - |
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model deepseek-ai/DeepSeek-V4-Flash \
               --served-model-name deepseek-ai/DeepSeek-V4-Flash \
               --trust-remote-code \

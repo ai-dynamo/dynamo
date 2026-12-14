@@ -242,7 +242,7 @@ spec:
         mainContainer:
           args:
           - |
-            python3 -m dynamo.trtllm \
+            exec python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "${MODEL_PATH}" \
               --extra-engine-args "${ENGINE_ARGS}" \
@@ -302,7 +302,7 @@ spec:
         mainContainer:
           args:
           - |
-            python3 -m dynamo.trtllm \
+            exec python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "${MODEL_PATH}" \
               --extra-engine-args "${ENGINE_ARGS}" \

@@ -109,7 +109,7 @@ spec:
             set -Eeuo pipefail
             ulimit -l unlimited
             ulimit -n 1048576
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model deepseek-ai/DeepSeek-V4-Pro \
               --served-model-name deepseek-ai/DeepSeek-V4-Pro \
               --trust-remote-code \
@@ -246,7 +246,7 @@ spec:
             set -Eeuo pipefail
             ulimit -l unlimited
             ulimit -n 1048576
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model deepseek-ai/DeepSeek-V4-Pro \
               --served-model-name deepseek-ai/DeepSeek-V4-Pro \
               --trust-remote-code \

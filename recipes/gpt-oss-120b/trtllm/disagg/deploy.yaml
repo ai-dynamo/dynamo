@@ -112,7 +112,7 @@ spec:
         mainContainer:
           args:
           - |
-            python3 -m dynamo.trtllm \
+            exec python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "openai/gpt-oss-120b" \
               --extra-engine-args "${ENGINE_ARGS}" \
@@ -177,7 +177,7 @@ spec:
         mainContainer:
           args:
           - |
-            python3 -m dynamo.trtllm \
+            exec python3 -m dynamo.trtllm \
               --model-path "${MODEL_PATH}" \
               --served-model-name "openai/gpt-oss-120b" \
               --extra-engine-args "${ENGINE_ARGS}" \

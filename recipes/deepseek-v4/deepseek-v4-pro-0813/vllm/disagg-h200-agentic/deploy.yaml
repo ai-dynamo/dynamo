@@ -52,7 +52,7 @@ spec:
           - -lc
           args:
           - |
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model deepseek-ai/DeepSeek-V4-Pro-0813 \
               --served-model-name deepseek-ai/DeepSeek-V4-Pro-0813 \
               --trust-remote-code \
@@ -121,7 +121,7 @@ spec:
           - -lc
           args:
           - |
-            python3 -m dynamo.vllm \
+            exec python3 -m dynamo.vllm \
               --model deepseek-ai/DeepSeek-V4-Pro-0813 \
               --served-model-name deepseek-ai/DeepSeek-V4-Pro-0813 \
               --trust-remote-code \

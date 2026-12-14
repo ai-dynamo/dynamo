@@ -78,7 +78,7 @@ spec:
             - |
               set -euo pipefail
               ulimit -l unlimited
-              python3 -m dynamo.vllm \
+              exec python3 -m dynamo.vllm \
                 --model "${MODEL_NAME}" \
                 --enable-multimodal \
                 --frontend-decoding \
