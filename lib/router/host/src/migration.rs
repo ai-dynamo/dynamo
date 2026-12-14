@@ -776,7 +776,7 @@ where
                 self.request.migration_link = Some(link.clone());
             }
             let mut request = Context::with_id_and_metadata(
-                self.request.clone(),
+                replay_request(&self.request, (attempt > 0).then_some(self.prompt_len)),
                 self.context.id().to_string(),
                 self.metadata.clone(),
             );
@@ -1114,6 +1114,28 @@ where
         }
         false
     }
+}
+
+/// Reconstruct the logical multimodal prefix on the outgoing attempt. The stored
+/// routing prompt remains the original, even across multiple retries.
+fn replay_request(
+    request: &PreprocessedRequest,
+    original_prompt_len: Option<usize>,
+) -> PreprocessedRequest {
+    let mut attempt_request = request.clone();
+    if let Some(prompt_len) = original_prompt_len
+        && let Some(mm) = attempt_request.mm_routing_info.as_mut()
+        && !mm.routing_token_ids.is_empty()
+        && let Some(replayed) = attempt_request.token_ids.get(prompt_len..)
+        && !replayed.is_empty()
+    {
+        if mm.expanded_prompt_len > 0 {
+            mm.routing_token_ids.truncate(mm.expanded_prompt_len);
+        }
+        mm.routing_token_ids.extend_from_slice(replayed);
+        mm.expanded_prompt_len = mm.routing_token_ids.len();
+    }
+    attempt_request
 }
 
 #[cfg(test)]
@@ -2742,6 +2764,28 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn multimodal_retry_replaces_padding_with_replayed_tokens() {
+        use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
+        let mut request = create_mock_request(8);
+        let prompt_len = request.token_ids.len();
+        request.mm_routing_info = Some(MmRoutingInfo {
+            routing_token_ids: vec![1, 2, 3, 4, 5, 6, 0, 0],
+            expanded_prompt_len: 6,
+            block_mm_infos: vec![None, None],
+        });
+        assert_eq!(request.logical_routing_len(), 6);
+        for token in [7, 8, 9] {
+            Arc::make_mut(&mut request.token_ids).push(token);
+            let attempt = replay_request(&request, Some(prompt_len));
+            assert_eq!(attempt.logical_routing_len(), token as usize);
+            let (tokens, infos) = attempt.block_mm_routing_info();
+            assert_eq!(tokens, (1..=token).collect::<Vec<_>>());
+            assert_eq!(infos.unwrap().len(), 2);
+        }
+        assert_eq!(request.logical_routing_len(), 6);
     }
 
     /// Test case 3: Ongoing request migration

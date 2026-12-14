@@ -285,7 +285,7 @@ async fn tracked_binding(label: &str) -> (Arc<PrefillBinding>, Arc<KvRouter>) {
             Some(WorkerType::Prefill),
             "prefill",
             Some(format!("prefill-reservation-{label}")),
-            false,
+            0,
             None,
             None,
         )

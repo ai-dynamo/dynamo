@@ -17,7 +17,7 @@ use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
 };
 use dynamo_kv_router::plugins::request_classifier::{
-    ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError,
+    ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError, RequestInputs,
 };
 use dynamo_kv_router::plugins::worker_selection::WorkerCandidates;
 use dynamo_runtime::{
@@ -2564,7 +2564,7 @@ async fn router_with_config_classifier_and_policy(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -2938,7 +2938,7 @@ async fn router_with_recorded_dispatch_affinity_and_classifier(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -3504,7 +3504,7 @@ impl DispatchGate for PausingGate {
             self.checked.notify_one();
             DispatchDecision::Hold { until: None }
         } else {
-            DispatchDecision::Go { target: None }
+            DispatchDecision::go(None)
         }
     }
 
@@ -3610,7 +3610,7 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             Some(filter),
         ),
@@ -4133,6 +4133,54 @@ async fn kv_route_plans_from_a_route_request_alone() {
         started_before
     );
 
+    drop(router);
+    runtime.shutdown();
+}
+
+/// Records whether the classifier saw the request's prompt hashes.
+struct PromptHashClassifier(Arc<Mutex<Vec<bool>>>);
+
+impl RequestClassifier for PromptHashClassifier {
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::OUTPUT_HASHES
+    }
+
+    fn classify(
+        &mut self,
+        request: ClassifyRequest,
+        _workers: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+        let observed = request.progress().prompt_sequence_hashes().is_some();
+        self.0.lock().unwrap().push(observed);
+        Ok(request)
+    }
+}
+
+/// Prompt hashes for a classifier come from the frontend's request alone: a
+/// route-only request, as the EPP's, selects without them.
+#[tokio::test]
+#[serial_test::serial]
+async fn classifier_prompt_hashes_come_only_from_the_frontend_request() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (router, runtime) =
+        router_with_classifier(PromptHashClassifier(Arc::clone(&seen)), None).await;
+    let budget = CleanupBudget::default();
+
+    let frontend = Context::new(request());
+    let (selection, _) = router
+        .select_with_affinity(&frontend, RequestPhase::Decode, false, &budget)
+        .await
+        .unwrap();
+    drop(selection);
+    let tokens: Vec<u32> = request().token_ids.iter().copied().collect();
+    let route_only = crate::route_request::TestRouteRequest::new("route-only", &tokens);
+    let (selection, _) = router
+        .select_with_affinity(&route_only, RequestPhase::Decode, false, &budget)
+        .await
+        .unwrap();
+    drop(selection);
+
+    assert_eq!(*seen.lock().unwrap(), vec![true, false]);
     drop(router);
     runtime.shutdown();
 }
@@ -5147,7 +5195,7 @@ async fn two_worker_migration_harness(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
         load_context.scheduler_load_sender(),

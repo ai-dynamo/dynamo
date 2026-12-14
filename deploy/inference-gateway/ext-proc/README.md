@@ -66,7 +66,7 @@ only some of them. Each row below is one `RouteRequest` input. For what each inp
 | Excluded workers, parked classifier lifecycle | `migration_state` | Not supplied | Not applicable: Migration retries run in the frontend sidecar, after the pick. |
 | Staged KV that only this decode can release | `staged_kv_cleanup` | Not supplied | Not applicable: only the frontend's decode leg after remote prefill carries staged KV. |
 | Query-only selection | `is_query_only` | Not supplied | Not applicable: the EPP always books. |
-| The frontend request (device-aware multimodal cache keys, LoRA policies) | `preprocessed` | Not supplied | **Gap.** A prefill set whose card advertises device-aware routing is weighed by device type only, without multimodal cache hits. Decode is always KV-routed. For the LoRA policies, see the runtime LoRA row. |
+| The frontend request (device-aware multimodal cache keys, LoRA policies, a classifier's prompt hashes) | `preprocessed` | Not supplied | **Gap.** A prefill set whose card advertises device-aware routing is weighed by device type only, without multimodal cache hits. Decode is always KV-routed. For the LoRA policies, see the runtime LoRA row; for the prompt hashes, see request classifiers below. |
 
 Closing these gaps is part of the Runtime EPP's production readiness,
 [DEP #16595](https://github.com/ai-dynamo/dynamo/issues/16595).
@@ -80,7 +80,10 @@ Closing these gaps is part of the Runtime EPP's production readiness,
 - **No conditional disaggregation.** The EPP never calls `StageRouter::preview`, so every
   request with a prefill target takes remote prefill.
 - **No request classifiers** ([#16591](https://github.com/ai-dynamo/dynamo/issues/16591)).
-  `detach_booking` aborts any classifier lifecycle a decode plan started.
+  `detach_booking` aborts any classifier lifecycle a decode plan started. A classifier that
+  declares `OUTPUT_HASHES` gets no prompt hashes for an EPP decode pick, because the decode
+  host computes them from the frontend's request only, and no output hashes, because the EPP
+  never dispatches.
 - **No recorded routing decisions.** The frontend records each KV routing decision at dispatch
   for approximate-cache learning. The EPP never dispatches, so it records none.
 - **No decode progress.** A picker policy that declares `DECODE_PROGRESS` reads streamed-output

@@ -4151,6 +4151,7 @@ fn is_empty_completion_stream_response(resp: &NvCreateCompletionResponse) -> boo
                 index: _,
                 logprobs,
                 finish_reason,
+                ..
             } = c;
             text.is_empty() && finish_reason.is_none() && logprobs.is_none()
         })
@@ -5607,12 +5608,23 @@ async fn responses(
         return Err(err_response);
     }
 
-    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+    let auto_truncation_requested = matches!(
+        request.inner.truncation,
+        Some(dynamo_protocols::types::responses::Truncation::Auto)
+    );
+    let media_content_type = if auto_truncation_requested || state.media_rejection().enabled() {
         responses_media_content_type(&request)
+    } else {
+        None
+    };
+    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+        media_content_type
     })) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
+    // Image omission and conversion can turn multimodal input into text.
+    let auto_truncate = auto_truncation_requested && media_content_type.is_none();
     let engine_selection = state.manager().get_chat_completions_selection(&model);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
@@ -5754,6 +5766,12 @@ async fn responses(
         parsing_options.responses_preserve_bare_tool_spelling();
 
     let mut request = context.map(|mut _req| chat_request);
+    if auto_truncate {
+        request.insert(
+            dynamo_preprocessor::responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+            true,
+        );
+    }
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
@@ -7108,24 +7126,28 @@ async fn video_stream(
 /// Create an Axum [`Router`] for the OpenAI API Videos endpoint
 /// If no path is provided, the default path is `/v1/videos`
 ///
-/// Two routes are registered:
-/// - `POST /v1/videos`        — non-streaming, returns a single JSON response
+/// - `POST /v1/videos`        — Identical to `/v1/videos/sync` currently, may move to async behavior in the future.
+/// - `POST /v1/videos/sync`   — Generates video in the same request. Returns a single JSON
+///   response by default, or streams Server-Sent Events (SSE) with `"stream": true`.
 /// - `POST /v1/videos/stream` — MJPEG streaming via `multipart/x-mixed-replace`
 pub fn videos_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let path = path.unwrap_or("/v1/videos".to_string());
+    let sync_path = format!("{path}/sync");
     let stream_path = format!("{}/stream", path);
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
+    let sync_doc = RouteDoc::new(axum::http::Method::POST, &sync_path);
     let stream_doc = RouteDoc::new(axum::http::Method::POST, &stream_path);
     let router = Router::new()
         .route(&path, post(videos))
+        .route(&sync_path, post(videos))
         .route(&stream_path, post(video_stream))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
-    (vec![doc, stream_doc], router)
+    (vec![doc, sync_doc, stream_doc], router)
 }
 
 fn audio_content_type(format: &str) -> &'static str {
@@ -12543,6 +12565,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn chat_precommit_returns_bad_gateway_for_malformed_worker_payload() {
+        let mut event = Annotated::<NvCreateChatCompletionStreamResponse>::from_error(
+            "invalid worker response payload",
+        );
+        event.error = Some(
+            DynamoError::builder()
+                .class(ErrorClass::BackendProtocol)
+                .message("invalid worker response payload")
+                .build(),
+        );
+        let Err(error) = check_chat_stream_for_backend_error_info(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        else {
+            panic!("a malformed worker frame must fail before HTTP headers are sent");
+        };
+        let (status, body) = backend_error_response(error, false);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body.message, "Bad gateway");
+    }
+
     /// A chat response can open with a role alone and with tokens a parser withholds. An
     /// error right after those chunks keeps its HTTP status.
     #[tokio::test]
@@ -13283,6 +13329,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13336,6 +13383,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13459,6 +13507,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13532,6 +13581,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13569,6 +13619,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -14360,6 +14411,7 @@ mod tests {
         use dynamo_protocols::types::ChatCompletionMessageContent;
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: content.map(|s| ChatCompletionMessageContent::Text(s.to_string())),
@@ -14817,6 +14869,8 @@ mod tests {
         usage: Option<dynamo_protocols::types::CompletionUsage>,
     ) -> NvCreateCompletionResponse {
         let choice = Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text: text.to_string(),
             index: 0,
             logprobs: None,

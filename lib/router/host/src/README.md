@@ -194,7 +194,7 @@ handoff, still take a `PreprocessedRequest`. Every method has a default meaning 
 | Excluded workers, parked classifier lifecycle, a decode stop marked for retry | `migration_state` | `PreprocessedRequest::migration_state` |
 | Staged KV that only this decode can release | `staged_kv_cleanup` | `PreprocessedRequest::staged_kv_cleanup` |
 | Query-only selection | `is_query_only` | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
-| Multimodal cache keys (device-aware mode), LoRA candidate and admission policies | `preprocessed` | the whole `PreprocessedRequest`; without it, device-aware routing has no full embedding-cache holder to prefer and its picker weighs device types alone, and the LoRA policies fail closed for a request whose routing hints require them and are skipped otherwise |
+| Multimodal cache keys (device-aware mode), LoRA candidate and admission policies, a classifier's prompt hashes | `preprocessed` | the whole `PreprocessedRequest`; without it, device-aware routing has no full embedding-cache holder to prefer and its picker weighs device types alone, the LoRA policies fail closed for a request whose routing hints require them and are skipped otherwise, and a classifier that declares `OUTPUT_HASHES` observes no prompt hashes |
 | Encoder handoff / mandatory prefill | none: read by the prefill operator, not by selection | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
 | Decode progress (experimental picker input) | none | Original streamed-output observations in this frontend's native bookings; enabled by the policy's `DECODE_PROGRESS` declaration, independent of output-block accounting |
 
