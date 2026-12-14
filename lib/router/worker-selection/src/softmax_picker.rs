@@ -75,23 +75,25 @@ pub(crate) fn softmax_sample_index<T>(
     weights.clear();
     let scale = -1.0 / ((max_cost - min_cost) * temperature);
     if scale.is_normal() {
-        let max_scaled = min_cost * scale;
+        // Subtract the lowest cost before scaling: the gap between two close costs is exact, but
+        // the gap between their scaled values loses its low bits to rounding.
         weights.extend(
             entries
                 .iter()
-                .map(|entry| (cost(entry) * scale - max_scaled).exp()),
+                .map(|entry| ((cost(entry) - min_cost) * scale).exp()),
         );
     } else {
         // The span overflowed, or is so small that its reciprocal did: rescale the costs by
-        // their largest magnitude so the gaps keep their proportions.
+        // their largest magnitude so the gaps keep their proportions. The subtraction still
+        // comes before the scaling, but the division rounds each cost first, so here a gap of a
+        // few ulps is approximate.
         let magnitude = min_cost.abs().max(max_cost.abs());
         let min_normalized = min_cost / magnitude;
         let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
-        let max_scaled = min_normalized * scale;
         weights.extend(
             entries
                 .iter()
-                .map(|entry| (cost(entry) / magnitude * scale - max_scaled).exp()),
+                .map(|entry| ((cost(entry) / magnitude - min_normalized) * scale).exp()),
         );
     }
 
@@ -435,6 +437,26 @@ mod tests {
                     softmax_sample_index(&small, |&c| c, temperature, u, &mut weights),
                     softmax_sample_index(&large, |&c| c, temperature, u, &mut weights),
                     "u={u} temperature={temperature}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn costs_one_ulp_apart_keep_their_softmax_gap() {
+        // The gap is the whole span, so the costlier row weighs exp(-1 / 0.7) and the cheaper row
+        // takes 80.7% of the draws. Scaling each cost before subtracting rounds the gap to a
+        // weight of exp(-1), which gives the cheaper row 73.1%.
+        let costs = [1.0, 1.0 + f64::EPSILON];
+        // The same gap where the span is subnormal, which takes the rescaled branch.
+        let rescaled = [1e-300, 1e-300_f64.next_up()];
+        let mut weights = Vec::new();
+        for (sample, row) in [(0.77, 0), (0.80, 0), (0.81, 1)] {
+            for costs in [costs, rescaled] {
+                assert_eq!(
+                    softmax_sample_index(&costs, |&c| c, 0.7, sample, &mut weights),
+                    row,
+                    "sample={sample} costs={costs:?}"
                 );
             }
         }
