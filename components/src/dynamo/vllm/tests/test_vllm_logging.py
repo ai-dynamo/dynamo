@@ -375,23 +375,15 @@ def test_nonblocking_handler_output_matches_stream_handler(make_handler):
     assert actual.getvalue() == expected.getvalue()
 
 
-def test_logging_does_not_block_on_stalled_stream(gated_stream, make_handler):
-    """With the reader stalled, log calls return and excess lines are dropped."""
+def test_drop_notice_written_when_stream_unblocks(gated_stream, make_handler):
+    """With the reader stalled, log calls return and excess lines are dropped.
+    The writer thread reports them once the reader is back, then rate-limits."""
     handler = make_handler(gated_stream, queue_lines=2)
     _stall(handler, gated_stream, _record(0))
-
     done = _log_in_thread(handler, [_record(i) for i in range(1, 10)])
-
     assert done.wait(timeout=5), "logging blocked on a stalled stream"
     # Line 0 is in write(), lines 1-2 fill the queue, lines 3-9 are dropped.
     assert handler._dropped == 7
-
-
-def test_drop_notice_written_when_stream_unblocks(gated_stream, make_handler):
-    """The writer thread reports dropped lines once, then rate-limits."""
-    handler = make_handler(gated_stream, queue_lines=2)
-    _stall(handler, gated_stream, _record(0))
-    assert _log_in_thread(handler, [_record(i) for i in range(1, 10)]).wait(5)
 
     gated_stream.gate.set()
     handler.flush()
@@ -482,6 +474,7 @@ def test_exit_flush_is_bounded_on_stalled_stream(
     assert time.monotonic() - start >= 0.2
 
 
+@pytest.mark.timeout(60)
 def test_process_exit_writes_queued_lines():
     """Lines still queued when the interpreter exits are written."""
     script = textwrap.dedent(
@@ -544,6 +537,20 @@ def test_process_exits_cleanly_when_stderr_is_not_read():
     assert returncode == 0, stderr[-2000:]
 
 
+def _reap(pid: int, timeout: float) -> int | None:
+    """Wait for a forked child; after ``timeout`` s, SIGKILL it and return None."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+        time.sleep(0.01)
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    return None
+
+
+@pytest.mark.timeout(60)
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork()")
 @pytest.mark.filterwarnings("ignore:.*use of fork\\(\\) may lead to deadlocks")
 def test_forked_child_writes_directly(make_handler):
@@ -560,7 +567,8 @@ def test_forked_child_writes_directly(make_handler):
                 code = 0
             finally:
                 os._exit(code)
-        _, status = os.waitpid(pid, 0)
+        status = _reap(pid, timeout=10)
+        assert status is not None, "forked child hung writing its log line"
         assert os.waitstatus_to_exitcode(status) == 0
 
         ready, _, _ = select.select([read_fd], [], [], 5)
@@ -574,6 +582,7 @@ def test_forked_child_writes_directly(make_handler):
         os.close(read_fd)
 
 
+@pytest.mark.timeout(60)
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork()")
 @pytest.mark.filterwarnings("ignore:.*use of fork\\(\\) may lead to deadlocks")
 def test_forked_child_writes_while_another_thread_holds_stream(make_handler):
@@ -583,47 +592,51 @@ def test_forked_child_writes_while_another_thread_holds_stream(make_handler):
     read_fd, write_fd = os.pipe()
     stream = os.fdopen(write_fd, "w")
     handler = make_handler(stream)
-    hog = threading.Thread(target=stream.write, args=("x" * (4 << 20),))
-    hog.start()
-    # Part of the 4 MiB write is in the pipe and the pipe is full, so the hog
-    # thread is blocked inside the buffered write.
-    assert select.select([read_fd], [], [], 5)[0]
-
-    pid = os.fork()
-    if pid == 0:
-        code = 1
-        try:
-            handler.handle(_record(42))
-            code = 0
-        finally:
-            os._exit(code)
-
     received = bytearray()
 
     def drain():
         while chunk := os.read(read_fd, 1 << 20):
             received.extend(chunk)
 
+    hog = threading.Thread(target=stream.write, args=("x" * (4 << 20),), daemon=True)
     drainer = threading.Thread(target=drain, daemon=True)
-    drainer.start()
-    statuses: list[int] = []
-    waiter = threading.Thread(
-        target=lambda: statuses.append(os.waitpid(pid, 0)[1]), daemon=True
-    )
-    waiter.start()
-    waiter.join(timeout=10)
-    child_hung = not statuses
-    if child_hung:
-        os.kill(pid, signal.SIGKILL)
-        waiter.join(timeout=5)
-    hog.join(timeout=10)
-    handler.close()
-    stream.close()
-    drainer.join(timeout=5)
-    os.close(read_fd)
+    pid = None
+    reaped = False
+    status = None
+    try:
+        hog.start()
+        # Part of the 4 MiB write is in the pipe and the pipe is full, so the hog
+        # thread is blocked inside the buffered write.
+        assert select.select([read_fd], [], [], 5)[0]
 
-    assert not child_hung, "forked child hung writing its log line"
-    assert os.waitstatus_to_exitcode(statuses[0]) == 0
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                handler.handle(_record(42))
+                code = 0
+            finally:
+                os._exit(code)
+
+        drainer.start()
+        status = _reap(pid, timeout=10)
+        reaped = True
+    finally:
+        if pid is not None and not reaped:
+            # The child holds the write end, so the drain below would never end.
+            _reap(pid, timeout=0)
+        # Draining lets the hog finish, so closing the stream does not wait on
+        # its buffer lock; closing the write end then ends the drain.
+        if drainer.ident is None:
+            drainer.start()
+        hog.join(timeout=10)
+        handler.close()
+        stream.close()
+        drainer.join(timeout=5)
+        os.close(read_fd)
+
+    assert status is not None, "forked child hung writing its log line"
+    assert os.waitstatus_to_exitcode(status) == 0
     expected = VllmColorFormatter().format(_record(42)) + "\n"
     assert expected.encode() in received
 
