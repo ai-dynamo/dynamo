@@ -9,10 +9,14 @@ to <think> blocks in the content field before chat template rendering.
 """
 
 import copy
+from unittest.mock import MagicMock
 
 import pytest
 
-from dynamo.common.utils.input_params import _inject_reasoning_content
+from dynamo.common.utils.input_params import (
+    InputParamManager,
+    _inject_reasoning_content,
+)
 
 # Total runtime ~0.04s — no need for parallel marker.
 pytestmark = [
@@ -183,15 +187,11 @@ class TestInputParamManagerReasoningInjection:
 
     def test_injects_when_template_ignores_reasoning(self):
         """Templates without reasoning_content get injection."""
-        from unittest.mock import MagicMock
-
         tokenizer = MagicMock()
         tokenizer.chat_template = (
             "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}"
         )
         tokenizer.apply_chat_template = MagicMock(return_value="rendered")
-
-        from dynamo.common.utils.input_params import InputParamManager
 
         mgr = InputParamManager(tokenizer)
         request = {
@@ -213,8 +213,6 @@ class TestInputParamManagerReasoningInjection:
 
     def test_skips_injection_when_template_handles_reasoning(self):
         """Templates with reasoning_content are left alone."""
-        from unittest.mock import MagicMock
-
         tokenizer = MagicMock()
         tokenizer.chat_template = (
             "{% for m in messages %}"
@@ -222,8 +220,6 @@ class TestInputParamManagerReasoningInjection:
             "{{ m.role }}: {{ m.content }}{% endfor %}"
         )
         tokenizer.apply_chat_template = MagicMock(return_value="rendered")
-
-        from dynamo.common.utils.input_params import InputParamManager
 
         mgr = InputParamManager(tokenizer)
         request = {
@@ -249,10 +245,6 @@ class TestInputParamManagerNullTemplateKwargs:
 
     @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
     def test_null_template_kwargs_are_ignored(self, key):
-        from unittest.mock import MagicMock
-
-        from dynamo.common.utils.input_params import InputParamManager
-
         tokenizer = MagicMock()
         tokenizer.chat_template = ""
         tokenizer.apply_chat_template = MagicMock(return_value="rendered")
