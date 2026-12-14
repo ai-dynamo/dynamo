@@ -279,7 +279,7 @@ This is a reasoning model. The chain of thought is returned in `reasoning_conten
 
 ## Expected Performance
 
-AgentX trace replay, 3600 s window, on the nightly `20261203-9d6fc17`: one run per target, except `agg-b200-agentx` and `agg-gb300-agentx`, which show the mean of two runs. A point passes when decode p50 is at least 50 tok/s/user, TTFT p50 is under 2 s, and errors are under 5%. tok/s/GPU is total output tokens per second divided by the GPU count.
+AgentX trace replay, 3600 s window, on the nightly `20261203-9d6fc17`. A point passes when decode p50 is at least 50 tok/s/user, TTFT p50 is under 2 s, and errors are under 5%. tok/s/GPU is total output tokens per second divided by the GPU count.
 
 <Warning>
 These throughput figures force DSpark's acceptance length to the value measured on SPEED-Bench (3.19 on H200, 3.4 on B200 and GB300), because the trace carries filler text that makes real acceptance unrepresentative. That mode fabricates accepted tokens, so treat the numbers as an upper bound. The shipped manifests use real acceptance; [`perf/README.md`](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash-1017/perf/README.md) gives the setting for reproducing these runs.
