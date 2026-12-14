@@ -29,8 +29,12 @@
 #
 # The master is a bare Pod, as in the measured deployment. A restarted master starts with an empty pool, so a
 # Deployment would not keep the pool alive across a node loss; if you prefer one, wrap this spec in a Deployment with
-# `strategy: Recreate` so two masters never run at once. If the master Pod is lost, re-apply this file to recreate it
-# (the new pool starts empty) before restarting any worker: a worker cannot initialize its pool client without it.
+# `strategy: Recreate` so two masters never run at once. To recover a lost master (the new pool starts empty):
+#   1. If its node failed and the Pod object remains, confirm the old master cannot run, then remove it:
+#      kubectl delete pod dsv41-flash-h200-mooncake-master --grace-period=0 --force
+#   2. Re-apply this file and wait for the new master:
+#      kubectl wait --for=condition=Ready pod/dsv41-flash-h200-mooncake-master --timeout=10m
+#   3. Restart the workers: a worker cannot initialize its pool client without a running master.
 apiVersion: v1
 kind: Pod
 metadata:

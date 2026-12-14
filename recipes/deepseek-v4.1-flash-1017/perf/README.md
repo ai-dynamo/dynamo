@@ -61,15 +61,22 @@ CLIENT_MEMORY_REQUEST=64Gi CLIENT_MEMORY_LIMIT=160Gi \
 #    RC=<aiperf exit code> and AGENTX_DONE (printed on failure too)
 kubectl wait --for=condition=Ready pod -l job-name=dsv41-flash-agentx-perf -n ${NAMESPACE} --timeout=30m
 kubectl logs -f job/dsv41-flash-agentx-perf -n ${NAMESPACE} | tee perf-c${CONCURRENCY}.log
-
-# 4. clean up only after the log shows AGENTX_DONE (or the Job has completed or failed): its name is fixed
-kubectl get job dsv41-flash-agentx-perf -n ${NAMESPACE}
-kubectl delete job dsv41-flash-agentx-perf -n ${NAMESPACE}
 ```
 
-Artifacts are written to an `emptyDir` and are gone when the pod is deleted, so keep the log (the metrics are in the
-summary table). If `kubectl logs -f` disconnects during a long run, run it again; leave the Job in place until the log
-ends with `AGENTX_DONE`.
+If `kubectl logs -f` disconnects during a long run, run it again. Artifacts are written to an `emptyDir` and are gone
+when the pod is deleted, so keep the log (the metrics are in the summary table).
+
+The run is over when the log ends with `AGENTX_DONE`, or when the Job shows `Complete` or `Failed`:
+
+```bash
+kubectl get job dsv41-flash-agentx-perf -n ${NAMESPACE} -o jsonpath='{.status.conditions[*].type}{"\n"}'
+```
+
+Only then delete the Job (its name is fixed, so delete it before the next run):
+
+```bash
+kubectl delete job dsv41-flash-agentx-perf -n ${NAMESPACE}
+```
 
 ## Notes
 
