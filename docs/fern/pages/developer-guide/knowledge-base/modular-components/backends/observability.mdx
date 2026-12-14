@@ -384,7 +384,8 @@ metrics opt-in off. When `--publish-metrics` or the forward-pass metrics opt-in
 was on, it logs
 `Snapshot mode: disabling iteration, per-request and forward-pass metrics publishing for this TRT-LLM worker`.
 `enable_iter_perf_stats` stays off unless `--extra-engine-args` or
-`--override-engine-args` sets it. The metrics publishers stay off either way,
+`--override-engine-args` sets it; setting it to `true` can stop a restored
+worker from becoming ready. The metrics publishers stay off either way,
 so that worker publishes no `trtllm_*` metrics, no used-block count and no
 forward-pass metrics. KV-event publication with `--publish-kv-events` is not
 affected.

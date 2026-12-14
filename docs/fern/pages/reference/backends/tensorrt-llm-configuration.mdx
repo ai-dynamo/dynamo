@@ -199,7 +199,7 @@ The worker logs a warning that contains `override_engine_args will replace` when
 </ParamField>
 
 <ParamField path="--publish-kv-events" type="boolean" default="false">
-  Publish KV cache events to the Dynamo KV router, enabling KV-aware routing and disaggregated KV transfer. This flag does not enable TensorRT-LLM iteration statistics: use `--publish-metrics` for Prometheus metrics, and `--fpm-trace` or `DYN_FORWARDPASS_METRIC_PORT` for the Planner's forward-pass metrics. The deprecated `--publish-events-and-metrics` flag enables both this flag and `--publish-metrics`. In Dynamo Snapshot mode, KV events still publish, but the worker turns those metrics off (see `--publish-metrics`).
+  Publish KV cache events to the Dynamo KV router, enabling KV-aware routing and disaggregated KV transfer. This flag does not enable TensorRT-LLM iteration statistics: use `--publish-metrics` for Prometheus metrics, and `--fpm-trace` or `DYN_FORWARDPASS_METRIC_PORT` for the Planner's forward-pass metrics. The deprecated `--publish-events-and-metrics` flag enables both this flag and `--publish-metrics`. In Dynamo Snapshot mode, KV events still publish, but the worker turns `--publish-metrics` and the forward-pass metrics off (see `--publish-metrics`).
 
   Environment variable: `DYN_TRTLLM_PUBLISH_KV_EVENTS`
 </ParamField>
