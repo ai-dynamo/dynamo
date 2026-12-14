@@ -7076,10 +7076,14 @@ async fn video_stream(
     // Map each annotated NvVideosResponse to an MJPEG boundary chunk.
     // The backend yields one response per frame with the JPEG in data[0].b64_json.
     let mjpeg_stream = stream.filter_map(|annotated| async move {
+        let error_type = annotated.error.as_ref().map(stream_error_type);
         let ann = match annotated.ok() {
             Ok(a) => a,
             Err(e) => {
-                tracing::error!("Video stream error: {e}");
+                super::disconnect::log_stream_failure(
+                    &error_type.unwrap_or(ErrorType::Internal),
+                    &e,
+                );
                 return None;
             }
         };
@@ -9595,8 +9599,6 @@ mod tests {
                 ErrorMessage::service_unavailable_with_body("model-not-ready-probe".to_string());
             assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
 
-            // The access line, the tower-http failure hook, and the request
-            // record that follow an overload 503 and a fault.
             let response = axum::http::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .body(axum::body::Body::empty())

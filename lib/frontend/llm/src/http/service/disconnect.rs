@@ -242,7 +242,7 @@ impl Default for StreamMonitorOptions {
     }
 }
 
-fn log_stream_failure(error_type: &ErrorType, error: &impl std::fmt::Display) {
+pub(super) fn log_stream_failure(error_type: &ErrorType, error: &impl std::fmt::Display) {
     match error_type {
         ErrorType::Cancelled => tracing::debug!(%error_type, %error, "Streaming failure"),
         ErrorType::Overload | ErrorType::Unavailable => {
