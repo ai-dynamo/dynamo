@@ -1135,21 +1135,12 @@ async fn openai_frontend(
     for &endpoint in endpoints {
         service.enable_model_endpoint(endpoint, true).unwrap();
     }
-    let names = endpoints
-        .iter()
-        .map(|endpoint| match endpoint {
-            EndpointType::Completion => "completions",
-            other => other.as_str(),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let parameters = EngineParameters::from_json(&json!({"endpoints": names}).to_string()).unwrap();
     let mut registry = EnginePluginRegistry::default();
     dynamo_openai::plugin::register(&mut registry).unwrap();
     let namespace = "direct-openai";
     let factory = host::direct_engine_factory(
         registry
-            .resolve(EngineHost::Direct, "openai", &parameters)
+            .resolve(EngineHost::Direct, "openai", &EngineParameters::empty())
             .unwrap(),
         DirectEngineOptions {
             namespace: namespace.into(),
@@ -1270,6 +1261,25 @@ async fn openai_direct_routes_chat_completions_and_speech() {
     assert_eq!(speech.chunk().await.unwrap().unwrap().as_ref(), b"\x00\x01");
     release.notify_one();
     assert_eq!(speech.bytes().await.unwrap().as_ref(), b"\xff\xfe");
+    drt.shutdown();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn openai_direct_reports_missing_upstream_route() {
+    let (port, drt, server) =
+        openai_frontend(axum::Router::new(), &[EndpointType::Completion]).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/completions"))
+        .timeout(Duration::from_secs(10))
+        .json(&serde_json::json!({"model":"speech","prompt":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("POST /v1/completions"), "{body}");
     drt.shutdown();
     server.await.unwrap().unwrap();
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dynamo_backend_common::{
-    BackendError, DynamoError, EngineConfig, GenerateContext, RawEngine,
+    BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, RawEngine,
     direct::RAW_ENDPOINT_METADATA_KEY,
     error::{
         backend_error, cannot_connect, connection_timeout, invalid_argument, stream_incomplete,
@@ -62,26 +62,23 @@ struct Model {
 }
 
 impl Models {
-    fn select(self, requested: Option<&str>) -> Result<String, DynamoError> {
-        let model = match requested {
-            Some(id) => self.data.into_iter().find(|m| m.id == id),
-            None if self.data.len() == 1 => self.data.into_iter().next(),
-            None => {
-                return Err(invalid_argument(
-                    "expected one model from /v1/models or an explicit model ID",
-                ));
-            }
-        };
-        model
-            .filter(|m| !m.id.trim().is_empty())
-            .map(|m| m.id)
-            .ok_or_else(|| invalid_argument("model ID unavailable from /v1/models"))
+    fn single_id(self, registered: Option<&str>) -> Result<String, DynamoError> {
+        let [model]: [Model; 1] = self
+            .data
+            .try_into()
+            .map_err(|_| invalid_argument("expected exactly one model from /v1/models"))?;
+        if model.id.trim().is_empty() {
+            return Err(invalid_argument("empty model ID from /v1/models"));
+        }
+        if registered.is_some_and(|id| id != model.id) {
+            return Err(invalid_argument("registered model changed in /v1/models"));
+        }
+        Ok(model.id)
     }
 }
 
 impl OpenAiEngine {
-    /// Select a specific model on a server that advertises multiple IDs.
-    pub fn new(url: &str, model: Option<String>) -> anyhow::Result<Self> {
+    pub fn new(url: &str) -> anyhow::Result<Self> {
         let base = normalize_url(url)?;
         let client = Client::builder()
             .connect_timeout(PROBE_TIMEOUT)
@@ -92,7 +89,7 @@ impl OpenAiEngine {
         Ok(Self {
             base,
             client,
-            model: model.map(OnceLock::from).unwrap_or_default(),
+            model: OnceLock::new(),
         })
     }
 
@@ -106,7 +103,7 @@ impl OpenAiEngine {
             .map_err(transport_error)?;
         check_status(&response)?;
         let models = response.json::<Models>().await.map_err(transport_error)?;
-        models.select(self.model.get().map(String::as_str))
+        models.single_id(self.model.get().map(String::as_str))
     }
 }
 
@@ -192,6 +189,20 @@ impl RawEngine for OpenAiEngine {
             _ = cancelled(&ctx) => return Err(backend_error(BackendError::Cancelled, "OpenAI request cancelled")),
             result = post => result.map_err(transport_error)?,
         };
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            let message = format!(
+                "OpenAI upstream rejected POST /v1/{path} (HTTP {})",
+                response.status()
+            );
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+                .message(&message)
+                .public_message(message)
+                .build());
+        }
         check_status(&response)?;
 
         // The stream owns the HTTP response. Stopping or dropping it releases
@@ -378,16 +389,17 @@ mod tests {
     }
 
     #[test]
-    fn model_selection_checks_the_registered_id_on_each_probe() {
-        let models =
-            || serde_json::from_value::<Models>(json!({"data":[{"id":"a"},{"id":"b"}]})).unwrap();
-        assert!(models().select(None).is_err());
-        assert_eq!(models().select(Some("b")).unwrap(), "b");
-        assert!(models().select(Some("missing")).is_err());
-        let single = Models {
-            data: vec![Model { id: "a".into() }],
+    fn probes_require_one_stable_model_id() {
+        let models = |ids: &[&str]| Models {
+            data: ids.iter().map(|id| Model { id: (*id).into() }).collect(),
         };
-        assert_eq!(single.select(None).unwrap(), "a");
+        assert_eq!(models(&["a"]).single_id(None).unwrap(), "a");
+        assert_eq!(models(&["a"]).single_id(Some("a")).unwrap(), "a");
+        assert!(models(&["b"]).single_id(Some("a")).is_err());
+        for ids in [&[][..], &[" "], &["a", "b"]] {
+            assert!(models(ids).single_id(None).is_err());
+            assert!(models(ids).single_id(Some("a")).is_err());
+        }
     }
 
     #[test]
