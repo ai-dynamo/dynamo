@@ -67,7 +67,7 @@ impl WorkerCapacity {
         }
     }
 
-    /// Set the maximum concurrent sequences (requests) advertised for this rank; a reported zero
+    /// Set the maximum concurrent sequences advertised for this rank; a reported zero
     /// means unreported.
     pub fn with_max_num_seqs(mut self, max_num_seqs: Option<u64>) -> Self {
         self.max_num_seqs = max_num_seqs.and_then(NonZeroU64::new);
@@ -93,7 +93,7 @@ impl WorkerCapacity {
         self.total_kv_blocks.map(NonZeroU64::get)
     }
 
-    /// Maximum concurrent sequences (requests) the worker advertises for this rank, when
+    /// Maximum concurrent sequences the worker advertises for this rank, when
     /// reported: capacity, not free slots.
     pub fn max_num_seqs(self) -> Option<u64> {
         self.max_num_seqs.map(NonZeroU64::get)

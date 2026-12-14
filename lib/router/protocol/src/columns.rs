@@ -120,7 +120,7 @@ impl WorkerInfo {
         self.capacity.total_kv_blocks()
     }
 
-    /// Maximum concurrent sequences (requests) the worker advertises for this rank, when
+    /// Maximum concurrent sequences the worker advertises for this rank, when
     /// reported: capacity, not free slots.
     #[inline]
     pub fn max_num_seqs(&self) -> Option<u64> {

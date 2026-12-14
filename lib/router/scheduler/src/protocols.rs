@@ -25,7 +25,7 @@ pub trait WorkerConfigLike {
     fn max_num_batched_tokens(&self) -> Option<u64>;
     fn total_kv_blocks(&self) -> Option<u64>;
 
-    /// Maximum concurrent sequences (requests) advertised for each data-parallel rank, if reported.
+    /// Maximum concurrent sequences advertised for each data-parallel rank, if reported.
     fn max_num_seqs(&self) -> Option<u64> {
         None
     }

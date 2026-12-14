@@ -196,7 +196,7 @@ impl CaseWorker {
         self
     }
 
-    /// Maximum concurrent sequences (requests) the worker advertises, as `WorkerInfo` reports it.
+    /// Maximum concurrent sequences the worker advertises, as `WorkerInfo` reports it.
     pub fn max_num_seqs(mut self, max_num_seqs: u64) -> Self {
         self.max_num_seqs = Some(max_num_seqs);
         self
