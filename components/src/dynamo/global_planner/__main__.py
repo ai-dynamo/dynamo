@@ -18,6 +18,7 @@ import asyncio
 import logging
 import os
 import signal
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -178,6 +179,10 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
             return  # a second signal must not interrupt the shutdown
         logger.info("%s received; stopping GlobalPlanner", sig.name)
         stop.set()
+        # Cancel here, not after main wakes: a controller wakeup that is
+        # already queued would otherwise start a new scaling operation.
+        if controller_task is not None:
+            controller_task.cancel()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -191,17 +196,16 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
 
     operations_done = asyncio.gather(*tasks)
     stop_requested = asyncio.ensure_future(stop.wait())
+    waiters: set[asyncio.Future[Any]] = {operations_done, stop_requested}
     try:
-        await asyncio.wait(
-            {operations_done, stop_requested}, return_when=asyncio.FIRST_COMPLETED
-        )
-        if operations_done.done():
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        # The signal cancels the controller, which also ends operations_done.
+        if not stop.is_set():
             await operations_done
             return
-        # Stop scaling first so no Kubernetes write starts after the signal;
-        # an in-flight call is bounded by its HTTP timeout.
+        # Let the controller stop before the endpoints; an in-flight
+        # Kubernetes call is bounded by its HTTP timeout.
         if controller_task is not None:
-            controller_task.cancel()
             await asyncio.wait([controller_task])
         runtime.shutdown()
         _, pending = await asyncio.wait(serve_tasks, timeout=_SERVE_STOP_TIMEOUT_S)
@@ -210,6 +214,12 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
                 "GlobalPlanner endpoints did not stop within %.0f s; cancelling",
                 _SERVE_STOP_TIMEOUT_S,
             )
+        # A failure during the stop must still fail the process.
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    raise error
         logger.info("GlobalPlanner stopped")
     finally:
         stop_requested.cancel()

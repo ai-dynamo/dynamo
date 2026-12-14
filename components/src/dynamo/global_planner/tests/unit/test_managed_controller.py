@@ -497,11 +497,14 @@ class Endpoint:
             self.runtime.registered.set()
         # Like the real runtime, serving ends only when the runtime shuts down.
         await self.runtime.stopped.wait()
+        if self.runtime.drain_error is not None:
+            raise self.runtime.drain_error
 
 
 class Runtime:
     def __init__(self, endpoint_count=3):
         self.endpoint_count = endpoint_count
+        self.drain_error = None
         self.endpoints = {}
         self.registered = asyncio.Event()
         self.stopped = asyncio.Event()
@@ -628,3 +631,29 @@ async def test_entrypoint_stops_on_signal(policy, capacity, monkeypatch, sig, st
     assert capacity.writes == writes
     if state != "legacy":
         assert controller.phase == "recovery_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_entrypoint_signal_stop_reports_drain_failure(
+    policy, capacity, monkeypatch
+):
+    """An endpoint that fails while draining after a signal must fail main,
+    not end it as a clean stop."""
+    original = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    runtime.drain_error = RuntimeError("drain failed")
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        os.kill(os.getpid(), signal.SIGTERM)
+        with pytest.raises(RuntimeError, match="drain failed"):
+            await asyncio.wait_for(task, 5)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        signal.signal(signal.SIGTERM, original)
+    assert runtime.shutdowns == 1
