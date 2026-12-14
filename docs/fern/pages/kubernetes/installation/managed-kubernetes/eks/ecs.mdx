@@ -99,7 +99,7 @@ Please follow steps below to create this task
 |ETCD_ENDPOINTS|Value|http://IP_ADDRESS:2379|
 |NATS_SERVER|Value|nats://IP_ADDRESS:4222|
 - Docker configuration
-Set **Entry point** to `sh,-c`. Enter the following script as one **Command** entry. It forwards shutdown signals to both processes and waits for them to exit.
+Set **Entry point** to `sh,-c`. The console's **Command** field takes a single line, so create this task from [`task_definition_frontend.json`](https://github.com/ai-dynamo/dynamo/blob/main/examples/deployments/ECS/task_definition_frontend.json) with **Create new task definition with JSON** instead of typing the command. Its command runs the following script, which forwards shutdown signals to both processes and waits for them to exit.
 
 ```bash
 cd examples/backends/vllm || exit
