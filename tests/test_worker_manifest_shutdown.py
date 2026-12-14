@@ -53,6 +53,16 @@ def test_recipe_and_gaie_workers_replace_the_shell():
                     for match in WORKER.finditer(arg):
                         if not arg[: match.start()].rstrip().endswith("exec"):
                             violations.append(str(path.relative_to(REPO_ROOT)))
+    # Benchmark templates contain placeholders for entire YAML blocks.
+    for path in sorted(
+        (REPO_ROOT / "benchmarks/frontend/dgd/templates").glob("*.yaml")
+    ):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for match in WORKER.finditer(line):
+                if not line[: match.start()].rstrip().endswith("exec"):
+                    violations.append(str(path.relative_to(REPO_ROOT)))
     assert not violations, "Worker commands need exec: " + ", ".join(violations)
 
 

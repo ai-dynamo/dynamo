@@ -154,7 +154,7 @@ spec:
             - -c
           args:
             - >-
-              python3 -m dynamo.vllm
+              exec python3 -m dynamo.vllm
               --model Qwen/Qwen3-32B
               --quantization fp8
               --kv-cache-dtype fp8
@@ -246,7 +246,7 @@ spec:
             - -c
           args:
             - >-
-              python3 -m dynamo.vllm
+              exec python3 -m dynamo.vllm
               --model Qwen/Qwen3-32B
               --quantization fp8
               --kv-cache-dtype fp8
