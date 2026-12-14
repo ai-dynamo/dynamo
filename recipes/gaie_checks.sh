@@ -16,8 +16,6 @@
 set -Eeuo pipefail
 
 # ===== Namespace ensure =====
-# The documented GAIE flow sets NAMESPACE explicitly; the fallback matches the installer.
-: "${NAMESPACE:=default}"
 : "${GATEWAY_NAMESPACE:=${AGW_NAMESPACE:-agentgateway-system}}"
 : "${GATEWAY_CONTROLLER_NAMESPACE:=${AGW_NAMESPACE:-agentgateway-system}}"
 
