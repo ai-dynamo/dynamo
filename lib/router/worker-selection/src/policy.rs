@@ -1093,7 +1093,6 @@ mod selection_trace_tests {
             .collect()
     }
 
-    /// A trace of a policy whose scorers read no cache or load input.
     fn cost_only_trace(
         rows: &[ScoredWorkerCandidate],
         selected_row: usize,
