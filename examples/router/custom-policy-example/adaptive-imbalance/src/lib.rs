@@ -550,39 +550,36 @@ mod tests {
     }
 
     #[test]
-    fn scorer_publishes_advertised_max_num_seqs_for_saturation_hold() {
+    fn scorer_publishes_each_observed_worker_with_its_advertised_max_num_seqs() {
         let (shared, policy) =
             adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
 
+        let worker = || CaseWorker::new().total_kv_blocks(1024);
         SelectionCase::new(16, 16)
-            .worker(
-                1,
-                CaseWorker::new()
-                    .total_kv_blocks(1024)
-                    .max_num_seqs(32)
-                    .active_requests(30),
-            )
-            .worker(
-                2,
-                CaseWorker::new()
-                    .total_kv_blocks(1024)
-                    .max_num_seqs(32)
-                    .active_requests(31),
-            )
+            .worker(1, worker().max_num_seqs(32).active_requests(30))
+            .worker(2, worker().max_num_seqs(64).active_requests(5))
+            .worker(3, worker().active_requests(7))
+            .worker(4, worker().max_num_seqs(128).without_load_observation())
             .select(&policy)
             .unwrap();
 
         let snapshot = shared.load_snapshot();
-        assert_eq!(snapshot.slot_capacities, vec![Some(32), Some(32)]);
-
-        let (set, _) = load_aware_baseline(0.0);
-        let mut controller =
-            controller::Controller::new(&Parameters::default(), state::Weights::baseline(set));
-        let update = controller
-            .tick(&snapshot, std::time::Instant::now())
-            .expect("advertised max_num_seqs engages saturation hold without YAML slot_capacity");
-        assert!(update.saturated);
-        assert_eq!(update.transition, Some(controller::Transition::Engaged));
+        assert_eq!(
+            snapshot.active_requests.len(),
+            snapshot.slot_capacities.len()
+        );
+        let mut published: Vec<_> = snapshot
+            .active_requests
+            .iter()
+            .copied()
+            .zip(snapshot.slot_capacities.iter().copied())
+            .collect();
+        published.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(
+            published,
+            vec![(5.0, Some(64)), (7.0, None), (30.0, Some(32))],
+            "each observed worker's load is paired with its own capacity; worker 4 is unobserved"
+        );
     }
 
     #[test]

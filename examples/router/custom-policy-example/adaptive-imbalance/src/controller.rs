@@ -544,6 +544,61 @@ mod tests {
         assert!(u.saturated);
     }
 
+    /// One tick on a fresh snapshot that carries each worker's advertised capacity.
+    fn tick_advertised(
+        c: &mut Controller,
+        active: &[f64],
+        capacities: &[Option<u64>],
+    ) -> Option<Update> {
+        let now = Instant::now();
+        let snapshot = LoadSnapshot {
+            active_requests: active.to_vec(),
+            slot_capacities: capacities.to_vec(),
+            taken_at: Some(now),
+        };
+        c.tick(&snapshot, now)
+    }
+
+    #[test]
+    fn yaml_slot_capacity_wins_over_the_advertised_max_num_seqs() {
+        // 29 to 32 in flight is full against the advertised 32, but not against the YAML's 64.
+        let p = Parameters {
+            slot_capacity: Some(64),
+            ..params()
+        };
+        let mut c = Controller::new(&p, baseline());
+        for _ in 0..20 {
+            assert!(tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4]).is_none());
+        }
+        assert!(!c.engaged());
+    }
+
+    #[test]
+    fn each_worker_is_full_against_its_own_advertised_capacity() {
+        // 30 in flight fills a 32-slot worker but not a 64-slot one, and 10 fills neither. One
+        // tick on these samples stays below enter_threshold, so only a full worker engages.
+        for (active, capacities, full) in [
+            ([30.0, 10.0], [Some(64), Some(32)], false),
+            ([30.0, 10.0], [None, Some(32)], false),
+            ([30.0, 10.0], [Some(32), Some(64)], true),
+            ([10.0, 30.0], [Some(64), Some(32)], true),
+            ([10.0, 30.0], [Some(32), None], false),
+        ] {
+            let mut c = Controller::new(&params(), baseline());
+            let update = tick_advertised(&mut c, &active, &capacities);
+            assert_eq!(
+                c.engaged(),
+                full,
+                "active={active:?} capacities={capacities:?}"
+            );
+            assert_eq!(
+                update.is_some_and(|u| u.saturated),
+                full,
+                "active={active:?} capacities={capacities:?}"
+            );
+        }
+    }
+
     #[test]
     fn missing_snapshot_keeps_the_baseline() {
         let mut c = Controller::new(&params(), baseline());
