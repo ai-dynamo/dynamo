@@ -587,7 +587,7 @@ where
             }
             retries_left = 0;
         }
-        if !crate::routing_policy::execution_requirements(&preprocessed_request).allows_replay {
+        if !crate::lora_routing::allows_replay(&preprocessed_request) {
             retries_left = 0;
             preprocessed_request.migration_state = None;
         }
@@ -674,7 +674,7 @@ where
         };
         // Check if this is a migratable error that should trigger stream recreation.
         let Some(migration_error) = migratable_error_in_chain(err) else {
-            tracing::warn!(error = %err, "Migration eligibility had no semantic error");
+            tracing::warn!(class = %err.class(), reason = %err.reason(), "Migration eligibility had no semantic error");
             return None;
         };
         if !self.attempts.has_remaining() {
@@ -700,13 +700,14 @@ where
                 self.active_route_trace.clone(),
             );
         }
-        tracing::warn!(error = %err, "Stream disconnected, recreating stream");
+        tracing::warn!(class = %err.class(), reason = %err.reason(), "Stream disconnected, recreating stream");
         let migration_event =
             MigrationEvent::new(frontend_service::migration_type::ONGOING_REQUEST);
         // NOTE: Delegate exhaustion to new_stream so retry accounting has one owner.
         // When no replacement is established, preserve the triggering stream error.
         if let Err(err) = self.new_stream(Some(migration_event)).await {
-            tracing::warn!(error = ?err, "Cannot recreate stream");
+            let error = DynamoError::from(err.as_ref());
+            tracing::warn!(class = %error.class(), reason = %error.reason(), "Cannot recreate stream");
         } else {
             self.release_replay_prompt_if_final();
             return None;
@@ -775,7 +776,7 @@ where
                 self.request.migration_link = Some(link.clone());
             }
             let mut request = Context::with_id_and_metadata(
-                self.request.clone(),
+                replay_request(&self.request, (attempt > 0).then_some(self.prompt_len)),
                 self.context.id().to_string(),
                 self.metadata.clone(),
             );
@@ -883,7 +884,8 @@ where
                 }
                 Err(err) if is_migratable_for_request(&self.request, err.as_ref()) => {
                     let Some(migration_error) = migratable_error_in_chain(err.as_ref()) else {
-                        tracing::warn!(error = %err, "Migration eligibility had no semantic error");
+                        let error = DynamoError::from(err.as_ref());
+                        tracing::warn!(class = %error.class(), reason = %error.reason(), "Migration eligibility had no semantic error");
                         return Err(err);
                     };
                     let reason = migration_error.error_type();
@@ -912,7 +914,7 @@ where
                         frontend_service::migration_type::NEW_REQUEST,
                         Some(route_trace),
                     );
-                    tracing::warn!(error = %err, "Creating new stream, retrying");
+                    tracing::warn!(class = %migration_error.class(), reason = %migration_error.reason(), "Creating new stream, retrying");
                 }
                 Err(err) => {
                     let outcome =
@@ -1114,6 +1116,28 @@ where
     }
 }
 
+/// Reconstruct the logical multimodal prefix on the outgoing attempt. The stored
+/// routing prompt remains the original, even across multiple retries.
+fn replay_request(
+    request: &PreprocessedRequest,
+    original_prompt_len: Option<usize>,
+) -> PreprocessedRequest {
+    let mut attempt_request = request.clone();
+    if let Some(prompt_len) = original_prompt_len
+        && let Some(mm) = attempt_request.mm_routing_info.as_mut()
+        && !mm.routing_token_ids.is_empty()
+        && let Some(replayed) = attempt_request.token_ids.get(prompt_len..)
+        && !replayed.is_empty()
+    {
+        if mm.expanded_prompt_len > 0 {
+            mm.routing_token_ids.truncate(mm.expanded_prompt_len);
+        }
+        mm.routing_token_ids.extend_from_slice(replayed);
+        mm.expanded_prompt_len = mm.routing_token_ids.len();
+    }
+    attempt_request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,6 +1158,98 @@ mod tests {
     use tokio::sync::mpsc;
 
     const TEST_MODEL: &str = "test-model";
+
+    #[tokio::test]
+    async fn migration_warnings_keep_worker_diagnostics_private() {
+        use std::{fmt::Write as _, sync::Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
+
+        const SECRET: &str = "opaque:///private?token=migration-secret";
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, "{}={value:?} ", field.name()).unwrap();
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> Layer<S> for Capture {
+            fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    self.0.lock().unwrap().push(fields.0);
+                }
+            }
+        }
+        struct FailingWorker {
+            dispatch: bool,
+            calls: Arc<AtomicU32>,
+        }
+        #[async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+            for FailingWorker
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<BackendOutput>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let error = DynamoError::builder()
+                    .error_type(ErrorType::Disconnected)
+                    .diagnostic(SECRET)
+                    .build();
+                if self.dispatch {
+                    return Err(error.into());
+                }
+                Ok(ResponseStream::new(
+                    Box::pin(stream::iter(vec![Annotated::from_err(error)])),
+                    request.context(),
+                ))
+            }
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let subscriber = tracing_subscriber::registry().with(Capture(captured.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            futures::executor::block_on(async {
+                for (runtime, dispatch) in [(true, false), (false, true)] {
+                    let mut request = create_mock_request(1);
+                    if runtime {
+                        request.routing_mut().runtime_lora.lora_resolution_version =
+                            Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION);
+                    }
+                    let calls = Arc::new(AtomicU32::new(0));
+                    let result = RetryManager::build(
+                        Arc::new(Controller::new(uuid::Uuid::new_v4().to_string())),
+                        BTreeMap::new(),
+                        request,
+                        Arc::new(FailingWorker {
+                            dispatch,
+                            calls: calls.clone(),
+                        }),
+                        1,
+                        None,
+                        Arc::new(TEST_MODEL.into()),
+                        Arc::new(Metrics::new()),
+                        None,
+                    )
+                    .await;
+                    if dispatch {
+                        assert!(result.is_err());
+                        assert_eq!(calls.load(Ordering::SeqCst), 2);
+                    } else {
+                        assert!(result.unwrap().next().await.unwrap().is_error());
+                        assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    }
+                }
+            })
+        });
+        let warnings = captured.lock().unwrap().join("\n");
+        assert!(warnings.contains("Stream disconnected, recreating stream"));
+        assert!(warnings.contains("Creating new stream, retrying"));
+        assert!(!warnings.contains(SECRET), "{warnings}");
+    }
 
     fn migration_duration_count(metrics: &Metrics, migration_type: &str, outcome: &str) -> u64 {
         metrics.get_migration_duration_sample_count(TEST_MODEL, migration_type, outcome)
@@ -2351,7 +2467,10 @@ mod tests {
         let mut request = create_mock_request(1);
         request.routing = Some(RoutingHints {
             lora_name: Some("dyn-lora-0123456789abcdef0123456789abcdef".to_string()),
-            lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+            runtime_lora: dynamo_frontend_protocols::worker::lora::RuntimeLoraHints {
+                lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+                ..Default::default()
+            },
             ..Default::default()
         });
         let context = Arc::new(Controller::new(context_id));
@@ -2645,6 +2764,28 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn multimodal_retry_replaces_padding_with_replayed_tokens() {
+        use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
+        let mut request = create_mock_request(8);
+        let prompt_len = request.token_ids.len();
+        request.mm_routing_info = Some(MmRoutingInfo {
+            routing_token_ids: vec![1, 2, 3, 4, 5, 6, 0, 0],
+            expanded_prompt_len: 6,
+            block_mm_infos: vec![None, None],
+        });
+        assert_eq!(request.logical_routing_len(), 6);
+        for token in [7, 8, 9] {
+            Arc::make_mut(&mut request.token_ids).push(token);
+            let attempt = replay_request(&request, Some(prompt_len));
+            assert_eq!(attempt.logical_routing_len(), token as usize);
+            let (tokens, infos) = attempt.block_mm_routing_info();
+            assert_eq!(tokens, (1..=token).collect::<Vec<_>>());
+            assert_eq!(infos.unwrap().len(), 2);
+        }
+        assert_eq!(request.logical_routing_len(), 6);
     }
 
     /// Test case 3: Ongoing request migration

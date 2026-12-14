@@ -13,8 +13,8 @@ pub(super) mod file;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NamespaceSelection {
-    pub scope: NamespaceScope,
-    pub revision: Option<String>,
+    pub(crate) scope: NamespaceScope,
+    pub(crate) revision: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,11 +53,13 @@ pub(crate) trait NamespaceSource: Send {
     fn updates(self: Box<Self>, cancel: CancellationToken) -> NamespaceUpdates;
 }
 
+/// Revision and last error of the namespaces a Relay is watching.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PoolRelaySourcesStatus {
-    pub desired_revision: Option<String>,
-    pub applied_revision: Option<String>,
-    pub count: usize,
-    pub last_error: Option<String>,
+    pub(crate) desired_revision: Option<String>,
+    pub(crate) applied_revision: Option<String>,
+    pub(crate) count: usize,
+    pub(crate) last_error: Option<String>,
 }

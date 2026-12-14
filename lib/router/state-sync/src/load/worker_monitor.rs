@@ -16,6 +16,7 @@ use crate::load::RouterLoadSource;
 use crate::load::metrics_subscriber::KvMetricsSubscriber;
 use crate::load::routing_load::SchedulerLoadReceiver;
 use crate::metrics::WORKER_LOAD_METRICS;
+use dynamo_metrics::format_instance_id_label;
 use dynamo_metrics::request::{
     UNSET_DP_RANK_LABEL, WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE,
     WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE, WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE,
@@ -31,11 +32,11 @@ use crate::runtime_configs::runtime_config_watch;
 /// This removes metrics with the given worker_id, dp_rank, and worker_type label combination.
 /// Called when workers are removed to prevent stale metrics from accumulating.
 fn cleanup_worker_metrics(worker_id: u64, dp_ranks: &[u32], worker_type: &str) {
-    let worker_id_str = worker_id.to_string();
+    let worker_id_str = format_instance_id_label(worker_id);
     for dp_rank in dp_ranks {
-        WORKER_LOAD_METRICS.remove(worker_id, *dp_rank, worker_type);
         let dp_rank_str = dp_rank.to_string();
         let labels = &[worker_id_str.as_str(), dp_rank_str.as_str(), worker_type];
+        WORKER_LOAD_METRICS.remove_by_labels(labels);
         let _ = WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE.remove_label_values(labels);
         let _ = WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE.remove_label_values(labels);
         let _ = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.remove_label_values(labels);
@@ -1893,7 +1894,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_every_load_series_for_the_worker_ranks() {
+    fn cleanup_removes_load_and_timing_metrics_for_the_worker_ranks() {
         use dynamo_slot_tracker::host::LocalWorkerLoad;
         use prometheus::core::Collector;
 
@@ -1907,13 +1908,27 @@ mod tests {
         for dp_rank in [0, 1] {
             WORKER_LOAD_METRICS.observe(WORKER_ID, dp_rank, "decode", load);
         }
+        for rank in ["0", "1", super::UNSET_DP_RANK_LABEL] {
+            let labels = &["10696", rank, "decode"];
+            super::WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
+                .with_label_values(labels)
+                .set(1.0);
+            super::WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
+                .with_label_values(labels)
+                .set(1);
+            super::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
+                .with_label_values(labels)
+                .set(1.0);
+        }
         let worker_series = || {
-            let worker_id = WORKER_ID.to_string();
             let m = &*WORKER_LOAD_METRICS;
             [
                 m.active_decode_blocks.collect(),
                 m.active_prefill_tokens.collect(),
                 m.active_requests.collect(),
+                super::WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE.collect(),
+                super::WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE.collect(),
+                super::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.collect(),
             ]
             .into_iter()
             .flatten()
@@ -1922,11 +1937,11 @@ mod tests {
                 metric
                     .get_label()
                     .iter()
-                    .any(|label| label.name() == "worker_id" && label.value() == worker_id)
+                    .any(|label| label.name() == "worker_id" && label.value() == "10696")
             })
             .count()
         };
-        assert_eq!(worker_series(), 2 * (1 + 1 + 2));
+        assert_eq!(worker_series(), 2 * (1 + 1 + 2) + 3 * 3);
 
         cleanup_worker_metrics(WORKER_ID, &[0, 1], "decode");
         assert_eq!(worker_series(), 0);

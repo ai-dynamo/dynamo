@@ -26,8 +26,7 @@ mod topology;
 pub mod wan;
 
 pub use host::{
-    DEFAULT_EXPECTED_UNIQUE_BLOCKS, PoolRelay, PoolRelayConfig, PoolRelayError, PoolRelayHealth,
-    PoolRelayProducerConfig, PoolRelaySources,
+    PoolRelay, PoolRelayConfig, PoolRelayHealth, PoolRelayProducerConfig, PoolRelaySources,
 };
 #[cfg(feature = "ckf-diagnostics")]
 pub use host::{
@@ -36,18 +35,6 @@ pub use host::{
     PoolRelayMemberStats, PoolRelayMemoryStats, PoolRelayPublicationStats, PoolRelayRecoveryStats,
     PoolRelayStats,
 };
-pub use identity::{
-    CanonicalModelId, CanonicalModelIdError, CanonicalModelRegistration, KvQueryHashFormat,
-    KvQuerySemantics, KvQuerySemanticsError, ModelAlias, ModelAliasError, ModelTarget,
-    PoolCatalogSnapshot, PoolDescriptor, PoolIdentitySources, PoolRelayIdentity, WorkerRole,
-};
-pub use load::PoolLoadSnapshot;
+pub use namespace_source::PoolRelaySourcesStatus;
 pub use namespace_source::discovery::PoolRelayDiscoveryConfig;
-pub use namespace_source::{PoolRelaySourcesStatus, file::PoolRelaySourcesFile};
-pub use publication::{
-    PoolPublicationStream, PublicationError, PublicationErrorKind, PublicationFrame,
-    PublicationFrameKind, RelayPublicationSource,
-};
-pub use topology::{
-    AdapterReadiness, TopologyEntry, TopologyMember, TopologyReadinessState, TopologySnapshot,
-};
+pub use namespace_source::file::PoolRelaySourcesFile;

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_runtime::error::DynamoError;
+use dynamo_error::DynamoError;
 use futures::Stream;
 
 use crate::openai::stream_aggregator::collect_unary_stream;

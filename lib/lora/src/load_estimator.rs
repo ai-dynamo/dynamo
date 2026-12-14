@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use dynamo_slot_tracker::host::{ActiveSequenceEvent, ActiveSequenceEventData};
 
 use crate::config::PredictorType;
 use crate::predictor::{EmaPredictor, LoadPredictor};
@@ -448,17 +447,35 @@ impl LoadEstimator {
             .clear();
     }
 
-    pub fn handle_event(&self, event: ActiveSequenceEvent) {
-        if let Some(lora_name) = event.lora_name {
-            match event.data {
-                ActiveSequenceEventData::AddRequest { .. } => {
-                    self.increment_load(&lora_name);
-                }
-                ActiveSequenceEventData::Free => {
-                    self.decrement_load(&lora_name);
-                }
-                ActiveSequenceEventData::MarkPrefillCompleted => {}
-            }
+    /// Restore a peer's live request without inventing a new arrival.
+    pub fn increment_inflight(&self, lora_name: &str) {
+        if let Some(entry) = self.data.get(lora_name) {
+            entry.value().active_count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let cfg = self.config.read();
+        let num_buckets = cfg.num_buckets();
+        let bucket_duration = cfg.bucket_duration();
+        drop(cfg);
+        self.data
+            .entry(lora_name.to_string())
+            .and_modify(|data| {
+                data.active_count.fetch_add(1, Ordering::Relaxed);
+            })
+            .or_insert_with(|| LoraLoadData {
+                active_count: AtomicUsize::new(1),
+                rate_counter: BucketedRateCounter::new(
+                    num_buckets,
+                    bucket_duration,
+                    Instant::now(),
+                ),
+            });
+    }
+
+    /// Record a delayed first arrival for an already tracked peer request.
+    pub fn record_arrival(&self, lora_name: &str) {
+        if let Some(entry) = self.data.get(lora_name) {
+            entry.value().rate_counter.record(Instant::now());
         }
     }
 
@@ -646,7 +663,18 @@ impl Default for LoadEstimator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_router_protocol::worker::WorkerWithDpRank;
+
+    #[test]
+    fn restoring_inflight_does_not_record_an_arrival() {
+        let estimator = LoadEstimator::new();
+        estimator.increment_inflight("adapter");
+        estimator.increment_inflight("adapter");
+        assert_eq!(estimator.get_inflight_counts()["adapter"], 2);
+        assert!(estimator.get_raw_arrival_counts().is_empty());
+        estimator.record_arrival("adapter");
+        assert_eq!(estimator.get_inflight_counts()["adapter"], 2);
+        assert_eq!(estimator.get_raw_arrival_counts()["adapter"], 1);
+    }
 
     impl LoadEstimator {
         /// Update active counts from a snapshot; arrivals are approximated as the
@@ -691,46 +719,12 @@ mod tests {
         }
     }
 
-    fn lora_event(
-        request_id: &str,
-        lora_name: Option<&str>,
-        data: ActiveSequenceEventData,
-    ) -> ActiveSequenceEvent {
-        ActiveSequenceEvent {
-            request_id: request_id.to_string(),
-            worker: WorkerWithDpRank::new(1, 0),
-            data,
-            router_id: 7,
-            origin: Default::default(),
-            lora_name: lora_name.map(str::to_string),
-        }
-    }
-
-    fn add_request() -> ActiveSequenceEventData {
-        ActiveSequenceEventData::AddRequest {
-            token_sequence: None,
-            track_prefill_tokens: false,
-            expected_output_tokens: None,
-            prefill_load_hint: None,
-        }
-    }
-
     #[test]
-    fn mixed_sequence_events_update_load_in_order() {
+    fn booking_demand_updates_load_in_order() {
         let estimator = LoadEstimator::new();
-        for event in [
-            lora_event("alpha", Some("alpha"), add_request()),
-            lora_event(
-                "alpha",
-                Some("alpha"),
-                ActiveSequenceEventData::MarkPrefillCompleted,
-            ),
-            lora_event("beta", Some("beta"), add_request()),
-            lora_event("alpha", Some("alpha"), ActiveSequenceEventData::Free),
-            lora_event("base", None, add_request()),
-        ] {
-            estimator.handle_event(event);
-        }
+        estimator.increment_load("alpha");
+        estimator.increment_load("beta");
+        estimator.decrement_load("alpha");
         assert_eq!(
             estimator.get_inflight_counts(),
             HashMap::from([("beta".into(), 1)])

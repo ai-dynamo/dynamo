@@ -16,6 +16,8 @@ areas:
   - lib/frontend/llm/src/entrypoint/
   - lib/frontend/llm/src/entrypoint/input.rs
   - lib/frontend/llm/src/entrypoint/input/
+  - lib/frontend/llm/src/frontend_input.rs
+  - lib/frontend/llm/src/frontend_input/
   - lib/frontend/llm/src/grpc.rs
   - lib/frontend/llm/src/grpc/
   - lib/frontend/llm/src/grpc/protos/
@@ -34,7 +36,6 @@ areas:
   - lib/lora/
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
-  - lib/frontend/preprocessor/src/tools/
   - lib/frontend/protocols/
   - lib/frontend/protocols/src/lib.rs
   - lib/frontend/protocols/src/
@@ -43,8 +44,7 @@ areas:
   - lib/frontend/protocols/src/worker/
   - lib/frontend/protocols/src/openai.rs
   - lib/frontend/protocols/src/openai/
-  - lib/model-card/src/parser_family.rs
-  - lib/model-card/src/tensor_model.rs
+  - lib/model-card-types/
   - lib/frontend/preprocessor/tests/test_reasoning_parser.rs
   - lib/frontend/preprocessor/tests/test_streaming_tool_parsers.rs
   - tests/frontend/
@@ -232,6 +232,7 @@ areas:
   - examples/custom_backend/
   - lib/backends/common/
   - lib/backends/common/examples/
+  - lib/backends/plugins/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md
@@ -247,6 +248,7 @@ areas:
   - lib/frontend/preprocessor/
   - lib/frontend/preprocessor/src/backend.rs
   - lib/router/state-sync/
+  - lib/router/state-sync-core/
   - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
@@ -312,6 +314,7 @@ areas:
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
   path_globs:
+  - lib/ft-controller/
   - tests/fault_tolerance/
   - tests/fault_tolerance/cancellation/
   - tests/fault_tolerance/deploy/
@@ -560,6 +563,8 @@ shared:
 - glob: Cargo.lock
   owners:
   - ops
+  - frontend
+  - router
   - runtime
 - glob: Cargo.toml
   owners:
@@ -1117,11 +1122,20 @@ shared:
   owners:
   - frontend
   - epp
+- glob: lib/frontend/llm/src/frontend_input/engine_config.rs
+  owners:
+  - frontend
+  - epp
 - glob: lib/model-card/src/router_config.rs
   owners:
   - runtime
   - frontend
 - glob: lib/frontend/llm/src/http/service/busy_threshold.rs
+  owners:
+  - frontend
+  - kv-memory
+  - epp
+- glob: lib/frontend/llm/src/frontend_input/busy_threshold.rs
   owners:
   - frontend
   - kv-memory
@@ -1135,6 +1149,10 @@ shared:
   - frontend
   - epp
 - glob: lib/frontend/llm/src/http/service/metrics.rs
+  owners:
+  - frontend
+  - observability
+- glob: lib/frontend/llm/src/frontend_input/metrics_reg.rs
   owners:
   - frontend
   - observability
@@ -1303,6 +1321,10 @@ shared:
   owners:
   - backend-vllm
   - sidecar
+- glob: lib/backends/robot-policy/
+  owners:
+  - frontend
+  - sidecar
 - glob: lib/backends/sglang/
   owners:
   - backend-sglang
@@ -1327,15 +1349,18 @@ shared:
   owners:
   - runtime
   - sidecar
-- glob: tests/deploy/
-  owners:
-  - ops
-  - operator
 - glob: tests/deploy/test_dynamocheckpoint.py
   owners:
-  - ops
   - operator
   - gms
+- glob: tests/deploy/test_vcluster_kubectl.py
+  owners:
+  - ops
+  - operator
+- glob: tests/deploy/vcluster_utils.py
+  owners:
+  - ops
+  - operator
 - glob: tests/fault_tolerance/cancellation/utils.py
   owners:
   - fault-tolerance
