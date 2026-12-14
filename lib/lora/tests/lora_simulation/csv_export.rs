@@ -63,6 +63,13 @@ fn test_export_csv() {
         "scenario,algorithm,seed,tick,adapter_loads,adapter_unloads,adapter_churn,route_churn,requests,hits,hit_rate,active_loras,routing_entries,cold_start_entries,mean_occupancy,max_occupancy,worker_load_cov,solve_ms,overflow_count"
     )
     .unwrap();
+    let mut placements =
+        fs::File::create(v2_out_dir.join("placements.csv")).expect("create v2 placements csv");
+    writeln!(
+        placements,
+        "scenario,algorithm,seed,tick,adapter,replica_factor,is_active,worker_id_dp_rank_pairs"
+    )
+    .unwrap();
     let mut summary =
         fs::File::create(v2_out_dir.join("summary.csv")).expect("create v2 summary csv");
     writeln!(
@@ -261,6 +268,27 @@ fn test_export_csv() {
                     metrics.per_tick_overflow_count[tick],
                 )
                 .unwrap();
+                for placement in &metrics.per_tick_placements[tick] {
+                    let worker_pairs = placement
+                        .workers
+                        .iter()
+                        .map(|worker| format!("{}:{}", worker.worker_id, worker.dp_rank))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    writeln!(
+                        placements,
+                        "{},{},{},{},{},{},{},{}",
+                        name,
+                        metrics.algorithm,
+                        config.seed,
+                        tick,
+                        placement.lora_name,
+                        placement.replica_factor,
+                        placement.is_active,
+                        worker_pairs,
+                    )
+                    .unwrap();
+                }
             }
 
             let total_loads: usize = metrics.per_tick_adapter_loads.iter().sum();

@@ -32,9 +32,10 @@ ARG VLLM_OMNI_REF
 ARG TRANSFORMERS_VERSION
 ARG TOKENIZERS_VERSION
 {% endif -%}
-ARG NIXL_REF
 {% if device == "cuda" %}
 ARG CUDA_MAJOR
+{% else %}
+ARG NIXL_REF
 {% endif %}
 ARG MODELEXPRESS_VERSION
 
@@ -68,20 +69,14 @@ ENV LD_LIBRARY_PATH=${NIXL_LIB_DIR}:${NIXL_PLUGIN_DIR}:/usr/local/ucx/lib:/usr/l
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 {% else %}
-# Expose libnixl.so from the upstream nixl-cu${CUDA_MAJOR} PyPI wheel through a
-# stable prefix so non-Python consumers use the same NIXL copy that Python imports.
-# This keeps Rust nixl-sys dlopen("libnixl.so") from falling into stub mode in
-# processes that do not import the nixl Python package first.
-ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
+# Register the upstream nixl-cu${CUDA_MAJOR} wheel's libraries with the loader
+# and expose them at a stable prefix, so non-Python consumers (Rust nixl-sys)
+# use the same NIXL copy that Python imports.
 ENV NIXL_PREFIX=/opt/dynamo/nixl \
     NIXL_LIB_DIR=/opt/dynamo/nixl \
     NIXL_PLUGIN_DIR=/opt/dynamo/nixl/plugins
-COPY --chmod=755 container/deps/vllm/install_nixl_from_wheel.sh /usr/local/bin/install_nixl_from_wheel
-RUN install_nixl_from_wheel \
-    --cuda-major "${CUDA_MAJOR}" \
-    --site-packages "${SITE_PACKAGES}" \
-    --prefix "${NIXL_PREFIX}" \
-    --skip-headers
+RUN --mount=type=bind,source=./container/deps/register_nixl_libs.py,target=/tmp/register_nixl_libs.py,readonly \
+    python3 /tmp/register_nixl_libs.py --cuda-major "${CUDA_MAJOR}" --link "${NIXL_PREFIX}"
 ENV LD_LIBRARY_PATH=${NIXL_LIB_DIR}:${NIXL_PLUGIN_DIR}:${LD_LIBRARY_PATH:-}
 {% endif %}
 
@@ -92,9 +87,8 @@ COPY --from=dynamo_base /opt/uv/bin/uv /opt/uv/bin/uvx /opt/uv/bin/
 ENV PATH=/opt/uv/bin:${PATH}
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
-
-{% include "templates/verify_ca_certificates.Dockerfile" %}
+    rm -rf /var/lib/apt/lists/* && \
+    {% include "templates/verify_ca_certificates.Dockerfile" %}
 
 ENV GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt
 
@@ -136,12 +130,33 @@ RUN apt-get update && \
 {% endif %}
 
 # Create dynamo user with group 0 for OpenShift compatibility.
+{%- if variant == "enterprise" %}
+# The base image already occupies UID 1000 with its own service account, so take
+# the entry over by renaming it rather than deleting it. `userdel -r` would
+# remove a home directory the base image's runtime may still need, and a plain
+# `userdel` would strand every file that account owns at an unallocated UID.
+# Renaming keeps those files owned by the same UID, which is now `dynamo`. `-d`
+# without `-m` repoints HOME without moving the old directory, so the base
+# image's own assets stay in place.
+#
+# The occupant is resolved via getent rather than hardcoded by name: the account
+# name has changed across base image releases, and a stale literal would
+# silently skip the rename and fail the assertion below.
+RUN occupant="$(getent passwd 1000 | cut -d: -f1 || true)" \
+    && if [ -z "${occupant}" ]; then \
+        useradd -u 1000 -m -s /bin/bash -g 0 dynamo; \
+    elif [ "${occupant}" != "dynamo" ]; then \
+        usermod -l dynamo -d /home/dynamo -s /bin/bash -g 0 "${occupant}"; \
+    fi \
+    && [ "$(id -u dynamo)" -eq 1000 ] \
+{%- else %}
 # Pin -u 1000 explicitly: the vllm/vllm-openai >=0.22 image ships a `vllm` user at
 # UID 2000, so after freeing 1000 (ubuntu) useradd would otherwise auto-assign the
 # next-highest UID (2001) and fail the `id -u dynamo` == 1000 assertion below.
 RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     && useradd -u 1000 -m -s /bin/bash -g 0 dynamo \
     && [ `id -u dynamo` -eq 1000 ] \
+{%- endif %}
     && mkdir -p /home/dynamo/.cache/vllm /opt/dynamo \
     && ln -sf /usr/bin/python3 /usr/local/bin/python \
     && chown dynamo:0 /home/dynamo /home/dynamo/.cache /home/dynamo/.cache/vllm /opt/dynamo /workspace \
@@ -159,17 +174,17 @@ RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')
     fi
 
 {% if device != "cuda" %}
-# Copy UCX and NIXL from wheel_builder for CPU/XPU devices
+# Copy UCX and NIXL from nixl_builder for CPU/XPU devices
 # (CUDA devices use NIXL from upstream vLLM wheels)
-COPY --from=wheel_builder /usr/local/ucx /usr/local/ucx
-COPY --chown=dynamo:0 --from=wheel_builder ${NIXL_PREFIX} ${NIXL_PREFIX}
+COPY --from=nixl_builder /usr/local/ucx /usr/local/ucx
+COPY --chown=dynamo:0 --from=nixl_builder ${NIXL_PREFIX} ${NIXL_PREFIX}
 {% if device == "xpu" %}
 # XPU NIXL uses lib/x86_64-linux-gnu; copy to NIXL_LIB_DIR to ensure lib dir is populated
-COPY --chown=dynamo:0 --from=wheel_builder /opt/intel/intel_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
+COPY --chown=dynamo:0 --from=nixl_builder /opt/intel/intel_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
 {% endif %}
 # Copy NIXL Python wheels
-COPY --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
-COPY --chown=dynamo:0 --from=wheel_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
+COPY --chown=dynamo:0 --from=nixl_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
+COPY --chown=dynamo:0 --from=nixl_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
 
 # Install RDMA libraries required for UCX to find RDMA devices
 RUN apt-get update && \
@@ -245,7 +260,7 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 # Install device-specific NIXL wheels for non-CUDA devices.
-# These are custom-built in wheel_builder and required for dev builds to link against NIXL libraries.
+# These are custom-built in nixl_builder and required for dev builds to link against NIXL libraries.
 {% if device != "cuda" %}
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
@@ -263,7 +278,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     export UV_CACHE_DIR=/root/.cache/uv && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
     if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
         GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
         if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
@@ -289,6 +303,7 @@ RUN set -eux; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -299,6 +314,7 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% endif -%}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu
@@ -335,22 +351,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     uv pip install {{ pip_target }} "google-crc32c>=1.5.0"
 {% endif %}
 
-{% endif %}
-
-{% if device == "xpu" %}
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends --fix-missing \
-    #ffmpeg \
-    libsndfile1 \
-    libsm6 \
-    libxext6 \
-    libgl1 \
-    lsb-release \
-    numactl \
-    wget \
-    vim \
-    linux-libc-dev && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
 {% endif %}
 
 {% if device == "cuda" and variant != "enterprise" %}{# The enterprise base ships no distro FFmpeg stack to purge. #}
@@ -499,7 +499,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.vllm.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
-    grep -v -e '^PyNvVideoCodec' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.enterprise.txt && \
+    grep -v -e '^PyNvVideoCodec' -e '^lmcache' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.enterprise.txt && \
     uv pip install {{ pip_target }} --reinstall-package imageio-ffmpeg \
         --no-deps --requirement /tmp/requirements.vllm.enterprise.txt && \
     rm -f /tmp/requirements.vllm.enterprise.txt && \
@@ -581,7 +581,8 @@ RUN rm -rf /workspace/vllm
 # omni video-encode path, which uses the royalty-free VP9 (libvpx_vp9) encoder —
 # no H.264 is built. Direct rm makes the removal robust regardless of how the
 # base image's pip is configured; the guards fail the build if any of them survive.
-RUN set -eux; \
+RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,target=/tmp/constraints.opencv-build.txt,readonly \
+    set -eux; \
     SYS_PYTHON=/usr/bin/python3; \
     OPENCV_VERSION="$("${SYS_PYTHON}" -m pip show opencv-python-headless 2>/dev/null | awk '/^Version:/{print $2}')"; \
     if [ -z "${OPENCV_VERSION}" ]; then \
@@ -605,7 +606,9 @@ RUN set -eux; \
         test -n "${OPENCV_VERSION}" || { echo "ERROR: no cv2 remains and no opencv-python-headless or opencv-python version metadata was found to rebuild it" >&2; exit 1; }; \
         ENABLE_HEADLESS=1 ENABLE_CONTRIB=0 MAKEFLAGS="-j$(nproc)" \
         CMAKE_ARGS="-DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DVIDEOIO_ENABLE_PLUGINS=OFF -DWITH_1394=OFF -DWITH_V4L=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DENABLE_CCACHE=OFF" \
-        "${SYS_PYTHON}" -m pip install --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
+        "${SYS_PYTHON}" -m pip install \
+            --build-constraint /tmp/constraints.opencv-build.txt \
+            --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
         rm -rf /root/.cache/pip; \
     fi; \
     python3 -c "import cv2; cv2.resize"; \

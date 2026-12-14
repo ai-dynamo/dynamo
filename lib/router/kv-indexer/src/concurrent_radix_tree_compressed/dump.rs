@@ -31,6 +31,7 @@ impl ConcurrentRadixTreeCompressed {
         }
         Self::append_dump_events_from_queue(&mut events, &mut event_id, anchor_queue);
 
+        self.native_block_ids.attach_to_dump(&mut events);
         events
     }
 

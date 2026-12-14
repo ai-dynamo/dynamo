@@ -11,6 +11,8 @@
 //! corresponding entry to the macro invocation below to keep Python exceptions
 //! in sync.
 
+pub use dynamo_error::http::error_class_for_http_status;
+use dynamo_preprocessor::media::{IMAGE_FETCH_FORBIDDEN_MESSAGE, IMAGE_FETCH_NOT_FOUND_MESSAGE};
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, RetryHint};
 use dynamo_runtime::protocols::annotated::Annotated;
 use pyo3::prelude::*;
@@ -22,7 +24,7 @@ pyo3::create_exception!(dynamo._core, RouterQueueLimitExceeded, DynamoException)
 
 pub fn queue_rejection_to_pyerr(rejection: dynamo_admission::host::QueueRejection) -> PyErr {
     let error = PyErr::new::<RouterQueueLimitExceeded, _>(rejection.to_string());
-    let attributes = Python::with_gil(|py| -> PyResult<()> {
+    let attributes = Python::attach(|py| -> PyResult<()> {
         let value = error.value(py);
         value.setattr("policy_class", &rejection.policy_class)?;
         value.setattr("limit_kind", rejection.limit_kind.to_string())?;
@@ -69,7 +71,7 @@ fn routed_engine_error(error: &DynamoError, message: String) -> PyErr {
     let err = RoutedEngineError::new_err(message);
     // Without the attribute the error still raises; it only loses its class.
     if let Ok(serialized) = serde_json::to_string(error) {
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let _ = err.value(py).setattr(ROUTED_ENGINE_ERROR_ATTR, serialized);
         });
     }
@@ -103,10 +105,34 @@ pub fn routed_error_to_pyerr(err: anyhow::Error) -> PyErr {
     if let Some(message) = public_invalid_argument_message(err.as_ref()) {
         return InvalidArgument::new_err(message);
     }
-    if let Some(error) = find_dynamo_error(err.as_ref()) {
+    if let Some(error) = routed_dynamo_error(err.as_ref()) {
         return routed_engine_error(error, err.to_string());
     }
     crate::to_pyerr(err)
+}
+
+fn routed_dynamo_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a DynamoError> {
+    let error = find_dynamo_error(error)?;
+    // A worker's refusal before its stream (an overload, say) arrives
+    // behind the transport error `pre_stream_failure_error` adds. Keep the
+    // worker's class, as the HTTP frontend does for the same chain.
+    Some(if error.reason().as_str() == "transport.cannot_connect" {
+        dynamo_error::http::find_canonical_error_in_chain(error).unwrap_or(error)
+    } else {
+        error
+    })
+}
+
+/// Raise a request the frontend rejected itself as a [`RoutedEngineError`], so the details
+/// in its `DynamoError` (a context-length limit and counts) reach the client. An
+/// `InvalidArgument` keeps only a message.
+pub fn rejected_request_to_pyerr(err: anyhow::Error) -> PyErr {
+    match find_dynamo_error(err.as_ref()) {
+        Some(error) => routed_engine_error(error, err.to_string()),
+        None => crate::to_pyerr(err),
+    }
 }
 
 fn is_worker_draining(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -334,6 +360,7 @@ pub fn _raise_routed_http_error(code: u16, message: String, routed_engine: bool)
 /// Read `(code, message)` off a Python exception carrying an HTTP-style
 /// status. Accepts `.code` (matches [`HttpError`] in `http.rs`) or `.status`
 /// (matches `dynamo.common.http.HttpStatusError`) plus `.message`.
+/// Also accepts `.http_status` (matches vLLM's `GracefulHTTPError`, such as its 503).
 ///
 /// SECURITY: `.message` is diagnostic-only unless its exact value is listed in
 /// `PUBLIC_HTTP_MESSAGES`. HTTP-like exceptions can wrap remote fetch failures
@@ -341,7 +368,8 @@ pub fn _raise_routed_http_error(code: u16, message: String, routed_engine: bool)
 /// is preserved, but client renderers use the class catalog unless the message
 /// is allowlisted or the producer raised an explicitly public Dynamo exception.
 /// The allowlist is an exact match: a longer message that begins with an
-/// allowed sentence stays private.
+/// allowed sentence stays private. Exact registered runtime LoRA status/symbol
+/// pairs are also public.
 pub fn extract_http_like_error(py: Python<'_>, err: &PyErr) -> Option<(u16, String)> {
     let value = err.value(py);
     let code = value
@@ -353,35 +381,15 @@ pub fn extract_http_like_error(py: Python<'_>, err: &PyErr) -> Option<(u16, Stri
                 .getattr("status")
                 .ok()
                 .and_then(|a| a.extract::<u16>().ok())
+        })
+        .or_else(|| {
+            value
+                .getattr("http_status")
+                .ok()
+                .and_then(|a| a.extract::<u16>().ok())
         })?;
     let message = value.getattr("message").ok()?.extract::<String>().ok()?;
     Some((code, message))
-}
-
-/// Map an explicit Python HTTP exception status to Dynamo's semantic class.
-pub fn error_class_for_http_status(code: u16) -> ErrorClass {
-    match code {
-        400 => ErrorClass::InvalidRequest,
-        401 => ErrorClass::Unauthenticated,
-        403 => ErrorClass::PermissionDenied,
-        404 => ErrorClass::NotFound,
-        408 => ErrorClass::DeadlineExceeded,
-        409 => ErrorClass::Conflict,
-        413 => ErrorClass::PayloadTooLarge,
-        415 => ErrorClass::UnsupportedMedia,
-        431 => ErrorClass::PayloadTooLarge,
-        429 => ErrorClass::RateLimited,
-        499 => ErrorClass::Cancelled,
-        501 => ErrorClass::NotImplemented,
-        502 => ErrorClass::BackendProtocol,
-        503 => ErrorClass::Unavailable,
-        504 => ErrorClass::DeadlineExceeded,
-        529 => ErrorClass::CapacityExhausted,
-        402 | 405..=407 | 410..=412 | 414 | 416..=428 | 430 | 432..=498 => {
-            ErrorClass::InvalidRequest
-        }
-        _ => ErrorClass::Internal,
-    }
 }
 
 pub(crate) fn http_like_error_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
@@ -395,10 +403,13 @@ pub(crate) fn http_like_error_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<D
 /// `test_video_public_message_matches_binding_allowlist` fails if they diverge.
 const PUBLIC_HTTP_MESSAGES: &[&str] = &[
     "Unsupported video media",
+    IMAGE_FETCH_FORBIDDEN_MESSAGE,
+    IMAGE_FETCH_NOT_FOUND_MESSAGE,
     "Image exceeds the decoded pixel limit",
 ];
 
 fn build_http_like_error(code: u16, message: String) -> DynamoError {
+    let public = dynamo_lora::runtime::public_error_code(code, &message);
     let legacy_message = serde_json::json!({
         "message": &message,
         "code": code,
@@ -408,7 +419,9 @@ fn build_http_like_error(code: u16, message: String) -> DynamoError {
     let mut builder = DynamoError::builder()
         .class(error_class_for_http_status(code))
         .diagnostic(legacy_message);
-    if PUBLIC_HTTP_MESSAGES.contains(&message.as_str()) {
+    if let Some(public) = public {
+        builder = builder.public_message(public);
+    } else if PUBLIC_HTTP_MESSAGES.contains(&message.as_str()) {
         builder = builder.public_message(message);
     }
     builder.build()
@@ -522,6 +535,59 @@ mod tests {
     }
 
     #[test]
+    fn routed_dynamo_error_unwraps_only_pre_stream_transport_wrapper() {
+        use dynamo_runtime::pipeline::network::StreamPrologueError;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+
+        let overload = DynamoError::builder()
+            .error_type(ErrorClass::Backend(BackendError::WorkerOverloaded))
+            .message("overloaded at handler entry")
+            .build();
+        let pre_stream = anyhow::Error::from(pre_stream_failure_error(StreamPrologueError::new(
+            "WorkerOverloaded: overloaded at handler entry",
+            overload.clone(),
+        )))
+        .context("routed pipeline failed");
+        let bare_connect = DynamoError::builder()
+            .error_type(ErrorClass::CannotConnect)
+            .cause(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            ))
+            .build();
+        let cancelled_cause = DynamoError::builder()
+            .error_type(ErrorClass::CannotConnect)
+            .cause(DynamoError::builder().class(ErrorClass::Cancelled).build())
+            .build();
+        let internal_outer = DynamoError::builder()
+            .class(ErrorClass::Internal)
+            .cause(overload)
+            .build();
+
+        for (case, err, expected_reason) in [
+            (
+                "pre-stream overload",
+                pre_stream.as_ref(),
+                "capacity.worker_overloaded",
+            ),
+            (
+                "bare connect",
+                &bare_connect as &(dyn std::error::Error + 'static),
+                "transport.cannot_connect",
+            ),
+            (
+                "cancelled cause",
+                &cancelled_cause,
+                "transport.cannot_connect",
+            ),
+            ("non-transport outer", &internal_outer, "runtime.internal"),
+        ] {
+            let resolved = routed_dynamo_error(err).expect(case);
+            assert_eq!(resolved.reason().as_str(), expected_reason, "{case}");
+        }
+    }
+
+    #[test]
     fn legacy_worker_rejection_without_public_message_yields_generic_message() {
         let wire = serde_json::json!({
             "error_type": {"Backend": "InvalidArgument"},
@@ -557,9 +623,15 @@ mod tests {
     #[test]
     fn http_like_errors_support_semantic_and_legacy_readers() {
         for (code, expected_class) in [
+            (400, ErrorClass::InvalidRequest),
+            (404, ErrorClass::NotFound),
             (409, ErrorClass::Conflict),
             (415, ErrorClass::UnsupportedMedia),
+            (422, ErrorClass::InvalidRequest),
+            (429, ErrorClass::RateLimited),
             (503, ErrorClass::Unavailable),
+            (504, ErrorClass::DeadlineExceeded),
+            (500, ErrorClass::Internal),
         ] {
             let error = build_http_like_error(code, "private backend detail".to_string());
             assert_eq!(error.class(), expected_class);
@@ -607,6 +679,27 @@ mod tests {
             "private decoder detail".to_string(),
         ] {
             assert_eq!(build_http_like_error(413, text).public_message(), None);
+        }
+    }
+
+    #[test]
+    fn runtime_public_symbols_are_exact_and_preserve_legacy_status() {
+        for (status, symbol, public) in [
+            (404, "lora_not_found", Some("lora_not_found")),
+            (422, "invalid_lora_adapter", Some("invalid_lora_adapter")),
+            (500, "lora_plugin_error", Some("lora_plugin_error")),
+            (400, "lora_not_found", None),
+            (503, "lora_resolver_unavailable token=secret", None),
+        ] {
+            let error = build_http_like_error(status, symbol.to_string());
+            assert_eq!(error.public_message(), public);
+            let wire = serde_json::to_value(&error).unwrap();
+            let semantic: DynamoError = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(semantic.public_message(), public);
+            let legacy: LegacyDynamoError = serde_json::from_value(wire).unwrap();
+            let payload: LegacyHttpError = serde_json::from_str(&legacy.message).unwrap();
+            assert_eq!(payload.code, status);
+            assert_eq!(payload.message, symbol);
         }
     }
 }
