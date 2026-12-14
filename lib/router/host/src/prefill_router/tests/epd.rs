@@ -742,6 +742,90 @@ async fn direct_prefill_binding_rejects_a_request_conditional_disagg_would_keep_
     fixture.runtime.shutdown();
 }
 
+/// The two conditional-disaggregation events are emitted from `stage.rs` but
+/// keep the prefill router's log target, which exact-target log queries match.
+#[tokio::test]
+async fn conditional_disagg_events_keep_the_prefill_router_log_target() {
+    use crate::prefill_router::stage::PrefillPreview;
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
+
+    const TARGET: &str = "dynamo_router_host::prefill_router";
+    const BYPASS: &str = "Conditional disagg routing to decode worker";
+    const FALLBACK: &str = "Conditional disagg decision failed; falling back to remote prefill";
+
+    struct Message(String);
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+    /// Records the message and target of the two events under test.
+    struct Targets(Arc<Mutex<Vec<(String, String)>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Targets {
+        fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            if [BYPASS, FALLBACK].contains(&message.0.as_str()) {
+                self.0
+                    .lock()
+                    .push((message.0, event.metadata().target().to_string()));
+            }
+        }
+    }
+
+    // The fixture's policy keeps every request local, which emits the bypass event.
+    let fixture = ConditionalFixture::new("conditional-log-target").await;
+    fixture
+        .router
+        .set_test_binding(Some(fixture.binding(false)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let downstream = Arc::new(QueryOnlyDecodeHost::default());
+    // A router whose decode host is not KV-routed cannot preview a KV route.
+    // That is a planning error other than a cancellation or a bad request, so
+    // the decision falls back to remote prefill and emits the fallback event.
+    let failing = conditional_router(false);
+    let round_robin_host = local_prefill_binding("conditional-log-target-fallback")
+        .await
+        .router
+        .clone();
+    assert!(failing.decode_routing_host.set(round_robin_host).is_ok());
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _interest_guard = crate::test_utils::tracing_interest_guard();
+    let capture = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(Targets(events.clone())),
+    );
+    fixture
+        .router
+        .generate(SingleIn::new(inference_request()), downstream.clone())
+        .await
+        .unwrap();
+    let preview = failing
+        .preview_decode(
+            &SingleIn::new(inference_request()),
+            EncoderHandoff::None,
+            false,
+        )
+        .await
+        .unwrap();
+    drop(capture);
+
+    assert!(matches!(preview, PrefillPreview::RemotePrefill));
+    assert_eq!(
+        *events.lock(),
+        vec![
+            (BYPASS.to_string(), TARGET.to_string()),
+            (FALLBACK.to_string(), TARGET.to_string()),
+        ]
+    );
+    fixture.runtime.shutdown();
+}
+
 #[tokio::test]
 async fn releasable_handoff_can_bypass_prefill() {
     let fixture = ConditionalFixture::new("encoder-bypass-controls").await;

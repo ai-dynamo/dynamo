@@ -211,8 +211,8 @@ impl PrefillRouter {
                 Err(error)
             }
             Err(error) => {
-                // Named target: this event moved here from `mod.rs`, and
-                // log targets are an operational contract.
+                // Explicit target: log targets are an operational contract, and
+                // this module's default would be `...::prefill_router::stage`.
                 tracing::warn!(
                     target: "dynamo_router_host::prefill_router",
                     request_id = %request_id,
@@ -317,7 +317,8 @@ impl PrefillRouter {
         }
         // A conditional plan is a KV plan, so its target carries the DP rank.
         let worker = decision.plan.target();
-        // Named target, as for the decision-failure event in `preview_decode`.
+        // Explicit target: log targets are an operational contract, and this
+        // module's default would be `...::prefill_router::stage`.
         tracing::info!(
             target: "dynamo_router_host::prefill_router",
             request_id = %request.id(),
