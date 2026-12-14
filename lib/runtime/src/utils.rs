@@ -6,8 +6,7 @@ pub use tokio::time::{Duration, Instant};
 pub mod graceful_shutdown;
 pub mod ip_resolver;
 pub mod pool;
-pub mod stream;
-pub mod task;
+pub mod retry;
 pub mod tasks;
 pub mod typed_prefix_watcher;
 

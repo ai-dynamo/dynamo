@@ -58,10 +58,10 @@ pub trait AsyncShardHandle: Send + Sync + 'static {
         suffix: &'a [LocalBlockHash],
     ) -> impl Future<Output = Result<OverlapScores, KvRouterError>> + Send + 'a;
 
-    /// Remove all state associated with a worker (fire-and-forget).
+    /// Remove all state associated with a worker.
     fn remove_worker(&self, worker_id: WorkerId) -> impl Future<Output = ()> + Send;
 
-    /// Remove state for a specific (worker_id, dp_rank) pair (fire-and-forget).
+    /// Remove state for a specific (worker_id, dp_rank) pair.
     ///
     /// Semantically narrower than [`remove_worker`]: only the state for the
     /// given `dp_rank` is removed; other dp_ranks of the same `worker_id` are
@@ -83,13 +83,6 @@ pub trait AsyncShardHandle: Send + Sync + 'static {
 
     /// Shut down the shard, terminating any background threads or tasks.
     fn shutdown(&self);
-
-    /// Return per-node edge-length histogram for bench/diagnostic tooling.
-    ///
-    /// In-process shard handles delegate to the underlying trie.  Remote
-    /// shard handles should return an empty `Vec` — the data lives on the
-    /// remote host and is not available locally.
-    fn node_edge_lengths(&self) -> Vec<usize>;
 }
 
 // ---------------------------------------------------------------------------
@@ -145,7 +138,6 @@ impl<T: AnchorCapableSyncIndexer> AsyncShardHandle for ThreadPoolIndexer<T> {
                 shard_idx: 0,
                 worker_count: 0,
                 block_count: 0,
-                node_count: 0,
             })
     }
 
@@ -155,10 +147,6 @@ impl<T: AnchorCapableSyncIndexer> AsyncShardHandle for ThreadPoolIndexer<T> {
 
     fn shutdown(&self) {
         KvIndexerInterface::shutdown(self);
-    }
-
-    fn node_edge_lengths(&self) -> Vec<usize> {
-        KvIndexerInterface::node_edge_lengths(self)
     }
 }
 

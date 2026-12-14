@@ -48,20 +48,10 @@ spec:
             - -m
             - dynamo.frontend
             env:
-            - name: DYNAMO_PORT
-              value: '8000'
-            - name: DYN_COMPONENT
-              value: frontend
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_HTTP_PORT
-              value: '8000'
             - name: DYN_NAMESPACE
               value: upgrade-latest-trtllm-aggregated-multi-grove-workers
-            - name: DYN_NAMESPACE_PREFIX
-              value: upgrade-latest-trtllm-aggregated-multi-grove-workers
-            - name: DYN_NAMESPACE_PREFIX_STRICT
-              value: 'true'
+            - name: DYN_COMPONENT
+              value: frontend
             - name: DYN_PARENT_DGD_K8S_NAME
               value: workers
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
@@ -78,6 +68,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYNAMO_PORT
+              value: '8000'
+            - name: DYN_HTTP_PORT
+              value: '8000'
+            - name: DYN_NAMESPACE_PREFIX
+              value: upgrade-latest-trtllm-aggregated-multi-grove-workers
+            - name: DYN_NAMESPACE_PREFIX_STRICT
+              value: 'true'
             image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
             livenessProbe:
               failureThreshold: 3
@@ -148,7 +148,7 @@ spec:
               && chmod 644 $HOME/.ssh/id_rsa.pub && printf 'Host *\nIdentityFile '$HOME'/.ssh/id_rsa\nStrictHostKeyChecking
               no\nPort 2222\n' > $HOME/.ssh/config && mpirun $([ "$(id -u)" = "0"
               ] && echo --allow-run-as-root) --oversubscribe -n 2 -H $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-worker-ldr-0.$(GROVE_HEADLESS_SERVICE),$(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-worker-wkr-0.$(GROVE_HEADLESS_SERVICE)
-              --mca pml ob1 --mca plm_rsh_args "-p 2222 -o StrictHostKeyChecking=no
+              --map-by ppr:1:node --mca pml ob1 --mca plm_rsh_args "-p 2222 -o StrictHostKeyChecking=no
               -i $HOME/.ssh/id_rsa" -x CPATH -x CUDA_VISIBLE_DEVICES -x DYNAMO_LEADER_ADDRESS
               -x DYNAMO_RANK -x DYN_COMPONENT -x DYN_DISCOVERY_BACKEND -x DYN_FORWARDPASS_METRIC_PORT
               -x DYN_HEALTH_CHECK_ENABLED -x DYN_NAMESPACE -x DYN_NAMESPACE_WORKER_SUFFIX
@@ -166,38 +166,14 @@ spec:
             - /bin/sh
             - -c
             env:
-            - name: DYNAMO_LEADER_ADDRESS
-              value: $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-worker-ldr-0.$(GROVE_HEADLESS_SERVICE)
-            - name: DYNAMO_RANK
-              value: $(GROVE_PCSG_POD_INDEX)
-            - name: DYN_COMPONENT
-              value: worker
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_FORWARDPASS_METRIC_PORT
-              value: '20380'
-            - name: DYN_HEALTH_CHECK_ENABLED
-              value: 'true'
             - name: DYN_NAMESPACE
               value: upgrade-latest-trtllm-aggregated-multi-grove-workers
-            - name: DYN_NAMESPACE_WORKER_SUFFIX
-              value: $var:worker-hash
+            - name: DYN_COMPONENT
+              value: worker
             - name: DYN_PARENT_DGD_K8S_NAME
               value: workers
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
               value: upgrade-latest-trtllm-aggregated-multi-grove
-            - name: DYN_SYSTEM_ENABLED
-              value: 'true'
-            - name: DYN_SYSTEM_PORT
-              value: '9090'
-            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
-              value: '["generate"]'
-            - name: NIXL_TELEMETRY_ENABLE
-              value: n
-            - name: NIXL_TELEMETRY_EXPORTER
-              value: prometheus
-            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
-              value: '19090'
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -210,8 +186,32 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYN_SYSTEM_ENABLED
+              value: 'true'
+            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+              value: '["generate"]'
+            - name: DYN_SYSTEM_PORT
+              value: '9090'
+            - name: DYN_HEALTH_CHECK_ENABLED
+              value: 'true'
+            - name: NIXL_TELEMETRY_ENABLE
+              value: n
+            - name: NIXL_TELEMETRY_EXPORTER
+              value: prometheus
+            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+              value: '19090'
+            - name: DYN_FORWARDPASS_METRIC_PORT
+              value: '20380'
+            - name: DYN_NAMESPACE_WORKER_SUFFIX
+              value: $var:worker-hash
             - name: OMPI_MCA_orte_keep_fqdn_hostnames
               value: '1'
+            - name: DYNAMO_LEADER_ADDRESS
+              value: $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-worker-ldr-0.$(GROVE_HEADLESS_SERVICE)
+            - name: DYNAMO_RANK
+              value: $(GROVE_PCSG_POD_INDEX)
             image: nvcr.io/nvidia/ai-dynamo/trtllm-runtime:1.6.0
             livenessProbe:
               failureThreshold: 3
@@ -305,38 +305,14 @@ spec:
             - /bin/sh
             - -c
             env:
-            - name: DYNAMO_LEADER_ADDRESS
-              value: $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-worker-ldr-0.$(GROVE_HEADLESS_SERVICE)
-            - name: DYNAMO_RANK
-              value: $(GROVE_PCSG_POD_INDEX)
-            - name: DYN_COMPONENT
-              value: worker
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_FORWARDPASS_METRIC_PORT
-              value: '20380'
-            - name: DYN_HEALTH_CHECK_ENABLED
-              value: 'true'
             - name: DYN_NAMESPACE
               value: upgrade-latest-trtllm-aggregated-multi-grove-workers
-            - name: DYN_NAMESPACE_WORKER_SUFFIX
-              value: $var:worker-hash
+            - name: DYN_COMPONENT
+              value: worker
             - name: DYN_PARENT_DGD_K8S_NAME
               value: workers
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
               value: upgrade-latest-trtllm-aggregated-multi-grove
-            - name: DYN_SYSTEM_ENABLED
-              value: 'true'
-            - name: DYN_SYSTEM_PORT
-              value: '9090'
-            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
-              value: '["generate"]'
-            - name: NIXL_TELEMETRY_ENABLE
-              value: n
-            - name: NIXL_TELEMETRY_EXPORTER
-              value: prometheus
-            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
-              value: '19090'
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -349,8 +325,32 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYN_SYSTEM_ENABLED
+              value: 'true'
+            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+              value: '["generate"]'
+            - name: DYN_SYSTEM_PORT
+              value: '9090'
+            - name: DYN_HEALTH_CHECK_ENABLED
+              value: 'true'
+            - name: NIXL_TELEMETRY_ENABLE
+              value: n
+            - name: NIXL_TELEMETRY_EXPORTER
+              value: prometheus
+            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+              value: '19090'
+            - name: DYN_FORWARDPASS_METRIC_PORT
+              value: '20380'
+            - name: DYN_NAMESPACE_WORKER_SUFFIX
+              value: $var:worker-hash
             - name: OMPI_MCA_orte_keep_fqdn_hostnames
               value: '1'
+            - name: DYNAMO_LEADER_ADDRESS
+              value: $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-worker-ldr-0.$(GROVE_HEADLESS_SERVICE)
+            - name: DYNAMO_RANK
+              value: $(GROVE_PCSG_POD_INDEX)
             image: nvcr.io/nvidia/ai-dynamo/trtllm-runtime:1.6.0
             name: main
             ports:

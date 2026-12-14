@@ -14,9 +14,13 @@ from dynamo.common.backend.health_check import build_raw_health_check_payload
 from dynamo.common.lora.manager import LoRAInfo
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.vllm.omni.image_edit import ImageEditLimits
+from dynamo.vllm.tests.test_structured_output_validation import (
+    native_validation_config as native_validation_config,
+)
 
 try:
     from PIL import Image
+    from vllm.exceptions import VLLMNotFoundError, VLLMValidationError
     from vllm.sampling_params import RequestOutputKind, SamplingParams
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -32,6 +36,7 @@ try:
     from dynamo.common.protocols.image_protocol import NvCreateImageRequest
     from dynamo.common.protocols.video_protocol import NvCreateVideoRequest, VideoNvExt
     from dynamo.common.utils.output_modalities import RequestType
+    from dynamo.llm.exceptions import HttpError as LlmHttpError
     from dynamo.llm.exceptions import InvalidArgument
     from dynamo.vllm.lora_state import LoRAState
     from dynamo.vllm.omni.audio_handler import AudioGenerationHandler
@@ -54,6 +59,56 @@ pytestmark = [
     pytest.mark.multimodal,
     pytest.mark.pre_merge,
 ]
+
+
+def _live_context() -> MagicMock:
+    """A request context whose client never disconnects."""
+    context = MagicMock()
+    context.async_killed_or_stopped = asyncio.Event().wait
+    return context
+
+
+_TEXT_MODALITY_ORDERS = (
+    ("text", "audio"),
+    ("audio", "text"),
+    ("text", "image"),
+    ("image", "text"),
+    ("text", "video"),
+    ("video", "text"),
+)
+
+
+def _json_schema_request(*, valid=True, streaming=False):
+    return {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "string", "enum": ["ok"] if valid else []}
+                    },
+                    "required": ["value"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+
+
+def _text_stage_config(**overrides):
+    fields = dict(
+        stage_id=0,
+        stage_type="llm",
+        is_comprehension=True,
+        final_output=True,
+        final_output_type="text",
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
 
 
 def _make_handler(stage_types=("diffusion",)):
@@ -113,6 +168,33 @@ def _make_handler(stage_types=("diffusion",)):
 
 
 class TestHealthCanaries:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "output_modalities", _TEXT_MODALITY_ORDERS, ids=lambda modes: "-".join(modes)
+    )
+    async def test_json_schema_probe_uses_chat_completion(self, output_modalities):
+        handler = _make_handler(stage_types=("llm",))
+        modalities = list(output_modalities)
+        handler.config.output_modalities = modalities
+        handler.engine_client.stage_configs = [_text_stage_config()]
+        handler.engine_client.check_health = AsyncMock()
+        context = MagicMock()
+        context.id.return_value = "schema-health-test"
+        request = {**_json_schema_request(), HEALTH_CHECK_KEY: True}
+
+        async def generate(raw, received_context, request_id):
+            assert raw is request
+            assert received_context is context
+            assert request_id == "schema-health-test"
+            yield {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+
+        handler._generate_openai_mode = generate
+
+        assert [chunk async for chunk in handler.generate(request, context)] == [{}]
+        assert handler.engine_client.check_health.await_count == 2
+        assert handler.config.output_modalities is modalities
+        assert modalities == list(output_modalities)
+
     @pytest.mark.parametrize(
         "failure",
         [
@@ -345,16 +427,35 @@ class TestHealthCanaries:
             ):
                 pytest.fail("A completed chunk must not hide a later failure")
 
-    @pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
+    @pytest.mark.parametrize(
+        "error,expected_type,code",
+        [
+            (RuntimeError("Stage-0 has no live replica"), RuntimeError, None),
+            (ValueError("Stage-0 has no live replica"), ValueError, None),
+            # A vLLM request error is not a ValueError, so the endpoint must
+            # translate it or the bindings answer 500.
+            (
+                VLLMValidationError("prompt is longer than the maximum model length"),
+                InvalidArgument,
+                None,
+            ),
+            (VLLMNotFoundError("adapter not found"), LlmHttpError, 404),
+        ],
+        ids=["runtime_error", "value_error", "validation_400", "not_found_404"],
+    )
     @pytest.mark.asyncio
-    async def test_normal_generation_propagates_engine_failure(self, error_type):
+    async def test_normal_generation_propagates_engine_failure(
+        self, error, expected_type, code
+    ):
+        """A live request must still raise an engine failure after preloading,
+        and a vLLM request error keeps its client status."""
         handler = _make_handler()
         handler.config.output_modalities = ["image"]
-        context = MagicMock()
+        context = _live_context()
         context.id.return_value = "image-request"
 
         async def fail_generation(**kwargs):
-            raise error_type("Stage-0 has no live replica")
+            raise error
             yield  # pragma: no cover
 
         @asynccontextmanager
@@ -363,9 +464,14 @@ class TestHealthCanaries:
 
         handler.engine_client.generate = fail_generation
         handler._abort_monitor = no_abort_monitor
-        with pytest.raises(error_type, match="Stage-0 has no live replica"):
+        with pytest.raises(expected_type) as exc_info:
             async for _ in handler.generate({"prompt": "A teapot"}, context):
                 pytest.fail("An engine failure must not count as successful activity")
+        raised = exc_info.value
+        assert raised is error or raised.__cause__ is error
+        assert str(error) in str(raised)
+        if code is not None:
+            assert raised.code == code
 
 
 def test_handler_passes_png_compression_to_formatter():
@@ -443,6 +549,231 @@ def test_streaming_sampling_params_preserves_empty_engine_defaults():
 
 
 class TestBuildEngineInputs:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("enum_values", [("ok",), ()], ids=["valid", "invalid"])
+    async def test_json_schema_without_stage_metadata_rejected_before_engine_dispatch(
+        self, streaming, enum_values
+    ):
+        handler = _make_handler(stage_types=("llm",))
+        handler.engine_client.stage_configs = []
+        context = _live_context()
+        context.id.return_value = "json-schema-request"
+        request = {
+            "messages": [{"role": "user", "content": "Respond with JSON"}],
+            "stream": streaming,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "string", "enum": list(enum_values)},
+                },
+            },
+        }
+
+        with pytest.raises(InvalidArgument) as caught:
+            _ = [chunk async for chunk in handler.generate(request, context)]
+
+        assert str(caught.value) == (
+            "response_format.type=json_schema is not supported by this "
+            "Dynamo vLLM-Omni configuration"
+        )
+        handler.engine_client.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_json_schema_rejects_image_output_even_with_text_stage(self):
+        handler = _make_handler(stage_types=("llm", "diffusion"))
+        handler.config.output_modalities = ["image"]
+        handler.engine_client.stage_configs = [
+            _text_stage_config(),
+            _text_stage_config(
+                stage_id=1,
+                stage_type="diffusion",
+                is_comprehension=False,
+                final_output_type="image",
+            ),
+        ]
+        context = _live_context()
+        context.id.return_value = "schema-image"
+
+        with pytest.raises(InvalidArgument, match="not supported"):
+            _ = [
+                chunk
+                async for chunk in handler.generate(_json_schema_request(), context)
+            ]
+
+        handler.engine_client.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_json_schema_rejects_additional_public_text_stage(self):
+        handler = _make_handler(stage_types=("llm", "llm"))
+        handler.engine_client.stage_configs = [
+            _text_stage_config(),
+            _text_stage_config(stage_id=1, is_comprehension=False),
+        ]
+
+        with pytest.raises(InvalidArgument, match="not supported"):
+            await handler.build_engine_inputs(
+                _json_schema_request(), RequestType.CHAT_COMPLETION
+            )
+
+        handler.engine_client.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure,reason",
+        [
+            ("wrapper", "Invalid response_format"),
+            ("conflict", "Invalid structured-output constraint"),
+        ],
+    )
+    async def test_json_schema_admission_errors_are_client_errors(
+        self, failure, reason
+    ):
+        from vllm.sampling_params import StructuredOutputsParams
+
+        handler = _make_handler(stage_types=("llm",))
+        handler.engine_client.stage_configs = [_text_stage_config()]
+        handler.engine_client.default_sampling_params_list = [SamplingParams()]
+        context = _live_context()
+        context.id.return_value = "schema-wrapper"
+        request = _json_schema_request()
+        if failure == "wrapper":
+            request["response_format"] = {"type": "json_schema"}
+        else:
+            handler.engine_client.default_sampling_params_list = [
+                SamplingParams(structured_outputs=StructuredOutputsParams(regex="ok"))
+            ]
+
+        with pytest.raises(InvalidArgument, match=f"^{reason}$"):
+            _ = [chunk async for chunk in handler.generate(request, context)]
+
+        handler.engine_client.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("skip_clone", [False, True])
+    async def test_json_schema_preserves_defaults_and_other_stages(self, skip_clone):
+        from vllm.sampling_params import StructuredOutputsParams
+        from vllm_omni.config.stage_config import StageType
+
+        handler = _make_handler(stage_types=("llm", "llm", "diffusion"))
+        default_outputs = StructuredOutputsParams(json={"type": "integer"})
+        text_default = SamplingParams(
+            temperature=0.7,
+            max_tokens=64,
+            structured_outputs=default_outputs,
+            skip_clone=skip_clone,
+        )
+        audio_default = SamplingParams(temperature=0.4, max_tokens=32)
+        diffusion_default = OmniDiffusionSamplingParams(num_inference_steps=4)
+        defaults = [text_default, audio_default, diffusion_default]
+        handler.engine_client.default_sampling_params_list = defaults
+        handler.engine_client.stage_configs = [
+            _text_stage_config(stage_type=StageType.LLM),
+            _text_stage_config(
+                stage_id=1, is_comprehension=False, final_output_type="audio"
+            ),
+            _text_stage_config(
+                stage_id=2,
+                stage_type="diffusion",
+                is_comprehension=False,
+                final_output_type="image",
+            ),
+        ]
+        request = _json_schema_request()
+        first = await handler.build_engine_inputs(request, RequestType.CHAT_COMPLETION)
+        second = await handler.build_engine_inputs(request, RequestType.CHAT_COMPLETION)
+        ordinary = await handler.build_engine_inputs(
+            {"messages": request["messages"]}, RequestType.CHAT_COMPLETION
+        )
+
+        first_params, first_audio, first_diffusion = first.sampling_params_list
+        second_params = second.sampling_params_list[0]
+        schema = request["response_format"]["json_schema"]["schema"]
+        assert first_params.structured_outputs.json == schema
+        assert second_params.structured_outputs.json == schema
+        assert first_params.structured_outputs is not second_params.structured_outputs
+        assert first_params.structured_outputs is not default_outputs
+        assert first_params.temperature == 0.7
+        assert first_params.max_tokens == 64
+        first_params.structured_outputs._backend = "xgrammar"
+        assert second_params.structured_outputs._backend is None
+        assert default_outputs._backend is None
+        assert default_outputs.json == {"type": "integer"}
+        assert first_audio is not audio_default
+        assert first_audio.temperature == 0.4
+        assert first_audio.structured_outputs is None
+        assert first_diffusion is not diffusion_default
+        assert first_diffusion.num_inference_steps == 4
+        assert ordinary.sampling_params_list is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("valid", [False, True], ids=["invalid", "valid"])
+    @pytest.mark.parametrize(
+        "output_modalities", _TEXT_MODALITY_ORDERS, ids=lambda modes: "-".join(modes)
+    )
+    async def test_json_schema_native_validation_at_engine_boundary(
+        self, native_validation_config, streaming, valid, output_modalities
+    ):
+        from vllm.config import StructuredOutputsConfig
+
+        model, tokenizer = native_validation_config
+        handler = _make_handler(stage_types=("llm",))
+        modalities = list(output_modalities)
+        handler.config.output_modalities = modalities
+        handler.engine_client.stage_configs = [_text_stage_config()]
+        handler.engine_client.default_sampling_params_list = [SamplingParams()]
+        handler._abort_monitor = lambda *args: nullcontext()
+        received = []
+
+        async def generate(**kwargs):
+            assert kwargs["output_modalities"] == ["text"]
+            params = kwargs["sampling_params_list"][0]
+            received.append(params)
+            params.verify(
+                model, None, StructuredOutputsConfig(backend="xgrammar"), tokenizer
+            )
+            if False:
+                yield None
+
+        handler.engine_client.generate = generate
+        context = _live_context()
+        context.id.return_value = "json-schema-native"
+        response = handler.generate(
+            _json_schema_request(valid=valid, streaming=streaming), context
+        )
+        if valid:
+            assert [chunk async for chunk in response] == []
+        else:
+            with pytest.raises(
+                InvalidArgument,
+                match="^Invalid JSON schema: enum array must not be empty$",
+            ):
+                _ = [chunk async for chunk in response]
+        assert len(received) == 1
+        assert received[0].output_kind == RequestOutputKind.DELTA
+        assert handler.config.output_modalities is modalities
+        assert modalities == list(output_modalities)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "output_modalities", _TEXT_MODALITY_ORDERS, ids=lambda modes: "-".join(modes)
+    )
+    async def test_json_schema_parse_omni_request_uses_text_modalities(
+        self, output_modalities
+    ):
+        modalities = list(output_modalities)
+
+        result = await parse_omni_request(
+            _json_schema_request(), modalities, stage_config=_text_stage_config()
+        )
+
+        assert result["engine_inputs"] == "Respond with JSON"
+        assert result["original_prompt"] == {"prompt": "Respond with JSON"}
+        assert result["sampling_params_list"] is None
+        assert modalities == list(output_modalities)
+
     @pytest.mark.asyncio
     async def test_chat_completion(self):
         """Chat request extracts text prompt with no sampling params."""
@@ -682,7 +1013,7 @@ class TestAggregatedAudioFollowsOutputKind:
         return [
             c
             async for c in handler._generate_openai_mode(
-                {"input": "hi"}, MagicMock(), "req-1"
+                {"input": "hi"}, _live_context(), "req-1"
             )
         ]
 
@@ -795,6 +1126,117 @@ class TestAggregatedAudioFollowsOutputKind:
         assert np.allclose(audio, 0.1, atol=1e-3)
 
 
+class TestAggregatedTextStreamsDeltas:
+    """Text chat must emit every delta the engine streams, whole.
+
+    Text chat sends no ``sampling_params_list``, so vLLM-Omni's
+    ``resolve_sampling_params_list`` coerces the stage defaults to ``DELTA``:
+    each ``OmniRequestOutput.outputs[0].text`` is only the new text.
+    """
+
+    @staticmethod
+    def _delta_steps():
+        """Real DELTA text steps, shaped as vLLM-Omni's output processor emits them."""
+        from vllm.outputs import CompletionOutput
+        from vllm_omni.outputs import OmniRequestOutput
+
+        steps = []
+        cumulative_token_ids: list[int] = []
+        for text, token_ids, finish_reason in (
+            ("Hel", [1], None),
+            ("lo", [2], None),
+            (" world", [3, 4], "stop"),
+        ):
+            cumulative_token_ids = cumulative_token_ids + token_ids
+            output = CompletionOutput(
+                index=0,
+                text=text,
+                token_ids=token_ids,
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason=finish_reason,
+            )
+            # vLLM-Omni sets this on every step; token_ids holds only the delta.
+            output.cumulative_token_ids = list(cumulative_token_ids)
+            steps.append(
+                OmniRequestOutput(
+                    request_id="req-1",
+                    final_output_type="text",
+                    prompt_token_ids=[10, 20, 30],
+                    outputs=[output],
+                    finished=finish_reason is not None,
+                )
+            )
+        return steps
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("schema_requested", [False, True])
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_delta_text_is_emitted_whole(self, schema_requested, streaming):
+        pytest.importorskip("vllm_omni.outputs")
+        from vllm_omni.entrypoints.utils import coerce_param_message_types
+
+        from dynamo.vllm.omni.output_formatter import OutputFormatter
+
+        # The upstream behavior this handler relies on; if a pin stops
+        # coercing, this fails instead of the stream silently changing kind.
+        coerced = coerce_param_message_types([SamplingParams()], is_streaming=True)
+        assert coerced[0].output_kind == RequestOutputKind.DELTA
+
+        handler = _make_handler(stage_types=("llm",))
+        handler.engine_client.stage_configs = [_text_stage_config()]
+        handler.engine_client.default_sampling_params_list = [SamplingParams()]
+        handler.output_formatter = OutputFormatter(model_name="test-model")
+        generate_calls = []
+        steps = self._delta_steps()
+
+        async def fake_generate(**kwargs):
+            """Replay the scripted DELTA steps as the engine's stream."""
+            generate_calls.append(kwargs)
+            for step in steps:
+                yield step
+
+        handler.engine_client.generate = fake_generate
+
+        @asynccontextmanager
+        async def no_abort_monitor(context, request_id):
+            """Abort monitor that never fires."""
+            yield None
+
+        handler._abort_monitor = no_abort_monitor
+        handler.config.output_modalities = ["text"]
+
+        request = _json_schema_request(streaming=streaming)
+        if not schema_requested:
+            del request["response_format"]
+        chunks = [
+            c
+            async for c in handler._generate_openai_mode(
+                request,
+                _live_context(),
+                "req-1",
+            )
+        ]
+
+        assert len(generate_calls) == 1
+        if schema_requested:
+            params = generate_calls[0]["sampling_params_list"][0]
+            assert params.output_kind == RequestOutputKind.DELTA
+            assert (
+                params.structured_outputs.json
+                == request["response_format"]["json_schema"]["schema"]
+            )
+        else:
+            assert "sampling_params_list" not in generate_calls[0]
+        assert len(chunks) == 3
+        assert "".join(c["choices"][0]["delta"]["content"] for c in chunks) == (
+            "Hello world"
+        )
+        assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+        assert chunks[-1]["usage"]["prompt_tokens"] == 3
+        assert chunks[-1]["usage"]["completion_tokens"] == 4
+
+
 class _AsyncReturn:
     """Awaitable stub that ignores its arguments and returns a fixed value."""
 
@@ -867,11 +1309,12 @@ class TestI2VEngineInputs:
             "input_reference": f"data:image/png;base64,{encoded}",
         }
 
-        with pytest.raises(InvalidArgument) as excinfo:
+        with pytest.raises(HttpStatusError) as excinfo:
             async for _ in handler._generate_openai_mode(request, None, "req-1"):
                 pytest.fail("Invalid reference must not yield a video response")
 
-        assert str(excinfo.value) == "Failed to load input_reference"
+        assert excinfo.value.status == 413
+        assert excinfo.value.message == "Image exceeds the decoded pixel limit"
         assert isinstance(excinfo.value.__cause__, Image.DecompressionBombError)
         handler.engine_client.generate.assert_not_called()
 
@@ -1300,6 +1743,48 @@ class TestLoraRequestParsing:
 
 
 class TestLoraEnablement:
+    @pytest.mark.asyncio
+    async def test_json_schema_keeps_admitted_text_lora_top_level(self):
+        handler = _make_handler(stage_types=("llm",))
+        handler.config.engine_args.enable_lora = True
+        handler.engine_client.stage_configs = [_text_stage_config()]
+        handler.engine_client.default_sampling_params_list = [SamplingParams()]
+        handler._abort_monitor = lambda *args: nullcontext()
+        handler._lora_state.loaded_loras["adapterA"] = LoRAInfo(
+            id=123, path="/cache/adapterA"
+        )
+        original_build = handler.build_engine_inputs
+
+        async def build_then_reload(*args, **kwargs):
+            inputs = await original_build(*args, **kwargs)
+            handler._lora_state.loaded_loras["adapterA"] = LoRAInfo(
+                id=124, path="/cache/adapterA-new"
+            )
+            return inputs
+
+        handler.build_engine_inputs = build_then_reload
+        received = []
+
+        async def generate(**kwargs):
+            received.append(kwargs)
+            if False:
+                yield None
+
+        handler.engine_client.generate = generate
+        request = _json_schema_request()
+        request["model"] = "adapterA"
+        with patch(
+            "dynamo.vllm.omni.omni_handler.get_lora_manager", return_value=MagicMock()
+        ):
+            assert [
+                chunk
+                async for chunk in handler._generate_openai_mode(request, None, "req")
+            ] == []
+
+        assert len(received) == 1
+        assert received[0]["lora_request"].lora_int_id == 124
+        assert received[0]["sampling_params_list"][0].structured_outputs is not None
+
     def test_resolve_lora_request_unknown_adapter_raises_when_enabled(self):
         handler = _make_handler()
         handler.config.engine_args.enable_lora = True
@@ -1525,6 +2010,46 @@ class TestBuildOriginalPrompt:
 
 class TestParseOmniRequest:
     """parse_omni_request: image geometry goes into sampling params and processor kwargs."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("enum_values", [("ok",), ()], ids=["valid", "invalid"])
+    async def test_json_schema_without_stage_metadata_rejected_before_tokenization(
+        self, streaming, enum_values
+    ):
+        tokenizer_getter = AsyncMock()
+        request = {
+            "messages": [{"role": "user", "content": "Respond with JSON"}],
+            "stream": streaming,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "string", "enum": list(enum_values)},
+                },
+            },
+        }
+
+        with pytest.raises(InvalidArgument) as caught:
+            await parse_omni_request(
+                request, ["text"], tokenizer_getter=tokenizer_getter
+            )
+
+        assert str(caught.value) == (
+            "response_format.type=json_schema is not supported by this "
+            "Dynamo vLLM-Omni configuration"
+        )
+        tokenizer_getter.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_json_schema_stays_out_of_generic_stage_overrides(self):
+        request = _json_schema_request()
+        result = await parse_omni_request(
+            request, ["text"], stage_config=_text_stage_config()
+        )
+        assert result["engine_inputs"] == "Respond with JSON"
+        assert result["sampling_params_list"] is None
+        assert "response_format" not in result["original_prompt"]
 
     @pytest.mark.asyncio
     async def test_image_sampling_params_has_geometry(self):
@@ -2061,23 +2586,21 @@ class TestImageReferenceInputs:
             Image.new("RGB", (64, 64), color="red").save(buffer, format="JPEG")
             truncated = buffer.getvalue()[:-20]
         reference = "https://8.8.8.8/reference.jpg"
-        expected_error = OSError
         if source == "data":
             reference = "data:image/jpeg;base64," + base64.b64encode(truncated).decode()
-            expected_error = HttpStatusError
 
         with patch(
             "dynamo.common.multimodal.image_loader.fetch_bytes",
             new=AsyncMock(return_value=truncated),
         ) as fetch:
-            with pytest.raises(expected_error) as exc_info:
+            with pytest.raises(HttpStatusError) as exc_info:
                 async for _ in handler._generate_openai_mode(
                     {"prompt": "a teapot", "input_reference": reference}, None, "req-1"
                 ):
                     pass
 
+        assert exc_info.value.status == 400
         if source == "data":
-            assert exc_info.value.status == 400
             fetch.assert_not_awaited()
         else:
             fetch.assert_awaited_once()
@@ -2167,10 +2690,11 @@ class TestChatAudioValidation:
     async def test_client_validation_raises_invalid_argument(
         self, modality, payload, reason
     ):
+        """Invalid chat and audio inputs must fail before engine generation."""
         handler = _make_handler()
         handler.config.output_modalities = [modality]
         handler.audio = _make_audio_handler()
-        context = MagicMock()
+        context = _live_context()
         context.id.return_value = "invalid-request"
 
         with pytest.raises(InvalidArgument, match=reason):
@@ -2191,11 +2715,12 @@ class TestVideoEndpointValidation:
     async def test_i2v_invalid_reference_is_a_client_error(
         self, monkeypatch, reference
     ):
+        """Blocked URLs and malformed image data must raise a client error."""
         monkeypatch.delenv("DYN_MM_ALLOW_INTERNAL", raising=False)
         handler = _make_handler()
         handler.config.output_modalities = ["video"]
         handler._image_loader = ImageLoader()
-        context = MagicMock()
+        context = _live_context()
         context.id.return_value = "req-1"
 
         with pytest.raises(InvalidArgument, match="Failed to load input_reference"):
@@ -2212,10 +2737,11 @@ class TestVideoEndpointValidation:
 
     @pytest.mark.asyncio
     async def test_i2v_unsupported_reference_preserves_status(self):
+        """An unsupported reference image must keep its HTTP 415 status."""
         handler = _make_handler()
         handler.config.output_modalities = ["video"]
         handler._image_loader = ImageLoader()
-        context = MagicMock()
+        context = _live_context()
         context.id.return_value = "req-1"
 
         with pytest.raises(HttpStatusError) as exc_info:
@@ -2233,11 +2759,12 @@ class TestVideoEndpointValidation:
 
     @pytest.mark.asyncio
     async def test_i2v_pixel_limit_is_a_bounded_client_error(self):
+        """An oversized image must fail without exposing loader details."""
         handler = _make_handler()
         handler.config.output_modalities = ["video"]
         error = Image.DecompressionBombError("unbounded loader details")
         handler._image_loader = SimpleNamespace(load_image=AsyncMock(side_effect=error))
-        context = MagicMock()
+        context = _live_context()
         context.id.return_value = "req-1"
 
         with pytest.raises(InvalidArgument) as exc_info:
@@ -2264,10 +2791,11 @@ class TestVideoEndpointValidation:
         ids=["origin-unavailable", "unexpected-failure"],
     )
     async def test_i2v_loader_server_errors_are_preserved(self, error):
+        """Origin and unexpected loader failures must reach the caller intact."""
         handler = _make_handler()
         handler.config.output_modalities = ["video"]
         handler._image_loader = SimpleNamespace(load_image=AsyncMock(side_effect=error))
-        context = MagicMock()
+        context = _live_context()
         context.id.return_value = "req-1"
 
         with pytest.raises(type(error)) as exc_info:
@@ -2390,6 +2918,7 @@ class TestRefAudioRejection:
 
     @pytest.mark.asyncio
     async def test_a_blocked_ref_audio_url_fails_the_request(self, monkeypatch):
+        """A blocked audio reference must fail before engine generation."""
         monkeypatch.delenv("DYN_MM_ALLOW_INTERNAL", raising=False)
         monkeypatch.setattr(dynamo_http, "_default", AiohttpClient())
         handler = _make_handler()
@@ -2400,7 +2929,7 @@ class TestRefAudioRejection:
             side_effect=AssertionError("engine must not run for a rejected request")
         )
 
-        context = MagicMock()
+        context = _live_context()
         context.id.return_value = "req-1"
         with pytest.raises(InvalidArgument, match="blocked range"):
             async for _ in handler.generate(
@@ -2467,3 +2996,89 @@ async def test_failed_second_image_never_generates_from_first(image_request_hand
             ):
                 pass
     handler.engine_client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_context_stop_cancels_stalled_reference_download(
+    image_request_handler, monkeypatch
+):
+    """A client disconnect must end a stalled reference download promptly,
+    start no later download, and never reach generation."""
+    handler = image_request_handler
+    handler.engine_client.engine.od_config.model_class_name = "Flux2KleinPipeline"
+    started, released = asyncio.Event(), asyncio.Event()
+
+    async def stalled_fetch(*args, **kwargs):
+        """Hold the download open and record when cancellation releases it."""
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.set()
+
+    fetch = AsyncMock(side_effect=stalled_fetch)
+    monkeypatch.setattr("dynamo.common.multimodal.image_loader.fetch_bytes", fetch)
+    killed = asyncio.get_running_loop().create_future()
+    context = SimpleNamespace(async_killed_or_stopped=lambda: killed)
+    metadata = SimpleNamespace(
+        supports_multimodal_inputs=True, max_multimodal_image_inputs=4
+    )
+
+    async def run():
+        """Consume the edit request so its download can be cancelled."""
+        async for _ in handler._generate_openai_mode(
+            {
+                "prompt": "edit",
+                "input_reference": ["https://8.8.8.8/slow", "https://8.8.8.8/next"],
+            },
+            context,
+            "stalled-ref",
+        ):
+            pass
+
+    with patch(
+        "dynamo.vllm.omni.image_edit.get_diffusion_model_metadata",
+        return_value=metadata,
+    ):
+        task = asyncio.create_task(run())
+        await asyncio.wait_for(started.wait(), 1)
+        killed.set_result(None)
+        # Far below the loader's 30 s download timeout.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+
+    assert released.is_set()
+    fetch.assert_awaited_once()
+    assert not handler._image_edit_loader._inflight
+    handler.engine_client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_live_context_does_not_cancel_successful_edit(image_request_handler):
+    """Watching the context must not disturb a healthy multi-image edit."""
+    handler = image_request_handler
+    handler.engine_client.engine.od_config.model_class_name = "Flux2KleinPipeline"
+    images = [Image.new("RGB", (2, 2), color) for color in ["red", "blue"]]
+    handler._image_edit_loader.load_image = AsyncMock(side_effect=images)
+    killed = asyncio.get_running_loop().create_future()
+    context = SimpleNamespace(async_killed_or_stopped=lambda: killed)
+    metadata = SimpleNamespace(
+        supports_multimodal_inputs=True, max_multimodal_image_inputs=4
+    )
+    with patch(
+        "dynamo.vllm.omni.image_edit.get_diffusion_model_metadata",
+        return_value=metadata,
+    ):
+        async for _ in handler._generate_openai_mode(
+            {
+                "prompt": "edit",
+                "input_reference": ["https://example.com/a", "https://example.com/b"],
+            },
+            context,
+            "live-ref",
+        ):
+            pass
+    prompt = handler.engine_client.generate.call_args.kwargs["prompt"]
+    assert prompt["multi_modal_data"]["image"] == images
+    # The context watcher is torn down once preloading finishes.
+    assert killed.cancelled()

@@ -742,7 +742,7 @@ def test_disagg_decode_span_links_to_prefill_span(
     assert decode_span.links, (
         "decode-side engine.generate span has no Links — the typed "
         "`worker_trace_link` round-trip is broken. Check EngineAdapter "
-        "decode-read at lib/backend-common/src/adapter.rs."
+        "decode-read at lib/backends/common/src/adapter.rs."
     )
     link_span_ids = {link.span_id for link in decode_span.links}
     assert prefill_span.span_id in link_span_ids, (

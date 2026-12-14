@@ -7,8 +7,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(test)]
-use async_trait::async_trait;
 use futures_util::FutureExt;
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
@@ -17,8 +15,13 @@ use tokio_util::sync::CancellationToken;
 
 use dynamo_router_protocol::columns::WorkerInputs;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_tokens::SequenceHash;
+use dynamo_worker_selection::WorkerInputRows;
 
-use super::WorkerView;
+use super::{
+    AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, RequestClassifier,
+    RequestClassifierError, RequestInputs, RequestProgress, RequestProgressUpdater,
+};
 
 /// Why classification did not produce a classified request. The kernel maps each variant
 /// to its own error; the stage never names the kernel's.
@@ -28,7 +31,7 @@ pub enum ClassificationError {
     Panicked(String),
 
     #[error("request classifier failed: {0}")]
-    Failed(Arc<ClassifierError>),
+    Failed(Arc<RequestClassifierError>),
 
     #[error("request classifier is already tracking request ID {0:?}")]
     DuplicateRequestId(String),
@@ -45,11 +48,6 @@ pub enum ClassificationError {
 
 static NEXT_CLASSIFICATION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_LIFECYCLE_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-use super::{
-    AbortCause, ClassificationOverrides, ClassifierError, ClassifyEvent, ClassifyRequest,
-    RequestClassifier, RequestProgress, RequestProgressUpdater,
-};
 
 /// One live lifecycle's bookkeeping. `generation` fences `classify_with`
 /// against a lifecycle that released this request id and a new one that
@@ -104,6 +102,7 @@ pub struct RequestClassifierRuntime {
     classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
     // Read once at install so classification never takes the classifier lock to ask.
     worker_inputs: WorkerInputs,
+    request_inputs: RequestInputs,
     live_requests: Mutex<HashMap<String, LiveRequest>>,
     // Shared with the delivery task, which releases each terminal event once
     // `on_event` has returned for it.
@@ -126,6 +125,7 @@ impl RequestClassifierRuntime {
     pub fn new(classifier: Box<dyn RequestClassifier>, shutdown: CancellationToken) -> Arc<Self> {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let worker_inputs = classifier.required_worker_inputs();
+        let request_inputs = classifier.required_request_inputs();
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
@@ -173,6 +173,7 @@ impl RequestClassifierRuntime {
         Arc::new(Self {
             classifier,
             worker_inputs,
+            request_inputs,
             live_requests: Mutex::new(HashMap::new()),
             pending_terminals,
             events,
@@ -185,12 +186,16 @@ impl RequestClassifierRuntime {
         self.worker_inputs
     }
 
+    pub fn request_inputs(&self) -> RequestInputs {
+        self.request_inputs
+    }
+
     /// `workers` holds the rows for the classifier's declared inputs. They are lent to
-    /// `classify` and freed when it returns, before the classification future is awaited.
+    /// `classify` as the view a worker-selection scorer reads.
     pub async fn classify_with(
         &self,
         mut request: ClassifyRequest,
-        workers: &dyn WorkerView,
+        workers: &WorkerInputRows,
     ) -> Result<ClassifyRequest, ClassificationError> {
         if self.shutdown.is_cancelled() {
             return Err(ClassificationError::Shutdown);
@@ -198,13 +203,13 @@ impl RequestClassifierRuntime {
 
         // Capture the lifecycle before waiting: an id re-registered while we
         // wait belongs to a different request, even before the plugin runs.
-        let generation = if let Some(request_id) = request.request_id() {
+        let generation = if let Some(request_id) = request.info().request_id() {
             let live_requests = self.live_requests.lock();
             let live = live_requests
                 .get(request_id)
                 .ok_or_else(|| ClassificationError::LifecycleEnded(request_id.to_owned()))?;
             live.progress_updater
-                .update_context_tokens(request.isl_tokens());
+                .update_context_tokens(request.info().isl_tokens());
             request.progress = live.progress.clone();
             if let Some(overrides) = live.overrides.clone() {
                 request.overrides = overrides;
@@ -217,13 +222,15 @@ impl RequestClassifierRuntime {
 
         let classification_id = NEXT_CLASSIFICATION_ID.fetch_add(1, Ordering::Relaxed);
         request.classification_id = classification_id;
-        let classification = {
-            let mut classifier = self.lock_classifier_for(request.request_id()).await?;
+        let classified = {
+            let mut classifier = self
+                .lock_classifier_for(request.info().request_id())
+                .await?;
             // Re-check lifecycle identity under the classifier lock: terminal events
             // are delivered under this same lock after the id leaves the live
             // set, so an id seen live here cannot have had its Aborted
             // delivered yet — the plugin never observes classify-after-abort.
-            if let (Some(request_id), Some(generation)) = (request.request_id(), generation)
+            if let (Some(request_id), Some(generation)) = (request.info().request_id(), generation)
                 && self
                     .live_requests
                     .lock()
@@ -232,19 +239,14 @@ impl RequestClassifierRuntime {
             {
                 return Err(ClassificationError::LifecycleEnded(request_id.to_owned()));
             }
-            catch_unwind(AssertUnwindSafe(|| classifier.classify(request, workers)))
-                .map_err(|panic| ClassificationError::Panicked(panic_message(panic)))?
-        };
-        let classification = AssertUnwindSafe(classification).catch_unwind();
-
-        let result = tokio::select! {
-            biased;
-            _ = self.shutdown.cancelled() => return Err(ClassificationError::Shutdown),
-            result = classification => result,
-        };
-        let classified = result
+            // `classify` is synchronous and runs under the lock; a panic fails this request
+            // and the same classifier instance keeps serving.
+            catch_unwind(AssertUnwindSafe(|| {
+                workers.read(|workers| classifier.classify(request, workers))
+            }))
             .map_err(|panic| ClassificationError::Panicked(panic_message(panic)))?
-            .map_err(|error| ClassificationError::Failed(Arc::from(error)))?;
+            .map_err(|error| ClassificationError::Failed(Arc::from(error)))?
+        };
 
         if classified.classification_id != classification_id {
             return Err(ClassificationError::InvalidMetadata(
@@ -252,11 +254,11 @@ impl RequestClassifierRuntime {
             ));
         }
         // Only the lifecycle the classification started under may enter Order:
-        // the id may have been released, and re-registered, while the plugin
-        // ran. Write the overrides back onto that lifecycle; otherwise reject,
+        // the id may have been released, and re-registered, while this call
+        // waited for the lock. Write the overrides back onto that lifecycle; otherwise reject,
         // so a request whose lifecycle ended can neither reserve capacity nor
         // leak stale overrides onto the id's next lifecycle.
-        if let (Some(generation), Some(request_id)) = (generation, classified.request_id()) {
+        if let (Some(generation), Some(request_id)) = (generation, classified.info().request_id()) {
             match self.live_requests.lock().get_mut(request_id) {
                 Some(live) if live.generation == generation => {
                     live.overrides = Some(classified.overrides.clone());
@@ -283,7 +285,10 @@ impl RequestClassifierRuntime {
                 ));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let (progress, progress_updater) = RequestProgress::new(0);
+                let (progress, progress_updater) = RequestProgress::new_with_output_hashes(
+                    0,
+                    self.request_inputs.contains(RequestInputs::OUTPUT_HASHES),
+                );
                 entry.insert(LiveRequest {
                     generation: NEXT_LIFECYCLE_GENERATION.fetch_add(1, Ordering::Relaxed),
                     overrides: None,
@@ -294,6 +299,7 @@ impl RequestClassifierRuntime {
             }
         };
         Ok(RequestLifecycle {
+            prompt_hash_parent: None,
             runtime: Arc::clone(self),
             request_id: request_id.to_owned(),
             worker: None,
@@ -391,7 +397,9 @@ enum LifecyclePhase {
     Responding,
     Terminal,
 }
+
 pub struct RequestLifecycle {
+    prompt_hash_parent: Option<SequenceHash>,
     runtime: Arc<RequestClassifierRuntime>,
     request_id: String,
     worker: Option<WorkerWithDpRank>,
@@ -410,6 +418,7 @@ impl std::fmt::Debug for RequestLifecycle {
             .finish()
     }
 }
+
 impl RequestLifecycle {
     pub fn selected(&mut self, worker: WorkerWithDpRank) {
         if self.phase == LifecyclePhase::Registered {
@@ -471,6 +480,54 @@ impl RequestLifecycle {
                 .map_or(context_tokens, |current| current.max(context_tokens)),
         );
         self.progress_updater.update_context_tokens(context_tokens);
+    }
+
+    /// The optional per-request inputs declared by the active classifier.
+    pub fn required_request_inputs(&self) -> RequestInputs {
+        self.runtime.request_inputs()
+    }
+
+    /// Register the current attempt's logical prompt before classification. A replay
+    /// can include generated tokens that completed a block since the previous attempt.
+    pub fn observe_prompt_sequence_hashes(&mut self, hashes: Vec<SequenceHash>) {
+        if self.phase == LifecyclePhase::Terminal
+            || !self
+                .required_request_inputs()
+                .contains(RequestInputs::OUTPUT_HASHES)
+        {
+            return;
+        }
+        self.prompt_hash_parent = hashes.last().copied();
+        self.progress_updater.observe_prompt_sequence_hashes(hashes);
+    }
+
+    /// The last complete block in this attempt's prompt.
+    pub fn prompt_hash_parent(&self) -> Option<SequenceHash> {
+        self.prompt_hash_parent
+    }
+
+    /// Append canonical KV block hashes materialized from streamed output tokens.
+    /// No-op after the lifecycle ends or when the classifier did not declare
+    /// [`RequestInputs::OUTPUT_HASHES`].
+    pub fn observe_output_sequence_hashes(
+        &mut self,
+        hashes: impl IntoIterator<Item = SequenceHash>,
+    ) {
+        if self.phase == LifecyclePhase::Terminal
+            || !self
+                .runtime
+                .request_inputs()
+                .contains(RequestInputs::OUTPUT_HASHES)
+        {
+            return;
+        }
+        self.progress_updater.append_output_sequence_hashes(hashes);
+    }
+
+    /// Write capability for this request's [`RequestProgress`], for what the host observes
+    /// after the lifecycle has ended.
+    pub fn progress_updater(&self) -> RequestProgressUpdater {
+        self.progress_updater.clone()
     }
 
     pub fn prepare_retry(&mut self) {
@@ -543,15 +600,18 @@ fn panic_message(panic: Box<dyn Any + Send>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
-    use tokio::sync::{Notify, mpsc};
-    use tokio_util::sync::CancellationToken;
+    use async_trait::async_trait;
+    use tokio::time::Instant;
 
     use super::*;
-    use crate::classifier::{ClassifyFuture, NoWorkers, WorkerView};
-    use dynamo_router_protocol::worker::WorkerWithDpRank;
+    use crate::host::ClassifyRequestHostExt;
+    use dynamo_worker_selection::WorkerCandidates;
+
+    fn request(input_tokens: usize, initial_cached_tokens: usize) -> ClassifyRequest {
+        ClassifyRequest::with_timing(input_tokens, initial_cached_tokens, Instant::now())
+    }
 
     struct PassThrough;
 
@@ -565,12 +625,12 @@ mod tests {
         fn classify(
             &mut self,
             request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
             if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 panic!("synchronous classifier panic");
             }
-            Box::pin(async move { Ok(request) })
+            Ok(request)
         }
     }
 
@@ -585,7 +645,7 @@ mod tests {
         );
 
         let error = runtime
-            .classify_with(ClassifyRequest::new(1, 0), &NoWorkers)
+            .classify_with(request(1, 0), &WorkerInputRows::empty())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -594,51 +654,7 @@ mod tests {
                 if message == "synchronous classifier panic"
         ));
         runtime
-            .classify_with(ClassifyRequest::new(2, 0), &NoWorkers)
-            .await
-            .unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-    }
-
-    struct FuturePanicOnce {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl RequestClassifier for FuturePanicOnce {
-        fn classify(
-            &mut self,
-            request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
-            let should_panic = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
-            Box::pin(async move {
-                assert!(!should_panic, "classifier future panic");
-                Ok(request)
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn future_panic_fails_one_request_and_retains_the_classifier() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = RequestClassifierRuntime::new(
-            Box::new(FuturePanicOnce {
-                calls: Arc::clone(&calls),
-            }),
-            CancellationToken::new(),
-        );
-
-        let error = runtime
-            .classify_with(ClassifyRequest::new(1, 0), &NoWorkers)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            ClassificationError::Panicked(message)
-                if message == "classifier future panic"
-        ));
-        runtime
-            .classify_with(ClassifyRequest::new(2, 0), &NoWorkers)
+            .classify_with(request(2, 0), &WorkerInputRows::empty())
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -654,9 +670,9 @@ mod tests {
         fn classify(
             &mut self,
             _request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
-            Box::pin(async { Err(Box::new(TestClassifierError) as Box<ClassifierError>) })
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            Err(Box::new(TestClassifierError) as Box<RequestClassifierError>)
         }
     }
 
@@ -666,7 +682,7 @@ mod tests {
             RequestClassifierRuntime::new(Box::new(FailingClassifier), CancellationToken::new());
 
         let error = runtime
-            .classify_with(ClassifyRequest::new(1, 0), &NoWorkers)
+            .classify_with(request(1, 0), &WorkerInputRows::empty())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -682,9 +698,9 @@ mod tests {
         fn classify(
             &mut self,
             _request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
-            Box::pin(async { Ok(ClassifyRequest::new(2, 0)) })
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            Ok(request(2, 0))
         }
     }
 
@@ -694,7 +710,7 @@ mod tests {
             RequestClassifierRuntime::new(Box::new(ReplacingClassifier), CancellationToken::new());
 
         let error = runtime
-            .classify_with(ClassifyRequest::new(1, 0), &NoWorkers)
+            .classify_with(request(1, 0), &WorkerInputRows::empty())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -723,13 +739,15 @@ mod tests {
 
     #[tokio::test]
     async fn default_classifier_returns_the_same_request_without_overrides() {
-        let request = ClassifyRequest::new(128, 32)
+        let request = request(128, 32)
             .with_request_id("request-1")
             .with_initial_policy_class("latency");
 
-        let result = PassThrough.classify(request, &NoWorkers).await.unwrap();
+        let result = WorkerInputRows::empty()
+            .read(|workers| PassThrough.classify(request, workers))
+            .unwrap();
 
-        assert_eq!(result.request_id(), Some("request-1"));
+        assert_eq!(result.info().request_id(), Some("request-1"));
         assert_eq!(result.policy_class(), Some("latency"));
         assert_eq!(result.scheduling_cost_tokens(), 96);
         let inputs = result.into_queue_inputs();
@@ -737,113 +755,6 @@ mod tests {
         assert!(inputs.due_at.is_none());
         assert!(inputs.scheduling_cost_tokens.is_none());
         assert!(inputs.worker_selection_target.is_none());
-    }
-
-    struct EventReleasedClassifier {
-        entered: Arc<Notify>,
-        released: Arc<Notify>,
-    }
-
-    #[async_trait]
-    impl RequestClassifier for EventReleasedClassifier {
-        fn classify(
-            &mut self,
-            request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
-            let entered = Arc::clone(&self.entered);
-            let released = Arc::clone(&self.released);
-            Box::pin(async move {
-                entered.notify_one();
-                released.notified().await;
-                Ok(request)
-            })
-        }
-
-        async fn on_event(&mut self, _event: ClassifyEvent) {
-            self.released.notify_one();
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_classification_does_not_block_event_delivery() {
-        let entered = Arc::new(Notify::new());
-        let released = Arc::new(Notify::new());
-        let runtime = RequestClassifierRuntime::new(
-            Box::new(EventReleasedClassifier {
-                entered: Arc::clone(&entered),
-                released,
-            }),
-            CancellationToken::new(),
-        );
-        let mut lifecycle = runtime.begin_request("event-source").unwrap();
-        let worker = WorkerWithDpRank::new(7, 0);
-
-        let pending_runtime = Arc::clone(&runtime);
-        let pending = tokio::spawn(async move {
-            pending_runtime
-                .classify_with(ClassifyRequest::new(1, 1), &NoWorkers)
-                .await
-        });
-        entered.notified().await;
-        lifecycle.sent(worker);
-
-        pending.await.unwrap().unwrap();
-        lifecycle.abort(None);
-    }
-
-    struct PendingClassifier {
-        entered: Arc<AtomicUsize>,
-        events: mpsc::UnboundedSender<String>,
-    }
-
-    #[async_trait]
-    impl RequestClassifier for PendingClassifier {
-        fn classify(
-            &mut self,
-            _request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
-            self.entered.fetch_add(1, Ordering::Relaxed);
-            Box::pin(std::future::pending())
-        }
-
-        async fn on_event(&mut self, event: ClassifyEvent) {
-            if let ClassifyEvent::Aborted { request_id, .. } = event {
-                self.events.send(request_id).unwrap();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn cancellation_aborts_pending_classification() {
-        let entered = Arc::new(AtomicUsize::new(0));
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let runtime = RequestClassifierRuntime::new(
-            Box::new(PendingClassifier {
-                entered: Arc::clone(&entered),
-                events: event_tx,
-            }),
-            CancellationToken::new(),
-        );
-
-        let cancelled_runtime = Arc::clone(&runtime);
-        let cancelled = tokio::spawn(async move {
-            let _lifecycle = cancelled_runtime.begin_request("cancelled").unwrap();
-            cancelled_runtime
-                .classify_with(
-                    ClassifyRequest::new(1, 0).with_request_id("cancelled"),
-                    &NoWorkers,
-                )
-                .await
-        });
-        while entered.load(Ordering::Relaxed) < 1 {
-            tokio::task::yield_now().await;
-        }
-        cancelled.abort();
-        assert!(cancelled.await.unwrap_err().is_cancelled());
-        assert_eq!(event_rx.recv().await.as_deref(), Some("cancelled"));
-        assert!(event_rx.try_recv().is_err());
     }
 
     struct AwaitingEventClassifier {
@@ -872,8 +783,8 @@ mod tests {
         let lifecycle = runtime.begin_request("off-runtime-drop").unwrap();
         runtime
             .classify_with(
-                ClassifyRequest::new(1, 0).with_request_id("off-runtime-drop"),
-                &NoWorkers,
+                request(1, 0).with_request_id("off-runtime-drop"),
+                &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
@@ -890,12 +801,12 @@ mod tests {
         fn classify(
             &mut self,
             mut request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             request.set_scheduling_cost_tokens(7);
             request.set_worker_selection_target(WorkerWithDpRank::new(9, 1));
-            Box::pin(async move { Ok(request) })
+            Ok(request)
         }
     }
 
@@ -914,8 +825,8 @@ mod tests {
 
         runtime
             .classify_with(
-                ClassifyRequest::new(10, 10).with_request_id("request-1"),
-                &NoWorkers,
+                request(10, 10).with_request_id("request-1"),
+                &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
@@ -934,6 +845,49 @@ mod tests {
         drop(next_lifecycle);
     }
 
+    struct SetsBackendPriority;
+
+    impl RequestClassifier for SetsBackendPriority {
+        fn classify(
+            &mut self,
+            mut request: ClassifyRequest,
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            request.set_backend_priority(-250);
+            Ok(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_keeps_the_backend_priority_its_first_classification_set() {
+        let runtime =
+            RequestClassifierRuntime::new(Box::new(SetsBackendPriority), CancellationToken::new());
+        let mut lifecycle = runtime.begin_request("request-1").unwrap();
+        let workers = WorkerInputRows::empty();
+        let classify =
+            || runtime.classify_with(request(10, 0).with_request_id("request-1"), &workers);
+
+        assert_eq!(classify().await.unwrap().backend_priority(), Some(-250));
+        lifecycle.prepare_retry();
+        assert_eq!(classify().await.unwrap().backend_priority(), Some(-250));
+        lifecycle.abort(None);
+    }
+
+    #[tokio::test]
+    async fn default_classifier_sets_no_backend_priority() {
+        let runtime =
+            RequestClassifierRuntime::new(Box::new(PassThrough), CancellationToken::new());
+        let _lifecycle = runtime.begin_request("request-1").unwrap();
+        let classified = runtime
+            .classify_with(
+                request(10, 0).with_request_id("request-1"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(classified.backend_priority(), None);
+    }
+
     #[tokio::test]
     async fn retry_reuses_classification_overrides_without_reinvoking_plugin() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -947,8 +901,8 @@ mod tests {
 
         let first = runtime
             .classify_with(
-                ClassifyRequest::new(10, 10).with_request_id("request-1"),
-                &NoWorkers,
+                request(10, 10).with_request_id("request-1"),
+                &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
@@ -959,15 +913,15 @@ mod tests {
         lifecycle.prepare_retry();
         let retry = runtime
             .classify_with(
-                ClassifyRequest::new(20, 20).with_request_id("request-1"),
-                &NoWorkers,
+                request(20, 20).with_request_id("request-1"),
+                &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
 
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(first.isl_tokens(), 10);
-        assert_eq!(retry.isl_tokens(), 20);
+        assert_eq!(first.info().isl_tokens(), 10);
+        assert_eq!(retry.info().isl_tokens(), 20);
         assert_eq!(retry.scheduling_cost_tokens(), 7);
         assert_eq!(retry.progress().context_tokens(), 25);
         assert_eq!(
@@ -983,8 +937,8 @@ mod tests {
         let mut next_lifecycle = runtime.begin_request("request-1").unwrap();
         let next = runtime
             .classify_with(
-                ClassifyRequest::new(3, 0).with_request_id("request-1"),
-                &NoWorkers,
+                request(3, 0).with_request_id("request-1"),
+                &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
@@ -1013,8 +967,8 @@ mod tests {
 
         let result = runtime
             .classify_with(
-                ClassifyRequest::new(4, 0).with_request_id("ghost"),
-                &NoWorkers,
+                request(4, 0).with_request_id("ghost"),
+                &WorkerInputRows::empty(),
             )
             .await;
 
@@ -1023,81 +977,6 @@ mod tests {
             Err(ClassificationError::LifecycleEnded(_))
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-    }
-
-    struct GatedClassifier {
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl RequestClassifier for GatedClassifier {
-        fn classify(
-            &mut self,
-            mut request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
-            let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
-            let entered = Arc::clone(&self.entered);
-            let release = Arc::clone(&self.release);
-            Box::pin(async move {
-                entered.notify_one();
-                release.notified().await;
-                request.set_scheduling_cost_tokens(call);
-                Ok(request)
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn stale_classification_does_not_cache_onto_a_reused_request_id() {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = RequestClassifierRuntime::new(
-            Box::new(GatedClassifier {
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-                calls: Arc::clone(&calls),
-            }),
-            CancellationToken::new(),
-        );
-
-        let lifecycle = runtime.begin_request("reused").unwrap();
-        let stale_runtime = Arc::clone(&runtime);
-        let stale = tokio::spawn(async move {
-            stale_runtime
-                .classify_with(
-                    ClassifyRequest::new(1, 0).with_request_id("reused"),
-                    &NoWorkers,
-                )
-                .await
-        });
-        entered.notified().await;
-
-        // End the first lifecycle and re-register the id while its
-        // classification is still in flight.
-        drop(lifecycle);
-        let _reused = runtime.begin_request("reused").unwrap();
-        release.notify_one();
-        // The stale lifecycle may not enter Order.
-        assert!(matches!(
-            stale.await.unwrap(),
-            Err(ClassificationError::LifecycleEnded(_))
-        ));
-
-        // The stale result must not be cached onto the new lifecycle: its
-        // classification reaches the plugin instead of reusing overrides.
-        release.notify_one();
-        let second = runtime
-            .classify_with(
-                ClassifyRequest::new(1, 0).with_request_id("reused"),
-                &NoWorkers,
-            )
-            .await
-            .unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert_eq!(second.scheduling_cost_tokens(), 2);
     }
 
     #[tokio::test]
@@ -1111,10 +990,9 @@ mod tests {
         );
         let lifecycle = runtime.begin_request("reused").unwrap();
         let guard = runtime.classifier.lock().await;
-        let mut stale = Box::pin(runtime.classify_with(
-            ClassifyRequest::new(1, 0).with_request_id("reused"),
-            &NoWorkers,
-        ));
+        let workers = WorkerInputRows::empty();
+        let mut stale =
+            Box::pin(runtime.classify_with(request(1, 0).with_request_id("reused"), &workers));
 
         // Poll once to guarantee the old call is waiting for the lock, then
         // replace its lifecycle before the plugin can be invoked.
@@ -1132,12 +1010,12 @@ mod tests {
         // The replacement must reach the plugin, without stale overrides.
         let replacement = runtime
             .classify_with(
-                ClassifyRequest::new(100, 0).with_request_id("reused"),
-                &NoWorkers,
+                request(100, 0).with_request_id("reused"),
+                &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
-        assert_eq!(replacement.isl_tokens(), 100);
+        assert_eq!(replacement.info().isl_tokens(), 100);
         assert_eq!(replacement.scheduling_cost_tokens(), 7);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
@@ -1160,8 +1038,8 @@ mod tests {
         let ended = tokio::spawn(async move {
             ended_runtime
                 .classify_with(
-                    ClassifyRequest::new(1, 0).with_request_id("ended"),
-                    &NoWorkers,
+                    request(1, 0).with_request_id("ended"),
+                    &WorkerInputRows::empty(),
                 )
                 .await
         });
@@ -1174,42 +1052,6 @@ mod tests {
             Err(ClassificationError::LifecycleEnded(_))
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn lifecycle_ended_during_classification_is_rejected() {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let runtime = RequestClassifierRuntime::new(
-            Box::new(GatedClassifier {
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-                calls: Arc::new(AtomicUsize::new(0)),
-            }),
-            CancellationToken::new(),
-        );
-        let lifecycle = runtime.begin_request("ended").unwrap();
-        let ended_runtime = Arc::clone(&runtime);
-        let ended = tokio::spawn(async move {
-            ended_runtime
-                .classify_with(
-                    ClassifyRequest::new(1, 0).with_request_id("ended"),
-                    &NoWorkers,
-                )
-                .await
-        });
-        entered.notified().await;
-
-        // End the lifecycle while the plugin still holds the request, without
-        // re-registering the id.
-        drop(lifecycle);
-        release.notify_one();
-
-        assert!(matches!(
-            ended.await.unwrap(),
-            Err(ClassificationError::LifecycleEnded(_))
-        ));
-        assert_eq!(runtime.cached_overrides("ended"), None);
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1234,6 +1076,7 @@ mod tests {
                     request_id,
                     worker,
                     context_tokens,
+                    ..
                 } => Some(RecordedEvent::Completed(request_id, worker, context_tokens)),
                 ClassifyEvent::Aborted {
                     request_id, worker, ..
@@ -1257,8 +1100,8 @@ mod tests {
         let mut lifecycle = runtime.begin_request("request-1").unwrap();
         runtime
             .classify_with(
-                ClassifyRequest::new(40, 0).with_request_id("request-1"),
-                &NoWorkers,
+                request(40, 0).with_request_id("request-1"),
+                &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
@@ -1353,12 +1196,13 @@ mod tests {
         fn classify(
             &mut self,
             request: ClassifyRequest,
-            _workers: &dyn WorkerView,
-        ) -> ClassifyFuture {
-            let _ = self
-                .observed
-                .send(format!("classify:{}", request.request_id().unwrap_or("")));
-            Box::pin(async move { Ok(request) })
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            let _ = self.observed.send(format!(
+                "classify:{}",
+                request.info().request_id().unwrap_or("")
+            ));
+            Ok(request)
         }
 
         async fn on_event(&mut self, event: ClassifyEvent) {
@@ -1410,8 +1254,8 @@ mod tests {
         let classify = tokio::spawn(async move {
             classify_runtime
                 .classify_with(
-                    ClassifyRequest::new(1, 0).with_request_id("reused"),
-                    &NoWorkers,
+                    request(1, 0).with_request_id("reused"),
+                    &WorkerInputRows::empty(),
                 )
                 .await
         });
@@ -1467,5 +1311,72 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), runtime.classifier.lock())
                 .await
                 .expect("shutdown did not release the classifier lock held by on_event");
+    }
+
+    struct OutputHashesClassifier {
+        inputs: RequestInputs,
+        progress: Arc<Mutex<Option<RequestProgress>>>,
+    }
+
+    #[async_trait]
+    impl RequestClassifier for OutputHashesClassifier {
+        fn required_request_inputs(&self) -> RequestInputs {
+            self.inputs
+        }
+
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            *self.progress.lock() = Some(request.progress().clone());
+            Ok(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn output_sequence_hashes_require_opt_in() {
+        for (inputs, expected) in [
+            (RequestInputs::NONE, Vec::<SequenceHash>::new()),
+            (RequestInputs::OUTPUT_HASHES, vec![101, 202, 303]),
+        ] {
+            let progress = Arc::new(Mutex::new(None));
+            let runtime = RequestClassifierRuntime::new(
+                Box::new(OutputHashesClassifier {
+                    inputs,
+                    progress: Arc::clone(&progress),
+                }),
+                CancellationToken::new(),
+            );
+            assert_eq!(runtime.request_inputs(), inputs);
+
+            let mut lifecycle = runtime.begin_request("r1").unwrap();
+            lifecycle.observe_prompt_sequence_hashes(vec![42]);
+            let _ = runtime
+                .classify_with(
+                    request(16, 0).with_request_id("r1"),
+                    &WorkerInputRows::empty(),
+                )
+                .await
+                .unwrap();
+            lifecycle.sent(WorkerWithDpRank::new(1, 0));
+            lifecycle.observe_output_sequence_hashes([101, 202]);
+            lifecycle.prepare_retry();
+            lifecycle.observe_prompt_sequence_hashes(vec![42, 101, 202, 303]);
+            let parent = inputs.contains(RequestInputs::OUTPUT_HASHES).then_some(303);
+            assert_eq!(lifecycle.prompt_hash_parent(), parent);
+            lifecycle.complete();
+            lifecycle.observe_prompt_sequence_hashes(vec![404]);
+            assert_eq!(lifecycle.prompt_hash_parent(), parent);
+
+            let captured = progress.lock().clone().unwrap();
+            assert_eq!(
+                captured.prompt_sequence_hashes(),
+                inputs
+                    .contains(RequestInputs::OUTPUT_HASHES)
+                    .then_some([42].as_slice())
+            );
+            assert_eq!(captured.output_sequence_hashes(), expected);
+        }
     }
 }
