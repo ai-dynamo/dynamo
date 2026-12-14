@@ -21,7 +21,7 @@ use dynamo_router_protocol::identity::{DEFAULT_ROUTING_GROUP, RoutingPartitionId
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplicaChannels,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostLoad, HostReplicaChannels,
     HostReplicaSyncFactory, HostReplication, HostTelemetry, KvEventIngress, KvIndexSource,
     RejectThresholdsProvider, SchedulerLoadSink, SelectionHost, SelectionPartition, WorkerRequest,
 };
@@ -209,7 +209,6 @@ impl BenchHost {
                 request_leases: Some(Arc::new(NoopLeases)),
                 replica_worker_policy: ReplicaWorkerPolicy::LazyRegister,
             },
-            hints: HostHints::default(),
         })
         .build()
         .await

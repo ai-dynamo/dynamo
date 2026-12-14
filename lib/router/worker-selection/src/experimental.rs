@@ -7,4 +7,5 @@
 //! release. Each extension lives in its own submodule.
 
 pub mod decode_progress;
+pub mod hint;
 pub mod resident_blocks;

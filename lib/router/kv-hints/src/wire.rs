@@ -56,7 +56,7 @@ pub struct KvHintAction {
 
 impl KvHintAction {
     /// An action without an ID. The router numbers every action when it composes the hint
-    /// (see [`KvHint::append_numbered`]), so a hint policy never chooses one.
+    /// (see [`KvHint::append_numbered`]), so a hint never chooses one.
     pub fn unnumbered(
         action_type: impl Into<String>,
         action_version: impl Into<String>,

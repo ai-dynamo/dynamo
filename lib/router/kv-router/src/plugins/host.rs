@@ -23,7 +23,6 @@ use dynamo_router_protocol::WorkerType;
 use dynamo_worker_selection::{WorkerInputs, WorkerSelectionPolicy};
 
 use crate::config::KvRouterConfig;
-use crate::plugins::hint_policy::HintPolicyRegistryError;
 use crate::plugins::request_classifier::{
     RequestClassifierFactory, RequestClassifierRegistryError,
 };
@@ -37,7 +36,6 @@ pub use dynamo_scheduler::PluginConfigError;
 
 // The policy-file entries the registry resolves plugins from, and the environment variables
 // that select a role's policy.
-pub use crate::plugins::hint_policy::HintPolicyEntry;
 pub use crate::plugins::registry::{
     DYN_ROUTER_DECODE_POLICY, DYN_ROUTER_PREFILL_POLICY, DYN_ROUTER_WORKER_SELECTION_POLICY,
 };
@@ -52,27 +50,22 @@ pub use dynamo_worker_selection::{
     HostedSelectionRequest, HostedWorkerPicker, SelectionFailure, SelectionTraceSpec,
 };
 
-// Running resolved hint policies.
-pub use crate::plugins::hint_policy::{HintPolicyFactory, RoleHintPolicies};
-
 // The plugins a configuration selects.
 pub use crate::plugins::registry::RouterPlugins;
 
 /// Check, for a routing host building a router, that one role's plugins fit together, and return
 /// the worker inputs whose resources the router starts for that role: the worker-selection
-/// policy's, plus those of the role's configured hint policies.
+/// policy's, including those of its attached hint rules.
 ///
 /// Rejects the same configurations as the router's own setup, with a message that names the fix.
 pub fn check_role(
     role: WorkerType,
     selection: &WorkerSelectionPolicy,
-    hint_policies: RoleHintPolicies,
     config: &KvRouterConfig,
 ) -> Result<WorkerInputs, PluginConfigError> {
     dynamo_scheduler::check_role(
         role,
         selection,
-        hint_policies,
         config.supports_kv_transfer_chain_retention(),
     )
 }
@@ -130,11 +123,4 @@ pub trait RouterPluginRegistryHostExt: sealed::Sealed + Sized {
         &self,
         config: &KvRouterConfig,
     ) -> Result<Option<RequestClassifierFactory>, RequestClassifierRegistryError>;
-
-    /// Resolve each role's hints once at startup, from its `worker_selection` entry. A role whose
-    /// entry lists no `hints` runs the hints registered as on by default for its policy type.
-    fn resolve_hint_policies(
-        &self,
-        config: &KvRouterConfig,
-    ) -> Result<HintPolicyFactory, HintPolicyRegistryError>;
 }

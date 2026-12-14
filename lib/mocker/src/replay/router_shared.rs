@@ -16,12 +16,13 @@ use dynamo_kv_hints::{
 use dynamo_kv_indexer::host::RouterHintSourceMetadata;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
+use dynamo_kv_router::plugins::experimental::hint::{KvFetch, SelectionHint};
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_router_protocol::WorkerType;
 use dynamo_router_protocol::identity::{
     CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
-    RoutingPartitionRef, RoutingScopeId, StableDpSlotId,
+    RoutingScopeId, StableDpSlotId,
 };
 use dynamo_router_protocol::worker::DEFAULT_MAX_BATCHED_TOKENS;
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
@@ -283,12 +284,12 @@ fn replay_plugins(
 
 /// What the live router's role check decides for one replay worker pool.
 pub(super) struct ReplayRole {
-    /// The worker inputs whose resources the router starts: the worker selection's plus those
-    /// of the role's configured hint policies. Default hint policies start none.
+    /// The worker inputs whose resources the router starts: the worker selection's,
+    /// including those of its picker's attached hint rules.
     pub(super) inputs: WorkerInputs,
     /// Whether the router computes KV copy sources for the selected worker: the selection
-    /// reads them, or one of the role's hint policies does. A default hint policy counts
-    /// here although it starts no index: it uses the one the selection reads.
+    /// scores them, or its picker attaches the `kv.fetch` hint. The hint starts no index: it
+    /// uses the one the selection reads.
     pub(super) computes_copy_sources: bool,
 }
 
@@ -297,25 +298,13 @@ pub(super) struct ReplayRole {
 pub(super) fn replay_role(
     config: &KvRouterConfig,
     worker_type: WorkerType,
-    router_plugins: Option<&RouterPluginRegistry>,
     selector: &DefaultWorkerSelector,
 ) -> anyhow::Result<ReplayRole> {
-    let hint_policies = replay_plugins(router_plugins)?
-        .resolve_hint_policies(config)?
-        .instances(
-            &SelectionConfig::from(config),
-            worker_type,
-            RoutingPartitionRef::new("replay", "default"),
-        );
-    let hints_read_copy_sources = hint_policies.policies().iter().any(|(_, policy)| {
-        policy
-            .required_worker_inputs()
-            .contains(WorkerInputs::KV_COPY)
-    });
-    let inputs = selector.check_role(worker_type, hint_policies, config)?;
+    let inputs = selector.check_role(worker_type, config)?;
+    let sends_kv_fetch = selector.hint_types().contains(&KvFetch::TYPE);
     Ok(ReplayRole {
         inputs,
-        computes_copy_sources: inputs.contains(WorkerInputs::KV_COPY) || hints_read_copy_sources,
+        computes_copy_sources: inputs.contains(WorkerInputs::KV_COPY) || sends_kv_fetch,
     })
 }
 

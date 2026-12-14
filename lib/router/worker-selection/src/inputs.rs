@@ -638,7 +638,7 @@ impl WorkerCopyInput {
     /// type, neither this worker nor a cache owner attached to it, and, when
     /// this worker sets a KV transfer domain, its topology island (`preferred`
     /// enforcement falls back to another island). This is the copy offer for
-    /// this worker; hint policies decide whether a booking sends it. A copy is
+    /// this worker; the picker's attached hints decide whether a booking sends it. A copy is
     /// best effort: the source may no longer hold the blocks when it runs.
     #[inline]
     pub fn source_prefix_blocks(&self) -> Option<u32> {

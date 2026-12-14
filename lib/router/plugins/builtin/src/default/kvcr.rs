@@ -33,8 +33,8 @@ pub(super) fn build(
 }
 
 /// The default cost, with the blocks a worker could copy from its offered source counted toward
-/// the shared-cache credit. It reads [`WorkerInputs::KV_COPY`], so the router commits the selected
-/// worker to that copy. Built only when the multiplier gives copies credit.
+/// the shared-cache credit. It reads [`WorkerInputs::KV_COPY`], so the booked worker's `kv.fetch`
+/// names the copy its cost counted. Built only when the multiplier gives copies credit.
 struct CopyCreditScorer<const REQUEST_COST: bool>(DefaultScorer<REQUEST_COST, true>);
 
 impl<const REQUEST_COST: bool> WorkerScorer for CopyCreditScorer<REQUEST_COST> {

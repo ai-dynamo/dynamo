@@ -24,6 +24,7 @@ use crate::{
     WorkerCandidate, WorkerCandidates, WorkerCapacity, WorkerFilter, WorkerInfo, WorkerInputView,
     WorkerInputs, WorkerLoadInput, WorkerPicker, WorkerScorer, WorkerSelectionRequest,
 };
+use crate::{PickerToken, experimental::hint::Hints};
 use crate::{RuntimePolicyBuilder, RuntimePolicyConfig, RuntimePolicyError, RuntimePolicyUpdate};
 
 /// What the kernel supplies for one selection: a walk over the eligible ranks, each
@@ -76,6 +77,8 @@ pub struct RowPick {
     pub max_raw_cached_tokens: u32,
     /// The retained per-candidate costs, when a trace was requested.
     pub trace: Option<SelectionTrace>,
+    /// The hints the picker's attached rules decided for the picked row.
+    pub hints: Hints,
 }
 
 /// Why a policy picked no row. The kernel maps it onto its own error; a hosted picker
@@ -384,6 +387,8 @@ impl WorkerSelectionPolicy {
                     && state.scorers.is_empty()
                     && (WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DEVICE)
                         .contains(state.picker_declared_inputs)
+                    // Hints are built at booking, which only the KV path does.
+                    && state.picker.hint_types(PickerToken(())).is_empty()
             }
         }
     }
@@ -415,6 +420,16 @@ impl WorkerSelectionPolicy {
 }
 
 impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
+    fn hint_types(&self) -> Vec<&'static str> {
+        match &self.state {
+            #[cfg(any(test, feature = "testing", feature = "bench"))]
+            WorkerSelectionPolicyState::Reference(..) => Vec::new(),
+            WorkerSelectionPolicyState::Composed(state) => {
+                state.borrow().picker.hint_types(PickerToken(()))
+            }
+        }
+    }
+
     fn candidate_preparer(&self) -> Option<CandidatePreparer> {
         match &self.state {
             #[cfg(any(test, feature = "testing", feature = "bench"))]
@@ -790,7 +805,7 @@ impl ComposedPolicyState {
                 .then_some(request.decode_progress)
                 .flatten(),
         );
-        let row = picker.pick(request, picker_input)?;
+        let (row, hints) = picker.pick_with_hints(request, picker_input, PickerToken(()))?;
         let Some(candidate) = candidates.get(row) else {
             return Err(WorkerSelectionPolicyError::InvalidPickerRow {
                 row,
@@ -808,6 +823,7 @@ impl ComposedPolicyState {
             cost: candidate.cost,
             max_raw_cached_tokens: *max_raw_cached_tokens,
             trace,
+            hints,
         })
     }
 }

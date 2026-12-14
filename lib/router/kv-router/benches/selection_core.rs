@@ -17,10 +17,9 @@ use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::routing::{
     BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
 };
-use dynamo_kv_hints::KvHintAction;
 use dynamo_kv_indexer::KvIndexerInterface;
 use dynamo_kv_router::config::KvRouterConfig;
-use dynamo_kv_router::plugins::host::HintPolicyFactory;
+use dynamo_kv_router::plugins::experimental::hint::{AttachHint, KvFetch};
 use dynamo_kv_router::plugins::worker_selection::{
     WorkerCandidates, WorkerInputView, WorkerInputs, WorkerPicker, WorkerScorer,
     WorkerSelectionPolicy, WorkerSelectionPolicyError, WorkerSelectionRequest,
@@ -31,11 +30,8 @@ use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_scheduler::RoutingConstraints;
 use dynamo_scheduler::host::{
-    HostHints, HostLoad, PromptRequest, SelectAndReserveRequest, SelectionCacheConfig,
-    SelectionCore, SelectionHost, WorkerRequest,
-};
-use dynamo_scheduler::{
-    Commitments, HintContext, HintPolicy, HintPolicyConstructor, HintPolicyError,
+    HostLoad, PromptRequest, SelectAndReserveRequest, SelectionCacheConfig, SelectionCore,
+    SelectionHost, WorkerRequest,
 };
 use dynamo_scheduler::{RejectThresholdsProvider, WorkerSelectionPolicyFactory};
 use dynamo_slot_tracker::BusyThresholds;
@@ -48,8 +44,7 @@ fn prompt_tokens() -> Vec<u32> {
     (1..=256).collect()
 }
 
-/// `hints` makes worker 1 hold the whole prompt so every booking on another
-/// worker computes a fetch hint from it.
+/// The kernel's reference policy. It attaches no hints.
 fn reference_policy_factory() -> WorkerSelectionPolicyFactory {
     Arc::new(|context| {
         dynamo_worker_selection::WorkerSelectionPolicy::reference(
@@ -60,7 +55,8 @@ fn reference_policy_factory() -> WorkerSelectionPolicyFactory {
 }
 
 /// Costs uncached blocks and load and, with `copy_credit > 0`, credits the blocks each worker can
-/// copy from another worker. Reading `KV_COPY` commits the booked worker to its copy.
+/// copy from another worker. Reading `KV_COPY` makes the booked worker's copy the one its cost
+/// counted.
 struct CopyCreditScorer {
     copy_credit: f64,
 }
@@ -120,59 +116,24 @@ impl WorkerPicker for LowestCostPicker {
     }
 }
 
-/// Sends the committed copy, or else the booked worker's best-effort copy source, as a fetch of
-/// the source's prefix blocks. It stands in for the builtin `kv_fetch`, which this crate cannot
-/// depend on: the router sends no fetch of its own.
-struct CopySender;
-
-impl HintPolicy for CopySender {
-    fn required_worker_inputs(&self) -> WorkerInputs {
-        WorkerInputs::KV_COPY
-    }
-
-    fn commitments(&self) -> Commitments {
-        Commitments::KV_COPY
-    }
-
-    fn build_hints(&self, context: &HintContext<'_>) -> Result<Vec<KvHintAction>, HintPolicyError> {
-        let Some(locations) = context
-            .committed_kv_copy()
-            .or_else(|| context.kv_copy_source())
-            .and_then(|copy| context.kv_copy_locations(copy))
-        else {
-            return Ok(Vec::new());
-        };
-        Ok(vec![KvHintAction::unnumbered(
-            "bench.fetch",
-            "1",
-            [
-                (
-                    "source".to_string(),
-                    serde_json::json!(locations.source_address()),
-                ),
-                (
-                    "block_hashes".to_string(),
-                    serde_json::json!(&locations.chain()[..locations.source_prefix_blocks()]),
-                ),
-            ]
-            .into(),
-        )])
-    }
+/// A policy of [`CopyCreditScorer`] and [`LowestCostPicker`] with the `kv.fetch` hint attached,
+/// as the `kvcr` policy attaches it: every booking sends a fetch of the booked worker's copy.
+fn copy_credit_policy_factory(copy_credit: f64) -> WorkerSelectionPolicyFactory {
+    Arc::new(move |context| {
+        WorkerSelectionPolicy::new(
+            context.worker_type().as_str(),
+            vec![Box::new(CopyCreditScorer { copy_credit })],
+            Box::new(LowestCostPicker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(KvFetch))),
+        )
+    })
 }
 
-/// A core whose policy is [`CopyCreditScorer`] and whose hint policy is [`CopySender`].
+/// A core whose policy is [`copy_credit_policy_factory`].
 fn core_with_copy_credit(
     runtime: &tokio::runtime::Runtime,
     workers: u64,
     copy_credit: f64,
 ) -> SelectionCore {
-    let policy: WorkerSelectionPolicyFactory = Arc::new(move |context| {
-        WorkerSelectionPolicy::new(
-            context.worker_type().as_str(),
-            vec![Box::new(CopyCreditScorer { copy_credit })],
-            Box::new(LowestCostPicker),
-        )
-    });
     let core = local_selection_core_with_host(
         KvRouterConfig {
             use_kv_events: true,
@@ -182,27 +143,12 @@ fn core_with_copy_credit(
         1,
         CancellationToken::new(),
         SelectionCacheConfig::default(),
-        policy,
-        copy_sender_host(),
+        copy_credit_policy_factory(copy_credit),
+        SelectionHost::default(),
     )
     .expect("core");
     upsert_workers(runtime, &core, workers, true, true);
     core
-}
-
-/// A host whose only hint policy is [`CopySender`].
-fn copy_sender_host() -> SelectionHost {
-    let hints = HintPolicyFactory::for_all_roles([(
-        "copy".to_string(),
-        HintPolicyConstructor::shared(CopySender),
-    )])
-    .expect("hint policies");
-    SelectionHost {
-        hints: HostHints {
-            policies: Some(hints),
-        },
-        ..Default::default()
-    }
 }
 
 fn core_with_workers(
@@ -232,13 +178,19 @@ fn core_with_config(
     hints: bool,
     config: KvRouterConfig,
 ) -> SelectionCore {
+    // The reference policy attaches no hints, so `hints` runs a policy that attaches `kv.fetch`.
+    let policy = if hints {
+        copy_credit_policy_factory(0.0)
+    } else {
+        reference_policy_factory()
+    };
     let core = local_selection_core_with_host(
         config,
         1,
         CancellationToken::new(),
         SelectionCacheConfig::default(),
-        reference_policy_factory(),
-        copy_sender_host(),
+        policy,
+        SelectionHost::default(),
     )
     .expect("core");
     upsert_workers(runtime, &core, workers, hints, true);
@@ -428,8 +380,8 @@ fn bench_select_and_reserve(c: &mut Criterion) {
 
 /// Every worker holds a different-length prefix of the prompt, so every
 /// worker is a copy source and every unpinned booking chooses one.
-/// `credit0.5` reads `KV_COPY`, so every row reads its copy source and every
-/// booking commits to and sends one copy; `credit0` reads neither.
+/// `credit0.5` reads `KV_COPY`, so every row reads its copy source; `credit0`
+/// finds only the booked worker's copy, at booking. Both send it as a `kv.fetch`.
 fn bench_fetch_sources(c: &mut Criterion) {
     let mut group = c.benchmark_group("selection_core/fetch_sources");
     group.measurement_time(Duration::from_secs(5));

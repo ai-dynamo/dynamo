@@ -4617,6 +4617,7 @@ version = "1.9.0"
 dependencies = [
  "async-trait",
  "crossbeam-queue",
+ "dynamo-kv-hashing",
  "dynamo-router-protocol",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",

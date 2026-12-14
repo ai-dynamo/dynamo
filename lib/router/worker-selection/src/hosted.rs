@@ -321,6 +321,37 @@ mod tests {
         }
     }
 
+    /// Hints are built at booking, which only the KV path does, so a picker with an attached
+    /// hint stays there even when it reads nothing KV-only.
+    #[test]
+    fn into_hosted_picker_keeps_a_hinted_picker_on_kv() {
+        use crate::experimental::hint::{AttachHint, BookedWorkerHintContext, SelectionHint};
+
+        struct Empty;
+
+        impl SelectionHint for Empty {
+            const TYPE: &'static str = "test.empty";
+            const VERSION: &'static str = "1";
+            type Payload = ();
+
+            fn payload(&self, _context: &BookedWorkerHintContext<'_>) -> Option<()> {
+                Some(())
+            }
+        }
+
+        let picker = RowPicker {
+            inputs: WorkerInputs::NONE,
+            row: 0,
+        }
+        .attach_hint(WorkerInputs::NONE, |_, _, _| Some(Empty));
+        assert!(
+            policy(Vec::new(), Vec::new(), picker)
+                .into_hosted_picker()
+                .is_err(),
+            "a picker with an attached hint must not run hosted"
+        );
+    }
+
     #[test]
     fn into_hosted_picker_keeps_runtime_config_policies_on_kv() {
         let policy = policy(

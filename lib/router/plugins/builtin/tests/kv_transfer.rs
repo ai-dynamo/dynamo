@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `kvcr` preset credits blocks a worker can copy from a KV transfer source; the router
-//! commits the selected worker to that copy. The default policy credits no copy.
+//! The `kvcr` preset credits blocks a worker can copy from a KV transfer source, and its
+//! `kv.fetch` hint sends the copy the booked worker's cost counted. The default policy credits no
+//! copy.
 
 mod support;
 use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
@@ -268,8 +269,8 @@ fn seeded_selection_matches_reference_with_fetchable_prefixes() {
     }
 }
 
-/// `kvcr` reads copy offers, which commits the selected worker to its copy, only when the
-/// multiplier gives copies credit. The default policy never reads them.
+/// `kvcr` reads copy offers only when the multiplier gives copies credit. The default policy
+/// never reads them.
 #[test]
 fn kvcr_reads_copy_offers_only_with_a_positive_multiplier() {
     use dynamo_kv_router::plugins::WorkerInputs;

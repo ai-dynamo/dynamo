@@ -23,10 +23,10 @@ use dynamo_router_protocol::worker::DEFAULT_MAX_BATCHED_TOKENS;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplication,
-    HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
-    OverloadedWorkerProvider, PrefillLoadEstimator, RejectThresholdsProvider, SelectionHost,
-    SelectionOperation, SelectionOutcome, SelectionPartition, SelectionRun, SelectionScheduler,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostLoad, HostReplication, HostTelemetry,
+    KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver, OverloadedWorkerProvider,
+    PrefillLoadEstimator, RejectThresholdsProvider, SelectionHost, SelectionOperation,
+    SelectionOutcome, SelectionPartition, SelectionRun, SelectionScheduler,
     WorkerAvailabilityProvider, WorkerCatalogSource, WorkerConfigLike, WorkerRequest,
 };
 use dynamo_slot_tracker::host::{LocalWorkerLoad, ReplicaWorkerPolicy};
@@ -69,8 +69,6 @@ pub(crate) struct EmbeddedSelectionArgs {
     /// Builds the partition's worker-selection policy (see
     /// `SelectionPolicySource::resolve`).
     pub policy_factory: WorkerSelectionPolicyFactory,
-    /// The partition's hint policies, resolved from router configuration.
-    pub hint_policies: dynamo_kv_router::plugins::host::HintPolicyFactory,
 }
 
 fn record_queue_rejection(
@@ -292,9 +290,6 @@ impl EmbeddedSelection {
                 channels: replica_sync,
                 request_leases,
                 replica_worker_policy: ReplicaWorkerPolicy::LazyRegister,
-            },
-            hints: HostHints {
-                policies: Some(args.hint_policies),
             },
         })
         .build()

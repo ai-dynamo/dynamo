@@ -87,6 +87,10 @@ pub trait WorkerSelectionRequestHostExt<'a>: sealed::Sealed + Sized {
 /// How the kernel runs a [`WorkerSelectionPolicy`] a plugin built: selection over candidate
 /// rows, row preparation, and the hosted picker.
 pub trait WorkerSelectionPolicyHostExt: sealed::Sealed + Sized {
+    /// The action types the picker's attached hint rules send, in attach order. Empty for a
+    /// policy without hint rules.
+    fn hint_types(&self) -> Vec<&'static str>;
+
     /// A preparer for this policy's rows, when its rows depend only on the request and
     /// worker configuration until load inputs are filled. Filters are policy callbacks, so a
     /// policy with filters builds its rows at selection.

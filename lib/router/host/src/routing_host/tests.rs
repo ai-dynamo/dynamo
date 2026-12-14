@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::builder::{check_hint_policies_route_on_kv_path, hosted_picker};
+use super::builder::hosted_picker;
 use crate::SelectionPolicySource;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
@@ -6753,61 +6753,4 @@ async fn committed_session_lease_lives_as_long_as_the_response_stream() {
     assert_eq!(affinity.query_target(&session_id, None).unwrap(), None);
     drop(router);
     runtime.shutdown();
-}
-
-#[test]
-fn listed_hints_reject_every_non_kv_mode() {
-    use dynamo_kv_router::WorkerType;
-
-    let policy_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(
-        policy_file.path(),
-        r#"
-worker_selection:
-  aggregated:
-    type: dynamo-default-cost-fn
-    hints:
-      - type: some_hint
-  prefill:
-    type: dynamo-default-cost-fn
-    hints: []
-  decode: dynamo-default-cost-fn
-"#,
-    )
-    .unwrap();
-    let config = KvRouterConfig {
-        router_policy_config: Some(policy_file.path().display().to_string()),
-        ..Default::default()
-    };
-    for mode in [
-        RouterMode::RoundRobin,
-        RouterMode::Random,
-        RouterMode::LeastLoaded,
-        RouterMode::Direct,
-        RouterMode::DeviceAwareWeighted,
-    ] {
-        let error = check_hint_policies_route_on_kv_path(mode, &config, &[WorkerType::Aggregated])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("the hints in worker_selection.aggregated run only on the KV path"),
-            "{mode:?}: {error}"
-        );
-        // Device-aware-weighted cannot run on the KV path, so its error does not point there.
-        let points_to_kv = mode != RouterMode::DeviceAwareWeighted;
-        assert_eq!(
-            error.contains("run --router-mode kv"),
-            points_to_kv,
-            "{error}"
-        );
-    }
-    check_hint_policies_route_on_kv_path(RouterMode::KV, &config, &[WorkerType::Aggregated])
-        .unwrap();
-    // An empty list, a bare entry and an unlisted role run only the passive defaults.
-    check_hint_policies_route_on_kv_path(
-        RouterMode::RoundRobin,
-        &config,
-        &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode],
-    )
-    .unwrap();
 }

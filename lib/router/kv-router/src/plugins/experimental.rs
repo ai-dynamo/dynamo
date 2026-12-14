@@ -26,3 +26,64 @@ pub use dynamo_worker_selection::experimental::resident_blocks;
 
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;
+
+/// Hints a worker-selection picker attaches to its pick: KV actions the router sends to the
+/// booked worker's engine, such as KVCR's `kv.fetch`.
+///
+/// [`AttachHint::attach_hint`] wraps a picker with a rule that decides, for each pick, which hint
+/// to send. After the router books the picked worker, it builds the hint's payload with
+/// [`SelectionHint::payload`]. Only workers that advertise `router_hint` receive hints, and an
+/// engine ignores an action type it has no handler for.
+///
+/// ```
+/// use dynamo_kv_router::plugins::experimental::hint::{
+///     AttachHint, BookedWorkerHintContext, KvFetch, SelectionHint,
+/// };
+/// use dynamo_kv_router::plugins::worker_selection::{
+///     WorkerInputView, WorkerInputs, WorkerPicker, WorkerSelectionPolicy,
+///     WorkerSelectionPolicyError, WorkerSelectionRequest,
+/// };
+///
+/// struct FirstRow;
+///
+/// impl WorkerPicker for FirstRow {
+///     fn pick(
+///         &self,
+///         _: &WorkerSelectionRequest<'_>,
+///         _: WorkerInputView<'_>,
+///     ) -> Result<usize, WorkerSelectionPolicyError> {
+///         Ok(0)
+///     }
+/// }
+///
+/// // A custom hint: ask the booked worker's engine to keep the prompt's blocks.
+/// struct RetainPrompt;
+///
+/// #[derive(serde::Serialize)]
+/// struct RetainPayload {
+///     blocks: usize,
+/// }
+///
+/// impl SelectionHint for RetainPrompt {
+///     const TYPE: &'static str = "acme.kv_retain";
+///     const VERSION: &'static str = "1";
+///     type Payload = RetainPayload;
+///
+///     fn payload(&self, context: &BookedWorkerHintContext<'_>) -> Option<RetainPayload> {
+///         let blocks = context.isl_tokens() / context.block_size() as usize;
+///         (blocks > 0).then_some(RetainPayload { blocks })
+///     }
+/// }
+///
+/// // Send KVCR's fetch with every pick, and the custom hint too.
+/// let picker = FirstRow
+///     .attach_hint(WorkerInputs::NONE, |_, _, _| Some(KvFetch))
+///     .attach_hint(WorkerInputs::NONE, |_, _, _| Some(RetainPrompt));
+/// let _policy = WorkerSelectionPolicy::new("decode", Vec::new(), Box::new(picker));
+/// ```
+pub mod hint {
+    pub use crate::plugins::kv_fetch::KvFetch;
+    pub use dynamo_worker_selection::experimental::hint::{
+        AttachHint, BookedWorkerHintContext, HintedPicker, KvCopyLocations, SelectionHint,
+    };
+}

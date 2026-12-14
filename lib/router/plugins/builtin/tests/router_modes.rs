@@ -7,8 +7,7 @@ use std::collections::HashSet;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::host::{
-    PluginConfigError, RoleHintPolicies, RouterPluginRegistryHostExt, WorkerSelectionPolicyHostExt,
-    check_role,
+    PluginConfigError, RouterPluginRegistryHostExt, WorkerSelectionPolicyHostExt, check_role,
 };
 use dynamo_kv_router::plugins::worker_selection::*;
 use dynamo_router_policies::router_modes::{
@@ -70,14 +69,7 @@ fn every_installed_catalog_resolves_the_routing_modes() {
 fn routing_modes_select_eligible_workers_on_the_kv_path() {
     let (workers, request) = fixture(4, 64);
     let config = KvRouterConfig::default();
-    let check = |policy: &WorkerSelectionPolicy| {
-        check_role(
-            WorkerType::Decode,
-            policy,
-            RoleHintPolicies::none(),
-            &config,
-        )
-    };
+    let check = |policy: &WorkerSelectionPolicy| check_role(WorkerType::Decode, policy, &config);
     let error = check(&policy(DEVICE_AWARE_WEIGHTED)).unwrap_err();
     assert!(
         matches!(error, PluginConfigError::DevicesUnavailable { .. }),

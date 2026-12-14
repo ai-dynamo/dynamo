@@ -19,7 +19,7 @@ The Dynamo router as a set of small crates. Every arrow into a stage starts at t
 | `dynamo-kv-indexer` | KV events in, prefix knowledge out; owns its service DTOs, identity config, the transfer candidate vocabulary, and the residency owner key | protocol, kv-events, kv-hashing |
 | `dynamo-slot-tracker` | Bookings per rank in, load and fullness out; owns its replication wire | protocol, kv-hashing |
 | `dynamo-session-affinity` | Session bindings in, constraints out; owns the affinity target and its replication wire | protocol, state-sync-core |
-| `dynamo-worker-selection` | Pick one rank from a candidate table under a policy; owns the rows and the plugin API | protocol, slot-tracker, session-affinity |
+| `dynamo-worker-selection` | Pick one rank from a candidate table under a policy; owns the rows and the plugin API | protocol, slot-tracker, session-affinity, kv-hashing |
 | `dynamo-admission` | Admit, hold, or reject now; owns the queue, the classifier API, `QueueRejection` | protocol, slot-tracker, session-affinity, worker-selection (the candidate rows a classifier reads) |
 | `dynamo-scheduler` | Run the stages atomically for one request; owns the request, eligibility, the hook traits, the conversions, validated config, the one error conversion | protocol, kv-hashing, kv-hints, the five stages, dynamo-error |
 | `dynamo-metrics` | Names, factory, collector helper with monotonic baselines | prometheus |

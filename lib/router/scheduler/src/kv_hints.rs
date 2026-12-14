@@ -4,7 +4,7 @@
 //! Typed KV-cache hints attached to selected backend requests: the kernel's view of
 //! `dynamo-kv-hints` (re-exported by name), the [`WorkerConfigLike`] adapter that derives a
 //! worker's transfer keys, [`resolve_transfer_sources`], which joins the indexer's
-//! candidates with worker keys under a selection scope, and the KV copies hint policies send.
+//! candidates with worker keys under a selection scope, and the KV copies that attached hints send.
 
 pub use dynamo_kv_hints::{
     KvHint, KvTransferScope, KvTransferSourceChoice, KvTransferSourceSummary,
@@ -12,11 +12,9 @@ pub use dynamo_kv_hints::{
 };
 pub use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::protocols::WorkerConfigLike;
-use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
 /// Derives a worker's hashed hint identity from its runtime config. Lives beside
@@ -179,46 +177,7 @@ impl KvCopySource {
     }
 }
 
-/// Where one copy's blocks are, for the booking that sends it. The source address is copied out of
-/// the router's snapshots, so hint policies run without holding them. The chain is borrowed: the
-/// hint policy that sends the copy picks the range of [`Self::chain`] its action carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KvCopyLocations<'a> {
-    source_address: String,
-    chain: Cow<'a, [ExternalSequenceBlockHash]>,
-    local_prefix_blocks: usize,
-    source_prefix_blocks: usize,
-}
-
-impl<'a> KvCopyLocations<'a> {
-    /// The source's KV control endpoint, from the router's current worker and cache-owner
-    /// snapshots. Never empty.
-    pub fn source_address(&self) -> &str {
-        &self.source_address
-    }
-
-    /// The request's root-aligned block hashes: `chain()[i]` is request block `i`. It covers at
-    /// least the source's prefix.
-    pub fn chain(&self) -> &[ExternalSequenceBlockHash] {
-        &self.chain
-    }
-
-    /// The target's device and host-pinned prefix, in blocks, when the router found the source.
-    pub fn local_prefix_blocks(&self) -> usize {
-        self.local_prefix_blocks
-    }
-
-    /// The root-aligned prefix, in blocks, the source holds: at least one, and at most
-    /// `chain().len()`.
-    pub fn source_prefix_blocks(&self) -> usize {
-        self.source_prefix_blocks
-    }
-
-    pub(crate) fn with_native_chain(mut self, chain: Cow<'a, [ExternalSequenceBlockHash]>) -> Self {
-        self.chain = chain;
-        self
-    }
-}
+pub use dynamo_worker_selection::experimental::hint::KvCopyLocations;
 
 /// The locations of `copy`, read from the current snapshots: `workers` for a worker source and
 /// the candidates' routing snapshot for a cache owner. `None` when the source no longer advertises
@@ -250,12 +209,12 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
     {
         return None;
     }
-    Some(KvCopyLocations {
-        source_address: source_address.to_string(),
-        chain: Cow::Borrowed(&candidates.block_hashes),
-        local_prefix_blocks: copy.local_prefix_blocks,
-        source_prefix_blocks: choice.prefix_blocks,
-    })
+    Some(KvCopyLocations::new(
+        source_address.to_string(),
+        &candidates.block_hashes,
+        copy.local_prefix_blocks,
+        choice.prefix_blocks,
+    ))
 }
 
 #[cfg(test)]

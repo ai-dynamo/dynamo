@@ -5,7 +5,7 @@
 //! `create_reservation` replay path, and the lifecycle calls that advance or
 //! release them.
 
-use super::hint::{BookingHint, booking_hint};
+use super::hint::{BookingHint, build_kv_hint_for_booked_worker};
 use super::*;
 use crate::queue::BookingHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,8 +25,8 @@ struct ReservationBooking {
     /// Public block hashes to record into an approximate indexer once booked.
     routing_hashes: Option<Vec<LocalBlockHash>>,
     session_id: Option<String>,
-    /// The replayed selection, whose booking runs the partition's hint policies; `None` for an
-    /// explicit reservation, which skips selection and runs no hint policy.
+    /// The replayed selection, whose booking builds the hints the selection decided; `None` for
+    /// an explicit reservation, which skips selection and builds no hints.
     replay: Option<Arc<PendingSelection>>,
 }
 
@@ -408,10 +408,9 @@ impl SelectionCore {
                 prefill_load_hint,
                 worker,
             })?;
-        // A replayed selection runs its partition's hint policies for the booked worker. A
-        // failure returns while the booking handle is armed, so the booking is freed.
+        // A replayed selection builds the hints it decided for the booked worker.
         let kv_hint = match &replay {
-            Some(pending) => booking_hint(
+            Some(pending) => build_kv_hint_for_booked_worker(
                 &entry,
                 BookingHint {
                     request_id: &selection_id,
@@ -423,8 +422,9 @@ impl SelectionCore {
                         .kv_copy
                         .as_ref()
                         .map(|kv_copy| &kv_copy.candidates),
+                    hints: &pending.hints,
                 },
-            )?,
+            ),
             None => None,
         };
         let affinity_lease = match session {

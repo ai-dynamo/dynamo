@@ -47,8 +47,6 @@ use dynamo_kv_router::plugins::*;
 /// than overriding it.
 pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginRegistryError> {
     default::register(registry)?;
-    // The router's built-in hints run under kvcr by default, so they register with it.
-    registry.register_builtin_hint_policies()?;
     sticky_min_load::register(registry)?;
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
@@ -173,60 +171,31 @@ worker_selection:
         ));
     }
 
-    /// `kv_fetch` is on by default only under `kvcr`: a `kvcr` role runs it without listing it, a
-    /// role under another policy runs it only when it lists it, and other policies run no hints by
-    /// default.
+    /// `kvcr` attaches the `kv.fetch` rule to its picker for every role, and the default policy
+    /// attaches none. A policy file can't turn hints on or off: an entry with `hints` fails.
     #[test]
-    fn kv_fetch_is_on_by_default_only_under_kvcr() {
-        let policy_file = tempfile::NamedTempFile::new().unwrap();
-        let config = |yaml: &str| {
-            std::fs::write(policy_file.path(), yaml).unwrap();
-            KvRouterConfig {
-                router_policy_config: Some(policy_file.path().display().to_string()),
-                ..Default::default()
-            }
-        };
-        let mut registry = default_registry();
-        register(&mut registry).unwrap();
-        let resolved = registry
-            .resolve_hint_policies(&config(
-                r#"
-worker_selection:
-  prefill:
-    type: kvcr
-    hints:
-      - type: kv_fetch
-        parameters: {min_additional_blocks: 2}
-  decode: kvcr
-  aggregated: dynamo-default-cost-fn
-"#,
-            ))
-            .unwrap();
-        assert_eq!(resolved.names(WorkerType::Prefill), ["kv_fetch"]);
-        assert!(!resolved.uses_defaults(WorkerType::Prefill));
-        assert_eq!(resolved.names(WorkerType::Decode), ["kv_fetch"]);
-        assert!(resolved.uses_defaults(WorkerType::Decode));
-        assert!(resolved.names(WorkerType::Aggregated).is_empty());
-        assert!(resolved.names(WorkerType::Encode).is_empty());
+    fn kvcr_attaches_kv_fetch_and_the_policy_file_lists_no_hints() {
+        use dynamo_kv_router::plugins::host::WorkerSelectionPolicyHostExt;
 
-        // Any other policy runs it only when its role lists it.
-        let listed = registry
-            .resolve_hint_policies(&config(
-                "worker_selection:\n  prefill:\n    type: dynamo-default-cost-fn\n    hints:\n      - type: kv_fetch\n",
-            ))
-            .unwrap();
-        assert_eq!(listed.names(WorkerType::Prefill), ["kv_fetch"]);
-        assert!(!listed.uses_defaults(WorkerType::Prefill));
-
-        for parameters in ["{min_additional_blocks: 0}", "{min_blocks: 2}"] {
-            let yaml = format!(
-                "worker_selection:\n  prefill:\n    type: kvcr\n    hints:\n      - type: kv_fetch\n        parameters: {parameters}\n"
-            );
-            assert!(
-                registry.resolve_hint_policies(&config(&yaml)).is_err(),
-                "{parameters}"
-            );
+        let (config, resolved) = resolve("worker_selection:\n  prefill: kvcr\n  decode: kvcr\n");
+        let factory = resolved.unwrap().expect("kvcr resolves to a factory");
+        let partition = RoutingPartitionRef::new("model", "default");
+        for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
+            let policy = factory(WorkerSelectionPolicyContext::new(
+                &SelectionConfig::from(&config),
+                worker_type,
+                partition,
+            ));
+            assert_eq!(policy.hint_types(), ["kv.fetch"], "{worker_type:?}");
         }
+        let default = default_policy(SelectionConfig::from(&config), "prefill");
+        assert!(default.hint_types().is_empty());
+
+        let (_config, listed) = resolve(
+            "worker_selection:\n  prefill:\n    type: kvcr\n    hints:\n      - type: kv_fetch\n",
+        );
+        let error = listed.err().expect("an entry with hints fails").to_string();
+        assert!(error.contains("unknown field `hints`"), "{error}");
     }
 
     /// An unknown parameter key is a mistake, most often a misremembered threshold name. It must

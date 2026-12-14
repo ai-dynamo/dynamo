@@ -20,6 +20,7 @@ use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::WorkerLoadProjection;
+use dynamo_worker_selection::experimental::hint::Hints;
 use dynamo_worker_selection::host::CallerHints;
 use dynamo_worker_selection::{SelectionTrace, SharedCacheHits};
 
@@ -209,6 +210,9 @@ pub struct SchedulingResponse {
     /// local prefix.
     pub kv_copy_source: Option<KvCopySource>,
     pub kv_transfer_candidates: Option<KvTransferCandidates>,
+    /// The hints the policy's attached rules decided for `best_worker`; see
+    /// [`crate::protocols::WorkerSelectionResult::hints`].
+    pub hints: Hints,
     pub potential_decode_blocks: usize,
     /// Per-candidate costs, present only when the scheduler has a selection
     /// trace spec installed and this selection was admitted.

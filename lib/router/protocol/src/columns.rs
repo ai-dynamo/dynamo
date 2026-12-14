@@ -41,14 +41,14 @@ impl WorkerInputs {
     ///
     /// Which plugin kinds receive each group:
     ///
-    /// | Group | Filters | Scorers | Pickers | Hint policies |
-    /// | --- | --- | --- | --- | --- |
-    /// | `CACHE`, `LOAD`, `PREFERRED_TAINT` | Yes | Yes | Yes | Rejected |
-    /// | `ACTIVE_REQUESTS` | No | No | Yes | Rejected |
-    /// | `KV_COPY` | No | Yes | No | The booked worker's copy source |
+    /// | Group | Filters | Scorers | Pickers |
+    /// | --- | --- | --- | --- |
+    /// | `CACHE`, `LOAD`, `PREFERRED_TAINT` | Yes | Yes | Yes |
+    /// | `ACTIVE_REQUESTS` | No | No | Yes |
+    /// | `KV_COPY` | No | Yes | No |
     ///
-    /// A scorer that reads it commits the selected worker to its offer: the copy becomes the
-    /// booking's committed copy, which the role's `Commitments::KV_COPY` hint policy sends.
+    /// A hint attached to the picker receives the booked worker's copy after booking, whether or
+    /// not a scorer read it.
     pub const KV_COPY: Self = Self(1 << 6);
     /// A picker that reads `WorkerInputView::device` declares this, so that a host that supplies
     /// no devices rejects the policy at startup. Only `PushRouter`'s hosted path supplies them;

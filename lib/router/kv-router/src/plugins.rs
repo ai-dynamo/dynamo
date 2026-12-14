@@ -57,8 +57,8 @@
 //!   policy over a described request and workers.
 
 pub mod experimental;
-pub(crate) mod hint_policy;
 pub mod host;
+mod kv_fetch;
 mod registry;
 pub mod request_classifier;
 pub mod testing;
@@ -90,11 +90,9 @@ mod shared {
 
 pub use shared::*;
 
-use hint_policy::HintPolicyRegistryError;
 use request_classifier::RequestClassifierRegistryError;
 use worker_selection::WorkerSelectionPolicyRegistryError;
 
-/// Non-exhaustive: the `HintPolicy` variant carries an experimental type and can change.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RouterPluginRegistryError {
@@ -102,6 +100,4 @@ pub enum RouterPluginRegistryError {
     WorkerSelection(#[from] WorkerSelectionPolicyRegistryError),
     #[error(transparent)]
     RequestClassifier(#[from] RequestClassifierRegistryError),
-    #[error(transparent)]
-    HintPolicy(#[from] HintPolicyRegistryError),
 }

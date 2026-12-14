@@ -12,6 +12,7 @@ pub use parameters::KVCR_POLICY_TYPE;
 use parameters::PolicyParameters;
 pub(super) use parameters::register;
 
+use dynamo_kv_router::plugins::experimental::hint::{AttachHint, KvFetch};
 use dynamo_kv_router::plugins::worker_selection::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -22,8 +23,8 @@ pub(crate) enum Preset {
     /// Dynamo's default cost, with no KV copy credit.
     Default,
     /// The default cost plus credit for the blocks a worker could copy from a peer. Its scorer
-    /// reads `KV_COPY` when the shared-cache multiplier is above 0, so the router commits the
-    /// selected worker to that copy.
+    /// reads `KV_COPY` when the shared-cache multiplier is above 0, and its picker attaches the
+    /// `kv.fetch` rule, so the booked worker is sent a fetch of its copy.
     Kvcr,
 }
 
@@ -49,8 +50,8 @@ pub fn default_policy_with_rng(
 }
 
 /// Construct the `kvcr` preset from configured policy parameters: the default cost plus credit for
-/// the blocks a worker could copy from a peer, weighted by `shared_cache_multiplier`. The selected
-/// worker is committed to the copy its cost assumed.
+/// the blocks a worker could copy from a peer, weighted by `shared_cache_multiplier`. The booked
+/// worker is sent a `kv.fetch` of the copy its cost counted.
 pub fn kvcr_policy(config: SelectionConfig, worker_label: &'static str) -> WorkerSelectionPolicy {
     let parameters = PolicyParameters::from(&config);
     runtime_policy(config, parameters, Preset::Kvcr, worker_label, None)
@@ -101,13 +102,14 @@ fn policy_with_rng(
     worker_label: &'static str,
     rng: Option<Arc<Mutex<fastrand::Rng>>>,
 ) -> WorkerSelectionPolicy {
-    let picker = Box::new(picker::DefaultPicker::new(
-        parameters.router_temperature,
-        rng,
-    ));
-    let scorer = match preset {
-        Preset::Default => scorer::build(&parameters, worker_label),
-        Preset::Kvcr => kvcr::build(&parameters, worker_label),
+    let picker = picker::DefaultPicker::new(parameters.router_temperature, rng);
+    let (scorer, picker): (_, Box<dyn WorkerPicker>) = match preset {
+        Preset::Default => (scorer::build(&parameters, worker_label), Box::new(picker)),
+        // kvcr sends the booked worker a fetch of its KV copy.
+        Preset::Kvcr => (
+            kvcr::build(&parameters, worker_label),
+            Box::new(picker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(KvFetch))),
+        ),
     };
     WorkerSelectionPolicy::new(worker_label, vec![scorer], picker).with_exclusive_affinity(true)
 }

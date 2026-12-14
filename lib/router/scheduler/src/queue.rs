@@ -1612,6 +1612,7 @@ mod tests {
                 potential_decode_blocks: request
                     .potential_decode_blocks_after_admission(worker, block_size),
                 kv_transfer_source: None,
+                hints: Default::default(),
                 log_fields: None,
             })
         }

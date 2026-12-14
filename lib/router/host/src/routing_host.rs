@@ -59,7 +59,6 @@ mod occupancy;
 mod request_guard;
 
 pub(crate) use builder::hosted_picker;
-pub use builder::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 pub(super) use cancellation::cancelled_error;
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};

@@ -42,7 +42,7 @@
 //!   (`dropped_selection_future_frees_its_booking`,
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
-use super::hint::{BookingHint, booking_hint};
+use super::hint::{BookingHint, build_kv_hint_for_booked_worker};
 use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
@@ -361,12 +361,12 @@ impl SelectionCore {
         // Copy sources need a worker in this partition that consumes router
         // hints and an indexer that can retain the matched chain (local,
         // event-driven, no approximate writes). Bookings use them for the
-        // booked worker's copy source; when the policy scores copy offers,
-        // every selection retains them so previews score like bookings.
+        // booked worker's copy, which the decided hints read; when the policy
+        // scores copy offers, every selection retains them so previews score
+        // like bookings.
         let responsibilities = &entry.responsibilities;
         let hint_capable_workers = allow_cache_credit
-            && (responsibilities.commit_kv_copy
-                || (book && responsibilities.compute_booked_copy_source))
+            && (responsibilities.score_kv_copy || (book && responsibilities.build_hints))
             && entry.hint_capable_workers.load(Ordering::Relaxed);
         let retain_kv_transfer_chain =
             hint_capable_workers && entry.indexer.supports_kv_transfer_chain_retention();
@@ -378,9 +378,9 @@ impl SelectionCore {
                 );
             });
         }
-        // Hint policies may read the session at booking, now or when a reservation replays this
+        // Hint payloads may read the session at booking, now or when a reservation replays this
         // selection.
-        let hint_session_context = (!responsibilities.run_hint_policies.is_empty()
+        let hint_session_context = (responsibilities.build_hints
             && (book || replay_id.is_some())
             && entry.hint_capable_workers.load(Ordering::Relaxed))
         .then(|| session_context.clone())
@@ -512,7 +512,7 @@ impl SelectionCore {
                     (admitted.response, None, booking, admitted.backend_priority)
                 })
         };
-        let (response, advisory_load, booking, backend_priority) = match scheduled {
+        let (mut response, advisory_load, booking, backend_priority) = match scheduled {
             Ok(scheduled) => scheduled,
             Err(KvSchedulerError::QueueRejected(rejection)) => {
                 return Ok(SelectionOutcome::QueueRejected { rejection });
@@ -541,10 +541,9 @@ impl SelectionCore {
             (Some(endpoint), total_kv_blocks)
         };
         let effective_prefill = effective_prefill_tokens(isl_tokens, response.cached_tokens);
-        // Hints are composed for bookings only, never for previews. A committed copy that goes
-        // unsent fails here, while the booking is still armed, so it is freed.
+        // Hint payloads are built for bookings only, never for previews.
         let kv_hint = if book {
-            booking_hint(
+            build_kv_hint_for_booked_worker(
                 &entry,
                 BookingHint {
                     request_id: admission.request_id().unwrap_or_default(),
@@ -553,8 +552,9 @@ impl SelectionCore {
                     session_context: hint_session_context.as_ref(),
                     kv_copy_source: response.kv_copy_source,
                     kv_transfer_candidates: response.kv_transfer_candidates.as_ref(),
+                    hints: &response.hints,
                 },
-            )?
+            )
         } else {
             None
         };
@@ -607,10 +607,9 @@ impl SelectionCore {
                     routing_hashes,
                     session_id,
                     session_context,
-                    // The replayed booking must send the copy this selection committed to.
-                    kv_copy: entry
-                        .responsibilities
-                        .commit_kv_copy
+                    // The replayed booking builds the hints this selection decided, with the
+                    // copy it found for the worker.
+                    kv_copy: (!response.hints.is_empty())
                         .then(|| {
                             response
                                 .kv_copy_source
@@ -618,6 +617,7 @@ impl SelectionCore {
                         })
                         .flatten()
                         .map(|(copy, candidates)| PendingKvCopy::new(copy, candidates)),
+                    hints: std::mem::take(&mut response.hints),
                 },
                 Instant::now(),
             );

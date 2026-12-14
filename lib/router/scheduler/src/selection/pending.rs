@@ -17,6 +17,7 @@ use crate::kv_hints::{KvCopySource, KvTransferCandidates};
 use crate::types::SessionContext;
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_worker_selection::experimental::hint::Hints;
 
 /// How long a pending selection lives before it is evicted.
 const SELECTION_CACHE_TTL: Duration = Duration::from_secs(120);
@@ -63,14 +64,16 @@ pub(super) struct PendingSelection {
     pub routing_hashes: Option<Vec<LocalBlockHash>>,
     /// The session the selection steered by, bound when the booking replays.
     pub session_id: Option<String>,
-    /// The request's agent session, kept only for a partition with hint policies, which read it
-    /// when the booking replays.
+    /// The request's agent session, kept only for a partition whose picker attaches hint rules,
+    /// whose payloads read it when the booking replays.
     pub session_context: Option<SessionContext>,
-    /// The copy the selection committed the worker to, which the replayed booking must send.
+    /// The copy the selection found for the worker, kept only when it decided hints.
     pub kv_copy: Option<PendingKvCopy>,
+    /// The hints the selection decided, built when the booking replays.
+    pub hints: Hints,
 }
 
-/// A committed copy kept for a replayed booking: the copy, and only what its locations need.
+/// A copy kept for a replayed booking: the copy, and only what its locations need.
 pub(super) struct PendingKvCopy {
     pub copy: KvCopySource,
     /// The request's block chain through the source's prefix, and the cache-owner snapshot.
@@ -323,6 +326,7 @@ mod tests {
             session_id: None,
             session_context: None,
             kv_copy: None,
+            hints: Default::default(),
         }
     }
 
