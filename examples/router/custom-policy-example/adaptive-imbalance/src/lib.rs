@@ -485,7 +485,6 @@ mod tests {
         )
     }
 
-    /// The scorer the provider builds for `params`, with a seeded picker.
     fn adaptive_policy_for(
         (set, temperature): (math::WeightSet, f64),
         params: &Parameters,
@@ -502,7 +501,6 @@ mod tests {
         (shared, policy)
     }
 
-    /// A selection case with one observed worker per `(worker_id, active_requests)` entry.
     fn case_with_loads(loads: &[(WorkerId, usize)]) -> SelectionCase {
         loads
             .iter()
