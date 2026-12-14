@@ -453,7 +453,7 @@ The operator maintains observed state under `status`.
 </ParamField>
 
 <ParamField path="status.component" type="ComponentReplicaStatus">
-  Observed replica status for this component: total, updated, and ready counts (plus available count for Deployments, not LeaderWorkerSets). Shares the shape documented on the [DGD Reference](dynamo-graph-deployment.mdx#componentreplicastatus). The counts reflect the latest Deployment or LeaderWorkerSet status read by the DCD controller, even when a later reconcile step failed, and do not confirm that the workload controller has processed the latest spec. After a failed reconcile, the resolved projections `gpusPerEngine`, `gpusPerReplica`, `gpuPowerLimitWatts`, `servedModelName`, and `runtimeComponentName` are omitted.
+  Observed replica status for this component: total, updated, and ready counts (plus available count for Deployments, not LeaderWorkerSets). Shares the shape documented on the [DGD Reference](dynamo-graph-deployment.mdx#componentreplicastatus). The counts reflect the most recently persisted Deployment or LeaderWorkerSet replica observations, which can lag `spec.replicas` during a scale-down. After a later reconcile step fails, they are refreshed only if the workload controller has observed the synced workload generation and the failure is not an ownership conflict; otherwise the previous counts are retained. After a failed reconcile, the resolved projections `gpusPerEngine`, `gpusPerReplica`, `gpuPowerLimitWatts`, `servedModelName`, and `runtimeComponentName` are omitted.
 </ParamField>
 
 ## Additional Types
