@@ -171,10 +171,11 @@ func (r *DynamoComponentDeploymentReconciler) Reconcile(ctx context.Context, req
 
 	// Carry observed workload progress into the single failure status write.
 	var componentReconcileResult ComponentReconcileResult
+	statusWriteAttempted := false
 
 	// Setup defer to handle errors and update status
 	defer func() {
-		if err == nil {
+		if err == nil || statusWriteAttempted {
 			return
 		}
 		r.recordReconcileError(ctx, dynamoComponentDeployment, componentReconcileResult, err)
@@ -260,6 +261,9 @@ func (r *DynamoComponentDeploymentReconciler) Reconcile(ctx context.Context, req
 	if ownershipConflictCondition != nil {
 		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, *ownershipConflictCondition)
 	}
+
+	// A failed final status write must retry without a second write from the error handler.
+	statusWriteAttempted = true
 	err = r.setStatusConditionAndServiceReplicaStatus(ctx, dynamoComponentDeployment, componentReconcileResult, true)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to set status condition and service replica status: %w", err)
