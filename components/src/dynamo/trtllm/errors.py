@@ -175,6 +175,14 @@ def guided_decoding_error_to_invalid_argument(
         )
     ):
         return None
+    # minContains has no effect without contains, but xgrammar uses it as minItems.
+    if (
+        unsatisfiable is not None
+        and unsatisfiable.startswith("minItems is greater than")
+        and "minContains" in schema
+        and "contains" not in schema
+    ):
+        return None
     # xgrammar resolves every $ref from the document root, without array
     # indexes or ~ and % escapes, so it reports some valid references as
     # missing. Confirm the target is absent; a nested $id changes the base.

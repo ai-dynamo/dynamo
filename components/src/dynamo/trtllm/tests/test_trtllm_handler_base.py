@@ -3385,6 +3385,22 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:1277",
+                "minItems is greater than maxItems: 2 > 1",
+            ),
+            {"json": {"type": "array", "minContains": 2, "maxItems": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1277",
+                "minItems is greater than maxItems: 2 > 1",
+            ),
+            {"json": {"type": "array", "minItems": 2, "maxItems": 1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:1136", "maxLength must be an integer"
             ),
             {"json": {"type": "string", "maxLength": 2.0}},
@@ -3477,6 +3493,8 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "closed-object-contradiction",
         "open-array-strict-mode",
         "closed-array-contradiction",
+        "min-contains-without-contains",
+        "contradictory-root-array",
         "whole-number-float-bound",
         "boolean-property-names",
         "false-prefix-item",
