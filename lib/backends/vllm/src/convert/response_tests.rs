@@ -567,6 +567,35 @@ fn decode_reports_prefill_cached_tokens_instead_of_transferred_kv() {
 }
 
 #[test]
+fn decode_without_handoff_reports_engine_cached_tokens() {
+    // Conditional disaggregation: the decode worker ran the prefill itself, so
+    // its own prefix-cache hit count is the right one to report.
+    let request = minimal_request();
+    assert!(request.prefill_result.is_none());
+    let mut response = sequence_response(true, false, None);
+    response
+        .outputs
+        .as_mut()
+        .unwrap()
+        .finish_info
+        .as_mut()
+        .unwrap()
+        .num_cached_tokens = Some(2);
+    let terminal = ResponseState::new(&request, DisaggregationMode::Decode)
+        .convert(response)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal
+            .completion_usage
+            .unwrap()
+            .prompt_tokens_details
+            .and_then(|details| details.cached_tokens),
+        Some(2)
+    );
+}
+
+#[test]
 fn output_logprobs_preserve_opt_in_alignment_and_values() {
     for requested in [None, Some(0), Some(2)] {
         let mut request = minimal_request();

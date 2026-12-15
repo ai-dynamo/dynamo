@@ -724,7 +724,7 @@ fn top_k_preserves_default_and_explicit_limits() {
 }
 
 #[test]
-fn decode_requires_and_preserves_valid_handoff_metadata() {
+fn decode_preserves_valid_handoff_metadata() {
     let mut request = minimal_request();
     request.prefill_result = Some(PrefillResult {
         disaggregated_params: json!({"remote_engine_id": "prefill-0", "remote_host": "127.0.0.1", "remote_port": 20097, "remote_block_ids": [7, 8]}),
@@ -741,9 +741,9 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
         .unwrap(),
         json!({"remote_engine_id": "prefill-0", "remote_host": "127.0.0.1", "remote_port": "20097", "remote_block_ids": [7, 8]}),
     );
-    for value in [None, Some(json!([])), Some(json!("invalid"))] {
+    for disaggregated_params in [json!([]), json!("invalid")] {
         let mut request = minimal_request();
-        request.prefill_result = value.map(|disaggregated_params| PrefillResult {
+        request.prefill_result = Some(PrefillResult {
             disaggregated_params,
             prompt_tokens_details: None,
         });
@@ -752,6 +752,19 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
                 .unwrap_err(),
         );
     }
+}
+
+#[test]
+fn decode_without_handoff_prefills_locally() {
+    // Conditional disaggregation routes some requests straight to a decode
+    // worker with no prefill handoff; the worker must run the prefill itself.
+    let wire = build_generate_request(
+        minimal_request(),
+        "local".into(),
+        DisaggregationMode::Decode,
+    )
+    .unwrap();
+    assert!(wire.kv.and_then(|kv| kv.kv_transfer_params).is_none());
 }
 
 #[test]

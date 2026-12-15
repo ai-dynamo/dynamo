@@ -1229,19 +1229,19 @@ fn build_kv_parameters(
             );
             Some(serde_json::Value::Object(params))
         }
-        DisaggregationMode::Decode => {
-            let mut params = prefill_result
-                .ok_or_else(|| {
-                    client::invalid_argument(
-                        "decode request is missing the prefill_result KV payload",
-                    )
-                })?
-                .disaggregated_params;
-            // The prefill handoff carries the NIXL side-channel port; normalize it
-            // so vLLM builds a valid ZMQ URL (see stringify_remote_port).
-            stringify_remote_port(&mut params);
-            Some(params)
-        }
+        // A handoff is the normal case, but conditional disaggregation
+        // dispatches straight to a decode worker with none, expecting it to run
+        // the prefill itself. Requiring one would fail every bypassed request.
+        DisaggregationMode::Decode => match prefill_result {
+            None => caller_kv,
+            Some(handoff) => {
+                let mut params = handoff.disaggregated_params;
+                // The prefill handoff carries the NIXL side-channel port; normalize it
+                // so vLLM builds a valid ZMQ URL (see stringify_remote_port).
+                stringify_remote_port(&mut params);
+                Some(params)
+            }
+        },
         DisaggregationMode::Encode => None,
     };
 
@@ -1382,6 +1382,9 @@ pub(crate) struct ResponseState {
     mode: DisaggregationMode,
     /// The prefill leg's prefix-cache hit count, when it reported one.
     prefill_cached_tokens: Option<u32>,
+    /// Whether a decode request arrived with a prefill handoff. Conditional
+    /// disaggregation sends some requests to decode with none.
+    has_prefill_handoff: bool,
     output_logprobs: Option<u32>,
     expect_prompt_logprobs: bool,
     prompt_info: Option<pb::PromptInfo>,
@@ -1405,6 +1408,7 @@ impl ResponseState {
                 .as_ref()
                 .and_then(|prefill| prefill.prompt_tokens_details.as_ref())
                 .and_then(|details| details.cached_tokens),
+            has_prefill_handoff: request.prefill_result.is_some(),
             output_logprobs: request.output_options.logprobs,
             expect_prompt_logprobs: request.output_options.prompt_logprobs.is_some(),
             prompt_info: None,
@@ -1437,8 +1441,9 @@ impl ResponseState {
     ) -> CompletionUsage {
         // A decode engine counts the KV received from prefill as cached, which
         // would read as a ~100% hit on every disaggregated request. The prefill
-        // leg is the only source there, even when it reported no count.
-        let cached_tokens = if self.mode.is_decode() {
+        // leg is the only source there, even when it reported no count. A decode
+        // request without a handoff ran its own prefill, so its engine count holds.
+        let cached_tokens = if self.mode.is_decode() && self.has_prefill_handoff {
             self.prefill_cached_tokens
         } else {
             engine_cached_tokens
