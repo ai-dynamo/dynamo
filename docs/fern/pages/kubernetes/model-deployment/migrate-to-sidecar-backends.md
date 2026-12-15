@@ -70,7 +70,23 @@ Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engi
 
 ## Engine Metrics
 
-An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`, so the platform chart's `dynamo-worker` PodMonitor collects them with no extra setup. A sidecar does not: port `9090` on `runtime` serves only Dynamo's own metrics, and the chart's PodMonitors do not scrape the engine. To keep engine metrics, enable the engine's metrics endpoint with its native flags and add your own PodMonitor for that port on `main`. See [PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart) for what the chart scrapes.
+An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`, so the platform chart's `dynamo-worker` PodMonitor collects them with no extra setup. A sidecar does not, by design: the engine is a stock upstream server, so you scrape it the way you would without Dynamo. Port `9090` on `runtime` serves only Dynamo's own metrics.
+
+To keep engine metrics, enable the engine's metrics endpoint with its native flags, then either:
+
+- Name the engine's HTTP port `http` on `main`. The `dynamo-worker` PodMonitor scrapes `/metrics` on any worker port named `http`:
+
+  ```yaml
+  containers:
+    - name: main
+      ports:
+        - containerPort: 30000  # the engine's --port
+          name: http
+  ```
+
+- Or add your own PodMonitor for the engine's metrics port.
+
+See [PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart) for what the chart scrapes.
 
 ## Model Files
 
