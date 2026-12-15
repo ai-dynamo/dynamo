@@ -279,11 +279,11 @@ def mixed_root_replay(monkeypatch):
         "AISIM_OP_LATENCY_LOCAL",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     valid_local_root = default_systems_path()
     previous = perf_database.explicit_systems_paths()
     try:
         perf_database.restore_systems_paths(None)
-        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
         payload = {
             "model": AIS_MODEL,
             "system": AIS_SYSTEM,
@@ -339,6 +339,39 @@ def test_native_replay_loads_full_pin_before_default(
     ).summary
     assert report["num_requests"] == 1
     assert report["mean_tpot_ms"] > 0
+
+
+@pytest.mark.timeout(30)
+def test_native_replay_verifies_pinned_dataset_once(
+    mixed_root_replay, monkeypatch
+) -> None:
+    from aisim_core.data import ensure
+    from aisim_core.data.default_systems import op_latency_pin
+    from aisim_core.data.fetch import Cache
+
+    from dynamo._core import run_mocker_synthetic_trace_replay
+    from dynamo.mocker.config import normalize_mocker_config
+
+    raw, _ = mixed_root_replay
+    # Leave capacity to automatic estimation so all three consumers run.
+    del raw["engine"]["num_gpu_blocks"]
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(Cache().commit_root(*op_latency_pin())))
+    calls = []
+    original = ensure.ensure_data
+
+    def counting_ensure_data(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ensure, "ensure_data", counting_ensure_data)
+
+    normalize_mocker_config(raw)
+    assert len(calls) == 1
+    report = run_mocker_synthetic_trace_replay(
+        128, 2, 1, extra_engine_args=raw, replay_concurrency=1
+    ).summary
+    assert report["num_requests"] == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize(

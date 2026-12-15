@@ -345,8 +345,14 @@ def create_session(config, *, worker_type: str | None = None) -> AisSession:
     return AisSession(config, worker_type=worker_type)
 
 
-def estimate_canonical_num_gpu_blocks(config, **scheduler_options) -> int:
-    """Estimate capacity from the exact resolved canonical estimator identity."""
+def estimate_canonical_num_gpu_blocks(
+    config, *, resolved: bool = False, **scheduler_options
+) -> int:
+    """Estimate capacity from the exact resolved canonical estimator identity.
+
+    Pass ``resolved=True`` when ``config`` already came from
+    ``resolve_config_systems_paths`` so a replay verifies its dataset once.
+    """
     from aisim.capacity import materialize_aic_num_gpu_blocks
     from aisim_core.sdk import ForwardPassPerfModelConfig
 
@@ -357,7 +363,8 @@ def estimate_canonical_num_gpu_blocks(config, **scheduler_options) -> int:
         if hasattr(config, "to_dict")
         else dict(config)
     )
-    payload = resolve_config_systems_paths(payload)
+    if not resolved:
+        payload = resolve_config_systems_paths(payload)
     payload.setdefault("estimation_mode", "auto")
     payload.setdefault("fallback_policy", "deny")
     lowered = materialize_aic_num_gpu_blocks(
