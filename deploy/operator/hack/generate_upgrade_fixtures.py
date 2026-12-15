@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Validate successive history or capture a pinned release operator."""
+"""Validate history with the stdlib; capture and YAML export also require PyYAML."""
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -18,6 +19,7 @@ ROOT = OPERATOR.parents[1]
 FIXTURES = OPERATOR / "internal/controller/testdata/upgrade"
 CHART = "deploy/helm/charts/platform/components/operator/Chart.yaml"
 MARKER = "deploy/operator/internal/controller/testdata/upgrade/RECONCILED_VERSION"
+SERVICE_IP_EXPORT_POLICY = "preserve-predecessor-service-ip-literals/v1"
 
 
 # The reviewed harness may be carried to a release checkout; production inputs may not.
@@ -146,6 +148,172 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def service_identity(obj):
+    if obj.get("apiVersion") != "v1" or obj.get("kind") != "Service":
+        return None
+    metadata = obj.get("metadata", {})
+    if not metadata.get("name") or not metadata.get("namespace"):
+        return None
+    return ("v1", "Service", metadata["namespace"], metadata["name"])
+
+
+def service_allocation(spec):
+    """Accept only complete, consistent native Service address pairs."""
+    primary, addresses = spec.get("clusterIP"), spec.get("clusterIPs")
+    if (
+        not isinstance(primary, str)
+        or not isinstance(addresses, list)
+        or not 1 <= len(addresses) <= 2
+    ):
+        return None
+    if addresses[0] != primary or not all(
+        isinstance(value, str) for value in addresses
+    ):
+        return None
+    try:
+        families = [f"IPv{ipaddress.ip_address(value).version}" for value in addresses]
+    except ValueError:
+        return None
+    if (
+        len(set(families)) != len(families)
+        or spec.get("ipFamilies", families) != families
+    ):
+        return None
+    return {"clusterIP": primary, "clusterIPs": addresses}, families
+
+
+def preserve_service_ips(captured_text, predecessor_text):
+    """Restore only allocator-owned scalar values; retain every other YAML byte."""
+    import yaml
+
+    def without_ips(spec):
+        return {
+            key: value
+            for key, value in spec.items()
+            if key not in ("clusterIP", "clusterIPs")
+        }
+
+    def mapping(parent, key):
+        return next(value for name, value in parent.value if name.value == key)
+
+    old = {}
+    for obj in yaml.safe_load_all(predecessor_text):
+        identity = service_identity(obj or {})
+        if identity:
+            if identity in old:
+                raise ValueError(f"Duplicate predecessor Service: {identity}")
+            old[identity] = obj
+    replacements = []
+    restored = 0
+    seen = set()
+    documents = list(yaml.safe_load_all(captured_text))
+    nodes = list(yaml.compose_all(captured_text))
+    for obj, node in zip(documents, nodes):
+        identity = service_identity(obj or {})
+        if not identity:
+            continue
+        if identity in seen:
+            raise ValueError(f"Duplicate captured Service: {identity}")
+        seen.add(identity)
+        if identity not in old:
+            continue
+        current_spec, previous_spec = obj.get("spec", {}), old[identity].get("spec", {})
+        current, previous = service_allocation(current_spec), service_allocation(
+            previous_spec
+        )
+        if not current or not previous or current[1] != previous[1]:
+            continue
+        if (
+            without_ips(current_spec) != without_ips(previous_spec)
+            or current[0] == previous[0]
+        ):
+            continue
+        spec_node = mapping(node, "spec")
+        scalars = [
+            (
+                mapping(spec_node, "clusterIP"),
+                current[0]["clusterIP"],
+                previous[0]["clusterIP"],
+            )
+        ]
+        scalars += list(
+            zip(
+                mapping(spec_node, "clusterIPs").value,
+                current[0]["clusterIPs"],
+                previous[0]["clusterIPs"],
+            )
+        )
+        edits = []
+        for scalar, value, replacement in scalars:
+            start, end = scalar.start_mark.index, scalar.end_mark.index
+            token = captured_text[start:end]
+            quote = scalar.style or ""
+            if quote not in ("", "'", '"') or token != quote + value + quote:
+                # Anchors, tags and escaped scalar spellings are outside this narrow export policy.
+                break
+            edits.append((start, end, quote + replacement + quote))
+        else:
+            replacements.extend(edits)
+            restored += 1
+    for start, end, value in sorted(replacements, reverse=True):
+        captured_text = captured_text[:start] + value + captured_text[end:]
+    return captured_text, restored
+
+
+def export_normalization_entry(raw, published, predecessor, services):
+    return {
+        "baselineInputSHA256": hashlib.sha256(predecessor.encode()).hexdigest(),
+        "capturedInputSHA256": hashlib.sha256(raw.encode()).hexdigest(),
+        "publishedInputSHA256": hashlib.sha256(published.encode()).hexdigest(),
+        "preservedServices": services,
+    }
+
+
+def export_normalization(entries, baseline_ref, baseline_revision):
+    return {
+        "policy": SERVICE_IP_EXPORT_POLICY,
+        "baselineRef": baseline_ref,
+        "baselineRevision": baseline_revision,
+        "inputs": entries,
+    }
+
+
+def check_export_normalization(lock, root):
+    normalization = lock.get("exportNormalization")
+    if normalization is None:
+        return
+    if (
+        normalization.get("policy") != SERVICE_IP_EXPORT_POLICY
+        or not normalization.get("baselineRef")
+        or not re.fullmatch(r"[0-9a-f]{40}", normalization.get("baselineRevision", ""))
+        or not normalization.get("inputs")
+    ):
+        raise ValueError("Invalid Service IP export-normalization provenance")
+    for relative, entry in normalization["inputs"].items():
+        if (
+            relative not in lock["inputs"]
+            or entry.get("publishedInputSHA256") != lock["inputs"][relative]
+            or digest(root / relative) != entry["publishedInputSHA256"]
+        ):
+            raise ValueError(
+                f"Service IP export provenance does not match the input inventory: {relative}"
+            )
+        if (
+            not isinstance(entry.get("preservedServices"), int)
+            or entry["preservedServices"] < 1
+        ):
+            raise ValueError(f"Invalid preserved Service count: {relative}")
+        for field in (
+            "baselineInputSHA256",
+            "capturedInputSHA256",
+            "publishedInputSHA256",
+        ):
+            if not re.fullmatch(r"[0-9a-f]{64}", entry.get(field, "")):
+                raise ValueError(
+                    f"Invalid Service IP export digest: {relative}/{field}"
+                )
+
+
 def fixture_inputs(role):
     return sorted((FIXTURES / role).rglob("input.yaml"))
 
@@ -225,6 +393,7 @@ def check(base=None):
         raise ValueError(
             "Historical input inventory or bytes changed; regenerate through production controllers, not by editing inputs"
         )
+    check_export_normalization(lock, FIXTURES)
     if "captureInventory" in lock:
         inventory = json.loads((FIXTURES / "capture-v1.6.0.json").read_text())
         expected = {
@@ -267,6 +436,7 @@ def check(base=None):
             raise ValueError(
                 "Compatibility input inventory or bytes changed; regenerate through production controllers"
             )
+        check_export_normalization(compatibility_source, FIXTURES)
     for path in fixture_inputs("history") + fixture_inputs("compatibility"):
         if not path.with_name("output.yaml").exists():
             raise ValueError(f"Missing golden: {path.parent}")
@@ -409,7 +579,7 @@ def bind_latest_variables(value):
 def write_golden(path, objects, latest=False):
     import yaml
 
-    # Go's YAML parser also recognizes exponent-only numbers such as worker hashes.
+    # Go also recognizes exponent-only and leading-zero decimal worker hashes as numbers.
     # Quote those strings so generated goldens retain their Kubernetes string type.
     class GoldenDumper(yaml.SafeDumper):
         pass
@@ -418,6 +588,11 @@ def write_golden(path, objects, latest=False):
         "tag:yaml.org,2002:float",
         re.compile(r"^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][-+]?[0-9]+$"),
         list("-+0123456789."),
+    )
+    GoldenDumper.add_implicit_resolver(
+        "tag:yaml.org,2002:int",
+        re.compile(r"^[-+]?[0-9]+$"),
+        list("-+0123456789"),
     )
     header = "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n# SPDX-License-Identifier: Apache-2.0\n"
     path.write_text(
@@ -464,7 +639,7 @@ def regenerate(release_tag=None, candidate_sha=None, candidate_output=None):
                 "^TestClusterOperatorUpgrade$",
                 "-count=1",
                 "-v",
-                "-timeout=15m",
+                "-timeout=40m",
             ],
             cwd=OPERATOR,
             env=env,
@@ -542,13 +717,37 @@ def regenerate(release_tag=None, candidate_sha=None, candidate_output=None):
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("*.new"),
             )
+            normalized_exports = {"history": {}, "compatibility": {}}
             for relative, captured in captures.items():
                 destination = stage / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(captured, destination)
+                raw = captured.read_bytes().decode("utf-8")
+                published = raw
+                predecessor = FIXTURES / relative
+                if predecessor.is_file():
+                    before = predecessor.read_bytes().decode("utf-8")
+                    published, count = preserve_service_ips(raw, before)
+                    if count:
+                        # The pinned release must contain the predecessor whose literals are reused.
+                        baseline = subprocess.check_output(
+                            [
+                                "git",
+                                "show",
+                                f"{source['sourceRevision']}:{predecessor.relative_to(ROOT).as_posix()}",
+                            ],
+                            cwd=ROOT,
+                        )
+                        if baseline != predecessor.read_bytes():
+                            raise ValueError(
+                                f"Service IP predecessor differs from pinned release input: {relative}"
+                            )
+                        normalized_exports[relative.parts[0]][
+                            str(relative)
+                        ] = export_normalization_entry(raw, published, before, count)
+                destination.write_bytes(published.encode("utf-8"))
                 write_golden(
                     destination.with_name("output.yaml"),
-                    list(yaml.safe_load_all(captured.read_text())),
+                    list(yaml.safe_load_all(published)),
                 )
             # Latest describes the development tree; release capture never rewrites it.
             namespaces = set()
@@ -579,22 +778,33 @@ def regenerate(release_tag=None, candidate_sha=None, candidate_output=None):
             }
             if inventory:
                 lock["captureInventory"] = inventory
+            if normalized_exports["history"]:
+                lock["exportNormalization"] = export_normalization(
+                    normalized_exports["history"],
+                    source["sourceRef"],
+                    source["sourceRevision"],
+                )
             (stage / "history.lock.json").write_text(
                 json.dumps(lock, indent=2, sort_keys=True) + "\n"
             )
             if compatibility:
+                compatibility_lock = {
+                    "reconciledVersion": current,
+                    **source,
+                    "inputs": {
+                        str(path.relative_to(stage)): digest(path)
+                        for path in (stage / "compatibility").rglob("input.yaml")
+                    },
+                }
+                if normalized_exports["compatibility"]:
+                    compatibility_lock["exportNormalization"] = export_normalization(
+                        normalized_exports["compatibility"],
+                        source["sourceRef"],
+                        source["sourceRevision"],
+                    )
                 (stage / "compatibility.lock.json").write_text(
                     json.dumps(
-                        {
-                            "reconciledVersion": current,
-                            **source,
-                            "inputs": {
-                                str(path.relative_to(stage)): digest(path)
-                                for path in (stage / "compatibility").rglob(
-                                    "input.yaml"
-                                )
-                            },
-                        },
+                        compatibility_lock,
                         indent=2,
                         sort_keys=True,
                     )

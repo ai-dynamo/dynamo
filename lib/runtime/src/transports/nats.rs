@@ -1344,8 +1344,9 @@ mod tests {
     #[allow(clippy::result_large_err)]
     fn test_client_options_builder() {
         Jail::expect_with(|_jail| {
-            let opts = ClientOptions::builder().build();
-            assert!(opts.is_ok());
+            let opts = ClientOptions::builder().build().unwrap();
+            assert!(opts.tls_ca_cert_path.is_none());
+            assert!(!opts.tls_insecure);
             Ok(())
         });
 
@@ -1429,17 +1430,6 @@ mod tests {
             let opts = ClientOptions::builder().build().unwrap();
             assert!(opts.tls_insecure);
             assert!(opts.tls_ca_cert_path.is_none());
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn test_client_options_no_tls_by_default() {
-        Jail::expect_with(|_jail| {
-            let opts = ClientOptions::builder().build().unwrap();
-            assert!(opts.tls_ca_cert_path.is_none());
-            assert!(!opts.tls_insecure);
             Ok(())
         });
     }
