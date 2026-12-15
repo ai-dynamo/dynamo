@@ -2119,6 +2119,10 @@ class TestGenerateLocally:
                 {"json": {"$ref": "#/$defs/missing"}},
             ),
             (
+                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4950: Cannot find field missing\nfield in #/missing\nfield\nStack trace:\n...",
+                {"json": {"$ref": "#/missing\nfield"}},
+            ),
+            (
                 "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4944: minLength 5 is greater than maxLength 1",
                 {"json": {"type": "string", "minLength": 5, "maxLength": 1}},
             ),
@@ -2151,6 +2155,7 @@ class TestGenerateLocally:
             "invalid-schema",
             "malformed-regex",
             "missing-ref",
+            "missing-ref-with-newline",
             "schema-length-range",
             "unclosed-group",
             "ebnf-undefined-rule",
@@ -3135,6 +3140,35 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field a~1b\nc in #/$defs/a~1b\nc\nStack trace:\n...",
+            ),
+            {"json": {"$defs": {"a/b\nc": {}}, "$ref": "#/$defs/a~1b\nc"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field missing\nfield in #/missing\nfield",
+            ),
+            {"json": {"$ref": "#/missing\nfield"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field missing in #/missing\nStack trace:\nfield",
+            ),
+            {
+                "json": {
+                    "missing\nStack trace:\nfield": {},
+                    "$ref": "#/missing\nStack trace:\nfield",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:4950", "Cannot find field 2 in #/anyOf/2"
             ),
             {"json": {**_BRANCHES, "$ref": "#/anyOf/2"}},
@@ -3305,6 +3339,9 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
     ],
     ids=[
         "valid-array-ref",
+        "valid-escaped-ref-with-newline",
+        "missing-ref-with-newline-without-stack",
+        "ref-with-stack-marker",
         "missing-array-ref",
         "leading-zero-index",
         "oversized-index",

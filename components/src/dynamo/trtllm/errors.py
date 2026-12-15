@@ -32,7 +32,7 @@ _COMPILATION_REJECTION = re.compile(
     # token-accept wrapper ("Request 7 failed to accept ...") never matches.
     r"(?:(?:[A-Za-z]:)?[/\\][^\n]*[/\\]|\S*[/\\])?"
     r"(?:json_schema_converter\.cc:\d+: (?:"
-    r"Cannot find field [^/\n]+ in (?P<missing_ref>#/[^\n]*)"
+    r"Cannot find field [^/]+ in (?P<missing_ref>#/[\s\S]*)"
     r"|Schema should be an object or bool, but got [^\n]*"
     r"|Type should be a string"
     r"|type must be a string or an array of strings"
@@ -131,7 +131,11 @@ def guided_decoding_error_to_invalid_argument(
     Call only before output begins with the request's ``guided_decoding``
     options. The caller logs the full message.
     """
-    match = _COMPILATION_REJECTION.fullmatch(error_msg.partition("\n")[0])
+    # A missing-field diagnostic can contain line breaks from the reference.
+    diagnostic, stack_separator, _ = error_msg.rpartition("\nStack trace:\n")
+    match = _COMPILATION_REJECTION.fullmatch(
+        diagnostic if stack_separator else error_msg
+    )
     if match is None:
         return None
     if not isinstance(guided_decoding, dict):
@@ -151,7 +155,8 @@ def guided_decoding_error_to_invalid_argument(
     # indexes or ~ and % escapes, so it reports some valid references as
     # missing. Confirm the target is absent; a nested $id changes the base.
     if missing_ref is not None and (
-        any("$id" in node for node in nodes[1:])
+        not any(node.get("$ref") == missing_ref for node in nodes)
+        or any("$id" in node for node in nodes[1:])
         or _local_pointer_resolves(schema, missing_ref)
     ):
         return None
