@@ -831,13 +831,14 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
             help=(
-                "Engine type behind --engine-url in --direct mode: sglang or "
+                "Engine type behind --engine-url in --direct mode: sglang, vllm, or "
                 "policy-scheduler (experimental gRPC action policy), which Dynamo ships, "
                 "or an engine type that a custom image adds through the engine catalog. "
                 "sglang is SGLang's Rust server (SGLANG_RUST_SERVER=1, v0.5.23 or later) "
-                "with --grpc-port and --incremental-streaming-output. Direct mode does not "
-                "accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM "
-                "and vLLM). An unknown type fails startup with the list of accepted ones."
+                "with --grpc-port and --incremental-streaming-output. vllm is vLLM's Rust "
+                "frontend with vllm-proto 0.7 fixed-role discovery. Direct mode does not "
+                "accept LPX, Triton, or TensorRT-LLM. An unknown type fails startup with "
+                "the list of accepted ones."
             ),
             env=self.env,
         )
@@ -851,8 +852,8 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Engine gRPC endpoint to route to in --direct mode, as host:port, "
                 "http://host:port or grpc://host:port. May be repeated; list one URL "
-                "per scheduler replica or SGLang node. SGLang reports its own role "
-                "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
+                "per scheduler replica, SGLang node, or vLLM engine. SGLang and vLLM "
+                "report their own role (aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),
             env=self.env,

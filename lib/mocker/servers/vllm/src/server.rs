@@ -156,6 +156,7 @@ impl VllmMockerService {
                 })?
                 .unwrap_or_default(),
             effective_attention_block_size: Some(engine_args.block_size as u64),
+            num_hash_lookahead_tokens: None,
             rl_capabilities: None,
             proto_version: pb::VERSION.to_string(),
         };

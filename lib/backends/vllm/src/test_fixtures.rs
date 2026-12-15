@@ -65,6 +65,8 @@ pub(crate) fn server_info() -> pb::ServerInfo {
         max_batched_tokens: 2048,
         max_loras: 4,
         effective_attention_block_size: None,
+        num_hash_lookahead_tokens: None,
+        kv_transfer_role: pb::KvTransferRole::None.into(),
         rl_capabilities: Some(pb::RlCapabilities {
             weight_transfer_enabled: true,
             weight_transfer_backend: "nccl".to_string(),
@@ -112,6 +114,7 @@ pub(crate) fn sequence_response(
                 kv_transfer_params,
                 ec_transfer_params: None,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }),
@@ -163,6 +166,7 @@ pub(crate) fn encode_response(
                 kv_transfer_params: None,
                 ec_transfer_params,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }),
@@ -382,6 +386,7 @@ pub(crate) fn prompt_logprob_response(
                     .collect(),
             })
             .collect(),
+        ..Default::default()
     });
     response
 }
