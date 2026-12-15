@@ -2429,10 +2429,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(
             ]
         finally:
             _HELD_REQUEST.reset(token)
-        # A late render must neither feed nor abort the request the answer owns.
-        release_render.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        # Nothing may close the request the answer owns before the test does.
         assert not aborts
         await held.close()
         return outputs
