@@ -1,8 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+import functools
 import logging
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -339,6 +343,64 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_batch_cancellation_prevents_fallback_after_nvdec_failure(
+    monkeypatch, cancelled
+):
+    loader = VideoLoader()
+    media_io = _RecordingMediaIO(np.zeros((10, 2, 2, 3), dtype=np.uint8))
+    loop = asyncio.get_running_loop()
+    opened = asyncio.Event()
+    release = threading.Event()
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
+
+    def decode(*args, **kwargs):
+        loop.call_soon_threadsafe(opened.set)
+        if not release.wait(timeout=5):
+            raise TimeoutError("Test did not release NVDEC")
+        raise RuntimeError("NVDEC open failed")
+
+    async def load(*args, **kwargs):
+        return await loader._decode_video_bytes(b"h264-bytes", media_io)
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    monkeypatch.setattr(loader, "_load_video_with_vllm", load)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        async def to_thread(func, *args, **kwargs):
+            return await loop.run_in_executor(
+                executor, functools.partial(func, *args, **kwargs)
+            )
+
+        monkeypatch.setattr(video_loader_module.asyncio, "to_thread", to_thread)
+        task = asyncio.create_task(
+            loader.load_video_batch(["data:video/mp4;base64,eA=="])
+        )
+        try:
+            await asyncio.wait_for(opened.wait(), timeout=5)
+            if cancelled:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            release.set()
+            # Wait behind the decode job so an in-thread fallback would have finished.
+            await asyncio.to_thread(lambda: None)
+            if cancelled:
+                assert media_io.calls == []
+            else:
+                [(frames, _)] = await asyncio.wait_for(task, timeout=5)
+                assert frames.shape[0] == 10
+                assert media_io.calls == [b"h264-bytes"]
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("use_nvdec", [True, False])
 @pytest.mark.parametrize(
     "fixture,cut_marker,expected_codec",
@@ -381,15 +443,21 @@ async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_nvdec", [True, False])
+@pytest.mark.parametrize("header_bytes", [None, *range(9)])
 @pytest.mark.parametrize(
     "fixture",
     ["triangle_240p_10.mp4", "triangle_240p_10_h264.mp4", "triangle_240p_10_h265.mp4"],
 )
 async def test_decode_video_bytes_accepts_cut_optional_metadata(
-    monkeypatch, fixture, use_nvdec
+    monkeypatch, fixture, use_nvdec, header_bytes
 ):
     media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
-    data = (media / fixture).read_bytes()[:-1]
+    data = (media / fixture).read_bytes()
+    data = (
+        data[:-1]
+        if header_bytes is None
+        else data[: data.index(b"udta") - 4 + header_bytes]
+    )
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
     media_io = _RecordingMediaIO(np.zeros((10, 2, 2, 3), dtype=np.uint8))
     nvdec_calls = []

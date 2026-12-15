@@ -407,9 +407,9 @@ async def test_audio_loading_preserves_soundfile_host_error(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("source", ["remote", "data", "file"])
 @pytest.mark.parametrize("use_async", [True, False], ids=["async", "sync"])
-@pytest.mark.parametrize("truncated", [True, False], ids=["truncated", "whole"])
+@pytest.mark.parametrize("clip_kind", ["truncated", "whole", *range(8)])
 async def test_connector_checks_video_before_decoding(
-    source, use_async, truncated, monkeypatch, tmp_path
+    source, use_async, clip_kind, monkeypatch, tmp_path
 ):
     connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
     if connector_class is None:
@@ -417,9 +417,14 @@ async def test_connector_checks_video_before_decoding(
 
     monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
     media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
-    content = (media / "240p_10_h264_frag.mp4").read_bytes()
-    if truncated:
+    fixture = (
+        "240p_10_h264.mp4" if isinstance(clip_kind, int) else "240p_10_h264_frag.mp4"
+    )
+    content = (media / fixture).read_bytes()
+    if clip_kind == "truncated":
         content = content[: content.index(b"moof") - 4]
+    elif isinstance(clip_kind, int):
+        content = content[: content.index(b"udta") - 4 + clip_kind]
     monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
     monkeypatch.setattr(
         media_connector_module, "fetch_bytes", AsyncMock(return_value=content)
@@ -449,7 +454,7 @@ async def test_connector_checks_video_before_decoding(
             return await connector.load_from_url_async(url, media_io)
         return connector.load_from_url(url, media_io)
 
-    if truncated:
+    if clip_kind == "truncated":
         with pytest.raises(ValueError, match="truncated"):
             await load()
         decode.assert_not_called()

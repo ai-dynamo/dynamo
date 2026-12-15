@@ -182,7 +182,7 @@ def _mp4_index_incomplete(data: bytes) -> bool:
     kills the process while opening them (SIGSEGV, or SIGABRT from an uncaught
     C++ exception). A fragmented MP4 written without ``empty_moov`` keeps its
     first fragment's samples in ``moov`` and may have no ``moof``; it decodes.
-    A cut trailing ``udta`` or ``free`` box is allowed after a complete track
+    A missing or cut trailing metadata header is allowed after a complete track
     that indexes samples. Cuts inside the track are still refused.
     Leading padding/media boxes and MP4s without ``ftyp`` are recognized.
     AVIF, HEIF, JPEG 2000 and bytes without a recognizable MP4 header return
@@ -198,8 +198,8 @@ def _mp4_index_incomplete(data: bytes) -> bool:
             return not (
                 box == b"moov"
                 and _moov_indexes_a_sample(payload)
-                and any(
-                    child in (b"udta", b"free") and not child_complete
+                and all(
+                    child_complete or child in (b"udta", b"free")
                     for child, _, child_complete in _iter_mp4_boxes(
                         payload, include_incomplete=True
                     )

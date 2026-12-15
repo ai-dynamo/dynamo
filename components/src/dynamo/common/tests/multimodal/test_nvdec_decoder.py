@@ -394,7 +394,7 @@ def test_mp4_index_incomplete(data, incomplete):
         (_box(b"free", b"padding")[:-1], False),
         (_box(b"trak", b"index")[:-1], True),
         (_box(b"mvex", _box(b"trex"))[:-1], True),
-        (_box(b"udta", b"metadata")[:7], True),
+        *[(_box(b"udta", b"metadata")[:kept], False) for kept in range(8)],
     ],
 )
 def test_mp4_index_with_cut_moov_tail(tail, incomplete):
@@ -414,6 +414,9 @@ def test_mp4_index_accepts_cut_optional_metadata(fixture):
     data = (media / fixture).read_bytes()
     assert not data.startswith(b"version")
     assert not nd._mp4_index_incomplete(data[:-1])
+    metadata_start = data.index(b"udta") - 4
+    for kept in range(9):
+        assert not nd._mp4_index_incomplete(data[: metadata_start + kept])
     assert nd._mp4_index_incomplete(data[: data.index(b"moov") + 100])
 
 

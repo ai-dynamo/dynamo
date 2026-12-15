@@ -119,9 +119,11 @@ def _decode_and_assert(codec: str) -> int:
     if codec in ("h264", "hevc"):
         # Only optional trailing udta metadata is missing; every frame still plays.
         whole, _ = nd.decode_video_nvdec(data, num_frames=10)
-        trimmed, _ = nd.decode_video_nvdec(data[:-1], num_frames=10)
         assert whole.shape[0] == 10
-        np.testing.assert_array_equal(trimmed, whole)
+        metadata_start = data.index(b"udta") - 4
+        for clip in (data[:-1], *(data[: metadata_start + n] for n in range(9))):
+            trimmed, _ = nd.decode_video_nvdec(clip, num_frames=10)
+            np.testing.assert_array_equal(trimmed, whole)
     return 0
 
 
