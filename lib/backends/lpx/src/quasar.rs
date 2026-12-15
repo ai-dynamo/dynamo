@@ -30,6 +30,8 @@ const FULL: &str = "draft session capacity is occupied";
 const GREEDY_TEMPERATURE: f64 = 1e-5;
 /// vLLM raises a positive temperature below this value to this value.
 const MIN_TEMPERATURE: f64 = 1e-2;
+/// The number of bytes of the header of the prompt digest.
+const DIGEST_HEADER_LEN: usize = 46;
 /// The limit of one status request and of one connect attempt.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The time between two status requests.
@@ -73,10 +75,10 @@ impl Sampling {
 
 /// The prompt and the sampling values of one session.
 ///
-/// The target decoder computes [`Prompt::sha256`] from the values that vLLM
-/// gets over gRPC, and compares it with the value in the session descriptor.
-/// The values here are thus the values of that request, not the values that
-/// the client sent.
+/// The target decoder computes [`Prompt::sha256_v2`] from the values that vLLM
+/// has for the request after its sampling rules, and compares it with the
+/// value in the session descriptor. The values here are thus the values of
+/// that request, not the values that the client sent.
 pub(crate) struct Prompt {
     /// The token IDs as a compact JSON array.
     token_ids: String,
@@ -85,6 +87,8 @@ pub(crate) struct Prompt {
     top_k: i32,
     seed: i64,
     max_output_tokens: u32,
+    /// The digest of the prompt, in hexadecimal.
+    digest: String,
 }
 
 impl Prompt {
@@ -102,6 +106,20 @@ impl Prompt {
             top_p,
             top_k,
         } = Sampling::as_vllm_uses(sampling.temperature, sampling.top_p, sampling.top_k);
+        // The digest is version 2 of the target plugin: the SHA-256 of a header and of the
+        // token IDs. Each value is little-endian and there is no padding. The header has
+        // the two bytes "V2", the token count (u32), the temperature and `top_p` (f64),
+        // then `top_k`, the seed and `max_output_tokens` (i64). Each token ID is an i32.
+        let count = u32::try_from(request.token_ids.len())
+            .map_err(|_| invalid_argument("the prompt of a draft session has too many tokens"))?;
+        let mut packed = Vec::with_capacity(DIGEST_HEADER_LEN + request.token_ids.len() * 4);
+        packed.extend_from_slice(b"V2");
+        packed.extend_from_slice(&count.to_le_bytes());
+        packed.extend_from_slice(&temperature.to_le_bytes());
+        packed.extend_from_slice(&top_p.to_le_bytes());
+        packed.extend_from_slice(&i64::from(top_k).to_le_bytes());
+        packed.extend_from_slice(&seed.to_le_bytes());
+        packed.extend_from_slice(&i64::from(max_output_tokens).to_le_bytes());
         let mut token_ids = String::with_capacity(request.token_ids.len() * 7 + 2);
         token_ids.push('[');
         for (index, id) in request.token_ids.iter().enumerate() {
@@ -109,8 +127,16 @@ impl Prompt {
                 token_ids.push(',');
             }
             let _ = write!(token_ids, "{id}");
+            let id = i32::try_from(*id).map_err(|_| {
+                invalid_argument("a token ID of a draft session is larger than 2147483647")
+            })?;
+            packed.extend_from_slice(&id.to_le_bytes());
         }
         token_ids.push(']');
+        let mut digest = String::with_capacity(64);
+        for byte in Sha256::digest(&packed) {
+            let _ = write!(digest, "{byte:02x}");
+        }
         Ok(Self {
             token_ids,
             temperature,
@@ -118,7 +144,14 @@ impl Prompt {
             top_k,
             seed,
             max_output_tokens,
+            digest,
         })
+    }
+
+    /// The digest of the prompt and of the sampling values, in hexadecimal: `prompt_sha256_v2`
+    /// in the session descriptor.
+    pub(crate) fn sha256_v2(&self) -> &str {
+        &self.digest
     }
 
     /// The line that opens a session. `producer_url` is the base URL of the
@@ -148,34 +181,11 @@ impl Prompt {
         frame.push_str("}\n");
         frame
     }
-
-    /// The text that the two sides hash: the prompt object with sorted keys,
-    /// as Python `json.dumps(prompt, sort_keys=True, separators=(",", ":"))`
-    /// writes it.
-    fn canonical(&self) -> String {
-        format!(
-            r#"{{"max_output_tokens":{},"seed":{},"temperature":{},"token_ids":{},"top_k":{},"top_p":{}}}"#,
-            self.max_output_tokens,
-            self.seed,
-            python_float(self.temperature),
-            self.token_ids,
-            self.top_k,
-            python_float(self.top_p),
-        )
-    }
-
-    /// The SHA-256 of [`Self::canonical`], in hexadecimal.
-    pub(crate) fn sha256(&self) -> String {
-        let mut text = String::with_capacity(64);
-        for byte in Sha256::digest(self.canonical()) {
-            let _ = write!(text, "{byte:02x}");
-        }
-        text
-    }
 }
 
 /// `value` as Python `repr` writes a float: the shortest digits that give the
-/// same value again, with an exponent below 1e-4 and from 1e16.
+/// same value again, with an exponent below 1e-4 and from 1e16. The open frame
+/// uses this text, thus the draft decoder gets the exact 64-bit value.
 fn python_float(value: f64) -> String {
     let sign = if value.is_sign_negative() { "-" } else { "" };
     let value = value.abs();
@@ -477,144 +487,107 @@ mod tests {
         Prompt::of(&request)
     }
 
-    /// The test vector of the LPU plugin, which computes the same digest in
-    /// Python.
+    /// The frontend stage makes the seed and `max_tokens` explicit. A request without one
+    /// of them cannot have a session.
     #[test]
-    fn digest_is_the_hash_of_the_python_json_text() {
-        let prompt = prompt(
-            vec![5, 0, 200008],
-            SamplingOptions {
-                temperature: Some(1.0),
-                top_p: Some(0.5),
-                top_k: Some(0),
-                seed: Some(7),
-                ..Default::default()
-            },
-            Some(9),
-        )
-        .unwrap();
-        let canonical = r#"{"max_output_tokens":9,"seed":7,"temperature":1.0,"token_ids":[5,0,200008],"top_k":0,"top_p":0.5}"#;
-        assert_eq!(prompt.canonical(), canonical);
-        // `hashlib.sha256` of the text in CPython.
-        assert_eq!(
-            prompt.sha256(),
-            "9030b73c19c7f5352d399b7d5ce7586c56a4fe7d3d1061ec9686fa45cec85935"
-        );
-    }
-
-    #[test]
-    fn digest_uses_the_values_that_vllm_gets() {
-        // A 32-bit float, a top_k that is not set, and the defaults.
-        let sampled = prompt(
-            vec![1, 2],
-            SamplingOptions {
-                temperature: Some(0.7),
-                top_k: Some(-1),
-                seed: Some(7101),
-                ..Default::default()
-            },
-            Some(16384),
-        )
-        .unwrap();
-        assert_eq!(
-            sampled.canonical(),
-            r#"{"max_output_tokens":16384,"seed":7101,"temperature":0.699999988079071,"token_ids":[1,2],"top_k":0,"top_p":1.0}"#
-        );
-        // The greedy rule of vLLM.
-        let greedy = prompt(
-            vec![1, 2],
-            SamplingOptions {
-                temperature: Some(0.0),
-                top_p: Some(0.5),
-                top_k: Some(40),
-                seed: Some(1),
-                ..Default::default()
-            },
-            Some(8),
-        )
-        .unwrap();
-        assert_eq!(
-            greedy.canonical(),
-            r#"{"max_output_tokens":8,"seed":1,"temperature":0.0,"token_ids":[1,2],"top_k":0,"top_p":1.0}"#
-        );
-        // The frontend stage makes the two values explicit.
+    fn prompt_needs_a_seed_and_max_tokens() {
         let seed = SamplingOptions {
             seed: Some(1),
             ..Default::default()
         };
+        assert!(prompt(vec![1], seed.clone(), Some(8)).is_ok());
         assert!(prompt(vec![1], SamplingOptions::default(), Some(8)).is_err());
         assert!(prompt(vec![1], seed, None).is_err());
+        // The digest has each token ID as a signed 32-bit integer.
+        let seed = SamplingOptions {
+            seed: Some(1),
+            ..Default::default()
+        };
+        assert!(prompt(vec![u32::MAX], seed, Some(8)).is_err());
     }
 
-    /// The digests are the output of the digest function of the LPU plugin
-    /// for the values that vLLM has after its sampling rules. vLLM gets the
-    /// temperature as a 32-bit float: 0.001 and 0.01 are then below 0.01.
+    /// The vectors are the output of the digest function of the target plugin with the
+    /// sampling parameters of vLLM. The request values are those that the sidecar sends:
+    /// vLLM gets the temperature and `top_p` as 32-bit floats.
     #[test]
-    fn digest_and_open_frame_follow_the_sampling_rules_of_vllm() {
-        for (temperature, used, top_p, top_k, sha256) in [
-            (
-                0.0,
-                "0.0",
-                "1.0",
-                0,
-                "fc74d65b47623c5813cc059b04494c6b44dd398ed7ce77c0282ee052dbaab869",
-            ),
-            (
-                0.001,
-                "0.01",
-                "0.5",
-                40,
-                "4ebc4fbc37bfb72c85c6841d6e8909797d218b3f7ba27e8fa160a60ada1095a8",
-            ),
-            (
-                0.01,
-                "0.01",
-                "0.5",
-                40,
-                "4ebc4fbc37bfb72c85c6841d6e8909797d218b3f7ba27e8fa160a60ada1095a8",
-            ),
-            (
-                1.0,
-                "1.0",
-                "0.5",
-                40,
-                "b791e83ac65595b4bd31c043d0ee584bb3bb2a40eb1bac835dba0e9a3833f3d7",
-            ),
-        ] {
+    fn digest_is_version_2_of_the_target_plugin() {
+        struct Vector {
+            name: &'static str,
+            /// The request: temperature, `top_p`, `top_k`, seed, `max_tokens`.
+            request: (f32, f32, i32, i64, u32),
+            /// The values after the sampling rules of vLLM: temperature, `top_p`, `top_k`.
+            used: (f64, f64, i32),
+            v2: &'static str,
+        }
+        let vectors = [
+            Vector {
+                name: "sampling at temperature 1",
+                request: (1.0, 1.0, -1, 42, 16),
+                used: (1.0, 1.0, 0),
+                v2: "e876ca55659f58435b3968767a84b98c71da525f460232bcc842f0b5b50f8ee7",
+            },
+            Vector {
+                name: "greedy: top_p and top_k of the request are not used",
+                request: (0.0, 0.9, 50, 42, 16),
+                used: (0.0, 1.0, 0),
+                v2: "3fb3873ff389eadf0615e3a61d13c5c1cf92efe353781e48d709ea2f9d5e58f7",
+            },
+            Vector {
+                name: "temperature below 0.01 becomes 0.01",
+                request: (0.001, 0.9, 50, 42, 16),
+                used: (0.01, 0.8999999761581421, 50),
+                v2: "a52e02116f11c4f678215160057842efaf611bdbb3e1b87a8a70cffd58f88da3",
+            },
+            Vector {
+                name: "temperature 0.01 as a 32-bit float becomes 0.01",
+                request: (0.01, 0.9, 50, 42, 16),
+                used: (0.01, 0.8999999761581421, 50),
+                v2: "a52e02116f11c4f678215160057842efaf611bdbb3e1b87a8a70cffd58f88da3",
+            },
+            Vector {
+                name: "32-bit values of 0.7 and 0.95, negative top_k",
+                request: (0.7, 0.95, -1, 7, 256),
+                used: (0.699999988079071, 0.949999988079071, 0),
+                v2: "9ecf40fbe0bfbc76234eb92fefc13e26fa763587673d80277eb74273e5a1501e",
+            },
+            Vector {
+                name: "top_p with an exponent in its float text",
+                request: (1.0, 0.00001, 0, 7, 256),
+                used: (1.0, 9.999999747378752e-06, 0),
+                v2: "f56c45626241a26cdbb919a42f6daa2158c32fdbbd48786c98d5413677ff35fd",
+            },
+        ];
+        for vector in vectors {
+            let (temperature, top_p, top_k, seed, max_tokens) = vector.request;
             let prompt = prompt(
-                vec![5, 0, 200008],
+                vec![3, 4, 5],
                 SamplingOptions {
                     temperature: Some(temperature),
-                    top_p: Some(0.5),
-                    top_k: Some(40),
-                    seed: Some(7),
+                    top_p: Some(top_p),
+                    top_k: Some(top_k),
+                    seed: Some(seed),
                     ..Default::default()
                 },
-                Some(9),
+                Some(max_tokens),
             )
             .unwrap();
-            assert_eq!(
-                prompt.canonical(),
-                format!(
-                    r#"{{"max_output_tokens":9,"seed":7,"temperature":{used},"token_ids":[5,0,200008],"top_k":{top_k},"top_p":{top_p}}}"#
-                ),
-                "temperature {temperature}"
-            );
-            assert_eq!(prompt.sha256(), sha256, "temperature {temperature}");
-            // The draft decoder gets the same values as the digest.
+            assert_eq!(prompt.sha256_v2(), vector.v2, "{}", vector.name);
+            // The draft decoder gets the values of the digest.
             let frame: Value = serde_json::from_str(&prompt.open_frame(None, None)).unwrap();
+            let (temperature, top_p, top_k) = vector.used;
             assert_eq!(
                 frame,
                 json!({
                     "version": 2,
-                    "token_ids": [5, 0, 200008],
-                    "temperature": used.parse::<f64>().unwrap(),
-                    "top_p": top_p.parse::<f64>().unwrap(),
+                    "token_ids": [3, 4, 5],
+                    "temperature": temperature,
+                    "top_p": top_p,
                     "top_k": top_k,
-                    "seed": 7,
-                    "max_output_tokens": 9,
+                    "seed": seed,
+                    "max_output_tokens": max_tokens,
                 }),
-                "temperature {temperature}"
+                "{}",
+                vector.name
             );
         }
     }

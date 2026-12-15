@@ -23,7 +23,11 @@
 //! ```
 //!
 //! The frontend gives the descriptor to the target decoder, which uses it to
-//! find the session on the draft decoder. A draft prefill server computes the
+//! find the session on the draft decoder. The descriptor has the digest of
+//! the prompt and of the sampling values as `prompt_sha256_v2`. The target
+//! decoder computes the same digest from its request and refuses a session
+//! with a different value. The target decoder accepts this form of the digest
+//! only with `LPU_FAST_PREPARED_DIGEST=1` in its environment. A draft prefill server computes the
 //! draft state of the prompt and keeps a mirror of the prompt for the session.
 //! The adapter releases the mirror when the session is gone.
 //!
@@ -374,7 +378,7 @@ impl Sessions {
         let relayed = self.relay.session(session.request_id);
         let descriptor = json!({
             "request_id": session.request_id,
-            "prompt_sha256": prompt.sha256(),
+            "prompt_sha256_v2": prompt.sha256_v2(),
             "prefilled_relay": self.relay.endpoint(),
             "draft_api": self.draft_api,
         });
@@ -728,8 +732,8 @@ mod tests {
                 "token_ids": [],
                 "disaggregated_params": {"disagg_spec_decode": {"version": 1, "descriptor": {
                     "request_id": 41,
-                    "prompt_sha256":
-                        "9030b73c19c7f5352d399b7d5ce7586c56a4fe7d3d1061ec9686fa45cec85935",
+                    "prompt_sha256_v2":
+                        "037818f731dadb78fa2ec5f43fc23d28b75a92c1cecd3efa9a1d8a15a490f7c4",
                     "prefilled_relay": relay,
                     "draft_api": "127.0.0.1:49120",
                 }}},

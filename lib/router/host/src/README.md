@@ -193,6 +193,10 @@ session. The prefill workers of the draft model stand for the draft prefill serv
 6. When the decode stream ends or the client drops it, stop the adapter request. The session
    count of the adapter is free when the adapter closes its stream.
 
+The descriptor has the prompt digest in the key `prompt_sha256_v2`. The target decoder accepts
+this key only with `LPU_FAST_PREPARED_DIGEST=1` in its environment, thus each decode worker of
+the target model must have this setting.
+
 The first frame of the adapter has a time limit of 30 s. A failure of the adapter request
 fails the client request and stops the other legs. There are no retries. Only KV routing
 applies `allowed_worker_ids`, thus the session order needs the KV router mode. For a

@@ -757,7 +757,7 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
 fn decode_passes_session_descriptor_to_vllm_as_compact_json_string() {
     let descriptor = json!({
         "request_id": 9007199254740993_u64,
-        "prompt_sha256": "00ff",
+        "prompt_sha256_v2": "00ff",
         "prefilled_relay": "adapter:9000",
     });
     let mut request = decode_request();

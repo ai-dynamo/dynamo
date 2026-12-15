@@ -291,7 +291,7 @@ impl Rig {
         let prefill_params = json!({"remote_block_ids": [1, 2]});
         let descriptor = json!({
             "request_id": 41,
-            "prompt_sha256": "00ff",
+            "prompt_sha256_v2": "00ff",
             "prefilled_relay": "adapter:9000",
             "draft_api": "adapter:49120",
         });
