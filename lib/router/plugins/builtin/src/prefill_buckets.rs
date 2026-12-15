@@ -83,20 +83,15 @@ impl Parameters {
                 return Err(invalid("cache_hit_ratio_below must be in [0, 1]"));
             }
             let borrow = &bucket.borrow_by_default;
-            if borrow.enabled && borrow.default_busy_threshold.is_none() {
-                return Err(WorkerSelectionPolicyProviderError::new(format!(
-                    "bucket '{}': borrow_by_default.default_busy_threshold is required when borrowing is enabled",
-                    bucket.name
-                )));
-            }
-            if borrow
-                .default_busy_threshold
-                .is_some_and(|threshold| !threshold.is_finite() || threshold < 0.0)
-            {
-                return Err(WorkerSelectionPolicyProviderError::new(format!(
-                    "bucket '{}': borrow_by_default.default_busy_threshold must be finite and nonnegative",
-                    bucket.name
-                )));
+            match borrow.default_busy_threshold {
+                Some(threshold) if threshold.is_finite() && threshold >= 0.0 => {}
+                None if !borrow.enabled => {}
+                _ => {
+                    return Err(WorkerSelectionPolicyProviderError::new(format!(
+                        "bucket '{}': borrow_by_default.default_busy_threshold is required when enabled and must be finite and nonnegative",
+                        bucket.name
+                    )));
+                }
             }
         }
         Ok(())
@@ -129,23 +124,22 @@ fn worker_group<'a>(rank: &'a PrefillRank<'_>) -> Option<&'a str> {
 }
 
 fn busy(rank: &PrefillRank<'_>) -> Option<f64> {
-    let budget = rank.token_budget().filter(|&budget| budget != 0)?;
-    Some(rank.active_prefill_tokens()? as f64 / budget as f64)
+    let (active, budget) = rank.load()?;
+    Some(active as f64 / budget.get() as f64)
 }
 
 fn fits_borrowed_prefill(rank: &PrefillRank<'_>, prompt_tokens: usize) -> bool {
-    let Some((active, budget)) = rank.active_prefill_tokens().zip(rank.token_budget()) else {
-        return false;
-    };
     let uncached = prompt_tokens.saturating_sub(rank.gpu_cached_tokens());
-    budget != 0 && active.saturating_add(uncached) as u64 <= budget
+    rank.load()
+        .is_some_and(|(active, budget)| active.saturating_add(uncached) as u64 <= budget.get())
 }
 
 struct PrefillBucketPicker(Arc<Parameters>);
 
 impl WorkerPicker for PrefillBucketPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
-        WorkerInputs::CACHE | WorkerInputs::LOAD | WorkerInputs::PREFILL_RANKS
+        // CACHE enables the KV lookup even when the scorer has disabled all cache credits.
+        WorkerInputs::CACHE | WorkerInputs::PREFILL_RANKS
     }
 
     fn pick(

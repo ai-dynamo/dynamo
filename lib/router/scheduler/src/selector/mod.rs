@@ -31,7 +31,8 @@ use crate::kv_hints::{
     KvTransferScope, KvTransferSourceChoice, KvTransferSourceSummary, resolve_transfer_sources,
 };
 use dynamo_worker_selection::host::{
-    WorkerSelectionPolicyHostExt, WorkerSelectionRequestHostExt, request_info, worker_copy_input,
+    WorkerSelectionPolicyHostExt, WorkerSelectionRequestHostExt, prefill_rank, request_info,
+    worker_copy_input,
 };
 use dynamo_worker_selection::{
     CacheSnapshot, CandidateData, ResidentBlockSource, WorkerCacheData, WorkerCapacity,
@@ -571,27 +572,23 @@ impl<C: WorkerConfigLike> CandidateRowSource for SelectionRowSource<'_, C> {
     fn prefill_ranks(
         &self,
     ) -> dynamo_worker_selection::experimental::prefill_ranks::PrefillRanks<'_> {
-        let mut rows = HashMap::new();
+        let mut rows = FxHashMap::default();
+        let device_matches = &self.request.overlap.tier_overlap_blocks.device;
+        let block_size = self.block_size as usize;
         self.eligibility
             .without_overload()
             .for_each_eligible_worker_rank(self.workers, |worker, config| {
-                let load = self.load(worker);
-                let gpu_cached_tokens = self
-                    .request
-                    .overlap
-                    .tier_overlap_blocks
-                    .device
-                    .get(&worker)
-                    .copied()
-                    .unwrap_or_default()
-                    .saturating_mul(self.block_size as usize);
                 rows.insert(
                     worker,
-                    dynamo_worker_selection::host::prefill_rank(
+                    prefill_rank(
                         self.workers[&worker.worker_id].taints(),
                         config.max_num_batched_tokens(),
-                        load.is_available().then(|| load.active_prefill_tokens()),
-                        gpu_cached_tokens,
+                        self.load(worker),
+                        device_matches
+                            .get(&worker)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_mul(block_size),
                     ),
                 );
             });

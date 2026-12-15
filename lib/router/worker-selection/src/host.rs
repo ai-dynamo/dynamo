@@ -226,13 +226,15 @@ pub fn worker_copy_input(source_prefix_blocks: Option<u32>) -> WorkerCopyInput {
 pub fn prefill_rank(
     taints: &std::collections::HashSet<String>,
     token_budget: Option<u64>,
-    active_prefill_tokens: Option<usize>,
+    load: WorkerLoadInput,
     gpu_cached_tokens: usize,
 ) -> crate::experimental::prefill_ranks::PrefillRank<'_> {
     crate::experimental::prefill_ranks::PrefillRank {
         taints,
-        token_budget,
-        active_prefill_tokens,
+        load: load
+            .is_available()
+            .then(|| load.active_prefill_tokens())
+            .zip(token_budget.and_then(std::num::NonZeroU64::new)),
         gpu_cached_tokens,
     }
 }

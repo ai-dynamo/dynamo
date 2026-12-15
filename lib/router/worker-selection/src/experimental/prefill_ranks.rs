@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashSet, num::NonZeroU64};
 
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use rustc_hash::FxHashMap;
 
 use crate::WorkerInputView;
 
@@ -11,8 +12,7 @@ use crate::WorkerInputView;
 /// the picker cannot select due to transient overload.
 pub struct PrefillRank<'a> {
     pub(crate) taints: &'a HashSet<String>,
-    pub(crate) token_budget: Option<u64>,
-    pub(crate) active_prefill_tokens: Option<usize>,
+    pub(crate) load: Option<(usize, NonZeroU64)>,
     pub(crate) gpu_cached_tokens: usize,
 }
 
@@ -22,14 +22,10 @@ impl PrefillRank<'_> {
         self.taints
     }
 
-    /// Maximum tokens per engine step, when the engine reports it.
-    pub fn token_budget(&self) -> Option<u64> {
-        self.token_budget
-    }
-
-    /// Router-estimated active Prefill tokens, or None when load is unavailable.
-    pub fn active_prefill_tokens(&self) -> Option<usize> {
-        self.active_prefill_tokens
+    /// Active Prefill tokens estimated for this selection and the engine's advertised
+    /// maximum tokens per step. Returns `None` if either value is unavailable.
+    pub fn load(&self) -> Option<(usize, NonZeroU64)> {
+        self.load
     }
 
     /// GPU prefix hit tokens estimated by the index for this request.
@@ -38,7 +34,7 @@ impl PrefillRank<'_> {
     }
 }
 
-pub type PrefillRanks<'a> = HashMap<WorkerWithDpRank, PrefillRank<'a>>;
+pub type PrefillRanks<'a> = FxHashMap<WorkerWithDpRank, PrefillRank<'a>>;
 
 /// Available on the KV path for a picker declaring `WorkerInputs::PREFILL_RANKS`.
 pub fn prefill_ranks<'a>(input: WorkerInputView<'a>) -> Option<&'a PrefillRanks<'a>> {
