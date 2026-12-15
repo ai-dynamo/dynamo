@@ -544,11 +544,11 @@ func TestEnvtestCandidateHuggingFaceTokenOverrides(t *testing.T) {
 				require.NotNil(t, component.PodTemplate)
 				require.Len(t, component.PodTemplate.Spec.Containers, 1)
 				container := component.PodTemplate.Spec.Containers[0]
-				if component.Name == "frontend" {
+				if component.ComponentName == "frontend" {
 					require.Equal(t, test.frontendEnv, container.Env)
 					require.Equal(t, []corev1.EnvFromSource{configSource}, container.EnvFrom)
 				} else {
-					require.Equal(t, "worker", component.Name)
+					require.Equal(t, "worker", component.ComponentName)
 					require.Equal(t, test.workerEnv, container.Env)
 					require.Equal(t, test.workerEnvFrom, container.EnvFrom)
 				}
