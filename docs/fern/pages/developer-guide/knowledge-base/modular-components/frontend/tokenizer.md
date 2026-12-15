@@ -55,7 +55,7 @@ With `--dyn-chat-processor sglang`, the SGLang chat processor tokenizes prompts 
 
 If fastokens is not installed or cannot load the tokenizer, the processor logs a warning and falls back to HuggingFace by default. With `--no-tokenizer-fallback`, model initialization fails instead.
 
-Unlike the Rust `FastTokenizer` path, the SGLang processor registers special tokens from `tokenizer_config.json` on its fastokens-backed Transformers tokenizer, preserving their token IDs. The Rust fastokens-specific multimodal routing restriction above does not apply to this processor: it forwards media to the backend and does not construct multimodal routing metadata, regardless of tokenizer backend.
+The SGLang processor registers special tokens from `tokenizer_config.json` on its fastokens-backed Transformers tokenizer, preserving their token IDs. The Rust fastokens-specific multimodal routing restriction above does not apply to this processor: it forwards media to the backend and does not construct multimodal routing metadata, regardless of tokenizer backend.
 
 ## Configuration
 

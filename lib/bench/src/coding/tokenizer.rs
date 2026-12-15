@@ -116,9 +116,21 @@ impl HfTokenizerWorker {
 
 impl TokenizerWorker for HfTokenizerWorker {
     fn encode(&mut self, text: &str) -> Result<Vec<u32>> {
+        let options = tokenizers::EncodeOptions::no_specials();
+        // Only the batch API applies the padding saved in tokenizer.json.
+        if self.tokenizer.get_padding().is_some() {
+            let batch = self
+                .tokenizer
+                .encode(text, &options)
+                .wait()
+                .map_err(|error| anyhow!("failed to tokenize input: {error}"))?;
+            let encoding = batch.first().context("tokenizer returned no encoding")?;
+            return Ok(encoding.ids().to_vec());
+        }
+
         let mut tokens = Vec::new();
         self.tokenizer
-            .encode_into(text, &tokenizers::EncodeOptions::no_specials(), &mut tokens)
+            .encode_into(text, &options, &mut tokens)
             .map_err(|error| anyhow!("failed to tokenize input: {error}"))?;
         Ok(tokens.into_iter().map(tokenizers::Token::id).collect())
     }
@@ -196,6 +208,22 @@ mod tests {
                 .map(|word| word.len() as u32)
                 .collect())
         }
+    }
+
+    #[test]
+    fn trace_encode_preserves_saved_padding() -> Result<()> {
+        let tokenizer = tokenizers::from_str(
+            r#"{
+            "version": "1.0",
+            "padding": {"strategy": {"Fixed": 4}, "direction": "Right", "pad_to_multiple_of": null,
+                        "pad_id": 1, "pad_type_id": 0, "pad_token": "[PAD]"},
+            "model": {"type": "WordLevel", "vocab": {"hello": 0, "[PAD]": 1}, "unk_token": "hello"}
+        }"#,
+        )
+        .unwrap();
+        let mut worker = super::HfTokenizerWorker { tokenizer };
+        assert_eq!(worker.encode("hello")?, [0, 1, 1, 1]);
+        Ok(())
     }
 
     #[test]
