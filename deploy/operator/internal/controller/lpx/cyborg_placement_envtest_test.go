@@ -163,11 +163,34 @@ func TestLPXCyborgPlacementWaitsForItsStageWrite(t *testing.T) {
 		require.Empty(t, pod.Annotations[cyborgPipelineStageAnnotation], "the cache of %s is stale", pod.Name)
 	}
 
-	t.Log("When a pass for plan P2 starts, and the cache observes the stage write while the pass runs")
-	start := time.Now()
-	time.AfterFunc(500*time.Millisecond, releaseCache)
-	require.NoError(t, r.placeCyborgPods(ctx, clique, []string{"a", "b"}, 1, p2))
-	t.Logf("The pass took %s", time.Since(start))
+	t.Log("When a pass for plan P2 lists the Pods, and the cache observes the stage write only after that")
+	listing := make(chan struct{})
+	pass := &graphReconciler{Client: &podListSignal{Client: c, listing: listing}}
+	done := make(chan error, 1)
+	go func() { done <- pass.placeCyborgPods(ctx, clique, []string{"a", "b"}, 1, p2) }()
+	select {
+	case <-listing:
+	case err := <-done:
+		t.Fatalf("the pass ended before it listed the Pods: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the pass did not list the Pods")
+	}
+
+	t.Log("The Pod list of the pass waits while the cache has not observed the stage write")
+	select {
+	case err := <-done:
+		t.Fatalf("the pass ended on a Pod list without the stage write: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	t.Log("The pass ends after the cache observes the stage write")
+	releaseCache()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the pass did not end after the cache observed the stage write")
+	}
 
 	t.Log("Then B waits for A, the Pod with a stage and the same rank, and A keeps only its P1 stage until it is gone")
 	require.NoError(t, env.Client().Get(ctx, client.ObjectKeyFromObject(b), b))
@@ -192,4 +215,18 @@ func newTestAPIServerCyborgPod(clique *grovev1alpha1.PodClique, index int) *core
 	pod.UID, pod.CreationTimestamp = "", metav1.Time{}
 	pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "cyborg"}}
 	return pod
+}
+
+// podListSignal closes listing when its first Pod list starts.
+type podListSignal struct {
+	client.Client
+	listing chan struct{}
+	once    sync.Once
+}
+
+func (c *podListSignal) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok {
+		c.once.Do(func() { close(c.listing) })
+	}
+	return c.Client.List(ctx, list, opts...)
 }
