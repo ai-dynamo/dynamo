@@ -183,6 +183,17 @@ def guided_decoding_error_to_invalid_argument(
     if not isinstance(guided_decoding, dict):
         return None
     schema = _submitted_schema(guided_decoding)
+    # Older or unknown dialects can assign different meanings to these keywords.
+    if isinstance(schema, dict) and any(
+        "$schema" in node
+        and node["$schema"]
+        not in (
+            "https://json-schema.org/draft/2020-12/schema",
+            "https://json-schema.org/draft/2020-12/schema#",
+        )
+        for node in _iter_objects(schema)
+    ):
+        return None
     diagnostic, stack_separator, _ = error_msg.rpartition("\nStack trace:\n")
     candidates = [error_msg, error_msg.removesuffix("\n")]
     if stack_separator:

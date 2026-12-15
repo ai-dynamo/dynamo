@@ -3634,6 +3634,79 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "array",
+                    "prefixItems": 123,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "unevaluatedItems must be a boolean or an object",
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "array",
+                    "unevaluatedItems": 123,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "minContains must be an integer"
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-04/schema#",
+                    "type": "array",
+                    "minContains": "ignored",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {
+                "json": {
+                    "$schema": "https://example.com/custom-dialect",
+                    "type": "array",
+                    "prefixItems": 123,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {"json": {"$schema": [], "type": "array", "prefixItems": 123}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {
+                "json": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "prefixItems": 123,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:1136", "maxLength must be an integer"
             ),
             {"json": {"type": "string", "maxLength": 2.0}},
@@ -3754,6 +3827,12 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "regex-terminal-newline",
         "missing-ref-terminal-newline",
         "missing-ref-ending-in-newline",
+        "draft7-unknown-prefix-items",
+        "draft7-unknown-unevaluated-items",
+        "draft4-unknown-min-contains",
+        "unknown-schema-dialect",
+        "non-string-schema-dialect",
+        "known-schema-dialect",
         "whole-number-float-bound",
         "boolean-property-names",
         "false-prefix-item",
