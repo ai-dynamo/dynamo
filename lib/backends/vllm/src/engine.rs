@@ -743,11 +743,12 @@ impl VllmEngine {
         }
     }
 
-    async fn unpublish_all_loras(&self) {
+    async fn unpublish_all_loras(&self) -> Result<(), DynamoError> {
+        let mut result = Ok(());
         let mut state = self.lifecycle.updates.lock().await;
         state.is_reconciled = false;
         let Ok(endpoint) = self.ready_endpoint() else {
-            return;
+            return Ok(());
         };
         state
             .pending_unpublish
@@ -760,9 +761,13 @@ impl VllmEngine {
                 }
                 Err(error) => {
                     tracing::warn!(%error, lora_name = %name, "failed to unpublish LoRA discovery record during shutdown");
+                    if self.connection_scoped {
+                        result = result.and(Err(error));
+                    }
                 }
             }
         }
+        result
     }
 }
 
@@ -1265,9 +1270,9 @@ impl LLMEngine for VllmEngine {
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
-        self.unpublish_all_loras().await;
+        let result = self.unpublish_all_loras().await;
         self.cancel.cancel();
-        Ok(())
+        result
     }
 
     async fn engine_lost(&self) -> DynamoError {

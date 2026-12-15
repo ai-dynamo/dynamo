@@ -29,6 +29,8 @@ Pass `--reconnect-on-engine-loss` to `dynamo-vllm-sidecar` or set
 still applies. After engine loss, the sidecar withdraws the worker, keeps
 its runtime and worker ID, and retries the same address until shutdown.
 Each attempt uses the existing gRPC timeouts and retry interval.
+If the sidecar cannot confirm that the old worker and its publishers
+stopped, it exits with an error so its supervisor can restart it.
 
 The replacement must report a nonempty `ServerInfo.instance_id` and match
 the original model, parallelism, KV block size and protocol capabilities.

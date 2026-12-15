@@ -66,8 +66,14 @@ impl StartedEndpoint {
 
     pub async fn shutdown(self) -> Result<()> {
         self.shutdown_token.cancel();
-        self.task.await??;
-        Ok(())
+        self.wait().await
+    }
+
+    /// Require successful removal from both discovery and the request plane
+    /// before reusing the runtime for a replacement worker.
+    pub async fn shutdown_checked(self) -> Result<()> {
+        self.shutdown_token.cancel();
+        self.task.await?
     }
 
     pub async fn wait(mut self) -> Result<()> {
@@ -77,7 +83,9 @@ impl StartedEndpoint {
     /// Like `wait`, but keep the handle so a caller that stops waiting can
     /// still call `shutdown`. Do not poll the task again after completion.
     pub async fn wait_for_exit(&mut self) -> Result<()> {
-        (&mut self.task).await??;
+        // Runtime shutdown has historically treated unregister failures as
+        // warnings. A reconnect uses shutdown_checked instead.
+        let _ = (&mut self.task).await?;
         Ok(())
     }
 }
@@ -136,12 +144,16 @@ impl EndpointConfigBuilder {
 
     /// Start an endpoint and return once its exact discovery instance is callable.
     pub async fn start_with_registration(self) -> Result<StartedEndpoint> {
-        self.start_with_initial_registration(true).await
+        self.start_with_initial_registration(true, None).await
     }
 
     /// Start the transport without advertising a paused worker. Its owner
     /// registers the same instance when it becomes ready.
-    pub async fn start_with_initial_registration(self, register: bool) -> Result<StartedEndpoint> {
+    pub async fn start_with_initial_registration(
+        self,
+        register: bool,
+        shutdown: Option<&CancellationToken>,
+    ) -> Result<StartedEndpoint> {
         let (endpoint, handler, metrics_labels, graceful_shutdown, health_check_payload) =
             self.build_internal()?.dissolve();
         if endpoint.track_response_completion
@@ -259,7 +271,9 @@ impl EndpointConfigBuilder {
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
         };
 
-        let registration = if register {
+        // The transport can take time to start. Once the discovery call
+        // starts, let it finish so its exact registration can be withdrawn.
+        let registration = if register && !shutdown.is_some_and(CancellationToken::is_cancelled) {
             discovery.register(discovery_spec).await
         } else {
             Ok(discovery_spec.into_instance(connection_id))
@@ -297,7 +311,10 @@ impl EndpointConfigBuilder {
         let task: tokio::task::JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
             cancel_token_for_cleanup.cancelled().await;
 
-            if let Err(error) = discovery_for_cleanup.unregister(discovery_instance).await {
+            let withdrawal = discovery_for_cleanup
+                .unregister_if_present(discovery_instance)
+                .await;
+            if let Err(error) = &withdrawal {
                 tracing::warn!(%error, "Failed to unregister endpoint from discovery");
             }
 
@@ -306,10 +323,10 @@ impl EndpointConfigBuilder {
                 "Unregistering endpoint from request plane server"
             );
 
-            if let Err(e) = server_for_cleanup
+            let transport = server_for_cleanup
                 .unregister_endpoint_instance(&endpoint_id, connection_id)
-                .await
-            {
+                .await;
+            if let Err(e) = &transport {
                 tracing::warn!(
                     endpoint = %endpoint_name_for_cleanup,
                     error = %e,
@@ -322,7 +339,7 @@ impl EndpointConfigBuilder {
                 tracker.unregister_endpoint();
             }
 
-            anyhow::Ok(())
+            withdrawal.and(transport)
         });
 
         Ok(StartedEndpoint {

@@ -41,12 +41,13 @@ pub(crate) struct PublisherHandles {
 }
 
 impl PublisherHandles {
-    pub(crate) async fn stop_and_wait(&self) {
+    pub(crate) async fn stop_and_wait(&self) -> anyhow::Result<()> {
+        let mut result = Ok(());
         for publisher in &self.kv_publishers {
-            if let Err(error) = publisher.stop_and_wait().await {
-                tracing::warn!(%error, "Failed to stop KV publisher");
-            }
+            // Retire every rank, even if an earlier rank failed.
+            result = result.and(publisher.stop_and_wait().await);
         }
+        result
     }
 
     pub(crate) fn first_token_source(&self) -> Option<FirstTokenSource> {

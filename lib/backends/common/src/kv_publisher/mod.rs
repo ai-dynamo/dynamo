@@ -295,7 +295,7 @@ pub struct KvEventPublisher {
     /// Local pipeline initialization, independent of remote source activity.
     startup: Option<oneshot::Receiver<()>>,
     /// Locked only because `stop_and_wait` runs through shared `Arc` handles.
-    processor_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    processor_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
 }
 
 /// Whether the source publishes recurrent checkpoints, after checking that it
@@ -570,7 +570,7 @@ impl KvEventPublisher {
                     Ok(publisher) => publisher,
                     Err(e) => {
                         tracing::error!("Failed to create event publisher: {}", e);
-                        return;
+                        return Ok(());
                     }
                 };
             let publisher_id = event_publisher.publisher_id();
@@ -596,7 +596,7 @@ impl KvEventPublisher {
                                 publisher_id,
                                 "Recurrent KV events require a recovery endpoint; source startup failed"
                             );
-                            return;
+                            return Ok(());
                         }
                         tracing::error!(
                             %error,
@@ -614,9 +614,9 @@ impl KvEventPublisher {
 
             if cancellation_token_clone.is_cancelled() {
                 if let Some(endpoint) = recovery_endpoint {
-                    let _ = endpoint.shutdown().await;
+                    endpoint.shutdown_checked().await?;
                 }
-                return;
+                return Ok(());
             }
 
             let source = DiscoveredKvEventSource {
@@ -638,9 +638,9 @@ impl KvEventPublisher {
                     Err(error) => {
                         tracing::error!(%error, "Failed to encode KV event source advertisement");
                         if let Some(endpoint) = recovery_endpoint {
-                            let _ = endpoint.shutdown().await;
+                            endpoint.shutdown_checked().await?;
                         }
-                        return;
+                        return Ok(());
                     }
                 },
             };
@@ -649,9 +649,9 @@ impl KvEventPublisher {
                 Err(error) => {
                     tracing::error!(%error, "Failed to advertise KV event source");
                     if let Some(endpoint) = recovery_endpoint {
-                        let _ = endpoint.shutdown().await;
+                        endpoint.shutdown_checked().await?;
                     }
-                    return;
+                    return Err(error);
                 }
             };
 
@@ -667,19 +667,18 @@ impl KvEventPublisher {
             )
             .await;
 
-            if let Err(error) = component
+            let withdrawal = component
                 .drt()
                 .discovery()
-                .unregister(source_instance)
-                .await
-            {
+                .unregister_if_present(source_instance)
+                .await;
+            if let Err(error) = &withdrawal {
                 tracing::warn!(%error, publisher_id, "Failed to unregister KV event source");
             }
-            if let Some(endpoint) = recovery_endpoint
-                && let Err(error) = endpoint.shutdown().await
-            {
-                tracing::warn!(%error, publisher_id, "Failed to stop KV recovery endpoint");
+            if let Some(endpoint) = recovery_endpoint {
+                endpoint.shutdown_checked().await?;
             }
+            withdrawal
         });
 
         Ok(Self {
@@ -858,14 +857,16 @@ impl KvEventPublisher {
     /// Retire the source before attaching a replacement engine's publishers.
     pub async fn stop_and_wait(&self) -> Result<()> {
         self.cancellation_token.cancel();
-        if let Some(source) = &self.source {
-            source.stop_and_wait().await?;
-        }
+        // Even a failed listener join must not skip source withdrawal.
+        let listener = match &self.source {
+            Some(source) => source.stop_and_wait().await,
+            None => Ok(()),
+        };
         let handle = self.processor_handle.lock().take();
         if let Some(handle) = handle {
-            handle.await?;
+            handle.await??;
         }
-        Ok(())
+        listener
     }
 }
 

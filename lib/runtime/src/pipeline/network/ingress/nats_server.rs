@@ -29,7 +29,7 @@ pub struct NatsMultiplexedServer {
 
 struct EndpointTask {
     cancel_token: CancellationToken,
-    join_handle: tokio::task::JoinHandle<()>,
+    join_handle: tokio::task::JoinHandle<Result<()>>,
 }
 
 /// Subject suffix within a NATS service group; the group supplies the namespace and component.
@@ -164,12 +164,14 @@ impl super::unified_server::RequestPlaneServer for NatsMultiplexedServer {
                     error = %e,
                     "NATS endpoint task failed"
                 );
+                return Err(e);
             } else {
                 tracing::info!(
                     endpoint_name = %endpoint_name_clone,
                     "NATS push endpoint listener completed"
                 );
             }
+            Ok(())
         });
 
         // Give the endpoint a moment to start listening
@@ -229,13 +231,7 @@ impl super::unified_server::RequestPlaneServer for NatsMultiplexedServer {
                 endpoint_name = %endpoint_name,
                 "Waiting for NATS endpoint task to complete"
             );
-            if let Err(e) = task.join_handle.await {
-                tracing::warn!(
-                    endpoint_name = %endpoint_name,
-                    error = %e,
-                    "NATS endpoint task panicked during shutdown"
-                );
-            }
+            task.join_handle.await??;
             tracing::info!(
                 endpoint_name = %endpoint_name,
                 "NATS endpoint unregistration complete"

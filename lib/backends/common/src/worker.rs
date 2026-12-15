@@ -624,6 +624,8 @@ pub struct Worker {
     state: LifecycleState,
     /// Only the sidecar can own a runtime that outlives this worker.
     connection_scoped: bool,
+    /// Finish all cleanup, but do not reuse the runtime after a failed teardown.
+    teardown_error: Option<DynamoError>,
     /// Gates administrative engine routes so they cannot run before the serving
     /// endpoint is registered or after shutdown begins. Concurrent read guards
     /// let independent routes run in parallel while shutdown waits for accepted
@@ -678,6 +680,7 @@ impl Worker {
             config,
             state: LifecycleState::Init,
             connection_scoped: false,
+            teardown_error: None,
             engine_route_lifecycle: Arc::new(tokio::sync::RwLock::new(
                 EngineRouteLifecycle::Starting,
             )),
@@ -838,11 +841,22 @@ impl Worker {
             let inner_fut = self.run_inner(runtime.clone(), drt, &shutdown_token);
             tokio::pin!(inner_fut);
 
-            let (finished, lost) = tokio::select! {
-                biased;
-                result = &mut inner_fut => (Some(result), None),
-                _ = shutdown_token.cancelled() => (None, None),
-                error = engine.engine_lost() => (None, Some(error)),
+            // If startup and loss wake together, signal loss before startup
+            // can poll a pending registration on the reusable runtime.
+            let (finished, lost) = if connection_scoped {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_token.cancelled() => (None, None),
+                    error = engine.engine_lost() => (None, Some(error)),
+                    result = &mut inner_fut => (Some(result), None),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    result = &mut inner_fut => (Some(result), None),
+                    _ = shutdown_token.cancelled() => (None, None),
+                    error = engine.engine_lost() => (None, Some(error)),
+                }
             };
             match finished {
                 Some(result) => (result, None),
@@ -886,6 +900,9 @@ impl Worker {
             runtime.mark_shutting_down();
         }
         self.cleanup_once().await;
+        if let Some(error) = self.teardown_error {
+            return Err(error);
+        }
 
         if let Some(reason) = lost {
             if connection_scoped && start_failed {
@@ -1257,17 +1274,28 @@ impl Worker {
         );
     }
 
+    fn teardown_failed(&mut self, operation: &'static str, error: impl std::fmt::Display) {
+        tracing::warn!(operation, %error, "Worker cleanup failed");
+        if self.connection_scoped && self.teardown_error.is_none() {
+            self.teardown_error = Some(crate::error::cannot_connect(format!(
+                "{operation}: {error}"
+            )));
+        }
+    }
+
     /// Full graceful-shutdown orchestrator: discovery unregister →
     /// grace period → engine drain → cleanup. Shared by every shutdown path —
     /// pre-serve (mid-start signal) and the serve loop's signal arm.
     async fn orchestrator_steps(&mut self, endpoint: &dynamo_runtime::component::Endpoint) {
+        // A scoped worker withdraws once through its StartedEndpoint, which
+        // also joins the transport teardown before the next connection.
         if !self.connection_scoped {
             endpoint.drt().runtime().mark_shutting_down();
-        }
-        if let Err(e) = endpoint.unregister_endpoint_instance().await {
-            tracing::warn!(error = %e, "discovery unregister failed");
-        } else {
-            tracing::info!("Endpoint unregistered from discovery");
+            if let Err(e) = endpoint.unregister_endpoint_instance().await {
+                tracing::warn!(error = %e, "discovery unregister failed");
+            } else {
+                tracing::info!("Endpoint unregistered from discovery");
+            }
         }
         self.run_engine_shutdown_steps().await;
     }
@@ -1316,6 +1344,7 @@ impl Worker {
         self.engine_cleanup.cancel();
         match self.engine.cleanup().await {
             Ok(()) => tracing::info!("Engine cleanup complete"),
+            Err(e) if self.connection_scoped => self.teardown_failed("engine cleanup", e),
             Err(e) => tracing::error!(error = %e, "engine cleanup failed"),
         }
         let cleanup_elapsed = cleanup_start.elapsed().as_secs_f64();
@@ -1330,8 +1359,9 @@ impl Worker {
         // lifetime; its channel closes naturally when the adapter and any request clones drop.
         if self.connection_scoped
             && let Some(handles) = &self.publishers
+            && let Err(error) = handles.stop_and_wait().await
         {
-            handles.stop_and_wait().await;
+            self.teardown_failed("stop KV publishers", error);
         }
         self.publishers = None;
         // Mark stopped even on failure so a follow-up call no-ops. Cleanup may
@@ -1387,7 +1417,13 @@ impl Worker {
         // records stash the endpoint here, and this
         // still runs before `register_engine_controls`, so `/engine/*` cannot
         // fire before the engine has the endpoint.
-        self.engine.on_endpoint_ready(endpoint.clone()).await?;
+        if !self.connection_scoped || !shutdown.is_cancelled() {
+            self.engine.on_endpoint_ready(endpoint.clone()).await?;
+        }
+        if self.connection_scoped && shutdown.is_cancelled() {
+            self.cleanup_once().await;
+            return Ok(());
+        }
 
         local_model
             .attach(
@@ -1584,6 +1620,12 @@ impl Worker {
         // endpoint also covers the RL endpoint registered further down.
         let readiness_hold = ReadinessHold::take(endpoint.drt().system_health(), endpoint.name());
 
+        if self.connection_scoped && shutdown.is_cancelled() {
+            self.begin_engine_route_shutdown().await;
+            self.cleanup_once().await;
+            return Ok(());
+        }
+        let connection_shutdown = self.connection_scoped.then_some(&shutdown);
         let register = if self.connection_scoped {
             let mut withdrawal = self.engine_route_mutation.lock().await;
             withdrawal.readiness = self.engine.readiness();
@@ -1593,7 +1635,7 @@ impl Worker {
         } else {
             true
         };
-        let start_fut = builder.start_with_initial_registration(register);
+        let start_fut = builder.start_with_initial_registration(register, connection_shutdown);
         tokio::pin!(start_fut);
         let mut primary_endpoint = tokio::select! {
             biased;
@@ -1623,8 +1665,8 @@ impl Worker {
         if shutdown.is_cancelled() {
             self.begin_engine_route_shutdown().await;
             set_worker_health(&endpoint, HealthStatus::NotReady);
-            if let Err(error) = primary_endpoint.shutdown().await {
-                tracing::warn!(%error, "primary endpoint shutdown failed");
+            if let Err(error) = primary_endpoint.shutdown_checked().await {
+                self.teardown_failed("stop primary endpoint", error);
             }
             self.orchestrator_steps(&endpoint).await;
             return Ok(());
@@ -1635,13 +1677,13 @@ impl Worker {
         self.activate_engine_routes().await;
 
         let rl_endpoint = if let Some(rl_config) = rl_config {
-            match crate::rl::serve_endpoint(&endpoint, rl_config).await {
+            match crate::rl::serve_endpoint(&endpoint, rl_config, connection_shutdown).await {
                 Ok(endpoint) => Some(endpoint),
                 Err(error) => {
                     self.begin_engine_route_shutdown().await;
                     set_worker_health(&endpoint, HealthStatus::NotReady);
-                    if let Err(shutdown_error) = primary_endpoint.shutdown().await {
-                        tracing::warn!(%shutdown_error, "primary endpoint shutdown failed");
+                    if let Err(shutdown_error) = primary_endpoint.shutdown_checked().await {
+                        self.teardown_failed("stop primary endpoint", shutdown_error);
                     }
                     self.orchestrator_steps(&endpoint).await;
                     return Err(err(
@@ -1666,10 +1708,10 @@ impl Worker {
             if let Some(rl_endpoint) = rl_endpoint
                 && let Err(error) = rl_endpoint.shutdown().await
             {
-                tracing::warn!(%error, "RL discovery endpoint shutdown failed");
+                self.teardown_failed("stop RL endpoint", error);
             }
-            if let Err(error) = primary_endpoint.shutdown().await {
-                tracing::warn!(%error, "primary endpoint shutdown failed");
+            if let Err(error) = primary_endpoint.shutdown_checked().await {
+                self.teardown_failed("stop primary endpoint", error);
             }
             self.orchestrator_steps(&endpoint).await;
             return Ok(());
@@ -1743,15 +1785,21 @@ impl Worker {
         if let Some(rl_endpoint) = rl_endpoint
             && let Err(error) = rl_endpoint.shutdown().await
         {
-            tracing::warn!(%error, "RL discovery endpoint shutdown failed");
+            self.teardown_failed("stop RL endpoint", error);
         }
 
-        self.orchestrator_steps(&endpoint).await;
         if self.connection_scoped && !completed {
-            primary_endpoint
-                .shutdown()
-                .await
-                .map_err(|e| crate::error::cannot_connect(format!("stop serving endpoint: {e}")))?;
+            // Stop admission immediately. The transport may be waiting on
+            // streams that only engine cleanup can release.
+            let (stopped, ()) = tokio::join!(
+                primary_endpoint.shutdown_checked(),
+                self.run_engine_shutdown_steps(),
+            );
+            if let Err(error) = stopped {
+                self.teardown_failed("stop primary endpoint", error);
+            }
+        } else {
+            self.orchestrator_steps(&endpoint).await;
         }
         serve_result
     }
@@ -6693,40 +6741,196 @@ mod handoff_and_lifecycle_tests {
         assert!(shutdown.is_cancelled(), "engine loss uses the SIGTERM path");
     }
 
+    struct LostEngine(Arc<LostEngineState>);
+
+    #[async_trait]
+    impl LLMEngine for LostEngine {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(LostEngineState::config())
+        }
+
+        async fn generate(
+            &self,
+            _request: PreprocessedRequest,
+            _ctx: crate::engine::GenerateContext,
+        ) -> Result<
+            BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
+            DynamoError,
+        > {
+            unreachable!("not used in engine-loss tests")
+        }
+
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            self.0.cleanup();
+            Ok(())
+        }
+
+        async fn engine_lost(&self) -> DynamoError {
+            self.0.engine_lost().await
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn connection_loss_before_registration_never_advertises_the_worker() {
+        temp_env::async_with_vars([(GRACE_PERIOD_ENV, Some("0"))], async {
+            let store = tempfile::tempdir().unwrap();
+            let endpoint = file_store_endpoint(store.path()).await;
+            let drt = endpoint.drt().clone();
+            let state = Arc::new(LostEngineState::default());
+            let mut worker =
+                Worker::new(Arc::new(LostEngine(state.clone())), WorkerConfig::default());
+            worker.connection_scoped = true;
+            // Hold the readiness decision until the worker has observed engine loss.
+            let hold = worker.engine_route_mutation.clone().lock_owned().await;
+            let stop = CancellationToken::new();
+            let task =
+                tokio::spawn(worker.drive(drt.runtime().clone(), Some(drt.clone()), stop.clone()));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while drt.engine_routes().get(MODEL_TAINT_UPDATE_ROUTE).is_none() {
+                    tokio::task::yield_now().await;
+                }
+                state.lost.cancel();
+                stop.cancelled().await;
+            })
+            .await
+            .unwrap();
+            drop(hold);
+            let outcome = tokio::time::timeout(Duration::from_secs(15), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(outcome, ConnectionExit::EngineLost { .. }));
+            // Registration creates the bucket even if cleanup immediately removes the entry.
+            assert!(!store.path().join("v1/instances").exists());
+            assert!(
+                drt.discovery()
+                    .list(DiscoveryQuery::AllModels)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                state
+                    .cleanup_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn connection_teardown_distinguishes_missing_endpoint_from_failed_removal() {
+        temp_env::async_with_vars([(GRACE_PERIOD_ENV, Some("0"))], async {
+            for failed in [false, true] {
+                let store = tempfile::tempdir().unwrap();
+                let endpoint = file_store_endpoint(store.path()).await;
+                let drt = endpoint.drt().clone();
+                let state = Arc::new(LostEngineState::default());
+                let worker = Worker::new(
+                    Arc::new(LostEngine(state.clone())),
+                    WorkerConfig {
+                        namespace: endpoint.id().namespace,
+                        component: endpoint.id().component,
+                        ..Default::default()
+                    },
+                );
+                let task = tokio::spawn(async move {
+                    worker
+                        .run_connection(drt, &CancellationToken::new(), false)
+                        .await
+                });
+                wait_for_serving_instances(&endpoint, 1).await;
+                if failed {
+                    // Make the discovery bucket inaccessible while leaving the record intact.
+                    std::fs::rename(
+                        store.path().join("v1/instances"),
+                        store.path().join("offline"),
+                    )
+                    .unwrap();
+                } else {
+                    endpoint.unregister_endpoint_instance().await.unwrap();
+                }
+                state.lost.cancel();
+                let outcome = tokio::time::timeout(Duration::from_secs(15), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if failed {
+                    assert!(
+                        outcome
+                            .unwrap_err()
+                            .to_string()
+                            .contains("stop primary endpoint")
+                    );
+                } else {
+                    assert!(matches!(outcome, Ok(ConnectionExit::EngineLost { .. })));
+                }
+                assert_eq!(
+                    state
+                        .cleanup_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    1
+                );
+                assert!(
+                    endpoint
+                        .drt()
+                        .discovery()
+                        .list(DiscoveryQuery::AllModels)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn connection_teardown_reports_failed_kv_source_removal() {
+        let store = tempfile::tempdir().unwrap();
+        let endpoint = file_store_endpoint(store.path()).await;
+        let mut publisher = crate::kv_publisher::KvEventPublisher::new_with_local_indexer(
+            endpoint.clone(),
+            4,
+            None,
+            true,
+            0,
+            None,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), publisher.ready())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::rename(
+            store.path().join("v1/event_sources"),
+            store.path().join("offline"),
+        )
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), publisher.stop_and_wait())
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            endpoint
+                .drt()
+                .discovery()
+                .list(DiscoveryQuery::AllEndpoints)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// A lost engine withdraws the serving worker, runs cleanup, and makes the
     /// worker return the engine's error.
     #[tokio::test]
     #[serial_test::serial]
     async fn lost_engine_withdraws_the_worker_and_returns_its_error() {
-        struct LostEngine(Arc<LostEngineState>);
-
-        #[async_trait]
-        impl LLMEngine for LostEngine {
-            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-                Ok(LostEngineState::config())
-            }
-
-            async fn generate(
-                &self,
-                _request: PreprocessedRequest,
-                _ctx: crate::engine::GenerateContext,
-            ) -> Result<
-                BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-                DynamoError,
-            > {
-                unreachable!("not used in engine-loss tests")
-            }
-
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                self.0.cleanup();
-                Ok(())
-            }
-
-            async fn engine_lost(&self) -> DynamoError {
-                self.0.engine_lost().await
-            }
-        }
-
         let state = Arc::new(LostEngineState::default());
         let worker = Worker::new(Arc::new(LostEngine(state.clone())), WorkerConfig::default());
         lost_engine_stops_the_worker(worker, &state).await;

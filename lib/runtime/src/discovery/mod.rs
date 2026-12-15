@@ -1680,6 +1680,24 @@ pub trait Discovery: Send + Sync {
     /// Unregisters an instance from the discovery plane
     async fn unregister(&self, instance: DiscoveryInstance) -> Result<()>;
 
+    /// Teardown can follow an earlier withdrawal for pause or readiness.
+    /// Only an explicitly missing record confirms the same outcome as deletion.
+    async fn unregister_if_present(&self, instance: DiscoveryInstance) -> Result<()> {
+        use crate::storage::kv::StoreError;
+
+        match self.unregister(instance).await {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<StoreError>(),
+                    Some(StoreError::MissingKey(_) | StoreError::MissingBucket(_))
+                ) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     /// Returns a list of currently registered instances for the given discovery query
     /// This is a one-time snapshot without watching for changes
     async fn list(&self, query: DiscoveryQuery) -> Result<Vec<DiscoveryInstance>>;

@@ -47,7 +47,7 @@ impl RlWorkerMetadata {
 
 impl RlServeEndpoint {
     pub(crate) async fn shutdown(self) -> anyhow::Result<()> {
-        self.started.shutdown().await
+        self.started.shutdown_checked().await
     }
 }
 
@@ -71,6 +71,7 @@ pub(crate) fn prepare_endpoint(
 pub(crate) async fn serve_endpoint(
     primary: &Endpoint,
     config: RlEndpointConfig,
+    shutdown: Option<&tokio_util::sync::CancellationToken>,
 ) -> anyhow::Result<RlServeEndpoint> {
     let endpoint = primary.component().endpoint(config.endpoint_name);
     let handler = Arc::new(RlRouteHandler {
@@ -83,7 +84,7 @@ pub(crate) async fn serve_endpoint(
         .endpoint_builder()
         .handler(ingress)
         .graceful_shutdown(true)
-        .start_with_registration()
+        .start_with_initial_registration(true, shutdown)
         .await?;
     Ok(RlServeEndpoint { started })
 }

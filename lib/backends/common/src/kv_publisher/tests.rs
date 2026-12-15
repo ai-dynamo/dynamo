@@ -31,6 +31,7 @@ mod test_event_processing {
                     let _ = startup_tx.send(());
                     let _ = finish_rx.await;
                 }
+                Ok(())
             });
             let mut publisher = KvEventPublisher {
                 kv_block_size: 1,
