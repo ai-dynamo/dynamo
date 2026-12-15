@@ -382,6 +382,7 @@ assert metadata.version("ai-dynamo") == metadata.version("ai-dynamo-runtime")
 def run_ais_core_import_smoke(venv_python: Path) -> None:
     code = r"""
 import os
+import sys
 from importlib.resources import files
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -396,14 +397,15 @@ from aisim_core.sdk.memory import estimate_num_gpu_blocks
 assert aisim_core and compile_engine and estimate_num_gpu_blocks
 
 package_root = files("aisim_core")
-assert (package_root / "model_configs/Qwen--Qwen3-32B_config.json").is_file()
+assert not (package_root / "model_configs").is_dir()
+assert (package_root / "data/hf_model_manifest.json").is_file()
 assert (package_root / "systems/h200_sxm.yaml").is_file()
 repo, revision = op_latency_pin()
 assert repo and len(revision) == 40
 
 model = RustForwardPassPerfModel.best_available(
     {
-        "model": "Qwen/Qwen3-32B",
+        "model": sys.argv[1],
         "system": "h200_sxm",
         "backend": "vllm",
         "worker_type": "decode",
@@ -435,7 +437,23 @@ diagnostics = model.diagnostics()
 assert diagnostics["readiness"] == "ready"
 assert diagnostics["last_warning"] is None
 """
-    run([str(venv_python), "-c", code])
+    # The wheel no longer bundles model metadata. Use one synthetic layer offline.
+    with tempfile.TemporaryDirectory(prefix="dynamo-aisim-model-") as model:
+        config = {
+            "model_type": "qwen3",
+            "architectures": ["Qwen3ForCausalLM"],
+            "num_hidden_layers": 1,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "max_position_embeddings": 1024,
+            "vocab_size": 256,
+            "torch_dtype": "bfloat16",
+        }
+        (Path(model) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        run([str(venv_python), "-c", code, model])
 
 
 def install_core(wheelhouse: Path, python_spec: str) -> None:

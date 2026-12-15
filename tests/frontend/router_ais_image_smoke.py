@@ -31,6 +31,22 @@ def main() -> None:
         check=True,
         timeout=600,
     )
+    # Offline estimation also needs the model metadata in the AISim cache.
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "aisim",
+            "data",
+            "fetch",
+            "--category",
+            "model-config",
+            "--model",
+            PERF_MODEL["model"],
+        ],
+        check=True,
+        timeout=600,
+    )
     os.environ["AISIM_DATA_OFFLINE"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
