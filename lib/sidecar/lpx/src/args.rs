@@ -148,6 +148,14 @@ pub struct DraftSessionArgs {
     #[arg(long, default_value_t = 0)]
     pub prefilled_relay_port: u16,
 
+    /// The draft decoder and its draft prefill servers keep the prefix
+    /// caches of two cache salts apart. With this flag, the adapter
+    /// announces `"cache_salt": true` in its card and sends the cache salt
+    /// of a request to the draft decoder. Without it, the frontend refuses a
+    /// request that has a cache salt.
+    #[arg(long)]
+    pub draft_cache_salt: bool,
+
     /// The limit, in seconds, of each wait for the draft decoder or for a
     /// draft prefill server. The wait for the release of a session has its
     /// own limit, `--session-release-timeout-secs`.
@@ -195,6 +203,7 @@ impl DraftSessionArgs {
                 .filter(|key| !key.is_empty()),
             pod_address: self.pod_address,
             prefilled_relay_port: self.prefilled_relay_port,
+            cache_salt: self.draft_cache_salt,
             timeout: Duration::from_secs(self.session_timeout_secs),
             release_timeout: Duration::from_secs(self.session_release_timeout_secs),
             worker: self.common.worker_config(),
@@ -284,7 +293,7 @@ mod tests {
 
     #[test]
     fn draft_session_mode_needs_no_engine_endpoint_and_no_model_path() {
-        let options = DraftSessionArgs::try_parse_from([
+        let arguments = [
             "sidecar",
             "--served-model-name",
             "target-draft",
@@ -298,9 +307,22 @@ mod tests {
             "group-0",
             "--pod-address",
             "adapter.example",
-        ])
+        ];
+        let options = DraftSessionArgs::try_parse_from(arguments.into_iter().chain([
+            "--draft-cache-salt",
+            "--session-release-timeout-secs",
+            "700",
+        ]))
         .unwrap()
         .options();
+        assert!(options.cache_salt);
+        assert_eq!(options.release_timeout, Duration::from_secs(700));
+
+        let options = DraftSessionArgs::try_parse_from(arguments)
+            .unwrap()
+            .options();
+        assert!(!options.cache_salt);
+        assert_eq!(options.release_timeout, Duration::from_secs(660));
         assert_eq!(options.served_model_name, "target-draft");
         assert_eq!(options.model_path, None);
         assert_eq!(options.quasar_host, "127.0.0.1");

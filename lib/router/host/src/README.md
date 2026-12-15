@@ -171,11 +171,15 @@ session. The prefill workers of the draft model stand for the draft prefill serv
 
 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
 2. Wait for a free session of an adapter that has a paired target decoder. Each adapter has
-   at most `sessions` open requests. This is the only wait.
+   at most `sessions` open requests. This is the only wait. A request with `nvext.cache_salt`
+   uses only an adapter whose card block has `"cache_salt": true`: its draft side keeps the
+   prefix caches of two salts apart. When no adapter has this key, the request fails with a
+   client error.
 3. Select a prefill worker of the draft model (`reserve_prefill_worker`, no request) and read
    `url` from the `disagg_spec_decode` block of its card: the base URL of its draft prefill
-   server. When the draft model has prefill workers and this step gives no URL, the request
-   fails here, before a leg starts.
+   server. The cache salt is the namespace of this selection and of its record in the
+   predicted cache state, as on the standard prefill path. When the draft model has prefill
+   workers and this step gives no URL, the request fails here, before a leg starts.
 4. Run the stock prefill leg and the adapter request at the same time. The adapter request is
    the same request with
    `extra_args.disagg_spec_decode = {"version": 1, "draft_prefill_url": "<url>"}`.

@@ -11,8 +11,10 @@
 //! For each request, [`PrefillRouter`] does these steps:
 //!
 //! 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
-//! 2. Wait for a free session of an adapter. This is the only wait.
-//! 3. Select the draft prefill server and read its `url`. No request goes to it.
+//! 2. Wait for a free session of an adapter. This is the only wait. A request with a cache
+//!    salt uses only an adapter that keeps the caches of two salts apart.
+//! 3. Select the draft prefill server and read its `url`. No request goes to it. The cache
+//!    salt is the namespace of the selection, as on the standard prefill path.
 //! 4. Run the stock prefill leg and the adapter request at the same time. If the adapter
 //!    request fails after the prefill leg completed its transfer, send a release request to a
 //!    target decoder: the blocks of the transfer then return to the pool.
@@ -60,6 +62,9 @@ const DRAFT_MODEL: &str = "draft_model";
 /// completed prefill transfer, which releases them. A decoder that can do this has the key in
 /// its card.
 const RELEASE_ONLY: &str = "release_only";
+/// Key of an adapter card. With it, the draft decoder and its draft prefill servers keep the
+/// prefix caches of two cache salts apart.
+const CACHE_SALT: &str = "cache_salt";
 /// Time limit for the first frame of the adapter.
 const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(30);
 /// Time between two tries when the adapter has no free session.
@@ -228,8 +233,13 @@ impl SessionOrder {
             );
         };
         let adapters = self.adapters(router, &pools).await?;
+        let cache_salt = request
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.cache_namespace.as_deref());
 
         let mut candidates = Vec::new();
+        let mut mixes_salts = false;
         {
             let decoders = self.decoders.borrow();
             for (adapter_id, config) in adapters.configs.borrow().iter() {
@@ -244,6 +254,14 @@ impl SessionOrder {
                 {
                     continue;
                 }
+                // A draft side without the capability has one prefix cache for all salts.
+                if cache_salt.is_some()
+                    && block(config).and_then(|block| block.get(CACHE_SALT)?.as_bool())
+                        != Some(true)
+                {
+                    mixes_salts = true;
+                    continue;
+                }
                 let semaphore = self
                     .sessions
                     .lock()
@@ -252,6 +270,19 @@ impl SessionOrder {
                     .clone();
                 candidates.push((*adapter_id, tag.to_string(), semaphore));
             }
+        }
+        if candidates.is_empty() && mixes_salts {
+            let message = format!(
+                "nvext.cache_salt is not available for this model: draft model {} does not \
+                 keep the caches of two salts apart",
+                self.draft_model
+            );
+            return Err(DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .message(message.clone())
+                .public_message(message)
+                .build()
+                .into());
         }
         if candidates.is_empty() {
             return Err(draft_error(format!(
@@ -277,7 +308,7 @@ impl SessionOrder {
         let (reservation, draft_prefill_url) = match &pools.prefill {
             Some(prefill) => {
                 let (reservation, url) = prefill
-                    .reserve_producer(source.id(), &request.token_ids)
+                    .reserve_producer(source.id(), &request.token_ids, cache_salt)
                     .await;
                 // The draft decoder cannot prepare a session of this configuration without
                 // the URL. Fail here, before the two legs start: no target prefill then
@@ -324,11 +355,13 @@ impl SessionOrder {
 impl PrefillRouter {
     /// Select a prefill worker of this model for the tokens: the KV-aware choice. No request
     /// goes to the worker. Return the booking and the `url` of the card of the worker: the
-    /// base URL of its draft prefill server.
-    async fn reserve_producer(
+    /// base URL of its draft prefill server. The cache salt of the request is the namespace
+    /// of the choice and of its record: two salts do not share a predicted prefix.
+    pub(super) async fn reserve_producer(
         &self,
         request_id: &str,
         token_ids: &[u32],
+        cache_salt: Option<&str>,
     ) -> (Option<PrefillReservation>, Option<String>) {
         let reservation = match self
             .reserve_prefill_worker(
@@ -336,7 +369,7 @@ impl PrefillRouter {
                 token_ids,
                 None,
                 None,
-                None,
+                cache_salt.map(str::to_owned),
                 0.0,
                 0,
                 None,
@@ -359,8 +392,11 @@ impl PrefillRouter {
             .and_then(|binding| binding.router.kv_router_if_enabled().cloned())
             && chooser.indexer().records_routing_decisions()
         {
-            let tokens = TokensWithHashes::new(token_ids.to_vec(), chooser.block_size())
+            let mut tokens = TokensWithHashes::new(token_ids.to_vec(), chooser.block_size())
                 .with_lookahead_tokens(chooser.lookahead_tokens());
+            if let Some(salt) = cache_salt {
+                tokens = tokens.with_cache_namespace(salt.to_owned());
+            }
             if let Err(error) = chooser
                 .record_query_only_routing_decision(tokens, reservation.worker())
                 .await

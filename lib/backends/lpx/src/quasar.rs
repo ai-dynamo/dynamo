@@ -123,8 +123,10 @@ impl Prompt {
 
     /// The line that opens a session. `producer_url` is the base URL of the
     /// draft prefill server that Dynamo selected. With it, Quasar also
-    /// returns the mirror ID of the session.
-    fn open_frame(&self, producer_url: Option<&str>) -> String {
+    /// returns the mirror ID of the session. `cache_salt` is the cache salt
+    /// of the request: the draft side keeps the prefix caches of two salts
+    /// apart.
+    fn open_frame(&self, producer_url: Option<&str>, cache_salt: Option<&str>) -> String {
         let mut frame = format!(
             r#"{{"version":2,"token_ids":{},"temperature":{},"top_p":{},"top_k":{},"seed":{},"max_output_tokens":{}"#,
             self.token_ids,
@@ -138,6 +140,10 @@ impl Prompt {
             // `Value` writes the URL as a JSON string.
             let url = Value::from(url);
             let _ = write!(frame, r#","include_mirror_id":true,"producer_url":{url}"#);
+        }
+        if let Some(salt) = cache_salt {
+            let salt = Value::from(salt);
+            let _ = write!(frame, r#","cache_salt":{salt}"#);
         }
         frame.push_str("}\n");
         frame
@@ -311,11 +317,12 @@ impl Session {
         socket: TcpStream,
         prompt: &Prompt,
         producer_url: Option<&str>,
+        cache_salt: Option<&str>,
     ) -> Result<Self, DynamoError> {
         socket.set_nodelay(true).map_err(disconnected)?;
         let (reader, mut writer) = socket.into_split();
         writer
-            .write_all(prompt.open_frame(producer_url).as_bytes())
+            .write_all(prompt.open_frame(producer_url, cache_salt).as_bytes())
             .await
             .map_err(disconnected)?;
         let mut replies = Replies {
@@ -595,7 +602,7 @@ mod tests {
             );
             assert_eq!(prompt.sha256(), sha256, "temperature {temperature}");
             // The draft decoder gets the same values as the digest.
-            let frame: Value = serde_json::from_str(&prompt.open_frame(None)).unwrap();
+            let frame: Value = serde_json::from_str(&prompt.open_frame(None, None)).unwrap();
             assert_eq!(
                 frame,
                 json!({
@@ -610,6 +617,37 @@ mod tests {
                 "temperature {temperature}"
             );
         }
+    }
+
+    /// Two requests with the same tokens and different cache salts give two
+    /// different open frames. A request without a salt has no field. The
+    /// digest does not change: the target decoder calculates it without the
+    /// salt.
+    #[test]
+    fn open_frame_has_the_cache_salt_of_the_request() {
+        let sampling = SamplingOptions {
+            seed: Some(7),
+            ..Default::default()
+        };
+        let prompt = prompt(vec![5, 0, 200008], sampling, Some(9)).unwrap();
+        let frame = |salt| -> Value {
+            let frame = prompt.open_frame(Some("http://draft-prefill:18481"), salt);
+            assert!(frame.ends_with("}\n"), "{frame}");
+            serde_json::from_str(&frame).unwrap()
+        };
+        let (none, a, b) = (
+            frame(None),
+            frame(Some("tenant-a")),
+            frame(Some("tenant-b")),
+        );
+        assert_eq!(none.get("cache_salt"), None);
+        assert_eq!(a["cache_salt"], json!("tenant-a"));
+        assert_eq!(b["cache_salt"], json!("tenant-b"));
+        assert_eq!(a["token_ids"], b["token_ids"]);
+        assert_ne!(a, b);
+        // The salt is a JSON string: the frame stays one line.
+        let quoted = frame(Some("a\"b\nc"));
+        assert_eq!(quoted["cache_salt"], json!("a\"b\nc"));
     }
 
     #[test]

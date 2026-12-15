@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::KvRouter;
 use crate::prefill_router::provider::TestEndpointProvider;
+use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 use dynamo_runtime::{
     DistributedRuntime, Runtime,
@@ -508,6 +511,143 @@ async fn session_order_fails_early_without_the_url_of_a_draft_prefill_server() {
     assert!(rig.prefill_worker.requests.lock().is_empty());
     assert!(rig.adapter.requests.lock().is_empty());
     assert!(rig.decode.requests.lock().is_empty());
+}
+
+fn salted_request(salt: &str) -> PreprocessedRequest {
+    let mut request = inference_request();
+    request.routing_mut().cache_namespace = Some(salt.to_string());
+    request
+}
+
+#[tokio::test]
+async fn request_with_a_cache_salt_fails_when_the_draft_side_mixes_salts() {
+    let rig = Rig::new(Cards::default()).await;
+    let error = match within(rig.send(salted_request("tenant-a"))).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    };
+    let error = error.downcast_ref::<DynamoError>().unwrap();
+    assert_eq!(error.class(), ErrorClass::InvalidRequest);
+    assert!(
+        error.public_message().unwrap().contains("nvext.cache_salt"),
+        "{error}"
+    );
+    // No leg started.
+    assert!(rig.prefill_worker.requests.lock().is_empty());
+    assert!(rig.adapter.requests.lock().is_empty());
+
+    // A request without a salt uses the same adapter.
+    let _task = rig.send(inference_request());
+    rig.legs_are_open().await;
+}
+
+#[tokio::test]
+async fn request_with_a_cache_salt_uses_an_adapter_that_keeps_salts_apart() {
+    let rig = Rig::new(Cards {
+        adapter: json!({"version": 1, "pairing": "pair-a", "sessions": 1, "cache_salt": true}),
+        ..Cards::default()
+    })
+    .await;
+    let _task = rig.send(salted_request("tenant-a"));
+    rig.legs_are_open().await;
+    // The adapter gets the salt with the request and sends it to the draft decoder.
+    let (adapter_request, _, _) = rig.adapter.requests.lock()[0].clone();
+    assert_eq!(
+        adapter_request.routing.unwrap().cache_namespace.as_deref(),
+        Some("tenant-a")
+    );
+}
+
+/// Two requests have the same tokens and different cache salts. The choice of the draft
+/// prefill server and its record in the predicted cache state use the salt: the prefix of
+/// one salt is not a hit for the other salt.
+#[tokio::test]
+async fn draft_prefill_choice_keeps_two_cache_salts_apart() {
+    let distributed = DistributedRuntime::new(
+        Runtime::from_current().unwrap(),
+        DistributedConfig::process_local(),
+    )
+    .await
+    .unwrap();
+    let endpoint = distributed
+        .namespace("session-order-salt")
+        .unwrap()
+        .component("draft-prefill")
+        .unwrap()
+        .endpoint("generate");
+    let client = endpoint.client().await.unwrap();
+    let (_cards, cards) = watch::channel(HashMap::from([
+        (7, ModelRuntimeConfig::default()),
+        (8, ModelRuntimeConfig::default()),
+    ]));
+    let config = KvRouterConfig {
+        router_temperature: 0.0,
+        use_kv_events: false,
+        skip_initial_worker_wait: true,
+        ..Default::default()
+    };
+    let chooser = Arc::new(
+        KvRouter::new_with_worker_role(
+            endpoint.clone(),
+            client.clone(),
+            cards,
+            None,
+            16,
+            crate::SelectionPolicySource::Registry,
+            Some(config),
+            None,
+            Some(WorkerType::Prefill),
+            "prefill",
+            Some("session-order-salt".to_string()),
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let host = RoutingHost::builder(client, RouterMode::KV)
+        .kv_router(chooser.clone())
+        .build()
+        .await
+        .unwrap();
+    let draft_prefill = router(Arc::new(TestEndpointProvider::default()));
+    draft_prefill.set_test_binding(Some(Arc::new(PrefillBinding {
+        target_id: WorkerSetTargetId::Legacy(endpoint.id()),
+        endpoint_id: endpoint.id(),
+        router: Arc::new(host),
+        prefill_router_mode: RouterMode::KV,
+        encoder_result_requires_prefill: false,
+    })));
+
+    // Four blocks of 16 tokens.
+    let tokens: Vec<u32> = (0..64).collect();
+    let (reservation, _) = draft_prefill
+        .reserve_producer("request-a", &tokens, Some("tenant-a"))
+        .await;
+    let first = reservation.as_ref().unwrap().worker();
+    let hits = |worker, salt: Option<&'static str>| {
+        let (chooser, tokens) = (chooser.clone(), tokens.clone());
+        async move {
+            chooser
+                .get_overlap_blocks(&tokens, None, worker, None, salt)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(hits(first, Some("tenant-a")).await, 4);
+    assert_eq!(hits(first, Some("tenant-b")).await, 0);
+    assert_eq!(hits(first, None).await, 0);
+
+    // The second salt has its own record.
+    let (reservation, _) = draft_prefill
+        .reserve_producer("request-b", &tokens, Some("tenant-b"))
+        .await;
+    let second = reservation.as_ref().unwrap().worker();
+    assert_eq!(hits(second, Some("tenant-b")).await, 4);
+    assert_eq!(hits(second, None).await, 0);
+    // The record of the first salt did not change.
+    assert_eq!(hits(first, Some("tenant-a")).await, 4);
 }
 
 #[test]

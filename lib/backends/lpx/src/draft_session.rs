@@ -40,6 +40,13 @@
 //! the draft decoder and uses it for the release of the mirror. The adapter
 //! thus has no list of draft prefill servers.
 //!
+//! A request can have a cache salt. Two salts must not share a prefix cache.
+//! When the draft decoder and its draft prefill servers keep the caches of
+//! two salts apart, the adapter publishes `"cache_salt": true` in its card
+//! and gives the salt of each request to the draft decoder. If not, the
+//! frontend sends no request with a salt to the adapter, and the adapter
+//! refuses such a request.
+//!
 //! The descriptor goes out at "ready", thus the target decoder can have it
 //! before "prefilled". The descriptor names the relay of the adapter, where
 //! the target decoder waits for "prefilled".
@@ -78,6 +85,9 @@ use crate::quasar::{Prompt, Quasar, Session};
 pub(crate) const BLOCK_KEY: &str = "disagg_spec_decode";
 /// The version of the block.
 pub(crate) const BLOCK_VERSION: u32 = 1;
+/// The key in the block of the card of an adapter: the draft side keeps the
+/// prefix caches of two cache salts apart.
+const CACHE_SALT_KEY: &str = "cache_salt";
 /// The key of the model role in a model card.
 pub(crate) const MODEL_ROLE_KEY: &str = "model_role";
 /// The role of a worker of the draft model.
@@ -123,6 +133,12 @@ pub struct DraftSessionOptions {
     /// The port on which the adapter relays "prefilled" to the target
     /// decoders. With port 0 the system selects a free port.
     pub prefilled_relay_port: u16,
+    /// The draft decoder and its draft prefill servers keep the prefix
+    /// caches of two cache salts apart. The adapter then publishes
+    /// `"cache_salt": true` and sends the cache salt of a request to the
+    /// draft decoder. Without it, the adapter refuses a request that has a
+    /// cache salt.
+    pub cache_salt: bool,
     /// The limit of each wait for the draft decoder or for a draft prefill
     /// server, but not of the wait for the release of a session.
     pub timeout: Duration,
@@ -193,11 +209,14 @@ impl DraftSessionEngine {
             return std::future::pending().await;
         }
 
-        let block = json!({
+        let mut block = json!({
             "version": BLOCK_VERSION,
             "pairing": options.pairing,
             "sessions": options.sessions,
         });
+        if options.cache_salt {
+            block[CACHE_SALT_KEY] = json!(true);
+        }
         let engine_config = EngineConfig {
             model: name.clone(),
             served_model_name: Some(name.clone()),
@@ -237,6 +256,7 @@ impl DraftSessionEngine {
             }),
             timeout: options.timeout,
             release_timeout: options.release_timeout,
+            cache_salt: options.cache_salt,
             relay,
             cancel,
         };
@@ -292,6 +312,8 @@ struct Sessions {
     mirrors: Arc<Mirrors>,
     timeout: Duration,
     release_timeout: Duration,
+    /// The draft side keeps the prefix caches of two cache salts apart.
+    cache_salt: bool,
     relay: PrefilledRelay,
     /// Cancelled at cleanup. Each open session then closes, and the relay
     /// stops.
@@ -325,10 +347,23 @@ impl Sessions {
     ) -> Result<(), DynamoError> {
         let prompt = Prompt::of(request)?;
         let draft_prefill_url = draft_prefill_url(request);
+        let cache_salt = request
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.cache_namespace.as_deref());
+        // The frontend sends a request with a cache salt only to an adapter
+        // that publishes the capability. A session without the salt would
+        // use the prefix cache of other salts.
+        if cache_salt.is_some() && !self.cache_salt {
+            return Err(invalid_argument(
+                "the request has a cache salt, and this draft decoder does not keep the \
+                 caches of two salts apart",
+            ));
+        }
 
         let open = async {
             let socket = self.quasar.connect().await?;
-            Session::open(socket, &prompt, draft_prefill_url).await
+            Session::open(socket, &prompt, draft_prefill_url, cache_salt).await
         };
         let mut session = timeout(self.timeout, open).await.map_err(|_| {
             connection_timeout("the draft decoder did not open the session in time")
@@ -603,6 +638,7 @@ mod tests {
             api_key: Some("test-key".to_string()),
             pod_address: "127.0.0.1".to_string(),
             prefilled_relay_port: 0,
+            cache_salt: false,
             timeout: Duration::from_secs(5),
             release_timeout: Duration::from_secs(5),
             worker: WorkerConfig {
@@ -879,6 +915,67 @@ mod tests {
         assert!(release.ends_with("{\"request_id\":4097}"), "{release}");
         // The close request was after the stop.
         assert!(stopped_at.elapsed() >= release_limit);
+    }
+
+    /// With the capability, the adapter publishes it and sends the cache salt
+    /// of a request to the draft decoder. Without it, the adapter refuses a
+    /// request that has a cache salt and opens no session.
+    #[tokio::test]
+    async fn cache_salt_goes_to_the_draft_decoder_only_with_the_capability() {
+        let salted = |salt: &str| {
+            let mut request = request("http://127.0.0.1:9");
+            request.routing_mut().cache_namespace = Some(salt.to_string());
+            request
+        };
+        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (status_port, _status) = http_server("ready\n").await;
+        let session_port = quasar.local_addr().unwrap().port();
+
+        let with_capability = DraftSessionOptions {
+            cache_salt: true,
+            ..options(session_port, status_port)
+        };
+        let (engine, _worker) = DraftSessionEngine::connect(with_capability).await.unwrap();
+        let config = engine.start(0).await.unwrap();
+        assert_eq!(
+            config.runtime_data[BLOCK_KEY],
+            json!({"version": 1, "pairing": "group-0", "sessions": 24, "cache_salt": true})
+        );
+        // Two salts with the same tokens: two different open frames.
+        let mut opens = Vec::new();
+        for salt in ["tenant-a", "tenant-b"] {
+            let ctx = dynamo_backend_common::testing::mock_context();
+            let _stream = engine
+                .generate(salted(salt), GenerateContext::new(ctx.clone(), None))
+                .await
+                .unwrap();
+            let (_replies, _session, open) = accept_session(&quasar).await;
+            assert_eq!(open["cache_salt"], json!(salt));
+            opens.push(open);
+            ctx.stop_generating();
+        }
+        assert_eq!(opens[0]["token_ids"], opens[1]["token_ids"]);
+        assert_ne!(opens[0], opens[1]);
+
+        let (engine, _worker) = DraftSessionEngine::connect(options(session_port, status_port))
+            .await
+            .unwrap();
+        let config = engine.start(0).await.unwrap();
+        assert_eq!(config.runtime_data[BLOCK_KEY].get("cache_salt"), None);
+        let ctx = dynamo_backend_common::testing::mock_context();
+        let mut stream = engine
+            .generate(salted("tenant-a"), GenerateContext::new(ctx, None))
+            .await
+            .unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument),
+            "{error}"
+        );
+        assert!(error.to_string().contains("cache salt"), "{error}");
+        let no_session = timeout(Duration::from_millis(100), quasar.accept()).await;
+        assert!(no_session.is_err(), "the adapter must open no session");
     }
 
     /// A draft decoder that is not rank 0 answers `rank`. The adapter then
