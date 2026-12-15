@@ -6,3 +6,6 @@ matrix:
   variant:
     - name: generic
       components: []
+    - name: restart-together
+      components:
+        - kustomize/components/restart-together

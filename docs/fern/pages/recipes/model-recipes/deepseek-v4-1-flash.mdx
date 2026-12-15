@@ -255,6 +255,21 @@ that placement.
 Weight loading and kernel autotuning exceed vLLM's default 10-minute engine
 timeout, so the recipe allows up to two hours for startup.
 
+By default, Kubernetes restarts only the container that exits: the engine
+(`main`) or the sidecar (`runtime`). To restart every container of a worker Pod
+in place when either one exits with an error, apply `deploy-restart-together.yaml`
+instead. It needs Kubernetes 1.36 or later, or 1.35 with the
+`RestartAllContainersOnContainerExits` feature gate; see
+[Restart the Engine and Sidecar Together](../../kubernetes/model-deployment/migrate-to-sidecar-backends.md#restart-the-engine-and-sidecar-together).
+
+```bash
+kubectl apply -f recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/deploy-restart-together.yaml -n "${NAMESPACE}"
+```
+
+The measured run used `deploy-generic.yaml`. Either way, a restarted prefill
+engine cannot rejoin the Engram peer group alone: delete the peer file and
+restart all prefill Pods together.
+
 </div>
 <div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
 
