@@ -14,8 +14,9 @@ and Mockers do not depend on testkit. Backend fixtures live in `tests/support/`
 and are local to the integration suite, rather than a public fixture API.
 
 Each top-level Rust file in `testkit/tests/` builds a separate test executable.
-The CPU files separate direct engine calls from child-process startup,
-discovery and shutdown, making each setup easier to follow and run independently.
+The CPU files separate in-process calls to the engine library from child-process
+startup, discovery and shutdown, and from a frontend that dials the engines itself,
+making each setup easier to follow and run independently.
 
 ## Integration tests
 
@@ -36,6 +37,10 @@ Each suite exercises a different request path:
   HTTP error scenarios additionally run the real frontend: native invalid-argument
   errors become HTTP 400, and failures after a token reaches the client become SSE
   errors without a successful finish. Both paths verify subsequent recovery.
+- `direct_sglang_mocker_integration.rs` runs a frontend in direct mode: it runs
+  the SGLang engine from `dynamo-sglang` in-process, with no sidecar child process,
+  and sends HTTP requests through the real frontend and router to CPU Mockers
+  over native gRPC.
 
 The SGLang fixture is one Rust-server listener. `Fixture::start_node` starts the
 listeners of one node, which share a controller and report one
@@ -120,11 +125,11 @@ Build the sidecar binary and run the testkit together from the repository root:
 CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 \
   cargo test --locked -p dynamo-vllm-sidecar -p dynamo-sglang-sidecar \
     -p dynamo-trtllm-sidecar -p dynamo-lpx-sidecar \
-    -p dynamo-sglang -p dynamo-vllm \
+    -p dynamo-sglang -p dynamo-vllm -p dynamo-trtllm -p dynamo-lpx \
     -p dynamo-sidecar-testkit
 ```
 
-`dynamo-sglang` and `dynamo-vllm` hold the SGLang and vLLM engines that those two sidecars host, and the engines' unit tests.
+`dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm` and `dynamo-lpx` hold the SGLang, vLLM, TensorRT-LLM and LPX engines that those four sidecars host, and the engines' unit tests.
 
 Use normal test parallelism. These suites need a Linux host with the repository's
 Rust build prerequisites, permission to bind loopback sockets and spawn child
@@ -136,4 +141,5 @@ The workspace's ordinary `cargo test --locked --all-targets` builds the sidecar 
 ```sh
 cargo test --locked -p dynamo-sidecar-testkit --test sidecar_mocker_integration
 cargo test --locked -p dynamo-sidecar-testkit --test router_sidecar_mocker_integration
+cargo test --locked -p dynamo-sidecar-testkit --test trtllm_encoder
 ```

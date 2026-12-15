@@ -26,6 +26,13 @@ import importlib.metadata
 from dynamo.common.multimodal.nvdec_decoder import HW_ROUTED_CODECS, nvdec_available
 from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS, installer_covers
 
+try:
+    from soundfile import LibsndfileError
+except (ImportError, OSError):
+    SOUNDFILE_ERRORS: tuple[type[LibsndfileError], ...] = ()
+else:
+    SOUNDFILE_ERRORS = (LibsndfileError,)
+
 INSTALLER_CMD = "python -m dynamo.common.utils.install_media_decoders"
 
 
@@ -180,3 +187,104 @@ def audio_decoder_missing(
             cause,
         )
     )
+
+
+# A missing decoder on non-audio input keeps the ValueError (400) status
+# that vLLM returns when PyAV is installed.
+INVALID_AUDIO_MESSAGE = "Invalid or unsupported audio file."
+
+# libsndfile's SF_ERR_SYSTEM and SFE_MALLOC_FAILED are host faults.
+SOUNDFILE_HOST_ERROR_CODES = (2, 17)
+
+
+def raise_if_invalid_audio(exc: LibsndfileError) -> None:
+    """Report bad audio content while preserving libsndfile host failures."""
+    if exc.code not in SOUNDFILE_HOST_ERROR_CODES:
+        raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+
+
+# ASF Header Object GUID, little-endian (WMA, WMV).
+_ASF_HEADER = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+
+# MPEG-TS packets are 188 bytes; three sync bytes tell a stream from text
+# that starts with "G".
+_MPEG_TS_PACKET = 188
+
+# Leading bytes has_media_signature reads, enough for three MPEG-TS packets.
+MEDIA_SIGNATURE_BYTES = _MPEG_TS_PACKET * 2 + 1
+
+
+def has_video_container(data: bytes) -> bool:
+    """A container signature, including codecs the probe does not name."""
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        return True
+    if data.startswith(b"\x1a\x45\xdf\xa3"):  # EBML: Matroska, WebM
+        return True
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"AVI ":
+        return True
+    if data.startswith(b"OggS"):
+        return True
+    if data.startswith(b"\x00\x00\x01\xba"):  # MPEG program stream
+        return True
+    if data.startswith(b"FLV\x01"):  # FLV version 1, including flv1
+        return True
+    if data.startswith(_ASF_HEADER):
+        return True
+    return (
+        len(data) >= _MPEG_TS_PACKET * 2 + 1
+        and data[0] == 0x47
+        and data[_MPEG_TS_PACKET] == 0x47
+        and data[_MPEG_TS_PACKET * 2] == 0x47
+    )
+
+
+def has_media_signature(data: bytes) -> bool:
+    """Whether ``data`` starts like an audio stream or a container that can
+    carry one.
+
+    vLLM falls back to PyAV for anything soundfile cannot read, so without
+    PyAV both valid audio in another container and bytes that are not audio
+    at all end in the same ``ImportError``. Only the leading bytes tell the
+    deployment gap from the bad request. Video containers count, because
+    ``use_audio_in_video`` sends a video's bytes through the audio decode.
+    """
+    if has_video_container(data):
+        return True
+    riff_type = data[8:12]
+    if data[:4] in (b"RIFF", b"RF64", b"BW64") and riff_type == b"WAVE":
+        return True
+    if data[:4] == b"FORM" and riff_type in (b"AIFF", b"AIFC"):
+        return True
+    # Older QuickTime files may start with another top-level atom.
+    if data[4:8] in (b"moov", b"mdat", b"wide", b"free", b"skip"):
+        return True
+    if len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0:
+        return True  # MPEG audio or ADTS frame sync
+    if len(data) >= 2 and data[0] == 0x56 and data[1] & 0xE0 == 0xE0:
+        return True  # AAC LOAS/LATM sync
+    return data.startswith(
+        (
+            b"fLaC",
+            b"ID3",
+            b"caff",
+            b".snd",
+            b"#!AMR",
+            b"\x0b\x77",  # AC-3, E-AC-3 sync word
+            b"\x7f\xfe\x80\x01",  # DTS, 16-bit big-endian
+            b"\xfe\x7f\x01\x80",  # DTS, 16-bit little-endian
+            b"\x1f\xff\xe8\x00",  # DTS, 14-bit big-endian
+            b"\xff\x1f\x00\xe8",  # DTS, 14-bit little-endian
+            b"wvpk",  # WavPack
+            b"MAC ",  # Monkey's Audio
+            b"TTA1",  # True Audio
+            b"MPCK",  # Musepack SV8
+            b"MP+",  # Musepack SV7
+        )
+    )
+
+
+def raise_if_not_media(exc: ImportError, head: bytes) -> None:
+    """Turn a missing-decoder ``exc`` into a client error when ``head`` is
+    not media; return otherwise, so the caller re-raises ``exc``."""
+    if not has_media_signature(head):
+        raise ValueError(INVALID_AUDIO_MESSAGE) from exc

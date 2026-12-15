@@ -36,7 +36,7 @@ use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
 use tokio::sync::mpsc;
 
-use dynamo_llm::admission_gate::{
+use dynamo_backend_common::admission_gate::{
     AdmissionRequest, AdmissionResponse, ResponseOutput, WorkerAdmissionGate,
 };
 use dynamo_runtime::engine::AsyncEngineContext;
@@ -770,6 +770,7 @@ impl PythonPushEngine {
         // Driver task. In push mode this exists only to run the handler to
         // completion and observe how it ended; the responses themselves never
         // pass through here.
+        let span = tracing::Span::current();
         tokio::spawn(async move {
             let mut driver = driver;
 
@@ -793,7 +794,10 @@ impl PythonPushEngine {
                             .to_string(),
                     );
                 }
-                Some(Err(error)) => sink.close_with_dynamo_error(map_python_exception(error)),
+                Some(Err(error)) => {
+                    let error = span.in_scope(|| map_python_exception(error));
+                    sink.close_with_dynamo_error(error)
+                }
             }
         });
 
@@ -1204,7 +1208,7 @@ mod tests {
     #[test]
     fn a_producer_ahead_of_the_gate_keeps_the_decisive_frame_classified() {
         use crate::python_payload::WaitClassification;
-        use dynamo_llm::admission_gate::AdmissionResponse;
+        use dynamo_backend_common::admission_gate::AdmissionResponse;
 
         let token = ResponseOutput {
             generated_token: true,

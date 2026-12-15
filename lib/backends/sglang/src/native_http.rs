@@ -6,12 +6,12 @@
 use std::{io, time::Duration};
 
 use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
+use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
     PreprocessedRequest,
 };
 use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
-use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use reqwest::{Response, StatusCode, header};
 use serde_json::{Map, Value};
@@ -315,6 +315,43 @@ impl NativeHttp {
         }
     }
 
+    /// Refuses a `--language-only` engine: SGLang's Rust server (through v1.0.0) never calls
+    /// its encoder (sgl-project/sglang#48705). Warns and continues if `/server_info` is unreadable.
+    pub(crate) async fn refuse_language_only(&self, deadline: Instant) -> Result<(), DynamoError> {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let endpoint = self.endpoint.with_path("/server_info");
+        let info = async {
+            self.client
+                .get(endpoint.clone())
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await
+        };
+        let info = match tokio::time::timeout_at(deadline, info).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(error)) => {
+                tracing::warn!(%endpoint, %error, "could not read SGLang /server_info; not checking for --language-only");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!(%endpoint, "SGLang /server_info probe timed out; not checking for --language-only");
+                return Ok(());
+            }
+        };
+        if info.get("language_only").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        Err(client::invalid_argument(
+            "the SGLang engine was started with --language-only (native E/PD with --encoder-urls), \
+             which the SGLang sidecar does not support: SGLang's Rust server encodes images locally \
+             in this mode and never calls the encoder (sgl-project/sglang#48705). Remove \
+             --language-only and --encoder-urls to serve multimodal requests aggregated, or use the \
+             in-process dynamo.sglang E/PD workers",
+        ))
+    }
+
     async fn open(self, body: Value) -> Result<Response, DynamoError> {
         let response = self
             .client
@@ -595,11 +632,11 @@ mod tests {
     use std::time::Duration;
 
     use dynamo_backend_common::engine::RoutingHints;
+    use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
     use dynamo_backend_common::{
         BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, OutputOptions,
         PreprocessedRequest, SamplingOptions, StopConditions,
     };
-    use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
     use futures::StreamExt;
     use reqwest::StatusCode;
     use serde_json::json;
@@ -973,6 +1010,28 @@ mod tests {
             .await
             .unwrap_err();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_language_only_engine() {
+        for language_only in [true, false] {
+            let body = json!({"language_only": language_only}).to_string();
+            let (port, server) = serve_once(body, "200 OK").await;
+            let result = native_http(port)
+                .refuse_language_only(tokio::time::Instant::now() + Duration::from_secs(30))
+                .await;
+            server.await.unwrap();
+            if !language_only {
+                result.unwrap();
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert!(error.to_string().contains("--language-only"), "{error}");
+        }
     }
 
     #[tokio::test]

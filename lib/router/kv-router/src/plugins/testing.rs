@@ -63,6 +63,7 @@
 
 use std::collections::HashMap;
 
+pub use dynamo_admission::RequestProgressUpdater;
 use dynamo_admission::host::ClassifyRequestHostExt;
 use dynamo_admission::{
     ClassifyRequest, DispatchHead, RequestClassifier, RequestClassifierContext,
@@ -75,9 +76,9 @@ use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_scheduler::host::{
-    AccountingAttribution, CacheHitWeights, KvSchedulerError, OverlapAnalysis, OverlapSignals,
-    RoutingConstraints, ScheduleMode, SchedulingRequest, WorkerConfigLike, WorkerSelectionInput,
-    WorkerSelector, classify_inputs, dispatch_head_of,
+    CacheHitWeights, KvSchedulerError, OverlapAnalysis, OverlapSignals, RoutingConstraints,
+    ScheduleMode, SchedulingRequest, WorkerConfigLike, WorkerSelectionInput, WorkerSelector,
+    classify_inputs, dispatch_head_of,
 };
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::{BusyThresholds, WorkerLoadProjection};
@@ -226,8 +227,6 @@ impl SelectionCase {
                 mode: ScheduleMode::QueryOnly { request_id: None },
                 token_seq: None,
                 isl_tokens,
-                lora_name: None,
-                accounting_attribution: AccountingAttribution::default(),
                 caller_hints: Default::default(),
                 affinity_target: None,
                 pinned_worker: None,
@@ -495,6 +494,12 @@ pub fn classify_request(
 /// for a request the router has not updated.
 pub fn request_progress(context_tokens: usize) -> RequestProgress {
     dynamo_admission::host::request_progress(context_tokens).0
+}
+
+/// A progress reading paired with its host-side updater, for tests that advance a request's
+/// observed context tokens while it is in flight.
+pub fn request_progress_pair(context_tokens: usize) -> (RequestProgress, RequestProgressUpdater) {
+    dynamo_admission::host::request_progress(context_tokens)
 }
 
 /// Run `classifier` on `request` with no worker rows, as the router does for a classifier that
