@@ -1208,10 +1208,12 @@ func TestGroveProgram_ScalingDuringUpdatesPreservesStatus(t *testing.T) {
 func TestGroveProgram_RollbackRejectedTopologyEdit(t *testing.T) {
 	const topologyCondition = nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable
 	for _, test := range []struct {
-		name            string
-		appliedTopology bool
+		name                string
+		appliedTopology     bool
+		persistPriorWarning bool
 	}{
-		{name: "rejected removal preserves the applied warning", appliedTopology: true},
+		{name: "rejected removal preserves the applied warning", appliedTopology: true, persistPriorWarning: true},
+		{name: "rejected removal projects the first warning", appliedTopology: true},
 		{name: "rollback of rejected addition clears the stale condition"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1276,9 +1278,16 @@ func TestGroveProgram_RollbackRejectedTopologyEdit(t *testing.T) {
 					Reason: groveconstants.ConditionReasonTopologyLevelsUnavailable, Message: "rack unavailable",
 				})
 				require.NoError(t, providerClient.Status().Update(ctx, pcs))
+			}
+
+			t.Log("Set whether the DGD has already persisted the warning")
+			if test.persistPriorWarning {
 				result, err := program.Reconcile(ctx, req)
 				require.NoError(t, err)
+				require.True(t, meta.IsStatusConditionFalse(result.Status.Conditions, topologyCondition))
 				dgd.Status = result.Status
+			} else {
+				require.Nil(t, meta.FindStatusCondition(dgd.Status.Conditions, topologyCondition))
 			}
 
 			t.Log("Reconcile a DGD edit whose topology the existing PCS rejects")
@@ -1295,6 +1304,7 @@ func TestGroveProgram_RollbackRejectedTopologyEdit(t *testing.T) {
 			require.NotNil(t, projected)
 			if test.appliedTopology {
 				require.Equal(t, metav1.ConditionFalse, projected.Status)
+				require.Equal(t, nvidiacomv1beta1.ConditionReasonTopologyLevelsUnavailable, projected.Reason)
 				require.Equal(t, "rack unavailable", projected.Message)
 			} else {
 				require.Equal(t, metav1.ConditionUnknown, projected.Status)

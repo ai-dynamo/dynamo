@@ -56,14 +56,6 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 		return
 	}
 
-	// Skip graphs that neither request topology nor have a condition to refresh.
-	status := &result.Status
-	requestsTopology := req.DGD.HasAnyTopologyConstraint() || provideroverride.HasGroveTopologyOverrides(req.DGD)
-	previous := meta.FindStatusCondition(status.Conditions, nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable)
-	if !requestsTopology && previous == nil {
-		return
-	}
-
 	// A rejected update can leave topology on the PCS after the DGD stops requesting it.
 	logger := log.FromContext(ctx)
 	pcs := &grovev1alpha1.PodCliqueSet{}
@@ -81,6 +73,10 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 	if !metav1.IsControlledBy(pcs, req.DGD) {
 		return
 	}
+
+	// Clear the condition once neither the desired nor the applied spec has topology.
+	status := &result.Status
+	requestsTopology := req.DGD.HasAnyTopologyConstraint() || provideroverride.HasGroveTopologyOverrides(req.DGD)
 	hasAppliedTopology := grovePCSTemplateHasTopology(&pcs.Spec.Template)
 	if !requestsTopology && !hasAppliedTopology {
 		meta.RemoveStatusCondition(&status.Conditions, nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable)
@@ -108,6 +104,9 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 			Reason:  reason,
 			Message: groveTopologyCondition.Message,
 		}
+
+		// Emit a warning only when this diagnostic changes.
+		previous := meta.FindStatusCondition(status.Conditions, nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable)
 		if previous == nil ||
 			previous.Status != metav1.ConditionFalse ||
 			previous.Reason != reason ||
