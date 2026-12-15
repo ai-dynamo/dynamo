@@ -817,7 +817,6 @@ mod tests {
                     ),
                     device_type: None,
                     request_plane_codec: None,
-                    tcp_max_message_size: None,
                 })
                 .await
                 .unwrap();

@@ -619,7 +619,6 @@ mod push_handler_notify_tests {
                 transport: TransportType::Nats(endpoint_name.to_string()),
                 device_type: None,
                 request_plane_codec: None,
-                tcp_max_message_size: None,
             },
             payload,
         );
@@ -854,7 +853,6 @@ mod integration_tests {
                     transport: crate::component::TransportType::Nats(endpoint.clone()),
                     device_type: None,
                     request_plane_codec: None,
-                    tcp_max_message_size: None,
                 },
                 payload,
             );

@@ -813,7 +813,6 @@ mod tests {
             transport: TransportType::Nats("nats://127.0.0.1:4222".to_string()),
             device_type: None,
             request_plane_codec: None,
-            tcp_max_message_size: None,
         })
     }
 
@@ -1180,7 +1179,6 @@ mod tests {
             endpoint: "ep1".to_string(),
             device_type: None,
             request_plane_codec: None,
-            tcp_max_message_size: None,
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
         };
         client.register(spec1).await.unwrap();
@@ -1190,7 +1188,6 @@ mod tests {
             component: "comp1".to_string(),
             device_type: None,
             request_plane_codec: None,
-            tcp_max_message_size: None,
             endpoint: "ep2".to_string(),
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
         };
@@ -1200,7 +1197,6 @@ mod tests {
             namespace: "ns2".to_string(),
             device_type: None,
             request_plane_codec: None,
-            tcp_max_message_size: None,
             component: "comp2".to_string(),
             endpoint: "ep1".to_string(),
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
@@ -1279,7 +1275,6 @@ mod tests {
                 endpoint: "ep".to_string(),
                 device_type: None,
                 request_plane_codec: None,
-                tcp_max_message_size: None,
                 transport: TransportType::Nats("nats://127.0.0.1:4222".to_string()),
             })
             .await
@@ -1332,7 +1327,6 @@ mod tests {
                 endpoint: "ep".to_string(),
                 device_type: None,
                 request_plane_codec: None,
-                tcp_max_message_size: None,
                 transport: TransportType::Nats("nats://127.0.0.1:4222".to_string()),
             })
             .await
@@ -1559,7 +1553,6 @@ mod etcd_tests {
             endpoint: endpoint.to_string(),
             device_type: None,
             request_plane_codec: None,
-            tcp_max_message_size: None,
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
         }
     }

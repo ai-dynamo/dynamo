@@ -13,17 +13,11 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     component::{DeviceType, Endpoint, Instance, TransportType},
     distributed::RequestPlaneMode,
-    pipeline::network::{
-        PushWorkHandler, RequestPlanePayloadCodec, ResponsePlaneMode, get_tcp_max_message_size,
-    },
+    pipeline::network::{PushWorkHandler, RequestPlanePayloadCodec, ResponsePlaneMode},
     protocols::EndpointId,
     traits::DistributedRuntimeProvider,
     transports::{nats, tcp},
 };
-
-fn tcp_max_message_size(transport: &TransportType) -> Option<usize> {
-    matches!(transport, TransportType::Tcp(_)).then(get_tcp_max_message_size)
-}
 
 fn endpoint_device_type() -> Option<DeviceType> {
     // Common CUDA masks that explicitly disable GPU visibility.
@@ -192,7 +186,6 @@ impl EndpointConfigBuilder {
                 endpoint: endpoint_id.name.clone(),
                 namespace: endpoint_id.namespace.clone(),
                 instance_id: connection_id,
-                tcp_max_message_size: tcp_max_message_size(&transport),
                 transport: transport.clone(),
                 device_type: endpoint_device_type(),
                 request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
@@ -249,7 +242,6 @@ impl EndpointConfigBuilder {
             namespace: endpoint_id.namespace.clone(),
             component: endpoint_id.component.clone(),
             endpoint: endpoint_id.name.clone(),
-            tcp_max_message_size: tcp_max_message_size(&transport),
             transport,
             device_type: endpoint_device_type(),
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
@@ -411,7 +403,6 @@ impl Endpoint {
             component: endpoint_id.component,
             endpoint: endpoint_id.name,
             instance_id,
-            tcp_max_message_size: tcp_max_message_size(&transport),
             transport,
             device_type: endpoint_device_type(),
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
@@ -455,7 +446,6 @@ impl Endpoint {
             namespace: endpoint_id.namespace,
             component: endpoint_id.component,
             endpoint: endpoint_id.name,
-            tcp_max_message_size: tcp_max_message_size(&transport),
             transport,
             device_type: endpoint_device_type(),
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),

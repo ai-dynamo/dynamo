@@ -185,11 +185,14 @@ def test_completion_over_worker_frame_limit_returns_400(
 
     assert response.status_code == 400, response.text
     assert "Request payload is too large" in response.text
-    assert _tcp_request_bytes_sent(frontend_port) == bytes_before
+    # Verify the frontend sent the oversized request to the worker.
+    bytes_after_rejection = _tcp_request_bytes_sent(frontend_port)
+    assert bytes_after_rejection > bytes_before
 
     # The rejection must not take the sole worker out of rotation.
     small: Dict[str, Any] = {"model": TEST_MODEL, "prompt": "hello", "max_tokens": 4}
     response = _send_completion_request(small, frontend_port, timeout=30)
 
     assert response.status_code == 200, response.text
-    assert _tcp_request_bytes_sent(frontend_port) > bytes_before
+    # The follow-up should send more TCP bytes to the same worker.
+    assert _tcp_request_bytes_sent(frontend_port) > bytes_after_rejection

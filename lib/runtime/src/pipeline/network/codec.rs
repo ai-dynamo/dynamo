@@ -195,7 +195,7 @@ fn parse_tcp_request_frame(bytes: &[u8]) -> Result<TcpRequestWireHeader, std::io
 /// such as TLS record failures.
 #[derive(Debug)]
 pub(super) struct MessageTooLarge {
-    total_len: usize,
+    pub(super) total_len: usize,
     max_message_size: usize,
 }
 
@@ -210,12 +210,6 @@ impl std::fmt::Display for MessageTooLarge {
 }
 
 impl std::error::Error for MessageTooLarge {}
-
-pub(super) fn is_message_too_large(error: &std::io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<MessageTooLarge>())
-}
 
 pub(super) fn check_tcp_request_max_message_size(
     total_len: usize,

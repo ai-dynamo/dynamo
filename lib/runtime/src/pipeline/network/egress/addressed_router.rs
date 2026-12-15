@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::unified_client::RequestPlaneClient;
 use super::*;
-use crate::component::{Instance, TransportType};
+use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
 use crate::dynamo_nvtx_request_range;
 use crate::engine::{AsyncEngine, AsyncEngineContextProvider, Data, EngineContextGuard};
@@ -921,15 +921,7 @@ impl AddressedPushRouter {
         REQUEST_PLANE_QUEUE_SECONDS.observe(queue_start.elapsed().as_secs_f64());
 
         let tx_start = Instant::now();
-        let worker_tcp_limit = instance.and_then(|instance| match &instance.transport {
-            TransportType::Tcp(worker_address) if worker_address == &address => {
-                instance.tcp_max_message_size
-            }
-            _ => None,
-        });
-        let request_plane_response = self
-            .dispatch_buffer(address, buffer, context.id(), worker_tcp_limit)
-            .await?;
+        let request_plane_response = self.dispatch_buffer(address, buffer, context.id()).await?;
         REQUEST_PLANE_SEND_SECONDS.observe(tx_start.elapsed().as_secs_f64());
 
         // A worker rejection surfaces on the request-plane ACK, not the response
@@ -1104,7 +1096,6 @@ impl AddressedPushRouter {
         address: String,
         buffer: bytes::Bytes,
         request_id: &str,
-        worker_tcp_limit: Option<usize>,
     ) -> Result<bytes::Bytes, Error> {
         let mut headers = std::collections::HashMap::new();
         inject_trace_headers_into_map(&mut headers);
@@ -1116,48 +1107,42 @@ impl AddressedPushRouter {
         headers.insert("x-frontend-send-ts-ns".to_string(), send_ts_ns.to_string());
 
         let _nvtx_send = dynamo_nvtx_request_range!("transport.tcp.send", request_id);
-        let ack = match worker_tcp_limit {
-            Some(limit) => {
-                self.req_client
-                    .send_request_with_tcp_limit(address, buffer, headers, limit)
-                    .await?
-            }
-            None => {
-                self.req_client
-                    .send_request(address, buffer, headers)
-                    .await?
-            }
-        };
+        let ack = self
+            .req_client
+            .send_request(address, buffer, headers)
+            .await?;
         drop(_nvtx_send);
         Ok(ack)
     }
 }
 
-/// Map a worker rejection ACK to the corresponding typed error. `None` for
-/// normal responses, including the empty "queued" ACK.
+/// Only an empty ACK means the worker will open a response stream.
 fn detect_worker_rejection_response(res_bytes: &[u8]) -> Option<DynamoError> {
-    const OVERLOAD_PREFIX: &[u8] = b"Server overloaded:";
-    let unavailable_prefix = crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes();
+    use crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX;
 
-    let error_type = if res_bytes.starts_with(OVERLOAD_PREFIX) {
-        // This ACK came from the one worker addressed by this dispatch. It says
-        // nothing about capacity elsewhere in the eligible pool, so preserve
-        // worker scope for migration instead of reporting pool exhaustion.
-        ErrorType::WorkerOverloaded
-    } else if res_bytes.starts_with(unavailable_prefix) {
-        // Same scope: the addressed server is up but has no handler for this
-        // instance, or is closing its worker pool. Other instances may still
-        // serve the endpoint, so this stays migratable.
-        ErrorType::WorkerUnavailable
-    } else {
+    if res_bytes.is_empty() {
         return None;
-    };
+    }
+    // Bound diagnostic text from unrecognized workers.
+    let detail = String::from_utf8_lossy(&res_bytes[..res_bytes.len().min(256)]).into_owned();
+    if res_bytes.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+        || res_bytes.starts_with(b"Read error: message too large:")
+    {
+        return Some(super::tcp_client::max_message_size_error(
+            std::io::Error::other(detail),
+        ));
+    }
 
-    let msg = String::from_utf8_lossy(res_bytes).into_owned();
+    // A rejection describes only the addressed worker. Other workers may still serve it.
+    let error_type = if res_bytes.starts_with(b"Server overloaded:") {
+        ErrorType::WorkerOverloaded
+    } else {
+        ErrorType::WorkerUnavailable
+    };
     Some(
         DynamoError::builder()
             .error_type(error_type)
-            .message(msg)
+            .message(detail)
             .build(),
     )
 }
@@ -1181,10 +1166,36 @@ mod rejection_detection_tests {
     }
 
     #[test]
-    fn empty_ack_is_not_overload() {
-        // The success-path ACK is empty; misreading it as overload breaks every request.
+    fn only_empty_ack_is_success() {
         assert!(detect_worker_rejection_response(b"").is_none());
-        assert!(detect_worker_rejection_response(br#"{"data":"chunk"}"#).is_none());
+        for reply in [
+            b"Unknown endpoint: x".as_slice(),
+            b"Invalid endpoint path",
+            b"Read error: bad record",
+            br#"{"data":"chunk"}"#,
+            b"\xff",
+        ] {
+            let err = detect_worker_rejection_response(reply).unwrap();
+            assert_eq!(err.error_type(), ErrorType::WorkerUnavailable);
+        }
+    }
+
+    #[test]
+    fn current_and_legacy_size_rejections_are_invalid_arguments() {
+        for prefix in ["Request too large:", "Read error:"] {
+            let reply = format!("{prefix} message too large: 7315 bytes (max: 4096 bytes)");
+            let err = detect_worker_rejection_response(reply.as_bytes()).unwrap();
+            assert_eq!(err.error_type(), ErrorType::InvalidArgument);
+            assert_eq!(
+                err.public_message(),
+                Some(crate::pipeline::network::egress::tcp_client::MAX_MESSAGE_SIZE_USER_MESSAGE)
+            );
+            assert!(
+                anyhow::Error::new(err)
+                    .chain()
+                    .any(|cause| cause.to_string().contains("7315"))
+            );
+        }
     }
 
     #[test]
@@ -1429,29 +1440,19 @@ mod tests {
         use tokio_util::sync::CancellationToken;
 
         // Capture the request envelope, but exercise the real router and QUIC response plane.
-        struct CaptureRequest(mpsc::Sender<(RequestControlMessage, usize)>);
+        struct CaptureRequest(mpsc::Sender<RequestControlMessage>);
 
         #[async_trait::async_trait]
         impl RequestPlaneClient for CaptureRequest {
             async fn send_request(
                 &self,
                 _address: String,
-                _payload: Bytes,
-                _headers: super::super::unified_client::Headers,
-            ) -> anyhow::Result<Bytes> {
-                anyhow::bail!("expected the selected worker's advertised TCP limit")
-            }
-
-            async fn send_request_with_tcp_limit(
-                &self,
-                _address: String,
                 payload: Bytes,
                 _headers: super::super::unified_client::Headers,
-                limit: usize,
             ) -> anyhow::Result<Bytes> {
                 let message = TwoPartCodec::default().decode_message(payload)?;
                 let control = serde_json::from_slice(&message.header)?;
-                self.0.send((control, limit)).await?;
+                self.0.send(control).await?;
                 Ok(Bytes::new())
             }
 
@@ -1501,7 +1502,6 @@ mod tests {
                 transport: TransportType::Nats("worker.generate".to_string()),
                 device_type: None,
                 request_plane_codec: None,
-                tcp_max_message_size: None,
             };
             router
                 .cancel_instance_streams(&removed.endpoint_instance_id())
@@ -1523,22 +1523,11 @@ mod tests {
                 Err(mpsc::error::TryRecvError::Empty)
             ));
 
-            let worker = Instance {
-                component: "worker".to_string(),
-                endpoint: "generate".to_string(),
-                namespace: "default".to_string(),
-                instance_id: 43,
-                transport: TransportType::Tcp("127.0.0.1:1234/generate".to_string()),
-                device_type: None,
-                request_plane_codec: None,
-                tcp_max_message_size: Some(4096),
-            };
-            let request = SingleIn::new(AddressedRequest::for_instance(42_u64, worker));
+            let request = SingleIn::new(AddressedRequest::new(42_u64, "test".to_string()));
             let pool = quic_response::QuicResponseClientPool::from_env().unwrap();
             let (response, (mut sender, payload_codec)) =
                 tokio::join!(router.generate(request), async {
-                    let (control, limit) = request_rx.recv().await.unwrap();
-                    assert_eq!(limit, 4096);
+                    let control = request_rx.recv().await.unwrap();
                     let worker_context =
                         Context::with_id_and_metadata((), control.id, control.metadata);
                     let mut sender = pool
@@ -1710,7 +1699,6 @@ mod tests {
             transport: TransportType::Nats("worker.generate".to_string()),
             device_type: None,
             request_plane_codec: None,
-            tcp_max_message_size: None,
         };
         let payload_codec = payload_codec_for_worker(Some(&worker));
         assert_eq!(payload_codec, RequestPlanePayloadCodec::Json);
