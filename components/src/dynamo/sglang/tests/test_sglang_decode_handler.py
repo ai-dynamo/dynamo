@@ -494,7 +494,13 @@ def _abort_chunk(finish_reason):
     ],
 )
 async def test_error_abort_preserves_http_error_before_output(
-    processor_name, status_code, message, err_type, public_message, abort_context
+    processor_name,
+    status_code,
+    message,
+    err_type,
+    public_message,
+    abort_context,
+    caplog,
 ):
     """Raise the backend error before exposing placeholder output or token timing."""
     handler = _new_decode_handler()
@@ -516,6 +522,10 @@ async def test_error_abort_preserves_http_error_before_output(
         assert str(error.value) == public_message
         assert "/project/" not in str(error.value)
         assert ".cc:" not in str(error.value)
+        if public_message != message:
+            # The replaced compiler diagnostic stays in the log with the request ID.
+            assert "Request request-id:" in caplog.text
+            assert "/project/cpp/json_schema_converter.cc:" in caplog.text
     else:
         assert error.value.code == status_code
         assert error.value.message == public_message

@@ -102,7 +102,7 @@ def _sglang_abort_error_message(finish_reason: Mapping[str, Any]) -> str | None:
     return message
 
 
-def _raise_if_sglang_error(finish_reason: dict[str, Any]) -> None:
+def _raise_if_sglang_error(finish_reason: dict[str, Any], context: Context) -> None:
     """Propagate error-bearing aborts before their placeholder output is emitted."""
     message = _sglang_abort_error_message(finish_reason)
     if message is None:
@@ -118,7 +118,11 @@ def _raise_if_sglang_error(finish_reason: dict[str, Any]) -> None:
 
     if status_code == 400 and has_xgrammar_compiler_location(message):
         # Grammar compiler diagnostics carry source paths; keep them in the log.
-        logging.warning("SGLang rejected structured-output constraint: %s", message)
+        logging.warning(
+            "Request %s: SGLang rejected structured-output constraint: %s",
+            context.id(),
+            message,
+        )
         raise InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
 
     message = message[:_MAX_ABORT_MESSAGE_LENGTH]
@@ -1292,7 +1296,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         raise EngineShutdown(
                             "Engine was shut down during token generation"
                         )
-                    _raise_if_sglang_error(finish_reason)
+                    _raise_if_sglang_error(finish_reason, context)
                     out["finish_reason"] = normalize_finish_reason(
                         finish_reason["type"]
                     )
@@ -1463,7 +1467,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         raise EngineShutdown(
                             "Engine was shut down during token generation"
                         )
-                    _raise_if_sglang_error(finish_reason)
+                    _raise_if_sglang_error(finish_reason, context)
                     finish_reason_type = normalize_finish_reason(finish_reason["type"])
                 else:
                     finish_reason_type = None
