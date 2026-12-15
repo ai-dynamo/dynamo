@@ -266,3 +266,5 @@ python3 scripts/analysis/frontend_perf_analysis.py compare \
     artifacts/sweep_*/mocker_hf_w2_c50_isl512/ \
     artifacts/sweep_*/mocker_fastokens_w2_c50_isl512/
 ```
+
+`compare` shows `-` for a missing latency and its delta. Only metrics measured in both runs affect the verdict. If the runs share no latency measurements, the row shows `MISSING`.
