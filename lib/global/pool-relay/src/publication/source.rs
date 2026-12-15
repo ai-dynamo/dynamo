@@ -24,13 +24,13 @@ pub(crate) const DEFAULT_SNAPSHOT_ENCODING_CONCURRENCY: usize = 2;
 pub(crate) const DEFAULT_ACTIVE_POOL_STREAMS: usize = 64;
 
 mod private {
-    pub trait Sealed {}
+    pub(crate) trait Sealed {}
 }
 
 /// Stable error categories that publication drivers can map to their transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum PublicationErrorKind {
+pub(crate) enum PublicationErrorKind {
     /// The requested pool is not active.
     NotFound,
     /// The pool is active, but its generation differs from the request.
@@ -52,14 +52,14 @@ pub enum PublicationErrorKind {
 /// Failure to open or advance a pool publication stream.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
-pub struct PublicationError {
+pub(crate) struct PublicationError {
     kind: PublicationErrorKind,
     message: String,
 }
 
 impl PublicationError {
     /// Transport-neutral classification for driver-specific error mapping.
-    pub const fn kind(&self) -> PublicationErrorKind {
+    pub(crate) const fn kind(&self) -> PublicationErrorKind {
         self.kind
     }
 
@@ -119,7 +119,7 @@ impl From<PublicationHubError> for PublicationError {
 /// receive canonical frames and must not interact with actors or publication
 /// hubs directly.
 #[async_trait]
-pub trait RelayPublicationSource: private::Sealed + Send + Sync {
+pub(crate) trait RelayPublicationSource: private::Sealed + Send + Sync {
     /// Identity of the Relay runtime that owns all advertised generations.
     fn relay_identity(&self) -> PoolRelayIdentity;
 
@@ -131,12 +131,6 @@ pub trait RelayPublicationSource: private::Sealed + Send + Sync {
 
     /// Watches complete authoritative pool-load snapshots, including the current value.
     fn watch_load(&self) -> watch::Receiver<Vec<PoolLoadSnapshot>>;
-
-    /// Completes when the Relay begins shutting down.
-    ///
-    /// This is a read-only lifecycle signal. Dropping the returned future or the
-    /// source does not affect Relay lifetime.
-    async fn wait_for_shutdown(&self);
 
     /// Opens the exact producer generation requested by the driver.
     ///
@@ -257,10 +251,6 @@ impl RelayPublicationSource for RegistryPublicationSource {
 
     fn watch_load(&self) -> watch::Receiver<Vec<PoolLoadSnapshot>> {
         self.pools.watch_load()
-    }
-
-    async fn wait_for_shutdown(&self) {
-        self.lifecycle.cancelled().await;
     }
 
     async fn subscribe_pool(
@@ -390,16 +380,8 @@ mod tests {
         .await
         .expect("permit waiter must hold the active stream permit");
 
-        let observing_source = source.clone();
-        let lifecycle_wait = tokio::spawn(async move {
-            observing_source.wait_for_shutdown().await;
-        });
         lifecycle.cancel();
 
-        tokio::time::timeout(Duration::from_secs(1), lifecycle_wait)
-            .await
-            .expect("lifecycle observer must wake")
-            .expect("lifecycle observer task");
         let result = tokio::time::timeout(Duration::from_secs(1), subscribe)
             .await
             .expect("subscribe permit wait must cancel")

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import AsyncExitStack
+from unittest.mock import patch
 
 import pytest
 
@@ -68,9 +69,15 @@ class _DecodePlanner(NativePlannerBase):
 
 
 @pytest.mark.timeout(45)
-def test_endpoint_fpm_reaches_planner_and_drives_scale_up(tmp_path):
+def test_endpoint_fpm_reaches_planner_and_drives_scale_up(tmp_path, monkeypatch):
     # Keep binding runtimes out of pytest's process without pytest-forked, whose parent setup
     # stack is not advanced when a forked item is the last test in its module.
+    for name in (
+        "DYN_FPM_PUBLISH_MODE",
+        "DYN_FPM_MIN_PUBLISH_INTERVAL_MS",
+        "DYN_FPM_MAX_PUBLISH_INTERVAL_MS",
+    ):
+        monkeypatch.delenv(name, raising=False)
     subprocess.run(
         [sys.executable, __file__],
         check=True,
@@ -212,6 +219,7 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         assert tick_input is not None
         observations = tick_input.fpm_observations
         assert observations.decode is not None
+        assert observations.has_discovery_worker_ids
         assert (worker_id, 0) in observations.decode
         assert observations.decode[(worker_id, 0)].iteration_id is None
 
@@ -276,6 +284,11 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         }
         assert recovered.unavailable_reasons == {}
 
+        # The remaining subscriber checks inspect partial iterations on the wire.
+        complete.shutdown()
+        with patch.dict(os.environ, {"DYN_FPM_PUBLISH_MODE": "full"}):
+            raw = FpmDirectPublisher(missing_endpoint, missing_worker_id, dp_size=2)
+        stack.callback(raw.shutdown)
         publisher.shutdown()
         for _ in range(400):
             await asyncio.sleep(0.01)
@@ -289,8 +302,8 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         # Rank 0 gets none: past the 1 s heartbeat interval its latest frame is
         # still the forward pass. Rank 1, which gets no frame while rank 0
         # does, keeps the publisher's heartbeat.
-        complete.disable_idle_heartbeat()
-        _publish_pass(complete, 0, iteration_id=7)
+        raw.disable_idle_heartbeat()
+        _publish_pass(raw, 0, iteration_id=7)
         subscriber = provider._decode_fpm_sub
 
         def latest_frame(rank):
@@ -320,15 +333,15 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
             ]
 
         for rank in (0, 1):
-            _publish_pass(complete, rank, iteration_id=8)
-        _publish_pass(complete, 0, iteration_id=9)
+            _publish_pass(raw, rank, iteration_id=8)
+        _publish_pass(raw, 0, iteration_id=9)
         for _ in range(200):
             await asyncio.sleep(0.01)
             if iterations(subscriber.get_recent_stats()) == [9, 8]:
                 break
         assert iterations(subscriber.get_recent_stats()) == [9, 8]
         assert iterations(subscriber.get_recent_stats_with_health().snapshot) == [8, 8]
-        _publish_pass(complete, 1, iteration_id=9)
+        _publish_pass(raw, 1, iteration_id=9)
         for _ in range(200):
             await asyncio.sleep(0.01)
             aligned = iterations(subscriber.get_recent_stats_with_health().snapshot)

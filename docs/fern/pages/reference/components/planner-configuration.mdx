@@ -207,6 +207,15 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     Key of a config. `deny` rejects failure of an explicitly selected mode. `allow` tries the other modes in
     `op_level`, `fpm_interpolation`, `fpm_regression` priority order; `regression` permits a regression fallback.
     Auto selection searches the full priority order even with `deny`.
+    The Planner downloads the pinned AISimulate op-latency data only when it builds the estimator for
+    `optimization_target: sla`; the threshold targets never read it. If the data cannot be loaded and either
+    `estimation_mode` is `auto` or `fallback_policy` is `allow` or `regression`, the Planner falls back to
+    `fpm_regression`. With an explicit mode and `fallback_policy: deny`, or when `fpm_regression` cannot serve the
+    config, the perf model stays unavailable. To provide the data, pre-seed `AISIM_DATA_CACHE`, set
+    `AISIM_OP_LATENCY_LOCAL` to a local copy of the dataset, or set `systems_paths` to existing directories.
+    An explicit `AISIM_DATASET` or `AISIM_DATA_LOCAL` pin remains authoritative for every estimator, including
+    `fpm_regression`. If that dataset is unavailable, populate it in `AISIM_DATA_CACHE` or provide its local copy
+    with `AISIM_DATA_LOCAL`; changing `fallback_policy` does not bypass the pin.
   </ParamField>
   <ParamField path="systems_paths" type="list[string]" default="[]">
     Key of a config. Ordered performance-data roots. The SDK resolves its packaged root when unset.
@@ -439,6 +448,194 @@ The next four fields gate the decisions of load-based scaling, and the fifth sel
 <ParamField path="speculative_nextn" type="integer" default="0">
   Manual fallback speculative-decoding depth. A worker's published `runtime_config.runtime_data.spec_decode.nextn` takes precedence when present. Must be 0 or greater.
 </ParamField>
+
+## Burst scaling (Experimental)
+
+`burst_scaling` holds opt-in scaling options for arrivals that are not uniform: bursts shorter than a scaling interval, steps in the request rate, and mixed prompt lengths. Every option is off by default, and a config that sets none of them scales exactly as a Planner without this section. This section is the field contract. For the concept and the options to start with, see [Burst Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#burst-scaling-experimental); for the rules, see [Burst Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#burst-scaling-experimental) in the Planner design.
+
+<Warning>
+**Experimental.** The options were developed and compared in planner-in-the-loop replay. On a live Planner the Prometheus reader is covered by unit tests only; run with [`advisory: true`](#advisory-mode) first.
+</Warning>
+
+All options read the frontend's request counters and latency histograms from Prometheus, once per scrape. They require `optimization_target: sla` to have any effect, `throughput_metrics_source: frontend`, and a config without `retune`. The Planner reads the section at startup: the runtime configuration API rejects it and retune does not search it. Each sub-section rejects unknown fields.
+
+<ParamField path="burst_scaling.signals" type="BurstSignalsConfig">
+  How the options read the frontend series.
+</ParamField>
+
+<Indent>
+  <ParamField path="scrape_interval_seconds" type="number" default="5.0">
+    Scrape interval of the frontend metrics in Prometheus. Every window of an enabled option must be a whole multiple of it: at least two scrapes for a request rate, at least three for a latency or length histogram.
+  </ParamField>
+  <ParamField path="lag_scrapes" type="integer" default="1">
+    The newest sample used is this many scrape intervals old, so that a sample is read only after Prometheus has ingested it. Replay delays the emulated series by the same amount. Must be `1` or greater.
+  </ParamField>
+  <ParamField path="max_staleness_seconds" type="number" default="30.0">
+    Live only. When Prometheus has returned no sample of the model newer than this, every option that reads the series stands down, and the Planner decides as it does without them, until samples arrive again. A utilization that `throughput.sla_feedback` calibrated before stays in force and is not updated.
+  </ParamField>
+  <ParamField path="backfill_seconds" type="number" default="600.0">
+    Live only. History read from Prometheus when the Planner starts, so that the rolling windows are filled on the first tick.
+  </ParamField>
+  <ParamField path="replay_telemetry_interval_ms" type="number" default="100.0">
+    Replay only. Sampling interval of the replay telemetry that emulates the frontend histograms. Requests that complete in one interval enter the input-length histogram at their mean length, so use a smaller value, such as `10`, for traces with mixed prompt lengths.
+  </ParamField>
+</Indent>
+
+<ParamField path="burst_scaling.throughput" type="BurstThroughputConfig">
+  Options of the throughput loop. They act only with `enable_throughput_scaling: true`.
+</ParamField>
+
+<Indent>
+  <ParamField path="peak_demand" type="boolean" default="false">
+    Size for the peak of the recent request rate instead of the predicted mean alone: demand = max(predicted demand, the `peak_demand_quantile` of the request rate over rolling windows of `peak_demand_window_seconds` within the last `peak_demand_history_seconds`). The predicted demand is unchanged, so the option only ever adds replicas.
+  </ParamField>
+  <ParamField path="peak_demand_window_seconds" type="number" default="10.0">
+    Window of the rolling request rate. A shorter window follows bursts more closely and provisions more.
+  </ParamField>
+  <ParamField path="peak_demand_history_seconds" type="number" default="180.0">
+    How far back `peak_demand` looks for the peak.
+  </ParamField>
+  <ParamField path="peak_demand_quantile" type="number" default="1.0">
+    Quantile of the rolling rates that is used as the peak. `1.0` is the maximum.
+  </ParamField>
+  <ParamField path="sla_feedback" type="boolean" default="false">
+    Calibrate the utilization that throughput sizing plans for from the SLA misses the frontend observed. The utilization starts at `throughput_target_utilization`. At each throughput tick, over the window `sla_feedback_window_seconds`:
+
+    - It is multiplied by `1 - sla_feedback_decrease` when the share of requests with a TTFT above `ttft_ms` exceeds `sla_feedback_miss_high`, or, with `sla_feedback_itl`, when the mean ITL exceeds `sla_feedback_itl_threshold × itl_ms`. It never goes below `sla_feedback_min_utilization`.
+    - It is raised by `sla_feedback_increase` after `sla_feedback_good_intervals` ticks in a row with a miss share below `sla_feedback_miss_low` and a mean ITL below `sla_feedback_itl_margin` of the ITL threshold, but not within `sla_feedback_hold_seconds` of a decrease. It never goes above `sla_feedback_max_utilization`.
+
+    The window is rounded up to whole scrapes. With fewer than `sla_feedback_min_requests` requests in it, the TTFT miss share is not used.
+  </ParamField>
+  <ParamField path="sla_feedback_min_utilization" type="number" default="0.5">
+    Lower bound of the calibrated utilization. Greater than `0`, at most `1`, and not above the upper bound: `sla_feedback_max_utilization`, or `throughput_target_utilization` when that is `null`.
+  </ParamField>
+  <ParamField path="sla_feedback_max_utilization" type="number" default="null">
+    Upper bound of the calibrated utilization. `null` uses `throughput_target_utilization`, so the feedback only ever adds capacity to the configured sizing. At most `1.5`, and not below `sla_feedback_min_utilization`.
+  </ParamField>
+  <ParamField path="sla_feedback_miss_high" type="number" default="0.05">
+    TTFT miss share above which the utilization is lowered.
+  </ParamField>
+  <ParamField path="sla_feedback_miss_low" type="number" default="0.01">
+    TTFT miss share below which a tick counts as good. At most `sla_feedback_miss_high`.
+  </ParamField>
+  <ParamField path="sla_feedback_decrease" type="number" default="0.07">
+    Relative decrease of the utilization on a miss.
+  </ParamField>
+  <ParamField path="sla_feedback_increase" type="number" default="0.02">
+    Absolute increase of the utilization once the SLA holds.
+  </ParamField>
+  <ParamField path="sla_feedback_good_intervals" type="integer" default="2">
+    Good ticks in a row before the utilization is raised.
+  </ParamField>
+  <ParamField path="sla_feedback_min_requests" type="integer" default="50">
+    Requests the window must hold for its miss share to count.
+  </ParamField>
+  <ParamField path="sla_feedback_itl" type="boolean" default="true">
+    Also treat a mean ITL above `sla_feedback_itl_threshold × itl_ms` as a miss.
+  </ParamField>
+  <ParamField path="sla_feedback_itl_threshold" type="number" default="1.0">
+    Mean ITL, as a multiple of `itl_ms`, above which the window counts as a miss.
+  </ParamField>
+  <ParamField path="sla_feedback_itl_margin" type="number" default="0.9">
+    The utilization is raised only while the mean ITL is below this fraction of the ITL threshold.
+  </ParamField>
+  <ParamField path="sla_feedback_guard_scale_up" type="boolean" default="true">
+    Do not lower the utilization for the misses of an interval in which replicas were still starting.
+  </ParamField>
+  <ParamField path="sla_feedback_window_seconds" type="number" default="null">
+    Window of the miss share and the mean ITL. `null` uses the throughput interval.
+  </ParamField>
+  <ParamField path="sla_feedback_hold_seconds" type="number" default="1800.0">
+    After a decrease, the utilization is not raised for this long.
+  </ParamField>
+  <ParamField path="sla_feedback_feasibility" type="boolean" default="true">
+    Do not count TTFT misses that no fleet size can fix. The rule is the one of `load.observed_latency_feasibility`, with `sla_feedback_feasibility_threshold` as its threshold.
+  </ParamField>
+  <ParamField path="sla_feedback_feasibility_threshold" type="number" default="1.0">
+    Idle prefill time, as a multiple of `ttft_ms`, from which a request counts as one that no fleet size can serve within the TTFT target.
+  </ParamField>
+</Indent>
+
+<ParamField path="burst_scaling.load" type="BurstLoadConfig">
+  Options of the load loop. They act only with `enable_load_scaling: true`.
+</ParamField>
+
+<Indent>
+  <ParamField path="scale_down_floor" type="boolean" default="false">
+    Refuse a load-based scale-down from `n` to `n - 1` replicas unless `n - 1` replicas still serve the peak of the recent request rate: the `scale_down_floor_quantile` of the rate over rolling windows of `scale_down_floor_window_seconds` within the last `scale_down_floor_history_seconds`. The per-replica capacity is the modeled capacity times `sizing_utilization`. The modeled capacity is the request rate the last throughput tick sized the pool with or, when the throughput loop has not sized the pool, the performance model's rate for the mean request shape of the last `request_shape_window_seconds`. Without a modeled capacity the scale-down is allowed. With `throughput_mode: feedforward`, the feedforward step-down stops at the smallest pool this check allows.
+  </ParamField>
+  <ParamField path="scale_down_floor_window_seconds" type="number" default="10.0">
+    Window of the rolling request rate.
+  </ParamField>
+  <ParamField path="scale_down_floor_history_seconds" type="number" default="300.0">
+    How far back `scale_down_floor` looks for the peak.
+  </ParamField>
+  <ParamField path="scale_down_floor_quantile" type="number" default="1.0">
+    Quantile of the rolling rates that is used as the peak. `1.0` is the maximum.
+  </ParamField>
+  <ParamField path="sizing_utilization" type="number" default="null">
+    Share of the modeled per-replica capacity that `scale_down_floor` counts on. `null` uses `throughput_target_utilization`, or the value `throughput.sla_feedback` calibrated. Greater than `0`, at most `1.5`.
+  </ParamField>
+  <ParamField path="request_shape_window_seconds" type="number" default="60.0">
+    Window of the mean input and output length that the load-loop options pass to the performance model for a per-replica capacity.
+  </ParamField>
+  <ParamField path="observed_latency" type="boolean" default="false">
+    Also scale a pool up when the latency the frontend observed misses the target, whatever the engines estimate. Over `observed_latency_window_seconds`, the trigger fires for the pool that serves TTFT when the share of requests with a TTFT above `ttft_ms` exceeds `observed_latency_ttft_miss_share`, and for the pool that serves ITL when the mean ITL exceeds `observed_latency_itl_threshold × itl_ms`. The TTFT trigger does not fire on a window with fewer than `observed_latency_min_requests` requests. The ITL trigger has no request minimum: it reads the mean over the token gaps in the window, which a single long response can set.
+
+    The TTFT share is read from the buckets of the frontend histogram: a request counts as a miss when its TTFT is above the largest bucket edge that is not above `ttft_ms`.
+  </ParamField>
+  <ParamField path="observed_latency_window_seconds" type="number" default="20.0">
+    Window of the observed TTFT miss share and mean ITL.
+  </ParamField>
+  <ParamField path="observed_latency_min_requests" type="integer" default="20">
+    Requests the window must hold for the TTFT trigger to fire. The ITL trigger is not subject to it.
+  </ParamField>
+  <ParamField path="observed_latency_ttft_miss_share" type="number" default="0.10">
+    TTFT miss share above which the trigger fires.
+  </ParamField>
+  <ParamField path="observed_latency_itl_threshold" type="number" default="1.1">
+    Mean ITL, as a multiple of `itl_ms`, above which the trigger fires.
+  </ParamField>
+  <ParamField path="observed_latency_settle" type="boolean" default="true">
+    Ignore the observed latency until the window it reads starts after the pool's ready replica count last changed, so that one episode is not answered twice. That is one window plus the scrape lag, and longer while the Prometheus reader is behind.
+  </ParamField>
+  <ParamField path="observed_latency_feasibility" type="boolean" default="true">
+    Do not scale for TTFT misses that no fleet size can fix. The performance model gives the prefill time of one request on an idle engine, the lowest TTFT that request can get. The Planner evaluates it at the bucket edges of the input-length histogram over the same window, and subtracts from the miss share the share of requests above the first edge at which that time reaches `observed_latency_feasibility_threshold × ttft_ms`. When the mean input length is already that long, misses are counted above the first TTFT bucket edge at or above idle prefill time + `ttft_ms` instead, so a growing queue still scales the pool. Without a performance-model answer the observed share is used as it is.
+  </ParamField>
+  <ParamField path="observed_latency_feasibility_threshold" type="number" default="1.0">
+    Idle prefill time, as a multiple of `ttft_ms`, from which a request counts as one that no fleet size can serve within the TTFT target.
+  </ParamField>
+  <ParamField path="observed_latency_min_utilization" type="number" default="0.5">
+    Upper bound of an observed-latency scale-up: the trigger does not take a pool above `ceil(peak request rate / (modeled per-replica capacity × this value))`, with the peak that `scale_down_floor` uses. `null` removes the bound.
+  </ParamField>
+  <ParamField path="learned_capacity" type="boolean" default="true">
+    Acts with `observed_latency`. When the trigger fires at `n` ready replicas, the Planner remembers `learned_capacity_margin × (peak request rate of the last learned_capacity_window_seconds) / n` as a per-replica rate the pool did not serve within the targets. For `learned_capacity_hold_seconds`, `scale_down_floor` counts on no more than that rate per replica, so the pool is not shrunk back to the size that missed the target. A lower rate learned earlier stays in force until its own hold ends.
+  </ParamField>
+  <ParamField path="learned_capacity_margin" type="number" default="0.95">
+    Share of the failed per-replica rate that is kept as the learned capacity.
+  </ParamField>
+  <ParamField path="learned_capacity_window_seconds" type="number" default="60.0">
+    Window of the peak request rate behind the learned capacity.
+  </ParamField>
+  <ParamField path="learned_capacity_hold_seconds" type="number" default="1800.0">
+    How long a learned capacity is used.
+  </ParamField>
+  <ParamField path="effect_check" type="boolean" default="true">
+    Acts with `observed_latency`. Once the replicas of an observed-latency scale-up that the Planner emitted serve, the excess over the trigger threshold must have dropped by the share `effect_check_gain`, unless the request rate rose by more than `effect_check_rate_tolerance`. A quiet window after the scale-up, with too few requests to judge, ends the episode and resets the count. After `effect_check_strikes` scale-ups in a row without that effect, the trigger is disabled for that pool and latency for `effect_check_hold_seconds`, and the Planner logs a warning: more replicas do not fix this latency.
+  </ParamField>
+  <ParamField path="effect_check_gain" type="number" default="0.25">
+    Relative drop of the excess that counts as an effect.
+  </ParamField>
+  <ParamField path="effect_check_rate_tolerance" type="number" default="0.10">
+    Relative rise of the request rate that excuses a missing effect.
+  </ParamField>
+  <ParamField path="effect_check_strikes" type="integer" default="2">
+    Scale-ups in a row without effect before the trigger is disabled.
+  </ParamField>
+  <ParamField path="effect_check_hold_seconds" type="number" default="1800.0">
+    How long the trigger stays disabled.
+  </ParamField>
+</Indent>
 
 ## Load prediction
 
@@ -1215,6 +1412,7 @@ The Planner enforces these cross-field rules at startup and rejects a config tha
 - The four load-scaling gates (`load_scale_cooldown_seconds`, `load_scale_down_min_completion_ratio`, `load_scale_down_spacing_request_factor`, `load_scale_down_hold_share_ticks`) have no enabling switch: each one is accepted on its own. A gate acts only while load-based scaling runs. `load_scale_cooldown_seconds` and `load_scale_down_hold_share_ticks` need nothing else. `load_scale_down_min_completion_ratio` and `load_scale_down_spacing_request_factor` also need the request flow, which a live Planner receives only with `enable_throughput_scaling: true`.
 - `throughput_mode: feedforward` requires `optimization_target: sla`, `enable_throughput_scaling` and `enable_load_scaling` both `true`, and `mode` `disagg` or `agg`.
 - The four load-scaling gates, `load_agg_itl_estimate`, `throughput_target_utilization`, `throughput_require_eligible_capacity`, and `throughput_mode` are fixed at startup: the [system-port reconfiguration API](#system-port-reconfiguration-api) rejects them, and retune does not search them. A retune sweep scores its candidates on a planner that runs with the configured values of these fields. A live retune sweep sends a field to its Runs only when the field is set to a non-default value, and a Run whose Planner image does not know the field rejects that sweep.
+- `burst_scaling` is fixed at startup, as the fields above are. An enabled option requires `optimization_target: sla` and `throughput_metrics_source: frontend`, and is rejected together with `retune`. With `throughput.sla_feedback`, `sla_feedback_min_utilization` must not be above `throughput_target_utilization` unless `sla_feedback_max_utilization` is set. Each window of an enabled option must be a whole multiple of `burst_scaling.signals.scrape_interval_seconds`: at least two scrapes for a request-rate window, at least three for a latency or length window. See [Burst scaling](#burst-scaling-experimental).
 - `retune` has its own cross-field rules, listed with its fields in [Retune](#retune-experimental). A live Planner rejects a `retune` with executor `local`; executor `dgdr` adds the [configuration rules](../../kubernetes/auto-deployment/planner-live-retune.md#deployment-rules) of live retune.
 
 ## Related pages

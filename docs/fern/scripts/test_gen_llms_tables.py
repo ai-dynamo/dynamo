@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -211,10 +212,40 @@ class TestEnterpriseArtifacts:
         assert "| vLLM runtime | `nvcr.io/x/vllm-runtime-enterprise:1.5.1` |" in body
         assert "platform-enterprise-1.5.1.tgz" in body
 
-    def test_renders_from_the_checked_in_module(self):
-        real = gen.parse_data_module(gen.DATA_TS)
-        body = gen.render_enterprise_artifacts(real)
-        assert body.count("-enterprise") == len(real["ENTERPRISE_ARTIFACTS"])
+    def test_renders_from_the_checked_in_module(self) -> None:
+        data = gen.parse_data_module(gen.DATA_TS)
+        release = next(r for r in data["RELEASES"] if r.get("enterprise"))
+        tag = release["version"].removeprefix("v")
+        expected = [
+            a["ref"].replace("{tag}", tag)
+            for a in data["ENTERPRISE_ARTIFACTS"]
+            if "since" not in a or Version(a["since"]) <= Version(tag)
+        ]
+        body = gen.render_enterprise_artifacts(data)
+        assert body.count("-enterprise") == len(expected)
+        assert all(f"`{ref}`" in body for ref in expected)
+        assert "{tag}" not in body
+
+    @pytest.mark.parametrize(
+        "tag, has_sidecar",
+        [
+            ("1.7.0", False),
+            ("1.7.1", False),
+            ("1.7.1.post1", False),
+            ("1.8.0", True),
+            ("1.10.0", True),
+        ],
+    )
+    def test_supported_set_by_release(self, tag: str, has_sidecar: bool) -> None:
+        data = gen.parse_data_module(gen.DATA_TS)
+        data["RELEASES"] = [{"version": f"v{tag}", "enterprise": "Dec 3, 2026"}]
+        body = gen.render_enterprise_artifacts(data)
+        artifacts = data["ENTERPRISE_ARTIFACTS"]
+        excluded = sum(
+            1 for a in artifacts if "since" in a and Version(a["since"]) > Version(tag)
+        )
+        assert body.count("-enterprise") == len(artifacts) - excluded
+        assert (f"dynamo-sidecar-enterprise:{tag}`" in body) == has_sidecar
         assert "{tag}" not in body
 
     def test_json_gives_enterprise_dates_an_iso_twin(self):

@@ -1,0 +1,128 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 1130" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Tokenizer backend selection in the Rust frontend</title>
+<desc id="dyo-desc">The frontend resolves --tokenizer or DYN_TOKENIZER, then checks which tokenizer artifact the model has. A tiktoken.model or *.tiktoken file uses the TikToken backend, and a Mistral tekken.json (v13 or v15, with params.json) uses the Tekken backend; the backend flag has no effect on either. With no artifact, model load fails. With tokenizer.json, HuggingFace must load, or model load fails. The requested backend then decides: default uses HuggingFace to encode and decode; fastokens encodes with fastokens and decodes with HuggingFace if fastokens loads; basetenkenizer encodes and decodes with Baseten if it loads. If fastokens or Baseten fails to load and fallback is allowed, the default, HuggingFace is used; with --no-tokenizer-fallback, model load fails. Dynamic discovery retries a failed load.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<rect x="220" y="20" width="400" height="52" rx="26.0" class="dyo-terminal"/>
+<text x="420" y="53" text-anchor="middle" class="t-label-strong">Resolve --tokenizer or DYN_TOKENIZER</text>
+<polyline points="420,72 420,111" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polygon points="420,115 550,170 420,225 290,170" class="dyo-diamond"/>
+<text x="420" y="164" text-anchor="middle" class="t-label-strong">Tokenizer</text>
+<text x="420" y="190" text-anchor="middle" class="t-label-strong">artifact?</text>
+<polyline points="290,170 140,170 140,256" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="152" y="205" text-anchor="start" class="t-label-strong">tiktoken.model</text>
+<text x="152" y="227" text-anchor="start" class="t-label-strong">or *.tiktoken</text>
+<rect x="40" y="260" width="200" height="70" class="dyo-gbox"/>
+<text x="140" y="287.3" text-anchor="middle" class="t-name">TikToken</text>
+<text x="140" y="315.3" text-anchor="middle" class="t-sub">Backend flag ignored</text>
+<polyline points="550,170 700,170 700,256" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="688" y="205" text-anchor="end" class="t-label-strong">tekken.json</text>
+<text x="688" y="227" text-anchor="end" class="t-label-strong">Mistral v13 or v15</text>
+<rect x="600" y="260" width="200" height="70" class="dyo-gbox"/>
+<text x="700" y="287.3" text-anchor="middle" class="t-name">Tekken</text>
+<text x="700" y="315.3" text-anchor="middle" class="t-sub">Backend flag ignored</text>
+<polyline points="700,170 826,170 826,1046 684,1046" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="814" y="460" text-anchor="end" class="t-label-strong">None</text>
+<polyline points="420,225 420,316" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="432" y="292" text-anchor="start" class="t-label-strong">tokenizer.json</text>
+<polygon points="420,320 540,370 420,420 300,370" class="dyo-diamond"/>
+<text x="420" y="364" text-anchor="middle" class="t-label-strong">HuggingFace</text>
+<text x="420" y="390" text-anchor="middle" class="t-label-strong">loads?</text>
+<polyline points="540,370 826,370" class="dyo-solid"/>
+<text x="580" y="360" text-anchor="middle" class="t-label-strong">No</text>
+<polyline points="420,420 420,466" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="432" y="448" text-anchor="start" class="t-label-strong">Yes</text>
+<polygon points="420,470 540,520 420,570 300,520" class="dyo-diamond"/>
+<text x="420" y="514" text-anchor="middle" class="t-label-strong">Requested</text>
+<text x="420" y="540" text-anchor="middle" class="t-label-strong">backend?</text>
+<polyline points="300,520 140,520 140,766" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="220" y="510" text-anchor="middle" class="t-label-strong">default</text>
+<rect x="40" y="770" width="200" height="70" class="dyo-gbox"/>
+<text x="140" y="797.3" text-anchor="middle" class="t-name">HuggingFace</text>
+<text x="140" y="825.3" text-anchor="middle" class="t-sub">Encode + decode</text>
+<polyline points="420,570 420,606" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="432" y="593" text-anchor="start" class="t-label-strong">fastokens</text>
+<polygon points="420,610 530,660 420,710 310,660" class="dyo-diamond"/>
+<text x="420" y="654" text-anchor="middle" class="t-label-strong">fastokens</text>
+<text x="420" y="680" text-anchor="middle" class="t-label-strong">loads?</text>
+<polyline points="420,710 420,766" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="432" y="744" text-anchor="start" class="t-label-strong">Yes</text>
+<rect x="320" y="770" width="200" height="70" class="dyo-gbox"/>
+<text x="420" y="797.3" text-anchor="middle" class="t-name">fastokens encode</text>
+<text x="420" y="825.3" text-anchor="middle" class="t-sub">HuggingFace decode</text>
+<polyline points="540,520 700,520 700,606" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="620" y="510" text-anchor="middle" class="t-label-strong">basetenkenizer</text>
+<polygon points="700,610 810,660 700,710 590,660" class="dyo-diamond"/>
+<text x="700" y="654" text-anchor="middle" class="t-label-strong">Baseten</text>
+<text x="700" y="680" text-anchor="middle" class="t-label-strong">loads?</text>
+<polyline points="700,710 700,766" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="712" y="744" text-anchor="start" class="t-label-strong">Yes</text>
+<rect x="600" y="770" width="200" height="70" class="dyo-gbox"/>
+<text x="700" y="797.3" text-anchor="middle" class="t-name">Baseten</text>
+<text x="700" y="825.3" text-anchor="middle" class="t-sub">Encode + decode</text>
+<polyline points="530,660 590,660" class="dyo-solid"/>
+<text x="548" y="648" text-anchor="end" class="t-label-strong">No</text>
+<text x="572" y="648" text-anchor="start" class="t-label-strong">No</text>
+<polyline points="560,660 560,876" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polygon points="560,880 670,930 560,980 450,930" class="dyo-diamond"/>
+<text x="560" y="924" text-anchor="middle" class="t-label-strong">Fallback</text>
+<text x="560" y="950" text-anchor="middle" class="t-label-strong">allowed?</text>
+<polyline points="450,930 140,930 140,844" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="295" y="920" text-anchor="middle" class="t-label-strong">Yes, the default</text>
+<polyline points="560,980 560,1016" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="572" y="1004" text-anchor="start" class="t-label-strong">No</text>
+<rect x="440" y="1020" width="240" height="52" rx="26.0" class="dyo-terminal"/>
+<text x="560" y="1053" text-anchor="middle" class="t-label-strong">Model load fails</text>
+<text x="560" y="1102" text-anchor="middle" class="t-small">Dynamic discovery retries</text>
+</svg>

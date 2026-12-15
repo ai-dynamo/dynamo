@@ -60,9 +60,28 @@ pub(super) fn booking_hint(
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
             .map(|copy| {
-                let locations = booking
-                    .kv_transfer_candidates
-                    .and_then(|candidates| kv_copy_locations(&*workers, candidates, &copy));
+                let locations = booking.kv_transfer_candidates.and_then(|candidates| {
+                    let locations = kv_copy_locations(&*workers, candidates, &copy)?;
+                    let local_sources = [
+                        Some(dynamo_kv_indexer::KvTransferCandidateSource::Worker(
+                            booking.worker,
+                        )),
+                        candidates
+                            .routing_snapshot
+                            .as_ref()
+                            .and_then(|snapshot| {
+                                snapshot.projection().cache_owner_of(booking.worker)
+                            })
+                            .map(dynamo_kv_indexer::KvTransferCandidateSource::CacheOwner),
+                    ];
+                    let chain = entry.indexer.transfer_block_hashes_with_local_prefix(
+                        copy.source(),
+                        &candidates.block_hashes[..locations.source_prefix_blocks()],
+                        locations.local_prefix_blocks(),
+                        local_sources.into_iter().flatten(),
+                    )?;
+                    Some(locations.with_native_chain(chain))
+                });
                 BookedCopy::new(copy, locations)
             });
         (worker_accepts_hints, booked_copy)

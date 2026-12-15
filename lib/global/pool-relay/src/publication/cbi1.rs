@@ -10,34 +10,35 @@
 
 use xxhash_rust::xxh3;
 
-pub const IMAGES_MAGIC: [u8; 4] = *b"CBI1";
-pub const IMAGES_WIRE_VERSION: u16 = 1;
-pub const IMAGES_HEADER_LEN: usize = 48;
-pub const SNAPSHOT_CHUNK_BUCKETS: usize = 512 * 1024;
-pub const MAX_BUCKET_COUNT: usize = 1 << 24;
-pub const IMAGES_MAX_FRAME_BYTES: usize = IMAGES_HEADER_LEN + 16 + SNAPSHOT_CHUNK_BUCKETS * 8;
+pub(crate) const IMAGES_MAGIC: [u8; 4] = *b"CBI1";
+pub(crate) const IMAGES_WIRE_VERSION: u16 = 1;
+pub(crate) const IMAGES_HEADER_LEN: usize = 48;
+pub(crate) const SNAPSHOT_CHUNK_BUCKETS: usize = 512 * 1024;
+pub(crate) const MAX_BUCKET_COUNT: usize = 1 << 24;
+pub(crate) const IMAGES_MAX_FRAME_BYTES: usize =
+    IMAGES_HEADER_LEN + 16 + SNAPSHOT_CHUNK_BUCKETS * 8;
 
 const DELTA_IMAGE_BYTES: usize = 12;
 const DELTA_BODY_PREFIX: usize = 12;
 const FLAG_SNAPSHOT_CHUNK: u16 = 1;
 const FLAG_DELTA: u16 = 2;
 
-pub const FORMAT_VERSION: u16 = 1;
-pub const FINGERPRINT_BITS: u8 = 16;
-pub const SLOTS_PER_BUCKET: u8 = 4;
+pub(crate) const FORMAT_VERSION: u16 = 1;
+pub(crate) const FINGERPRINT_BITS: u8 = 16;
+pub(crate) const SLOTS_PER_BUCKET: u8 = 4;
 
-pub const fn max_delta_images() -> usize {
+pub(crate) const fn max_delta_images() -> usize {
     (IMAGES_MAX_FRAME_BYTES - IMAGES_HEADER_LEN - DELTA_BODY_PREFIX) / DELTA_IMAGE_BYTES
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FilterFormat {
-    pub seed: u64,
-    pub bucket_count: usize,
+pub(crate) struct FilterFormat {
+    pub(crate) seed: u64,
+    pub(crate) bucket_count: usize,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum FormatError {
+pub(crate) enum FormatError {
     #[cfg(test)]
     #[error("unsupported CKF format version {0} (expected {FORMAT_VERSION})")]
     Version(u16),
@@ -59,7 +60,7 @@ pub enum FormatError {
 }
 
 impl FilterFormat {
-    pub fn new(seed: u64, bucket_count: usize) -> Result<Self, FormatError> {
+    pub(crate) fn new(seed: u64, bucket_count: usize) -> Result<Self, FormatError> {
         if !bucket_count.is_power_of_two() || !(2..=MAX_BUCKET_COUNT).contains(&bucket_count) {
             return Err(FormatError::BucketCount(bucket_count));
         }
@@ -96,13 +97,13 @@ impl FilterFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BucketImage {
-    pub bucket: u32,
-    pub value: u64,
+pub(crate) struct BucketImage {
+    pub(crate) bucket: u32,
+    pub(crate) value: u64,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum ImagesWireError {
+pub(crate) enum ImagesWireError {
     #[cfg(test)]
     #[error("CBI1 frame has {actual} bytes, exceeding the maximum {maximum}")]
     FrameTooLarge { actual: usize, maximum: usize },
@@ -147,16 +148,16 @@ pub enum ImagesWireError {
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImagesHeader {
-    pub cluster_id: u64,
-    pub epoch: u64,
-    pub seed: u64,
-    pub bucket_count: u64,
+pub(crate) struct ImagesHeader {
+    pub(crate) cluster_id: u64,
+    pub(crate) epoch: u64,
+    pub(crate) seed: u64,
+    pub(crate) bucket_count: u64,
 }
 
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
-pub enum ImagesFrame {
+pub(crate) enum ImagesFrame {
     SnapshotChunk {
         header: ImagesHeader,
         chunk_index: u32,
@@ -171,7 +172,7 @@ pub enum ImagesFrame {
     },
 }
 
-pub fn encode_delta(
+pub(crate) fn encode_delta(
     format: FilterFormat,
     cluster_id: u64,
     base_epoch: u64,
@@ -208,7 +209,7 @@ pub fn encode_delta(
 }
 
 #[cfg(test)]
-pub fn encode_snapshot_chunks(
+pub(crate) fn encode_snapshot_chunks(
     format: FilterFormat,
     cluster_id: u64,
     epoch: u64,
@@ -297,7 +298,7 @@ fn read_u64(bytes: &[u8], at: usize) -> u64 {
 }
 
 #[cfg(test)]
-pub fn decode(expected: FilterFormat, bytes: &[u8]) -> Result<ImagesFrame, ImagesWireError> {
+pub(crate) fn decode(expected: FilterFormat, bytes: &[u8]) -> Result<ImagesFrame, ImagesWireError> {
     if bytes.len() < IMAGES_HEADER_LEN {
         return Err(ImagesWireError::Truncated);
     }
@@ -437,7 +438,7 @@ fn decode_snapshot_chunk(
 }
 
 #[cfg(test)]
-pub struct SnapshotAssembly {
+pub(crate) struct SnapshotAssembly {
     epoch: u64,
     chunk_count: u32,
     next_chunk: u32,
@@ -448,7 +449,7 @@ pub struct SnapshotAssembly {
 
 #[cfg(test)]
 impl SnapshotAssembly {
-    pub fn new(format: FilterFormat) -> Self {
+    pub(crate) fn new(format: FilterFormat) -> Self {
         Self {
             epoch: 0,
             chunk_count: 0,
@@ -459,7 +460,7 @@ impl SnapshotAssembly {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.epoch = 0;
         self.chunk_count = 0;
         self.next_chunk = 0;
@@ -467,7 +468,7 @@ impl SnapshotAssembly {
         self.images.clear();
     }
 
-    pub fn absorb(
+    pub(crate) fn absorb(
         &mut self,
         frame: &ImagesFrame,
     ) -> Result<Option<(u64, Vec<BucketImage>)>, ImagesWireError> {

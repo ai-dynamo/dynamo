@@ -44,7 +44,7 @@ exact active benchmark plan first.
 - Every kubectl invocation this skill drives pins `--context "${KUBE_CONTEXT}"` and `-n "${NAMESPACE}"`,
   bounds every wait with an explicit timeout, distinguishes job `Failed` from timeout (poll the job's true
   condition rather than waiting on `Complete` alone), and chains commands so a failure never flows into the next
-  step — the same discipline `deploy-dynamo-recipe`'s scripted blocks encode.
+  step — the same discipline `dynamo-deploy-recipe`'s scripted blocks encode.
 - Record neighbour occupancy in `benchmark_execution.json` at run start and end (the pods scheduled on the serving
   nodes, e.g. `kubectl --context "${KUBE_CONTEXT}" get pods -A -o wide` filtered to those nodes), so
   `comparison-uncertainty.md`'s like-for-like and transition checks have a recorded condition to read.
