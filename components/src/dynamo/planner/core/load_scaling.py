@@ -1806,9 +1806,8 @@ class LoadScalingMixin:
         streak_before = dict(self._load_down_streak) if keeps_gates else None
         spacing_before = dict(self._last_scale_down_s) if keeps_gates else None
         if repeated:
-            # A repeat changes nothing the first emission did not: start over
-            # only the streaks of the pools it moves, so that the other pool
-            # keeps counting while the host has not applied the repeat.
+            # A repeat restarts only the streaks of the pools it moves; the other
+            # pool keeps counting while the host has not applied the repeat.
             for pool in moved:
                 self._load_down_streak[pool] = 0
         else:

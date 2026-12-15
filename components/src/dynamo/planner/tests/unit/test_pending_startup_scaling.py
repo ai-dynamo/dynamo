@@ -547,9 +547,8 @@ async def test_builtin_pipeline_cancels_pending_decode_after_observation_window(
     # prefill queues sit between its thresholds.
     low = _obs(ready=4, kv=100, prefill=4, decode_requests=1, prefill_queue=500)
     neutral = _obs(ready=4, kv=500, prefill=4, decode_requests=1, prefill_queue=500)
-    # Load ticks until the first emitted reduction plus one to confirm it.
-    # The hold of 0.5 fleet share is 2 ticks for 4 GPUs (agg) and 4 for 8
-    # (disagg).
+    # Load ticks until the first emitted reduction, plus one to confirm it.
+    # A 0.5 fleet-share hold is 2 ticks for 4 GPUs (agg), 4 for 8 (disagg).
     hold_ticks = (
         {"agg": 2, "disagg": 4}[mode]
         if "load_scale_down_hold_share_ticks" in gates
