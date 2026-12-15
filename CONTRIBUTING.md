@@ -61,11 +61,11 @@ By contributing, you agree that your contributions will be licensed under the [A
 Every PR targeting `main` must link an issue that tracks its work. In the PR description, use
 `Closes #N` or `Fixes #N` if the PR completes the issue. For partial work, use `Part of #N`,
 `Refs #N`, or `Relates to #N` to leave the issue open. If the work is part of a Dynamo
-Enhancement Proposal (DEP), link the work issue as well. A DEP alone does not satisfy the
+Enhancement Proposal (DEP), link the tracking issue as well. A DEP alone does not satisfy the
 [PR Issue Link check](.github/workflows/pr-issue-link.yml).
 
 ## Cherry-Pick Requests
 
 After your fix merges to `main`, open a [Cherry-Pick Request](https://github.com/ai-dynamo/dynamo/issues/new?template=cherry_pick_request.yml)
-to request a backport to a release branch. Link the merged PR, name the target release, and explain
+to request a backport to a release branch after code freeze. Link the merged PR, name the target release, and explain
 what breaks without the fix. The maintainer who merged the fix opens the release PR.

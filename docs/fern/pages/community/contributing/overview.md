@@ -15,14 +15,14 @@ documentation, bug reports, design proposals, reviews, and community support.
 | --- | --- |
 | Make your first code change | [Getting Started](getting-started.mdx) |
 | Understand when to open an issue and how to submit a pull request | [Contribution Flow](contribution-flow.mdx) |
-| Link a tracking issue to a PR against `main` | Use `Closes #N` for completed work or `Part of #N` for partial work. A DEP alone does not count. |
-| Backport a fix after it merges to `main` | Open a [Cherry-Pick Request](https://github.com/ai-dynamo/dynamo/issues/new?template=cherry_pick_request.yml). |
+| Link a tracking issue to a PR against `main` | [Contribution Flow](contribution-flow.mdx) |
+| Backport a fix after it merges to `main` | [Cherry-Pick Requests](contribution-flow.mdx#cherry-pick-requests) |
 | Prepare code, tests, and commit messages | [Code Quality](code-quality.md) |
 | Sign commits or fix a DCO check | [DCO and Licensing](dco-and-licensing.md) |
 | Improve the documentation | [Documentation Style Guide](documentation/documentation-style-guide.md) |
 | Build or preview the documentation site | [Building and Publishing](documentation/building-and-publishing.md) |
 
-For small fixes, use an existing work issue or open one before submitting the PR.
+For small fixes, use an existing tracking issue or open one before submitting the PR.
 For new features, broad refactors, or architectural changes, start a
 conversation with the maintainers before investing in implementation.
 
