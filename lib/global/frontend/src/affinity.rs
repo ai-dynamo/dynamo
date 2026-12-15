@@ -23,6 +23,10 @@ use url::Url;
 /// request and is cancelled at the request's deadline.
 const MAX_DETACHED_STORE_CALLS: usize = 1024;
 
+/// `--affinity-store-timeout-ms` when it is not given, unless
+/// `--affinity-timeout-ms` is longer.
+const DEFAULT_STORE_TIMEOUT_MS: u64 = 2_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum Store {
     #[default]
@@ -60,9 +64,10 @@ pub(crate) struct AffinityArgs {
     timeout_ms: u64,
     /// How long one call to the DynamoDB store may run, including opening a
     /// connection. A call outlives a request that stopped waiting for it, so
-    /// a new connection is finished and reused rather than dropped.
-    #[arg(long = "affinity-store-timeout-ms", env = "DYN_GLOBAL_AFFINITY_STORE_TIMEOUT_MS", default_value_t = 2_000, value_parser = clap::value_parser!(u64).range(1..))]
-    store_timeout_ms: u64,
+    /// a new connection is finished and reused rather than dropped. Defaults
+    /// to 2000, or to `--affinity-timeout-ms` if that is longer.
+    #[arg(long = "affinity-store-timeout-ms", env = "DYN_GLOBAL_AFFINITY_STORE_TIMEOUT_MS", value_parser = clap::value_parser!(u64).range(1..))]
+    store_timeout_ms: Option<u64>,
     /// How long a looked-up binding is reused from memory before the store is
     /// read again. 0 reads the store on every request.
     #[arg(
@@ -102,6 +107,19 @@ pub(crate) struct AffinityArgs {
 }
 
 impl AffinityArgs {
+    /// How long one store call may run. A request never waits longer than
+    /// `--affinity-timeout-ms`, so only an explicit store timeout shorter than
+    /// that is an error; the default grows to match it.
+    pub(crate) fn store_timeout_ms(&self) -> Result<u64> {
+        match self.store_timeout_ms {
+            Some(store) if store < self.timeout_ms => {
+                bail!("--affinity-store-timeout-ms must be at least --affinity-timeout-ms")
+            }
+            Some(store) => Ok(store),
+            None => Ok(self.timeout_ms.max(DEFAULT_STORE_TIMEOUT_MS)),
+        }
+    }
+
     pub(crate) fn uses_dynamodb(&self) -> bool {
         self.store == Store::Dynamodb
     }
@@ -142,10 +160,7 @@ impl AffinityArgs {
                     .table
                     .clone()
                     .context("--affinity-ddb-table is required")?;
-                if self.store_timeout_ms < self.timeout_ms {
-                    bail!("--affinity-store-timeout-ms must be at least --affinity-timeout-ms");
-                }
-                let store_timeout = Duration::from_millis(self.store_timeout_ms);
+                let store_timeout = Duration::from_millis(self.store_timeout_ms()?);
                 let region =
                     RegionProviderChain::first_try(self.ddb_region.clone().map(Region::new))
                         .or_default_provider();

@@ -136,13 +136,13 @@ request; a single request then retests it.
 The deadline is how long a request waits, not how long a call to the table may
 run. A call that has to open a connection (a DNS lookup, a TCP connect, a TLS
 handshake) can take longer than 20 ms, so a request that stops waiting leaves
-its call running, up to `--affinity-store-timeout-ms` (default 2000). The call
-then finishes opening the connection, and later requests reuse it. Without
-this, a connection that takes longer than the deadline to open would never
-open, and after a restart of the table's endpoint, or anything else that drops
-the client's connections, storage would stay out of the path for good. At most
-1024 calls run on this way at once; beyond that a call is cancelled at its
-request's deadline.
+its call running, up to `--affinity-store-timeout-ms` (default 2000, or
+`--affinity-timeout-ms` if that is longer). The call then finishes opening the
+connection, and later requests reuse it. Without this, a connection that takes
+longer than the deadline to open would never open, and after a restart of the
+table's endpoint, or anything else that drops the client's connections, storage
+would stay out of the path for good. At most 1024 calls run on this way at
+once; beyond that a call is cancelled at its request's deadline.
 
 A request that keeps its session's pool writes nothing. The binding is written
 when a session is new or its pin has expired, when it moves pools, when an
