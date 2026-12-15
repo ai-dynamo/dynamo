@@ -43,6 +43,17 @@ impl KvPublisherMetrics {
             .clone()
     }
 
+    /// The counters are process-wide, but each replacement worker has a
+    /// fresh metrics registry. Reuse the counters once per new component.
+    pub(crate) fn reattach(&self, component: &Component) -> anyhow::Result<()> {
+        let registry = component.get_metrics_registry();
+        registry.add_metric(Box::new(self.engines_dropped_events_total.clone()))?;
+        registry.add_metric(Box::new(self.zmq_events_total.clone()))?;
+        registry.add_metric(Box::new(self.zmq_filtered_events_total.clone()))?;
+        registry.add_metric(Box::new(self.zmq_conversion_issues_total.clone()))?;
+        registry.add_metric(Box::new(self.zmq_suspicious_events_total.clone()))
+    }
+
     /// Register the publisher's metrics against any metrics hierarchy.
     ///
     /// Split out of [`Self::from_component`] so registration is reachable from

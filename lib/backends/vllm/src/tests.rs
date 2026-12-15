@@ -2610,6 +2610,24 @@ async fn component_honors_config_for_aggregated_but_fixes_disagg_roles() {
 }
 
 #[tokio::test]
+async fn reconnect_rejects_an_instance_change_during_startup() {
+    let server = FakeServer::start(FakeVllm::default()).await;
+    let mut engine = engine(
+        &server.endpoint,
+        DisaggregationMode::Aggregated,
+        2,
+        model_info(),
+    );
+    engine.bind_connection(&Default::default()).unwrap();
+    let mut replaced = server_info();
+    replaced.instance_id = "another-instance".into();
+    *server.service.server_info_override.lock().await = Some(replaced);
+    let error = engine.start(0).await.unwrap_err();
+    assert!(error.to_string().contains("instance changed"), "{error}");
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn pool_uses_each_configured_connection() {
     let server = FakeServer::start(FakeVllm::default()).await;
     let transport = GrpcTransportConfig {

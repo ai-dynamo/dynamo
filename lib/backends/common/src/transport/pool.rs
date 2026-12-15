@@ -106,6 +106,36 @@ pub fn lazy_channel(
     Ok(configure(tonic_endpoint).connect_with_connector_lazy(RejectSelfConnect::new()))
 }
 
+/// Tonic normally redials a lost connection on the next RPC. An old
+/// request (notably an abort) must never reach a new engine on that port.
+/// Hand subsequent dials back to the sidecar's connection loop.
+fn single_dial<T, F, Fut>(
+    lost: tokio_util::sync::CancellationToken,
+    dial: F,
+) -> impl Service<Uri, Response = T, Error = io::Error, Future: Send> + Send
+where
+    F: FnOnce(Uri) -> Fut + Send,
+    Fut: std::future::Future<Output = io::Result<T>> + Send,
+{
+    let mut dial = Some(dial);
+    tower::service_fn(move |uri| {
+        let dial = dial.take();
+        let lost = lost.clone();
+        async move {
+            match dial {
+                Some(connect) => connect(uri).await,
+                None => {
+                    lost.cancel();
+                    Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "engine connection closed",
+                    ))
+                }
+            }
+        }
+    })
+}
+
 /// Connected channels distributed in round-robin order.
 pub struct GrpcChannelPool {
     channels: Vec<Channel>,
@@ -128,6 +158,27 @@ impl GrpcChannelPool {
         transport: GrpcTransportConfig,
         bootstrap: bool,
     ) -> Result<Self, DynamoError> {
+        Self::connect_inner(peer, endpoint, transport, bootstrap, None).await
+    }
+
+    /// A pool for one engine attachment. A broken channel retires the
+    /// attachment instead of reconnecting without checking engine identity.
+    pub async fn connect_scoped(
+        peer: &str,
+        endpoint: &GrpcEndpoint,
+        transport: GrpcTransportConfig,
+        lost: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, DynamoError> {
+        Self::connect_inner(peer, endpoint, transport, false, Some(lost)).await
+    }
+
+    async fn connect_inner(
+        peer: &str,
+        endpoint: &GrpcEndpoint,
+        transport: GrpcTransportConfig,
+        bootstrap: bool,
+        lost: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<Self, DynamoError> {
         let endpoint_label = endpoint.to_string();
         let mut tonic_endpoint =
             Endpoint::from_shared(endpoint_label.clone()).map_err(|error| {
@@ -144,8 +195,30 @@ impl GrpcChannelPool {
             bootstrap,
             |_, attempt_timeout| {
                 let endpoint = tonic_endpoint.clone().connect_timeout(attempt_timeout);
+                let lost = lost.clone();
+                let path = endpoint_label.strip_prefix("unix://");
                 async move {
-                    if unix_socket {
+                    if let Some(lost) = lost {
+                        if let Some(path) = path {
+                            let path = path.to_owned();
+                            endpoint
+                                .connect_with_connector(single_dial(lost, move |_| async move {
+                                    tokio::net::UnixStream::connect(path)
+                                        .await
+                                        .map(TokioIo::new)
+                                }))
+                                .await
+                        } else {
+                            endpoint
+                                .connect_with_connector(single_dial(lost, |uri| async move {
+                                    RejectSelfConnect::new()
+                                        .call(uri)
+                                        .await
+                                        .map_err(io::Error::other)
+                                }))
+                                .await
+                        }
+                    } else if unix_socket {
                         endpoint.connect().await
                     } else {
                         endpoint

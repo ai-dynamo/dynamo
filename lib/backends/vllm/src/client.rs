@@ -61,6 +61,43 @@ impl VllmClient {
         Ok(Self { pool })
     }
 
+    /// The engine can restart while the pool connects. Check every channel
+    /// against the bootstrap instance before handing any of them to callers.
+    pub(crate) async fn connect_for_instance(
+        endpoint: &GrpcEndpoint,
+        transport: GrpcTransportConfig,
+        deadline: Instant,
+        instance_id: &str,
+        lost: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, DynamoError> {
+        timeout_at(deadline, async {
+            let pool = GrpcChannelPool::connect_scoped("vLLM", endpoint, transport, lost).await?;
+            let client = Self { pool };
+            futures::future::try_join_all((0..client.connection_count()).map(|_| {
+                let mut channel = client.control_client();
+                async move {
+                    let info = channel
+                        .get_server_info(pb::GetServerInfoRequest {})
+                        .await
+                        .map_err(|status| status_to_dynamo("GetServerInfo", status))?
+                        .into_inner();
+                    if info.instance_id != instance_id {
+                        return Err(protocol_error("vLLM instance changed during startup"));
+                    }
+                    Ok(())
+                }
+            }))
+            .await?;
+            Ok(client)
+        })
+        .await
+        .map_err(|_| {
+            dynamo_backend_common::error::connection_timeout(
+                "vLLM instance validation exceeded the startup deadline",
+            )
+        })?
+    }
+
     pub(crate) fn connection_count(&self) -> usize {
         self.pool.len()
     }

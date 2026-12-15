@@ -122,6 +122,23 @@ impl DiscoveredModel {
         Ok(())
     }
 
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.server.instance_id
+    }
+
+    pub(crate) fn ensure_replacement_compatible(&self, other: &Self) -> Result<(), DynamoError> {
+        self.ensure_startup_compatible(other)?;
+        if self.server.kv_block_size != other.server.kv_block_size
+            || self.server.effective_attention_block_size
+                != other.server.effective_attention_block_size
+        {
+            return Err(client::protocol_error(
+                "vLLM KV block size changed on reconnect",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn reasoning_parser(&self) -> Option<&str> {
         self.identity.reasoning_parser.as_deref()
     }

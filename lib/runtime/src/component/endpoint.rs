@@ -70,8 +70,14 @@ impl StartedEndpoint {
         Ok(())
     }
 
-    pub async fn wait(self) -> Result<()> {
-        self.task.await??;
+    pub async fn wait(mut self) -> Result<()> {
+        self.wait_for_exit().await
+    }
+
+    /// Like `wait`, but keep the handle so a caller that stops waiting can
+    /// still call `shutdown`. Do not poll the task again after completion.
+    pub async fn wait_for_exit(&mut self) -> Result<()> {
+        (&mut self.task).await??;
         Ok(())
     }
 }
@@ -130,6 +136,12 @@ impl EndpointConfigBuilder {
 
     /// Start an endpoint and return once its exact discovery instance is callable.
     pub async fn start_with_registration(self) -> Result<StartedEndpoint> {
+        self.start_with_initial_registration(true).await
+    }
+
+    /// Start the transport without advertising a paused worker. Its owner
+    /// registers the same instance when it becomes ready.
+    pub async fn start_with_initial_registration(self, register: bool) -> Result<StartedEndpoint> {
         let (endpoint, handler, metrics_labels, graceful_shutdown, health_check_payload) =
             self.build_internal()?.dissolve();
         if endpoint.track_response_completion
@@ -247,7 +259,12 @@ impl EndpointConfigBuilder {
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
         };
 
-        let discovery_instance = match discovery.register(discovery_spec).await {
+        let registration = if register {
+            discovery.register(discovery_spec).await
+        } else {
+            Ok(discovery_spec.into_instance(connection_id))
+        };
+        let discovery_instance = match registration {
             Ok(instance) => instance,
             Err(e) => {
                 tracing::error!(

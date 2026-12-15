@@ -107,10 +107,12 @@ impl HealthCheckManager {
             // The last canary sent. It can outlive the canary wait: behind a long
             // request it keeps waiting while the engine makes progress.
             let mut canary: Option<JoinHandle<()>> = None;
+            let shutdown = manager.drt.primary_token();
 
             loop {
                 // Wait for either timeout or activity notification
                 tokio::select! {
+                    _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(canary_wait) => {
                         if canary.as_ref().is_some_and(|canary| !canary.is_finished()) {
                             // Don't queue another canary behind the one still waiting.
@@ -120,7 +122,7 @@ impl HealthCheckManager {
                         // Timeout - send health check for this specific endpoint
                         debug!("Canary timer expired for {}, sending health check", endpoint_subject);
 
-                        // Get the health check payload for this endpoint
+                        // The monitor can outlive its target across a reconnect.
                         let target = manager.drt.system_health().lock().get_health_check_target(&endpoint_subject);
 
                         if let Some(target) = target {
@@ -128,13 +130,6 @@ impl HealthCheckManager {
                                 Ok(sent) => canary = Some(sent),
                                 Err(e) => error!("Failed to send health check for {}: {}", endpoint_subject, e),
                             }
-                        } else {
-                            // This should never happen - targets are registered at startup and never removed
-                            error!(
-                                "CRITICAL: Health check target for {} disappeared unexpectedly! This indicates a bug. Stopping health check task.",
-                                endpoint_subject
-                            );
-                            break;
                         }
                     }
 

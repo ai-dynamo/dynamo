@@ -605,6 +605,14 @@ impl EngineKind {
     }
 }
 
+/// Why a sidecar finished running one engine connection.
+#[derive(Debug)]
+pub enum ConnectionExit {
+    Shutdown,
+    EngineLost { reason: DynamoError, paused: bool },
+    StartFailed(DynamoError),
+}
+
 /// Runtime host for an engine (an [`LLMEngine`] or a [`RawEngine`]).
 ///
 /// `run()` creates the distributed runtime, calls `engine.start()`,
@@ -614,6 +622,8 @@ pub struct Worker {
     engine: EngineKind,
     config: WorkerConfig,
     state: LifecycleState,
+    /// Only the sidecar can own a runtime that outlives this worker.
+    connection_scoped: bool,
     /// Gates administrative engine routes so they cannot run before the serving
     /// endpoint is registered or after shutdown begins. Concurrent read guards
     /// let independent routes run in parallel while shutdown waits for accepted
@@ -667,6 +677,7 @@ impl Worker {
             engine,
             config,
             state: LifecycleState::Init,
+            connection_scoped: false,
             engine_route_lifecycle: Arc::new(tokio::sync::RwLock::new(
                 EngineRouteLifecycle::Starting,
             )),
@@ -778,12 +789,42 @@ impl Worker {
             .await
     }
 
-    async fn run_with_shutdown(
+    /// Serve one connection on a long-lived sidecar runtime. The caller owns
+    /// the process token. Each worker gets its own cancellation and cleanup.
+    pub async fn run_connection(
         mut self,
+        drt: DistributedRuntime,
+        shutdown: &CancellationToken,
+        paused: bool,
+    ) -> Result<ConnectionExit, DynamoError> {
+        validate_model_input(self.config.model_input, &self.engine)?;
+        validate_route_to_encoder(&self.config)?;
+        self.connection_scoped = true;
+        self.engine_route_mutation.lock().await.by_control = paused;
+        self.drive(drt.runtime().clone(), Some(drt), shutdown.child_token())
+            .await
+    }
+
+    async fn run_with_shutdown(
+        self,
         runtime: Runtime,
         drt: Option<DistributedRuntime>,
         shutdown_token: CancellationToken,
     ) -> Result<(), DynamoError> {
+        match self.drive(runtime, drt, shutdown_token).await? {
+            ConnectionExit::Shutdown => Ok(()),
+            ConnectionExit::EngineLost { reason, .. } | ConnectionExit::StartFailed(reason) => {
+                Err(reason)
+            }
+        }
+    }
+
+    async fn drive(
+        mut self,
+        runtime: Runtime,
+        drt: Option<DistributedRuntime>,
+        shutdown_token: CancellationToken,
+    ) -> Result<ConnectionExit, DynamoError> {
         // Mirror `dynamo_runtime::Worker::execute`'s shutdown deadline:
         // once a signal arrives, the orchestrator + cleanup must finish
         // within `DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT` seconds (plus the
@@ -792,7 +833,8 @@ impl Worker {
         // never hit this — the timer only starts after `shutdown_token`
         // is cancelled. A lost engine starts the same shutdown.
         let engine = self.engine.clone();
-        let outcome = {
+        let connection_scoped = self.connection_scoped;
+        let (outcome, lost) = {
             let inner_fut = self.run_inner(runtime.clone(), drt, &shutdown_token);
             tokio::pin!(inner_fut);
 
@@ -803,13 +845,17 @@ impl Worker {
                 error = engine.engine_lost() => (None, Some(error)),
             };
             match finished {
-                Some(result) => result,
+                Some(result) => (result, None),
                 None => {
                     if let Some(error) = &lost {
-                        tracing::error!(%error, "Engine lost; shutting down the worker");
+                        if !connection_scoped {
+                            tracing::error!(%error, "Engine lost; shutting down the worker");
+                        }
                         shutdown_token.cancel();
                     }
-                    runtime.mark_shutting_down();
+                    if !connection_scoped {
+                        runtime.mark_shutting_down();
+                    }
                     let timeout = graceful_shutdown_timeout();
                     let grace = grace_period_secs();
                     let deadline = shutdown_deadline(timeout, grace);
@@ -830,25 +876,36 @@ impl Worker {
                             std::process::exit(911);
                         }
                     };
-                    match lost {
-                        Some(error) => {
-                            if let Err(stopped) = result {
-                                tracing::warn!(error = %stopped, "Worker shutdown failed");
-                            }
-                            Err(error)
-                        }
-                        None => result,
-                    }
+                    (result, lost)
                 }
             }
         };
 
-        // Final safety net: guarantee engine.cleanup() runs if start()
-        // succeeded. No-op if cleanup already ran via the orchestrator.
-        runtime.mark_shutting_down();
+        let start_failed = self.state == LifecycleState::StartFailed;
+        if !connection_scoped {
+            runtime.mark_shutting_down();
+        }
         self.cleanup_once().await;
 
-        outcome
+        if let Some(reason) = lost {
+            if connection_scoped && start_failed {
+                return Ok(ConnectionExit::StartFailed(reason));
+            }
+            if let Err(error) = outcome {
+                if connection_scoped {
+                    // Never start another worker over a failed teardown.
+                    return Err(error);
+                }
+                tracing::warn!(%error, "Worker shutdown failed");
+            }
+            let paused = self.engine_route_mutation.lock().await.by_control;
+            return Ok(ConnectionExit::EngineLost { reason, paused });
+        }
+        match outcome {
+            Ok(()) => Ok(ConnectionExit::Shutdown),
+            Err(error) if start_failed => Ok(ConnectionExit::StartFailed(error)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Connect with per-worker transport settings, start the engine, and serve
@@ -887,16 +944,33 @@ impl Worker {
         };
         tracing::debug!("distributed runtime connected");
 
-        let component = drt
+        let namespace = drt
             .namespace(&self.config.namespace)
-            .and_then(|ns| ns.component(&self.config.component))
-            .map_err(|e| {
-                err(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    format!("component: {e}"),
-                )
-            })?;
+            .map_err(|e| crate::error::cannot_connect(format!("namespace: {e}")))?;
+        let component = namespace.component(&self.config.component).map_err(|e| {
+            err(
+                ErrorType::Backend(BackendError::CannotConnect),
+                format!("component: {e}"),
+            )
+        })?;
         let endpoint = component.endpoint(&self.config.endpoint);
+        let result = self.run_on_endpoint(endpoint.clone(), shutdown).await;
+        if self.connection_scoped {
+            // The next connection uses this same name and runtime ID.
+            drt.local_endpoint_registry().unregister(endpoint.name());
+            drt.system_health()
+                .lock()
+                .unregister_health_check_target(endpoint.name());
+            namespace.release();
+        }
+        result
+    }
+
+    async fn run_on_endpoint(
+        &mut self,
+        endpoint: dynamo_runtime::component::Endpoint,
+        shutdown: &CancellationToken,
+    ) -> Result<(), DynamoError> {
         tracing::debug!(
             namespace = %self.config.namespace,
             component = %self.config.component,
@@ -915,9 +989,21 @@ impl Worker {
         // to the engine. Backed by `discovery_client.instance_id()` so it is
         // unique-per-replica by construction; engines see only an opaque
         // `worker_id`.
-        let worker_id = drt.connection_id();
+        let worker_id = endpoint.drt().connection_id();
         let engine_start = std::time::Instant::now();
-        let engine_config = self.start_engine(worker_id).await?;
+        let engine_config = if self.connection_scoped {
+            // A signal must interrupt a replacement stuck waiting for readiness.
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    self.state = LifecycleState::StartFailed;
+                    return Ok(());
+                }
+                result = self.start_engine(worker_id) => result?,
+            }
+        } else {
+            self.start_engine(worker_id).await?
+        };
         let model_load_time_seconds = engine_start.elapsed().as_secs_f64();
         tracing::debug!(
             model = %engine_config.model,
@@ -994,7 +1080,26 @@ impl Worker {
         } else {
             None
         };
-        let kv_sources = self.engine.kv_event_sources().await?;
+        let kv_sources = match self.engine.kv_event_sources().await {
+            Err(error) if self.connection_scoped => {
+                // Engine discovery is still in progress. In particular the
+                // replacement can disappear between start and this RPC.
+                self.state = LifecycleState::StartFailed;
+                return Err(error);
+            }
+            result => result?,
+        };
+        if self.connection_scoped
+            && !kv_sources.is_empty()
+            && let Some(metrics) = crate::kv_publisher::metrics::kv_publisher_metrics()
+        {
+            metrics.reattach(endpoint.component()).map_err(|e| {
+                err(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("KV metrics: {e}"),
+                )
+            })?;
+        }
         if kv_sources.is_empty() && bindings.dp_ranks.is_empty() {
             tracing::debug!(
                 "engine returned no KV sources / dp_ranks; skipping KV/snapshot publishers"
@@ -1048,16 +1153,16 @@ impl Worker {
     async fn register_engine_controls(
         &self,
         endpoint: &dynamo_runtime::component::Endpoint,
-    ) -> Result<(), DynamoError> {
+    ) -> Result<Vec<String>, DynamoError> {
         let controls = self.engine.supported_controls().await?;
         if controls.is_empty() {
             tracing::debug!("engine returned no management controls");
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let registry = endpoint.drt().engine_routes();
         let control_count = controls.len();
-        for control_name in controls {
+        for control_name in &controls {
             let callback = engine_control_callback(control_name.clone(), self.engine.clone());
             let callback = wrap_engine_control_callback(
                 control_name.clone(),
@@ -1073,7 +1178,7 @@ impl Worker {
             registry.register(&format!("control/{control_name}"), callback);
         }
         tracing::info!(control_count, "registered engine management controls");
-        Ok(())
+        Ok(controls)
     }
 
     /// Register advertised engine updates on the runtime system server.
@@ -1086,11 +1191,11 @@ impl Worker {
     async fn register_engine_updates(
         &self,
         endpoint: &dynamo_runtime::component::Endpoint,
-    ) -> Result<(), DynamoError> {
+    ) -> Result<Vec<String>, DynamoError> {
         let updates = self.engine.supported_updates().await?;
         if updates.is_empty() {
             tracing::debug!("engine returned no management updates");
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let registry = endpoint.drt().engine_routes();
@@ -1103,7 +1208,7 @@ impl Worker {
                 ),
             ));
         }
-        for update_name in updates {
+        for update_name in &updates {
             let callback = engine_update_callback(
                 update_name.clone(),
                 self.engine.clone(),
@@ -1114,15 +1219,17 @@ impl Worker {
             registry.register(&format!("update/{update_name}"), callback);
         }
         tracing::info!(update_count, "registered engine management updates");
-        Ok(())
+        Ok(updates)
     }
 
     async fn activate_engine_routes(&self) {
         // Every control that passes the lifecycle gate, and the follower,
         // decide on the engine's live readiness: install it before the routes
         // open. The engine is asked once.
-        let readiness = self.engine.readiness();
-        self.engine_route_mutation.lock().await.readiness = readiness;
+        if !self.connection_scoped {
+            let readiness = self.engine.readiness();
+            self.engine_route_mutation.lock().await.readiness = readiness;
+        }
         let mut lifecycle = self.engine_route_lifecycle.write().await;
         debug_assert_eq!(*lifecycle, EngineRouteLifecycle::Starting);
         *lifecycle = EngineRouteLifecycle::Running;
@@ -1154,7 +1261,9 @@ impl Worker {
     /// grace period → engine drain → cleanup. Shared by every shutdown path —
     /// pre-serve (mid-start signal) and the serve loop's signal arm.
     async fn orchestrator_steps(&mut self, endpoint: &dynamo_runtime::component::Endpoint) {
-        endpoint.drt().runtime().mark_shutting_down();
+        if !self.connection_scoped {
+            endpoint.drt().runtime().mark_shutting_down();
+        }
         if let Err(e) = endpoint.unregister_endpoint_instance().await {
             tracing::warn!(error = %e, "discovery unregister failed");
         } else {
@@ -1219,6 +1328,11 @@ impl Worker {
         // Drop publisher handles AFTER engine.cleanup so the engine's last snapshot writes
         // complete. The worker completion publisher follows the serving endpoint's process-local
         // lifetime; its channel closes naturally when the adapter and any request clones drop.
+        if self.connection_scoped
+            && let Some(handles) = &self.publishers
+        {
+            handles.stop_and_wait().await;
+        }
         self.publishers = None;
         // Mark stopped even on failure so a follow-up call no-ops. Cleanup may
         // tear down process groups that cannot safely be destroyed twice.
@@ -1293,10 +1407,43 @@ impl Worker {
             })?;
         tracing::debug!("model registered with discovery");
 
-        self.register_engine_controls(&endpoint).await?;
-        self.register_engine_updates(&endpoint).await?;
+        let controls = self.register_engine_controls(&endpoint).await?;
+        let updates = self.register_engine_updates(&endpoint).await?;
         self.register_model_taint_update_route(&endpoint);
 
+        let result = self
+            .serve_registered(
+                endpoint.clone(),
+                engine_config,
+                rl_config,
+                &local_model,
+                shutdown,
+            )
+            .await;
+        if self.connection_scoped {
+            let routes = endpoint.drt().engine_routes();
+            for name in controls {
+                routes.unregister(&format!("control/{name}"));
+            }
+            for name in updates {
+                routes.unregister(&format!("update/{name}"));
+            }
+            routes.unregister(MODEL_TAINT_UPDATE_ROUTE);
+            LocalModel::detach_from_endpoint(&endpoint, None)
+                .await
+                .map_err(|e| crate::error::cannot_connect(format!("detach model: {e}")))?;
+        }
+        result
+    }
+
+    async fn serve_registered(
+        &mut self,
+        endpoint: dynamo_runtime::component::Endpoint,
+        engine_config: &EngineConfig,
+        rl_config: Option<crate::rl::RlEndpointConfig>,
+        local_model: &LocalModel,
+        shutdown: CancellationToken,
+    ) -> Result<(), DynamoError> {
         let served = resolve_served_name(&self.config, engine_config)
             .unwrap_or_else(|| engine_config.model.clone());
         tracing::info!(
@@ -1437,9 +1584,18 @@ impl Worker {
         // endpoint also covers the RL endpoint registered further down.
         let readiness_hold = ReadinessHold::take(endpoint.drt().system_health(), endpoint.name());
 
-        let start_fut = builder.start_with_registration();
+        let register = if self.connection_scoped {
+            let mut withdrawal = self.engine_route_mutation.lock().await;
+            withdrawal.readiness = self.engine.readiness();
+            let register = withdrawal.should_be_registered();
+            withdrawal.is_registered = Some(register);
+            register
+        } else {
+            true
+        };
+        let start_fut = builder.start_with_initial_registration(register);
         tokio::pin!(start_fut);
-        let primary_endpoint = tokio::select! {
+        let mut primary_endpoint = tokio::select! {
             biased;
             result = &mut start_fut => match result {
                 Ok(endpoint) => endpoint,
@@ -1452,7 +1608,9 @@ impl Worker {
                     ));
                 }
             },
-            _ = shutdown.cancelled() => {
+            // Finish an in-flight registration before tearing it down on
+            // a shared runtime. Dropping this future can strand the handler.
+            _ = shutdown.cancelled(), if !self.connection_scoped => {
                 self.begin_engine_route_shutdown().await;
                 self.orchestrator_steps(&endpoint).await;
                 return Ok(());
@@ -1523,7 +1681,9 @@ impl Worker {
         // ready before this point; drop it here, because the write below
         // publishes readiness through the very signal it suppresses.
         drop(readiness_hold);
-        set_worker_health(&endpoint, HealthStatus::Ready);
+        if register {
+            set_worker_health(&endpoint, HealthStatus::Ready);
+        }
 
         // An engine that reports readiness leaves discovery while it takes no
         // new requests and returns when it does; for an engine that reports
@@ -1540,12 +1700,11 @@ impl Worker {
             }
         };
 
-        let serve_fut = primary_endpoint.wait();
-        tokio::pin!(serve_fut);
-
+        let mut completed = false;
         let serve_result = tokio::select! {
             biased;
-            result = &mut serve_fut => {
+            result = primary_endpoint.wait_for_exit() => {
+                completed = true;
                 match result {
                     // Endpoint exited cleanly (e.g. DRT primary token
                     // cancelled it) — run the orchestrator so drain/cleanup
@@ -1588,6 +1747,12 @@ impl Worker {
         }
 
         self.orchestrator_steps(&endpoint).await;
+        if self.connection_scoped && !completed {
+            primary_endpoint
+                .shutdown()
+                .await
+                .map_err(|e| crate::error::cannot_connect(format!("stop serving endpoint: {e}")))?;
+        }
         serve_result
     }
 

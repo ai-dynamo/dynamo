@@ -119,8 +119,8 @@ pub enum EngineBuild {
     /// engine types build one ([`EngineBuild::one`]); one that serves several models behind one
     /// address builds one per model. The direct host serves exactly one per target.
     Engines(Vec<(EngineKind, WorkerConfig)>),
-    /// The target serves nothing itself, such as a follower node of a multi-node engine: the
-    /// host runs the task until shutdown instead. The direct host refuses it.
+    /// A sidecar task that owns its lifecycle, e.g. a follower node or a reconnect
+    /// loop. The host runs it until shutdown. The direct host refuses it.
     Node(NodeTask),
 }
 
@@ -131,8 +131,7 @@ impl EngineBuild {
     }
 }
 
-/// The work a node that serves no engine runs until `shutdown` is cancelled, given the host's
-/// runtime.
+/// A sidecar task running on the host's runtime until `shutdown` is cancelled.
 pub type NodeTask = Box<
     dyn FnOnce(DistributedRuntime, CancellationToken) -> BoxFuture<'static, Result<(), DynamoError>>
         + Send,
@@ -143,7 +142,7 @@ pub type NodeTask = Box<
 /// The two hosts call it differently, and a factory must hold for both:
 /// - The direct host calls it on every probe until the engine serves, and never cancels it or
 ///   times it out. So it must not cache a failed connection, and it must bound its own startup.
-/// - The sidecar host calls it once, and an error ends the process. A shutdown signal during
+/// - Sidecars call it at startup and, if enabled, again after engine loss. A shutdown signal during
 ///   startup drops the future at its current await. So it must be cancel-safe: dropping the
 ///   future must release what it started.
 pub type EngineFactory =

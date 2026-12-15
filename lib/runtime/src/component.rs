@@ -564,6 +564,15 @@ impl Namespace {
         Ok(ns)
     }
 
+    /// Release a top-level namespace created exclusively for a scoped
+    /// worker. The component cache holds references back to this namespace.
+    pub fn release(self) {
+        self.component_cache.clear();
+        self.drt()
+            .get_metrics_registry()
+            .remove_child_registry(self.get_metrics_registry());
+    }
+
     /// Create a [`Component`] in the namespace who's endpoints can be discovered with etcd
     ///
     /// Components are cached by name to ensure that multiple calls with the same name

@@ -28,9 +28,8 @@ use crate::metrics::{ComponentGauges, EngineMetrics};
 use crate::snapshot_publisher::SnapshotPublisher;
 
 /// Live publisher handles owned by `Worker` for the lifetime of serving.
-/// They keep the underlying publishers alive; there is no task to join during cleanup.
+/// A reconnect waits for the old publishers to stop before serving again.
 pub(crate) struct PublisherHandles {
-    #[allow(dead_code)]
     kv_publishers: Vec<Arc<KvEventPublisher>>,
     /// Stashed so the engine's `Arc<SnapshotPublisher>` reference stays
     /// valid for the worker's lifetime. Engines drop their copy when
@@ -42,6 +41,14 @@ pub(crate) struct PublisherHandles {
 }
 
 impl PublisherHandles {
+    pub(crate) async fn stop_and_wait(&self) {
+        for publisher in &self.kv_publishers {
+            if let Err(error) = publisher.stop_and_wait().await {
+                tracing::warn!(%error, "Failed to stop KV publisher");
+            }
+        }
+    }
+
     pub(crate) fn first_token_source(&self) -> Option<FirstTokenSource> {
         self.first_token_source.clone()
     }

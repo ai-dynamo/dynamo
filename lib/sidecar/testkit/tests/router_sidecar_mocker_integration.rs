@@ -936,6 +936,81 @@ async fn engine_loss_withdraws_worker_and_fails_the_process() {
 }
 
 #[tokio::test]
+async fn vllm_reconnects_on_the_same_port_without_restarting() {
+    let env = Environment::new().await;
+    let config = FixtureConfig {
+        model: env.model.clone(),
+        ..Default::default()
+    };
+    let control = Controller::default();
+    let mut peer = vllm::Fixture::start(control.clone(), config.clone()).await;
+    let addr = peer.server.address();
+    let mut child = env.spawn_with_args::<vllm::Fixture>(
+        &peer.endpoint(),
+        DisaggregationMode::Aggregated,
+        2,
+        &["--reconnect-on-engine-loss"],
+    );
+    let router = env.ready("backend").await;
+    let worker_id = env.worker_cards().await[0].0;
+    // A temporarily unready engine keeps its card and its open connections.
+    peer.set_readiness(false).await;
+    env.withdrawn("backend", &router).await;
+    assert_eq!(env.worker_cards().await[0].0, worker_id);
+    peer.set_readiness(true).await;
+    healthy::<vllm::Fixture>(&env, &router, &control, "resumed").await;
+    let request = control.request("interrupted", hold_after_token());
+    let mut stream = router
+        .generate(env.request("interrupted", 10_000))
+        .await
+        .unwrap();
+    bounded("first token", stream.next())
+        .await
+        .unwrap()
+        .into_data()
+        .unwrap()
+        .unwrap();
+    bounded("held request", request.wait(Event::Checkpoint)).await;
+    peer.shutdown().await;
+    env.withdrawn("backend", &router).await;
+    let tail = bounded("interrupted stream", outputs(stream)).await;
+    assert!(tail.iter().any(Result::is_err), "{tail:?}");
+
+    // An outage longer than the initial startup deadline must not kill the process.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(child.is_running(), "{}", child.logs());
+    let wrong = FixtureConfig {
+        model: "wrong-model".into(),
+        ..config.clone()
+    };
+    let mut incompatible = vllm::Fixture::start_at(Controller::default(), wrong, addr).await;
+    bounded("reject incompatible model", async {
+        while !child.logs().contains("model identity changed") {
+            assert!(child.is_running(), "{}", child.logs());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    env.withdrawn("backend", &router).await;
+    assert!(env.cards().await.is_empty());
+    incompatible.shutdown().await;
+
+    for id in ["first-replacement", "second-replacement"] {
+        let replacement = Controller::default();
+        let mut peer = vllm::Fixture::start_at(replacement.clone(), config.clone(), addr).await;
+        healthy::<vllm::Fixture>(&env, &router, &replacement, id).await;
+        let cards = env.worker_cards().await;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].0, worker_id);
+        assert!(child.is_running(), "{}", child.logs());
+        peer.shutdown().await;
+        env.withdrawn("backend", &router).await;
+    }
+    // SIGTERM while disconnected must interrupt the retry loop.
+    child.shutdown().await;
+}
+
+#[tokio::test]
 async fn vllm_withdrawn_readiness_leaves_routing_and_returns() {
     tokio::time::timeout(
         Duration::from_secs(60),

@@ -34,6 +34,8 @@ use crate::proto as pb;
 pub struct VllmEngine {
     endpoint: GrpcEndpoint,
     model: DiscoveredModel,
+    /// Pin the RPC channels to this engine when the sidecar owns reconnection.
+    connection_scoped: bool,
     mode: DisaggregationMode,
     transport: GrpcTransportConfig,
     client: OnceCell<VllmClient>,
@@ -134,6 +136,7 @@ impl VllmEngine {
             is_hot_swap_requested: is_hot_swap_requested(),
             endpoint,
             model,
+            connection_scoped: false,
             mode,
             transport,
             client: OnceCell::new(),
@@ -161,6 +164,22 @@ impl VllmEngine {
             "Discovering vLLM model metadata");
         let model = bootstrap_discover(endpoint, transport, bootstrap_deadline).await?;
         Self::from_discovered(options, model)
+    }
+
+    pub(crate) fn bind_connection(
+        &mut self,
+        baseline: &std::sync::OnceLock<DiscoveredModel>,
+    ) -> Result<(), DynamoError> {
+        if self.model.instance_id().is_empty() {
+            return Err(client::protocol_error(
+                "vLLM reconnect requires ServerInfo.instance_id",
+            ));
+        }
+        baseline
+            .get_or_init(|| self.model.clone())
+            .ensure_replacement_compatible(&self.model)?;
+        self.connection_scoped = true;
+        Ok(())
     }
 
     fn from_discovered(
@@ -763,13 +782,27 @@ impl LLMEngine for VllmEngine {
             "connecting to vLLM gRPC"
         );
         let startup_deadline = client::startup_deadline(self.transport.startup_deadline)?;
-        let client = VllmClient::connect(&self.endpoint, self.transport, startup_deadline).await?;
-        client
-            .wait_for_services(
-                &[CONTROL_SERVICE, INFERENCE_SERVICE],
+        let client = if self.connection_scoped {
+            VllmClient::connect_for_instance(
+                &self.endpoint,
+                self.transport,
                 startup_deadline,
-                self.transport.retry_interval,
+                self.model.instance_id(),
+                self.lost.clone(),
             )
+            .await?
+        } else {
+            VllmClient::connect(&self.endpoint, self.transport, startup_deadline).await?
+        };
+        // A server can keep answering control calls after its engine dies.
+        // Don't republish it while its overall health still reports loss.
+        let services: &[&str] = if self.connection_scoped {
+            &[CONTROL_SERVICE, INFERENCE_SERVICE, ""]
+        } else {
+            &[CONTROL_SERVICE, INFERENCE_SERVICE]
+        };
+        client
+            .wait_for_services(services, startup_deadline, self.transport.retry_interval)
             .await?;
         // `None`: this vLLM has no `readiness` service, so nothing is followed.
         let is_ready = client
@@ -777,7 +810,16 @@ impl LLMEngine for VllmEngine {
             .await?;
         let (model, server) = client.discover(startup_deadline).await?;
         let observed = DiscoveredModel::from_proto(model, server)?;
-        self.model.ensure_startup_compatible(&observed)?;
+        if self.connection_scoped {
+            if self.model.instance_id() != observed.instance_id() {
+                return Err(client::protocol_error(
+                    "vLLM instance changed during startup",
+                ));
+            }
+            self.model.ensure_replacement_compatible(&observed)?;
+        } else {
+            self.model.ensure_startup_compatible(&observed)?;
+        }
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
@@ -842,6 +884,9 @@ impl LLMEngine for VllmEngine {
         request: dynamo_backend_common::PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+        if self.connection_scoped && self.lost.is_cancelled() {
+            return Err(client::engine_shutdown("vLLM engine disconnected"));
+        }
         if request_has_multimodal_input(&request) && !self.model.supports_multimodal {
             return Err(client::invalid_argument(format!(
                 "model `{}` does not advertise multimodal support",
@@ -1244,7 +1289,16 @@ impl LLMEngine for VllmEngine {
         let expected_dp_size = expected_dp_range.end - expected_dp_range.start;
         let mut ranks = HashSet::new();
         let mut sources = Vec::new();
-        let reported_sources = client.kv_event_sources().await?;
+        let reported_sources = if self.connection_scoped {
+            tokio::select! {
+                biased;
+                _ = self.lost.cancelled() => return Err(client::engine_shutdown("vLLM lost during KV discovery")),
+                result = tokio::time::timeout(self.transport.connect_attempt_timeout, client.kv_event_sources()) =>
+                    result.map_err(|_| dynamo_backend_common::error::connection_timeout("GetKvEventSources timed out"))??,
+            }
+        } else {
+            client.kv_event_sources().await?
+        };
         if reported_sources.is_empty() {
             return Ok(Vec::new());
         }
