@@ -986,6 +986,23 @@ fn detect_prefill_with(
     let descriptor = &registration(family)
         .ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?
         .descriptor;
+    if descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::HarmonyChannels {
+        // These special tokens remain channel boundaries even after an open quote.
+        let opener = ["<|channel|>", "<|start|>"]
+            .into_iter()
+            .filter_map(|marker| content.find(marker))
+            .min();
+        let closer = ["<|end|>", "<|return|>", "<|call|>"]
+            .into_iter()
+            .filter_map(|marker| content.find(marker).map(|at| (at, marker)))
+            .min_by_key(|(at, _)| *at);
+        return Ok(match (opener, closer) {
+            (Some(open), Some((close, _))) if open < close => UnifiedParserStartingState::None,
+            (Some(_), None) => UnifiedParserStartingState::None,
+            (_, Some((_, "<|end|>"))) => UnifiedParserStartingState::Reasoning,
+            _ => UnifiedParserStartingState::Response,
+        });
+    }
     let marker_position = |marker: &str| {
         if quote_aware {
             first_unquoted_marker_position(content, marker)
@@ -17832,8 +17849,8 @@ mod beam_routing_tests {
     /// The turn grammar writes a held tool's non-string parameters as JSON, so a closing
     /// tag inside one of their strings is data; and it holds a `response_format` answer
     /// in the final channel behind the analysis, so that output is a native turn.
-    #[test]
-    fn beam_turn_grammar_frames_held_json_arguments_and_the_structured_answer() {
+    #[tokio::test]
+    async fn beam_turn_grammar_frames_held_json_arguments_and_the_structured_answer() {
         let tools = vec![ToolDefinition {
             name: "render".into(),
             parameters: Some(serde_json::json!({
@@ -17960,6 +17977,63 @@ mod beam_routing_tests {
         assert_eq!(framed.reasoning, "Thinking.");
         assert_eq!(framed.text, "{\"ok\":true}");
         assert!(framed.tool_calls.is_empty());
+
+        let answer =
+            "\"draft<|end|><|start|>assistant<|channel|>final<|message|>{\"answer\":1}<|return|>";
+        let constraint = GuidedToolConstraint::BeamTurnGrammar {
+            frames_answer: true,
+        };
+        let batch =
+            parse_complete_with_policy(BEAM_UNIFIED_FAMILY, answer, &constraint, &[], structured)
+                .unwrap();
+        assert_eq!(batch.reasoning, "\"draft");
+        assert_eq!(batch.text, "{\"answer\":1}");
+        assert!(batch.tool_calls.is_empty());
+        for split in 0..=answer.len() {
+            let chunks = [&answer[..split], &answer[split..]]
+                .into_iter()
+                .map(|text| {
+                    Annotated::from_data(
+                        serde_json::from_value::<NvCreateChatCompletionStreamResponse>(
+                            serde_json::json!({
+                                "id": "test", "object": "chat.completion.chunk",
+                                "model": "beam", "created": 0,
+                                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}],
+                            }),
+                        )
+                        .unwrap(),
+                    )
+                });
+            let output: Vec<_> = apply_stream_with_policy(
+                futures::stream::iter(chunks),
+                None,
+                constraint.clone(),
+                UnifiedParserStartingState::Reasoning,
+                BEAM_UNIFIED_FAMILY,
+                true,
+                structured,
+            )
+            .collect()
+            .await;
+            assert!(!output.iter().any(|item| item.is_error()), "split {split}");
+            let choices: Vec<_> = output
+                .iter()
+                .flat_map(|item| item.data.iter().flat_map(|data| &data.inner.choices))
+                .collect();
+            let reasoning: String = choices
+                .iter()
+                .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                .collect();
+            let text: String = choices
+                .iter()
+                .filter_map(|choice| match choice.delta.content.as_ref() {
+                    Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasoning, "\"draft", "split {split}");
+            assert_eq!(text, "{\"answer\":1}", "split {split}");
+        }
     }
 
     #[test]
