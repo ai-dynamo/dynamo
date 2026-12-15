@@ -3,11 +3,11 @@
 
 //! Opt-in replay recovery for a rank's ZMQ KV event listener.
 
-use super::zmq_listener::{is_mismatched_rank, normalize_batch, split_zmq_kv_batch};
 use super::PublisherInput;
+use super::zmq_listener::{is_mismatched_rank, normalize_batch, split_zmq_kv_batch};
 #[cfg(test)]
 use dynamo_kv_events::placement::PlacementEvent;
-use dynamo_kv_events::zmq_wire::{decode_event_batch, ZmqEventNormalizer};
+use dynamo_kv_events::zmq_wire::{ZmqEventNormalizer, decode_event_batch};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::transports::zmq::ipv6_option_for;
 use dynamo_runtime::transports::zmq::sockets::multipart_message;
@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]

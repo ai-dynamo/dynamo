@@ -10,7 +10,7 @@ use dynamo_backend_common::kv_publisher::{KvEventPublisher, KvEventSourceConfig}
 use dynamo_backend_common::{
     GenerateContext, KvEventSource, LLMEngine, PreprocessedRequest, SamplingOptions, StopConditions,
 };
-use dynamo_kv_events::event::{KvCacheEventData, RouterEvent, KV_EVENT_SUBJECT};
+use dynamo_kv_events::event::{KV_EVENT_SUBJECT, KvCacheEventData, RouterEvent};
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
 use dynamo_kv_indexer::host::{KvIndexerInterface, KvIndexerMetrics, LocalKvIndexer};
 use dynamo_runtime::distributed::DistributedConfig;

@@ -211,7 +211,7 @@ mod tests {
         KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
     };
     use dynamo_kv_hashing::routing::{
-        compute_block_hash_for_seq, compute_seq_hash_for_block, BlockHashOptions,
+        BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
     };
     use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
     use dynamo_kv_indexer::cuckoo::{

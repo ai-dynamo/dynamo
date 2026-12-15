@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
-use dynamo_kv_indexer::cuckoo::{GlobalCkfIndexer, CKF_LANE_COUNT};
+use dynamo_kv_indexer::cuckoo::{CKF_LANE_COUNT, GlobalCkfIndexer};
 use dynamo_kv_indexer::host::CanonicalIdentityMaterial;
 use dynamo_router_protocol::identity::{
     CacheSemanticsId, ClusterId, IndexerDomainId, PoolId, RoutingScopeId,
@@ -78,9 +78,11 @@ impl PoolBinding {
         kv_state_endpoint: Option<EndpointLocator>,
     ) -> Self {
         debug_assert_eq!(serving_endpoint.cluster_id, pool_id.cluster_id());
-        debug_assert!(kv_state_endpoint
-            .as_ref()
-            .is_none_or(|endpoint| endpoint.cluster_id == pool_id.cluster_id()));
+        debug_assert!(
+            kv_state_endpoint
+                .as_ref()
+                .is_none_or(|endpoint| endpoint.cluster_id == pool_id.cluster_id())
+        );
         Self {
             pool_id,
             serving_endpoint,
@@ -265,10 +267,10 @@ mod tests {
     use dynamo_kv_events::event::{
         KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
     };
-    use dynamo_kv_hashing::routing::{
-        compute_block_hash_for_seq, compute_seq_hash_for_block, BlockHashOptions,
-    };
     use dynamo_kv_hashing::ExternalSequenceBlockHash;
+    use dynamo_kv_hashing::routing::{
+        BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
+    };
     use dynamo_kv_indexer::cuckoo::{
         CkfConfig, ConsumerInstanceId, DcCkfState, GlobalCkfIngestOutcome, GlobalCkfManifest,
         GlobalCkfSnapshot, LaneLease, PrefixSearchConfig, ProducerIdentity,

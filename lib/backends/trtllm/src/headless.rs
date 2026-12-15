@@ -5,19 +5,19 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use dynamo_backend_common::kv_publisher::{KvEventPublisher, KvEventSourceConfig};
 use dynamo_backend_common::{DynamoError, KvEventSource};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::distributed::DistributedRuntime;
-use dynamo_state_sync::runtime_configs::{runtime_config_watch, RuntimeConfigWatch};
+use dynamo_state_sync::runtime_configs::{RuntimeConfigWatch, runtime_config_watch};
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::TrtllmClient;
 use crate::engine::{RoutingSupervision, TrtllmEngineOptions};
-use crate::node::{NodeMetadata, NODE_METADATA_KEY};
+use crate::node::{NODE_METADATA_KEY, NodeMetadata};
 use crate::proto as pb;
 
 /// A follower node of a multi-node TensorRT-LLM engine, from
