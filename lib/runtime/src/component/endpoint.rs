@@ -312,8 +312,9 @@ impl EndpointConfigBuilder {
             cancel_token_for_cleanup.cancelled().await;
 
             let withdrawal = discovery_for_cleanup
-                .unregister_if_present(discovery_instance)
-                .await;
+                .unregister(discovery_instance)
+                .await
+                .or_else(crate::discovery::ignore_missing_registration);
             if let Err(error) = &withdrawal {
                 tracing::warn!(%error, "Failed to unregister endpoint from discovery");
             }

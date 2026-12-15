@@ -109,15 +109,10 @@ async fn serve_connections(
     let mut paused = false;
     let mut initial = true;
     loop {
-        let EngineBuild::Engines(mut engines) = build else {
-            return Err(invalid_argument("reconnect requires one serving engine"));
+        let (engine, config) = match build {
+            EngineBuild::Engines(mut engines) if engines.len() == 1 => engines.remove(0),
+            _ => return Err(invalid_argument("reconnect requires one serving engine")),
         };
-        if engines.len() != 1 || engines[0].1.runtime != target.worker.runtime {
-            return Err(invalid_argument(
-                "reconnect requires one engine on the original runtime",
-            ));
-        }
-        let (engine, config) = engines.remove(0);
         match Worker::from_kind(engine, config)
             .run_connection(drt.clone(), &shutdown, paused)
             .await?
@@ -135,6 +130,7 @@ async fn serve_connections(
             ConnectionExit::StartFailed(error) => {
                 tracing::warn!(%error, "Replacement engine failed to start");
             }
+            _ => return Err(engine_shutdown("Unexpected worker exit during reconnect")),
         }
         // The factory bounds each probe, including a wait for native
         // readiness. After serving once, there is no overall outage limit.

@@ -107,12 +107,10 @@ impl HealthCheckManager {
             // The last canary sent. It can outlive the canary wait: behind a long
             // request it keeps waiting while the engine makes progress.
             let mut canary: Option<JoinHandle<()>> = None;
-            let shutdown = manager.drt.primary_token();
 
             loop {
                 // Wait for either timeout or activity notification
                 tokio::select! {
-                    _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(canary_wait) => {
                         if canary.as_ref().is_some_and(|canary| !canary.is_finished()) {
                             // Don't queue another canary behind the one still waiting.
@@ -146,8 +144,6 @@ impl HealthCheckManager {
                     }
                 }
             }
-
-            info!("Health check task for {} exiting", endpoint_subject);
         });
 
         // Store the task handle

@@ -329,7 +329,7 @@ impl SystemHealth {
     }
 
     /// Remove the target while preserving its monitor for a replacement.
-    pub fn unregister_health_check_target(&self, endpoint: &str) {
+    pub(crate) fn unregister_health_check_target(&self, endpoint: &str) {
         self.health_check_targets.write().unwrap().remove(endpoint);
         self.set_endpoint_health_status(endpoint, HealthStatus::NotReady);
     }

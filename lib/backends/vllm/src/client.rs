@@ -38,6 +38,8 @@ const DATA_PARALLEL_RANK_METADATA_KEY: &str = "x-data-parallel-rank";
 
 pub(crate) struct VllmClient {
     pool: GrpcChannelPool,
+    // Only the reconnect loop bounds KV discovery and retries a failed attachment.
+    attachment: Option<(tokio_util::sync::CancellationToken, Duration)>,
 }
 
 impl VllmClient {
@@ -58,7 +60,10 @@ impl VllmClient {
                 "vLLM gRPC connection pool to {endpoint} exceeded the total startup deadline"
             ))
         })??;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            attachment: None,
+        })
     }
 
     /// The engine can restart while the pool connects. Check every channel
@@ -71,8 +76,16 @@ impl VllmClient {
         lost: tokio_util::sync::CancellationToken,
     ) -> Result<Self, DynamoError> {
         timeout_at(deadline, async {
-            let pool = GrpcChannelPool::connect_scoped("vLLM", endpoint, transport, lost).await?;
-            let client = Self { pool };
+            let pool =
+                GrpcChannelPool::connect_scoped("vLLM", endpoint, transport, lost.clone()).await?;
+            let client = Self {
+                pool,
+                attachment: Some((lost, transport.connect_attempt_timeout)),
+            };
+            // Control may still answer on the dying engine. Don't reattach to it.
+            client
+                .wait_for_service("", deadline, transport.retry_interval)
+                .await?;
             futures::future::try_join_all((0..client.connection_count()).map(|_| {
                 let mut channel = client.control_client();
                 async move {
@@ -287,14 +300,19 @@ impl VllmClient {
     }
 
     pub(crate) async fn kv_event_sources(&self) -> Result<Vec<pb::KvEventSource>, DynamoError> {
-        let mut client = pb::control_client::ControlClient::new(self.pool.next_channel())
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
-        client
-            .get_kv_event_sources(pb::GetKvEventSourcesRequest {})
-            .await
-            .map(tonic::Response::into_inner)
-            .map(|response| response.sources)
+        let mut client = self.control_client();
+        let query = client.get_kv_event_sources(pb::GetKvEventSourcesRequest {});
+        let result = match &self.attachment {
+            Some((lost, timeout)) => tokio::select! {
+                biased;
+                _ = lost.cancelled() => return Err(engine_shutdown("vLLM lost during KV discovery")),
+                result = tokio::time::timeout(*timeout, query) =>
+                    result.map_err(|_| dynamo_backend_common::error::connection_timeout("GetKvEventSources timed out"))?,
+            },
+            None => query.await,
+        };
+        result
+            .map(|response| response.into_inner().sources)
             .map_err(|status| status_to_dynamo("GetKvEventSources", status))
     }
 

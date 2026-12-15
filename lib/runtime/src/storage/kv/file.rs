@@ -491,7 +491,7 @@ impl Bucket for Directory {
         let full_path = self.p.join(safe_key.as_ref());
         let str_path = full_path.display().to_string();
         let _mutation_lock = self.lock_mutations().await?;
-        if !full_path.try_exists().map_err(to_fs_err)? {
+        if !full_path.exists() {
             return Err(StoreError::MissingKey(str_path));
         }
 

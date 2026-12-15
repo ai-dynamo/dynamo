@@ -8,11 +8,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::DynamoError;
-use futures::future::{BoxFuture, try_join_all};
+use futures::future::{BoxFuture, Either, TryFutureExt, ready, try_join_all};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio_util::sync::CancellationToken;
 use tonic::codegen::Service;
 use tonic::codegen::http::Uri;
 use tonic::transport::{Channel, Endpoint};
@@ -106,32 +107,21 @@ pub fn lazy_channel(
     Ok(configure(tonic_endpoint).connect_with_connector_lazy(RejectSelfConnect::new()))
 }
 
-/// Tonic normally redials a lost connection on the next RPC. An old
-/// request (notably an abort) must never reach a new engine on that port.
-/// Hand subsequent dials back to the sidecar's connection loop.
-fn single_dial<T, F, Fut>(
-    lost: tokio_util::sync::CancellationToken,
-    dial: F,
+/// The KV feed can reopen SubscribeKvEvents during the shutdown grace
+/// period. A redial would feed the replacement's events to the old publisher.
+fn single_dial<T: Send, Fut>(
+    lost: CancellationToken,
+    dial: impl FnOnce(Uri) -> Fut + Send,
 ) -> impl Service<Uri, Response = T, Error = io::Error, Future: Send> + Send
 where
-    F: FnOnce(Uri) -> Fut + Send,
     Fut: std::future::Future<Output = io::Result<T>> + Send,
 {
     let mut dial = Some(dial);
-    tower::service_fn(move |uri| {
-        let dial = dial.take();
-        let lost = lost.clone();
-        async move {
-            match dial {
-                Some(connect) => connect(uri).await,
-                None => {
-                    lost.cancel();
-                    Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "engine connection closed",
-                    ))
-                }
-            }
+    tower::service_fn(move |uri| match dial.take() {
+        Some(connect) => Either::Left(connect(uri)),
+        None => {
+            lost.cancel();
+            Either::Right(ready(Err(io::ErrorKind::NotConnected.into())))
         }
     })
 }
@@ -167,7 +157,7 @@ impl GrpcChannelPool {
         peer: &str,
         endpoint: &GrpcEndpoint,
         transport: GrpcTransportConfig,
-        lost: tokio_util::sync::CancellationToken,
+        lost: CancellationToken,
     ) -> Result<Self, DynamoError> {
         Self::connect_inner(peer, endpoint, transport, false, Some(lost)).await
     }
@@ -177,15 +167,15 @@ impl GrpcChannelPool {
         endpoint: &GrpcEndpoint,
         transport: GrpcTransportConfig,
         bootstrap: bool,
-        lost: Option<tokio_util::sync::CancellationToken>,
+        lost: Option<CancellationToken>,
     ) -> Result<Self, DynamoError> {
         let endpoint_label = endpoint.to_string();
         let mut tonic_endpoint =
             Endpoint::from_shared(endpoint_label.clone()).map_err(|error| {
                 invalid_argument(format!("invalid {peer} endpoint after validation: {error}"))
             })?;
-        let unix_socket = endpoint.is_unix_socket();
-        if unix_socket {
+        let socket = endpoint_label.strip_prefix("unix://");
+        if socket.is_some() {
             tonic_endpoint = tonic_endpoint.origin(Uri::from_static(UNIX_SOCKET_ORIGIN));
         }
         let channels = connect_pool_with(
@@ -196,34 +186,29 @@ impl GrpcChannelPool {
             |_, attempt_timeout| {
                 let endpoint = tonic_endpoint.clone().connect_timeout(attempt_timeout);
                 let lost = lost.clone();
-                let path = endpoint_label.strip_prefix("unix://");
                 async move {
-                    if let Some(lost) = lost {
-                        if let Some(path) = path {
-                            let path = path.to_owned();
+                    match (lost, socket) {
+                        (None, Some(_)) => endpoint.connect().await,
+                        (None, None) => {
                             endpoint
-                                .connect_with_connector(single_dial(lost, move |_| async move {
-                                    tokio::net::UnixStream::connect(path)
-                                        .await
-                                        .map(TokioIo::new)
-                                }))
-                                .await
-                        } else {
-                            endpoint
-                                .connect_with_connector(single_dial(lost, |uri| async move {
-                                    RejectSelfConnect::new()
-                                        .call(uri)
-                                        .await
-                                        .map_err(io::Error::other)
-                                }))
+                                .connect_with_connector(RejectSelfConnect::new())
                                 .await
                         }
-                    } else if unix_socket {
-                        endpoint.connect().await
-                    } else {
-                        endpoint
-                            .connect_with_connector(RejectSelfConnect::new())
-                            .await
+                        (Some(lost), Some(path)) => {
+                            let path = path.to_owned();
+                            let dial =
+                                move |_| tokio::net::UnixStream::connect(path).map_ok(TokioIo::new);
+                            endpoint
+                                .connect_with_connector(single_dial(lost, dial))
+                                .await
+                        }
+                        (Some(lost), None) => {
+                            let dial =
+                                |uri| RejectSelfConnect::new().call(uri).map_err(io::Error::other);
+                            endpoint
+                                .connect_with_connector(single_dial(lost, dial))
+                                .await
+                        }
                     }
                 }
             },
@@ -465,6 +450,18 @@ mod tests {
 
     use super::{GrpcChannelPool, reject_self_connect};
     use crate::transport::{GrpcEndpoint, GrpcTransportConfig};
+
+    #[tokio::test]
+    async fn a_second_dial_reports_engine_loss() {
+        use super::{Service, Uri};
+        let lost = super::CancellationToken::new();
+        let mut connector = super::single_dial(lost.clone(), |_| async { Ok(()) });
+        connector.call(Uri::default()).await.unwrap();
+        assert!(!lost.is_cancelled());
+        let error = connector.call(Uri::default()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert!(lost.is_cancelled());
+    }
 
     #[tokio::test]
     async fn self_connect_is_rejected_without_leaving_time_wait() {

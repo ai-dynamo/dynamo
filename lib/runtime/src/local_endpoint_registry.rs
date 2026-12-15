@@ -50,7 +50,7 @@ impl LocalEndpointRegistry {
     }
 
     /// Forget a stopped engine before another one takes the same endpoint.
-    pub fn unregister(&self, endpoint_name: &str) {
+    pub(crate) fn unregister(&self, endpoint_name: &str) {
         self.engines.remove(endpoint_name);
     }
 

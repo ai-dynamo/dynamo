@@ -799,15 +799,12 @@ impl LLMEngine for VllmEngine {
         } else {
             VllmClient::connect(&self.endpoint, self.transport, startup_deadline).await?
         };
-        // A server can keep answering control calls after its engine dies.
-        // Don't republish it while its overall health still reports loss.
-        let services: &[&str] = if self.connection_scoped {
-            &[CONTROL_SERVICE, INFERENCE_SERVICE, ""]
-        } else {
-            &[CONTROL_SERVICE, INFERENCE_SERVICE]
-        };
         client
-            .wait_for_services(services, startup_deadline, self.transport.retry_interval)
+            .wait_for_services(
+                &[CONTROL_SERVICE, INFERENCE_SERVICE],
+                startup_deadline,
+                self.transport.retry_interval,
+            )
             .await?;
         // `None`: this vLLM has no `readiness` service, so nothing is followed.
         let is_ready = client
@@ -815,16 +812,7 @@ impl LLMEngine for VllmEngine {
             .await?;
         let (model, server) = client.discover(startup_deadline).await?;
         let observed = DiscoveredModel::from_proto(model, server)?;
-        if self.connection_scoped {
-            if self.model.instance_id() != observed.instance_id() {
-                return Err(client::protocol_error(
-                    "vLLM instance changed during startup",
-                ));
-            }
-            self.model.ensure_replacement_compatible(&observed)?;
-        } else {
-            self.model.ensure_startup_compatible(&observed)?;
-        }
+        self.model.ensure_startup_compatible(&observed)?;
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
@@ -1294,16 +1282,7 @@ impl LLMEngine for VllmEngine {
         let expected_dp_size = expected_dp_range.end - expected_dp_range.start;
         let mut ranks = HashSet::new();
         let mut sources = Vec::new();
-        let reported_sources = if self.connection_scoped {
-            tokio::select! {
-                biased;
-                _ = self.lost.cancelled() => return Err(client::engine_shutdown("vLLM lost during KV discovery")),
-                result = tokio::time::timeout(self.transport.connect_attempt_timeout, client.kv_event_sources()) =>
-                    result.map_err(|_| dynamo_backend_common::error::connection_timeout("GetKvEventSources timed out"))??,
-            }
-        } else {
-            client.kv_event_sources().await?
-        };
+        let reported_sources = client.kv_event_sources().await?;
         if reported_sources.is_empty() {
             return Ok(Vec::new());
         }

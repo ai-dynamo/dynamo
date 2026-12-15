@@ -670,8 +670,8 @@ impl KvEventPublisher {
             let withdrawal = component
                 .drt()
                 .discovery()
-                .unregister_if_present(source_instance)
-                .await;
+                .unregister(source_instance)
+                .await.or_else(dynamo_runtime::discovery::ignore_missing_registration);
             if let Err(error) = &withdrawal {
                 tracing::warn!(%error, publisher_id, "Failed to unregister KV event source");
             }
