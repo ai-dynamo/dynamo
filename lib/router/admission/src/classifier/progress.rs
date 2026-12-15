@@ -17,7 +17,7 @@ const REPLY_TOOL_CALL: u8 = 3;
 #[derive(Debug)]
 struct TokenHistory {
     inputs: RequestInputs,
-    prompt: OnceLock<Vec<u32>>,
+    prompt: OnceLock<Arc<Vec<u32>>>,
     initial_prompt_len: OnceLock<usize>,
     output: Mutex<Vec<u32>>,
 }
@@ -121,7 +121,7 @@ impl RequestProgress {
             .tokens
             .as_deref()
             .and_then(|tokens| tokens.prompt.get())
-            .map(Vec::as_slice)
+            .map(|prompt| prompt.as_slice())
     }
 
     /// Streamed primary-choice (`index == 0`) output token IDs observed so far when the
@@ -178,13 +178,13 @@ impl RequestProgressUpdater {
     /// Record prompt token IDs on the first attempt. On a migration retry whose prompt
     /// carries already-generated tokens past the initial prompt, append any unrecorded
     /// suffix into output tokens without mutating [`RequestProgress::prompt_tokens`].
-    pub(crate) fn observe_prompt_tokens(&self, token_ids: &[u32]) {
+    pub(crate) fn observe_prompt_tokens(&self, token_ids: &Arc<Vec<u32>>) {
         let Some(tokens) = self.observed.tokens.as_deref() else {
             return;
         };
         if tokens.initial_prompt_len.set(token_ids.len()).is_ok() {
             if tokens.inputs.contains(RequestInputs::PROMPT_TOKENS) {
-                let _ = tokens.prompt.set(token_ids.to_vec());
+                let _ = tokens.prompt.set(Arc::clone(token_ids));
             }
             return;
         }

@@ -473,21 +473,10 @@ impl RequestLifecycle {
         self.progress_updater.update_context_tokens(context_tokens);
     }
 
-    /// Optional request inputs declared by the installed classifier.
-    #[inline]
-    pub fn required_request_inputs(&self) -> RequestInputs {
-        self.runtime.request_inputs
-    }
-
     /// Record prompt token IDs before classification when the installed classifier opted into
     /// [`RequestInputs::PROMPT_TOKENS`] or [`RequestInputs::OUTPUT_TOKENS`].
-    pub fn observe_prompt_tokens(&mut self, token_ids: &[u32]) {
-        if self.phase == LifecyclePhase::Terminal
-            || !self
-                .runtime
-                .request_inputs
-                .intersects(RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS)
-        {
+    pub fn observe_prompt_tokens(&mut self, token_ids: &Arc<Vec<u32>>) {
+        if self.phase == LifecyclePhase::Terminal || self.runtime.request_inputs.is_empty() {
             return;
         }
         self.progress_updater.observe_prompt_tokens(token_ids);
@@ -1315,7 +1304,7 @@ mod tests {
             CancellationToken::new(),
         );
         let mut lc = none_rt.begin_request("none").unwrap();
-        lc.observe_prompt_tokens(&[1, 2, 3]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3]));
         lc.observe_output_token_ids(&[4, 5]);
         let classified = none_rt
             .classify_with(
@@ -1334,9 +1323,9 @@ mod tests {
             CancellationToken::new(),
         );
         let mut lc = prompt_only_rt.begin_request("prompt-only").unwrap();
-        lc.observe_prompt_tokens(&[10, 20, 30]);
+        lc.observe_prompt_tokens(&Arc::new(vec![10, 20, 30]));
         lc.observe_output_token_ids(&[40]);
-        lc.observe_prompt_tokens(&[10, 20, 30, 40, 50]);
+        lc.observe_prompt_tokens(&Arc::new(vec![10, 20, 30, 40, 50]));
         let classified = prompt_only_rt
             .classify_with(
                 request(3, 0).with_request_id("prompt-only"),
@@ -1357,10 +1346,10 @@ mod tests {
             CancellationToken::new(),
         );
         let mut lc = output_only_rt.begin_request("output-only").unwrap();
-        lc.observe_prompt_tokens(&[1, 2, 3, 4]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4]));
         lc.observe_output_token_ids(&[5, 6]);
         // Retry carries original prompt + already-streamed tokens + one missed token.
-        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5, 6, 7]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6, 7]));
         let classified = output_only_rt
             .classify_with(
                 request(4, 0).with_request_id("output-only"),
@@ -1378,7 +1367,7 @@ mod tests {
             CancellationToken::new(),
         );
         let mut lc = both_rt.begin_request("both").unwrap();
-        lc.observe_prompt_tokens(&[1, 2, 3]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3]));
         let classified = both_rt
             .classify_with(
                 request(3, 0).with_request_id("both"),
@@ -1391,19 +1380,19 @@ mod tests {
 
         lc.observe_output_token_ids(&[4, 5]);
         // Retry with exact already-observed suffix does not duplicate tokens.
-        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5]));
         assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
         assert_eq!(progress.output_tokens(), vec![4, 5]);
 
         // Retry with one extra token reconciles only the missing suffix.
-        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5, 6]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6]));
         assert_eq!(progress.output_tokens(), vec![4, 5, 6]);
 
         lc.observe_output_token_ids(&[7]);
         lc.complete();
         // Post-terminal updates are ignored.
         lc.observe_output_token_ids(&[8]);
-        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]));
         assert_eq!(progress.output_tokens(), vec![4, 5, 6, 7]);
     }
 }
