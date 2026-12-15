@@ -322,13 +322,14 @@ impl State {
         let pinned_worker = request_pin;
         // Most held heads are refused here, from the cached room, without a rank walk. A paused
         // program larger than a rank's resume ceiling still fits a rank with nothing else on it.
-        let room = self.room(capacities);
-        let may_fit = pinned_worker.is_some()
-            || if resume {
+        let may_fit = pinned_worker.is_some() || {
+            let room = self.room(capacities);
+            if resume {
                 required <= room.resume || room.idle_rank
             } else {
                 required <= room.new_program
-            };
+            }
+        };
         if may_fit
             && let Some(worker) = self.fit_worker(
                 required,
