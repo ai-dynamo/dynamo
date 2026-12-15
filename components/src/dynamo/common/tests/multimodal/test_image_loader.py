@@ -1751,3 +1751,103 @@ async def test_data_url_leaves_the_loop_only_when_large() -> None:
     for small_thread, large_thread in seen.values():
         assert small_thread == caller_thread
         assert large_thread.startswith("mm-data-url")
+
+
+# --- Decode gate ---
+
+
+@pytest.mark.parametrize(
+    ("url", "kwargs", "expected"),
+    [
+        ("https://example.com/img.png", {}, ["fetch", "gate", "decode"]),
+        (
+            "https://example.com/img.png",
+            {"max_pixels": 1_000_000},
+            ["fetch", "gate", "decode"],
+        ),
+        (
+            "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode(),
+            {},
+            ["gate", "decode"],
+        ),
+    ],
+    ids=["shared", "private", "data-uri"],
+)
+async def test_decode_gate_runs_after_the_fetch_and_before_the_decode(
+    loader: ImageLoader, url: str, kwargs: dict, expected: list[str]
+) -> None:
+    order: list[str] = []
+
+    async def fetch(url, timeout, *, policy=None, max_bytes=None):
+        order.append("fetch")
+        return PNG_BYTES
+
+    async def gate():
+        order.append("gate")
+
+    open_image = ImageLoader._open_image
+
+    async def recording_open(*args, **open_kwargs):
+        order.append("decode")
+        return await open_image(*args, **open_kwargs)
+
+    with (
+        patch(_FETCH_BYTES_PATH, AsyncMock(side_effect=fetch)),
+        patch.object(ImageLoader, "_open_image", staticmethod(recording_open)),
+    ):
+        await loader.load_image(url, decode_gate=gate, **kwargs)
+
+    assert order == expected
+
+
+async def test_shared_decode_runs_once_any_waiting_caller_passes_its_gate(
+    loader: ImageLoader,
+) -> None:
+    """A caller that already holds what its gate grants is not held up by
+    another caller of the same image whose gate is still closed."""
+    url = "https://example.com/img.png"
+    entered, opened = asyncio.Event(), asyncio.Event()
+
+    async def closed_gate():
+        entered.set()
+        await opened.wait()
+
+    async def open_gate():
+        return None
+
+    with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes(delay=0.05)):
+        first = asyncio.create_task(loader.load_image(url, decode_gate=closed_gate))
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        second = await asyncio.wait_for(
+            loader.load_image(url, decode_gate=open_gate), timeout=10
+        )
+        assert not first.done()
+
+        opened.set()
+        assert (await asyncio.wait_for(first, timeout=10)).size == second.size
+
+
+async def test_shared_decode_runs_when_its_gated_caller_is_cancelled(
+    loader: ImageLoader,
+) -> None:
+    url = "https://example.com/img.png"
+    entered = asyncio.Event()
+
+    async def closed_gate():
+        entered.set()
+        await asyncio.Event().wait()
+
+    fetch = _mock_fetch_bytes()
+    with patch(_FETCH_BYTES_PATH, fetch):
+        task = asyncio.create_task(loader.load_image(url, decode_gate=closed_gate))
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # The shared load still decodes the image, so a later caller gets it.
+        image = await asyncio.wait_for(loader.load_image(url), timeout=10)
+
+    assert image.size == Image.open(BytesIO(PNG_BYTES)).size
+    assert fetch.call_count == 1
+    assert not loader._inflight

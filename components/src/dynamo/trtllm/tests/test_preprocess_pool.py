@@ -11,7 +11,7 @@ GPU is needed.
 import dataclasses
 import functools
 import logging
-import multiprocessing.spawn
+import multiprocessing
 import operator
 import os
 import pickle
@@ -24,6 +24,7 @@ from unittest import mock
 import pytest
 
 from dynamo.trtllm.preprocess_pool import (
+    InProcessLock,
     InputProcessorSpec,
     PreprocessPool,
     record_input_processor_calls,
@@ -52,6 +53,12 @@ def _cap_max_tokens(inputs, sampling_params):
     """A processor that caps max_tokens in place, as Whisper's does."""
     sampling_params.max_tokens = min(sampling_params.max_tokens, 444)
     return inputs
+
+
+def _sleep(seconds, sampling_params):
+    """A processor that takes ``seconds`` to return them."""
+    time.sleep(seconds)
+    return seconds
 
 
 @pytest.fixture
@@ -128,51 +135,31 @@ def test_sampling_params_set_by_the_processor_reach_the_caller(local):
 
 
 @pytest.mark.timeout(60)
-def test_pool_processes_do_not_run_the_main_module(monkeypatch, tmp_path, local):
-    get_preparation_data = multiprocessing.spawn.get_preparation_data
-
-    def with_unimportable_main(name):
-        data = get_preparation_data(name)
-        data["init_main_from_name"] = "dynamo_missing_worker_main"
-        data["init_main_from_path"] = str(tmp_path / "missing_worker_main.py")
-        return data
-
-    monkeypatch.setattr(
-        multiprocessing.spawn, "get_preparation_data", with_unimportable_main
-    )
-    pool = PreprocessPool(1, _BUILD, local)
+def test_a_caller_gives_up_the_in_process_lock_while_a_process_works(local):
+    in_process = InProcessLock()
+    build = functools.partial(operator.itemgetter(0), [_sleep])
+    pool = PreprocessPool(1, build, local, in_process)
     try:
         pool.wait_until_ready()
-        assert pool([1], [2]) == [1, 2]
+        holding, returned = threading.Event(), threading.Event()
+
+        def preprocess():
+            with in_process.held():
+                holding.set()
+                assert pool(2.0, None) == 2.0
+                returned.set()
+
+        caller = threading.Thread(target=preprocess)
+        caller.start()
+        assert holding.wait(timeout=10)
+        # The lock is free while the pool process works on the request.
+        with in_process.held():
+            taken_while_processing = not returned.is_set()
+        caller.join(timeout=30)
+        assert taken_while_processing
+        assert returned.is_set()
     finally:
         pool.close()
-
-
-@pytest.mark.timeout(60)
-def test_processes_other_threads_start_keep_the_main_module(monkeypatch, local):
-    get_preparation_data = multiprocessing.spawn.get_preparation_data
-    other_data = {}
-
-    def start_other_process():
-        other_data.update(multiprocessing.spawn.get_preparation_data("other"))
-
-    def with_main_module(name):
-        data = get_preparation_data(name)
-        data["init_main_from_name"] = "dynamo_worker_main"
-        if name != "other":
-            # Another thread starts a process while the pool process starts.
-            other = threading.Thread(target=start_other_process)
-            other.start()
-            other.join()
-        return data
-
-    monkeypatch.setattr(multiprocessing.spawn, "get_preparation_data", with_main_module)
-    pool = PreprocessPool(1, _BUILD, local)
-    try:
-        pool.wait_until_ready()
-    finally:
-        pool.close()
-    assert other_data["init_main_from_name"] == "dynamo_worker_main"
 
 
 @pytest.mark.timeout(60)

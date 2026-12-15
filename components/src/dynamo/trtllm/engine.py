@@ -20,6 +20,7 @@ from dynamo.llm.exceptions import EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.engine_monitor import TrtllmEngineMonitor
 from dynamo.trtllm.preprocess_pool import (
+    InProcessLock,
     PreprocessPool,
     ProcessorCall,
     record_input_processor_calls,
@@ -35,6 +36,9 @@ _UNSUPPORTED_STANDALONE_ENCODER_ARCHS = {"Llama4ForConditionalGeneration"}
 # Requests that may hold decoded media per preprocessing thread: one being
 # preprocessed and one waiting for it.
 _PREPROCESS_SLOTS_PER_THREAD = 2
+
+# How long shutdown waits for running preprocessing before it shuts the LLM down.
+_PREPROCESS_DRAIN_TIMEOUT_S = 30.0
 
 
 def _release_preprocessed_inputs(future: Future[Any]) -> None:
@@ -71,6 +75,8 @@ class TensorRTLLMEngine:
         # one without a pool. The executor is created on first use.
         self._preprocess_threads = 1
         self._preprocess_executor: Optional[ThreadPoolExecutor] = None
+        # Held by a preprocessing thread except while a pool process works for it.
+        self._in_process = InProcessLock()
         # Bounds the requests that hold decoded media until it is preprocessed.
         self.preprocess_slots = asyncio.Semaphore(_PREPROCESS_SLOTS_PER_THREAD)
         # Set once shutdown starts, after which no new preprocessing starts.
@@ -154,6 +160,7 @@ class TensorRTLLMEngine:
             self.llm,
             processor_calls,
             num_processes,
+            self._in_process,
         )
         starter.shutdown(wait=False)
         try:
@@ -174,7 +181,9 @@ class TensorRTLLMEngine:
         """Run the LLM's input preprocessing for one request off the event loop.
 
         Requests are preprocessed one at a time, or one per process when a
-        preprocessing pool runs. Raises EngineShutdown once shutdown has started.
+        preprocessing pool runs: the steps that stay in this process run one
+        request at a time either way. Raises EngineShutdown once shutdown has
+        started.
         """
         if self._preprocess_closed:
             raise EngineShutdown("Engine was shut down during preprocessing.")
@@ -183,20 +192,29 @@ class TensorRTLLMEngine:
                 max_workers=self._preprocess_threads,
                 thread_name_prefix="mm-preprocess",
             )
+        preprocess = self.llm.preprocess
+        in_process = self._in_process
+        # A cancelled call stays queued until a thread takes it, and the
+        # cancellation's traceback keeps this frame alive until then. So the
+        # call reads its inputs from a list that the cancel empties, and the
+        # frame keeps no reference of its own.
+        pending = [inputs]
+        del inputs
+
+        def run() -> Any:
+            with in_process.held():
+                return preprocess(pending.pop(), sampling_params, disaggregated_params)
+
         # Keep the caller's context variables, as asyncio.to_thread does.
-        future = self._preprocess_executor.submit(
-            contextvars.copy_context().run,
-            self.llm.preprocess,
-            inputs,
-            sampling_params,
-            disaggregated_params,
-        )
+        future = self._preprocess_executor.submit(contextvars.copy_context().run, run)
         try:
             preprocessed = await asyncio.wrap_future(future)
         except asyncio.CancelledError:
             # Preprocessing that already started still finishes, and its result
             # holds shared tensors until they are released.
-            if not future.cancel():
+            if future.cancel():
+                pending.clear()
+            else:
                 future.add_done_callback(_release_preprocessed_inputs)
             raise
         if self._preprocess_closed:
@@ -211,8 +229,18 @@ class TensorRTLLMEngine:
         try:
             if self._preprocess_executor is not None:
                 # Running preprocessing still uses the LLM, so wait for it off the
-                # event loop.
-                await asyncio.to_thread(self._preprocess_executor.shutdown)
+                # event loop, for a bounded time in case a call hangs.
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._preprocess_executor.shutdown),
+                        _PREPROCESS_DRAIN_TIMEOUT_S,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Multimodal preprocessing did not finish within %.0f s of "
+                        "shutdown; shutting the engine down anyway",
+                        _PREPROCESS_DRAIN_TIMEOUT_S,
+                    )
         finally:
             self.shutdown()
 

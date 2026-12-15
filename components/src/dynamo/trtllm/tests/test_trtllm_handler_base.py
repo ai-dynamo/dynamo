@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import logging
 import os
 import re as re_mod
@@ -39,6 +40,7 @@ from dynamo.trtllm.request_handlers.handler_base import (
     BYPASS_REMOTE_PREFILL_ANNOTATION,
     HandlerBase,
     _abort_unless_finished,
+    _PreprocessSlot,
 )
 from dynamo.trtllm.utils.disagg_utils import TRTLLM_HAS_ORIG_ELAPSED_S
 
@@ -956,6 +958,22 @@ class TestDisaggRequestId:
         assert getattr(params, "orig_elapsed_s", None) == expected
 
 
+@pytest.mark.asyncio
+async def test_preprocess_slot_taken_after_its_request_ended_is_given_back():
+    slots = asyncio.Semaphore(1)
+    await slots.acquire()
+    slot = _PreprocessSlot(slots)
+    taking = asyncio.create_task(slot.take())
+    await asyncio.sleep(0)
+
+    # The request ends while it waits for the slot.
+    slot.release()
+    slots.release()
+    await asyncio.wait_for(taking, timeout=10)
+
+    assert not slots.locked()
+
+
 class TestGenerateLocally:
     """Verify generate_locally forwards request options to generate_async.
 
@@ -1072,6 +1090,8 @@ class TestGenerateLocally:
             asyncio.get_event_loop().create_future
         )
         context.id.return_value = "test-priority"
+        context.is_stopped.return_value = False
+        context.is_killed.return_value = False
         return context
 
     @pytest.mark.asyncio
@@ -1476,10 +1496,31 @@ class TestGenerateLocally:
     async def _collect(chunks) -> list:
         return [chunk async for chunk in chunks]
 
+    def _make_gated_image_handler(self):
+        """Handler whose multimodal processor fetches one image, passes the
+        decode gate and decodes it, setting the returned events as it goes."""
+        handler = self._make_handler()
+        fetched, decoded = asyncio.Event(), asyncio.Event()
+
+        async def process_openai_request(
+            request, embeddings, ep_disaggregated_params, decode_gate=None
+        ):
+            fetched.set()
+            await decode_gate()
+            decoded.set()
+            return {
+                "prompt": "<image> Describe this",
+                "multi_modal_data": {"image": [object()]},
+            }
+
+        handler.multimodal_processor = MagicMock()
+        handler.multimodal_processor.process_openai_request = process_openai_request
+        return handler, fetched, decoded
+
     @pytest.mark.asyncio
     @pytest.mark.multimodal
-    async def test_media_is_decoded_once_a_preprocessing_slot_is_free(self):
-        handler = self._make_image_handler()
+    async def test_media_is_fetched_at_once_and_decoded_once_a_slot_is_free(self):
+        handler, fetched, decoded = self._make_gated_image_handler()
         slots = asyncio.Semaphore(1)
         handler.engine.preprocess_slots = slots
         handler.engine.preprocess = mock.AsyncMock(
@@ -1500,15 +1541,78 @@ class TestGenerateLocally:
                 handler.generate_locally(self._image_request(), self._make_context())
             )
         )
+        await asyncio.wait_for(fetched.wait(), timeout=10)
         for _ in range(10):
             await asyncio.sleep(0)
-        handler.multimodal_processor.process_openai_request.assert_not_awaited()
+        assert not decoded.is_set()
 
         slots.release()
         assert await asyncio.wait_for(task, timeout=10)
-        handler.multimodal_processor.process_openai_request.assert_awaited_once()
+        assert decoded.is_set()
         # The request gives its slot back before it is submitted.
         assert slot_free_at_submission == [True]
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_request_stopped_while_it_waits_for_a_slot_is_not_preprocessed(
+        self,
+    ):
+        handler, fetched, _ = self._make_gated_image_handler()
+        slots = asyncio.Semaphore(1)
+        handler.engine.preprocess_slots = slots
+        handler.engine.preprocess = mock.AsyncMock()
+        handler.engine.llm.generate_async = MagicMock()
+        context = self._make_context()
+
+        await slots.acquire()
+        task = asyncio.create_task(
+            self._collect(handler.generate_locally(self._image_request(), context))
+        )
+        await asyncio.wait_for(fetched.wait(), timeout=10)
+        context.is_stopped.return_value = True
+        slots.release()
+
+        assert await asyncio.wait_for(task, timeout=10) == []
+        handler.engine.preprocess.assert_not_awaited()
+        handler.engine.llm.generate_async.assert_not_called()
+        assert not slots.locked()
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_request_stopped_before_its_media_loads_loads_none(self):
+        handler, fetched, _ = self._make_gated_image_handler()
+        handler.engine.preprocess_slots = asyncio.Semaphore(1)
+        context = self._make_context()
+        context.is_killed.return_value = True
+
+        chunks = await self._collect(
+            handler.generate_locally(self._image_request(), context)
+        )
+
+        assert chunks == []
+        assert not fetched.is_set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    @pytest.mark.parametrize(
+        "error",
+        [RequestError("over the token budget"), ValueError("invalid request")],
+        ids=["request-error", "value-error"],
+    )
+    async def test_preprocessed_inputs_that_generate_async_rejects_are_released(
+        self, error
+    ):
+        handler = self._make_image_handler()
+        preprocessed = MagicMock()
+        handler.engine.preprocess = mock.AsyncMock(return_value=preprocessed)
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+
+        with contextlib.suppress(Exception):
+            await self._collect(
+                handler.generate_locally(self._image_request(), self._make_context())
+            )
+
+        preprocessed.multimodal_params.release_handles.assert_called_once_with()
 
     @pytest.mark.asyncio
     @pytest.mark.multimodal

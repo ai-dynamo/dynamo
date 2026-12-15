@@ -4,7 +4,10 @@
 """Unit tests for the TRTLLM engine wrapper."""
 
 import asyncio
+import gc
 import threading
+import time
+import weakref
 from unittest import mock
 
 import pytest
@@ -132,12 +135,13 @@ async def test_get_llm_engine_runs_a_preprocess_pool_on_request():
             "dynamo.trtllm.engine.PreprocessPool.start", return_value=calls.pool
         ) as start,
     ):
-        async with get_llm_engine(engine_args={}, mm_preprocess_processes=4):
+        async with get_llm_engine(engine_args={}, mm_preprocess_processes=4) as engine:
             start.assert_called_once_with(
                 trtllm_llm_module,
                 calls.llm,
                 [(("model-dir",), {"tokenizer": None}, calls.processor)],
                 4,
+                engine._in_process,
             )
 
     # The pool closes before the LLM shuts down.
@@ -159,11 +163,13 @@ class TestPreprocess:
     async def test_preprocesses_one_request_per_pool_process(self, engine):
         with mock.patch("dynamo.trtllm.engine.PreprocessPool.start"):
             await engine.start_preprocess_pool(3, [])
-        # Each request waits until all three are being preprocessed at once.
+        # Each request waits until all three are in pool processes at once.
         barrier = threading.Barrier(3, timeout=10)
 
         def preprocess(inputs, *args):
-            barrier.wait()
+            # The pool gives up the in-process lock while a process works.
+            with engine._in_process.released():
+                barrier.wait()
             return inputs
 
         engine._llm.preprocess.side_effect = preprocess
@@ -171,6 +177,64 @@ class TestPreprocess:
             *(engine.preprocess(i, None, None) for i in range(3))
         )
         assert results == [0, 1, 2]
+
+    @pytest.mark.asyncio
+    async def test_runs_the_in_process_steps_one_request_at_a_time(self, engine):
+        with mock.patch("dynamo.trtllm.engine.PreprocessPool.start"):
+            await engine.start_preprocess_pool(3, [])
+        lock = threading.Lock()
+        running = 0
+        most = 0
+
+        def preprocess(inputs, *args):
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+            time.sleep(0.05)
+            with lock:
+                running -= 1
+            return inputs
+
+        engine._llm.preprocess.side_effect = preprocess
+        results = await asyncio.gather(
+            *(engine.preprocess(i, None, None) for i in range(3))
+        )
+        assert results == [0, 1, 2]
+        assert most == 1
+
+    @pytest.mark.asyncio
+    async def test_releases_the_inputs_of_a_request_cancelled_while_it_waits_for_the_thread(
+        self, engine
+    ):
+        started, finish = threading.Event(), threading.Event()
+
+        class Inputs:
+            pass
+
+        def preprocess(inputs, *args):
+            started.set()
+            assert finish.wait(timeout=10)
+            return inputs
+
+        engine._llm.preprocess.side_effect = preprocess
+        first = asyncio.create_task(engine.preprocess("first", None, None))
+        assert await asyncio.to_thread(started.wait, 10)
+        inputs = Inputs()
+        released = weakref.ref(inputs)
+        second = asyncio.create_task(engine.preprocess(inputs, None, None))
+        await asyncio.sleep(0)
+        del inputs
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        del second
+
+        # The cancelled call is still queued behind the first one.
+        gc.collect()
+        assert released() is None
+        finish.set()
+        assert await first == "first"
 
     @pytest.mark.asyncio
     async def test_drops_a_request_cancelled_while_it_waits_for_the_thread(
@@ -256,6 +320,28 @@ class TestPreprocess:
             await request
         preprocessed.multimodal_params.release_handles.assert_called_once_with()
         llm.preprocess.assert_called_once_with("inputs", None, None)
+
+    @pytest.mark.asyncio
+    async def test_cleanup_stops_waiting_for_preprocessing_that_hangs(self, engine):
+        llm = engine._llm
+        started, finish = threading.Event(), threading.Event()
+
+        def preprocess(*args):
+            started.set()
+            assert finish.wait(timeout=30)
+            return mock.Mock()
+
+        llm.preprocess.side_effect = preprocess
+        request = asyncio.create_task(engine.preprocess("inputs", None, None))
+        assert await asyncio.to_thread(started.wait, 10)
+        try:
+            with mock.patch("dynamo.trtllm.engine._PREPROCESS_DRAIN_TIMEOUT_S", 0.2):
+                await asyncio.wait_for(engine.cleanup(), timeout=10)
+            llm.shutdown.assert_called_once_with()
+        finally:
+            finish.set()
+            with pytest.raises(EngineShutdown):
+                await request
 
     @pytest.mark.asyncio
     async def test_has_two_slots_per_preprocessing_thread(self, engine):

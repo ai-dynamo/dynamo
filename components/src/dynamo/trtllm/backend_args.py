@@ -303,7 +303,11 @@ class DynamoTrtllmArgGroup(ArgGroup):
             help=(
                 "Number of processes that run TensorRT-LLM multimodal input "
                 "preprocessing, each with its own copy of the input processor. 0 "
-                "runs it on one thread of the worker process."
+                "runs it on one thread of the worker process. The processes return "
+                "preprocessed tensors through /dev/shm, where they stay while their "
+                "requests run, so size /dev/shm for the multimodal requests in "
+                "flight: 32 float32 frames of 720p video take about 338 MiB. A full "
+                "/dev/shm stops the worker."
             ),
         )
         add_frontend_decoding_arg(g, env_prefix="TRTLLM")

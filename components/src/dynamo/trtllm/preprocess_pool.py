@@ -13,8 +13,7 @@ import contextlib
 import dataclasses
 import functools
 import logging
-import multiprocessing.context
-import multiprocessing.spawn
+import multiprocessing
 import multiprocessing.synchronize
 import os
 import pickle
@@ -117,48 +116,38 @@ def build_input_processor(spec: InputProcessorSpec) -> Processor:
     )
 
 
-# Set on a thread while it starts a pool process.
-_starting = threading.local()
+class InProcessLock:
+    """Lets one thread at a time run the part of preprocessing that stays in the
+    worker process, which shares one input processor and tokenizer. A thread
+    holds it while it preprocesses a request and gives it up while it waits for
+    a pool process."""
 
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._holder = threading.local()
 
-class _PoolPreparationData:
-    """Wraps multiprocessing.spawn.get_preparation_data to leave out the parent's
-    main module for the pool processes that the calling thread starts."""
+    @contextlib.contextmanager
+    def held(self) -> Iterator[None]:
+        with self._lock:
+            self._holder.holds = True
+            try:
+                yield
+            finally:
+                self._holder.holds = False
 
-    def __init__(self, get_preparation_data: Callable[[str], dict[str, Any]]) -> None:
-        self._get_preparation_data = get_preparation_data
-
-    def __call__(self, name: str) -> dict[str, Any]:
-        data = self._get_preparation_data(name)
-        if getattr(_starting, "pool_process", False):
-            data.pop("init_main_from_name", None)
-            data.pop("init_main_from_path", None)
-        return data
-
-
-class _SpawnProcess(multiprocessing.context.SpawnProcess):
-    """A spawned process that does not re-run the parent's main module, which
-    may import TensorRT-LLM or start serving."""
-
-    @staticmethod
-    def _Popen(process_obj):
-        # Popen reads the preparation data while it starts the child. The wrapper
-        # is installed once and acts only on this thread, so processes that other
-        # threads start keep the main module.
-        get_preparation_data = multiprocessing.spawn.get_preparation_data
-        if not isinstance(get_preparation_data, _PoolPreparationData):
-            multiprocessing.spawn.get_preparation_data = _PoolPreparationData(
-                get_preparation_data
-            )
-        _starting.pool_process = True
+    @contextlib.contextmanager
+    def released(self) -> Iterator[None]:
+        """Give the lock up for the block if this thread holds it."""
+        if not getattr(self._holder, "holds", False):
+            yield
+            return
+        self._holder.holds = False
+        self._lock.release()
         try:
-            return multiprocessing.context.SpawnProcess._Popen(process_obj)
+            yield
         finally:
-            _starting.pool_process = False
-
-
-class _SpawnContext(multiprocessing.context.SpawnContext):
-    Process = _SpawnProcess
+            self._lock.acquire()
+            self._holder.holds = True
 
 
 def _init_process(
@@ -207,19 +196,26 @@ class PreprocessPool:
 
     Processing errors are raised to the caller, and sampling parameters that the
     processor sets are copied to the caller's. A request or result that cannot be
-    pickled is processed in this process by ``local`` instead.
+    pickled is processed in this process by ``local`` instead. A caller holding
+    ``in_process`` gives it up while a pool process works on its request.
     """
 
     def __init__(
-        self, num_processes: int, build: Callable[[], Processor], local: Processor
+        self,
+        num_processes: int,
+        build: Callable[[], Processor],
+        local: Processor,
+        in_process: Optional[InProcessLock] = None,
     ) -> None:
         self._num_processes = num_processes
         self._local = local
+        self._in_process = in_process if in_process is not None else InProcessLock()
         self._fallback_logged = False
         self._bypass_logged = False
         self._restore: Optional[Callable[[], None]] = None
-        # Forking would copy the worker's CUDA, MPI and thread state.
-        mp_context = _SpawnContext()
+        # Forking would copy the worker's CUDA, MPI and thread state. Spawned
+        # processes started under ``python -m`` do not re-run the main module.
+        mp_context = multiprocessing.get_context("spawn")
         self._executor = concurrent.futures.ProcessPoolExecutor(
             max_workers=num_processes,
             mp_context=mp_context,
@@ -234,6 +230,7 @@ class PreprocessPool:
         llm: Any,
         processor_calls: list[ProcessorCall],
         num_processes: int,
+        in_process: Optional[InProcessLock] = None,
     ) -> "PreprocessPool":
         """Start a pool and route ``llm``'s multimodal input processing to it.
 
@@ -247,7 +244,7 @@ class PreprocessPool:
             llm.input_processor, encoder_cache_enabled=spec.encoder_cache_enabled
         )
         build = functools.partial(build_input_processor, spec)
-        pool = cls(num_processes, build, local)
+        pool = cls(num_processes, build, local, in_process)
         try:
             pool.wait_until_ready()
         except BaseException:
@@ -310,7 +307,8 @@ class PreprocessPool:
     def __call__(self, inputs: Any, sampling_params: Any) -> Any:
         future = self._executor.submit(_process, inputs, sampling_params)
         try:
-            processed, changed, error = future.result()
+            with self._in_process.released():
+                processed, changed, error = future.result()
         except (pickle.PicklingError, TypeError, AttributeError) as e:
             # The request or its result could not be pickled.
             log = logger.debug if self._fallback_logged else logger.warning

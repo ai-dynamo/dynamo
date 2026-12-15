@@ -7,7 +7,7 @@ import hashlib
 import logging
 import os
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from io import BytesIO
 from typing import Any, Coroutine, Dict, Final, List, Literal, overload
 from urllib.parse import urlsplit
@@ -175,6 +175,26 @@ def inkling2_rgb(image: Image.Image) -> Image.Image:
     return Image.fromarray(blended.astype(np.uint8), mode="RGB")
 
 
+# Awaited before media is decoded, so a caller can bound the decoded media it holds.
+DecodeGate = Callable[[], Awaitable[None]]
+
+
+class _SharedLoad:
+    """An image fetch and decode shared by the callers that load it at once.
+
+    The decode waits until a caller allows it, so that a gated caller can pass
+    its gate after the fetch and before the decode.
+    """
+
+    def __init__(self) -> None:
+        self.fetched = asyncio.Event()
+        self.may_decode = asyncio.Event()
+
+    async def before_decode(self) -> None:
+        self.fetched.set()
+        await self.may_decode.wait()
+
+
 class ImageLoader:
     CACHE_SIZE_MAXIMUM = int(os.environ.get("DYN_MM_IMAGE_CACHE_SIZE", "8"))
 
@@ -230,7 +250,7 @@ class ImageLoader:
             session_scoped_cache = image_cache_session_scoped_from_env()
         self._session_scoped_cache = session_scoped_cache
         self._image_cache: OrderedDict[str, Image.Image] = OrderedDict()
-        self._inflight: dict[str, asyncio.Task[Image.Image]] = {}
+        self._inflight: dict[str, tuple[asyncio.Task[Image.Image], _SharedLoad]] = {}
         self._shared_image_cache = SharedImageCache.from_env()
         self._enable_frontend_decoding = enable_frontend_decoding
         self._url_policy = url_policy or UrlValidationPolicy.from_env()
@@ -341,6 +361,7 @@ class ImageLoader:
         image_url: str,
         max_pixels: int | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
+        before_decode: DecodeGate | None = None,
     ) -> Image.Image:
         """Fetch image via HTTP(S), decode with PIL, return RGB Image.
 
@@ -348,7 +369,8 @@ class ImageLoader:
         origin and refills it after a successful origin fetch. A ``None`` key
         bypasses the shared cache (session scoping without a valid scope).
         All exception normalization happens here so shared callers see
-        identical error types.
+        identical error types. ``before_decode`` is awaited once the image's
+        bytes are in hand and before they are decoded.
         """
         try:
             if self._shared_image_cache is not None and key is not None:
@@ -356,6 +378,8 @@ class ImageLoader:
                 if cached_content is not None:
                     if len(cached_content) > self._max_bytes():
                         raise MediaSizeError("Cached image exceeds the byte limit")
+                    if before_decode is not None:
+                        await before_decode()
                     try:
                         return await self._open_image(
                             BytesIO(cached_content),
@@ -381,6 +405,8 @@ class ImageLoader:
                     raise ValueError("Empty response content from image URL")
                 image_data = BytesIO(content)
 
+            if before_decode is not None:
+                await before_decode()
             # Only the decode is covered: fetch failures (SSRF blocks, aiohttp
             # connector errors) are OSErrors too and must not read as bad data.
             try:
@@ -482,20 +508,52 @@ class ImageLoader:
             )
             raise
 
-    async def _fetch_and_cache(self, key: str, image_url: str) -> Image.Image:
+    async def _fetch_and_cache(
+        self, key: str, image_url: str, shared: _SharedLoad
+    ) -> Image.Image:
         """Shared task: fetch, cache, then remove from _inflight."""
         try:
-            image = await self._fetch_and_process(key, image_url)
+            image = await self._fetch_and_process(
+                key, image_url, before_decode=shared.before_decode
+            )
             self._cache_put(key, image)
             return image
         finally:
             self._inflight.pop(key, None)
 
+    @staticmethod
+    async def _allow_shared_decode(
+        task: asyncio.Task[Image.Image],
+        shared: _SharedLoad,
+        decode_gate: DecodeGate | None,
+    ) -> None:
+        """Let a shared load decode once this caller may hold the decoded image.
+
+        A gated caller waits for the fetch and then for its gate. It allows the
+        decode however it stops waiting, so the load never waits for a caller
+        that has gone.
+        """
+        try:
+            if decode_gate is not None and not shared.may_decode.is_set():
+                fetched = asyncio.ensure_future(shared.fetched.wait())
+                try:
+                    await asyncio.wait(
+                        {fetched, task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    fetched.cancel()
+                if not task.done():
+                    await decode_gate()
+        finally:
+            shared.may_decode.set()
+
     async def _read_and_convert_nixl_image(
-        self, metadata: Dict[str, Any]
+        self, metadata: Dict[str, Any], decode_gate: DecodeGate | None = None
     ) -> Image.Image:
         """Read decoded image via NIXL and convert numpy array to PIL Image."""
         assert self._nixl_connector is not None
+        if decode_gate is not None:
+            await decode_gate()
         arr = await read_decoded_media_via_nixl(self._nixl_connector, metadata)
         if arr.ndim == 3 and arr.shape[-1] == 1:
             arr = arr.squeeze(axis=-1)
@@ -510,6 +568,7 @@ class ImageLoader:
         cache_scope: str | None = None,
         max_pixels: int | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
+        decode_gate: DecodeGate | None = None,
     ) -> Image.Image:
         """Load one image, optionally with a request-specific remaining pixel budget.
 
@@ -521,6 +580,9 @@ class ImageLoader:
         images were converted with the loader's own, so such a load neither
         reads nor fills the converted-image cache. The shared cache holds
         encoded bytes and is still used.
+
+        ``decode_gate`` is awaited after the image is fetched and before it is
+        decoded; a cached image needs neither.
         """
         private_fetch = max_pixels is not None
         if self._max_pixels is not None:
@@ -544,7 +606,7 @@ class ImageLoader:
 
             if key is None or to_rgb is not None:
                 return await self._fetch_and_process(
-                    key, normalized_url, max_pixels, to_rgb
+                    key, normalized_url, max_pixels, to_rgb, before_decode=decode_gate
                 )
 
             cached = self._cached_image(key, max_pixels)
@@ -557,19 +619,26 @@ class ImageLoader:
                 return cached
 
             if private_fetch:
-                image = await self._fetch_and_process(key, normalized_url, max_pixels)
+                image = await self._fetch_and_process(
+                    key, normalized_url, max_pixels, before_decode=decode_gate
+                )
                 self._cache_put(key, image)
                 return image
 
             if key not in self._inflight:
-                task = asyncio.create_task(self._fetch_and_cache(key, normalized_url))
+                shared = _SharedLoad()
+                task = asyncio.create_task(
+                    self._fetch_and_cache(key, normalized_url, shared)
+                )
                 # Suppress "exception was never retrieved" if all waiters cancel
                 task.add_done_callback(
                     lambda t: t.exception() if not t.cancelled() else None
                 )
-                self._inflight[key] = task
+                self._inflight[key] = (task, shared)
 
-            return await asyncio.shield(self._inflight[key])
+            task, shared = self._inflight[key]
+            await self._allow_shared_decode(task, shared, decode_gate)
+            return await asyncio.shield(task)
 
         if scheme == "data":
             # Inline images repeat across the turns of a conversation, so key
@@ -601,6 +670,8 @@ class ImageLoader:
                         decode_data_uri, normalized_url, max_bytes=max_bytes
                     )
                     image_data = BytesIO(image_bytes)
+                if decode_gate is not None:
+                    await decode_gate()
                 image = await self._open_image(
                     image_data, max_pixels, to_rgb or self._to_rgb
                 )
@@ -647,6 +718,7 @@ class ImageLoader:
         preserve_uuid_slots: Literal[False] = False,
         cache_scope: str | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
+        decode_gate: DecodeGate | None = None,
     ) -> list[Image.Image]:
         ...
 
@@ -658,6 +730,7 @@ class ImageLoader:
         preserve_uuid_slots: Literal[True],
         cache_scope: str | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
+        decode_gate: DecodeGate | None = None,
     ) -> list[Image.Image | None]:
         ...
 
@@ -668,6 +741,7 @@ class ImageLoader:
         preserve_uuid_slots: bool = False,
         cache_scope: str | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
+        decode_gate: DecodeGate | None = None,
     ) -> list[Any]:
         """
         Load a batch of images from multimodal data items.
@@ -685,6 +759,8 @@ class ImageLoader:
             cache_scope: Stable session or request identifier used when
                 DYN_MM_IMAGE_CACHE_SESSION_SCOPED is enabled.
             to_rgb: Request-specific conversion for URL images; see load_image.
+            decode_gate: Awaited after an image is fetched and before it is
+                decoded, or before a frontend-decoded image is read.
 
         Returns:
             Loaded images, with None for UUID-only cache slots
@@ -713,7 +789,12 @@ class ImageLoader:
                 url = item[URL_VARIANT_KEY]
                 slot_to_future_idx.append(len(image_futures))
                 image_futures.append(
-                    self.load_image(url, cache_scope=cache_scope, to_rgb=to_rgb)
+                    self.load_image(
+                        url,
+                        cache_scope=cache_scope,
+                        to_rgb=to_rgb,
+                        decode_gate=decode_gate,
+                    )
                 )
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
@@ -726,7 +807,9 @@ class ImageLoader:
                     if self._nixl_connector is None:
                         raise RuntimeError("NIXL connector is not initialized")
                     slot_to_future_idx.append(len(image_futures))
-                    image_futures.append(self._read_and_convert_nixl_image(metadata))
+                    image_futures.append(
+                        self._read_and_convert_nixl_image(metadata, decode_gate)
+                    )
                 else:
                     logger.error(
                         "Received Decoded multimodal data but enable_frontend_decoding=False. "

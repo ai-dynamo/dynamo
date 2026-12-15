@@ -223,11 +223,15 @@ async def test_load_audio_batch_limits_concurrency_and_preserves_order(
             await release[index].wait()
             completion_order.append(index)
             finished[index].set()
-            return index, 16000
+            return (index, 16000), "audio item"
         finally:
             active -= 1
 
-    monkeypatch.setattr(loader, "_load_audio", load)
+    async def decode(content, source):
+        return content
+
+    monkeypatch.setattr(loader, "_fetch_audio", load)
+    monkeypatch.setattr(loader, "_decode_audio", decode)
     batch = asyncio.create_task(loader.load_audio_batch(list(range(6))))
     try:
         for event in started[:4]:
@@ -244,6 +248,44 @@ async def test_load_audio_batch_limits_concurrency_and_preserves_order(
         result = await asyncio.wait_for(batch, timeout=5)
         assert peak == 4
         assert completion_order == [3, 4, 5, 2, 1, 0]
+        assert result == [(index, 16000) for index in range(6)]
+    finally:
+        batch.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_load_audio_batch_waits_for_the_decode_gate_outside_the_load_limit(
+    monkeypatch,
+) -> None:
+    loader = trt_audio.AudioLoader(1024, UrlValidationPolicy.from_env())
+    fetched = []
+    opened = asyncio.Event()
+
+    async def fetch(item):
+        fetched.append(item)
+        return item, "audio item"
+
+    async def decode(content, source):
+        return content, 16000
+
+    async def gate():
+        await opened.wait()
+
+    monkeypatch.setattr(loader, "_fetch_audio", fetch)
+    monkeypatch.setattr(loader, "_decode_audio", decode)
+    batch = asyncio.create_task(
+        loader.load_audio_batch(list(range(6)), decode_gate=gate)
+    )
+    try:
+        for _ in range(20):
+            await asyncio.sleep(0)
+        # Clips waiting at the gate do not hold the four load places.
+        assert sorted(fetched) == list(range(6))
+        assert not batch.done()
+
+        opened.set()
+        result = await asyncio.wait_for(batch, timeout=5)
         assert result == [(index, 16000) for index in range(6)]
     finally:
         batch.cancel()
@@ -269,7 +311,7 @@ async def test_load_audio_batch_cancels_pending_loads_on_error(
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(loader, "_load_audio", load)
+    monkeypatch.setattr(loader, "_fetch_audio", load)
     with pytest.raises(HttpStatusError) as excinfo:
         await asyncio.wait_for(loader.load_audio_batch(["bad", "blocked"]), timeout=5)
     assert excinfo.value is error
@@ -424,7 +466,9 @@ async def test_client_errors_propagate(error, monkeypatch) -> None:
 
     assert exc_info.value is error
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        [{"Url": "https://example.com/x.png"}], cache_scope="session-42"
+        [{"Url": "https://example.com/x.png"}],
+        cache_scope="session-42",
+        decode_gate=None,
     )
     video_validate.assert_not_awaited()
     video_fetch.assert_not_awaited()
@@ -544,6 +588,84 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
     nvdec.assert_called_once()  # the NVDEC transform ran ...
     assert nvdec.call_args.args[0] == b"h264 bytes"
     load_video.assert_not_awaited()  # ... and the vendor decoder was bypassed
+
+
+@pytest.mark.asyncio
+async def test_video_is_decoded_after_the_decode_gate(monkeypatch) -> None:
+    monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=10,
+        tokenizer=MagicMock(),
+    )
+    order = []
+
+    async def fetch(*args, **kwargs):
+        order.append("fetch")
+        return b"h264 bytes"
+
+    def nvdec(content, num_frames):
+        order.append("decode")
+        return object()
+
+    async def gate():
+        order.append("gate")
+
+    monkeypatch.setattr(mmp, "fetch_bytes", fetch)
+    monkeypatch.setattr(mmp, "probe_video_codec", lambda content: "h264")
+    monkeypatch.setattr(mmp, "should_use_nvdec", lambda codec: True)
+    monkeypatch.setattr(mmp, "_nvdec_video_data", nvdec)
+
+    await processor.process_openai_request(
+        {
+            "multi_modal_data": {
+                "video_url": [{"Url": "http://169.254.169.254/v.mp4"}]
+            },
+            "token_ids": [1],
+        },
+        embeddings=None,
+        ep_disaggregated_params=None,
+        decode_gate=gate,
+    )
+
+    assert order == ["fetch", "gate", "decode"]
+
+
+@pytest.mark.asyncio
+async def test_embedding_file_is_loaded_after_the_decode_gate(monkeypatch) -> None:
+    monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=10,
+        tokenizer=MagicMock(),
+    )
+    order = []
+    content = safetensors_save({"embedding": torch.zeros(2, 3)})
+
+    async def fetch(*args, **kwargs):
+        order.append("fetch")
+        return content
+
+    load = mmp.safetensors_load
+
+    def recording_load(data):
+        order.append("load")
+        return load(data)
+
+    async def gate():
+        order.append("gate")
+
+    monkeypatch.setattr(mmp, "fetch_bytes", fetch)
+    monkeypatch.setattr(mmp, "safetensors_load", recording_load)
+
+    tensor = await processor.load_tensor_from_path_or_url(
+        "http://169.254.169.254/embedding.safetensors", gate
+    )
+
+    assert order == ["fetch", "gate", "load"]
+    assert tensor.shape == (2, 3)
 
 
 def _decoded_frames(n: int = 2, h: int = 4, w: int = 5) -> np.ndarray:

@@ -3,7 +3,7 @@
 
 import asyncio
 import io
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 from urllib.parse import urlparse
 
 import soundfile as sf
@@ -20,6 +20,7 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
+from dynamo.common.multimodal.image_loader import DecodeGate
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 
 
@@ -34,12 +35,22 @@ class AudioLoader:
         self._url_policy = url_policy
         self._semaphore = asyncio.Semaphore(4)
 
-    async def load_audio_batch(self, items: Sequence[Any]) -> list[tuple[Any, int]]:
-        """Load clips in input order, with at most four active loads per loader."""
+    async def load_audio_batch(
+        self, items: Sequence[Any], decode_gate: Optional[DecodeGate] = None
+    ) -> list[tuple[Any, int]]:
+        """Load clips in input order, with at most four active loads per loader.
+
+        ``decode_gate`` is awaited after a clip is fetched and before it is
+        decoded, outside the load limit.
+        """
 
         async def load_one(item: Any) -> tuple[Any, int]:
             async with self._semaphore:
-                return await self._load_audio(item)
+                content, source = await self._fetch_audio(item)
+            if decode_gate is not None:
+                await decode_gate()
+            async with self._semaphore:
+                return await self._decode_audio(content, source)
 
         tasks = [asyncio.create_task(load_one(item)) for item in items]
         try:
@@ -51,7 +62,7 @@ class AudioLoader:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
-    async def _load_audio(self, item: Any) -> tuple[Any, int]:
+    async def _fetch_audio(self, item: Any) -> tuple[bytes, str]:
         url = item.get("Url") if isinstance(item, dict) else item
         source = describe_media_source(url) if isinstance(url, str) else "audio item"
         if not isinstance(url, str):
@@ -76,7 +87,9 @@ class AudioLoader:
             raise HttpStatusError(408, "Timed out loading audio", source) from exc
         except HttpConnectionError as exc:
             raise HttpStatusError(400, "Could not load audio URL", source) from exc
+        return content, source
 
+    async def _decode_audio(self, content: bytes, source: str) -> tuple[Any, int]:
         try:
             waveform, sample_rate = await asyncio.to_thread(
                 self._read_bounded, content, source

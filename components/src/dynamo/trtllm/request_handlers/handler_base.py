@@ -20,8 +20,8 @@ import inspect
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional, Protocol, Union
@@ -298,6 +298,45 @@ class _AbortableTask:
 
     def abort(self) -> None:
         self._task.cancel()
+
+
+class _PreprocessSlot:
+    """A request's hold on one of the engine's preprocessing slots.
+
+    The request takes it before it first decodes media, which an image decode
+    shared with other requests may do from another task, and gives it back once
+    its inputs are preprocessed or the request ends.
+    """
+
+    def __init__(self, slots: asyncio.Semaphore) -> None:
+        self._slots = slots
+        self._lock = asyncio.Lock()
+        self._held = False
+        self._released = False
+
+    async def take(self) -> None:
+        async with self._lock:
+            if self._held or self._released:
+                return
+            await self._slots.acquire()
+            if self._released:
+                # The request ended while it waited.
+                self._slots.release()
+            else:
+                self._held = True
+
+    def release(self) -> None:
+        self._released = True
+        if self._held:
+            self._held = False
+            self._slots.release()
+
+
+def _release_unsubmitted_inputs(inputs: Any) -> None:
+    """Release the shared tensors of preprocessed inputs that generate_async rejected."""
+    multimodal_params = getattr(inputs, "multimodal_params", None)
+    if multimodal_params is not None:
+        multimodal_params.release_handles()
 
 
 @dataclass
@@ -899,6 +938,7 @@ class HandlerBase(BaseGenerativeHandler):
         embeddings: Optional[Union[torch.Tensor, dict]],
         ep_disaggregated_params: Optional[Any],
         epd_metadata: dict,
+        decode_gate: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> Any:
         """
         Prepare input for TRT-LLM generation (handles multimodal/text flows).
@@ -913,6 +953,7 @@ class HandlerBase(BaseGenerativeHandler):
             embeddings: Optional embeddings tensor/dict from encode worker
             ep_disaggregated_params: Optional params from encode worker (EPD flow)
             epd_metadata: Metadata from prefill worker (DECODE optimization)
+            decode_gate: Awaited before media is decoded or loaded into memory
 
         Returns:
             Processed input for TRT-LLM (dict with prompt/token_ids, or raw token_ids)
@@ -969,7 +1010,7 @@ class HandlerBase(BaseGenerativeHandler):
         # PREFILL/ENCODE/AGGREGATED: Process multimodal content if available
         if self.multimodal_processor:
             mm_result = await self.multimodal_processor.process_openai_request(
-                request, embeddings, ep_disaggregated_params
+                request, embeddings, ep_disaggregated_params, decode_gate=decode_gate
             )
             if mm_result:
                 return mm_result
@@ -1092,7 +1133,8 @@ class HandlerBase(BaseGenerativeHandler):
                 nvtx_stages = _nvtx.handler_stages(
                     self.disaggregation_mode.name.lower(), context.id()
                 )
-            async with AsyncExitStack() as slot:
+            slot = _PreprocessSlot(self.engine.preprocess_slots)
+            try:
                 async for chunk in self._generate_locally_impl(
                     request,
                     context,
@@ -1102,6 +1144,8 @@ class HandlerBase(BaseGenerativeHandler):
                     preprocess_slot=slot,
                 ):
                     yield chunk
+            finally:
+                slot.release()
         finally:
             nvtx_stages.close()
             await self._mark_request_finished()
@@ -1113,7 +1157,7 @@ class HandlerBase(BaseGenerativeHandler):
         embeddings: Optional[Union[torch.Tensor, dict]] = None,
         ep_disaggregated_params: Optional[DisaggregatedParams] = None,
         nvtx_stages: Any = _nvtx.NO_STAGES,
-        preprocess_slot: Optional[AsyncExitStack] = None,
+        preprocess_slot: Optional[_PreprocessSlot] = None,
     ) -> AsyncGenerator[dict, None]:
         """
         Generate responses based on the disaggregation mode in the request.
@@ -1123,8 +1167,9 @@ class HandlerBase(BaseGenerativeHandler):
             context: Context object for cancellation handling
             embeddings: Optional tensor or dict containing embeddings for multimodal processing
             ep_disaggregated_params: Optional DisaggregatedParams from encode worker (full EPD flow)
-            preprocess_slot: Holds the request's preprocessing slot until the
-                request is submitted; the caller closes it when the request ends
+            preprocess_slot: Taken before the request decodes media and given back
+                once its inputs are preprocessed; the caller releases it when the
+                request ends
         """
         global _decode_token_cap_warned
 
@@ -1200,19 +1245,30 @@ class HandlerBase(BaseGenerativeHandler):
             epd_metadata,
         ) = self._setup_disaggregated_params_for_mode(request, ep_disaggregated_params)
 
-        if (
-            preprocess_slot is not None
+        # Decoded media is held until it is preprocessed, so a request that
+        # loads media takes its preprocessing slot after fetching the media and
+        # before decoding it.
+        decode_gate = (
+            preprocess_slot.take
+            if preprocess_slot is not None
             and self.multimodal_processor is not None
             and self._request_has_multimodal(request)
-        ):
-            # Decoded media is held until it is preprocessed, so take a
-            # preprocessing slot before decoding it.
-            await preprocess_slot.enter_async_context(self.engine.preprocess_slots)
+            else None
+        )
+        # Nothing cancels a stopped request before its monitor starts below.
+        if decode_gate is not None and (context.is_stopped() or context.is_killed()):
+            return
 
         # Prepare input for generation (handles multimodal/text flows)
         processed_input = await self._prepare_input_for_generation(
-            request, embeddings, ep_disaggregated_params, epd_metadata
+            request,
+            embeddings,
+            ep_disaggregated_params,
+            epd_metadata,
+            decode_gate=decode_gate,
         )
+        if decode_gate is not None and (context.is_stopped() or context.is_killed()):
+            return
 
         # Check if there is an error in the publisher error queue
         publishers_error = (
@@ -1469,9 +1525,10 @@ class HandlerBase(BaseGenerativeHandler):
                         generate_kwargs["inputs"] = await preprocessing
                 # The slot is given back once the inputs are preprocessed.
                 if preprocess_slot is not None:
-                    await preprocess_slot.aclose()
+                    preprocess_slot.release()
                 generation_result = generate_async(**generate_kwargs)
             except RequestError as e:
+                _release_unsubmitted_inputs(generate_kwargs["inputs"])
                 if (
                     self._engine_death_shutdown is not None
                     or reports_engine_death(e)
@@ -1482,6 +1539,7 @@ class HandlerBase(BaseGenerativeHandler):
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e
             except (ValueError, TypeError, NotImplementedError) as e:
+                _release_unsubmitted_inputs(generate_kwargs["inputs"])
                 if (
                     self._engine_death_shutdown is not None
                     or reports_engine_death(e)

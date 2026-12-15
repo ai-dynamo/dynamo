@@ -41,6 +41,7 @@ from dynamo.common.multimodal.codec_errors import (
     video_decoder_missing,
 )
 from dynamo.common.multimodal.image_loader import (
+    DecodeGate,
     ImageLoader,
     image_cache_scope_from_request,
 )
@@ -359,13 +360,14 @@ class MultimodalRequestProcessor:
         return data
 
     async def load_tensor_from_path_or_url(
-        self, path: str
+        self, path: str, decode_gate: Optional[DecodeGate] = None
     ) -> "torch.Tensor | Dict[str, torch.Tensor]":
         """Load tensors from a local .safetensors path or URL.
 
         Returns a single tensor for single-key files (e.g. LLaVA-NeXT),
         or a dict of tensors for multi-key files (e.g. Maverick/Scout).
-        Only .safetensors format is accepted.
+        Only .safetensors format is accepted. ``decode_gate`` is awaited
+        before the tensors are loaded, after a URL's bytes are fetched.
         """
         parsed = urlparse(path)
         lower_path = parsed.path.lower()
@@ -398,6 +400,8 @@ class MultimodalRequestProcessor:
                     max_bytes=self.max_file_size_bytes,
                     read_timeout=_EMBEDDING_FETCH_READ_TIMEOUT_S,
                 )
+                if decode_gate is not None:
+                    await decode_gate()
                 data = safetensors_load(content)
                 return self._unwrap_safetensors(data)
             except RuntimeError:
@@ -438,6 +442,8 @@ class MultimodalRequestProcessor:
                         f"File size ({file_size // (1024*1024)}MB) exceeds "
                         f"maximum allowed size ({self.max_file_size_bytes // (1024*1024)}MB)"
                     )
+                if decode_gate is not None:
+                    await decode_gate()
                 data = safetensors_load_file(str(resolved_path))
                 return self._unwrap_safetensors(data)
             except RuntimeError:
@@ -496,7 +502,11 @@ class MultimodalRequestProcessor:
         return text, image_urls, embedding_paths
 
     async def process_openai_request(
-        self, request: Dict, embeddings: Any, ep_disaggregated_params: Any
+        self,
+        request: Dict,
+        embeddings: Any,
+        ep_disaggregated_params: Any,
+        decode_gate: Optional[DecodeGate] = None,
     ) -> Optional[Any]:
         """
         Prepare an OpenAI request for TRT-LLM multimodal inference.
@@ -505,6 +515,9 @@ class MultimodalRequestProcessor:
         1. EPD Case 1: Encoder fully processed (has _epd_processed_prompt)
         2. EPD Case 2: NIXL embeddings (embeddings parameter is not None)
         3. PD Flow: Rust pre-tokenized with direct media loading
+
+        ``decode_gate`` is awaited before the request's media is decoded or
+        loaded into memory, and after any fetch.
 
         Returns dict compatible with TRT-LLM's generate_async:
         {
@@ -596,6 +609,8 @@ class MultimodalRequestProcessor:
             logging.info(
                 f"Using NIXL embeddings from encoder: shape={embeddings.shape if hasattr(embeddings, 'shape') else 'N/A'}"
             )
+            if decode_gate is not None:
+                await decode_gate()
 
             # Same structure as PD flow (TRT-LLM expects dict with "image" key)
             image_embeddings = (
@@ -665,6 +680,7 @@ class MultimodalRequestProcessor:
                         pil_images = await self.image_loader.load_image_batch(
                             image_urls,
                             cache_scope=image_cache_scope_from_request(request),
+                            decode_gate=decode_gate,
                         )
                         if pil_images:
                             processed_mm_data["image"] = pil_images
@@ -683,7 +699,7 @@ class MultimodalRequestProcessor:
                 if embedding_paths:
                     try:
                         raw_loaded = [
-                            await self.load_tensor_from_path_or_url(path)
+                            await self.load_tensor_from_path_or_url(path, decode_gate)
                             for path in embedding_paths
                         ]
                         loaded_embeddings = []
@@ -773,6 +789,8 @@ class MultimodalRequestProcessor:
                                 policy=self._url_policy,
                                 max_bytes=self.max_file_size_bytes,
                             )
+                        if decode_gate is not None:
+                            await decode_gate()
                         # Dual decode path: H.264/H.265 via NVDEC (hardware); other
                         # codecs via the vendor cv2 loader. NVDEC failure falls back.
                         nvdec_video = None
@@ -816,6 +834,9 @@ class MultimodalRequestProcessor:
                                         cause=str(exc),
                                     ) from exc
                     else:
+                        # This loader fetches and decodes in one call.
+                        if decode_gate is not None:
+                            await decode_gate()
                         try:
                             videos.append(
                                 await async_load_video(
@@ -868,7 +889,7 @@ class MultimodalRequestProcessor:
 
             if audio_items:
                 processed_mm_data["audio"] = await self.audio_loader.load_audio_batch(
-                    audio_items
+                    audio_items, decode_gate=decode_gate
                 )
                 logging.debug("Loaded %d audio clip(s)", len(audio_items))
 
