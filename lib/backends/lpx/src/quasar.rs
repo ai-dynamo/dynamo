@@ -28,10 +28,48 @@ const MAX_REQUEST_ID: u64 = 0x7FFF_FFFF;
 const FULL: &str = "draft session capacity is occupied";
 /// Below this temperature vLLM decodes greedily.
 const GREEDY_TEMPERATURE: f64 = 1e-5;
+/// vLLM raises a positive temperature below this value to this value.
+const MIN_TEMPERATURE: f64 = 1e-2;
 /// The limit of one status request and of one connect attempt.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The time between two status requests.
 const READY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The sampling values of a request, as vLLM uses them.
+struct Sampling {
+    temperature: f64,
+    top_p: f64,
+    top_k: i32,
+}
+
+impl Sampling {
+    /// Applies the rules of the vLLM sampling parameters to the values of a
+    /// request. vLLM gets the temperature and `top_p` as 32-bit floats and
+    /// uses them as 64-bit floats. It raises a positive temperature below
+    /// 0.01 to 0.01. After that, a temperature below 1e-5 is greedy decoding,
+    /// which ignores `top_p` and `top_k`.
+    ///
+    /// The draft decoder and the digest must have the values after these
+    /// rules. If not, the target decoder computes a different digest for the
+    /// same request and refuses the session.
+    fn as_vllm_uses(temperature: Option<f32>, top_p: Option<f32>, top_k: Option<i32>) -> Self {
+        let mut temperature = f64::from(temperature.unwrap_or(1.0));
+        let mut top_p = f64::from(top_p.unwrap_or(1.0));
+        let mut top_k = top_k.unwrap_or(0).max(0);
+        if temperature > 0.0 && temperature < MIN_TEMPERATURE {
+            temperature = MIN_TEMPERATURE;
+        }
+        if temperature < GREEDY_TEMPERATURE {
+            top_p = 1.0;
+            top_k = 0;
+        }
+        Self {
+            temperature,
+            top_p,
+            top_k,
+        }
+    }
+}
 
 /// The prompt and the sampling values of one session.
 ///
@@ -59,15 +97,11 @@ impl Prompt {
             .stop_conditions
             .max_tokens
             .ok_or_else(|| invalid_argument("a draft session needs max_tokens"))?;
-        // vLLM gets the two values as 32-bit floats and hashes them as 64-bit
-        // floats.
-        let temperature = f64::from(sampling.temperature.unwrap_or(1.0));
-        let mut top_p = f64::from(sampling.top_p.unwrap_or(1.0));
-        let mut top_k = sampling.top_k.unwrap_or(0).max(0);
-        if temperature < GREEDY_TEMPERATURE {
-            top_p = 1.0;
-            top_k = 0;
-        }
+        let Sampling {
+            temperature,
+            top_p,
+            top_k,
+        } = Sampling::as_vllm_uses(sampling.temperature, sampling.top_p, sampling.top_k);
         let mut token_ids = String::with_capacity(request.token_ids.len() * 7 + 2);
         token_ids.push('[');
         for (index, id) in request.token_ids.iter().enumerate() {
@@ -503,6 +537,79 @@ mod tests {
         };
         assert!(prompt(vec![1], SamplingOptions::default(), Some(8)).is_err());
         assert!(prompt(vec![1], seed, None).is_err());
+    }
+
+    /// The digests are the output of the digest function of the LPU plugin
+    /// for the values that vLLM has after its sampling rules. vLLM gets the
+    /// temperature as a 32-bit float: 0.001 and 0.01 are then below 0.01.
+    #[test]
+    fn digest_and_open_frame_follow_the_sampling_rules_of_vllm() {
+        for (temperature, used, top_p, top_k, sha256) in [
+            (
+                0.0,
+                "0.0",
+                "1.0",
+                0,
+                "fc74d65b47623c5813cc059b04494c6b44dd398ed7ce77c0282ee052dbaab869",
+            ),
+            (
+                0.001,
+                "0.01",
+                "0.5",
+                40,
+                "4ebc4fbc37bfb72c85c6841d6e8909797d218b3f7ba27e8fa160a60ada1095a8",
+            ),
+            (
+                0.01,
+                "0.01",
+                "0.5",
+                40,
+                "4ebc4fbc37bfb72c85c6841d6e8909797d218b3f7ba27e8fa160a60ada1095a8",
+            ),
+            (
+                1.0,
+                "1.0",
+                "0.5",
+                40,
+                "b791e83ac65595b4bd31c043d0ee584bb3bb2a40eb1bac835dba0e9a3833f3d7",
+            ),
+        ] {
+            let prompt = prompt(
+                vec![5, 0, 200008],
+                SamplingOptions {
+                    temperature: Some(temperature),
+                    top_p: Some(0.5),
+                    top_k: Some(40),
+                    seed: Some(7),
+                    ..Default::default()
+                },
+                Some(9),
+            )
+            .unwrap();
+            assert_eq!(
+                prompt.canonical(),
+                format!(
+                    r#"{{"max_output_tokens":9,"seed":7,"temperature":{used},"token_ids":[5,0,200008],"top_k":{top_k},"top_p":{top_p}}}"#
+                ),
+                "temperature {temperature}"
+            );
+            assert_eq!(prompt.sha256(), sha256, "temperature {temperature}");
+            // The draft decoder gets the same values as the digest.
+            let frame: Value = serde_json::from_str(&prompt.open_frame(None)).unwrap();
+            assert_eq!(
+                frame,
+                json!({
+                    "version": 2,
+                    "token_ids": [5, 0, 200008],
+                    "temperature": used.parse::<f64>().unwrap(),
+                    "top_p": top_p.parse::<f64>().unwrap(),
+                    "top_k": top_k,
+                    "seed": 7,
+                    "max_output_tokens": 9,
+                }),
+                "temperature {temperature}"
+            );
+        }
     }
 
     #[test]
