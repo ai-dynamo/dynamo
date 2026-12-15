@@ -111,6 +111,8 @@ vllm:
     python_version: "3.14"
     # vLLM-Omni caps transformers below the nightly's; empty skips the Omni layer.
     vllm_omni_ref: ""
+    # Mocker parity tests run against release images only.
+    mocker_parity: false
   # Opt-in runtime variants (render.py --variant <name>). Each entry overlays the
   # matching device block above; keys not set here keep the default values.
   variants:
