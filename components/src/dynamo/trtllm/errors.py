@@ -222,6 +222,9 @@ def guided_decoding_error_to_invalid_argument(
         if not isinstance(schema, dict):
             return None
         nodes = list(_iter_objects(schema))
+        # A nested resource can make xgrammar resolve a different schema node.
+        if any("$id" in node for node in nodes[1:]):
+            return None
         # xgrammar can select a different node for pointers it does not support.
         if any(
             isinstance(ref := node.get("$ref"), str)

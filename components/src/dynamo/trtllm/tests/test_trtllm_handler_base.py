@@ -3572,6 +3572,26 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Schema should be an object or bool, but got 1",
+            ),
+            {
+                "json": {
+                    "node": 1,
+                    "$defs": {
+                        "s": {
+                            "$id": "https://example.com/s",
+                            "node": {"type": "integer"},
+                            "$ref": "#/node",
+                        }
+                    },
+                    "$ref": "#/$defs/s",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:1", "items must be a boolean or an object"
             ),
             {
@@ -3820,6 +3840,7 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "integer-range-without-multiple",
         "integer-exclusive-lower-precision-loss",
         "shape-error-from-wrong-reference-target",
+        "shape-error-in-nested-resource",
         "draft7-tuple-items",
         "invalid-items-type",
         "ecmascript-identity-escape",
