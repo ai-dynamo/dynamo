@@ -4974,14 +4974,10 @@ async fn chat_completions(
         let error_signal = StreamErrorSignal::default();
         let producer_error_signal = error_signal.clone();
         let producer_ctx = ctx.clone();
-        let mut drain_expired = state.service_observer().subscribe_drain_expiry();
+        let drain_expiry = state.service_observer().subscribe_drain_expiry();
         let stream = async_stream::stream! {
             let mut stream = Box::pin(stream);
-            let drain_deadline = async {
-                if drain_expired.wait_for(|expired| *expired).await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            };
+            let drain_deadline = drain_expiry.expired();
             tokio::pin!(drain_deadline);
             let mut events: Vec<Result<Event, axum::Error>> = Vec::with_capacity(4);
             // Starts false when NVTX is off, so the first-token check below never
