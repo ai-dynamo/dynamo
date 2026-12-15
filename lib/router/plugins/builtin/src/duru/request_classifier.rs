@@ -120,7 +120,7 @@ impl DuruInnerState {
         }
     }
 
-    // Ingress and immediate admissions score one root without scanning other roots.
+    // Score one root without scanning other roots.
     fn request_score(&mut self, id: &str, shared: &SharedState, now: Instant) -> Option<f64> {
         let meta = &self.ta.requests.get(id)?.meta;
         if self.ta.in_flight_requests().len() > 0 {
@@ -497,11 +497,13 @@ impl DispatchGate for DuruGate {
             inner.invalidate_gate_cache();
         }
         let config = &self.inner.config;
+        let mut reused = true;
         let ranking = inner
             .ranking
             .take()
             .filter(|r| now < r.valid_until)
             .unwrap_or_else(|| {
+                reused = false;
                 inner.live_u.advance(now);
                 // Settle each running request once, even if many siblings are queued.
                 inner.refresh_in_flight_work(&self.inner, now);
@@ -569,14 +571,33 @@ impl DispatchGate for DuruGate {
             .filter(|at| *at > now)
             .min();
         inner.winner = None;
-        for (index, (id, _, score)) in ranking.candidates.iter().enumerate().rev() {
+        for (index, (id, _, cached_score)) in ranking.candidates.iter().enumerate().rev() {
+            let mut score = *cached_score;
+            // Reuse the order, but a sibling may have streamed enough work to revoke the exception.
+            if reused
+                && let Some(alpha) = config.alpha
+                && DuruPolicy::may_force_admit(Some(alpha), score)
+            {
+                inner.live_u.advance(now);
+                inner.refresh_cache_credit(id, self.inner.block_size);
+                score = inner.request_score(id, &self.inner, now);
+                if !DuruPolicy::may_force_admit(Some(alpha), score)
+                    && let Some(request) = inner.ta.requests.get(id)
+                    && let Some(at) =
+                        inner
+                            .live_u
+                            .next_alpha_crossing(&request.meta.root_id, None, alpha, now)
+                {
+                    hold_until = Some(hold_until.map_or(at, |prev| prev.min(at)));
+                }
+            }
             let decision = inner.ta.check_with_policy(
                 id,
                 &capacities,
                 now,
                 AdmissionOptions {
                     use_resume_ceiling_for_new: ranking.established > 0,
-                    allow_alpha_exception: DuruPolicy::may_force_admit(config.alpha, *score),
+                    allow_alpha_exception: DuruPolicy::may_force_admit(config.alpha, score),
                     allow_timeout_force: false,
                 },
             );
@@ -587,7 +608,7 @@ impl DispatchGate for DuruGate {
                     };
                     if can_dispatch(LaneKey::new(&request.session_id), id, target) {
                         inner.winner =
-                            Some((id.clone(), target, config.quantize_priority(*score), index));
+                            Some((id.clone(), target, config.quantize_priority(score), index));
                         break;
                     }
                     // Capacity changes normally wake the host. A gate-held lane also needs
@@ -744,7 +765,9 @@ pub(crate) fn request_classifier_provider(
 
 #[cfg(test)]
 mod tests {
-    use dynamo_kv_router::plugins::testing::{classify, classify_request};
+    use dynamo_kv_router::plugins::testing::{
+        RequestProgressUpdater, classify, classify_request, request_progress_pair,
+    };
     use std::collections::HashMap;
 
     use super::*;
@@ -986,23 +1009,17 @@ mod tests {
         cancel.cancel();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn sibling_score_counts_streamed_work_once_through_completion() {
-        use dynamo_kv_router::plugins::testing::request_progress_pair;
+    fn child(id: &str) -> SessionContext {
+        SessionContext::new(id.into(), Some("root".into()), None, None)
+    }
 
-        let mut classifier = test_classifier(DuruConfig {
-            backend_priority_scale: Some(1000.0),
-            ..Default::default()
-        });
-        let gate = classifier.dispatch_gate().unwrap();
-        let child = |id: &str| SessionContext::new(id.into(), Some("root".into()), None, None);
-        let worker = WorkerWithDpRank::new(1, 0);
+    async fn start_child(classifier: &mut DuruClassifier, tokens: usize) -> RequestProgressUpdater {
         classify(
-            &mut classifier,
-            classify_request(64, Some("a"), Some(child("a")), None),
+            classifier,
+            classify_request(tokens, Some("a"), Some(child("a")), None),
         )
         .unwrap();
-        let (progress, updater) = request_progress_pair(64);
+        let (progress, updater) = request_progress_pair(tokens);
         classifier
             .inner
             .state
@@ -1015,9 +1032,59 @@ mod tests {
         classifier
             .on_event(ClassifyEvent::Sent {
                 request_id: "a".into(),
-                worker,
+                worker: WorkerWithDpRank::new(1, 0),
             })
             .await;
+        updater
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_alpha_exception_rechecks_sibling_progress() {
+        let mut config = DuruConfig::default();
+        // A fits, but B needs an alpha exception while A is running.
+        config.thunderagent.buffer_per_program = 4000;
+        let mut classifier = test_classifier(config);
+        let gate = classifier.dispatch_gate().unwrap();
+        let updater = start_child(&mut classifier, 2048).await;
+        tokio::time::advance(Duration::from_millis(70)).await;
+        let b = child("b");
+        classify(
+            &mut classifier,
+            classify_request(64, Some("b"), Some(b.clone()), None),
+        )
+        .unwrap();
+        let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
+        // The score exceeds alpha, but the host cannot dispatch yet.
+        let mut tried = false;
+        gate.prepare(&mut |_, _, _| {
+            tried = true;
+            false
+        });
+        assert!(tried);
+        assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
+
+        tokio::time::advance(Duration::from_millis(10)).await;
+        updater.update_context_tokens(2049);
+        gate.prepare(&mut |_, _, _| true);
+        // The cached order is still valid, but U is now 80 / 102.4.
+        let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
+            panic!("sibling work must prevent forced admission and schedule a recheck");
+        };
+        assert!(wake > Instant::now() && wake < Instant::now() + Duration::from_millis(90));
+        tokio::time::advance(wake - Instant::now()).await;
+        gate.prepare(&mut |_, _, _| true);
+        assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sibling_score_counts_streamed_work_once_through_completion() {
+        let mut classifier = test_classifier(DuruConfig {
+            backend_priority_scale: Some(1000.0),
+            ..Default::default()
+        });
+        let gate = classifier.dispatch_gate().unwrap();
+        let worker = WorkerWithDpRank::new(1, 0);
+        let updater = start_child(&mut classifier, 64).await;
         tokio::time::advance(Duration::from_millis(200)).await;
         updater.update_context_tokens(164);
 
