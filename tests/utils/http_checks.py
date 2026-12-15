@@ -1,15 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reusable HTTP response predicates for test process readiness checks."""
+"""Reusable HTTP helpers for test process readiness checks."""
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Mapping
 from typing import Any
 
 import requests
+
+
+def frontend_instances_url(
+    port: int, env: Mapping[str, str] | None, *, host: str = "localhost"
+) -> str:
+    """Build the discovery probe for the frontend process's environment."""
+    frontend_env = os.environ if env is None else env
+    path = frontend_env.get("DYN_HTTP_SVC_HEALTH_PATH", "/health")
+    return f"http://{host}:{port}{path}?instances=true"
 
 
 def _json_mapping(response: requests.Response) -> Mapping[str, Any] | None:

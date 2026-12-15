@@ -12,11 +12,32 @@ from tests.utils.http_checks import (
     check_health_ready,
     check_http_ok,
     check_model_registered,
+    frontend_instances_url,
     model_registered,
     models_available,
 )
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
+
+def test_frontend_instances_probe_uses_effective_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DYN_HTTP_SVC_HEALTH_PATH", "/parent-health")
+    assert (
+        frontend_instances_url(8000, None)
+        == "http://localhost:8000/parent-health?instances=true"
+    )
+    assert (
+        frontend_instances_url(8000, {})
+        == "http://localhost:8000/health?instances=true"
+    )
+    assert (
+        frontend_instances_url(
+            8000, {"DYN_HTTP_SVC_HEALTH_PATH": "/healthz"}, host="127.0.0.1"
+        )
+        == "http://127.0.0.1:8000/healthz?instances=true"
+    )
 
 
 class StubResponse:

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from tests.utils.constants import DefaultPort
+from tests.utils.http_checks import frontend_instances_url
 from tests.utils.managed_process import ManagedProcess
 from tests.utils.payloads import BasePayload, check_health_generate, check_models_api
 
@@ -222,14 +223,13 @@ class EngineProcess(ManagedProcess):
         if extra_env:
             env.update(extra_env)
 
-        health_path = env.get("DYN_HTTP_SVC_HEALTH_PATH", "/health")
         frontend_checks = [
             (
                 f"http://localhost:{config.frontend_port}/v1/models",
                 check_models_api,
             ),
             (
-                f"http://localhost:{config.frontend_port}{health_path}?instances=true",
+                frontend_instances_url(config.frontend_port, env),
                 check_health_generate,
             ),
         ]

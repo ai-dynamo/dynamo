@@ -15,6 +15,7 @@ import requests
 from openai import APIError
 
 from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME
+from tests.utils.http_checks import frontend_instances_url
 from tests.utils.managed_process import (
     DynamoFrontendProcess as BaseDynamoFrontendProcess,
 )
@@ -237,11 +238,12 @@ def wait_for_worker_request_id(
 
 
 def wait_for_endpoint_instances(
-    frontend_port: int,
+    frontend: DynamoFrontendProcess,
     expected_counts: dict[tuple[str, str], int],
     max_wait_time: float = 10.0,
 ) -> None:
     """Wait until the frontend's discovery view contains every required endpoint."""
+    url = frontend_instances_url(frontend.frontend_port, frontend.env)
     deadline = time.monotonic() + max_wait_time
     last_counts: dict[tuple[str, str], int] = {}
     last_error: Exception | None = None
@@ -249,10 +251,7 @@ def wait_for_endpoint_instances(
 
     while time.monotonic() < deadline:
         try:
-            response = requests.get(
-                f"http://localhost:{frontend_port}/health?instances=true",
-                timeout=1,
-            )
+            response = requests.get(url, timeout=1)
             response.raise_for_status()
             instances = response.json().get("instances", [])
             last_counts = {}
@@ -279,7 +278,7 @@ def wait_for_endpoint_instances(
 
 
 def wait_for_endpoint_instance_reduction(
-    frontend_port: int,
+    frontend: DynamoFrontendProcess,
     endpoint: tuple[str, str],
     previous_count: int,
     max_wait_time: float = 10.0,
@@ -290,6 +289,7 @@ def wait_for_endpoint_instance_reduction(
             f"Cannot observe removal of {endpoint}: initial count was {previous_count}"
         )
 
+    url = frontend_instances_url(frontend.frontend_port, frontend.env)
     deadline = time.monotonic() + max_wait_time
     last_count = previous_count
     last_error: Exception | None = None
@@ -297,10 +297,7 @@ def wait_for_endpoint_instance_reduction(
 
     while time.monotonic() < deadline:
         try:
-            response = requests.get(
-                f"http://localhost:{frontend_port}/health?instances=true",
-                timeout=1,
-            )
+            response = requests.get(url, timeout=1)
             response.raise_for_status()
             instances = response.json().get("instances", [])
             last_count = sum(

@@ -15,6 +15,7 @@ import requests
 
 from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME, QWEN, DynamoPortRange
 from tests.utils.gpu_args import build_gpu_mem_args
+from tests.utils.http_checks import frontend_instances_url
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import SGLangSpecDecodeMetricsPayload, check_models_api
 from tests.utils.port_utils import allocate_port, deallocate_ports
@@ -77,7 +78,7 @@ def _sglang_graceful_shutdown(
     """Keep the failed worker alive until the request outcome is observable."""
     endpoint = ("backend", "generate")
     response = requests.get(
-        f"http://localhost:{frontend.frontend_port}/health?instances=true",
+        frontend_instances_url(frontend.frontend_port, frontend.env),
         timeout=1,
     )
     response.raise_for_status()
@@ -102,7 +103,7 @@ def _sglang_graceful_shutdown(
     try:
         parent.terminate()
         wait_for_endpoint_instance_reduction(
-            frontend.frontend_port,
+            frontend,
             endpoint,
             previous_count,
         )
@@ -557,7 +558,7 @@ def test_request_migration_sglang_aggregated(
             logger.info("Worker 1 PID: %s", worker1.get_pid())
             logger.info("Worker 2 PID: %s", worker2.get_pid())
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("backend", "generate"): 2},
             )
 
@@ -652,7 +653,7 @@ def test_request_migration_sglang_kv_transfer(
             logger.info("Decode Worker 1 PID: %s", decode1.get_pid())
             logger.info("Decode Worker 2 PID: %s", decode2.get_pid())
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("prefill", "generate"): 1, ("backend", "generate"): 2},
             )
             baseline_transfer_count, baseline_total_mb = get_sglang_kv_transfer_metrics(
@@ -765,7 +766,7 @@ def test_request_migration_sglang_decode(
             logger.info("Decode Worker 1 PID: %s", decode1.get_pid())
             logger.info("Decode Worker 2 PID: %s", decode2.get_pid())
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("prefill", "generate"): 1, ("backend", "generate"): 2},
             )
 
@@ -842,7 +843,7 @@ def test_request_migration_sglang_spec_decoding(
         )
         with managed_processes_concurrently(worker1, worker2):
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("backend", "generate"): 2},
             )
 

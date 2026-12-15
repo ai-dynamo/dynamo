@@ -407,7 +407,7 @@ def test_request_migration_trtllm_aggregated(
             logger.info("Worker 1 PID: %s", worker1.get_pid())
             logger.info("Worker 2 PID: %s", worker2.get_pid())
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("backend", "generate"): 2},
             )
 
@@ -503,7 +503,7 @@ def test_request_migration_trtllm_kv_transfer(
             logger.info("Decode Worker 1 PID: %s", decode1.get_pid())
             logger.info("Decode Worker 2 PID: %s", decode2.get_pid())
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("prefill", "generate"): 1, ("backend", "generate"): 2},
             )
 
@@ -622,7 +622,7 @@ def test_request_migration_trtllm_decode(
             logger.info("Decode Worker 1 PID: %s", decode1.get_pid())
             logger.info("Decode Worker 2 PID: %s", decode2.get_pid())
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("prefill", "generate"): 1, ("backend", "generate"): 2},
             )
 
