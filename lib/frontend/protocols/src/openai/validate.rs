@@ -1789,7 +1789,6 @@ mod tests {
             }
         }
 
-        // The empty list does not hide behind another constraint either.
         let request: NvCreateCompletionRequest = serde_json::from_value(json!({
             "model": "test",
             "prompt": "answer:",
