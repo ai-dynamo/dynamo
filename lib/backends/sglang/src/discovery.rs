@@ -185,6 +185,9 @@ const RECURRENT_STATE_MODEL_TYPES: &[&str] = &[
     "falcon_mamba",
     "kimi_linear",
     "glm5_next",
+    // Short-convolution state on every checkpoint (`mamba2_config`).
+    "inkling_model",
+    "inkling_mm_model",
 ];
 
 /// Per-layer kinds that carry recurrent state rather than a KV cache.
@@ -197,6 +200,10 @@ const RECURRENT_LAYER_TYPES: &[&str] = &[
     "kda",
     "lightning",
 ];
+
+/// MiniCPM-SALA names its per-layer mixers in `mixer_types`; SGLang treats the
+/// lightning-attention spellings as linear-attention layers.
+const LIGHTNING_MIXER_TYPES: &[&str] = &["lightning", "lightning_attn", "lightning-attn"];
 
 /// Whether SGLang's prefix tree for this model holds recurrent state.
 ///
@@ -215,6 +222,12 @@ pub(crate) fn config_has_recurrent_state(config: &serde_json::Value) -> bool {
             .into_iter()
             .flatten()
             .filter_map(|v| v.as_str());
+        let mixer_types = config
+            .get("mixer_types")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str());
         let hybrid_pattern = config
             .get("hybrid_override_pattern")
             .and_then(|v| v.as_str());
@@ -222,6 +235,9 @@ pub(crate) fn config_has_recurrent_state(config: &serde_json::Value) -> bool {
             || layer_types
                 .into_iter()
                 .any(|kind| RECURRENT_LAYER_TYPES.contains(&kind))
+            || mixer_types
+                .into_iter()
+                .any(|kind| LIGHTNING_MIXER_TYPES.contains(&kind))
             || hybrid_pattern.is_some_and(|pattern| pattern.contains('M'))
             || bailing_has_linear_layers(config)
             || granite_defaults_to_mamba(model_type, config)
@@ -496,6 +512,12 @@ mod tests {
             // Granite without `layer_types` takes SGLang's mostly-Mamba default.
             json!({"model_type": "granitemoehybrid"}),
             json!({"model_type": "granitemoehybrid", "layer_types": null}),
+            // Inkling keeps short-convolution state; its fields name neither layer kind.
+            json!({"model_type": "inkling_mm_model", "text_config": {"model_type": "inkling_model", "use_sconv": true}}),
+            json!({"model_type": "inkling_model"}),
+            // MiniCPM-SALA lists its linear layers under `mixer_types`.
+            json!({"model_type": "minicpm_sala", "mixer_types": ["minicpm4", "lightning-attn"]}),
+            json!({"model_type": "minicpm_sala", "mixer_types": ["lightning"]}),
         ];
         for config in recurrent {
             assert!(config_has_recurrent_state(&config), "{config}");
@@ -507,6 +529,8 @@ mod tests {
             json!({"model_type": "bailing_hybrid", "linear_layer_ids": []}),
             json!({"model_type": "bailing_hybrid", "layer_group_size": 1}),
             json!({"model_type": "bailing_hybrid", "layer_group_size": [0, 0]}),
+            json!({"model_type": "minicpm_sala"}),
+            json!({"model_type": "minicpm_sala", "mixer_types": ["minicpm4"]}),
             json!({"model_type": "deepseek_v3"}),
         ];
         for config in attention_only {
