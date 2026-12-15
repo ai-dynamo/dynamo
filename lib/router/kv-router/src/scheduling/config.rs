@@ -881,7 +881,7 @@ impl KvRouterConfig {
         Ok(())
     }
 
-    fn loaded_policy_config(
+    pub(crate) fn loaded_policy_config(
         &self,
     ) -> Result<
         Option<&super::policy_config::RouterPolicyConfig>,

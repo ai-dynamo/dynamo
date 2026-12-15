@@ -110,6 +110,7 @@ request_classifier:
   parameters:
     alpha: 2.0
     prefill_budget: 256
+    max_history_tokens_per_session: 4096
     thunderagent:
       buffer_per_program: 64
 worker_selection:
@@ -130,6 +131,49 @@ request_classifier:
 "#,
     );
     assert!(registry.resolve_plugins(&invalid).is_err());
+}
+
+#[test]
+fn duru_requires_a_single_class_per_profile() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let single = "policy_classes: [{name: standard, quantum: 1}]";
+    let multiple = r#"
+default_policy_class: standard
+policy_classes:
+  - {name: standard, quantum: 1}
+  - {name: priority, quantum: 4}
+"#;
+    let model = r#"
+models:
+  example:
+    default_policy_class: standard
+    policy_classes:
+      - {name: standard, quantum: 1}
+      - {name: priority, quantum: 4}
+"#;
+    let resolve = |classifier: &str, profile: &str| {
+        let (_file, config) = config(&format!(
+            "request_classifier:\n  type: {classifier}\n{profile}\n"
+        ));
+        registry.resolve_plugins(&config)
+    };
+
+    resolve(
+        "duru",
+        &format!("{single}\nmodels:\n  example:\n    {single}"),
+    )
+    .unwrap();
+    resolve("thunderagent", multiple).unwrap();
+    for profile in [multiple, model] {
+        let error = resolve("duru", profile)
+            .err()
+            .expect("two classes must fail");
+        assert!(
+            error.to_string().contains("one policy class per profile"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

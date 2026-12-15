@@ -200,6 +200,15 @@ impl RouterPolicyConfig {
         self.request_classifier.as_ref()
     }
 
+    pub(crate) fn max_policy_classes(&self) -> usize {
+        self.root
+            .iter()
+            .chain(self.models.values())
+            .map(|profile| profile.classes().len())
+            .max()
+            .unwrap_or(1)
+    }
+
     /// Whether this document configures queue policy profiles.
     pub fn has_routing_profiles(&self) -> bool {
         self.root.is_some() || !self.models.is_empty()

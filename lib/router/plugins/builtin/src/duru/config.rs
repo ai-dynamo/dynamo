@@ -26,6 +26,8 @@ pub struct DuruConfig {
     /// Prefill chunk budget used for five-step lookahead on zero-work roots and coarse
     /// standalone work estimation.
     pub prefill_budget: usize,
+    /// Token budget for distinct logical prefix blocks retained per session.
+    pub max_history_tokens_per_session: usize,
     /// Optional fixed cluster worker capacity `G` for `LiveU` entitlement accounting.
     /// When omitted, uses the live worker count from the capacity snapshot (minimum 1).
     pub capacity_override: Option<f64>,
@@ -55,6 +57,7 @@ impl Default for DuruConfig {
             alpha: Some(1.0),
             calibration_path: None,
             prefill_budget: 512,
+            max_history_tokens_per_session: 100_000_000,
             capacity_override: None,
             fallback_prefill_ms_per_token: 0.05,
             fallback_decode_ms_per_step: 15.0,
@@ -150,6 +153,7 @@ mod tests {
         assert!(DuruConfig::default().validate().is_ok());
         let disabled: DuruConfig = serde_json::from_str(r#"{"alpha":null}"#).unwrap();
         assert_eq!(disabled.alpha, None);
+        assert_eq!(disabled.max_history_tokens_per_session, 100_000_000);
 
         let bad_alpha = DuruConfig {
             alpha: Some(0.0),

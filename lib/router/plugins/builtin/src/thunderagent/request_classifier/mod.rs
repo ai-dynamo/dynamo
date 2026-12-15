@@ -25,7 +25,7 @@ use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
 use thiserror::Error;
 
-use self::scheduler::{RequestRegistration, State};
+use self::scheduler::{RequestRegistration, ResumePolicy, State};
 use super::{ConfigError, ThunderAgentConfig};
 
 /// How long one capacity snapshot serves gate checks before it is rebuilt from the host's
@@ -90,27 +90,40 @@ pub(crate) enum ThunderAgentError {
     RequestLimitExceeded { limit: usize },
 }
 
+pub(crate) struct WorkerCapacityCache {
+    provider: Arc<dyn WorkerCapacityProvider>,
+    cached: Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>,
+}
+
+impl WorkerCapacityCache {
+    pub(crate) fn new(provider: Arc<dyn WorkerCapacityProvider>) -> Self {
+        Self {
+            provider,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<WorkerCapacitySnapshot> {
+        let now = Instant::now();
+        let mut cache = self.cached.lock();
+        if let Some((taken_at, snapshot)) = cache.as_ref()
+            && now.saturating_duration_since(*taken_at) < CAPACITY_SNAPSHOT_TTL
+        {
+            return Arc::clone(snapshot);
+        }
+        let snapshot = self.provider.snapshot();
+        *cache = Some((now, Arc::clone(&snapshot)));
+        snapshot
+    }
+}
+
 struct Inner {
     state: Mutex<State>,
-    capacity_provider: Arc<dyn WorkerCapacityProvider>,
-    capacity_cache: Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>,
+    capacity_cache: WorkerCapacityCache,
     recheck: OnceLock<DispatchRecheck>,
 }
 
 impl Inner {
-    fn capacities(&self) -> Arc<WorkerCapacitySnapshot> {
-        let now = Instant::now();
-        let mut cache = self.capacity_cache.lock();
-        if let Some((taken_at, snapshot)) = cache.as_ref()
-            && now.duration_since(*taken_at) < CAPACITY_SNAPSHOT_TTL
-        {
-            return Arc::clone(snapshot);
-        }
-        let snapshot = self.capacity_provider.snapshot();
-        *cache = Some((now, Arc::clone(&snapshot)));
-        snapshot
-    }
-
     /// Wakes the router queue so held heads are asked again.
     fn notify(&self) {
         if let Some(recheck) = self.recheck.get() {
@@ -128,7 +141,7 @@ impl Inner {
         let debug_enabled = tracing::enabled!(target: "thunderagent", tracing::Level::DEBUG);
         // The snapshot is taken before the ledger lock, so a cache miss, O(workers), does
         // not hold up the actor's `check`.
-        let capacities = self.capacities();
+        let capacities = self.capacity_cache.snapshot();
         let telemetry = {
             let mut state = self.state.lock();
             if !state.requests.contains_key(request_id) {
@@ -174,9 +187,8 @@ impl ThunderAgentClassifier {
         );
         Ok(Self {
             inner: Arc::new(Inner {
-                state: Mutex::new(State::new(config)),
-                capacity_provider,
-                capacity_cache: Mutex::new(None),
+                state: Mutex::new(State::new(config, ResumePolicy::Greedy)),
+                capacity_cache: WorkerCapacityCache::new(capacity_provider),
                 recheck: OnceLock::new(),
             }),
         })
@@ -242,7 +254,7 @@ impl DispatchGate for ThunderAgentGate {
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
             return DispatchDecision::go(None);
         };
-        let capacities = self.inner.capacities();
+        let capacities = self.inner.capacity_cache.snapshot();
         self.inner
             .state
             .lock()
@@ -254,7 +266,7 @@ impl DispatchGate for ThunderAgentGate {
         let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
             return;
         };
-        let capacities = self.inner.capacities();
+        let capacities = self.inner.capacity_cache.snapshot();
         let changed =
             self.inner
                 .state
@@ -340,6 +352,17 @@ mod tests {
             counter.fetch_add(1, Ordering::Relaxed);
         })));
         wakes
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_snapshot_refreshes_at_100_ms() {
+        let cache =
+            WorkerCapacityCache::new(Arc::new(|| Arc::new(WorkerCapacitySnapshot::default())));
+        let first = cache.snapshot();
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert!(Arc::ptr_eq(&first, &cache.snapshot()));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!Arc::ptr_eq(&first, &cache.snapshot()));
     }
 
     #[test]

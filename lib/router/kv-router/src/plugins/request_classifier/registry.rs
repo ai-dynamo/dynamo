@@ -27,12 +27,20 @@ pub type RequestClassifierProvider = Arc<
 
 /// YAML parameters passed to a linked request-classifier provider.
 #[derive(Debug, Clone)]
-pub struct RequestClassifierParameters(serde_yaml::Value);
+pub struct RequestClassifierParameters {
+    parameters: serde_yaml::Value,
+    max_policy_classes: usize,
+}
 
 impl RequestClassifierParameters {
+    /// Largest number of classes in any one policy profile, including model overrides.
+    pub fn max_policy_classes(&self) -> usize {
+        self.max_policy_classes
+    }
+
     /// Deserialize the parameter mapping into the plugin's own configuration type.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, RequestClassifierProviderError> {
-        serde_yaml::from_value(self.0.clone())
+        serde_yaml::from_value(self.parameters.clone())
             .map_err(|source| RequestClassifierProviderError::new(source.to_string()))
     }
 }
@@ -113,7 +121,7 @@ impl RequestClassifierRegistry {
         &self,
         config: &KvRouterConfig,
     ) -> Result<Option<RequestClassifierFactory>, RequestClassifierRegistryError> {
-        let Some(classifier) = config.request_classifier_config().map_err(|source| {
+        let Some(policy) = config.loaded_policy_config().map_err(|source| {
             RequestClassifierRegistryError::Config {
                 source: Box::new(source),
             }
@@ -121,9 +129,13 @@ impl RequestClassifierRegistry {
         else {
             return Ok(None);
         };
+        let Some(classifier) = policy.request_classifier() else {
+            return Ok(None);
+        };
         self.resolve_type_with(
             classifier.classifier_type(),
             classifier.parameters().clone(),
+            policy.max_policy_classes(),
         )
         .map(Some)
     }
@@ -134,6 +146,7 @@ impl RequestClassifierRegistry {
         &self,
         classifier_type: &str,
         parameters: serde_yaml::Value,
+        max_policy_classes: usize,
     ) -> Result<RequestClassifierFactory, RequestClassifierRegistryError> {
         let provider = self.providers.get(classifier_type).ok_or_else(|| {
             RequestClassifierRegistryError::UnknownType {
@@ -141,11 +154,13 @@ impl RequestClassifierRegistry {
                 available: self.available_classifier_types(),
             }
         })?;
-        provider(&RequestClassifierParameters(parameters)).map_err(|source| {
-            RequestClassifierRegistryError::Provider {
-                classifier_type: classifier_type.to_owned(),
-                source,
-            }
+        provider(&RequestClassifierParameters {
+            parameters,
+            max_policy_classes,
+        })
+        .map_err(|source| RequestClassifierRegistryError::Provider {
+            classifier_type: classifier_type.to_owned(),
+            source,
         })
     }
 
