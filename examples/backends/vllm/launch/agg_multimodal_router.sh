@@ -102,22 +102,7 @@ EOF
     esac
 done
 
-case "${MODEL,,}" in
-    *glm-5.3-flash*)
-        python - <<'PY'
-import importlib
-import sys
-
-glm5next_mm = importlib.import_module("vllm.models.glm5next.common.multimodal")
-if hasattr(glm5next_mm, "Glm5NextProfilingProcessor"):
-    sys.exit(
-        "GLM-5.3-Flash images are not supported by the in-process Dynamo vLLM "
-        "worker with this vLLM build. Use a build with Python image processing "
-        "or a different multimodal model."
-    )
-PY
-        ;;
-esac
+python -m dynamo.vllm._compat --model "${MODEL}" ${VLLM_EXTRA_ARGS} "${PASSTHRU_ARGS[@]}"
 
 echo "=== MM-aware Exact KV Routing Launch ==="
 echo "MODEL=${MODEL}"

@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check GLM launcher compatibility before any worker can start."""
-
+import json
 import os
 import subprocess
 import sys
@@ -21,7 +20,19 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("rust_only", [True, False])
-def test_glm_launcher_checks_processor_before_workers(tmp_path, rust_only):
+@pytest.mark.parametrize("model_kind", ["remote_glm", "local_glm", "local_qwen"])
+@pytest.mark.parametrize(
+    "script",
+    [
+        "agg_multimodal_router.sh",
+        "agg_multimodal_router_chat_processor.sh",
+        "xpu/agg_multimodal_router_xpu.sh",
+        "xpu/agg_multimodal_router_chat_processor_xpu.sh",
+    ],
+)
+def test_glm_launcher_checks_processor_before_workers(
+    tmp_path, rust_only, model_kind, script
+):
     package = tmp_path
     for name in ("vllm", "models", "glm5next", "common"):
         package /= name
@@ -30,22 +41,40 @@ def test_glm_launcher_checks_processor_before_workers(tmp_path, rust_only):
     (package / "multimodal.py").write_text(
         "class Glm5NextProfilingProcessor: pass\n" if rust_only else ""
     )
+    model = "zai-org/GLM-5.3-Flash"
+    if model_kind != "remote_glm":
+        checkpoint = tmp_path / (
+            "current"
+            if model_kind == "local_glm"
+            else "glm-5.3-flash-comparison/Qwen3-VL"
+        )
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": [
+                        "Glm5NextForConditionalGeneration"
+                        if model_kind == "local_glm"
+                        else "Qwen3VLForConditionalGeneration"
+                    ]
+                }
+            )
+        )
+        model = str(checkpoint)
+    root = Path(__file__).parents[2]
     (tmp_path / "python").symlink_to(sys.executable)
     env = {
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "PYTHONPATH": str(tmp_path),
+        "PYTHONPATH": f"{tmp_path}:{root / 'components/src'}",
         # Compatible builds stop at the existing port guard, before spawning.
         "DYN_MANAGED_PORTS": "1",
         "DYN_SYSTEM_PORT1": "",
         "NUM_WORKERS": "1",
     }
-    launcher = (
-        Path(__file__).parents[2]
-        / "examples/backends/vllm/launch/agg_multimodal_router.sh"
-    )
+    launcher = root / "examples/backends/vllm/launch" / script
     result = subprocess.run(
-        ["bash", str(launcher), "--model", "zai-org/GLM-5.3-Flash"],
+        ["bash", str(launcher), "--model", model],
         env=env,
         capture_output=True,
         text=True,
@@ -55,7 +84,7 @@ def test_glm_launcher_checks_processor_before_workers(tmp_path, rust_only):
     )
     assert result.returncode != 0
     assert "launching vLLM worker" not in result.stdout
-    if rust_only:
+    if rust_only and model_kind != "local_qwen":
         assert "GLM-5.3-Flash images are not supported" in result.stderr
         assert "DYN_SYSTEM_PORT1" not in result.stderr
     else:

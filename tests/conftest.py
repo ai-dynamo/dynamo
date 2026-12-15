@@ -18,6 +18,7 @@ from tests.hf_cache import (
     _enable_offline_with_mistral_patch,
     _restore_models_dir_env,
 )
+from tests.mm_router.compat import skip_incompatible_glm_items
 from tests.utils.collection_env_guard import (
     collection_env_guard_disabled,
     diff_collection_env,
@@ -403,6 +404,7 @@ def pytest_runtestloop(session: pytest.Session) -> bool | None:
     downloads_ready = False
     if models_dir is None and any(
         "predownload_models" in getattr(item, "fixturenames", ())
+        and item.get_closest_marker("skip") is None
         for item in session.items
     ):
         models = getattr(config, "models_to_download", None)
@@ -724,6 +726,8 @@ def pytest_collection_modifyitems(config, items):
         if deselected:
             config.hook.pytest_deselected(items=deselected)
             items[:] = keep
+
+    skip_incompatible_glm_items(config, items)
 
     # Write test metadata for the GPU orchestrator to read.
     if vram_limit is not None and not config.option.collectonly:
