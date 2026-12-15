@@ -58,13 +58,13 @@ SGLang tests skip on those builds; the skip reason names the change that
 restores exact routing.
 
 vLLM builds whose GLM-5-Next processor is Rust-only (vLLM 0.35.0 and later)
-refuse images on the in-process worker, so the vLLM tests skip on them; the
-skip reason names the change that restores them.
+refuse images on the in-process worker, so the vLLM tests skip on them.
 """
 
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 import math
 import os
@@ -408,7 +408,7 @@ def start_glm_mm_services(
             pytest.skip("exact SGLang image routing needs #17082")
     elif backend == "vllm":
         # Deferred so that collection never imports vLLM.
-        from vllm.models.glm5next.common import multimodal as glm5next_mm
+        glm5next_mm = importlib.import_module("vllm.models.glm5next.common.multimodal")
 
         # This processor refuses every request with media unless vLLM's Rust
         # frontend renders it, which the in-process worker does not do.
