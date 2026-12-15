@@ -96,7 +96,12 @@ impl StageRouter for PrefillRouter {
     /// that must be consumed has to do the same, or the export is lost when
     /// the client stops mid-selection.
     async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPlan> {
-        EncoderHandoff::for_request(request).check_cancellation(request.controller())?;
+        // Only a stopped context can fail this check, so read the handoff
+        // for those alone. `generate` passes the leg, which is never stopped
+        // here.
+        if request.encoder_result.is_some() && request.controller().is_stopped() {
+            EncoderHandoff::for_request(request).check_cancellation(request.controller())?;
+        }
         let Some(binding) = self.binding_for_request(request)? else {
             return Ok(PrefillPlan::Untargeted);
         };
