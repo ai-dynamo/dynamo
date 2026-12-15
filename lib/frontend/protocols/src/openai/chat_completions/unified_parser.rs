@@ -7053,6 +7053,7 @@ pub(crate) mod tests {
         let structured = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         assert!(
@@ -7086,8 +7087,8 @@ pub(crate) mod tests {
         let policy = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             multiple_choices: false,
-            json_answer: false,
         };
         let chunks = vec![
             chunk(r#"{"draft":true} thinking step 1"#, false),
@@ -12915,6 +12916,7 @@ pub(crate) mod tests {
     async fn structured_json_then_reasoning_close_matches_batch_and_streaming() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let raw = r#"{"plan":"check"}</think>{"answer":42}"#;
@@ -16299,6 +16301,7 @@ pub(crate) mod tests {
     async fn muse_spark_structured_response_bare_and_final_json_stay_content() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let cases = [
@@ -16393,6 +16396,7 @@ pub(crate) mod tests {
     async fn structured_response_json_stays_content_at_every_split_for_all_families_and_choices() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for prefill in [
@@ -16512,6 +16516,7 @@ pub(crate) mod tests {
     async fn structured_unopened_channel_prefix_flush_and_progress() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for raw in [" \n", "\"unterminated <think>", "{", "[", "42"] {
@@ -16588,6 +16593,7 @@ pub(crate) mod tests {
     async fn structured_mistral_think_opener_is_not_a_json_root() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for (chunks, want_content, want_reasoning) in [
@@ -16672,6 +16678,7 @@ pub(crate) mod tests {
         assert_eq!(probe.decision(true), Some(UnifiedParserStartingState::None));
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let resolved =
@@ -16763,6 +16770,7 @@ pub(crate) mod tests {
     async fn structured_response_literal_native_markers_match_batch_and_stream() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -16854,6 +16862,7 @@ pub(crate) mod tests {
     fn structured_json_document_is_owned_only_for_native_structured_responses() {
         let structured = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         use UnifiedParserStartingState as State;
@@ -16927,6 +16936,7 @@ pub(crate) mod tests {
     async fn structured_response_channel_markers_in_json_strings_match_batch_and_stream() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -17002,6 +17012,7 @@ pub(crate) mod tests {
      {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -18245,6 +18256,7 @@ mod beam_routing_tests {
         let structured = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let framed = parse_complete_with_policy(

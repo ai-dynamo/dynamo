@@ -2710,8 +2710,11 @@ impl OpenAIPreprocessor {
 
     /// Whether the request constrains the answer to one JSON document: a JSON
     /// `response_format` or a top-level `guided_json`.
-    pub(crate) fn has_json_answer(request: &NvCreateChatCompletionRequest) -> bool {
-        Self::has_structured_response_format(request) || request.common.guided_json.is_some()
+    pub(crate) fn has_json_answer(
+        request: &NvCreateChatCompletionRequest,
+        structured_response: bool,
+    ) -> bool {
+        structured_response || request.common.guided_json.is_some()
     }
 
     /// Match the rendered prompt's reasoning mode before selecting SGLang NativeGrammar.
@@ -6064,8 +6067,8 @@ impl OpenAIPreprocessor {
             // migrate equivalent batch/stream branches together while preserving legacy/v2 behavior.
             let policy = unified_parser::UnifiedRequestPolicy {
                 reasoning_disabled,
-                structured_response: Self::has_structured_response_format(request),
-                json_answer: Self::has_json_answer(request),
+                structured_response: is_structured_response,
+                json_answer: Self::has_json_answer(request, is_structured_response),
                 multiple_choices: request.inner.n.unwrap_or(1) > 1,
             };
             let prefill = policy.resolve_stream_prefill(
@@ -8998,7 +9001,8 @@ impl
                         self.runtime_config.reasoning_parser.clone(),
                     );
                     options.structured_response = Self::has_structured_response_format(&request);
-                    options.json_answer = Self::has_json_answer(&request);
+                    options.json_answer =
+                        Self::has_json_answer(&request, options.structured_response);
                     options.tool_choice = request.inner.tool_choice.clone();
                     options.guided_tool_constraint = guided_tool_constraint.clone();
                     options.parallel_tool_calls = request.inner.parallel_tool_calls;
