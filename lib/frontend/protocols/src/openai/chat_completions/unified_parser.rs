@@ -289,6 +289,10 @@ pub fn needs_tokenizer_check(
 pub struct UnifiedRequestPolicy {
     pub reasoning_disabled: bool,
     pub structured_response: bool,
+    /// The request constrains the answer to one JSON document: a JSON
+    /// `response_format` or a top-level `guided_json`. The parser then keeps
+    /// reasoning and tool markers inside that document's strings.
+    pub json_answer: bool,
     pub multiple_choices: bool,
 }
 
@@ -362,7 +366,10 @@ impl UnifiedRequestPolicy {
         family: &str,
         content: &str,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if !self.structured_response {
+        let inferred = if self.json_answer && StructuredJsonDocument::spans(content) {
+            // Markers in the answer's own document say nothing about the prompt.
+            UnifiedParserStartingState::Response
+        } else if !self.structured_response {
             detect_prefill_with(family, content, quote_aware_parsing())?
         } else if structured_json_response_prefill(family, content, true)?
             == Some(UnifiedParserStartingState::Response)
@@ -407,6 +414,15 @@ enum JsonDocumentScan {
 }
 
 impl StructuredJsonDocument {
+    /// Whether `text` is one JSON document, complete or cut off, and nothing else.
+    fn spans(text: &str) -> bool {
+        match Self::default().scan(text) {
+            JsonDocumentScan::Open => true,
+            JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
+            _ => false,
+        }
+    }
+
     fn scan(&mut self, text: &str) -> JsonDocumentScan {
         for (at, character) in text.char_indices() {
             if !self.started {
@@ -2477,10 +2493,12 @@ impl ChoiceState {
             tool_output_mode,
             guided_streaming,
             argument_framing,
+            dynamo_parsers_v2::ResponseFraming::default(),
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_prefill_cache(
         family: &str,
         tools: &[Tool],
@@ -2488,6 +2506,7 @@ impl ChoiceState {
         tool_output_mode: UnifiedToolOutputMode,
         guided_streaming: bool,
         argument_framing: ArgumentFraming,
+        response_framing: dynamo_parsers_v2::ResponseFraming,
         mut cache: Option<&mut HarmonyPrefill>,
     ) -> anyhow::Result<Self> {
         // The built-in Harmony initializer resets its call counter. Replay consumed
@@ -2565,6 +2584,10 @@ impl ChoiceState {
                 invalid_guided_payload: invalid_guided_payload_policy(guided_streaming),
             })?;
             apply_argument_framing(family, parser.as_mut(), argument_framing)?;
+            // Before any prompt prefix is replayed. A forked Harmony checkpoint cannot
+            // take the call and needs none: a Harmony JSON message body already keeps
+            // markers inside strings.
+            parser.set_response_framing(response_framing)?;
             if let Some(tokens) = harmony_prefix_tokens {
                 // Consumed prompt deltas stay private; token replay preserves literal
                 // delimiter fragments without joining them to generated text.
@@ -3720,7 +3743,7 @@ fn parse_complete_in_mode(
         family == GLM47_UNIFIED_FAMILY && matches!(&effective_mode, UnifiedToolOutputMode::Native);
     let kimi_native = family == KIMI_K3_UNIFIED_FAMILY
         && matches!(&effective_mode, UnifiedToolOutputMode::Native);
-    let retained = glm_native
+    let retained = (glm_native && !(policy.json_answer && StructuredJsonDocument::spans(content)))
         .then(|| glm_trailing_open_call(content))
         .flatten()
         .unwrap_or(content.len());
@@ -3753,6 +3776,9 @@ fn parse_complete_in_mode(
         parser.as_mut(),
         argument_framing(guided_tool_constraint),
     )?;
+    if policy.json_answer {
+        parser.set_response_framing(dynamo_parsers_v2::ResponseFraming::ConstrainedJson)?;
+    }
 
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -4640,6 +4666,11 @@ where
         .filter(|_| family == "gpt_oss" || prefill == UnifiedParserStartingState::Reasoning);
     let has_consumed_harmony_prefix = family == "gpt_oss" && prefill_prefix.is_some();
     let argument_framing = argument_framing(&guided_tool_constraint);
+    let response_framing = if policy.json_answer {
+        dynamo_parsers_v2::ResponseFraming::ConstrainedJson
+    } else {
+        Default::default()
+    };
     let mut harmony_prefill_cache = policy.harmony_prefill_cache(family, prefill_prefix.clone());
     let tools = to_v2_tools(tool_definitions.as_deref());
     stream! {
@@ -5158,6 +5189,15 @@ where
                         {
                             if policy.structured_response {
                                 match original.delta.content.as_ref() {
+                                    // An answer cut off inside a string still owns the markers in it.
+                                    Some(ChatCompletionMessageContent::Text(text))
+                                        if policy.json_answer
+                                            && original.finish_reason.is_some()
+                                            && starts_bare_json(text)
+                                            && StructuredJsonDocument::spans(text) =>
+                                    {
+                                        UnifiedParserStartingState::Response
+                                    }
                                     Some(ChatCompletionMessageContent::Text(text)) => match structured_json_response_prefill(family, text, original.finish_reason.is_some()) {
                                         Ok(Some(state)) => state,
                                         Ok(None) => UnifiedParserStartingState::Reasoning,
@@ -5217,7 +5257,7 @@ where
                         let owns_structured_json = policy
                             .owns_structured_json(choice_prefill.starting_state, &mode)
                             && !records.get(&original.index).is_some_and(|record| record.detoured);
-                        match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, cache) {
+                        match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, response_framing, cache) {
                             Ok(mut state) => {
                                 if let Some(streaming) = kimi_native_tool_call_streaming {
                                     state.stream_kimi_native_tool_calls = streaming;
@@ -6456,6 +6496,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut cache),
         )
         .unwrap();
@@ -6481,6 +6522,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut cache),
         )
         .unwrap();
@@ -6596,6 +6638,7 @@ pub(crate) mod tests {
                     UnifiedToolOutputMode::Native,
                     true,
                     ArgumentFraming::default(),
+                    dynamo_parsers_v2::ResponseFraming::default(),
                     Some(&mut cache),
                 )
                 .unwrap()
@@ -6641,6 +6684,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut other_cache),
         )
         .unwrap();
@@ -6660,6 +6704,7 @@ pub(crate) mod tests {
             },
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut other_cache),
         )
         .unwrap();
@@ -6762,6 +6807,7 @@ pub(crate) mod tests {
                     mode,
                     true,
                     ArgumentFraming::default(),
+                    dynamo_parsers_v2::ResponseFraming::default(),
                     Some(&mut cache),
                 )
                 .unwrap();
@@ -7041,6 +7087,7 @@ pub(crate) mod tests {
             reasoning_disabled: false,
             structured_response: true,
             multiple_choices: false,
+            json_answer: false,
         };
         let chunks = vec![
             chunk(r#"{"draft":true} thinking step 1"#, false),
@@ -16322,6 +16369,24 @@ pub(crate) mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn glm47_cut_off_json_answer_keeps_a_tool_marker_inside_its_string() {
+        let raw = r#"{"note":"<tool_call> more"#;
+        // `response_format`, then a top-level `guided_json`.
+        for structured_response in [true, false] {
+            let policy = UnifiedRequestPolicy {
+                structured_response,
+                json_answer: true,
+                ..Default::default()
+            };
+            let batch =
+                parse_complete_with_policy("glm47", raw, &GuidedToolConstraint::None, &[], policy)
+                    .unwrap();
+            assert_eq!((batch.text.as_str(), batch.reasoning.as_str()), (raw, ""));
+            assert!(batch.tool_calls.is_empty());
+        }
     }
 
     #[tokio::test]
