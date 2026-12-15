@@ -781,6 +781,29 @@ service.
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>frontend</Badge> <Badge intent="note" minimal>router</Badge></span>
 </ParamField>
 
+The next three fields change how the throughput loop sizes a pool and how its result combines with load-based scaling. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. The Planner reads them at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each one addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Throughput-Based Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#throughput-based-scaling) in the Planner design.
+
+<ParamField path="throughput_target_utilization" type="number" default="1.0">
+  Share of the modeled per-replica capacity that throughput sizing plans to use: replicas = `ceil(demand / (throughput_target_utilization × per-replica capacity))`, at least the endpoint floor. The capacity is the request rate that the performance model estimates one replica sustains under the SLA targets. `1.0` sizes at that rate. A value below `1.0` adds headroom. A value above `1.0` plans fewer replicas than the model asks for, for a model that underestimates the capacity. Must be greater than `0` and at most `2`.
+</ParamField>
+
+<ParamField path="throughput_require_eligible_capacity" type="boolean" default="false">
+  What throughput sizing does with a capacity estimate that misses the SLA (no eligible operating point, or a modeled TTFT or ITL above the target). With `false`, the Planner logs a warning and sizes the pool from the estimate. With `true`, the Planner does not size the pool on that throughput tick, and the decision reason is `capacity_misses_sla`.
+
+  While the estimate misses the SLA, the pool has no throughput lower bound. With load-based scaling enabled, the bound is the endpoint floor (at least `1`), so load-based scaling may scale the pool down. With throughput scaling alone, the pool keeps its current replica count. The other pool of a disaggregated deployment is still sized. An estimate at the SLA boundary can flip between throughput ticks.
+</ParamField>
+
+<ParamField path="throughput_mode" type="string" default="floor">
+  How the throughput loop acts next to load-based scaling when both are enabled.
+
+  - `floor`: the replica count sized at a throughput tick is a lower bound that load-based scaling never goes below.
+  - `feedforward`: load-based scaling keeps the replica level, and the sized count only sizes changes. It raises a pool on a load tick where the latency check scales that pool up, or after a throughput tick whose demand rose by at least one replica's share over the mean of the earlier ticks in the last 300 seconds or five throughput intervals, whichever is longer. It is also a scale-down target: on a load tick where every engine of the deployment reports idle, a pool above the target steps down to it, by at most `max_throughput_scaling_replicas`. A sizing is used for at most two throughput intervals. In `disagg` mode the decode pool takes part only while the mean output length times `itl_ms` fits in one throughput interval.
+
+  `feedforward` requires `optimization_target: sla`, `mode` `disagg` or `agg`, `enable_throughput_scaling: true`, and `enable_load_scaling: true`. For the full rules, see [Feedforward Mode](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#feedforward-mode).
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>floor</Badge> <Badge intent="note" minimal>feedforward</Badge></span>
+</ParamField>
+
 ### Load-based scaling
 
 <ParamField path="load_adjustment_interval_seconds" type="integer" default="5">
@@ -806,6 +829,32 @@ service.
 
 <ParamField path="load_min_observations" type="integer" default="5">
   Minimum observations before load-based scaling decisions begin (cold-start threshold).
+</ParamField>
+
+The next four fields gate the decisions of load-based scaling, and the fifth selects the aggregated ITL estimate. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. Each gate works on its own, with no enabling switch. A scale-down request passes the in-flight veto, the spacing, and the hold, in that order; the pool's cooldown then applies to any change that is left. A request that gives up replicas that are still starting meets the gates like a scale-down. A held tick reports the gate's decision reason; with `global_planner_managed_allocation`, the Planner publishes it as a hold at the current replica count unless a replica of the deployment is still starting. The Planner reads the five fields at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each field addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Scale-Down Gates and Cooldown](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#scale-down-gates-and-cooldown) in the Planner design.
+
+<ParamField path="load_scale_down_min_completion_ratio" type="number" default="null">
+  In-flight veto. Blocks load-based scale-downs while in-flight work is growing: over the request-flow window, at least 20 requests arrived and the completed requests are fewer than this fraction of the arrivals. The window is the last 60 seconds, or one reporting interval of the request flow when that is longer. Blocked ticks report the decision reason `scale_down_refused_inflight_growing`. Under `optimization_target: sla`, a pool whose engines are all idle is exempt.
+
+  A live Planner receives the request flow (arrivals, completions, and mean request duration) with the Prometheus traffic pull of throughput ticks only; that pull issues one more query, for the completed requests, when this field or `load_scale_down_spacing_request_factor` is set. When `enable_throughput_scaling` is `false`, this field and `load_scale_down_spacing_request_factor` have no effect, and the Planner logs one warning once it has run without a flow for 300 seconds or two throughput intervals, whichever is longer. With `throughput_metrics_source: router`, the request duration is the mean of `dynamo_component_request_duration_seconds` in the Planner's namespace; while that series has no data, the spacing does not apply. `null` disables the veto. Must be greater than `0` and at most `1`.
+</ParamField>
+
+<ParamField path="load_scale_down_spacing_request_factor" type="number" default="0.0">
+  Minimum time between two load-based scale-downs of the same pool, as a multiple of the observed mean request duration, capped at 600 seconds. Blocked ticks report `scale_down_spacing`. Under `optimization_target: sla`, a pool whose engines are all idle is exempt. The field needs the request flow described under `load_scale_down_min_completion_ratio`; no spacing applies until a request duration is known. `0` disables the spacing. Must be finite and `0` or greater.
+</ParamField>
+
+<ParamField path="load_scale_down_hold_share_ticks" type="number" default="0.0">
+  Number of consecutive load ticks that must request a scale-down of a pool before it is applied, scaled by fleet size: `floor(load_scale_down_hold_share_ticks × G / g)`, where `G` is the GPU count of the ready fleet and `g` the GPU count of one replica of the pool. A result of `0` or `1` adds no delay, so a small fleet is not held. Waiting ticks report `scale_down_pending_consecutive`. Under `optimization_target: sla`, a pool whose engines are all idle is exempt. `0` disables the hold. Must be `0` or greater and at most `100`.
+</ParamField>
+
+<ParamField path="load_scale_cooldown_seconds" type="number" default="0.0">
+  Seconds after a load-based scaling change of a pool during which load-based scaling makes no further change to that pool, scale-ups and idle scale-downs included. Each pool of a disaggregated deployment has its own cooldown: a change of one pool does not hold the other. Held ticks report `scale_cooldown`. A raise to an endpoint floor or to the throughput lower bound is not held, and restarts the cooldown; an aggregated deployment under an `optimization_target` other than `sla` applies its endpoint floor only together with a load decision, so there a held tick delays the raise. When the environment applies none of a change, the cooldown that the change started is cancelled. `0` disables the cooldown. Must be finite and `0` or greater.
+</ParamField>
+
+<ParamField path="load_agg_itl_estimate" type="string" default="worst_case">
+  Aggregated ITL estimate that SLA-mode load scaling compares with `itl_ms`. `worst_case` is the duration of a forward pass that carries a typical prefill. `expected` estimates the mean inter-token latency of a request as `1 / ((1 - s) / T_decode_only + s / T_mixed)`. `T_decode_only` and `T_mixed` are the estimated durations of a decode pass without and with prefill work, and `s` is the share of the decode passes sampled on recent load ticks, one last completed pass per engine and tick, that carried prefill. On average the estimate is at or below the mean inter-token latency. It gets closer as runs of passes with prefill get longer, for example when prompts are prefilled over several passes. When each pass with prefill is followed by a pass without, it is lower, so the Planner scales down sooner than the measured ITL justifies. It falls back to `worst_case` until a decode pass is sampled. Ignored unless `mode` is `agg` and `optimization_target` is `sla`.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>worst_case</Badge> <Badge intent="note" minimal>expected</Badge></span>
 </ParamField>
 
 <ParamField path="prefill_scale_up_queue_tokens" type="integer" default="null">

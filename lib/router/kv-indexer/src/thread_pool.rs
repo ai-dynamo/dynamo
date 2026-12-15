@@ -291,6 +291,12 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
         self.approximate_lru_enabled
     }
 
+    /// How long a recorded routing decision stays in this index: the TTL of
+    /// approximate mode, or the fallback TTL under LRU retention.
+    pub fn approximate_ttl(&self) -> Option<std::time::Duration> {
+        self.prune_manager.as_ref().map(WorkerPruneManager::ttl)
+    }
+
     /// Create a new `ThreadPoolIndexer` wrapping the given backend.
     ///
     /// Spawns `num_workers` OS threads, each running a blocking recv loop
@@ -994,31 +1000,6 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
         })
     }
 
-    fn enqueue_rank_removal(&self, worker: WorkerWithDpRank, task: WorkerTask) {
-        // All mutations for one rank stream use this indexer-lifetime assignment,
-        // so the removal and any subsequent rank restore share one FIFO.
-        let thread_idx = Self::get_or_assign_thread_idx(
-            &self.worker_assignments,
-            &self.worker_assignment_count,
-            worker,
-            self.num_workers,
-        );
-
-        if let Err(error) = self.worker_event_channels[thread_idx].send_removal(
-            task,
-            self.prune_manager.as_ref(),
-            move |manager| manager.remove_worker_dp_rank(worker),
-        ) {
-            tracing::error!(
-                worker_id = worker.worker_id,
-                dp_rank = worker.dp_rank,
-                worker_thread_index = thread_idx,
-                ?error,
-                "Failed to send rank removal task"
-            );
-        }
-    }
-
     async fn remove_worker_across_lanes_and_wait(
         &self,
         worker_id: WorkerId,
@@ -1476,7 +1457,7 @@ impl<T: SyncIndexer> KvIndexerInterface for ThreadPoolIndexer<T> {
         tokens: &[u32],
         lora_name: Option<&str>,
         cache_namespace: Option<&str>,
-        is_eagle: Option<bool>,
+        lookahead_tokens: Option<u32>,
     ) -> Result<OverlapScores, KvRouterError> {
         let sequence = compute_block_hash_for_seq(
             tokens,
@@ -1484,7 +1465,7 @@ impl<T: SyncIndexer> KvIndexerInterface for ThreadPoolIndexer<T> {
             BlockHashOptions {
                 lora_name,
                 cache_namespace,
-                is_eagle,
+                lookahead_tokens,
                 ..Default::default()
             },
         );
@@ -1503,28 +1484,11 @@ impl<T: SyncIndexer> KvIndexerInterface for ThreadPoolIndexer<T> {
         }
     }
 
+    // Waits like `remove_worker`: lookups read the tree inline, not through the lane.
     async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: DpRank) {
-        if self.approximate_lru_enabled {
-            if let Err(error) = self
-                .approximate_lru_client_for_worker(WorkerWithDpRank::new(worker_id, dp_rank))
-                .expect("LRU client is available when LRU is enabled")
-                .reset_rank(WorkerWithDpRank::new(worker_id, dp_rank))
-                .await
-            {
-                tracing::error!(worker_id, dp_rank, %error, "Failed to reset approximate LRU rank");
-            }
-            return;
+        if let Err(error) = self.reset_worker_dp_rank_and_wait(worker_id, dp_rank).await {
+            tracing::error!(worker_id, dp_rank, %error, "Failed to remove worker rank");
         }
-
-        let worker = WorkerWithDpRank::new(worker_id, dp_rank);
-        self.enqueue_rank_removal(
-            worker,
-            WorkerTask::RemoveWorkerDpRank {
-                worker_id,
-                dp_rank,
-                sweep_tree: true,
-            },
-        );
     }
 
     async fn reset_worker_dp_rank_and_wait(
@@ -1541,6 +1505,8 @@ impl<T: SyncIndexer> KvIndexerInterface for ThreadPoolIndexer<T> {
         }
 
         let worker = WorkerWithDpRank::new(worker_id, dp_rank);
+        // All mutations for one rank stream use this indexer-lifetime assignment,
+        // so the removal and any subsequent rank restore share one FIFO.
         let thread_idx = Self::get_or_assign_thread_idx(
             &self.worker_assignments,
             &self.worker_assignment_count,
@@ -1919,7 +1885,7 @@ mod tests {
                 &hashes,
                 &sequence,
             ));
-            let result = poll_once(request.as_mut()).await;
+            let result = poll_once(request.as_mut());
             if cancelled {
                 drop(request);
             } else {
@@ -2174,12 +2140,6 @@ mod tests {
         thread.join().unwrap();
     }
 
-    async fn poll_once<F: std::future::Future>(
-        mut future: std::pin::Pin<&mut F>,
-    ) -> std::task::Poll<F::Output> {
-        std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
-    }
-
     fn mutation_gate() -> (impl FnOnce() + Send, flume::Receiver<()>, flume::Sender<()>) {
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
@@ -2286,7 +2246,7 @@ mod tests {
             let release = pause_ttl_lane(&indexer).await;
             let mut refresh =
                 Box::pin(indexer.record_ttl_fallback_hashes(worker, &hashes, &sequence_hashes));
-            assert!(poll_once(refresh.as_mut()).await.is_pending());
+            assert!(poll_once(refresh.as_mut()).is_pending());
             enqueue_expired(&indexer, expired);
             release.send(()).unwrap();
             // Store and old remove both run before the caller can register TTL.
@@ -2325,7 +2285,7 @@ mod tests {
             let release = pause_ttl_lane(&indexer).await;
             let mut store =
                 Box::pin(indexer.record_ttl_fallback_hashes(worker, &hashes, &sequence_hashes));
-            assert!(poll_once(store.as_mut()).await.is_pending());
+            assert!(poll_once(store.as_mut()).is_pending());
             drop(store);
             release.send(()).unwrap();
             indexer.flush().await;
@@ -2529,7 +2489,7 @@ mod tests {
             let release = pause_ttl_lane(&indexer).await;
             let mut store =
                 Box::pin(indexer.record_ttl_fallback_hashes(worker, &hashes, &sequence_hashes));
-            assert!(poll_once(store.as_mut()).await.is_pending());
+            assert!(poll_once(store.as_mut()).is_pending());
             let mut removal = Box::pin(async {
                 match reset {
                     "worker" => indexer.remove_worker(worker.worker_id).await,
@@ -2547,7 +2507,7 @@ mod tests {
                     _ => unreachable!(),
                 }
             });
-            let pending = poll_once(removal.as_mut()).await.is_pending();
+            let pending = poll_once(removal.as_mut()).is_pending();
             release.send(()).unwrap();
             store.await.unwrap();
             if pending {
@@ -2587,7 +2547,7 @@ mod tests {
 
         let release = pause_ttl_lane(&indexer).await;
         let mut remove = Box::pin(indexer.remove_worker(worker.worker_id));
-        assert!(poll_once(remove.as_mut()).await.is_pending());
+        assert!(poll_once(remove.as_mut()).is_pending());
         drop(remove);
         release.send(()).unwrap();
         indexer.flush().await;
@@ -2636,7 +2596,7 @@ mod tests {
         entered.recv_async().await.unwrap();
 
         let mut remove = Box::pin(indexer.remove_worker(first.worker_id));
-        assert!(poll_once(remove.as_mut()).await.is_pending());
+        assert!(poll_once(remove.as_mut()).is_pending());
         indexer.flush_worker_lane_and_wait(first).await.unwrap();
         let expired = manager.drain_due_and_pending(tokio::time::Instant::now() + ttl * 2);
         release.send(()).unwrap();
@@ -2706,6 +2666,79 @@ mod tests {
         indexer.flush().await;
         assert_score(&indexer, &[10], rank0, 1).await;
         assert_score(&indexer, &[20], rank1, 1).await;
+    }
+
+    /// Runs `inner` on a thread of its own and forwards it the lane's tasks, holding each
+    /// `RemoveWorkerDpRank` until the gate's sender drops.
+    struct HoldableLane<T> {
+        inner: Arc<T>,
+        gate: flume::Receiver<()>,
+    }
+
+    impl<T: SyncIndexer> SyncIndexer for HoldableLane<T> {
+        fn worker(
+            &self,
+            tasks: flume::Receiver<WorkerTask>,
+            metrics: Option<Arc<KvIndexerMetrics>>,
+        ) -> anyhow::Result<()> {
+            let (forward, inner_tasks) = flume::unbounded();
+            let inner = self.inner.clone();
+            let handle = std::thread::spawn(move || inner.worker(inner_tasks, metrics));
+            while let Ok(task) = tasks.recv() {
+                if matches!(task, WorkerTask::RemoveWorkerDpRank { .. }) {
+                    let _ = self.gate.recv();
+                }
+                let terminate = matches!(task, WorkerTask::Terminate);
+                if forward.send(task).is_err() || terminate {
+                    break;
+                }
+            }
+            drop(forward);
+            handle.join().expect("inner lane panicked")
+        }
+
+        fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores {
+            self.inner.find_matches(sequence, early_exit)
+        }
+    }
+
+    fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+
+    #[tokio::test]
+    async fn rank_removal_returns_after_its_lane_applies_it() {
+        let (release, gate) = flume::bounded::<()>(0);
+        let indexer = ThreadPoolIndexer::new(
+            HoldableLane {
+                inner: Arc::new(ConcurrentRadixTreeCompressed::new()),
+                gate,
+            },
+            1,
+            16,
+        );
+        // Moved below `indexer` so a failed assertion drops it first: the indexer's drop
+        // joins the lane, which would otherwise wait on the gate forever.
+        let release = release;
+        let rank = WorkerWithDpRank::new(7, 0);
+        indexer
+            .apply_event(make_store_event_with_dp_rank(7, &[10], 0))
+            .await;
+        indexer.flush().await;
+        assert_score(&indexer, &[10], rank, 1).await;
+
+        let removal = indexer.remove_worker_dp_rank(7, 0);
+        tokio::pin!(removal);
+        assert!(
+            poll_once(removal.as_mut()).is_pending(),
+            "rank removal returned before its lane applied it"
+        );
+
+        drop(release);
+        tokio::time::timeout(std::time::Duration::from_secs(5), removal)
+            .await
+            .expect("rank removal did not finish");
+        assert_no_scores(&indexer, &[10]).await;
     }
 
     /// Holds each worker thread until the gate's sender drops, so a test can queue tasks behind

@@ -290,6 +290,11 @@ impl Drop for WorkerPruneManagerInner {
 }
 
 impl WorkerPruneManager {
+    /// How long an entry lives before it is pruned.
+    pub fn ttl(&self) -> Duration {
+        self.inner.config.ttl
+    }
+
     pub fn new(config: PruneConfig) -> Self {
         Self::build(config, false)
     }
@@ -535,7 +540,6 @@ impl WorkerPruneManager {
 /// acknowledgement; expiration is revalidated only when removal reaches the lane.
 pub(crate) struct ApproximateTtlTask {
     manager: WorkerPruneManager,
-    worker: WorkerWithDpRank,
     entries: Vec<BlockEntry>,
     operation: ApproximateTtlOperation,
 }
@@ -546,6 +550,7 @@ enum ApproximateTtlOperation {
         response: oneshot::Sender<bool>,
     },
     Remove {
+        worker: WorkerWithDpRank,
         event_id: u64,
     },
 }
@@ -581,7 +586,6 @@ impl ApproximateTtlTask {
     ) -> Self {
         Self {
             manager,
-            worker: WorkerWithDpRank::new(event.worker_id, event.event.dp_rank),
             entries,
             operation: ApproximateTtlOperation::Store { event, response },
         }
@@ -595,9 +599,8 @@ impl ApproximateTtlTask {
     ) -> Self {
         Self {
             manager,
-            worker,
             entries,
-            operation: ApproximateTtlOperation::Remove { event_id },
+            operation: ApproximateTtlOperation::Remove { worker, event_id },
         }
     }
 
@@ -608,11 +611,12 @@ impl ApproximateTtlTask {
         let ApproximateTtlOperation::Store { event, response } = self.operation else {
             unreachable!()
         };
+        let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
         PreparedTtlTask::Store(
             event,
             PendingTtlStore {
                 manager: self.manager,
-                worker: self.worker,
+                worker,
                 entries: self.entries,
                 response,
             },
@@ -620,25 +624,23 @@ impl ApproximateTtlTask {
     }
 
     pub(crate) fn into_remove_event(self) -> Option<RouterEvent> {
-        let ApproximateTtlOperation::Remove { event_id } = self.operation else {
+        let ApproximateTtlOperation::Remove { worker, event_id } = self.operation else {
             unreachable!("store must be extracted before removal")
         };
-        let mut entries = self
-            .manager
-            .take_pending_expirations(self.worker, self.entries);
+        let mut entries = self.manager.take_pending_expirations(worker, self.entries);
         if entries.is_empty() {
             return None;
         }
         entries.sort_unstable_by_key(|entry| entry.key);
         entries.dedup_by_key(|entry| entry.key);
         Some(RouterEvent::new(
-            self.worker.worker_id,
+            worker.worker_id,
             KvCacheEvent {
                 event_id,
                 data: KvCacheEventData::Removed(KvCacheRemoveData {
                     block_hashes: entries.into_iter().map(|entry| entry.key).collect(),
                 }),
-                dp_rank: self.worker.dp_rank,
+                dp_rank: worker.dp_rank,
             },
         ))
     }
@@ -1009,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_expiry_heap_rebuilds_under_churn() {
+    fn repeated_inserts_for_one_rank_keep_one_heap_entry() {
         let manager = WorkerPruneManager::new(PruneConfig {
             ttl: Duration::from_secs(60),
         });

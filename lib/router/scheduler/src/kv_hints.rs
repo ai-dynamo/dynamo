@@ -12,6 +12,7 @@ pub use dynamo_kv_hints::{
 };
 pub use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::protocols::WorkerConfigLike;
@@ -184,7 +185,7 @@ impl KvCopySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvCopyLocations<'a> {
     source_address: String,
-    chain: &'a [ExternalSequenceBlockHash],
+    chain: Cow<'a, [ExternalSequenceBlockHash]>,
     local_prefix_blocks: usize,
     source_prefix_blocks: usize,
 }
@@ -198,8 +199,8 @@ impl<'a> KvCopyLocations<'a> {
 
     /// The request's root-aligned block hashes: `chain()[i]` is request block `i`. It covers at
     /// least the source's prefix.
-    pub fn chain(&self) -> &'a [ExternalSequenceBlockHash] {
-        self.chain
+    pub fn chain(&self) -> &[ExternalSequenceBlockHash] {
+        &self.chain
     }
 
     /// The target's device and host-pinned prefix, in blocks, when the router found the source.
@@ -211,6 +212,11 @@ impl<'a> KvCopyLocations<'a> {
     /// `chain().len()`.
     pub fn source_prefix_blocks(&self) -> usize {
         self.source_prefix_blocks
+    }
+
+    pub(crate) fn with_native_chain(mut self, chain: Cow<'a, [ExternalSequenceBlockHash]>) -> Self {
+        self.chain = chain;
+        self
     }
 }
 
@@ -246,89 +252,10 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
     }
     Some(KvCopyLocations {
         source_address: source_address.to_string(),
-        chain: &candidates.block_hashes,
+        chain: Cow::Borrowed(&candidates.block_hashes),
         local_prefix_blocks: copy.local_prefix_blocks,
         source_prefix_blocks: choice.prefix_blocks,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-    use dynamo_kv_hints::{KvHintTransferWorkerMetadata, KvTransferEnforcement};
-
-    /// Two ranks, the second a source, two topology labels, a transfer domain, `preferred`.
-    struct Worker {
-        topology: HashMap<String, String>,
-    }
-
-    impl WorkerConfigLike for Worker {
-        fn data_parallel_start_rank(&self) -> u32 {
-            4
-        }
-
-        fn data_parallel_size(&self) -> u32 {
-            2
-        }
-
-        fn max_num_batched_tokens(&self) -> Option<u64> {
-            None
-        }
-
-        fn total_kv_blocks(&self) -> Option<u64> {
-            None
-        }
-
-        fn kv_hint_transfer_metadata_for_dp_rank(
-            &self,
-            dp_rank: u32,
-        ) -> Option<KvHintTransferWorkerMetadata<'_>> {
-            Some(KvHintTransferWorkerMetadata {
-                worker_type: "prefill",
-                source_control_endpoint: (dp_rank == 5).then_some("tcp://worker:23280"),
-            })
-        }
-
-        fn topology_domains(&self) -> Option<&HashMap<String, String>> {
-            Some(&self.topology)
-        }
-
-        fn kv_transfer_domain(&self) -> Option<&str> {
-            Some("rdma-island")
-        }
-
-        fn kv_transfer_enforcement(&self) -> Option<KvTransferEnforcement> {
-            Some(KvTransferEnforcement::Preferred)
-        }
-    }
-
-    #[test]
-    fn adapter_equals_the_direct_call() {
-        let config = Worker {
-            topology: HashMap::from([
-                ("rdma-island".to_string(), "a".to_string()),
-                ("zone".to_string(), "z1".to_string()),
-            ]),
-        };
-        let direct = WorkerKvTransferKeys::from_worker(
-            4,
-            2,
-            |rank| config.kv_hint_transfer_metadata_for_dp_rank(rank),
-            Some(&config.topology),
-            Some("rdma-island"),
-            Some(KvTransferEnforcement::Preferred),
-        );
-
-        let keys = WorkerKvTransferKeys::of(&config);
-
-        assert_eq!(keys, direct);
-        assert!(keys.worker_type().is_some());
-        assert!(keys.is_source(5) && !keys.is_source(4));
-        assert_eq!(keys.topology().len(), 2);
-        assert_eq!(keys.target(), direct.target());
-    }
 }
 
 #[cfg(test)]

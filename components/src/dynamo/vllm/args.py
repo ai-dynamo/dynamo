@@ -10,11 +10,7 @@ import socket
 from typing import Any, Dict, Optional
 
 from vllm.distributed.kv_events import KVEventsConfig
-from vllm.engine.arg_utils import (
-    AsyncEngineArgs,
-    is_cloud_storage,
-    maybe_override_with_speculators,
-)
+from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from dynamo.common.config_dump import register_encoder
@@ -485,8 +481,6 @@ def update_engine_config_with_dynamo(
     kv_cfg = create_kv_events_config(engine_config)
     defaults["kv_events_config"] = kv_cfg
     dynamo_config.use_kv_events = kv_cfg is not None and kv_cfg.enable_kv_cache_events
-    if dynamo_config.use_kv_events:
-        _keep_legacy_block_hashes(engine_config)
 
     logger.info(
         f"Using kv_events_config for publishing vLLM kv events over zmq: {kv_cfg} "
@@ -703,36 +697,6 @@ def create_kv_events_config(
     return None
 
 
-def _keep_legacy_block_hashes(engine_config: AsyncEngineArgs) -> None:
-    """Default vLLM's EAGLE/MTP lookahead block hashes off for KV event publishers:
-    Dynamo's KV indexers hash only each block's own tokens."""
-    spec = engine_config.speculative_config
-    if (
-        spec is None
-        and engine_config.spec_method is None
-        and not _is_speculators_checkpoint(engine_config)
-    ):
-        return
-    engine_config.speculative_config = {
-        "disable_lookahead_block_hashes": True,
-        **(spec or {}),
-    }
-
-
-def _is_speculators_checkpoint(engine_config: AsyncEngineArgs) -> bool:
-    """Whether vLLM will derive a speculative config from the model checkpoint."""
-    if is_cloud_storage(engine_config.model):
-        return False
-    _, _, spec = maybe_override_with_speculators(
-        model=engine_config.model,
-        tokenizer=engine_config.tokenizer,
-        trust_remote_code=engine_config.trust_remote_code,
-        revision=engine_config.revision,
-        hf_token=engine_config.hf_token,
-    )
-    return spec is not None
-
-
 def _set_state_agent_topic(
     engine_config: AsyncEngineArgs, events: KVEventsConfig
 ) -> None:
@@ -809,7 +773,7 @@ def _connector_to_kv_transfer_json(connectors: list[str], nixl_role: str) -> str
         c = conn.lower()
         if c == "lmcache":
             multi_connectors.append(
-                {"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both"}
+                {"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"}
             )
         elif c == "flexkv":
             multi_connectors.append(
@@ -822,6 +786,15 @@ def _connector_to_kv_transfer_json(connectors: list[str], nixl_role: str) -> str
 
     if len(multi_connectors) == 1:
         return json.dumps(multi_connectors[0])
+
+    if any(c["kv_connector"] == "LMCacheMPConnector" for c in multi_connectors):
+        return json.dumps(
+            {
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {"connectors": multi_connectors},
+            }
+        )
 
     return json.dumps(
         {

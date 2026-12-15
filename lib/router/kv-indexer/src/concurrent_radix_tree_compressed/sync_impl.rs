@@ -153,6 +153,7 @@ impl SyncIndexer for ConcurrentRadixTreeCompressed {
                     resp,
                 } => {
                     approximate_lru.forget_worker(worker_id);
+                    self.native_block_ids.remove_worker(worker_id);
                     self.erase_worker_coverage(
                         &mut lookup,
                         WorkerRemovalTarget::WorkerId(worker_id),
@@ -170,6 +171,7 @@ impl SyncIndexer for ConcurrentRadixTreeCompressed {
                 } => {
                     let rank = WorkerWithDpRank::new(worker_id, dp_rank);
                     approximate_lru.forget_rank(rank);
+                    self.native_block_ids.remove_rank(rank);
                     self.erase_worker_coverage(
                         &mut lookup,
                         WorkerRemovalTarget::DpRank(rank),
