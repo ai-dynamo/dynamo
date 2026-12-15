@@ -499,7 +499,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.vllm.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
-    grep -v -e '^PyNvVideoCodec' -e '^lmcache' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.enterprise.txt && \
+    grep -v -e '^PyNvVideoCodec' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.enterprise.txt && \
     uv pip install {{ pip_target }} --reinstall-package imageio-ffmpeg \
         --no-deps --requirement /tmp/requirements.vllm.enterprise.txt && \
     rm -f /tmp/requirements.vllm.enterprise.txt && \
