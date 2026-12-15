@@ -318,6 +318,12 @@ restart all prefill Pods together, with the commands above.
 </div>
 <div data-recipe-framework="sglang" data-sku="gb300" data-variant="disagg">
 
+<Warning>
+**Experimental.** This recipe was validated only with the AgentX benchmark at
+concurrency 6600 (InferenceX variant `override_7p1d_dep2_dep16_b128_c6600`), not
+through the standard recipe QA or SLA validation.
+</Warning>
+
 The 14 prefill ranks split the Engram rows among themselves and meet once, at
 startup, through the directory
 `/shared-model-cache/.dsv41-flash-sglang-gb300-engram-group-store`. No prefill
