@@ -376,7 +376,7 @@ async def test_batch_cancellation_prevents_fallback_after_nvdec_failure(
 
         monkeypatch.setattr(video_loader_module.asyncio, "to_thread", to_thread)
         task = asyncio.create_task(
-            loader.load_video_batch(["data:video/mp4;base64,eA=="])
+            loader.load_video_batch([{"Url": "data:video/mp4;base64,eA=="}])
         )
         try:
             await asyncio.wait_for(opened.wait(), timeout=5)
