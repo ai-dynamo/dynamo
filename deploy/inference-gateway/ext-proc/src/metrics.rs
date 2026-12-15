@@ -126,9 +126,8 @@ pub enum Stage {
     Select,
     /// Handing the kept bookings to the response callbacks, which release them.
     /// [`Stage::Select`] has already booked both workers, so this is near zero.
-    /// It no longer times registering the request with the router's load
-    /// bookkeeping; a dashboard that reads it as registration time sees a
-    /// near-zero value.
+    /// To chart the time spent registering a request with the router's load
+    /// bookkeeping, read [`Stage::Select`].
     Book,
     /// The whole `pick()` call, including waits between the steps above.
     Pick,
