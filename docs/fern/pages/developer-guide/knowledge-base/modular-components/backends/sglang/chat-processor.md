@@ -136,7 +136,7 @@ Most tool-call formats open and close a call with a delimiter that the tokenizer
 
 The processor uses the token ids to keep the two apart.
 
-**Parsing by token id** is always on when both delimiters of the configured parser are single tokens of the served model's tokenizer (Hunyuan's suffixed delimiters are resolved from that tokenizer). The tool-call parser is opened only by the opening delimiter's token id and closed by the closing id; a delimiter the model spells out of ordinary sub-words is returned as `content`, and a call that contains a spelled-out delimiter is returned as `content` whole. When the delimiters are not single tokens, the parser keeps its previous text-only behavior and the frontend logs a warning once.
+**Parsing by token id** is enabled when both delimiters of the configured parser are single tokens of the served model's tokenizer (Hunyuan's suffixed delimiters are resolved from that tokenizer). The tool-call parser is opened only by the opening delimiter's token id and closed by the closing id; a delimiter the model spells out of ordinary sub-words is returned as `content`, and a call that contains a spelled-out delimiter is returned as `content` whole. When the delimiters are not single tokens, the parser keeps its previous text-only behavior and the frontend logs a warning once.
 
 **`--isolate-tool-call-markers`** (opt-in) tokenizes message content that contains a delimiter without added-token matching, so the model sees `<`, `tool`, `_call`, `>` and has no single token to copy back. Delimiters the chat template itself emits (the tool instructions, earlier assistant `tool_calls`) keep their ids, and content without a delimiter tokenizes exactly as before. A request is rejected instead of being encoded with the delimiter ids when:
 
@@ -158,6 +158,18 @@ python -m dynamo.frontend \
 ```
 
 The parser separates think tag content into the `reasoning_content` field and regular content into the `content` field.
+
+## GLM Output Compatibility
+
+With `--tool-call-parser glm47` and either `--reasoning-parser glm45` or no reasoning parser, Dynamo follows the installed SGLang detectors separately for streaming and non-streaming output. When the tokenizer provides dedicated tool delimiters, streaming GLM buffers each candidate call through its closing delimiter or stream completion. Dynamo sends the candidate to the native detector only if it passes the [output token ID check](#echoed-delimiters). Non-streaming Chat Completions requests use the batch parsers. `/v1/responses` and `/v1/messages` stream internally, so they use the streaming detectors. An always-thinking GLM-5.3 template keeps its initial reasoning state even when a request supplies `enable_thinking=false`.
+
+At stream completion, Dynamo emits buffered tool calls and text in order. This preserves trailing text and complete tool calls that native SGLang 0.5.23 can leave buffered at some chunk boundaries. Streaming Chat Completions clients may receive more server-sent events (SSE) because Dynamo can emit these items in separate chunks. All data chunks for a completion share one ID. The chunk that ends the choice carries `finish_reason`. When requested, the stream ends with a usage chunk. With `stream_options.include_usage` and `stream_options.continuous_usage_stats` enabled, earlier chunks can also carry usage.
+
+Dynamo filters empty or unoffered tool names and preserves the arguments that the native detector emits. SGLang 1.0 streams later calls through its ordered detector. With older detectors, malformed arguments can prevent later calls from being emitted.
+
+A Dynamo SGLang LLM worker advertises full-assistant EBNF when the installed SGLang exposes `SamplingParams.ebnf_full_assistant`. With that capability, the frontend preserves the native GLM grammar for automatic, required, and named tool choices, and uses the rendered prompt to determine whether the grammar should include reasoning. The frontend uses its existing guidance selection when the engine returns no full-assistant grammar, the request sets a thinking-token budget, or the worker set lacks the capability. Model generation, prompt tokens, and HTTP framing can still differ.
+
+During a rolling upgrade within the same worker set, each frontend keeps routing to the compatible workers it admitted first. Workers that advertise a different full-assistant EBNF capability stay out of that frontend's routing pool. Once all workers in the active group leave discovery, the frontend can admit the waiting group and route traffic to it once its serving pipeline is ready.
 
 ## Migration from `--use-sglang-tokenizer`
 

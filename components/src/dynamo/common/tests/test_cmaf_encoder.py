@@ -24,7 +24,7 @@ from typing import Optional
 import numpy as np
 import pytest
 
-from dynamo.common.utils import cmaf_encoder
+from dynamo.common.utils import cmaf_encoder, cmaf_video
 from dynamo.common.utils.cmaf_encoder import StreamingCmafEncoder
 from dynamo.common.utils.cmaf_video import (
     CMAF_INIT_TAG,
@@ -249,6 +249,77 @@ class TestCmafFfmpegPath:
             await enc.start()
         await enc.aclose()  # nothing to reap; must not raise
 
+    def test_the_batch_path_variable_is_used_when_ours_is_unset(
+        self, monkeypatch, tmp_path
+    ):
+        """``IMAGEIO_FFMPEG_EXE`` relocates the batch encode; it moves this one too."""
+        exe = _executable_stub(tmp_path)
+        monkeypatch.delenv(cmaf_encoder.ENV_FFMPEG_PATH, raising=False)
+        monkeypatch.setenv(cmaf_encoder.ENV_IMAGEIO_FFMPEG_EXE, exe)
+        assert cmaf_encoder.cmaf_ffmpeg_path() == exe
+
+    def test_our_variable_wins_over_the_batch_path_one(self, monkeypatch, tmp_path):
+        """``DYN_FFMPEG_PATH`` is the more specific setting."""
+        ours, theirs = tmp_path / "ours", tmp_path / "theirs"
+        ours.mkdir()
+        theirs.mkdir()
+        exe = _executable_stub(ours)
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, exe)
+        monkeypatch.setenv(
+            cmaf_encoder.ENV_IMAGEIO_FFMPEG_EXE, _executable_stub(theirs)
+        )
+        assert cmaf_encoder.cmaf_ffmpeg_path() == exe
+
+    def test_blank_variables_fall_through_to_the_default(self, monkeypatch, tmp_path):
+        """An image may export either variable empty; that is not a setting."""
+        exe = _executable_stub(tmp_path)
+        monkeypatch.setattr(cmaf_encoder, "DEFAULT_FFMPEG_PATH", exe)
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, " ")
+        monkeypatch.setenv(cmaf_encoder.ENV_IMAGEIO_FFMPEG_EXE, "")
+        assert cmaf_encoder.cmaf_ffmpeg_path() == exe
+
+    def test_a_set_variable_is_not_skipped_when_its_binary_is_missing(
+        self, monkeypatch, tmp_path
+    ):
+        """A wrong setting is reported, not papered over by the next candidate."""
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, str(tmp_path / "nope"))
+        monkeypatch.setenv(
+            cmaf_encoder.ENV_IMAGEIO_FFMPEG_EXE, _executable_stub(tmp_path)
+        )
+        with pytest.raises(
+            RuntimeError, match=rf"from {cmaf_encoder.ENV_FFMPEG_PATH}\)"
+        ):
+            cmaf_encoder.cmaf_ffmpeg_path()
+
+
+class TestCheckCmafReady:
+    """What a session needs is checked without starting one."""
+
+    def test_passes_when_the_segment_length_and_binary_resolve(
+        self, monkeypatch, tmp_path
+    ):
+        """Valid settings raise nothing and start no process."""
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, _executable_stub(tmp_path))
+        monkeypatch.setenv(cmaf_video.ENV_CMAF_GOP_FRAMES, "15")
+        cmaf_encoder.check_cmaf_ready()
+
+    def test_a_missing_binary_is_reported(self, monkeypatch, tmp_path):
+        """The same error a session start would raise, before any frame exists."""
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, str(tmp_path / "nope"))
+        monkeypatch.delenv(cmaf_video.ENV_CMAF_GOP_FRAMES, raising=False)
+        with pytest.raises(RuntimeError, match="not an executable file"):
+            cmaf_encoder.check_cmaf_ready()
+
+    def test_a_bad_segment_length_is_reported_as_a_worker_fault(
+        self, monkeypatch, tmp_path
+    ):
+        """Not a ``ValueError``: a worker reports that one as the client's mistake."""
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, _executable_stub(tmp_path))
+        monkeypatch.setenv(cmaf_video.ENV_CMAF_GOP_FRAMES, "0")
+        with pytest.raises(RuntimeError, match=cmaf_video.ENV_CMAF_GOP_FRAMES) as err:
+            cmaf_encoder.check_cmaf_ready()
+        assert not isinstance(err.value, ValueError)
+
 
 class TestCmafEncoderSelection:
     """The session uses the batch path's switch: ``DYN_XPU_FFMPEG_PATH``."""
@@ -274,6 +345,25 @@ class TestCmafEncoderSelection:
         monkeypatch.setenv(ENV_XPU_FFMPEG_PATH, str(tmp_path / "nope"))
         with pytest.raises(RuntimeError, match=ENV_XPU_FFMPEG_PATH):
             cmaf_encoder.resolve_cmaf_encoder()
+
+    def test_the_readiness_check_follows_the_declared_encoder(
+        self, monkeypatch, tmp_path
+    ):
+        """With hardware declared, the software binary is not what is checked."""
+        monkeypatch.setenv(ENV_XPU_FFMPEG_PATH, _executable_stub(tmp_path))
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, str(tmp_path / "nope"))
+        monkeypatch.delenv(cmaf_video.ENV_CMAF_GOP_FRAMES, raising=False)
+        cmaf_encoder.check_cmaf_ready()
+
+    def test_the_readiness_check_reports_an_unusable_hardware_path(
+        self, monkeypatch, tmp_path
+    ):
+        """No fallback before generation either: the request is refused."""
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, _executable_stub(tmp_path))
+        monkeypatch.setenv(ENV_XPU_FFMPEG_PATH, str(tmp_path / "nope"))
+        monkeypatch.delenv(cmaf_video.ENV_CMAF_GOP_FRAMES, raising=False)
+        with pytest.raises(RuntimeError, match=ENV_XPU_FFMPEG_PATH):
+            cmaf_encoder.check_cmaf_ready()
 
     def test_hardware_command_line(self):
         """VA-API upload and av1_vaapi, with the same fragmenting and GOP."""
@@ -755,6 +845,9 @@ def _alive(pid: int) -> bool:
     except FileNotFoundError:
         if os.path.isdir("/proc/self"):
             return False
+    except ProcessLookupError:
+        # The process exited between open() and read(): procfs answers ESRCH.
+        return False
     try:  # no procfs
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -771,8 +864,8 @@ def _find_ffmpeg() -> Optional[str]:
     """An ffmpeg that carries libvpx-vp9, or ``None``."""
     candidates = (
         os.environ.get(cmaf_encoder.ENV_FFMPEG_PATH),
+        os.environ.get(cmaf_encoder.ENV_IMAGEIO_FFMPEG_EXE),
         cmaf_encoder.DEFAULT_FFMPEG_PATH,
-        os.environ.get("IMAGEIO_FFMPEG_EXE"),
         shutil.which("ffmpeg"),
     )
     for candidate in candidates:

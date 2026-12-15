@@ -175,7 +175,8 @@ async def test_python_async_engine_snapshots_reused_mutable_responses(tensor_ser
     import tritonclient.grpc as grpcclient
 
     model_name = "tensor-reused-mutable"
-    async with tensor_service(model_name) as (host, port):
+
+    def run_client(host: str, port: int) -> list:
         client = grpcclient.InferenceServerClient(url=f"{host}:{port}")
         completed: queue.Queue = queue.Queue()
 
@@ -193,12 +194,15 @@ async def test_python_async_engine_snapshots_reused_mutable_responses(tensor_ser
                 inputs=[infer_input],
                 parameters={"reused_mutable": True},
             )
-            responses = [
-                await asyncio.to_thread(completed.get, True, 5) for _ in range(64)
-            ]
+            return [completed.get(True, 5) for _ in range(64)]
         finally:
             client.stop_stream()
             client.close()
+
+    async with tensor_service(model_name) as (host, port):
+        # stop_stream() blocks until the engine's generator, which runs on this
+        # loop, ends the stream, so keep the blocking client off the loop.
+        responses = await asyncio.to_thread(run_client, host, port)
 
     errors = [response for response in responses if isinstance(response, Exception)]
     assert not errors

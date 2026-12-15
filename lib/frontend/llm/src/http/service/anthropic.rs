@@ -1582,11 +1582,12 @@ fn anthropic_error_unrecorded(status: StatusCode, error_type: &str, message: &st
         .into_response()
 }
 
-/// Returns the Anthropic error for a request the readiness gate rejects.
+/// Returns the Anthropic error for a request rejected before its route runs,
+/// such as by the readiness gate or the zstd wire limit.
 ///
-/// The gate runs outside `anthropic_error_middleware`, so this adds the same
+/// Those layers run outside `anthropic_error_middleware`, so this adds the same
 /// `request-id` header and body field. The caller has already recorded the failure.
-pub(crate) fn readiness_rejection_response(
+pub(crate) fn pre_route_rejection_response(
     headers: &HeaderMap,
     status: StatusCode,
     message: &str,

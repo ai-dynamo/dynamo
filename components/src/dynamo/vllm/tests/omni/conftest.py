@@ -55,23 +55,45 @@ class _FakeCmafEncoderFactory:
     """What the formatter calls in place of the encoder class.
 
     ``cls`` is the class to instantiate; a test may replace it with a subclass
-    before streaming. ``enc`` is the last instance built, ``None`` if none was.
+    before streaming. ``enc`` is the last instance built, ``None`` if none was,
+    and ``built`` counts them.
+
+    It also stands in for the readiness check a request runs before generation:
+    ``ready_checks`` counts the calls, and a test sets ``ready_error`` to make
+    the worker look unable to encode.
     """
 
     def __init__(self):
         self.cls = FakeCmafEncoder
         self.enc = None
+        self.built = 0
+        self.ready_checks = 0
+        self.ready_error = None
 
     def __call__(self, *args, **kwargs):
         self.enc = self.cls(*args, **kwargs)
+        self.built += 1
         return self.enc
+
+    def check_ready(self):
+        """Count the check; raise ``ready_error`` when a test has set one."""
+        self.ready_checks += 1
+        if self.ready_error is not None:
+            raise self.ready_error
 
 
 @pytest.fixture
 def fake_cmaf_encoder(monkeypatch):
-    """Replace the formatter's CMAF encoder with one that starts no process."""
+    """Replace the formatter's CMAF encoder with one that starts no process.
+
+    The readiness check is replaced with it, so no test depends on an ffmpeg
+    binary being installed.
+    """
     factory = _FakeCmafEncoderFactory()
     monkeypatch.setattr(
         "dynamo.vllm.omni.output_formatter.StreamingCmafEncoder", factory
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.omni.output_formatter.check_cmaf_ready", factory.check_ready
     )
     return factory

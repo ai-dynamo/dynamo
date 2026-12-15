@@ -56,11 +56,15 @@ Multiple indexer replicas can subscribe to the same ZMQ worker endpoints for fau
 
 1. Workers are registered via `--workers` or `/register`. Each ZMQ listener enters `pending` state and begins its initial subscribe/connect attempt in the background.
 2. A 1-second delay biases peer recovery past the slow-joiner window, so the dump covers events that may have occurred before a fresh listener can safely start draining.
-3. The indexer fetches a `/dump` from the first reachable peer in `--peers`.
-4. Dump events are applied to populate the radix tree.
+3. The indexer tries peers in `--peers` order until it accepts a `/dump`.
+4. Dump events populate the radix tree. For translated SGLang sources, normalization state and the raw-event cursor are restored before live ingestion.
 5. After recovery completes, the ready gate opens. Any listener whose initial ZMQ connect has already succeeded transitions to `active` and begins draining buffered events; listeners for workers that are still down remain `pending` until they connect.
 
-If no peers are reachable, the indexer starts with an empty state.
+A peer is rejected if any dumped partition's `block_size` differs from the local size
+for the same `(model_name, routing_group)`. This check covers every partition before
+importing events or listener state, so rejection preserves existing local data. The
+indexer then tries the next peer. If no peer is accepted, the indexer still completes
+startup.
 
 ### Example: Two-Replica Setup
 
@@ -79,11 +83,21 @@ Both replicas subscribe to the same workers. Replica B recovers A's tree state o
 
 ### Consistency
 
-The dump is a weakly consistent BFS snapshot of the radix tree — concurrent writes may race with the traversal. This is acceptable because:
+Native-ID sources retain a weakly consistent breadth-first snapshot of the radix tree: concurrent writes may race with the traversal. This is acceptable because:
 
 - **Stale blocks** (partially removed branches): live `Remove` events will clean them up.
 - **Missing blocks** (partially added branches): live `Stored` events will add them.
 - The tree converges to the correct state after live events catch up.
+
+Each partition with translated sources takes its own checkpoint. Its listeners pause between batches while the indexer captures their block mappings, namespaces, and event cursors. Ingestion resumes for that partition before the service serializes the response. Unrelated partitions continue draining their sockets. A listener with no replay endpoint can still lose events if its own checkpoint fills its socket queue.
+
+A translated source with a compatible checkpoint resumes from its saved cursor. Without one, it clears the rank's recovered entries before admitting fresh stores. Registration can wait for the partition's reset queue. Native-only partitions keep their existing recovery behavior.
+
+Dynamo v1.7.1 native snapshots omit cache-group metadata. After restoring one of these snapshots, an indexer can miss an eviction that names only the group ID until a live store identifies the group's type.
+
+When a worker reuses a rank, registration waits for the previous listener to stop and its entries to be removed. Cleanup continues if the caller disconnects. A native worker joining a partition that already uses canonical IDs learns its engine's IDs from fresh stores. The indexer can issue transfer hints once it has the selected source's full native chain.
+
+When scoped registration succeeds, the indexer retires recovered native ranks in that partition that have no local listener. Registered native listeners with indexed blocks, including blocks restored from a peer, still require draining. Independently owned cache entries also remain in the partition. Drain these entries or use a separate `routing_group` before enabling `mm_request_cache_scope`.
 
 ### Peer Management
 
@@ -127,7 +141,8 @@ python -m dynamo.indexer --port 8090 [--threads 4] [--block-size 16 --model-name
 | `--port` | `8090` | HTTP server listen port |
 | `--threads` | `4` | Number of indexer threads (1 = single-threaded, >1 = thread pool) |
 | `--workers` | (none) | Initial workers as `instance_id[:dp_rank]=zmq_address,...` pairs (dp_rank defaults to 0) |
-| `--engine-owned-mm-identity` | `false` | Enable [multimodal event filtering](#multimodal-event-sources) for every initial `--workers` entry. Later HTTP registrations use their own field. |
+| `--engine-owned-mm-identity` | `false` | Enable [wide-pad exclusion](#multimodal-event-sources) for every initial `--workers` entry. Later HTTP registrations use their own field. |
+| `--mm-request-cache-scope` | `false` | Enable canonical routing IDs and span translation for initial `--workers` that meet the [routing-label prerequisites](../backends/sglang/multimodal.md#routing-labels). Later HTTP registrations use their own field. |
 | `--idempotent-stores` | `false` | Do not count [repeated block stores](#repeated-block-stores) for every initial `--workers` entry. Set it for SGLang sources. Later HTTP registrations use their own field. |
 | `--model-name` | `default` | Model name for initial `--workers` |
 | `--routing-group` | `default` | Routing group for initial `--workers` |
@@ -241,7 +256,8 @@ curl -X POST http://localhost:8090/register \
 | `routing_group` | no | `"default"` | Worker routing group |
 | `dp_rank` | no | `0` | Data parallel rank |
 | `replay_endpoint` | no | — | ZMQ ROUTER address for gap replay (e.g. `tcp://host:5560`) |
-| `engine_owned_mm_identity` | no | `false` | Boolean: enable [multimodal event filtering](#multimodal-event-sources) for this source. |
+| `engine_owned_mm_identity` | no | `false` | Boolean: enable [wide-pad exclusion](#multimodal-event-sources) for this source. |
+| `mm_request_cache_scope` | no | `false` | Boolean: enable canonical IDs and routing-label translation for a source meeting the [routing-label prerequisites](../backends/sglang/multimodal.md#routing-labels). |
 | `idempotent_stores` | no | `false` | Boolean: do not count [repeated block stores](#repeated-block-stores) for this source. Set it to `true` for SGLang sources. |
 | `additional_salt` | no | — | Per-tenant salt (Mooncake RFC #1403 `additionalsalt`, alias accepted). Currently parsed for forward compatibility — engines apply their own salting today. |
 
@@ -270,7 +286,7 @@ For initial `--workers`, the indexer's `--idempotent-stores` flag applies to eve
 
 #### Multimodal Event Sources
 
-For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer then excludes media blocks and their descendants from predicted cache hits. Leave it `false` for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
+For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer excludes media blocks and their descendants from predicted cache hits. For sources meeting the complete [routing-label and request-namespace contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true` to enable span translation and canonical IDs. This independent boolean defaults to `false`; wide-pad exclusion alone preserves native text IDs. Leave it `false` for text-only models and for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
 
 ```bash
 curl -X POST http://localhost:8090/register \
@@ -423,6 +439,8 @@ All counts are in **matched tokens** (block overlap count × block size).
 | `lora_name` | no | — | LoRA adapter (overrides indexer-level lora_name for this query) |
 | `cache_salt` | no | — | Per-request cache salt (Mooncake RFC #1403). The indexer mixes it into hashes computed from `token_ids`; equal tokens with different salts do not match. |
 
+For a worker that serves a hybrid model (attention plus recurrent state), the indexer credits a match only up to a recurrent-state checkpoint that the worker holds. `/query` also leaves out the block that holds the final token of `token_ids`: the engine always computes that token, so a prompt that ends exactly at a block boundary scores one block less on such a worker. Other workers keep their full match.
+
 ### `POST /query_by_hash` — Query overlap for pre-computed hashes
 
 ```bash
@@ -431,7 +449,7 @@ curl -X POST http://localhost:8090/query_by_hash \
   -d '{"block_hashes": [123456, 789012], "model_name": "llama-3-8b"}'
 ```
 
-Same response format as `/query`, including the per-instance `instances` map. Scores are in matched tokens.
+Same response format as `/query`, including the per-instance `instances` map. Scores are in matched tokens. Block hashes do not give the prompt's length, so this endpoint does not leave out the final token's block for a hybrid worker as `/query` does.
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|

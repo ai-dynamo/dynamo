@@ -887,6 +887,49 @@ async def test_cmaf_route_flag_streams_the_final_output(fake_cmaf_encoder):
     # The generated frame rate wins over the request's, as on the batch path.
     assert fake_cmaf_encoder.enc.fps == 24
     assert fake_cmaf_encoder.enc.closed
+    assert fake_cmaf_encoder.ready_checks == 1
+
+
+@pytest.mark.asyncio
+async def test_a_router_that_cannot_encode_refuses_before_any_stage_runs(
+    fake_cmaf_encoder, caplog
+):
+    """The ffmpeg binary and the segment length are checked before the stages.
+
+    The router encodes the stream, so it is the process that can tell. The
+    client is told which request failed; the path stays in the log.
+    """
+    from dynamo.vllm.omni.output_formatter import OutputFormatter
+
+    private = "'/opt/private/ffmpeg' (from DYN_FFMPEG_PATH) is not an executable file"
+    fake_cmaf_encoder.ready_error = RuntimeError(
+        f"CMAF streaming needs an ffmpeg binary, but {private}."
+    )
+    stage_calls = []
+
+    async def stage0_handler(request):
+        stage_calls.append(request)
+        return {"shm_meta": {"some": "meta"}, "finished": True}
+
+    router = _make_router(
+        stage_configs=[_make_stage_cfg(0)],
+        stage_clients={"stage0": _StageClient(stage0_handler)},
+        formatter=OutputFormatter(model_name="test-model"),
+    )
+
+    with caplog.at_level(logging.ERROR, logger=stage_router.logger.name):
+        chunks = await _router_chunks(
+            router, {"prompt": "x", "extra_args": {"cmaf_stream": True}}, None
+        )
+
+    assert stage_calls == [], "a stage generated a clip that cannot be streamed"
+    assert len(chunks) == 1
+    assert chunks[0]["status"] == "failed"
+    assert chunks[0]["error"] == "CMAF video stream failed (request r)"
+    assert "/opt/private" not in repr(chunks)
+    assert "CMAF request r refused before generation" in caplog.text
+    assert private in caplog.text
+    assert fake_cmaf_encoder.built == 0
 
 
 @pytest.mark.asyncio

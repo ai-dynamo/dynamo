@@ -22,9 +22,8 @@ SPDX-License-Identifier: CC-BY-4.0
 
 Every pull request in this repository references the issue it implements, so
 work is traceable to a tracked task and release tracking stays live without
-manual reconciliation. The `PR Issue Link` CI check enforces this on non-draft
-PRs into `main`: advisory today, required once the release branch named in its
-message is cut.
+manual reconciliation. The `PR Issue Link` CI check requires this on non-draft
+PRs targeting `main`.
 
 ## When to Use
 
@@ -123,8 +122,6 @@ work issue for the change as well.
 The `PR Issue Link` check failing means no verifiable reference was found.
 Add one using the table above and edit the PR description; editing re-triggers
 the check. If no issue exists yet, create one first (see Start From an Issue).
-Until the next minor release branch is cut the check passes with a warning;
-its message names the branch that switches it on.
 
 The check also warns, without blocking, when the linked Linear issue is in no
 project. Put the issue in its feature project or workstream project (see Sort

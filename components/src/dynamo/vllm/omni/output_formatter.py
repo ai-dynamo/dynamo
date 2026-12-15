@@ -80,7 +80,7 @@ from dynamo.common.protocols.image_protocol import (
 )
 from dynamo.common.protocols.video_protocol import NvVideosResponse, VideoData
 from dynamo.common.storage import upload_to_fs
-from dynamo.common.utils.cmaf_encoder import StreamingCmafEncoder
+from dynamo.common.utils.cmaf_encoder import StreamingCmafEncoder, check_cmaf_ready
 from dynamo.common.utils.cmaf_video import (
     CMAF_INIT_TAG,
     CMAF_METADATA_TAG,
@@ -888,6 +888,10 @@ class DiffusionFormatter:
         The clip is already complete when this runs: what streams is the encode
         and the delivery. One ffmpeg session covers the whole clip, fed a
         segment at a time, so the muxer authors a single continuous timeline.
+        Output the engine emits while it is still generating is not consumed
+        yet: a partial output is refused, because a session per chunk would
+        hand the client a new init segment and restart the segment numbers
+        with every chunk.
 
         The video and its frame rate are selected exactly as the batch response
         selects them (``_resolve_video_outputs``), so the stream plays the same
@@ -915,9 +919,16 @@ class DiffusionFormatter:
         Raises:
             ValueError: If the stage carries no video, more than one, or no
                 positive frame rate.
-            RuntimeError: If the encoder cannot start or fails. The caller turns
-                this into the stream's terminal error; nothing is swallowed here.
+            RuntimeError: If the stage output is a partial one, or the encoder
+                cannot start or fails. The caller turns this into the stream's
+                terminal error; nothing is swallowed here.
         """
+        if getattr(stage_output, "finished", True) is False:
+            raise RuntimeError(
+                "CMAF streaming needs the complete clip, but the engine returned "
+                "a partial video output. vLLM-Omni's streaming_output is not "
+                "supported on the CMAF route; disable it in the stage config."
+            )
         images = (
             stage_output.images if hasattr(stage_output, "images") else stage_output
         )
@@ -1953,15 +1964,44 @@ class OutputFormatter:
             ValueError: If the stage has no single video to stream.
             RuntimeError: If the encoder cannot start or fails.
         """
-        fmt_type = getattr(stage_output, "final_output_type", None)
-        formatter = self._formatters.get(fmt_type) if fmt_type else None
-        if not isinstance(formatter, DiffusionFormatter):
+        formatter = self._cmaf_formatter(stage_output)
+        if formatter is None:
             return
         async with aclosing(
             formatter.stream_cmaf(stage_output, request_id, **ctx)
         ) as frames:
             async for frame in frames:
                 yield frame
+
+    def _cmaf_formatter(self, stage_output: Any) -> Optional[DiffusionFormatter]:
+        """The formatter that streams ``stage_output`` as CMAF, if any does."""
+        fmt_type = getattr(stage_output, "final_output_type", None)
+        formatter = self._formatters.get(fmt_type) if fmt_type else None
+        return formatter if isinstance(formatter, DiffusionFormatter) else None
+
+    def streams_cmaf(self, stage_output: Any) -> bool:
+        """Whether :meth:`stream_cmaf` streams this stage output.
+
+        Args:
+            stage_output: vLLM-Omni output carrying ``final_output_type``.
+
+        Returns:
+            bool: True for a diffusion stage, under either label.
+        """
+        return self._cmaf_formatter(stage_output) is not None
+
+    @staticmethod
+    def check_cmaf_ready() -> None:
+        """Fail now if this worker cannot encode a CMAF stream.
+
+        For a caller to run before generation starts, so that a request is
+        refused before the engine generates a clip that could not be streamed.
+
+        Raises:
+            RuntimeError: If ``DYN_CMAF_GOP_FRAMES`` is not a positive integer,
+                or the ffmpeg binary is not an executable file.
+        """
+        check_cmaf_ready()
 
     def cmaf_error(self, request_id: str, message: str) -> Dict[str, Any]:
         """Terminal error response for the CMAF stream.
