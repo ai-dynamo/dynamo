@@ -137,7 +137,8 @@ The deadline is how long a request waits, not how long a call to the table may
 run. A call that has to open a connection (a DNS lookup, a TCP connect, a TLS
 handshake) can take longer than the deadline (20 ms by default), so a request that stops waiting leaves
 its call running, up to `--affinity-store-timeout-ms` (default 2000, or
-`--affinity-timeout-ms` if that is longer). The call then finishes opening the
+`--affinity-timeout-ms` if that is longer; setting it below
+`--affinity-timeout-ms` is an error). The call then finishes opening the
 connection, and later requests reuse it. Without this, a connection that takes
 longer than the deadline to open would never open, and after a restart of the
 table's endpoint, or anything else that drops the client's connections, storage
