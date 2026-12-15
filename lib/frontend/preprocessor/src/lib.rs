@@ -1588,9 +1588,9 @@ impl ImageRoutingInputs<'_> {
         if data_urls.is_empty() || self.block_size == 0 {
             return None;
         }
-        // Kimi's structural-token span in worker KV events is unverified.
-        // Boundary blocks may need MM metadata this projection cannot supply.
-        if self.counter.is_kimi_k3() {
+        // Blocks that hold only Kimi structural tokens or Nemotron <img> delimiters need MM
+        // metadata this projection cannot supply; vLLM also reuses Nemotron images across budgets.
+        if self.counter.is_kimi_k3() || self.counter.uses_request_context_budget() {
             return None;
         }
         let placeholder_count = token_ids
@@ -14537,17 +14537,6 @@ mod tests {
             .unwrap();
         kimi.check_tokenizer(&FailingTokenizer { panics: false })
             .unwrap_err();
-        // Nemotron's layout needs a context length that the check does not have.
-        let nemotron_dir = tempfile::tempdir().unwrap();
-        mm_routing::dmm::tests::write_nemotron_omni_configs(nemotron_dir.path());
-        let nemotron = mm_routing::image::ImageRoutingProcessor::try_new(
-            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8",
-            nemotron_dir.path(),
-        )
-        .unwrap();
-        nemotron
-            .check_tokenizer(&FailingTokenizer { panics: true })
-            .unwrap();
     }
 
     #[cfg(feature = "mm-routing")]
@@ -14882,15 +14871,12 @@ mod tests {
             block_size: 16,
             dimension_policy: RoutingImageDimensionPolicy::Encoded,
         };
-        for text_len in [4, 4000] {
-            let mut token_ids = vec![7; text_len];
-            token_ids.extend([18, 8, 18, 9, 18]);
-            let (info, _) = generate
-                .data_url_image_routing(&token_ids, &[url; 3])
-                .expect("Generate routes Nemotron images");
-            // Each 1x1 image plans one 256-token tile, whatever the text length.
-            assert_eq!(info.expanded_prompt_len, text_len + 2 + 3 * (256 + 2));
-        }
+        assert!(
+            generate
+                .data_url_image_routing(&[7, 18, 8, 18, 9, 18], &[url; 3])
+                .is_none(),
+            "Generate keeps token-only routing for request-budgeted Nemotron images"
+        );
     }
 
     #[cfg(feature = "mm-routing")]

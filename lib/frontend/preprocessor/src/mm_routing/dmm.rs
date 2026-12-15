@@ -12,7 +12,7 @@ use dynamo_multimodal::models::inkling2::Inkling2Processor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::nemotron_vl::{
-    NemotronVlProcessor, NemotronVlVideo, VLLM_VIDEO_MARKER,
+    NemotronVlProcessor, NemotronVlSpec, NemotronVlVideo, VLLM_VIDEO_MARKER,
 };
 use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
@@ -41,6 +41,8 @@ enum Planner {
 pub struct ImageRoutingProcessor {
     planner: Planner,
     image_token_id: TokenIdType,
+    /// Marker ids read from tokenizer.json, which the loaded tokenizer must reproduce.
+    markers: Vec<(&'static str, i32)>,
     model_id: String,
 }
 
@@ -72,6 +74,10 @@ impl ImageRoutingProcessor {
         })?;
         let image_token_id = TokenIdType::try_from(spec.model_facts()?.token_ids.image)
             .context("mm-routing: image token id is negative")?;
+        let markers = match &spec {
+            ProcessorSpec::NemotronVlVllm(spec) => nemotron_markers(spec).to_vec(),
+            _ => Vec::new(),
+        };
         let planner = match spec {
             ProcessorSpec::QwenVl(spec) => Planner::Family(Box::new(QwenVlProcessor::new(spec)?)),
             ProcessorSpec::KimiK3(spec) => Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
@@ -94,6 +100,7 @@ impl ImageRoutingProcessor {
         Ok(Self {
             planner,
             image_token_id,
+            markers,
             model_id: model_id.to_string(),
         })
     }
@@ -204,9 +211,10 @@ impl ImageRoutingProcessor {
         Ok(parts)
     }
 
-    /// Lays out one image when the family's prompt prints the image size, so a
-    /// tokenizer that cannot encode that prompt fails at startup.
+    /// Checks the marker ids, and lays out one image when the family's prompt
+    /// prints the image size, so a tokenizer that disagrees fails at startup.
     pub(crate) fn check_tokenizer(&self, tokenizer: &dyn Tokenizer) -> Result<()> {
+        check_markers(&self.markers, tokenizer)?;
         if matches!(self.planner, Planner::KimiK3(_)) {
             self.image_parts(&[self.image_token_id], &[(224, 224)], usize::MAX, tokenizer)?;
         }
@@ -231,6 +239,28 @@ impl ImageRoutingProcessor {
 /// Nemotron strips, so the image batch gets the whole context.
 fn nemotron_context(max_model_len: usize) -> Result<u32> {
     u32::try_from(max_model_len).context("Nemotron context length exceeds u32")
+}
+
+/// dynamo-multimodal reads these ids from tokenizer.json's added_tokens, but the
+/// tokenizers library keeps the vocab id when the two disagree.
+fn nemotron_markers(spec: &NemotronVlSpec) -> [(&'static str, i32); 3] {
+    [
+        ("<image>", spec.image_token_id),
+        ("<img>", spec.image_start_token_id),
+        ("</img>", spec.image_end_token_id),
+    ]
+}
+
+fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<()> {
+    for &(text, id) in markers {
+        let encoding = tokenizer.encode(text)?;
+        let ids = encoding.token_ids();
+        anyhow::ensure!(
+            TokenIdType::try_from(id).is_ok_and(|id| ids == [id]),
+            "mm-routing: the tokenizer encodes {text:?} as {ids:?}, but tokenizer.json declares {id}"
+        );
+    }
+    Ok(())
 }
 
 fn image_part(part: ExpansionPart) -> Result<ImagePart> {
@@ -333,6 +363,7 @@ impl DmmNemotronVideo {
         else {
             bail!("mm-routing: config.json does not resolve to a Nemotron Nano Omni processor");
         };
+        check_markers(&nemotron_markers(&spec), tokenizer.as_ref())?;
         let video = spec.video.as_mut().context(
             "mm-routing: dynamo-multimodal resolves no Nemotron video processor for this checkpoint",
         )?;
@@ -1047,6 +1078,9 @@ pub(crate) mod tests {
             let ids = match input {
                 "<video>\n" => vec![1060, 24073, 1561],
                 "\n" => vec![102],
+                "<image>" => vec![18],
+                "<img>" => vec![19],
+                "</img>" => vec![20],
                 "Frame 1 sampled at 0.00 seconds and frame 2 sampled at 0.03 seconds: " => {
                     vec![100]
                 }
@@ -1072,6 +1106,41 @@ pub(crate) mod tests {
     }
 
     impl Tokenizer for NemotronVideoTokenizer {}
+
+    #[test]
+    fn nemotron_marker_ids_must_match_the_tokenizer() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(dir.path());
+        let counter = ImageRoutingProcessor::try_new("nemotron", dir.path()).unwrap();
+        counter.check_tokenizer(&NemotronVideoTokenizer).unwrap();
+
+        write_json(
+            dir.path(),
+            "tokenizer.json",
+            &serde_json::json!({"added_tokens": [
+                {"id": 18, "content": "<image>"},
+                {"id": 291, "content": "<img>"},
+                {"id": 20, "content": "</img>"}
+            ]}),
+        );
+        let expected =
+            r#"mm-routing: the tokenizer encodes "<img>" as [19], but tokenizer.json declares 291"#;
+        let counter = ImageRoutingProcessor::try_new("nemotron", dir.path()).unwrap();
+        assert_eq!(
+            counter
+                .check_tokenizer(&NemotronVideoTokenizer)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            DmmNemotronVideo::try_new(dir.path(), Arc::new(NemotronVideoTokenizer), 0.0)
+                .err()
+                .unwrap()
+                .to_string(),
+            expected
+        );
+    }
 
     fn video_spec(pruning_rate: f64) -> Result<DmmNemotronVideo> {
         let dir = tempfile::tempdir().unwrap();
