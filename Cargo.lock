@@ -3554,9 +3554,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.36"
+version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f72cf9b6be6fa286d3f58d5129fa86b88975d56275fe7bd608aea6374643787"
+checksum = "8ef1ca1dc4c6fef48d9c7b81d23fa878882970e1ad633cf73817db4b2b4d7e38"
 dependencies = [
  "blake3",
  "gif",
@@ -3596,9 +3596,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.22"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6065bc26d94477456237d98ca20d49c5cb6d01b5b2cfb4696c6a423d004bafc5"
+checksum = "0c18c9b5ec3c28999872b927ba9e0c53cc452a01960c0c75eb8f3c82d5b91412"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
