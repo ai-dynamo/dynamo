@@ -19,7 +19,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
-use dynamo_global_router::affinity::tenant_id;
+use dynamo_global_common::{PolicyVersion, ReplicaPolicyStatus, RouterReplicaId};
+use dynamo_global_router::affinity::{ANONYMOUS_TENANT, tenant_id};
 use dynamo_global_router::{
     InFlightTracker, Pool, PoolSelector, RoutingRequest, SelectionCoreSelector,
 };
@@ -39,6 +40,7 @@ use url::Url;
 
 use crate::PoolSnapshot;
 use crate::metrics::{FailoverReason, Metrics};
+use crate::policy::{PolicyController, extract_arrival_context};
 
 /// The request body limit when `DYN_HTTP_BODY_LIMIT_MB` is unset, as for
 /// Dynamo's HTTP service: enough for 500k-token prompts.
@@ -53,6 +55,7 @@ struct Proxy {
     http: reqwest::Client,
     metrics: Metrics,
     failover: Failover,
+    policy: Option<Arc<PolicyController>>,
 }
 
 /// How many other pools a request may try, and which status besides 503
@@ -105,6 +108,29 @@ pub fn app(
         http,
         metrics,
         failover,
+        policy: None,
+    })
+}
+
+/// [`app`], wired with a live [`PolicyController`] for `GET /admin/policy-status`
+/// and `POST /admin/policy-refresh`.
+pub fn app_with_policy(
+    pools: watch::Receiver<Arc<PoolSnapshot>>,
+    selector: Arc<dyn PoolSelector>,
+    in_flight: Arc<InFlightTracker>,
+    http: reqwest::Client,
+    metrics: Metrics,
+    failover: Failover,
+    policy: Arc<PolicyController>,
+) -> Router {
+    build_router(Proxy {
+        pools,
+        selector: Selector::Pool(selector),
+        in_flight,
+        http,
+        metrics,
+        failover,
+        policy: Some(policy),
     })
 }
 
@@ -125,6 +151,7 @@ pub fn app_with_selection_core(
         http,
         metrics,
         failover,
+        policy: None,
     })
 }
 
@@ -136,6 +163,8 @@ fn build_router(proxy: Proxy) -> Router {
         .route("/metrics", get(scrape))
         .route("/health", get(health))
         .route("/live", get(|| async { Json(json!({"status": "live"})) }))
+        .route("/admin/policy-status", get(policy_status))
+        .route("/admin/policy-refresh", post(policy_refresh))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such route".to_owned()) })
         .layer(DefaultBodyLimit::max(body_limit()))
         .with_state(proxy)
@@ -264,9 +293,15 @@ async fn forward(
             .get(header::AUTHORIZATION)
             .and_then(|credential| credential.to_str().ok()),
     );
+    let fallback_org = (tenant != ANONYMOUS_TENANT).then_some(tenant.as_str());
+    let arrival = proxy
+        .policy
+        .is_some()
+        .then(|| extract_arrival_context(&model, &body, &headers, fallback_org, session.is_some()));
     let request = RoutingRequest::new(&model)
         .with_session(session.as_ref().and_then(|session| session.to_str().ok()))
-        .with_tenant(&tenant);
+        .with_tenant(&tenant)
+        .with_arrival(arrival.as_ref());
     let mut failovers = 0;
     // The previous attempt's failure, passed through if no other pool is
     // chosen.
@@ -486,6 +521,43 @@ async fn health(State(proxy): State<Arc<Proxy>>) -> Response {
     } else {
         let body = Json(json!({"status": "unhealthy", "message": "no pool has a frontend"}));
         (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
+    }
+}
+
+/// Returns this replica's active routing-policy convergence status.
+async fn policy_status(State(proxy): State<Arc<Proxy>>) -> Response {
+    let status = match &proxy.policy {
+        Some(controller) => controller.status(),
+        None => ReplicaPolicyStatus {
+            replica: RouterReplicaId("local/global-frontend".to_owned()),
+            policy_version: Some(PolicyVersion::INITIAL),
+            policy_digest: None,
+            applied_at_ms: None,
+            last_error: None,
+        },
+    };
+    Json(status).into_response()
+}
+
+/// Triggers an immediate reload of the active routing policy from GDS.
+async fn policy_refresh(State(proxy): State<Arc<Proxy>>) -> Response {
+    let Some(controller) = &proxy.policy else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({"error": "routing policy controller is not configured"})),
+        )
+            .into_response();
+    };
+    if !controller.has_gds_source() {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({"error": "routing policy refresh requires GDS discovery"})),
+        )
+            .into_response();
+    }
+    match controller.refresh_now().await {
+        Ok(status) => Json(status).into_response(),
+        Err(status) => (StatusCode::SERVICE_UNAVAILABLE, Json(status)).into_response(),
     }
 }
 

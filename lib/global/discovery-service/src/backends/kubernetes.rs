@@ -56,6 +56,7 @@
 //!     routers: Arc::new(McsReplicaDirectory::new(client, &router, mcs)),
 //!     registrar: Some(registrations),
 //!     router_registrar: None,
+//!     routing_policy: None,
 //! };
 //! service::serve(listener, backend, None, shutdown).await?;
 //! ```

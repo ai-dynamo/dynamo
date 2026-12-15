@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use dynamo_global_common::PoolId;
+use dynamo_global_common::{ArrivalContext, PoolId};
 use url::Url;
 
 use crate::Pool;
@@ -31,6 +31,8 @@ pub struct RoutingRequest<'a> {
     /// The request goes to another pool because the one chosen before could
     /// not take it. Round robin does not take a turn for it.
     pub retry: bool,
+    /// Optional arrival-time attributes for dynamic routing policy evaluation.
+    pub arrival: Option<&'a ArrivalContext>,
 }
 
 impl<'a> RoutingRequest<'a> {
@@ -40,6 +42,7 @@ impl<'a> RoutingRequest<'a> {
             session: None,
             tenant: ANONYMOUS_TENANT,
             retry: false,
+            arrival: None,
         }
     }
 
@@ -57,6 +60,13 @@ impl<'a> RoutingRequest<'a> {
     /// See [`retry`](Self::retry).
     pub fn with_retry(mut self, retry: bool) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Attaches arrival-time observables for dynamic [`crate::PolicySelector`]
+    /// rule evaluation.
+    pub fn with_arrival(mut self, arrival: Option<&'a ArrivalContext>) -> Self {
+        self.arrival = arrival;
         self
     }
 }

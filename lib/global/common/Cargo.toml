@@ -17,9 +17,11 @@ ignored = ["prost"]
 [features]
 default = []
 grpc = ["dep:prost", "dep:tonic", "dep:tonic-build"]
+schemars = ["dep:schemars"]
 
 [dependencies]
 prost = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 blake3 = { workspace = true }
 serde = { workspace = true }

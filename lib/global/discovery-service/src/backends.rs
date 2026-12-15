@@ -12,4 +12,5 @@ pub mod kubernetes;
 pub mod memory;
 pub mod registered;
 pub mod routers;
+pub mod routing_policy;
 mod stream;

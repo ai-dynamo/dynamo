@@ -51,12 +51,14 @@ fn registration() -> Value {
 /// registrations, with static routers.
 async fn start(store: Arc<DynamoDbPoolStore>) -> (String, CancellationToken) {
     let pools: Arc<PoolDirectory> = store.clone();
-    let registrar: Arc<dyn PoolRegistrar> = store;
+    let registrar: Arc<dyn PoolRegistrar> = store.clone();
+    let routing_policy = Arc::new(store.routing_policy_store());
     let backend = PoolDiscoveryBackend {
         pools,
         routers: Arc::new(StaticReplicaDirectory::new(vec![router_replica()])),
         registrar: Some(registrar),
         router_registrar: None,
+        routing_policy: Some(routing_policy),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
