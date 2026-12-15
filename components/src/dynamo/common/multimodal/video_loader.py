@@ -266,12 +266,12 @@ class VideoLoader:
     def _decode_video_fallback_sync(
         self, content: bytes, media_io: Any, source_url: str
     ) -> tuple[np.ndarray, Dict[str, Any]]:
-        codec = probe_video_codec(content)
         try:
             return media_io.load_bytes(content)
         except ImportError as exc:
             if not _attributable_to_cv2(exc):
                 raise
+            codec = probe_video_codec(content)
             if _is_non_video(content, codec):
                 raise _unsupported_video_input(source_url, exc) from exc
             raise video_decoder_missing(
@@ -280,6 +280,7 @@ class VideoLoader:
         except (OSError, SystemError, ValueError) as exc:
             if not _attributable_to_cv2(exc, media_io):
                 raise
+            codec = probe_video_codec(content)
             # A failed open is "this is not a video" even when a backend exists.
             # A known container still gets install guidance below.
             if _is_non_video(content, codec) and (

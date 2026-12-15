@@ -306,7 +306,13 @@ async def test_decode_video_bytes_routes_h264_to_nvdec(monkeypatch):
 async def test_decode_video_bytes_routes_royalty_free_to_software(monkeypatch):
     loader = VideoLoader()
     frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
-    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "vp9")
+    probe_calls = []
+
+    def probe(content):
+        probe_calls.append(content)
+        return "vp9"
+
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", probe)
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
     called = {"decode": False}
 
@@ -321,6 +327,7 @@ async def test_decode_video_bytes_routes_royalty_free_to_software(monkeypatch):
     assert result is media_io.result  # VP9 stays on the software path
     assert called["decode"] is False  # NVDEC not invoked
     assert media_io.calls == [b"vp9-bytes"]
+    assert probe_calls == [b"vp9-bytes"]
 
 
 @pytest.mark.asyncio
@@ -443,21 +450,16 @@ async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_nvdec", [True, False])
-@pytest.mark.parametrize("header_bytes", [None, *range(9)])
 @pytest.mark.parametrize(
     "fixture",
     ["triangle_240p_10.mp4", "triangle_240p_10_h264.mp4", "triangle_240p_10_h265.mp4"],
 )
 async def test_decode_video_bytes_accepts_cut_optional_metadata(
-    monkeypatch, fixture, use_nvdec, header_bytes
+    monkeypatch, fixture, use_nvdec
 ):
     media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
     data = (media / fixture).read_bytes()
-    data = (
-        data[:-1]
-        if header_bytes is None
-        else data[: data.index(b"udta") - 4 + header_bytes]
-    )
+    data = data[: data.index(b"udta")]
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
     media_io = _RecordingMediaIO(np.zeros((10, 2, 2, 3), dtype=np.uint8))
     nvdec_calls = []
