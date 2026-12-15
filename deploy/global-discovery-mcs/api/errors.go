@@ -11,6 +11,7 @@ const (
 	ReasonStaleGeneration      = "STALE_GENERATION"
 	ReasonLeaseEpochMismatch   = "LEASE_EPOCH_MISMATCH"
 	ReasonClusterNotRegistered = "CLUSTER_NOT_REGISTERED"
+	ReasonClusterIDInUse       = "CLUSTER_ID_IN_USE"
 	ReasonTooManyEndpoints     = "TOO_MANY_ENDPOINTS"
 	ReasonTooManyWatchers      = "TOO_MANY_WATCHERS"
 	ReasonStoreUnavailable     = "STORE_UNAVAILABLE"
