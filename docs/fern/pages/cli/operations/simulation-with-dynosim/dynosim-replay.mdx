@@ -23,11 +23,13 @@ Run the commands from the repository root. Build the runtime bindings and instal
 project virtual environment:
 
 ```bash
-.venv/bin/maturin develop --release -m lib/bindings/python/Cargo.toml
+.venv/bin/maturin develop --release --features ais-forward-pass -m lib/bindings/python/Cargo.toml
 uv pip install -e .
 ```
 
-Use a release build because simulation is CPU-bound.
+Use a release build because simulation is CPU-bound. Include `--features ais-forward-pass` so
+`timing.type: default` (the AISimulate performance model) and `router.prefill_load_model.type: ais`
+work under `--stack dynamo`; `timing.type: polynomial` and `fixed` work without it.
 
 <Steps toc={true}>
 <Step title="Run a synthetic workload" id="run-a-synthetic-workload">

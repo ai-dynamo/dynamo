@@ -17,12 +17,30 @@ import logging
 import math
 import typing
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
-from prometheus_api_client import PrometheusApiClientException, PrometheusConnect
+try:
+    from prometheus_api_client import PrometheusApiClientException, PrometheusConnect
+except ImportError:
+    PrometheusConnect = None  # type: ignore[assignment,misc]
+
+    class PrometheusApiClientException(Exception):  # type: ignore[no-redef]
+        """Fallback exception when prometheus-api-client is not installed."""
+
+
 from pydantic import BaseModel, ValidationError
-from requests import ConnectionError as RequestsConnectionError
-from requests import Timeout as RequestsTimeout
+
+try:
+    from requests import ConnectionError as RequestsConnectionError
+    from requests import Timeout as RequestsTimeout
+except ImportError:
+
+    class RequestsConnectionError(OSError):  # type: ignore[no-redef]
+        """Fallback exception when requests is not installed."""
+
+    class RequestsTimeout(OSError):  # type: ignore[no-redef]
+        """Fallback exception when requests is not installed."""
+
 
 from dynamo import prometheus_names
 from dynamo.planner.core.types import RequestFlowObservation
@@ -147,7 +165,15 @@ class PrometheusAPIClient:
         ca_bundle: Optional[str] = None,
         request_timeout_seconds: float = 10.0,
     ):
-        self.prom = PrometheusConnect(
+        if PrometheusConnect is None:
+            raise ModuleNotFoundError(
+                "PrometheusAPIClient requires the optional dependency "
+                "'prometheus-api-client' (install "
+                "container/deps/requirements.planner.txt or "
+                "`pip install prometheus-api-client`).",
+                name="prometheus_api_client",
+            )
+        self.prom: Any = PrometheusConnect(
             url=url,
             disable_ssl=not ssl_verify,
             retry=0,
