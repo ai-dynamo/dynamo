@@ -1480,25 +1480,34 @@ fn apply_tracked_mm_replacements(
 #[cfg(feature = "mm-routing")]
 fn expand_mm_routing_tokens(
     routing_prepend_bos: Option<TokenIdType>,
-    find_token_id: TokenIdType,
+    placeholders: &[usize],
     mm_image_entries: &[MmImageEntry],
     image_parts: &[Vec<ImagePart>],
     token_ids: &[TokenIdType],
 ) -> Vec<TokenIdType> {
     debug_assert_eq!(mm_image_entries.len(), image_parts.len());
-    let mut expanded = Vec::with_capacity(token_ids.len());
+    let image_tokens: usize = image_parts
+        .iter()
+        .flatten()
+        .map(|part| match part {
+            ImagePart::Tokens(ids) => ids.len(),
+            ImagePart::Features(n) => *n,
+        })
+        .sum();
+    let mut expanded = Vec::with_capacity(
+        usize::from(routing_prepend_bos.is_some()) + token_ids.len() - placeholders.len()
+            + image_tokens,
+    );
     expanded.extend(routing_prepend_bos);
-    let mut images = mm_image_entries.iter().zip(image_parts);
-    for &token_id in token_ids {
-        if token_id == find_token_id
-            && let Some((image, parts)) = images.next()
-        {
-            let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(image.mm_hash);
-            append_image_parts(&mut expanded, parts, fill);
-        } else {
-            expanded.push(token_id);
-        }
+    let mut text_start = 0;
+    for ((&placeholder, image), parts) in placeholders.iter().zip(mm_image_entries).zip(image_parts)
+    {
+        expanded.extend_from_slice(&token_ids[text_start..placeholder]);
+        let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(image.mm_hash);
+        append_image_parts(&mut expanded, parts, fill);
+        text_start = placeholder + 1;
     }
+    expanded.extend_from_slice(&token_ids[text_start..]);
     expanded
 }
 
@@ -1559,7 +1568,7 @@ impl ImageRoutingInputs<'_> {
         }
         let expanded = expand_mm_routing_tokens(
             self.prepend_bos,
-            image_token_id,
+            &placeholders,
             images,
             &image_parts,
             token_ids,
@@ -14593,7 +14602,7 @@ mod tests {
 
         let expanded = expand_mm_routing_tokens(
             Some(1),
-            10,
+            &[1, 3],
             &images,
             &[vec![ImagePart::Features(2)], vec![ImagePart::Features(3)]],
             &[7, 10, 8, 10, 9],
