@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Generated file. For repository contributors, do not edit this checked-in copy.
+# Regenerate this matrix's public overlays and template Components from the repository root:
+# Regenerate: scripts/kustomize-matrix.py unfold recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/.kustomize-matrix.yaml
+# Template source: recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/kustomize/templates/engram-gpu
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsv41-flash-sglang-gb300-disagg-agentic-sglang-config
+data:
+  prefill.yaml: |-
+    model-path: deepseek-ai/DeepSeek-V4.1-Flash
+    served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+    trust-remote-code: true
+    # The Rust server has no DeepSeek-V4.1 image pipeline: serve text only.
+    disable-multimodal: true
+    host: 0.0.0.0
+    port: 30000
+    grpc-port: 30100
+    incremental-streaming-output: true
+    disaggregation-mode: prefill
+    # The local warmup request has no real decode peer and can hold readiness for
+    # its full timeout; srt-slurm skips it for disaggregated engines too.
+    skip-server-warmup: true
+    disaggregation-transfer-backend: mooncake
+    kv-events-config: {publisher: zmq, endpoint: "tcp://*:5557", topic: ""}
+    tensor-parallel-size: 2
+    attn-dp-size: 2
+    expert-parallel-size: 2
+    enable-dp-lm-head: true
+    enable-dp-attention-local-control-broadcast: true
+    moe-a2a-backend: megamoe
+    dsv4-attn-backend: flashmla_mega
+    chunked-prefill-size: 65536
+    max-prefill-tokens: 32768
+    max-running-requests: 128
+    swa-prefix-tails: 2048
+    enable-hierarchical-cache: true
+    hicache-ratio: 2.9
+    hicache-mem-layout: page_first_direct
+    hicache-io-backend: direct
+    hicache-write-policy: write_back
+    mem-fraction-static: 0.85
+    speculative-algorithm: DSPARK
+    speculative-dspark-block-size: 5
+    # The native parsers gate guided decoding. Dynamo builds the response from
+    # --dyn-reasoning-parser and --dyn-tool-call-parser.
+    reasoning-parser: auto
+    tool-call-parser: auto
+    stream-interval: 32
+    watchdog-timeout: 3600
+    grpc-response-timeout-secs: 3600
+    enable-metrics: true
+    weight-loader-prefetch-checkpoints: true
+    model-loader-extra-config: {enable_multithread_load: true}
+    # The 14 prefill ranks split Engram rows over their host memory and meet once,
+    # at startup, through group_store. SGLang needs it empty for each deployment
+    # and no server can reclaim its slot alone (InferenceX uses the job's new log
+    # directory): empty it and restart every prefill Pod together.
+    # Host placement, as InferenceX, needs nodes with Extended GPU Memory (EGM);
+    # without it, loading fails with CUDA_ERROR_INVALID_HANDLE. The aws-roce
+    # variant places the rows in GPU memory instead.
+    engram-config: {placement: gpu, replication: group_shards, group_size: 14, group_store: /shared-model-cache/.dsv41-flash-sglang-gb300-engram-group-store}

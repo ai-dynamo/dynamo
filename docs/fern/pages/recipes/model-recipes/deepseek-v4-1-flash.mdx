@@ -9,7 +9,7 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes use eight GPUs, sparse-indexer logits, and DSpark speculative decoding. H200 uses eight GPUs, with CUTLASS MoE, EPLB, and DSpark-3. On GB300, a 30-GPU vLLM recipe runs the stock vLLM image beside the Dynamo sidecar, with seven DEP2 prefill workers and one DEP16 decode worker. SGLang recipes are also available for GB200.
+Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes use eight GPUs, sparse-indexer logits, and DSpark speculative decoding. H200 uses eight GPUs, with CUTLASS MoE, EPLB, and DSpark-3. On GB300, 30-GPU vLLM and SGLang recipes run the stock engine image beside the Dynamo sidecar, with seven DEP2 prefill workers and one DEP16 decode worker. SGLang recipes are also available for GB200.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -50,7 +50,7 @@ Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes u
 <span><b>Layout</b> One TP4 prefill worker and one TP4 decode worker</span>
 <span><b>Configuration</b> MXFP4 sparse-indexer KV and sparse-indexer logits</span>
 </div>
-<div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+<div className="dynamo-target-picker-summary" data-recipe-framework="vllm sglang" data-sku="gb300" data-variant="agg">
 <span><b>Status</b> No aggregated GB300 recipe. Select Disaggregated.</span>
 </div>
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
@@ -59,8 +59,11 @@ Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes u
 <span><b>Layout</b> Seven DEP2 prefill workers and one DEP16 decode worker across four Pods</span>
 <span><b>Configuration</b> Dynamo sidecar beside the stock vLLM image, NIXL over MNNVL, host-memory prefix cache</span>
 </div>
-<div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="gb300" data-variant="agg disagg">
-<span><b>Status</b> No SGLang recipe for GB300. Select vLLM.</span>
+<div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="gb300" data-variant="disagg">
+<span><b>Model</b> deepseek-ai/DeepSeek-V4.1-Flash</span>
+<span><b>GPUs</b> 30x GB300</span>
+<span><b>Layout</b> Seven DEP2 prefill workers and one DEP16 decode worker across four Pods</span>
+<span><b>Configuration</b> Dynamo sidecar beside the stock SGLang image, Mooncake over MNNVL, host-memory prefix cache (HiCache)</span>
 </div>
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="b200" data-variant="agg">
 <span><b>Model</b> deepseek-ai/DeepSeek-V4.1-Flash</span>
@@ -122,10 +125,28 @@ The worker memory and shared-memory requests match the tested configuration.
 
 - A Kubernetes cluster with Dynamo operator 1.7.0 or later, for multinode sidecar roles, and 30 GB300 GPUs on ARM64 nodes in one NVLink domain: 11 nodes as written, or 8 with two prefill workers per node.
 - Per frontend: 16 CPU cores and 128 GiB of host memory.
-- Per prefill Pod (seven): two GPUs, 48 CPU cores, 400 GiB of host memory, 64 GiB of ephemeral storage, and a 96 GiB shared-memory volume. Each prefill rank keeps a 170 GiB prefix cache in host memory.
+- Per prefill Pod (seven): two GPUs, 48 CPU cores, 400 GiB of host memory, 64 GiB of ephemeral storage, and a 96 GiB shared-memory volume.
 - Per decode Pod (four): four GPUs, 120 CPU cores, 600 GiB of host memory, 64 GiB of ephemeral storage, and a 96 GiB shared-memory volume.
 - Each worker Pod also runs the Dynamo sidecar, which requests 4 CPU cores and 16 GiB of host memory.
 - Kustomize v5.8.1 and your own Kustomization over `kustomize/overlays/generic`, if the cluster needs node placement, registry credentials, or PVC binding.
+
+</div>
+
+<div data-recipe-framework="vllm" data-sku="gb300">
+
+- Each prefill rank keeps a 170 GiB prefix cache in host memory.
+
+</div>
+
+<div data-recipe-framework="sglang" data-sku="gb300">
+
+- For `deploy-generic.yaml`, nodes with Extended GPU Memory (EGM) enabled. As in
+  InferenceX, the prefill ranks keep their Engram rows in host memory, which
+  needs EGM. On nodes without EGM, such as AWS GB300 instances, use
+  `deploy-aws-roce.yaml`, which keeps the rows in GPU memory.
+- For `deploy-aws-roce.yaml`, the AWS DRA driver with the
+  `roce.networking.k8s.aws` device class: each prefill Pod claims four RoCE
+  NICs and each decode Pod claims eight.
 
 </div>
 
@@ -274,13 +295,6 @@ kubectl delete pod -n "${NAMESPACE}" \
   -l nvidia.com/dynamo-graph-deployment-name=dsv41-flash-vllm-gb300-disagg-agentic,nvidia.com/dynamo-component=PrefillWorker
 ```
 
-Each prefill Pod claims its own ComputeDomain channel, and the NVIDIA DRA driver
-provides one channel per node, so as written the seven prefill Pods use seven
-nodes (11 GB300 nodes in all). To place two prefill workers per node, as
-InferenceX does (eight nodes), split `PrefillWorker` into one component per node
-and give each pair a shared, named ResourceClaim. The published result used
-that placement.
-
 Weight loading and kernel autotuning exceed vLLM's default 10-minute engine
 timeout, so the recipe raises it to one hour (`VLLM_ENGINE_READY_TIMEOUT_S=3600`,
 with the same deadline on the sidecar) and gives the startup probe up to two hours.
@@ -300,6 +314,53 @@ kubectl apply -f recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/d
 The measured run used `deploy-generic.yaml`. Either way, a restarted prefill
 engine cannot rejoin the Engram peer group alone: delete the peer file and
 restart all prefill Pods together, with the commands above.
+
+</div>
+<div data-recipe-framework="sglang" data-sku="gb300" data-variant="disagg">
+
+The 14 prefill ranks split the Engram rows among themselves and meet once, at
+startup, through the directory
+`/shared-model-cache/.dsv41-flash-sglang-gb300-engram-group-store`. No prefill
+worker can rejoin alone. Before each deployment, empty that directory in the
+model cache, and restart all prefill Pods together.
+
+On nodes with Extended GPU Memory (EGM), apply the generic manifest. It keeps
+the prefill Engram rows in host memory, as InferenceX does:
+
+```bash
+kubectl apply -f recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/deploy-generic.yaml -n "${NAMESPACE}"
+```
+
+On AWS GB300 instances, which run without EGM, apply the AWS variant instead.
+Without EGM, host placement fails at load with `CUDA_ERROR_INVALID_HANDLE`. The
+AWS variant keeps the Engram rows in GPU memory, which takes about 13.5 GB per
+prefill GPU and shrinks the KV cache. It also gives Mooncake the nodes' RoCE
+NICs; KV still moves over MNNVL.
+
+```bash
+kubectl apply -f recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/deploy-aws-roce.yaml -n "${NAMESPACE}"
+```
+
+[Source Kustomization](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/kustomization.yaml)
+
+Each worker Pod runs SGLang's Rust server, with HTTP on port 30000 and gRPC on
+port 30100 for its first attention data-parallel rank, and one more port of each
+for every further local rank. Engines take about 30 minutes to become ready.
+Most of that is weight loading and warmup; the recipe allows up to two hours.
+
+</div>
+<div data-sku="gb300" data-variant="disagg">
+
+The manifests set no node placement, registry credentials, or PVC binding. Add
+them with your own Kustomization over the matching overlay in
+`kustomize/overlays/`.
+
+Each prefill Pod claims its own ComputeDomain channel, and the NVIDIA DRA driver
+provides one channel per node, so as written the seven prefill Pods use seven
+nodes (11 GB300 nodes in all). To place two prefill workers per node, as
+InferenceX does (eight nodes), split `PrefillWorker` into one component per node
+and give each pair a shared, named ResourceClaim. The published results used
+that placement.
 
 </div>
 <div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
@@ -409,6 +470,14 @@ kubectl port-forward svc/deepseek-v41-flash-sglang-gb200-disagg-frontend 8000:80
 
 </div>
 
+<div data-recipe-framework="sglang" data-sku="gb300" data-variant="disagg">
+
+```bash
+kubectl port-forward svc/dsv41-flash-sglang-gb300-disagg-agentic-frontend 8000:8000 -n "${NAMESPACE}"
+```
+
+</div>
+
 Send a request in a separate terminal:
 
 ```bash
@@ -448,7 +517,7 @@ Total throughput, input included, was 1,187,362 tok/s/GPU. The
 measured 8,419 output tok/s/GPU, 149.47 tok/s per user, and TTFT P50/P90 of
 2,651/9,822 ms.
 
-[Benchmark notes](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/perf/README.md#gb300-sidecar-recipe).
+[Benchmark notes](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/perf/README.md#gb300-sidecar-recipes).
 
 </div>
 
@@ -477,7 +546,26 @@ more output tok/s/GPU and 56% more p50 user tok/s. TTFT p90 rises from
 
 </div>
 
-<div data-recipe-framework="sglang">
+<div data-recipe-framework="sglang" data-sku="gb300">
+
+Results for the InferenceX AgentX workload: the public multi-turn coding-agent
+trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s. The run used
+the InferenceX AgentX harness with DSpark's acceptance length fixed at 3.51, as
+InferenceX measures it, two prefill workers per node, and the AWS variant's
+GPU placement of the Engram rows, without its RoCE NICs.
+
+Partial results, from minutes 10 to 11 of the 60-minute profile: about 1,157,000
+total tok/s/GPU and still rising, 152 to 155 tok/s per user, ITL P50 of 6.45 to
+6.57 ms, and 0.014% errors. TTFT was still draining the warm-up backlog. The
+[InferenceX run of the same configuration on Slurm](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/46147871534)
+measured 1,229,976 total tok/s/GPU, 8,827 output tok/s/GPU, 149.25 tok/s per
+user, and TTFT P50/P90 of 1,880/6,738 ms.
+
+[Benchmark notes](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/perf/README.md#gb300-sidecar-recipes).
+
+</div>
+
+<div data-recipe-framework="sglang" data-sku="gb200 b200 h200">
 
 No published benchmark results.
 
@@ -547,7 +635,36 @@ See the linked Kustomize sources for the complete flags and container images.
 
 </div>
 
-<div data-recipe-framework="sglang">
+<div data-recipe-framework="sglang" data-sku="gb300">
+
+The GB300 recipe ports the InferenceX AgentX configuration at concurrency 6600
+from Slurm to Kubernetes without changing engine settings. Each worker Pod runs
+SGLang's Rust server (`SGLANG_RUST_SERVER=1`) as the `main` container, and the
+Dynamo sidecar as a native sidecar container that reaches it over gRPC on
+loopback and serves every local rank. The Dynamo sidecar handles the
+`deepseek_v41` reasoning and tool-call parsing.
+
+| Setting | Prefill (7 workers) | Decode (1 worker) |
+| --- | --- | --- |
+| Parallelism | DEP2: TP2, attention DP2, expert parallel | DEP16 over four Pods: TP16, attention DP16, expert parallel, `total_tokens` DP load balancing |
+| Speculative decoding | DSpark, block size 5 | DSpark, block size 5 |
+| MoE all-to-all backend | `megamoe` | `megamoe` |
+| Attention backend | `flashmla_mega` | `flashmla_mega` |
+| EPLB | Off | 16 redundant experts, rebalanced every 15,000 iterations |
+| Max running requests | 128 | 2,048 (CUDA graphs up to batch 128) |
+| Chunked prefill / max prefill tokens | 65,536 / 32,768 | Runtime default |
+| Static memory fraction | 0.85 | 0.75 |
+| Prefix caching | On, plus a HiCache host-memory tier (2.9x the GPU pool, write-back) | Runtime default |
+| Engram | Rows sharded across the 14 prefill ranks, in host memory (generic) or GPU memory (AWS variant) | Reads rows from the prefill shards |
+| KV transfer | Mooncake over MNNVL | Mooncake over MNNVL |
+
+The frontend routes prefill with KV-aware routing and soft session affinity
+(4-hour TTL), with its busy-worker thresholds off so prefill never waits on
+decode load.
+
+</div>
+
+<div data-recipe-framework="sglang" data-sku="gb200 b200 h200">
 
 The SGLang GB200 targets use the `dev.1` runtime. Aggregated serving enables
 DSpark; disaggregated serving uses Mooncake without speculative decoding.

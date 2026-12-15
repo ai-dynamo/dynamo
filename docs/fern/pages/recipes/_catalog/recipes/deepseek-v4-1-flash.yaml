@@ -296,6 +296,40 @@ targets:
     asset: recipes/deepseek-v4.1-flash/sglang/disagg-gb200/deploy-generic.yaml
   expected_performance:
     available: false
+- id: sglang-disagg-gb300-sidecar
+  recommended: false
+  badge: functional
+  hardware:
+    gpu: GB300
+    count: 30
+  runtime:
+    framework: sglang
+    image: lmsysorg/sglang:nightly-dev-cu13-20261128-96367507@sha256:59f1dd900b4dcad7152790d5e921058736cd578ef95a466816ab86960ab55b3b
+    sidecar_image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.8.0
+    frontend_image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0
+  topology: disaggregated
+  techniques:
+  - dynamo-sidecar
+  - disaggregated-prefill-decode
+  - 7p1d
+  - pd-kv-transfer
+  - mnnvl
+  - kv-aware-routing
+  - session-affinity
+  - dspark-speculative-decoding
+  - expert-parallel
+  - eplb
+  - dp-attention
+  - host-kv-cache
+  - prefix-caching
+  - 1m-context
+  workload:
+    type: trace-replay
+    traffic: 'AgentX multi-turn coding-agent trace (semianalysis_cc_traces_weka_062126), 3600 s window; 7 DEP2 prefill + 1 DEP16 decode over MNNVL'
+  deploy:
+    asset: recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/kustomization.yaml
+  expected_performance:
+    available: false
 related_benchmarks: []
 maintainer: null
 gaps:

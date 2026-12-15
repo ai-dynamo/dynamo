@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Places the prefill Engram rows in GPU memory instead of host memory, for nodes
+# without Extended GPU Memory (EGM). Costs about 13.5 GB of HBM per prefill GPU,
+# which shrinks the device KV pool and, through hicache-ratio, the host tier.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - path: patch-sglang-config.yaml

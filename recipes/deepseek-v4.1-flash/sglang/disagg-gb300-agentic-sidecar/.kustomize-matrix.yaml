@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+source: kustomize/base
+nameTemplate: "${variant}"
+matrix:
+  variant:
+    - name: generic
+      components: []
+    # AWS GB300 nodes run without EGM, so prefill Engram rows go in GPU memory.
+    - name: aws-roce
+      components:
+        - kustomize/components/aws-roce
+      templates:
+        - source: kustomize/templates/engram-gpu
+          path: components/engram-gpu
