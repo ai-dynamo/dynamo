@@ -1104,7 +1104,7 @@ async def test_generate_engine_failure_status(case):
     generate = handler.generate(request, MagicMock())
     if case == "engine_error":
         chunks = [chunk async for chunk in generate]
-        assert chunks[-1]["finish_reason"] == "error"
+        assert chunks[-1]["finish_reason"].startswith("error: ")
         return
 
     chunks = []

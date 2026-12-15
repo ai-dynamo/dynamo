@@ -3570,6 +3570,23 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         if finish_reason
                         else None
                     )
+                    if normalized_finish_reason == "error":
+                        # vLLM ends a request with a bare "error" and logs the
+                        # cause only in its engine log. Without a message the
+                        # frontend reports a generic fallback to the client.
+                        cause = (
+                            "the request used structured output, and vLLM ends "
+                            "such a request this way when its grammar rejects a "
+                            "generated token"
+                            if sampling_params.structured_outputs is not None
+                            else "causes include a failed KV cache load and an "
+                            "internal scheduler error"
+                        )
+                        normalized_finish_reason = (
+                            f"error: vLLM ended request {request_id} with "
+                            f"finish_reason=error and gave no reason; {cause}. "
+                            "The vLLM engine log has the cause for this request."
+                        )
                     failed_artifact_terminal = normalized_finish_reason in (
                         "cancelled",
                         "error",

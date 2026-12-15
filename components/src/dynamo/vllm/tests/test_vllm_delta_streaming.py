@@ -4,7 +4,11 @@
 from types import SimpleNamespace
 
 import pytest
-from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.sampling_params import (
+    RequestOutputKind,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 
 from dynamo.vllm.handlers import BaseWorkerHandler, build_sampling_params
 
@@ -84,13 +88,13 @@ def _handler_with_responses(responses):
     return handler
 
 
-async def _collect_handler_chunks(responses):
+async def _collect_handler_chunks(responses, sampling_params=None):
     handler = _handler_with_responses(responses)
     chunks = []
     async for chunk in BaseWorkerHandler.generate_tokens(
         handler,
         prompt=None,
-        sampling_params=SamplingParams(),
+        sampling_params=sampling_params or SamplingParams(),
         request_id="req-1",
     ):
         chunks.append(chunk)
@@ -117,6 +121,29 @@ async def test_generate_tokens_reports_repetition_finish_as_stop():
 
     assert chunks[-1]["finish_reason"] == "stop"
     assert chunks[-1]["token_ids"] == [7, 7, 7, 7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.core
+@pytest.mark.parametrize("structured_output", [False, True])
+async def test_generate_tokens_gives_bare_error_finish_a_message(structured_output):
+    # vLLM ends a request with a bare "error" (for example when the grammar
+    # rejects a token); the frontend shows only a generic fallback for that.
+    sampling_params = SamplingParams(
+        structured_outputs=(
+            StructuredOutputsParams(json={"type": "object"})
+            if structured_output
+            else None
+        )
+    )
+    responses = [_request_output([_output([], finish_reason="error")])]
+
+    chunks, _ = await _collect_handler_chunks(responses, sampling_params)
+
+    finish_reason = chunks[-1]["finish_reason"]
+    assert finish_reason.startswith("error: ")
+    assert "req-1" in finish_reason
+    assert ("grammar" in finish_reason) == structured_output
 
 
 def test_build_sampling_params_forces_delta_token_mode():
