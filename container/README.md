@@ -18,6 +18,12 @@ The NVIDIA Dynamo project uses containerized development and deployment to maint
 
 ### Stage Summary for Frameworks
 
+Each framework runtime image includes its native sidecar in `/usr/local/bin`.
+In a sidecar deployment, you can replace `dynamo-sidecar` with the matching
+runtime image and keep the same `command` and `args`. For example, both
+`dynamo-sidecar` and `tensorrtllm-runtime` accept `command: ["dynamo-trtllm-sidecar"]`.
+The engine still runs in its own container.
+
 <details>
 <summary>Show Stage Summary Table</summary>
 Dockerfile General Structure
@@ -35,6 +41,8 @@ Below is a summary of the general file structure for the framework Dockerfile st
 |  /usr/local/cuda/ | Inherited from BASE_IMAGE (→ wheel_builder, runtime) |
 | **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** |
 |  /opt/dynamo/dist/*.whl | Built wheels (→ runtime)
+| **STAGE: sidecar_builder** (runtime only) | **FROM wheel_builder_base** |
+|  `/out/dynamo-<framework>-sidecar` | Native executable for vLLM, SGLang, TensorRT-LLM or Triton (→ runtime) |
 | **STAGE: nixl_builder** (XPU and CPU only) | **FROM wheel_builder_base** |
 |  /usr/local/ucx/ | Built from source (→ runtime)
 |  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU) | Built from source (→ runtime)
