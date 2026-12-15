@@ -6,6 +6,7 @@
 use prost_types_v14 as prost_types;
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -88,6 +89,7 @@ pub struct TrtllmEngine {
     subagent_affinity_auth_key: Option<String>,
     allow_remote_media_urls: bool,
     route_to_encoder: bool,
+    max_output_tokens: Option<NonZeroU32>,
     /// Connection and model information may be discovered in the cancellable sidecar bootstrap.
     connection: OnceCell<(TrtllmClient, ModelInfo)>,
     encoder_identity: OnceCell<pb::ServerInfo>,
@@ -125,6 +127,9 @@ pub struct TrtllmEngineOptions {
     /// sidecar sets it from `DYN_MM_ALLOW_REMOTE_URLS`, the shared media
     /// policy's variable.
     pub allow_remote_media_urls: bool,
+    /// The worker output-token ceiling. A request's `max_tokens` is capped to
+    /// it, and an omitted one is set to at most it. Unset means no ceiling.
+    pub max_output_tokens: Option<NonZeroU32>,
     /// The caller's worker settings, including its disaggregation role, which
     /// TensorRT-LLM does not report. [`TrtllmEngine::connect`] sets
     /// `model_name` to `model_path`, clears `served_model_name`, turns
@@ -146,6 +151,7 @@ impl TrtllmEngineOptions {
             subagent_affinity_auth_key: None,
             structural_tag: None,
             allow_remote_media_urls: true,
+            max_output_tokens: None,
             worker: WorkerConfig::default(),
         }
     }
@@ -197,6 +203,7 @@ impl TrtllmEngine {
             subagent_affinity_auth_key: None,
             allow_remote_media_urls: true,
             route_to_encoder: false,
+            max_output_tokens: None,
             connection: OnceCell::new(),
             encoder_identity: OnceCell::new(),
             started: OnceCell::new(),
@@ -256,6 +263,7 @@ impl TrtllmEngine {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            max_output_tokens,
             worker: base,
         } = options;
         let mode = base.disaggregation_mode;
@@ -275,6 +283,7 @@ impl TrtllmEngine {
         engine.subagent_affinity_auth_key = subagent_affinity_auth_key;
         engine.allow_remote_media_urls = allow_remote_media_urls;
         engine.route_to_encoder = base.route_to_encoder;
+        engine.max_output_tokens = max_output_tokens;
         // Off by default: TensorRT-LLM's xgrammar rejects several tag formats (NVIDIA/TensorRT-LLM#19913).
         let structural_tag = resolve_structural_tag(structural_tag.as_ref(), false);
         let config = WorkerConfig {

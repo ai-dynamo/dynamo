@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,7 +31,9 @@ use crate::listeners::{Listener, NodeListeners};
 use crate::native_http::{self, NativeHttp};
 use crate::node::{self, NodeInfo, NodeTable};
 use crate::proto as pb;
-use crate::protocol::{FrameOutput, ResponseConverter, Target, build_generate_request};
+use crate::protocol::{
+    FrameOutput, ResponseConverter, SGLANG_DEFAULT_MAX_NEW_TOKENS, Target, build_generate_request,
+};
 
 pub struct SglangEngine {
     endpoint: GrpcEndpoint,
@@ -42,6 +44,7 @@ pub struct SglangEngine {
     /// bootstrap.
     table: NodeTable,
     native_http_max_event_bytes: usize,
+    max_output_tokens: Option<NonZeroU32>,
     state: OnceCell<StartedState>,
     cancel: CancellationToken,
     /// Cancelled once SGLang is lost after `start`, with the reason set first.
@@ -98,6 +101,9 @@ pub struct SglangEngineOptions {
     pub native_http_max_event_bytes: NonZeroUsize,
     /// An explicit structural-tag setting. When unset, structural tags are on.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// The worker output-token ceiling. A request's `max_tokens` is capped to
+    /// it. Unset means no ceiling.
+    pub max_output_tokens: Option<NonZeroU32>,
     /// The caller's worker settings. [`SglangEngine::connect`] replaces
     /// `disaggregation_mode`, `model_name` and `served_model_name` with what
     /// SGLang reports, sets `model_input` to `Tokens`, and replaces a
@@ -118,6 +124,7 @@ impl SglangEngineOptions {
             bootstrap_host_fallback: BootstrapHostFallback::default(),
             native_http_max_event_bytes: DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES,
             structural_tag: None,
+            max_output_tokens: None,
             worker: WorkerConfig::default(),
         }
     }
@@ -157,6 +164,7 @@ impl SglangEngine {
             bootstrap_host_fallback,
             native_http_max_event_bytes,
             structural_tag,
+            max_output_tokens,
             worker,
         } = options;
         let disaggregation_mode = discovery.disaggregation_mode;
@@ -208,6 +216,7 @@ impl SglangEngine {
                 bootstrap_host,
                 table: discovery.table,
                 native_http_max_event_bytes: native_http_max_event_bytes.get(),
+                max_output_tokens,
                 state: OnceCell::new(),
                 cancel: CancellationToken::new(),
                 lost: CancellationToken::new(),
@@ -404,7 +413,10 @@ impl LLMEngine for SglangEngine {
             );
         }
         if combined_token_limit.is_none() {
-            tracing::warn!("requests without max_tokens keep SGLang's 128-token default");
+            tracing::warn!(
+                "requests without max_tokens keep SGLang's {SGLANG_DEFAULT_MAX_NEW_TOKENS}-token \
+                 default, or the --max-output-tokens ceiling when it is lower"
+            );
         }
         self.state
             .set(StartedState {
@@ -465,9 +477,13 @@ impl LLMEngine for SglangEngine {
             prefill_rank: dispatch.prefill_rank,
             global_dp_size: listeners.global_dp_size,
         };
-        if let Some(native_request) =
-            native_http::request(&request, dispatched.rid(), mode, target)?
-        {
+        if let Some(native_request) = native_http::request(
+            &request,
+            dispatched.rid(),
+            mode,
+            target,
+            self.max_output_tokens,
+        )? {
             let native_http = listener.native_http.clone().ok_or_else(|| {
                 client::invalid_argument(
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
@@ -490,8 +506,13 @@ impl LLMEngine for SglangEngine {
             .output_options
             .return_tokens_as_token_ids
             .unwrap_or(false);
-        let (grpc_request, rendezvous) =
-            build_generate_request(&request, dispatched.rid(), mode, target)?;
+        let (grpc_request, rendezvous) = build_generate_request(
+            &request,
+            dispatched.rid(),
+            mode,
+            target,
+            self.max_output_tokens,
+        )?;
         let is_prefill = mode.is_prefill();
         let mut prefill_handoff = if is_prefill { rendezvous } else { None };
         let cancel = self.cancel.child_token();

@@ -30,6 +30,7 @@ pub mod experimental;
 pub mod first_token;
 pub mod kv_publisher;
 pub mod metrics;
+pub mod output_token_limit;
 pub mod plugins;
 mod publisher;
 mod rl;

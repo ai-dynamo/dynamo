@@ -10,7 +10,7 @@ mod args;
 mod error;
 mod run;
 
-pub use args::{GrpcTransportArgs, SidecarArgs};
+pub use args::{GrpcTransportArgs, OutputTokenLimitArgs, SidecarArgs};
 pub use error::SidecarStartupError;
 
 pub use run::{EngineBootstrapResult, engine_bootstrap, run, run_engine, run_task};

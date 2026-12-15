@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use dynamo_sglang::{
     BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngineOptions,
 };
-use dynamo_sidecar_common::SidecarArgs;
+use dynamo_sidecar_common::{OutputTokenLimitArgs, SidecarArgs};
 
 /// Parsed sidecar arguments.
 #[derive(clap::Parser, Debug, Clone)]
@@ -19,6 +19,9 @@ use dynamo_sidecar_common::SidecarArgs;
 pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
+
+    #[command(flatten)]
+    pub output_token_limit: OutputTokenLimitArgs,
 
     /// Reachable host that decode workers use to connect to this prefill node's
     /// SGLang disaggregation bootstrap port. By default this is derived from
@@ -50,6 +53,7 @@ impl Args {
             bootstrap_host_fallback: BootstrapHostFallback::LocalAddress,
             native_http_max_event_bytes: self.native_http_max_event_bytes,
             structural_tag: common.dyn_structural_tag.take(),
+            max_output_tokens: self.output_token_limit.max_output_tokens,
             worker: common.worker_config(),
         }
     }
@@ -85,6 +89,8 @@ mod tests {
             "4096",
             "--dyn-structural-tag",
             "false",
+            "--max-output-tokens",
+            "32",
             "--request-plane",
             "tcp",
             "--namespace",
@@ -127,6 +133,7 @@ mod tests {
         assert_eq!(options.native_http_max_event_bytes.get(), 4096);
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
+        assert_eq!(options.max_output_tokens, std::num::NonZeroU32::new(32));
 
         let worker = options.worker;
         assert_eq!(worker.runtime.request_plane.as_deref(), Some("tcp"));

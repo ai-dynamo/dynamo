@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_backend_common::transport::HttpEndpoint;
-use dynamo_sidecar_common::SidecarArgs;
+use dynamo_sidecar_common::{OutputTokenLimitArgs, SidecarArgs};
 use dynamo_vllm::VllmEngineOptions;
 
 use std::num::NonZeroU32;
@@ -19,6 +19,9 @@ fn parse_http_endpoint(raw: &str) -> Result<HttpEndpoint, String> {
 pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
+
+    #[command(flatten)]
+    pub output_token_limit: OutputTokenLimitArgs,
 
     /// Optional controller-routable vLLM HTTP base URL for RL compatibility operations.
     #[arg(
@@ -45,6 +48,7 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            max_output_tokens: self.output_token_limit.max_output_tokens,
             worker: common.worker_config(),
         }
     }
@@ -80,6 +84,8 @@ mod tests {
             "4",
             "--dyn-structural-tag",
             "false",
+            "--max-output-tokens",
+            "32",
             "--request-plane",
             "tcp",
             "--namespace",
@@ -121,6 +127,7 @@ mod tests {
         assert_eq!(options.rl_world_size, NonZeroU32::new(4));
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
+        assert_eq!(options.max_output_tokens, NonZeroU32::new(32));
 
         let worker = options.worker;
         assert_eq!(worker.runtime.request_plane.as_deref(), Some("tcp"));

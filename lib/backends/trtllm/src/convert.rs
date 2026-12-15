@@ -14,8 +14,10 @@
 //! See [`crate::disagg`] for the codec.
 
 use std::collections::{BTreeSet, HashSet};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use dynamo_backend_common::output_token_limit::cap_output_tokens;
 use dynamo_backend_common::{
     CompletionUsage, DisaggregationMode, DynamoError, FinishReason, LLMEngineOutput,
     MultimodalData, PreprocessedRequest, PromptTokensDetails, StopReason, TopLogprob, usage,
@@ -42,7 +44,7 @@ pub(crate) fn build_generate_request(
     limits: Option<ModelLimits>,
     mode: DisaggregationMode,
 ) -> Result<pb::GenerateRequest, DynamoError> {
-    build_generate_request_with_routing(request, request_id, model, limits, mode, false)
+    build_generate_request_with_routing(request, request_id, model, limits, mode, false, None)
 }
 
 pub(crate) fn build_generate_request_with_routing(
@@ -52,6 +54,7 @@ pub(crate) fn build_generate_request_with_routing(
     limits: Option<ModelLimits>,
     mode: DisaggregationMode,
     allow_dp_rank: bool,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<pb::GenerateRequest, DynamoError> {
     if mode.is_encode() {
         return Err(client::invalid_argument("encode workers must use Encode"));
@@ -71,7 +74,11 @@ pub(crate) fn build_generate_request_with_routing(
     // when decode does reject is the sound fix and belongs on that side.
     let max_tokens = match mode {
         DisaggregationMode::Prefill => Some(1),
-        _ => max_tokens(&request, limits, request_has_media)?,
+        _ => cap_output_tokens(
+            max_tokens(&request, limits, request_has_media, max_output_tokens)?,
+            max_output_tokens,
+            request.stop_conditions.min_tokens,
+        )?,
     };
     // The decode worker replays the prefill worker's session; the prefill worker
     // marks its request `context_only` through `extra`.
@@ -222,6 +229,7 @@ fn max_tokens(
     request: &PreprocessedRequest,
     limits: Option<ModelLimits>,
     has_media: bool,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<Option<u32>, DynamoError> {
     if let Some(max_tokens) = request.stop_conditions.max_tokens {
         return Ok(Some(max_tokens));
@@ -229,15 +237,17 @@ fn max_tokens(
     if has_media {
         return Ok(None);
     }
-    let context_length = limits
-        .and_then(|limits| limits.context_length)
-        .ok_or_else(|| {
-            client::invalid_argument(
-                "TensorRT-LLM requires max_tokens, and no model context length is known to \
-             derive a default from; specify max_tokens explicitly or start the sidecar \
-             with --context-length",
-            )
-        })?;
+    let Some(context_length) = limits.and_then(|limits| limits.context_length) else {
+        return max_output_tokens
+            .map(|limit| Some(limit.get()))
+            .ok_or_else(|| {
+                client::invalid_argument(
+                    "TensorRT-LLM requires max_tokens, and no model context length is known to \
+                 derive a default from; specify max_tokens explicitly or start the sidecar \
+                 with --context-length or --max-output-tokens",
+                )
+            });
+    };
     let limits = limits.unwrap_or_default();
     let prompt_len = request.token_ids.len() as u32;
     let remaining = context_length.saturating_sub(prompt_len).max(1);
