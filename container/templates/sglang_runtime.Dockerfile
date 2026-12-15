@@ -212,7 +212,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     set -eux; \
     export PIP_CACHE_DIR=/root/.cache/pip; \
     pip install --break-system-packages --no-deps \
-        /opt/dynamo/wheelhouse/modelexpress-*.whl; \
+        "modelexpress==${MODELEXPRESS_VERSION}"; \
     pip install --break-system-packages "google-crc32c>=1.5.0"; \
     python3 -c "import modelexpress.engines.sglang"
 {% endif %}

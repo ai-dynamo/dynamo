@@ -348,7 +348,7 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     set -eux; \
     export UV_CACHE_DIR=/root/.cache/uv; \
     uv pip install {{ pip_target }} --no-deps \
-        /opt/dynamo/wheelhouse/modelexpress-*.whl; \
+        "modelexpress==${MODELEXPRESS_VERSION}"; \
     uv pip install {{ pip_target }} "google-crc32c>=1.5.0"
 {% endif %}
 
