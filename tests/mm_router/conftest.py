@@ -3,9 +3,33 @@
 
 """Shared fixtures for multimodal router integration tests."""
 
+import importlib.util
+
 import pytest
 
 from tests.conftest import EtcdServer, NatsServer
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    if config.option.collectonly:
+        return
+    glm_vllm_items = [
+        item
+        for item in items
+        if item.path.name == "test_router_rust_mm_glm5_next_e2e.py"
+        and item.get_closest_marker("vllm") is not None
+        and item.get_closest_marker("skip") is None
+    ]
+    if not glm_vllm_items or importlib.util.find_spec("vllm") is None:
+        return
+    glm5next_mm = importlib.import_module("vllm.models.glm5next.common.multimodal")
+    if hasattr(glm5next_mm, "Glm5NextProfilingProcessor"):
+        skip = pytest.mark.skip(
+            reason="GLM-5-Next images on the in-process vLLM worker need #20338"
+        )
+        for item in glm_vllm_items:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="module")

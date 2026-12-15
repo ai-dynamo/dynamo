@@ -64,7 +64,6 @@ refuse images on the in-process worker, so the vLLM tests skip on them.
 from __future__ import annotations
 
 import base64
-import importlib
 import json
 import math
 import os
@@ -406,14 +405,6 @@ def start_glm_mm_services(
         if sglang_has_wide_mm_pad_values():
             # The router drops image blocks from wide-pad sources (#17126).
             pytest.skip("exact SGLang image routing needs #17082")
-    elif backend == "vllm":
-        # Deferred so that collection never imports vLLM.
-        glm5next_mm = importlib.import_module("vllm.models.glm5next.common.multimodal")
-
-        # This processor refuses every request with media unless vLLM's Rust
-        # frontend renders it, which the in-process worker does not do.
-        if hasattr(glm5next_mm, "Glm5NextProfilingProcessor"):
-            pytest.skip("GLM-5-Next images on the in-process vLLM worker need #20338")
 
     namespace = f"router-rust-mm-glm-{backend}"
     with reserved_ports(count=4, start_port=12000) as ports:
