@@ -139,8 +139,6 @@ class Strategy:
         self.task = task
         self.ask = []
 
-    make_read_question = decisions.ReadStrategy.make_read_question
-
     def limits(self):
         return DecisionLimits(max_questions=200, max_options=26)
 
@@ -188,11 +186,15 @@ class Strategy:
 
 
 def worker(task="generate", concurrency=2):
+    make_question = getattr(decisions.ReadStrategy, "make_read_question", None)
+    if make_question is None:
+        pytest.skip("requires the native vLLM decision question-adapter SDK update")
     engine = Engine(concurrency)
     instance = object.__new__(decisions.DecisionWorker)
     instance.engine = engine
     instance.admission = asyncio.Semaphore(concurrency)
     instance.strategy = Strategy(engine, task)
+    instance.strategy.make_read_question = make_question.__get__(instance.strategy)
     instance._unsettled = False
     instance._drains = set()
     return instance
@@ -669,6 +671,69 @@ def test_native_joint_adapter_preserves_question_types(kind):
     request["questions"][0]["id"] = "renamed"
     _, renamed = decisions._questions(request, 26, native.make_read_question)
     assert questions == renamed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_error", [False, True])
+async def test_cancellation_during_successful_iterator_close_is_not_cleanup_failure(
+    primary_error,
+):
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    primary = WorkerOverloaded("native queue full")
+
+    class Iterator:
+        def __init__(self):
+            self.finished = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if primary_error:
+                raise primary
+            if self.finished:
+                raise StopAsyncIteration
+            self.finished = True
+            return SimpleNamespace(
+                finished=True,
+                prompt_token_ids=[1],
+                num_cached_tokens=0,
+            )
+
+        async def aclose(self):
+            closing.set()
+            await release.wait()
+
+    engine = Engine()
+    engine.generate = lambda *args, **kwargs: Iterator()
+    client = decisions._EngineClient(engine)
+    scope = decisions._ReadScope(100)
+    token = decisions._request_scope.set(scope)
+
+    async def consume():
+        async for _ in client.generate({"prompt_token_ids": [1]}, None, "test"):
+            pass
+
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=1)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(
+            WorkerOverloaded if primary_error else asyncio.CancelledError
+        ):
+            await task
+        assert not scope.cleanup_errors
+        assert not scope.iterators
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        decisions._request_scope.reset(token)
 
 
 @pytest.mark.asyncio

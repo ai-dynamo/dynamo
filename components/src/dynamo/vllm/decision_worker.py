@@ -181,13 +181,20 @@ class _EngineClient:
                 raise HttpError(502, "native decision stream has no terminal result")
             completed = True
         finally:
+            close = asyncio.ensure_future(iterator.aclose())
             try:
-                await _join(asyncio.ensure_future(iterator.aclose()))
+                await _join(close)
             except BaseException as cause:
-                scope.cleanup_errors.append(cause)
+                # _join can re-raise caller cancellation after a successful close.
+                if close.cancelled() or close.exception() is not None:
+                    scope.cleanup_errors.append(cause)
+                    logger.warning(
+                        "Native decision iterator cleanup failed", exc_info=True
+                    )
+                else:
+                    scope.iterators.discard(iterator)
                 if completed:
                     raise
-                logger.warning("Native decision iterator cleanup failed", exc_info=True)
             else:
                 scope.iterators.discard(iterator)
 
