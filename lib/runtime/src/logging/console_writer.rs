@@ -10,7 +10,9 @@
 //! speed and turn every reader pause into request latency.
 //!
 //! Instead, the calling thread formats the line and hands it to a bounded queue
-//! drained by a dedicated thread. When the queue is full the line is dropped and
+//! drained by a dedicated thread. When nothing is queued and stderr has room, the
+//! calling thread writes the line itself, so an idle process's lines do not wait for
+//! the writer thread to be scheduled. When the queue is full the line is dropped and
 //! counted. The writer thread reports the count by writing a notice straight to
 //! stderr, since a notice sent through the full queue would be dropped too.
 //! Lines still queued at process exit, or when a thread panics, are flushed
@@ -42,6 +44,13 @@ const BATCH_DELAY: Duration = Duration::from_millis(1);
 const POOLED_LINES: usize = 4096;
 /// A buffer that grew past this for one long line is freed, not kept in the pool.
 const MAX_POOLED_LINE_BYTES: usize = 4096;
+
+/// The longest line written directly by a logging thread: a pipe takes a write of up
+/// to `PIPE_BUF` bytes whole once it has that much room.
+#[cfg(target_os = "linux")]
+const DIRECT_WRITE_MAX_BYTES: usize = 4096;
+#[cfg(not(target_os = "linux"))]
+const DIRECT_WRITE_MAX_BYTES: usize = 512;
 
 /// Incremented in the child of every fork(), so a writer can tell that its
 /// thread stayed in the parent without a getpid() syscall per line.
@@ -84,6 +93,25 @@ fn write_stderr_unlocked(mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes `buf` to fd 2 only if that cannot block: `POLLOUT` on a pipe means a free
+/// page, which a write of up to `PIPE_BUF` bytes fits in whole. Returns false, having
+/// written nothing, otherwise.
+fn write_stderr_if_ready(buf: &[u8]) -> bool {
+    if buf.len() > DIRECT_WRITE_MAX_BYTES {
+        return false;
+    }
+    let mut fd = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd` and a zero timeout.
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    ready == 1 && fd.revents & libc::POLLOUT != 0 && write_stderr_unlocked(buf).is_ok()
+}
+
+type DirectWrite = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 enum Message {
     Line(Vec<u8>),
     Flush(SyncSender<()>),
@@ -99,6 +127,9 @@ struct Inner {
     dropped: Arc<AtomicU64>,
     // The writer thread does not survive fork(); a forked child writes directly.
     fork_generation: u64,
+    // Writes a line without the queue when nothing is queued; returns false to
+    // queue it instead.
+    direct: Option<DirectWrite>,
 }
 
 #[derive(Clone)]
@@ -112,7 +143,21 @@ impl NonBlockingWriter {
     /// thread writes it to `sink` directly: at the first drop it sees, then at
     /// most once per `report_interval`.
     #[doc(hidden)]
-    pub fn spawn<W, N>(mut sink: W, capacity: usize, report_interval: Duration, notice: N) -> Self
+    pub fn spawn<W, N>(sink: W, capacity: usize, report_interval: Duration, notice: N) -> Self
+    where
+        W: Write + Send + 'static,
+        N: Fn(u64) -> Vec<u8> + Send + 'static,
+    {
+        Self::spawn_with_direct(sink, capacity, report_interval, notice, None)
+    }
+
+    fn spawn_with_direct<W, N>(
+        mut sink: W,
+        capacity: usize,
+        report_interval: Duration,
+        notice: N,
+        direct: Option<DirectWrite>,
+    ) -> Self
     where
         W: Write + Send + 'static,
         N: Fn(u64) -> Vec<u8> + Send + 'static,
@@ -147,6 +192,7 @@ impl NonBlockingWriter {
                 written,
                 dropped,
                 fork_generation: fork_generation(),
+                direct,
             }),
         }
     }
@@ -158,6 +204,15 @@ impl NonBlockingWriter {
     fn enqueue(&self, buf: &[u8]) -> io::Result<()> {
         if self.forked() {
             return write_stderr_unlocked(buf);
+        }
+        // With no line queued or being written, writing here keeps the order of lines.
+        // A stale `written` reads as busy, so a thread never writes ahead of its own
+        // queued line.
+        if let Some(direct) = &self.inner.direct
+            && self.inner.sent.load(Ordering::Relaxed) == self.inner.written.load(Ordering::Relaxed)
+            && direct(buf)
+        {
+            return Ok(());
         }
         let mut line = self.inner.pool.pop().unwrap_or_default();
         line.extend_from_slice(buf);
@@ -316,11 +371,12 @@ where
     N: Fn(u64) -> Vec<u8> + Send + 'static,
 {
     CONSOLE.get_or_init(|| {
-        let writer = NonBlockingWriter::spawn(
+        let writer = NonBlockingWriter::spawn_with_direct(
             io::stderr(),
             queue_lines.max(1),
             DROP_REPORT_INTERVAL,
             notice,
+            Some(Box::new(write_stderr_if_ready)),
         );
         // SAFETY: registers a plain `extern "C"` function with no captured state.
         unsafe {
@@ -519,6 +575,46 @@ mod tests {
     }
 
     #[test]
+    fn idle_writer_takes_the_direct_path_and_a_busy_one_keeps_order() {
+        let (release_tx, release_rx) = sync_channel::<()>(0);
+        let out = SharedSink::default();
+        let direct_lines = Arc::new(Mutex::new(Vec::new()));
+        let recorded = direct_lines.clone();
+        let writer = NonBlockingWriter::spawn_with_direct(
+            BlockedSink {
+                release: release_rx,
+                out: out.clone(),
+            },
+            8,
+            Duration::from_secs(60),
+            |_| Vec::new(),
+            Some(Box::new(move |buf: &[u8]| {
+                if buf.starts_with(b"refused") {
+                    return false;
+                }
+                recorded.lock().unwrap().extend_from_slice(buf);
+                true
+            })),
+        );
+
+        write_line(&writer, "first\n");
+        // Refused, so it is queued, and the writer thread blocks writing it.
+        write_line(&writer, "refused\n");
+        // A line is queued or being written, so this one follows it through the queue.
+        write_line(&writer, "after\n");
+        assert_eq!(*direct_lines.lock().unwrap(), b"first\n");
+
+        std::thread::spawn(move || while release_tx.send(()).is_ok() {});
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(*out.0.lock().unwrap(), b"refused\nafter\n");
+
+        // Idle again: the next line takes the direct path.
+        write_line(&writer, "idle\n");
+        assert_eq!(*direct_lines.lock().unwrap(), b"first\nidle\n");
+        assert_eq!(writer.dropped(), 0);
+    }
+
+    #[test]
     fn flush_reports_drops_the_interval_has_not_reported() {
         let out = SharedSink::default();
         let (tx, rx) = sync_channel(4);
@@ -562,6 +658,33 @@ mod tests {
     }
 
     #[test]
+    fn direct_stderr_write_takes_only_lines_a_pipe_writes_whole() {
+        // The check writes to the real stderr, so it runs in a child process whose
+        // stderr this test reads.
+        const CHILD_ENV: &str = "DYN_TEST_DIRECT_STDERR_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            assert!(write_stderr_if_ready(b"direct marker\n"));
+            let long = vec![b'x'; DIRECT_WRITE_MAX_BYTES + 1];
+            assert!(!write_stderr_if_ready(&long));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::console_writer::tests::direct_stderr_write_takes_only_lines_a_pipe_writes_whole",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stderr}");
+        assert!(stderr.contains("direct marker\n"), "{stderr}");
+        assert!(!stderr.contains("xxxx"), "{stderr}");
+    }
+
+    #[test]
     fn writes_fall_back_to_stderr_when_the_thread_is_gone() {
         // The fallback writes to the real stderr, so the check runs in a child
         // process whose stderr this test reads.
@@ -582,6 +705,7 @@ mod tests {
                     written: Arc::new(AtomicU64::new(0)),
                     dropped: writer.inner.dropped.clone(),
                     fork_generation: fork_generation(),
+                    direct: None,
                 }),
             };
             let mut w: &NonBlockingWriter = &orphan;
