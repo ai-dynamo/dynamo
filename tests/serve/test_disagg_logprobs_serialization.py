@@ -31,7 +31,7 @@ import json
 import pytest
 
 try:
-    from tensorrt_llm.executor.result import Logprob
+    from tensorrt_llm.executor.logprobs import Logprob
 except ImportError as e:
     pytest.skip(f"tensorrt_llm import failed: {e}", allow_module_level=True)
 

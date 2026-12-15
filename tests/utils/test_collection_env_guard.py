@@ -116,12 +116,14 @@ def test_diff_collection_env_ignores_tensorrt_llm_import_side_effects():
     # sets these as import-time side effects; they are benign and allowlisted.
     assert "TLLM_LOG_LEVEL" in ALLOWED_COLLECTION_ENV_MUTATIONS
     assert "OMPI_MCA_coll_ucc_enable" in ALLOWED_COLLECTION_ENV_MUTATIONS
+    assert "TORCH_DIST_USE_NCCL2" in ALLOWED_COLLECTION_ENV_MUTATIONS
     assert (
         diff_collection_env(
             {},
             {
                 "TLLM_LOG_LEVEL": "INFO",
                 "OMPI_MCA_coll_ucc_enable": "0",
+                "TORCH_DIST_USE_NCCL2": "0",
             },
         )
         == {}
