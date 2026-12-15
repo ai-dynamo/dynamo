@@ -1,15 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `PrefillRouter` as a [`StageRouter`], and the plan and dispatch steps the
-//! operator's `generate` is composed from.
+//! `PrefillRouter` as a [`StageRouter`]: the steps the operator's `generate`
+//! runs the prefill stage through.
 //!
-//! `generate` calls the steps the trait methods are made of, not the methods:
-//! `preview_decode` in place of `preview`, so the future is not boxed, and
-//! `binding_for_request`, `require_direct_prefill_worker`,
-//! `select_prefill_worker` and `dispatch_prefill` in place of `schedule` and
-//! `dispatch`, because it holds the Prefill phase barrier across them and
-//! links the prefill to the client's cancellation.
+//! `generate` calls `preview` with the client's request. For a request that
+//! takes remote prefill it then builds the prefill leg ([`prefill_leg`]),
+//! holds the Prefill phase barrier, and calls `schedule` and `dispatch` with
+//! that leg, passing the client's context to `dispatch` so the prefill can
+//! follow the client's cancellation.
 
 use std::sync::Arc;
 
@@ -17,12 +16,15 @@ use anyhow::Result;
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestPhase,
-    worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
+    worker::{
+        llm_backend::{LLMEngineOutput, PreprocessedRequest},
+        preprocessor::ENCODER_RESULT_RELEASE_SUPPORTED,
+    },
 };
 use dynamo_runtime::{
     engine::AsyncEngineContext,
     error::{ErrorType, match_error_chain},
-    pipeline::{AsyncEngineContextProvider, Context, ManyOut, SingleIn, async_trait},
+    pipeline::{AsyncEngineContextProvider, Context, ManyOut, SingleIn},
     protocols::annotated::Annotated,
 };
 
@@ -33,7 +35,8 @@ use super::{
     prefill_activation_pending_error, prefill_changed_error, with_bypass_marker,
 };
 use crate::{
-    request_lease::RequestAttemptRelease, routing_host::RoutePlan, stage_router::StageRouter,
+    encoder_router::EncoderResultReleaseSupported, request_lease::RequestAttemptRelease,
+    routing_host::RoutePlan, stage_router::StageRouter,
 };
 
 /// Where the prefill stage runs for one request.
@@ -70,27 +73,28 @@ pub(crate) struct PrefillDispatched {
     pub(super) booking: Option<RequestAttemptRelease>,
 }
 
-#[async_trait]
 impl StageRouter for PrefillRouter {
     type Plan = PrefillPlan;
     type Preview = PrefillPreview;
     type Dispatched = PrefillDispatched;
 
-    /// Resolve the prefill binding and book a prefill worker.
+    /// Resolve the prefill binding and book a prefill worker for `request`,
+    /// the prefill leg. KV routing books the worker; built-in modes take
+    /// their reservations.
     ///
     /// Fails closed while a prefill target is still activating. Returns
     /// [`PrefillPlan::Untargeted`] when there is no prefill target, so the
     /// caller can send the request to decode instead.
     ///
-    /// Nothing is booked for a request `generate` would reject first: one
-    /// whose releasable encoder export outlived its client, or whose LoRA
-    /// policy does not allow a prefill stage.
+    /// Nothing is booked for a request whose releasable encoder export
+    /// outlived its context, whose LoRA policy does not allow a prefill
+    /// stage, or that names no prefill worker under Direct routing.
     ///
     /// Selection runs on the context of the request passed in, so stopping
-    /// that context cancels it. `generate` selects on the prefill leg's own
-    /// context instead, which the client cannot stop. A caller that holds an
-    /// encoder export that must be consumed has to pass a request its client
-    /// cannot stop, or the export is lost when the client stops mid-selection.
+    /// that context cancels it. `generate` passes the prefill leg, whose
+    /// context the client cannot stop. A caller that holds an encoder export
+    /// that must be consumed has to do the same, or the export is lost when
+    /// the client stops mid-selection.
     async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPlan> {
         EncoderHandoff::for_request(request).check_cancellation(request.controller())?;
         let Some(binding) = self.binding_for_request(request)? else {
@@ -99,74 +103,25 @@ impl StageRouter for PrefillRouter {
 
         crate::lora_routing::check_stage(request, dynamo_lora::policy::Stage::Prefill)?;
         require_direct_prefill_worker(&binding, request)?;
-        self.select_prefill_worker(binding, request).await
+        let route = binding
+            .router
+            .plan_route(request, RequestPhase::Prefill)
+            .await?;
+        Ok(PrefillPlan::Booked { binding, route })
     }
 
-    /// Decide whether conditional disaggregation keeps the request on its
-    /// decode worker. When it does, the decode worker is already admitted.
+    /// Decide whether conditional disaggregation keeps `request`, the
+    /// client's request, on its decode worker. When it does, the decode
+    /// worker is already admitted.
     ///
     /// A request whose encoder export must reach a prefill worker, or whose
     /// client has already stopped while it carries an export, always takes
     /// remote prefill. Cancellation and invalid arguments fail the request.
     /// Any other planning error falls back to remote prefill.
     async fn preview(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPreview> {
-        let handoff = EncoderHandoff::for_request(request);
-        let requires_prefill = self.encoder_result_requires_prefill(request);
-        self.preview_decode(request, handoff, requires_prefill)
-            .await
-    }
-
-    /// Send `request` to its prefill worker as the prefill leg: capped at one
-    /// token, on its own cancellation context, carrying the session affinity.
-    /// The prefill is not linked to the caller's cancellation. A caller
-    /// inside `prefill_router` that wants a client cancellation to stop the
-    /// prefill calls `dispatch_prefill` with the client's context.
-    async fn dispatch(
-        &self,
-        request: SingleIn<PreprocessedRequest>,
-        plan: PrefillPlan,
-    ) -> Result<PrefillDispatched> {
-        let handoff = EncoderHandoff::for_request(&request);
-        let prefill_request = (|| {
-            let session_affinity = request
-                .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
-                .map_err(|message| {
-                    anyhow::anyhow!("invalid session affinity context: {message}")
-                })?;
-            let (req, context) = request.into_parts();
-            handoff.check_cancellation(context.controller())?;
-            prefill_leg(req, &context, session_affinity)
-        })();
-        match prefill_request {
-            Ok(prefill_request) => {
-                self.dispatch_prefill(prefill_request, plan, handoff, None)
-                    .await
-            }
-            // Nothing was sent: give the booked worker back and wait for the
-            // release, rather than leaving it to the plan's drop.
-            Err(error) => {
-                if let PrefillPlan::Booked { route, .. } = plan {
-                    route.abort(Some(&error)).await;
-                }
-                Err(error)
-            }
-        }
-    }
-}
-
-impl PrefillRouter {
-    /// The body of [`StageRouter::preview`], for a caller that already holds
-    /// the request's `handoff` and whether its export needs a prefill worker.
-    /// `generate` calls it directly, so its future is not boxed.
-    pub(super) async fn preview_decode(
-        &self,
-        request: &SingleIn<PreprocessedRequest>,
-        handoff: EncoderHandoff,
-        requires_prefill: bool,
-    ) -> Result<PrefillPreview> {
         if !self.conditional_disagg_policy.is_enabled()
-            || handoff == EncoderHandoff::MustConsume
-            || requires_prefill
+            || EncoderHandoff::for_request(request) == EncoderHandoff::MustConsume
+            || self.encoder_result_requires_prefill(request)
             || (request.encoder_result.is_some() && request.controller().is_stopped())
         {
             return Ok(PrefillPreview::RemotePrefill);
@@ -201,41 +156,31 @@ impl PrefillRouter {
         }
     }
 
-    /// Choose the prefill worker for `binding` without sending to it. KV
-    /// routing books the worker; built-in modes take their reservations.
-    /// `dispatch_prefill` prepares the request for the worker it is sent to
-    /// and sends it.
-    pub(super) async fn select_prefill_worker(
-        &self,
-        binding: Arc<PrefillBinding>,
-        request: &SingleIn<PreprocessedRequest>,
-    ) -> Result<PrefillPlan> {
-        let route = binding
-            .router
-            .plan_route(request, RequestPhase::Prefill)
-            .await?;
-        Ok(PrefillPlan::Booked { binding, route })
-    }
-
-    /// Send the prefill leg as `plan` says.
+    /// Send `request`, the prefill leg, to the worker `plan` booked. The
+    /// request is prepared for the worker it is actually sent to.
     ///
-    /// A request that carries an encoder export is sent only while the
-    /// binding it was planned for is still the active one. With `client`, the
-    /// context of the request the prefill serves, an export that can be
-    /// released is not sent once the client has stopped, and the prefill
-    /// stops when the client cancels, if both the prefill and decode worker
-    /// sets support it and the export does not have to be consumed. The link
-    /// is armed before the send, with the worker the request is sent to.
-    pub(super) async fn dispatch_prefill(
+    /// A leg that carries an encoder export is sent only while the binding
+    /// it was planned for is still the active one.
+    ///
+    /// `client` is the context of the client request the prefill serves.
+    /// With it, an export that can be released is not sent once the client
+    /// has stopped, and the prefill stops when the client cancels, if both
+    /// the prefill and decode worker sets support it and the export does not
+    /// have to be consumed. The link is armed before the send, with the
+    /// worker the request is sent to. Without `client`, the prefill runs to
+    /// completion whatever the client does.
+    async fn dispatch(
         &self,
         request: SingleIn<PreprocessedRequest>,
         plan: PrefillPlan,
-        handoff: EncoderHandoff,
         client: Option<Arc<dyn AsyncEngineContext>>,
     ) -> Result<PrefillDispatched> {
         let PrefillPlan::Booked { binding, route } = plan else {
             anyhow::bail!("an untargeted prefill plan has no prefill worker to dispatch to");
         };
+        // The leg carries the client request's export and whether it can be
+        // released, so this is the handoff of the request the leg serves.
+        let handoff = EncoderHandoff::for_request(&request);
         let booking = route.attempt_release();
         let prefill_ctx = request.context();
         let (prepared, stream) = binding
@@ -276,7 +221,9 @@ impl PrefillRouter {
             booking,
         })
     }
+}
 
+impl PrefillRouter {
     /// Send a request that conditional disaggregation kept local to its
     /// admitted decode worker, marked so the worker runs prefill itself.
     ///
@@ -328,8 +275,14 @@ impl PrefillRouter {
     }
 }
 
-/// The prefill leg of `req`: capped at one token, on its own cancellation
-/// context so it outlives the caller's, and carrying the session affinity.
+/// The prefill leg of `req`, the request the prefill stage schedules and
+/// dispatches: capped at one token, on its own cancellation context so it
+/// outlives the caller's, and carrying the session affinity.
+///
+/// The leg's context starts empty. If the request has an encoder export, the
+/// leg also carries whether that export can be released unused, which
+/// `source` records, so the stage reads the same [`EncoderHandoff`] from the
+/// leg as from the request it serves.
 pub(super) fn prefill_leg(
     mut req: PreprocessedRequest,
     source: &Context<()>,
@@ -337,6 +290,12 @@ pub(super) fn prefill_leg(
 ) -> Result<SingleIn<PreprocessedRequest>> {
     req.stop_conditions.max_tokens = Some(1);
     let mut prefill_request = independent_prefill_context(req, source)?;
+    if prefill_request.encoder_result.is_some()
+        && let Ok(Some(release_supported)) =
+            source.get_optional::<EncoderResultReleaseSupported>(ENCODER_RESULT_RELEASE_SUPPORTED)
+    {
+        prefill_request.insert_arc(ENCODER_RESULT_RELEASE_SUPPORTED, release_supported);
+    }
     if let Some(session_affinity) = session_affinity {
         prefill_request.insert(
             SESSION_AFFINITY_CONTEXT_KEY,

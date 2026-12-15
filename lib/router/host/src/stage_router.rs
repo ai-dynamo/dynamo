@@ -3,9 +3,11 @@
 
 //! The interface shared by single-stage routers: encoder, prefill and decode.
 
+use std::{future::Future, sync::Arc};
+
 use anyhow::Result;
 use dynamo_frontend_protocols::worker::llm_backend::PreprocessedRequest;
-use dynamo_runtime::pipeline::{SingleIn, async_trait};
+use dynamo_runtime::{engine::AsyncEngineContext, pipeline::SingleIn};
 
 /// One routing stage of a disaggregated request.
 ///
@@ -17,14 +19,20 @@ use dynamo_runtime::pipeline::{SingleIn, async_trait};
 /// - [`preview`](Self::preview): what does the next stage look like for this
 ///   request? Conditional disaggregation uses it to decide whether this stage
 ///   is needed at all.
-/// - [`dispatch`](Self::dispatch): send the request as the plan says.
+/// - [`dispatch`](Self::dispatch): send the stage's request as the plan says.
 ///
-/// Nothing calls the trait yet. `PrefillRouter::generate` runs the same steps
-/// through inherent methods, so it can hold the Prefill phase barrier, link
-/// the client's cancellation, and avoid a boxed future. A host that does not
-/// send requests itself, such as the inference-gateway EPP, can call
-/// `schedule` and `preview` and hand the result to the frontend.
-#[async_trait]
+/// `schedule` and `dispatch` take the stage's own request, which the caller
+/// builds. For the prefill stage that is the prefill leg. `preview` takes the
+/// request the stage serves, because it looks at the stage after this one.
+///
+/// `PrefillRouter::generate` runs the prefill stage through these methods. A
+/// host that does not send requests itself, such as the inference-gateway
+/// EPP, can call `schedule` and `preview` and hand the result to the
+/// frontend.
+///
+/// The methods are native `async` trait methods, so no call boxes its future.
+/// That makes the trait unusable as `dyn StageRouter`; callers name the
+/// router type.
 pub(crate) trait StageRouter: Send + Sync {
     /// Where the stage runs for one request.
     type Plan: Send;
@@ -34,33 +42,31 @@ pub(crate) trait StageRouter: Send + Sync {
     /// caller needs to continue to the next stage.
     type Dispatched: Send;
 
-    /// Choose and book where this stage runs. A caller that does not dispatch
-    /// the plan must give its booking back through the plan type.
-    // No caller yet: `PrefillRouter::generate` runs schedule's steps one by
-    // one, under the Prefill phase barrier. The EPP is the intended first
-    // caller.
-    #[allow(dead_code)]
-    async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<Self::Plan>;
+    /// Choose and book where this stage runs for `request`, the stage's own
+    /// request. A caller that does not dispatch the plan must give its
+    /// booking back through the plan type.
+    fn schedule(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+    ) -> impl Future<Output = Result<Self::Plan>> + Send;
 
-    /// Look at the next stage for this request without dispatching anything.
-    // No caller yet: `PrefillRouter::generate` calls the inherent
-    // `preview_decode`, whose future is not boxed.
-    #[allow(dead_code)]
-    async fn preview(&self, request: &SingleIn<PreprocessedRequest>) -> Result<Self::Preview>;
+    /// Look at the next stage for the request this stage serves, without
+    /// dispatching anything.
+    fn preview(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+    ) -> impl Future<Output = Result<Self::Preview>> + Send;
 
-    /// Send `request` as `plan` says.
+    /// Send `request`, the stage's own request, as `plan` says.
     ///
-    /// The method takes no client context, so an implementation cannot tie
-    /// the stage's request to the cancellation of the client request it
-    /// serves. `PrefillRouter`'s implementation sends a prefill that the
-    /// client cannot cancel; code inside `prefill_router` that needs that
-    /// link calls `dispatch_prefill` with the client's context.
-    // No caller yet: `PrefillRouter::generate` calls `dispatch_prefill`
-    // directly, to link the prefill to the client's cancellation.
-    #[allow(dead_code)]
-    async fn dispatch(
+    /// `client` is the context of the client request the stage serves. With
+    /// it, an implementation can tie the stage's request to that client's
+    /// cancellation. Without it, the stage's request runs independently of
+    /// any client.
+    fn dispatch(
         &self,
         request: SingleIn<PreprocessedRequest>,
         plan: Self::Plan,
-    ) -> Result<Self::Dispatched>;
+        client: Option<Arc<dyn AsyncEngineContext>>,
+    ) -> impl Future<Output = Result<Self::Dispatched>> + Send;
 }

@@ -41,7 +41,8 @@ and the router knowledge-base pages).
   failures into the decode stream.
 - `query.rs`: `reserve_prefill_worker` and `PrefillReservation`.
 - `stage.rs`: `PrefillRouter` as a `StageRouter` (`schedule`, `preview`,
-  `dispatch`), and the plan and dispatch steps `generate` is composed from.
+  `dispatch`), which `generate` runs the prefill stage through, and the
+  prefill leg those methods take.
 - `cancellation.rs`: the optional link from the client's cancellation to the
   prefill request.
 
@@ -72,7 +73,7 @@ Known gap: the EPP column does not fail closed during `Pending`. See
 The frontend hot path reads the lifecycle state with one atomic load and takes
 the target lock only when the state is not `Active`, with two exceptions that
 take it once at the send to check the binding is still the active one: a
-request with an encoder export (`dispatch_prefill`), and a request with an
+request with an encoder export (`StageRouter::dispatch`), and a request with an
 export or raw media that conditional disaggregation keeps local
 (`dispatch_local_decode`). The EPP's `reserve_prefill_worker` takes it on
 every call (`activation_snapshot`).
@@ -89,6 +90,28 @@ every call (`activation_snapshot`).
 
 `set_decode_routing_host` accepts one host for the router's lifetime.
 `generate` expects it whenever the conditional plan keeps a request local.
+
+### `generate` runs the prefill stage through `StageRouter`
+
+`generate` calls the three `StageRouter` methods on `PrefillRouter`:
+
+1. `preview`, with the client's request, decides whether conditional
+   disaggregation keeps the request on its decode worker.
+2. For remote prefill, `generate` takes the Prefill phase barrier and builds
+   the prefill leg (`prefill_leg`): one token, its own cancellation context,
+   the session affinity, and, if the request has an encoder export, whether
+   that export can be released unused.
+3. `schedule`, with the leg, resolves the binding again, runs the LoRA-stage
+   and Direct-mode checks, and books a prefill worker. Selection runs on the
+   leg's context, which the client cannot stop.
+4. `dispatch`, with the leg, the plan and the client's context, sends the
+   leg. The client's context is what lets a client cancellation stop the
+   prefill (see "Prefill survives client cancellation").
+
+The methods are native `async` trait methods, so no call boxes its future,
+and the trait cannot be used as `dyn StageRouter`. The LoRA-stage check runs
+at the activation gate and again in `schedule`; it is a pure check of the
+request, and the first one has to precede conditional disaggregation.
 
 ### The activation gate runs before conditional disaggregation
 
@@ -156,7 +179,7 @@ Two more rules apply to any export:
   worker. It skips the conditional bypass, and with no prefill target it fails
   with `WorkerUnavailable` rather than passing through.
 - The prefill request is sent only while the binding it was planned for is
-  still the active one. `dispatch_prefill` checks this at the send.
+  still the active one. `StageRouter::dispatch` checks this at the send.
 
 ### The bypass marker is router-owned
 
@@ -224,9 +247,10 @@ routing proceeds even when the client context is stopped or killed. Stopping
 either would orphan an in-flight KV transfer and leak KV blocks
 (NVBugs 5969206). The one exception: when both the prefill worker and the
 decode worker set advertise `DISAGG_PREFILL_CANCEL_ANYTIME_V1`,
-`dispatch_prefill` links the prefill context to the client's before the send
-(`cancellation.rs`), so a client cancellation stops the remote prefill. A
-request whose encoder export must be consumed is never linked.
+`StageRouter::dispatch`, given the client's context, links the prefill context
+to it before the send (`cancellation.rs`), so a client cancellation stops the
+remote prefill. A request whose encoder export must be consumed is never
+linked.
 
 ### The prefill hop does not start the classifier lifecycle
 
