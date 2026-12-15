@@ -334,13 +334,16 @@ pub trait LLMEngine: Send + Sync + 'static {
     /// be after the answer. Either way the frontend sees the change a moment
     /// later. If that registration fails, the control answers with an error;
     /// the `Worker` retries it at once while it follows the value, and
-    /// retrying the control also works. If removing the endpoint before a
+    /// retrying the control also works. A resume or wake whose engine call
+    /// fails, or leaves the engine asleep, keeps the hold: the endpoint stays
+    /// out until a later resume or wake succeeds. If removing the endpoint before a
     /// pause or sleep fails, that control answers with an error and does not
     /// run.
     ///
     /// An engine that can no longer serve resolves
     /// [`engine_lost`](LLMEngine::engine_lost) instead. Dropping the sender
-    /// stops the following; the last value stays in force.
+    /// keeps the last value in force; the `Worker` retries a failed call, then
+    /// stops following.
     fn readiness(&self) -> Option<watch::Receiver<bool>> {
         None
     }

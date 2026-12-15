@@ -112,25 +112,32 @@ opt-out and lets `run.rs` stay non-generic.
   (paused, asleep); publish `false` whenever the engine cannot tell. The
   `Worker` keeps the receiver once its engine routes open and reads the
   latest value, under the lock that orders discovery changes, at every
-  register or unregister decision. Guarantee: apart from the registration
-  at start, it starts registering only right after reading that the value
-  is `true`, no pause or sleep control holds the endpoint out (only its
-  resume or wake lifts that) and shutdown has not begun. Eventual, not at
-  once: discovery follows the value one discovery call at a time, a call
-  that fails or whose outcome is unknown is made again (at once after a
-  control, every second while it fails), and a request can still reach a
-  worker that has just turned `false`; the endpoint registered at start is
-  withdrawn right after if the value is `false` then. A resume or wake
-  first waits for the lock (held through any control's engine call and any
-  discovery call in progress), then answers after its engine call and at
-  most one discovery call. It registers the endpoint before answering only
-  if the latest value is `true` by then, and the frontend sees even that a
-  moment later, so a 200 does not mean the worker is routable yet. A failed
-  registration answers with an error and, while the `Worker` follows the
-  value, is retried at once; a failed removal before a pause or sleep
-  answers with an error, and the control does not run. Dropping the sender
-  stops the following and keeps the last value. vLLM reports it when it
-  serves the `readiness` gRPC health service (vLLM 0.34.0 and later).
+  decision to register. Guarantee: apart from the registration at start, it
+  starts registering only right after reading that the value is `true`, no
+  pause or sleep control holds the endpoint out (only its resume or wake
+  lifts that) and shutdown has not begun. Eventual, not at once: discovery
+  follows the value one discovery call at a time, a call that fails or
+  whose outcome is unknown is made again (at once after a control, every
+  second while it fails), and a request can still reach a worker that has
+  just turned `false`; the endpoint registered at start is withdrawn right
+  after if the value is `false` then. A resume or wake first waits for the
+  lock (held through any pause, sleep, resume or wake control's engine call
+  and any discovery call in progress), then answers after its engine call
+  and at most one discovery call. It registers the endpoint before
+  answering only if the latest value is `true` by then; otherwise the
+  endpoint returns when the value turns `true`. A resume or wake whose
+  engine call fails, or leaves the engine asleep, keeps the hold: the
+  endpoint stays out until a later resume or wake succeeds. The frontend sees a
+  registration a moment later, so a 200 does not mean the worker is
+  routable yet. A failed registration answers with an error and, while the
+  `Worker` follows the value, is retried at once; a failed removal before a
+  pause or sleep answers with an error, and the control does not run. On a
+  file-based discovery store, after a failed registration, that retry can
+  keep failing until the value turns `true` again or a resume or wake
+  registers the endpoint. Dropping the sender keeps the last value in
+  force; the `Worker` retries a failed call, then stops following. vLLM
+  reports it when it serves the `readiness` gRPC health service (vLLM
+  0.34.0 and later).
 - `cleanup(&self) -> Result<(), DynamoError>` — called exactly once.
   Runs after `start()` returns Ok on shutdown (even if registration /
   serve fails), **and** after `start()` raises — so implementations
