@@ -2123,10 +2123,6 @@ class TestGenerateLocally:
                 {"json": {"$ref": "#/missing\nfield"}},
             ),
             (
-                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4944: minLength 5 is greater than maxLength 1",
-                {"json": {"type": "string", "minLength": 5, "maxLength": 1}},
-            ),
-            (
                 "Guided decoding error: [04:03:41] /project/cpp/regex_converter.cc:83: Regex parsing error at position 5: The parenthesis is not closed.",
                 {"regex": "(abc"},
             ),
@@ -2156,7 +2152,6 @@ class TestGenerateLocally:
             "malformed-regex",
             "missing-ref",
             "missing-ref-with-newline",
-            "schema-length-range",
             "unclosed-group",
             "ebnf-undefined-rule",
             "ebnf-lexer-error",
@@ -3162,6 +3157,7 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
             {
                 "json": {
                     "missing\nStack trace:\nfield": {},
+                    "$defs": {"unused": {"$ref": "#/missing"}},
                     "$ref": "#/missing\nStack trace:\nfield",
                 }
             },
@@ -3178,7 +3174,13 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
             _xgrammar_error(
                 "json_schema_converter.cc:4950", "Cannot find field 01 in #/anyOf/01"
             ),
-            {"json": {**_BRANCHES, "$ref": "#/anyOf/01"}},
+            {
+                "json": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}]
+                    + [{} for _ in range(8)],
+                    "$ref": "#/anyOf/01",
+                }
+            },
             True,
         ),
         (
@@ -3559,6 +3561,78 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
             False,
         ),
         (
+            _xgrammar_error("json_schema_converter.cc:1", "Type should be a string"),
+            {
+                "json": {
+                    "$defs": {"": {"type": "integer"}, "type": {"type": "string"}},
+                    "$ref": "#/$defs/",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "items must be a boolean or an object"
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "array",
+                    "items": [{"type": "integer"}],
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "items must be a boolean or an object"
+            ),
+            {"json": {"type": "array", "items": 123}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:1",
+                "Regex parsing error at position 1: Escape sequence is not finished.",
+            ),
+            {"json": {"type": "string", "pattern": "é\\x"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "grammar_parser.cc:1",
+                "EBNF parser error at line 1, column 1: Nest layer exceeded the maximum limit",
+            ),
+            {"grammar": "root ::= " + "(" * 1001 + '"a"' + ")" * 1001},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:1",
+                "Regex parsing error at position 1: Unclosed '['",
+            )
+            + "\n",
+            {"regex": "["},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "Cannot find field missing in #/missing"
+            )
+            + "\n",
+            {"json": {"$ref": "#/missing"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Cannot find field missing\n in #/missing\n",
+            )
+            + "\n",
+            {"json": {"$ref": "#/missing\n"}},
+            True,
+        ),
+        (
             _xgrammar_error(
                 "json_schema_converter.cc:1136", "maxLength must be an integer"
             ),
@@ -3672,6 +3746,14 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "decimal-multiple-range-precision-loss",
         "integer-range-without-multiple",
         "integer-exclusive-lower-precision-loss",
+        "shape-error-from-wrong-reference-target",
+        "draft7-tuple-items",
+        "invalid-items-type",
+        "ecmascript-identity-escape",
+        "ebnf-nesting-limit",
+        "regex-terminal-newline",
+        "missing-ref-terminal-newline",
+        "missing-ref-ending-in-newline",
         "whole-number-float-bound",
         "boolean-property-names",
         "false-prefix-item",

@@ -30,7 +30,10 @@ PROCESSOR_REJECTED_INPUT_MESSAGE = "The model's processor rejected the multimoda
 
 ResponseT = TypeVar("ResponseT")
 
-_XGRAMMAR_LOG_PREFIX = re.compile(r"\[\d{2}:\d{2}:\d{2}\] \S+:\d+: ")
+_XGRAMMAR_LOG_PREFIX = re.compile(
+    r"\[\d{2}:\d{2}:\d{2}\] "
+    r"(?:(?:[A-Za-z]:)?[/\\][^\n]*[/\\]|\S*[/\\])?[^/\\\s]+:\d+: "
+)
 
 
 def _from_structured_output_validation(exc: VLLMValidationError) -> bool:

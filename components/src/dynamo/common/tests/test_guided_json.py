@@ -124,7 +124,7 @@ def test_allows_schemas_outside_cyclic_root_ref_chains(schema):
         {"$ref": "https://example.com/schema.json"},
         {"$ref": 123},
         {"allOf": [{}], "$ref": "#/allOf/" + "9" * 5000},
-        {"allOf": [{"$ref": "#/allOf/00"}]},
+        {"allOf": [{"$ref": "#/allOf/00"}] + [{} for _ in range(9)]},
         {"allOf": [{"$ref": "#/allOf/\u0660"}]},
     ],
 )
