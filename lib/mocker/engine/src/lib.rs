@@ -713,6 +713,7 @@ impl MockerExecutionContext {
                                 video_token_id: None,
                                 engine_owned_mm_identity: false,
                                 idempotent_stores: false,
+                                hash_lookahead_tokens: None,
                                 recovery: None,
                             });
                             match KvEventPublisher::new_with_local_indexer(

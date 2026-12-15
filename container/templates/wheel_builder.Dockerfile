@@ -491,17 +491,6 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     python /opt/dynamo/container/deps/build_aisimulate.py \
         --root /opt/dynamo --source /opt/aisim-source --output /opt/dynamo/dist{% if device == "cuda" %} --compatibility manylinux_2_28{% endif %}
 
-{% if framework in ["vllm", "sglang"] and context[framework].enable_modelexpress == "true" %}
-# Build the ModelExpress Python client wheel from the same git revision as the
-# Rust crates pinned in Cargo.toml. The 0.9.0 RC is not on PyPI, and the runtime
-# images have no git, so runtime stages install this wheel from the wheelhouse.
-RUN set -eux; \
-    git clone https://github.com/ai-dynamo/modelexpress.git /opt/modelexpress-source && \
-    git -C /opt/modelexpress-source checkout --detach {{ context[framework].modelexpress_git_rev }} && \
-    source ${VIRTUAL_ENV}/bin/activate && \
-    uv build --wheel --out-dir /opt/dynamo/dist /opt/modelexpress-source/modelexpress_client/python
-{% endif %}
-
 # Compliance: harvest each crate's real LICENSE files from the cargo registry
 # source cache so the rust NOTICES generator can inline upstream license text
 # (the runtime image keeps only the compiled wheel). Keyed "<name>-<version>"

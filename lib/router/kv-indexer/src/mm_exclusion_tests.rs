@@ -129,25 +129,16 @@ fn is_noop(event: &PlacementEvent) -> bool {
     matches!(&event.event.data, KvCacheEventData::Removed(remove) if remove.block_hashes.is_empty())
 }
 
-fn hashes(tokens: &[u64], is_eagle: bool) -> Vec<LocalBlockHash> {
+fn hashes(tokens: &[u64], options: BlockHashOptions<'_>) -> Vec<LocalBlockHash> {
     let tokens: Vec<u32> = tokens
         .iter()
         .map(|&token| u32::try_from(token).expect("routing tokens fit in u32"))
         .collect();
-    compute_block_hash_for_seq(
-        &tokens,
-        BLOCK as u32,
-        BlockHashOptions {
-            block_mm_infos: None,
-            lora_name: None,
-            is_eagle: Some(is_eagle),
-            cache_namespace: None,
-        },
-    )
+    compute_block_hash_for_seq(&tokens, BLOCK as u32, options)
 }
 
 fn request_hashes(blocks: &[Vec<u64>]) -> Vec<LocalBlockHash> {
-    hashes(&blocks.concat(), false)
+    hashes(&blocks.concat(), BlockHashOptions::default())
 }
 
 /// Request: text, one image, text. Routing tokens use Dynamo's pad.
@@ -484,7 +475,13 @@ fn eagle_overlap_token_is_classified_with_the_preceding_block() {
         assert_eq!(store.blocks[0].block_hash.0, E_T);
         assert_eq!(
             store.blocks[0].tokens_hash,
-            hashes(&after_overlap[..=BLOCK], true)[0],
+            hashes(
+                &after_overlap[..=BLOCK],
+                BlockHashOptions {
+                    lookahead_tokens: Some(1),
+                    ..Default::default()
+                },
+            )[0],
             "block 0 hashes its tokens plus the overlap token"
         );
     }

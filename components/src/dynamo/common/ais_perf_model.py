@@ -23,6 +23,9 @@ import tempfile
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+from dynamo._internal.ais import config_to_dict as config_to_dict
+from dynamo._internal.ais import create_perf_model
+
 if TYPE_CHECKING:
     from aisim_core.ais_perf_model import AisPerfModelDocument
 
@@ -210,7 +213,7 @@ def normalized_config(resolved: Mapping[str, Any]) -> dict[str, Any]:
     except TypeError as error:
         # A key the class does not take is a wrong value in the user's config.
         raise ValueError(f"ais_perf_model: {error}") from error
-    return config.to_dict()
+    return config_to_dict(config)
 
 
 def save_tuned_state_snapshot(
@@ -228,7 +231,9 @@ def save_tuned_state_snapshot(
     A workload that has observations but no usable fit, and a model without
     any observation, are a ``ValueError``; nothing is saved then.
     """
-    model = _sdk().RustForwardPassPerfModel.best_available(dict(config))
+    model = create_perf_model(
+        config, best_available=_sdk().RustForwardPassPerfModel.best_available
+    )
     model.tune_with_fpms(iterations)
     stores = model.readiness_report()["stores"]
     unready = [
