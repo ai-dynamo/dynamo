@@ -405,7 +405,7 @@ mod tests {
                 Some(WorkerType::Prefill),
                 "prefill",
                 Some(format!("prefill-reservation-{label}")),
-                false,
+                0,
                 None,
                 None,
             )
@@ -664,6 +664,7 @@ mod tests {
                     request_context,
                     output,
                     Some(prefill_context.clone()),
+                    None,
                 )
                 .await
                 .expect_err("decode routing must refuse the unknown class");
