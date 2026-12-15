@@ -6,7 +6,9 @@
 import re
 
 # xgrammar's C++ log prefix, e.g. "[04:03:41] /project/cpp/json_schema_converter.cc:4944: ".
-XGRAMMAR_LOG_PREFIX = re.compile(r"\[\d{2}:\d{2}:\d{2}\] \S+:\d+: ")
+XGRAMMAR_LOG_PREFIX = re.compile(
+    r"\[\d{2}:\d{2}:\d{2}\] (?:[A-Za-z]:[\\/][^\r\n]*?|[\\/][^\r\n]*?|\S+):\d+: "
+)
 
 INVALID_STRUCTURED_OUTPUT_MESSAGE = "Invalid structured-output constraint"
 

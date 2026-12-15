@@ -472,6 +472,23 @@ def _abort_chunk(finish_reason):
         ),
         pytest.param(
             400,
+            "Failed to compile json grammar: [04:33:48] "
+            '/opt/source tree/cpp/json_schema_converter.cc:2999: Unsupported type "invalid_type"\n',
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="posix-path-with-spaces",
+        ),
+        pytest.param(
+            400,
+            "Failed to compile json grammar: [04:33:48] "
+            r'C:\source tree\cpp\json_schema_converter.cc:2999: Unsupported type "invalid_type"'
+            "\n",
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="windows-path-with-spaces",
+        ),
+        pytest.param(
+            400,
             "Token ID 999999 is out of vocabulary [0, 151936)",
             "BadRequestError",
             "Token ID 999999 is out of vocabulary [0, 151936)",
@@ -524,7 +541,7 @@ async def test_error_abort_preserves_http_error_before_output(
         assert ".cc:" not in str(error.value)
         if public_message != message:
             assert "Request request-id:" in caplog.text
-            assert "/project/cpp/json_schema_converter.cc:" in caplog.text
+            assert message in caplog.text
     else:
         assert error.value.code == status_code
         assert error.value.message == public_message
@@ -549,10 +566,23 @@ async def test_error_abort_preserves_http_error_before_output(
             "Invalid structured-output constraint",
             id="compiler-location",
         ),
+        pytest.param(
+            "Failed to compile json grammar: [04:33:48] "
+            '/opt/source tree/cpp/json_schema_converter.cc:2999: Unsupported type "invalid_type"\n',
+            "Invalid structured-output constraint",
+            id="posix-path-with-spaces",
+        ),
+        pytest.param(
+            "Failed to compile json grammar: [04:33:48] "
+            r'C:\source tree\cpp\json_schema_converter.cc:2999: Unsupported type "invalid_type"'
+            "\n",
+            "Invalid structured-output constraint",
+            id="windows-path-with-spaces",
+        ),
     ],
 )
 async def test_error_abort_after_output_preserves_error_and_stops(
-    processor_name, message, public_message, abort_context
+    processor_name, message, public_message, abort_context, caplog
 ):
     """Preserve an earlier delta, then terminate with the public validation error."""
     handler = _new_decode_handler()
@@ -582,6 +612,9 @@ async def test_error_abort_after_output_preserves_error_and_stops(
     with pytest.raises(InvalidArgument) as error:
         await anext(stream)
     assert str(error.value) == public_message
+    if public_message != message:
+        assert "Request request-id:" in caplog.text
+        assert message in caplog.text
 
     # Neither the abort's placeholder nor a successful terminal chunk can follow.
     with pytest.raises(StopAsyncIteration):

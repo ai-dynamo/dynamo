@@ -183,6 +183,8 @@ def test_public_mapper_preserves_messages_without_known_compiler_location(
         "is longer than the maximum model length of 64. private_model_secret",
         "Future wrapper: [07:13:49] /private/compiler.cc:123: At most 1 video(s) "
         "may be provided in one prompt. private_video_secret",
+        "[07:13:49] /private/source tree/compiler.cc:123: unknown compiler reason",
+        r"[07:13:49] C:\private\source tree\compiler.cc:123: unknown compiler reason",
     ],
 )
 def test_known_compiler_log_format_is_private_for_any_400_class(error_name, diagnostic):
