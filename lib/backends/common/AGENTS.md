@@ -23,9 +23,9 @@ A third trait is experimental and has no compatibility guarantee:
   protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
   sessions in-process, with no adapter. The policy's card carries no routing
   of its own, so the frontend's router mode applies, and discovery rejects an
-  action card under any mode but round-robin and random: a frontend that
-  hosts one must refuse the other modes at startup. `dynamo.frontend` does
-  so by name, for `policy-scheduler` only; it does not check an engine
+  action card under any mode except round-robin, random, and least-loaded: a
+  frontend that hosts one must refuse the other modes at startup. `dynamo.frontend`
+  does so by name, for `policy-scheduler` only; it does not check another engine
   plugin's action engine (step 2 of
   [`../plugins/AGENTS.md`](../plugins/AGENTS.md)). A `Worker` rejects one.
 
@@ -107,6 +107,37 @@ opt-out and lets `run.rs` stay non-generic.
   as on SIGTERM (withdraw, grace period, drain, `cleanup`) and returns this
   error, so the process exits and its supervisor restarts it. `RawEngine`
   has the same method, and the `Worker` watches it the same way.
+- `readiness(&self) -> Option<watch::Receiver<bool>>` — optional, default
+  `None`. For an engine that stays alive while it takes no new requests
+  (paused, asleep); publish `false` whenever the engine cannot tell. The
+  `Worker` keeps the receiver once its engine routes open and reads the
+  latest value, under the lock that orders discovery changes, at every
+  decision to register. Guarantee: apart from the registration at start, it
+  starts registering only right after reading that the value is `true`, no
+  pause or sleep control holds the endpoint out (only its resume or wake
+  lifts that) and shutdown has not begun. Eventual, not at once: discovery
+  follows the value one discovery call at a time, a call that fails or
+  whose outcome is unknown is made again (at once after a control, every
+  second while it fails), and a request can still reach a worker that has
+  just turned `false`; the endpoint registered at start is withdrawn right
+  after if the value is `false` then. A resume or wake first waits for the
+  lock (held through any pause, sleep, resume or wake control's engine call
+  and any discovery call in progress), then answers after its engine call
+  and at most one discovery call. It registers the endpoint before
+  answering only if the latest value is `true` by then; otherwise the
+  endpoint returns when the value turns `true`. A resume or wake whose
+  engine call fails, or leaves the engine asleep, keeps the hold: the
+  endpoint stays out until a later resume or wake succeeds. The frontend sees a
+  registration a moment later, so a 200 does not mean the worker is
+  routable yet. A failed registration answers with an error and, while the
+  `Worker` follows the value, is retried at once; a failed removal before a
+  pause or sleep answers with an error, and the control does not run. On a
+  file-based discovery store, after a failed registration, that retry can
+  keep failing until the value turns `true` again or a resume or wake
+  registers the endpoint. Dropping the sender keeps the last value in
+  force; the `Worker` retries a failed call, then stops following. vLLM
+  reports it when it serves the `readiness` gRPC health service (vLLM
+  0.34.0 and later).
 - `cleanup(&self) -> Result<(), DynamoError>` — called exactly once.
   Runs after `start()` returns Ok on shutdown (even if registration /
   serve fails), **and** after `start()` raises — so implementations
