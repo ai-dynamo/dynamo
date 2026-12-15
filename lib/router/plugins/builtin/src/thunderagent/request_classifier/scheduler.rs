@@ -595,10 +595,13 @@ impl State {
         cap_at_limit: bool,
         usage: &HashMap<WorkerWithDpRank, usize>,
     ) -> Option<WorkerWithDpRank> {
-        // A rank with no room under the ceiling fits nothing, capped or not.
         let fits = |limit: usize, used: usize| {
+            // A capped requirement on a rank with no room under the ceiling would be zero.
+            if cap_at_limit && limit == 0 {
+                return false;
+            }
             let need = if cap_at_limit {
-                required.min(limit.max(1))
+                required.min(limit)
             } else {
                 required
             };
