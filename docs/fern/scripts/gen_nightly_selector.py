@@ -109,7 +109,7 @@ FRAMEWORKS = [
         "trtllm",
         "tensorrtllm",
         "trtllm",
-        ("cuda13.4", "cuda13.1"),
+        ("cuda13.5", "cuda13.4", "cuda13.1"),
         re.compile(r"^\d+\.\d+\.\d+(rc\d+)?"),
     ),
     Framework(
