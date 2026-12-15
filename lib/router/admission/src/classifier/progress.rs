@@ -29,8 +29,12 @@ struct Observed {
     tokens: Option<Box<TokenHistory>>,
 }
 
-/// Lock-free access to what the host has observed for one request: its latest logical
-/// context and how its reply ended.
+/// Shared read handle for what the host has observed on one request: its latest logical
+/// context, how its reply ended, and any opt-in token history.
+///
+/// The atomic fields ([`Self::context_tokens`], [`Self::reply_tool_call`],
+/// [`Self::reply_single_choice_stop`]) and [`Self::prompt_tokens`] are lock-free;
+/// [`Self::output_tokens`] takes a mutex to clone a snapshot of the streamed output.
 #[derive(Debug, Clone)]
 pub struct RequestProgress {
     observed: Arc<Observed>,
@@ -116,6 +120,12 @@ impl RequestProgress {
     /// Prompt token IDs captured before classification when the classifier declared
     /// [`RequestInputs::PROMPT_TOKENS`]. Remains stable across migration retries; returns
     /// `None` when not requested or not yet observed.
+    ///
+    /// Matching token IDs alone does not establish KV reuse: two prompts can share identical
+    /// multimodal placeholder token IDs with different media content, or run with different
+    /// LoRA adapters or cache namespaces. A plugin estimating KV reuse must account for those
+    /// separately or scope matching to text-only sessions with a fixed adapter and cache
+    /// namespace.
     pub fn prompt_tokens(&self) -> Option<&[u32]> {
         self.observed
             .tokens
@@ -124,8 +134,12 @@ impl RequestProgress {
             .map(|prompt| prompt.as_slice())
     }
 
-    /// Streamed primary-choice (`index == 0`) output token IDs observed so far when the
-    /// classifier declared [`RequestInputs::OUTPUT_TOKENS`]. Empty when not requested.
+    /// Full cloned snapshot of streamed primary-choice (`index == 0`) output token IDs
+    /// observed so far when the classifier declared [`RequestInputs::OUTPUT_TOKENS`]. Empty
+    /// when not requested.
+    ///
+    /// Clones the reply buffer under the writer's mutex; read once at completion rather than
+    /// polling on every token (which would copy O(n²) token IDs over a reply).
     pub fn output_tokens(&self) -> Vec<u32> {
         self.observed
             .tokens
