@@ -3401,6 +3401,79 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": {
+                    "type": "number",
+                    "minimum": 9007199254740992,
+                    "exclusiveMaximum": 9007199254740993,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": {
+                    "type": "number",
+                    "minimum": 9007199254740992,
+                    "exclusiveMaximum": 9007199254740992,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {"json": {"type": "number", "minimum": 2, "maximum": 1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": '{"type":"number","minimum":9007199254740992.0,'
+                '"exclusiveMaximum":9007199254740993.0}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {"json": '{"type":"number","minimum":2.5,"maximum":1.5}'},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": {
+                    "type": "number",
+                    "minimum": 9007199254740992.0,
+                    "exclusiveMaximum": 9007199254740992.0,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": '{"type":"number","minimum":1e999999999999999999999,'
+                '"exclusiveMaximum":2e999999999999999999999}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:1136", "maxLength must be an integer"
             ),
             {"json": {"type": "string", "maxLength": 2.0}},
@@ -3495,6 +3568,13 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "closed-array-contradiction",
         "min-contains-without-contains",
         "contradictory-root-array",
+        "numeric-bound-precision-loss",
+        "exclusive-root-numeric-contradiction",
+        "inclusive-root-numeric-contradiction",
+        "decimal-bound-precision-loss-in-json-text",
+        "contradictory-decimal-bounds-in-json-text",
+        "parsed-float-bounds-with-unknown-precision",
+        "decimal-exponent-out-of-range",
         "whole-number-float-bound",
         "boolean-property-names",
         "false-prefix-item",

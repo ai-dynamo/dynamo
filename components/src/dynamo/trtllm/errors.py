@@ -6,6 +6,7 @@
 import json
 import re
 from collections.abc import Iterator
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import unquote
 
@@ -124,6 +125,34 @@ def _submitted_schema(guided_decoding: dict[str, Any]) -> Any:
     return schema
 
 
+def _numeric_range_is_empty(schema: Any) -> bool:
+    if isinstance(schema, str):
+        try:
+            schema = json.loads(schema, parse_float=Decimal)
+        except (ValueError, InvalidOperation):
+            return False
+    if not isinstance(schema, dict):
+        return False
+    # Parsed floats may have already lost the client's original precision.
+    if any(
+        isinstance(schema.get(key), float)
+        or (isinstance(schema.get(key), Decimal) and not schema[key].is_finite())
+        for key in ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum")
+    ):
+        return False
+    return any(
+        schema[lower] > schema[upper]
+        or (
+            schema[lower] == schema[upper]
+            and (lower == "exclusiveMinimum" or upper == "exclusiveMaximum")
+        )
+        for lower in ("minimum", "exclusiveMinimum")
+        for upper in ("maximum", "exclusiveMaximum")
+        if type(schema.get(lower)) in (int, Decimal)
+        and type(schema.get(upper)) in (int, Decimal)
+    )
+
+
 def guided_decoding_error_to_invalid_argument(
     error_msg: str, guided_decoding: Any
 ) -> InvalidArgument | None:
@@ -161,6 +190,11 @@ def guided_decoding_error_to_invalid_argument(
             and schema.get("type")
             not in ("string", "integer", "number", "array", "object")
         )
+    ):
+        return None
+    # Keep integer bounds exact; xgrammar's double conversion can collapse them.
+    if unsatisfiable == "Invalid range: empty range" and not _numeric_range_is_empty(
+        guided_decoding.get("json")
     ):
         return None
     # Strict mode can close objects and arrays that the schema leaves open.
