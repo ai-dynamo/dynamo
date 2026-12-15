@@ -3,7 +3,6 @@
 
 """Temporary CI evidence for the DGDR guide's offline mocker cache settings."""
 
-import asyncio
 import os
 import subprocess
 
@@ -28,7 +27,8 @@ pytestmark = [
 MODEL = "Qwen/Qwen3-8B"
 
 
-def test_mocker_starts_with_seeded_hf_home(
+@pytest.mark.asyncio
+async def test_mocker_starts_with_seeded_hf_home(
     request, tmp_path, monkeypatch, runtime_services_dynamic_ports, dynamo_dynamic_ports
 ):
     hf_home = tmp_path / "huggingface"
@@ -72,7 +72,7 @@ def test_mocker_starts_with_seeded_hf_home(
     }.items():
         monkeypatch.setenv(key, value)
 
-    assert str(asyncio.run(fetch_model(MODEL, ignore_weights=True))) == str(snapshot)
+    assert str(await fetch_model(MODEL, ignore_weights=True)) == str(snapshot)
     ports = dynamo_dynamic_ports
     with (
         DynamoFrontendProcess(
