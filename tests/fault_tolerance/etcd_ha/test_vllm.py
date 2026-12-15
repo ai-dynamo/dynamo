@@ -30,7 +30,11 @@ from tests.utils.device import (
 from tests.utils.engine_process import FRONTEND_PORT
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_health_generate, check_models_api
-from tests.utils.port_utils import allocate_port, deallocate_port
+from tests.utils.port_utils import (
+    allocate_port,
+    deallocate_port,
+    forward_pass_metrics_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,10 +134,12 @@ class DynamoWorkerProcess(ManagedProcess):
             self.nixl_side_channel_port = allocate_port(DynamoPortRange.NIXL.value)
             env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(self.nixl_side_channel_port)
 
-        # Each worker publishes forward-pass metrics on its own port; unset means
+        # With forward-pass metrics on, each worker needs its own port; unset means
         # the host-wide default 20380, which collides when prefill and decode share a host.
-        self.fpm_port = allocate_port(DynamoPortRange.FPM.value)
-        env["DYN_FORWARDPASS_METRIC_PORT"] = str(self.fpm_port)
+        # Setting the port also turns the metrics on, so only set it when they already are.
+        if forward_pass_metrics_enabled(env):
+            self.fpm_port = allocate_port(DynamoPortRange.FPM.value)
+            env["DYN_FORWARDPASS_METRIC_PORT"] = str(self.fpm_port)
 
         # KV events config only for prefill worker
         if mode == WorkerMode.PREFILL:

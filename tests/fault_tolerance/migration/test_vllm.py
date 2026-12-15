@@ -18,7 +18,11 @@ from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME, DynamoPortRange
 from tests.utils.gpu_args import build_gpu_mem_args
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_models_api
-from tests.utils.port_utils import allocate_port, deallocate_ports
+from tests.utils.port_utils import (
+    allocate_port,
+    deallocate_ports,
+    forward_pass_metrics_enabled,
+)
 
 # Customized utils for migration tests
 from .utils import (
@@ -267,10 +271,13 @@ class DynamoWorkerProcess(ManagedProcess):
         self.master_port = allocate_port(DynamoPortRange.BOOTSTRAP.value)
         allocated_ports.append(self.master_port)
 
-        # Each worker publishes forward-pass metrics on its own port; unset means
+        # With forward-pass metrics on, each worker needs its own port; unset means
         # the host-wide default 20380, which collides when workers share a host.
-        self.fpm_port = allocate_port(DynamoPortRange.FPM.value)
-        allocated_ports.append(self.fpm_port)
+        # Setting the port also turns the metrics on, so only set it when they already are.
+        self.fpm_port: int | None = None
+        if forward_pass_metrics_enabled(os.environ):
+            self.fpm_port = allocate_port(DynamoPortRange.FPM.value)
+            allocated_ports.append(self.fpm_port)
 
         env = os.environ.copy()
         if "_PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES" not in env:
@@ -349,7 +356,8 @@ class DynamoWorkerProcess(ManagedProcess):
         env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = '["generate"]'
         env["DYN_SYSTEM_PORT"] = str(self.system_port)
         env["DYN_HTTP_PORT"] = str(frontend_port)
-        env["DYN_FORWARDPASS_METRIC_PORT"] = str(self.fpm_port)
+        if self.fpm_port is not None:
+            env["DYN_FORWARDPASS_METRIC_PORT"] = str(self.fpm_port)
 
         # Disable backend shutdown grace period for all migration tests
         env["DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS"] = "0"
