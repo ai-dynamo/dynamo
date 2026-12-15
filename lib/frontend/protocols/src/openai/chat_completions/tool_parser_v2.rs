@@ -177,11 +177,6 @@ pub(crate) fn supports_family(family: &str) -> bool {
     v2_family(family).is_some()
 }
 
-/// Selectable names in the linked unified parser registry.
-pub fn unified_family_names() -> &'static [&'static str] {
-    super::unified_parser::family_names()
-}
-
 /// Describe the active parser registry without constructing parser state.
 pub fn parser_registry_json() -> serde_json::Result<String> {
     let parsers = super::unified_parser::PARSER_REGISTRY

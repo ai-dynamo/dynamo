@@ -193,7 +193,7 @@ mod tests {
         ) {
             return;
         }
-        for selector in dynamo_model_card::parser_family::family_names().iter() {
+        for selector in dynamo_model_card::parser_family::FAMILY_NAMES.iter() {
             let family = dynamo_model_card::parser_family::canonical_family(selector).unwrap();
             let registration = dynamo_model_card::parser_family::registration(family).unwrap();
             let declaration = &registration.descriptor.thinking;

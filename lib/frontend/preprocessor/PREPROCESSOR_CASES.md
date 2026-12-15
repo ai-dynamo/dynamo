@@ -54,6 +54,7 @@ the request. The exact arg name and value varies per family:
 - `deepseek_r1` / `deepseek_v4` — `thinking: false` OR
   `thinking_mode: "chat"` (matches V4 formatter's `resolve_thinking_mode`
   convention; keeps parser and prompt synchronized)
+- `solar_open2` — the registry declares `reasoning_effort: "low"` as off; other string values keep reasoning on
 - `gemma4` — `enable_thinking: false`
 - `minimax_m3` — `thinking_mode: "disabled"`, but only when the rendered
   generation prompt ends with `</mm:think>` or a grammar controls the

@@ -144,27 +144,10 @@ fn worker_set_key(
     .expect("serializing WorkerSet key strings cannot fail")
 }
 
-/// Unsupported backends need their own preprocessor and admitted routing targets.
-/// Missing metadata retains the legacy group, just like explicit support.
-fn worker_set_key_for_card(endpoint_id: &EndpointId, card: &ModelDeploymentCard) -> String {
-    use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY;
-    let key = worker_set_key(endpoint_id, card.model_type, card.effective_worker_type());
-    if card
-        .runtime_config
-        .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY)
-        .ok()
-        .flatten()
-        == Some(false)
-    {
-        format!("{key}:structural_tag_unsupported")
-    } else {
-        key
-    }
-}
-
 /// Refresh committed capability records without changing controller admission.
 fn update_member_capabilities(worker_set: &WorkerSet, members: &[DesiredInstance]) {
     worker_set.update_max_logprobs(members.iter().map(|member| &member.card));
+    worker_set.update_backend_structural_tag_support(members.iter().map(|member| &member.card));
     if let Some(admission) = &worker_set.image_edit_admission {
         admission.replace(members.iter().map(|member| {
             (
@@ -895,6 +878,7 @@ impl ModelWatcher {
                                 tokenizer,
                                 &cancellation,
                                 runtime_configs,
+                                worker_set.backend_structural_tag_support(),
                             )
                         }
                         .await;
@@ -975,6 +959,7 @@ impl ModelWatcher {
                             chat_runtime_configs
                                 .clone()
                                 .expect("chat preprocessor requires runtime configurations"),
+                            worker_set.backend_structural_tag_support(),
                         )?,
                     };
                     Some(
@@ -1434,7 +1419,11 @@ impl ControllerHost for ModelWatcher {
         let endpoint_id = model_card_endpoint_id(&mcid);
         let group_key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let mdc_checksum = card.mdcsum().to_string();
         let projection_fingerprint =
@@ -1886,15 +1875,20 @@ fn worker_set_chat_preprocessor(
     tokenizer: dynamo_tokenizers::Tokenizer,
     cancellation: &CancellationToken,
     runtime_configs: RuntimeConfigWatch,
+    structural_tag_support: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<Arc<OpenAIPreprocessor>> {
     // A retained pipeline must stop its warmups when its WorkerSet is retired.
-    OpenAIPreprocessor::new_with_model_formatter(
+    let mut preprocessor = OpenAIPreprocessor::new_with_model_formatter(
         card.clone(),
         tokenizer,
         Some(cancellation.clone()),
         Some(runtime_configs),
     )
-    .context("build chat preprocessor")
+    .context("build chat preprocessor")?;
+    Arc::get_mut(&mut preprocessor)
+        .context("new chat preprocessor must have one owner")?
+        .set_structural_tag_support(structural_tag_support);
+    Ok(preprocessor)
 }
 
 #[cfg(test)]
@@ -3007,6 +3001,7 @@ mod tests {
                 card.tokenizer().unwrap(),
                 &cancellation,
                 runtime_configs,
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
             )
             .unwrap()
             .into_operator();
@@ -4110,7 +4105,7 @@ request_classifier:
     }
 
     #[tokio::test]
-    async fn normalization_separates_structural_tag_support_without_rejecting_workers() {
+    async fn normalization_keeps_mixed_structural_tag_support_in_one_decode_set() {
         use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY;
         use dynamo_runtime::{Runtime, distributed::DistributedConfig};
         let runtime = Runtime::from_current().unwrap();
@@ -4131,6 +4126,7 @@ request_classifier:
         for (id, supported) in [(1, None), (2, Some(true)), (3, Some(false))] {
             let mut card = ModelDeploymentCard::with_name_only("mixed-guidance-model");
             card.model_type = ModelType::Chat;
+            card.worker_type = Some(WorkerType::Decode);
             if let Some(supported) = supported {
                 card.runtime_config
                     .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, supported)
@@ -4154,10 +4150,37 @@ request_classifier:
             );
         }
         assert_eq!(desired[0].group_key, desired[1].group_key);
-        assert_ne!(desired[0].group_key, desired[2].group_key);
+        assert_eq!(desired[0].group_key, desired[2].group_key);
         // Support is a routing capability, not a new checksum rejection rule.
         assert_eq!(desired[0].mdc_checksum, desired[1].mdc_checksum);
         assert_eq!(desired[0].mdc_checksum, desired[2].mdc_checksum);
+        let worker_set = WorkerSet::new(
+            "ns1".into(),
+            desired[0].mdc_checksum.clone(),
+            desired[0].card.clone(),
+        );
+        let mut adapter_card = ModelDeploymentCard::with_name_only("adapter");
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
+            name: "adapter".into(),
+            max_gpu_lora_count: None,
+        });
+        let adapter = worker_set.adapter_view(adapter_card);
+        let support = worker_set.backend_structural_tag_support();
+        assert!(support.load(std::sync::atomic::Ordering::Relaxed));
+        update_member_capabilities(&worker_set, &desired);
+        assert!(!support.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(
+            !adapter
+                .backend_structural_tag_support()
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        update_member_capabilities(&worker_set, &desired[..2]);
+        assert!(support.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(
+            adapter
+                .backend_structural_tag_support()
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
         assert_eq!(
             desired
                 .iter()
@@ -4251,7 +4274,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -4349,7 +4376,11 @@ request_classifier:
             let endpoint_id = model_card_endpoint_id(&mcid);
             let key = GroupKey {
                 model_name: card.name().to_string(),
-                worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
+                worker_set_key: worker_set_key(
+                    &endpoint_id,
+                    card.model_type,
+                    card.effective_worker_type(),
+                ),
             };
             let desired = DesiredInstance {
                 key: mcid.to_path(),
@@ -4883,7 +4914,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),

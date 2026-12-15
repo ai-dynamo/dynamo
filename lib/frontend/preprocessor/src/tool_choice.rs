@@ -1019,21 +1019,22 @@ fn effective_tools_constraint(
 }
 
 /// Whether a forced choice keeps the model's native tool-call format instead of
-/// the generic JSON-schema fallback. Kimi and Beam are matched on either parser
-/// slot. The v1 Mistral parsers share the `mistral` name, so Mistral is matched on
-/// the model's Unified family.
+/// the generic JSON-schema fallback. The selected family owns guidance when the
+/// parser pair is compatible. Otherwise the tool selector owns the tool format,
+/// with a reasoning-only deployment falling back to its reasoning selector.
 fn forced_choice_keeps_native_format(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
     unified_family: Option<&str>,
     tool_choice: &ToolChoice,
 ) -> bool {
-    requires_native_tool_call_format(tool_call_parser, tool_choice)
-        || requires_native_tool_call_format(reasoning_parser, tool_choice)
-        || (matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))
-            && unified_family
-                .and_then(unified_parser::registration)
-                .is_some_and(|entry| entry.descriptor.guidance.mistral_lark))
+    requires_native_tool_call_format(
+        unified_family.or(tool_call_parser).or(reasoning_parser),
+        tool_choice,
+    ) || (matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))
+        && unified_family
+            .and_then(unified_parser::registration)
+            .is_some_and(|entry| entry.descriptor.guidance.mistral_lark))
 }
 
 /// Whether either configured parser selects the Muse Spark native grammar.
@@ -2900,6 +2901,66 @@ mod tests {
                 .and_then(|guided| guided.structural_tag.as_ref())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn split_parser_pairs_keep_their_forced_tool_guidance() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::split_parser_pairs_keep_their_forced_tool_guidance"
+            ),
+            &[(
+                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                "2",
+            )],
+        ) {
+            return;
+        }
+        for (tool, reasoning, choice, expected) in [
+            (
+                None,
+                "kimi_k3",
+                json!({"type": "function", "function": {"name": "get_weather"}}),
+                GuidedToolConstraint::None,
+            ),
+            (
+                Some("hermes"),
+                "kimi_k25",
+                json!("required"),
+                GuidedToolConstraint::GuidedJsonRequired,
+            ),
+        ] {
+            let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+            let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+            mdc.runtime_config.tool_call_parser = tool.map(str::to_owned);
+            mdc.runtime_config.reasoning_parser = Some(reasoning.into());
+            let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+            let request = request(json!({"tools": tools(), "tool_choice": choice}));
+            let mut output = preprocessed_request();
+            assert_eq!(
+                preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut output, false)
+                    .unwrap(),
+                expected,
+                "{tool:?} {reasoning}",
+            );
+            assert_eq!(
+                guided_tool_constraint(&request, tool, Some(reasoning), false).unwrap(),
+                expected
+            );
+            let guided = output.sampling_options.guided_decoding.as_ref();
+            assert!(
+                guided
+                    .and_then(|guided| guided.structural_tag.as_ref())
+                    .is_none()
+            );
+            assert_eq!(
+                guided.and_then(|guided| guided.json.as_ref()).is_some(),
+                expected == GuidedToolConstraint::GuidedJsonRequired
+            );
+        }
     }
 
     #[test]

@@ -59,13 +59,13 @@ use crate::openai::GuidedToolConstraint;
 pub(crate) use dynamo_model_card_types::parser_family::PARSER_REGISTRY;
 #[cfg(test)]
 use dynamo_model_card_types::parser_family::{
-    BEAM_UNIFIED_FAMILY, DEEPSEEK_V4_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY,
+    BEAM_UNIFIED_FAMILY, DEEPSEEK_V4_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, FAMILY_NAMES,
     GEMMA4_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K2_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY,
     MUSE_UNIFIED_FAMILY, NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY,
 };
 use dynamo_model_card_types::parser_family::{KIMI_K3_UNIFIED_FAMILY, MISTRAL_UNIFIED_FAMILY};
 pub use dynamo_model_card_types::parser_family::{
-    canonical_family, configured_family, configured_registration, family_names, registration,
+    canonical_family, configured_family, configured_registration, registration,
 };
 use dynamo_tokenizers::traits::Tokenizer;
 
@@ -984,37 +984,46 @@ fn detect_prefill_with(
     let descriptor = &registration(family)
         .ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?
         .descriptor;
-    if !quote_aware
-        && descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::MarkerPair
-        && descriptor.marker_free_batch_response
-        && let Some((opener, closer)) = descriptor.batch_markers.or(descriptor.reasoning_markers)
-    {
-        let open = content.find(opener);
-        let close = content.find(closer);
+    let marker_position = |marker: &str| {
+        if quote_aware {
+            first_unquoted_marker_position(content, marker)
+        } else {
+            content.find(marker)
+        }
+    };
+    if let Some((opener, closer)) = descriptor.batch_markers.or(descriptor.reasoning_markers) {
+        let open = marker_position(opener);
+        let close = marker_position(closer);
         if descriptor.native_call_owns_following_markers
             && descriptor
                 .native_tool_call_marker
                 .into_iter()
                 .chain(descriptor.native_bare_invoke_marker)
-                .filter_map(|marker| content.find(marker))
+                .filter_map(marker_position)
                 .min()
                 .is_some_and(|tool_at| open.into_iter().chain(close).all(|at| tool_at < at))
         {
             return Ok(UnifiedParserStartingState::None);
         }
-        return Ok(match (open, close) {
-            (None, Some(_)) => UnifiedParserStartingState::Reasoning,
-            (Some(open), Some(close)) if close < open => UnifiedParserStartingState::Reasoning,
-            (None, None) => UnifiedParserStartingState::Response,
-            _ => UnifiedParserStartingState::None,
-        });
+        let marker_prompt = descriptor.batch_prefill
+            == dynamo_parsers_v2::unified::BatchPrefill::ModelOpensChannels
+            && descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker;
+        if marker_prompt
+            || !quote_aware
+                && descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::MarkerPair
+                && descriptor.marker_free_batch_response
+        {
+            return Ok(match (open, close) {
+                (None, Some(_)) => UnifiedParserStartingState::Reasoning,
+                (Some(open), Some(close)) if close < open => UnifiedParserStartingState::Reasoning,
+                (None, None) if descriptor.marker_free_batch_response => {
+                    UnifiedParserStartingState::Response
+                }
+                _ => UnifiedParserStartingState::None,
+            });
+        }
     }
     Ok(descriptor.infer_batch_starting_state(content))
-}
-
-#[cfg(test)]
-fn reasoning_marker_pair(family: &str) -> Option<(&'static str, &'static str)> {
-    registration(family)?.descriptor.reasoning_markers
 }
 
 const DISABLE_QUOTE_AWARE_PARSING_ENV: &str = "DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING";
@@ -1440,33 +1449,6 @@ impl GlmProse {
     }
 }
 
-/// Distinguish an active call from control text held inside a prose quote.
-fn glm_pending_is_call(pending: &str, events: &[UnifiedParserEvent]) -> bool {
-    let mut open = HashSet::new();
-    for event in events {
-        if let UnifiedParserEvent::ToolCall(call) = event {
-            if call.complete {
-                open.remove(&call.tool_index);
-            } else {
-                open.insert(call.tool_index);
-            }
-        }
-    }
-    if !open.is_empty() {
-        return true;
-    }
-    if !pending.starts_with(GLM_CALL_START) {
-        return false;
-    }
-    if !quote_aware_parsing() {
-        return true;
-    }
-    let prose = GlmProse::of(events);
-    let source = format!("{}{pending}", prose.text);
-    first_unquoted_markers_position_after(&source, &GLM_HELD_MARKERS, prose.text.len())
-        == Some(prose.text.len())
-}
-
 /// A tool call GLM's grammar can only close at EOF.
 struct GlmUnfinishedCall {
     /// Offset of the call in the held input.
@@ -1546,8 +1528,8 @@ fn resolve_glm_pending(
         })?;
         let mut output = UnifiedParserOutput::default();
         parser.parse_into(rest, &mut output)?;
+        let open = parser.has_pending_native_tool_call();
         let held = parser.reset();
-        let open = glm_pending_is_call(&held, &output.events);
         // A bare invoke left open recovers at EOF through the grammar's own finish.
         if open && !held.starts_with(GLM_CALL_START) || !open && held.len() == rest.len() {
             break;
@@ -1595,8 +1577,8 @@ pub(super) fn glm_unfinished_call(
     })?;
     let mut output = UnifiedParserOutput::default();
     parser.parse_into(input, &mut output)?;
+    let open = parser.has_pending_native_tool_call();
     let pending = parser.reset();
-    let open = glm_pending_is_call(&pending, &output.events);
     let held = input.len() - pending.len();
     if open || !quote_aware_parsing() {
         return Ok((open && pending.starts_with(GLM_CALL_START)).then_some(held));
@@ -1613,8 +1595,8 @@ fn finish_glm_batch(
     init: &UnifiedParserInit,
     output: &mut UnifiedParserOutput,
 ) -> anyhow::Result<bool> {
+    let open = parser.has_pending_native_tool_call();
     let pending = parser.reset();
-    let open = glm_pending_is_call(&pending, &output.events);
     let held_call = open || (quote_aware_parsing() && input.contains(GLM_CALL_START));
     if !held_call {
         parser.initialize_request(init.clone())?;
@@ -1852,8 +1834,8 @@ impl GlmNativeStreamState {
             parser.parse_into(prefix, &mut output)?;
         }
         parser.parse_into(&self.source, &mut output)?;
-        let pending = parser.reset();
-        Ok(glm_pending_is_call(&pending, &output.events) && pending.starts_with(GLM_CALL_START))
+        let open = parser.has_pending_native_tool_call();
+        Ok(open && parser.reset().starts_with(GLM_CALL_START))
     }
 
     /// The parser's exact flush of the stream, after what it already emitted.
@@ -6918,6 +6900,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn solar_batch_recovers_reasoning_opened_by_the_prompt() {
+        for (input, reasoning, text) in [
+            (
+                "private thought<|think:end|>answer",
+                "private thought",
+                "answer",
+            ),
+            (
+                "<|think:start|>private thought<|think:end|>answer",
+                "private thought",
+                "answer",
+            ),
+            ("answer", "", "answer"),
+        ] {
+            let parsed =
+                parse_complete("solar_open2", input, &GuidedToolConstraint::None, &[]).unwrap();
+            assert_eq!(parsed.reasoning, reasoning, "{input}");
+            assert_eq!(parsed.text, text, "{input}");
+            assert!(parsed.tool_calls.is_empty());
+        }
+    }
+
+    #[test]
     fn detect_prefill_compares_first_marker_positions_not_mere_presence() {
         // A prompt-opened reasoning span that the model closes, followed by the model
         // opening (and closing) a SECOND thought later in the same output. The leading
@@ -6956,6 +6961,24 @@ pub(crate) mod tests {
             assert_eq!(parsed.text, "Done.");
             assert_eq!(parsed.tool_calls.len(), 1);
         }
+        let input = format!("Prose.{native}</mm:think>Done.");
+        for quote_aware in [false, true] {
+            assert_eq!(
+                detect_prefill_with("minimax_m3", &input, quote_aware).unwrap(),
+                UnifiedParserStartingState::None,
+            );
+        }
+        let parsed = parse_complete(
+            "minimax_m3",
+            &input,
+            &GuidedToolConstraint::None,
+            &weather_tools(),
+        )
+        .unwrap();
+        assert!(parsed.reasoning.is_empty(), "{:?}", parsed.reasoning);
+        assert_eq!(parsed.text, "Prose.Done.");
+        assert_eq!(parsed.tool_calls.len(), 1);
+
         let parsed = parse_complete(
             "minimax_m3",
             &format!("{native}<mm:think>Check.</mm:think>Done."),
@@ -12871,7 +12894,11 @@ pub(crate) mod tests {
             let (opener, closer) = match family {
                 "kimi_k3" => ("<|open|>think<|sep|>", "<|close|>think<|sep|>"),
                 "muse_glimmer" => ("<|start|>assistant to=self<|message|>", "<|eom|>"),
-                _ => reasoning_marker_pair(family).unwrap(),
+                _ => registration(family)
+                    .unwrap()
+                    .descriptor
+                    .reasoning_markers
+                    .unwrap(),
             };
             for quote in ['"', '\'', '`'] {
                 let control = format!("{opener}private{closer}");
@@ -14386,7 +14413,7 @@ pub(crate) mod tests {
             assert_eq!(deprecated_alias_warning(parser), None, "{parser}");
         }
         assert_eq!(canonical_family("muse"), Some(MUSE_UNIFIED_FAMILY));
-        assert!(family_names().contains(&"muse"));
+        assert!(FAMILY_NAMES.contains(&"muse"));
     }
 
     #[test]
@@ -15712,7 +15739,7 @@ pub(crate) mod tests {
             selected_family(None, Some("nemotron_v3")),
             (selection == "2").then_some(NEMOTRON_V3_UNIFIED_FAMILY)
         );
-        for &parser in family_names() {
+        for &parser in FAMILY_NAMES.iter() {
             let family = canonical_family(parser).unwrap();
             for (tool, reasoning) in [
                 (Some(parser), Some(family)),
@@ -17397,6 +17424,12 @@ pub(crate) mod tests {
                 format!("<think>plan</think>{call}Done in Paris"),
                 ("Done in Paris", FinishReason::ToolCalls),
                 ("Done in Paris", FinishReason::ToolCalls),
+                1,
+            ),
+            (
+                format!("prefix \"{call} tail"),
+                ("prefix \" tail", FinishReason::ToolCalls),
+                ("prefix \" tail", FinishReason::ToolCalls),
                 1,
             ),
             (

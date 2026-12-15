@@ -235,7 +235,7 @@ A parser can declare through its guidance that `required` or named choices need 
 - The parser cannot build the tag: its builder fails, or returns no tag.
 - The worker reports that its backend does not enforce `structural_tag`. vLLM reports enforcement for the `auto` and `xgrammar` structured-output backends only. SGLang reports it for the default or `xgrammar` grammar backend, without `--skip-tokenizer-init`, only. TensorRT-LLM and the Rust sidecar workers report nothing, and a worker that reports nothing is treated as enforcing the tag.
 
-Workers that explicitly report no structural-tag support join a separate routing group. Workers that report support or omit the field keep the existing group. This prevents a forced choice from reaching an unsupported worker through a group configured by a supported worker.
+Workers at the same endpoint stay in one routing group. The group enforces structural tags only while every admitted worker reports support or omits the field. If any worker reports no support, the group rejects tag-required forced choices. This preserves prefill routing during a rolling upgrade; capable workers in a mixed group cannot serve those choices until the unsupported workers leave.
 
 Optional tags, such as those for `tool_choice: auto`, still go to a backend that reports it does not enforce `structural_tag`, and that backend may reject the request. Builders return no tag when the request has no tools and no response schema.
 

@@ -69,10 +69,6 @@ pub static FAMILY_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     names
 });
 
-pub fn family_names() -> &'static [&'static str] {
-    &FAMILY_NAMES
-}
-
 pub fn configured_family(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
@@ -108,9 +104,9 @@ impl ConfiguredParsers<'_> {
     }
 }
 
-/// Every selectable linked family and alias.
+/// Every selectable unified family name, aliases included.
 pub fn unified_family_names() -> &'static [&'static str] {
-    family_names()
+    &FAMILY_NAMES
 }
 
 #[cfg(test)]

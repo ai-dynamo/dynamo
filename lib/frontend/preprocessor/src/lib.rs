@@ -2395,6 +2395,7 @@ pub struct OpenAIPreprocessor {
     /// Resolve grammar timing against the selected worker during mixed-version serving.
     runtime_configs: Option<RuntimeConfigWatch>,
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
+    structural_tag_support: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
     tool_call_parser: Option<String>,
@@ -2829,6 +2830,10 @@ impl OpenAIPreprocessor {
         Ok(())
     }
 
+    pub fn set_structural_tag_support(&mut self, support: Arc<std::sync::atomic::AtomicBool>) {
+        self.structural_tag_support = Some(support);
+    }
+
     /// Families verified to have no supported non-thinking generation mode.
     fn reasoning_is_mandatory(family: Option<&str>) -> bool {
         family
@@ -2880,7 +2885,7 @@ impl OpenAIPreprocessor {
             Some("qwen3" | "glm45" | "nemotron_nano" | "nemotron3" | "nemotron_v3") => {
                 thinking_enabled != Some(false)
             }
-            parser if Self::is_kimi_thinking_reasoner(parser) => thinking_enabled != Some(false),
+            Some("kimi_k25" | "kimi_k3" | "kimi-k3") => thinking_enabled != Some(false),
             Some("minimax_m2") => {
                 Self::deepseek_renderer_reasoning_enabled(chat_template_args, true)
             }
@@ -2977,17 +2982,13 @@ impl OpenAIPreprocessor {
         constrained_generation: bool,
     ) {
         ThinkingRules::new(
-            Self::is_kimi_thinking_reasoner(reasoning_parser),
+            matches!(reasoning_parser, Some("kimi_k25" | "kimi_k3" | "kimi-k3")),
             Self::is_minimax_m3_family(reasoning_parser, tool_call_parser),
         )
         .apply(
             chat_template_args,
             !thinking_control_from_client && constrained_generation,
         );
-    }
-
-    fn is_kimi_thinking_reasoner(reasoning_parser: Option<&str>) -> bool {
-        matches!(reasoning_parser, Some("kimi_k25" | "kimi_k3" | "kimi-k3"))
     }
 
     /// True when the deployment renders MiniMax M3's `thinking_mode` template.
@@ -3575,6 +3576,7 @@ impl OpenAIPreprocessor {
             runtime_config,
             runtime_configs,
             structural_tag_reasoning_boundary,
+            structural_tag_support: None,
             kv_cache_block_size,
             tool_call_parser,
             parser_requires_special_tokens,
@@ -8090,16 +8092,51 @@ impl OpenAIPreprocessor {
             dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration,
         ) {
             use dynamo_parsers_v2::unified::{
-                ReasoningWhenOff, Thinking, thinking::DEEPSEEK_SWITCH_KEYS,
+                ReasoningWhenOff, Thinking,
+                thinking::{DEEPSEEK_SWITCH_KEYS, KeyRead},
             };
             let enabled = dynamo_renderer::thinking_bool_from_args(chat_template_args.as_ref());
             let descriptor = &entry.descriptor;
+            let declared = descriptor.thinking.keys.iter().find_map(|key| {
+                let value = chat_template_args.as_ref()?.get(key.name)?;
+                match key.read {
+                    KeyRead::Bool => value
+                        .as_bool()
+                        .map(|enabled| if enabled { Thinking::On } else { Thinking::Off }),
+                    KeyRead::Values {
+                        on,
+                        off,
+                        model_decides,
+                    } => {
+                        let value = value.as_str()?;
+                        if on.contains(&value) {
+                            Some(Thinking::On)
+                        } else if off.contains(&value) {
+                            Some(Thinking::Off)
+                        } else if model_decides.contains(&value) {
+                            Some(Thinking::ModelDecides)
+                        } else {
+                            None
+                        }
+                    }
+                    KeyRead::OnUnless { off } => value.as_str().map(|value| {
+                        if off.contains(&value) {
+                            Thinking::Off
+                        } else {
+                            Thinking::On
+                        }
+                    }),
+                    _ => None,
+                }
+            });
             let thinking = if descriptor.thinking.keys == DEEPSEEK_SWITCH_KEYS {
                 if Self::deepseek_renderer_reasoning_enabled(chat_template_args.as_ref(), true) {
                     Thinking::On
                 } else {
                     Thinking::Off
                 }
+            } else if let Some(thinking) = declared {
+                thinking
             } else {
                 match enabled {
                     Some(true) => Thinking::On,
@@ -8172,7 +8209,7 @@ impl OpenAIPreprocessor {
         chat_template_args: Option<&std::collections::HashMap<String, serde_json::Value>>,
     ) -> bool {
         match reasoning_parser {
-            parser if Self::is_kimi_thinking_reasoner(parser) => {
+            Some("kimi_k25" | "kimi_k3" | "kimi-k3") => {
                 dynamo_renderer::thinking_bool_from_args(chat_template_args) == Some(false)
             }
             parser if Self::is_nemotron_force_reasoning(parser) => {
@@ -11123,6 +11160,24 @@ mod tests {
                         "{parser}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn declared_effort_switch_controls_solar_reasoning() {
+            for (effort, disabled) in [("low", true), ("medium", false)] {
+                let request = request(json!({"chat_template_args": {"reasoning_effort": effort}}));
+                assert_eq!(
+                    OpenAIPreprocessor::request_disables_reasoning_with_family(
+                        &request,
+                        None,
+                        Some("solar_open2"),
+                        None,
+                        Some("solar_open2"),
+                    ),
+                    disabled,
+                    "{effort}",
+                );
             }
         }
 

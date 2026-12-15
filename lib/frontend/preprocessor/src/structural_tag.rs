@@ -19,7 +19,7 @@ use dynamo_model_card::local_model::runtime_config::{
     TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
     TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,
 };
-use dynamo_model_card::parser_family::unified_family_names;
+use dynamo_model_card::parser_family::FAMILY_NAMES;
 
 use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
 use dynamo_parsers::tool_calling::{StructuralTagSchemaMode, ToolChoice, ToolDefinition};
@@ -32,7 +32,7 @@ use dynamo_runtime::error::{DynamoError, ErrorType};
 /// Get selectable parser names with registered structural-tag builders.
 pub fn structural_tag_parser_names() -> Vec<&'static str> {
     let mut names = dynamo_parsers::tool_calling::parsers::get_available_tool_parsers();
-    names.extend_from_slice(unified_family_names());
+    names.extend_from_slice(&FAMILY_NAMES);
     names.retain(|name| {
         v1::StructuralTagBuilder::for_parser(name).is_some() || v2::supports_family(name)
     });
@@ -171,6 +171,11 @@ fn forced_choice_is_named(tool_choice: &ToolChoice) -> Option<bool> {
 // (Muse Spark, structural-tag plugins), so the family applies when only reasoning is set.
 fn structural_tag_parser<'a>(tool: Option<&'a str>, reasoning: Option<&'a str>) -> Option<&'a str> {
     unified_parser::selected_family(tool, reasoning)
+        .filter(|family| {
+            tool.is_some()
+                || registered_guidance(Some(family))
+                    .is_some_and(|guidance| guidance.from_reasoning_selector)
+        })
         .or(tool)
         .or_else(|| {
             reasoning.filter(|parser| {
@@ -826,6 +831,9 @@ impl OpenAIPreprocessor {
     /// Whether the worker's backend enforces `structural_tag`. Workers that publish
     /// nothing predate the key and are treated as enforcing it.
     fn backend_enforces_structural_tags(&self) -> bool {
+        if let Some(support) = &self.structural_tag_support {
+            return support.load(std::sync::atomic::Ordering::Relaxed);
+        }
         match self
             .runtime_config
             .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY)
@@ -1120,7 +1128,7 @@ mod tests {
         }
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
         let mut selectable = dynamo_parsers::tool_calling::parsers::get_available_tool_parsers();
-        selectable.extend_from_slice(unified_family_names());
+        selectable.extend_from_slice(&FAMILY_NAMES);
         assert!(names.iter().all(|family| selectable.contains(family)));
         assert!(selectable.contains(&"gemma4"));
         assert!(!names.contains(&"gemma4"));
@@ -1489,7 +1497,7 @@ mod tests {
         mdc.runtime_config
             .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, false)
             .unwrap();
-        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
         let tools = [ToolDefinition {
             name: "lookup".into(),
             parameters: Some(serde_json::json!({"type": "object"})),
@@ -1523,6 +1531,36 @@ mod tests {
                 )
                 .unwrap()
         );
+        let support = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        std::sync::Arc::get_mut(&mut preprocessor)
+            .unwrap()
+            .set_structural_tag_support(support.clone());
+        for supported in [true, false, true] {
+            support.store(supported, std::sync::atomic::Ordering::Relaxed);
+            let mut request = preprocessed_request();
+            let result = preprocessor.apply_tool_choice_structural_tag(
+                &ToolChoice::Required,
+                &tools,
+                None,
+                false,
+                None,
+                &mut request,
+            );
+            if supported {
+                assert!(result.unwrap());
+                assert!(
+                    request
+                        .sampling_options
+                        .guided_decoding
+                        .as_ref()
+                        .and_then(|guided| guided.structural_tag.as_ref())
+                        .is_some()
+                );
+            } else {
+                assert_eq!(result.unwrap_err().error_type(), ErrorType::InvalidArgument);
+                assert!(request.sampling_options.guided_decoding.is_none());
+            }
+        }
     }
 
     #[test]
