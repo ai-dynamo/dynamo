@@ -265,10 +265,10 @@ spec:
 ```
 
 - `AISIM_DATA_CACHE` is the AISim cache, for the profiler, the Planner, and mocker workers. It holds the AISim dataset, the composed tables, and, under `model-configs/`, the model files that AISim reads, each pinned to one Hugging Face commit. It must be writable.
-- `HF_HOME` is the standard Hugging Face Hub cache. It is set on the profiler only. It keeps the model metadata that the profiler reads with Hugging Face clients, such as `config.json`, so later profiling runs reuse it. The Planner does not read `HF_HOME`, so the Planner override does not set it.
+- `HF_HOME` is the standard Hugging Face Hub cache. It is set on the profiler, and on mocker workers if you share the cache with them. It keeps the model metadata that these processes read with Hugging Face clients, such as `config.json` and `tokenizer.json`, so later runs reuse it. The Planner does not read `HF_HOME`, so the Planner override does not set it.
 - The profiler keeps Hugging Face access and the token, so it fills the AISim cache on its first run. The Planner starts after profiling, so with `AISIM_DATA_OFFLINE=1` it reads the AISim tables from the cache and makes no AISim table download. Leave `AISIM_DATA_OFFLINE` out while the cache is still empty. With AISim `0.15.0` and `AISIM_DATA_OFFLINE=1`, AISim also reads the model's config only from `AISIM_DATA_CACHE/model-configs`. An online profiling run writes it there; to run offline from the start, pre-seed it as shown under **Pre-seed the cache**.
 - Add the variables and volumes through `env` and `volumes`, which merge with the generated lists by `name`. Do not set `envFrom` in the override: it replaces the generated list, which holds the Hugging Face secret reference.
-- To share the cache with generated mocker workers, add the same volume and AISim variables to their components.
+- To share the cache with generated mocker workers, add the same volume, the AISim variables, and `HF_HOME` to their components. A mocker worker reads the model's `config.json` and tokenizer from `HF_HOME`, and finds them there without a download when the cache holds them. Without `HF_HOME`, it looks in its default Hub cache and tries to download the files.
 
 > [!WARNING]
 > The `Planner` entry in `overrides.dgd` works only when the profiler applies the
@@ -321,7 +321,7 @@ spec:
 ```
 
 - `op_latency_pin()` prints the dataset repository and the commit that the image's AISim release pins. `default_systems_path()` downloads that revision into `AISIM_DATA_CACHE`, under `ai-dynamo__aisim-data/<commit>`, and composes the tables that the Planner reads. `aisim data fetch --category op-latency` downloads the same revision without composing the tables.
-- `hf download` writes the model metadata into `HF_HOME`, the standard Hugging Face Hub cache, for Hugging Face clients in the profiler. AISim does not read this copy.
+- `hf download` writes the model metadata into `HF_HOME`, the standard Hugging Face Hub cache, for Hugging Face clients in the profiler and mocker workers. AISim does not read this copy.
 - `aisim data fetch --category model-config` stores the model's files and their pinned commit in `AISIM_DATA_CACHE/model-configs`. AISim `0.15.0`, in Dynamo `1.8.0` images, ships no model configs. With that version and `AISIM_DATA_OFFLINE=1`, the profiler's rapid search, the Planner, and mocker workers read the model config only from this cache. Without it they fail with `ModelFileMissingError`, saying the model's `config.json` has no pinned commit in the AISim data cache. `hf download` alone does not fill this cache.
 - Replace `Qwen/Qwen3-8B` with your model, and run both commands for every Hugging Face model ID that runs offline: the served model, and the draft model if you use speculative decoding.
 - If you already have a copy of the dataset revision, mount it and set `AISIM_OP_LATENCY_LOCAL` to its directory instead. `AISIM_DATA_CACHE` must still be writable.
