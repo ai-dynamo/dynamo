@@ -147,6 +147,11 @@ async fn health_handler(
 }
 
 #[cfg(test)]
+pub(crate) fn test_health_path() -> String {
+    std::env::var("DYN_HTTP_SVC_HEALTH_PATH").unwrap_or_else(|_| "/health".to_string())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::frontend_input::FrontendCore;
@@ -168,8 +173,7 @@ mod tests {
             let request = Request::builder().uri(path).body(Body::empty()).unwrap();
             async move { router.oneshot(request).await.unwrap().status() }
         };
-        let health_path =
-            std::env::var("DYN_HTTP_SVC_HEALTH_PATH").unwrap_or_else(|_| "/health".to_string());
+        let health_path = test_health_path();
         let require_model = format!("{health_path}?require_model=true");
         let ignore_model = format!("{health_path}?require_model=false");
 

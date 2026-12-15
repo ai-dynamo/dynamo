@@ -1918,6 +1918,7 @@ impl HttpServiceConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend_input::health::test_health_path;
     use axum::body::Body;
     use dynamo_model_card::local_model::runtime_config::{
         SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
@@ -2689,7 +2690,7 @@ mod tests {
             "model HTTP inference routes are not ready"
         );
         // Model readiness must not change process-level health or liveness.
-        for path in ["/health", "/live"] {
+        for path in [test_health_path().as_str(), "/live"] {
             assert_eq!(
                 client
                     .get(format!("{base}{path}"))
@@ -2794,7 +2795,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .get(format!("{base}/health"))
+                .get(format!("{base}{}", test_health_path()))
                 .send()
                 .await
                 .unwrap()
@@ -3137,7 +3138,7 @@ mod tests {
 
                 let client = reqwest::Client::new();
                 let health = client
-                    .get(format!("http://localhost:{}/health", port))
+                    .get(format!("http://localhost:{port}{}", test_health_path()))
                     .send()
                     .await
                     .expect("health request failed");
@@ -3176,8 +3177,9 @@ mod tests {
             .unwrap();
         let client = reqwest::Client::new();
 
+        let health_url = format!("http://localhost:{port}{}", test_health_path());
         let health: serde_json::Value = client
-            .get(format!("http://localhost:{port}/health"))
+            .get(&health_url)
             .send()
             .await
             .unwrap()
@@ -3190,7 +3192,7 @@ mod tests {
         );
 
         let health: serde_json::Value = client
-            .get(format!("http://localhost:{port}/health?instances=true"))
+            .get(format!("{health_url}?instances=true"))
             .send()
             .await
             .unwrap()
@@ -3947,7 +3949,7 @@ mod tests {
     fn duplicate_health_extension(
         context: FrontendExtensionContext,
     ) -> anyhow::Result<FrontendRouteSet> {
-        test_status_extension(context, "/health")
+        test_status_extension(context, &test_health_path())
     }
 
     fn duplicate_test_extension(
@@ -4090,7 +4092,10 @@ mod tests {
         );
 
         assert!(
-            error.contains("duplicate HTTP route registered: GET /health"),
+            error.contains(&format!(
+                "duplicate HTTP route registered: GET {}",
+                test_health_path()
+            )),
             "unexpected error: {error}"
         );
     }

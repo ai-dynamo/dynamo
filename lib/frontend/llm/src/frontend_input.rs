@@ -849,16 +849,17 @@ mod tests {
         let port = ports.recv().await.expect("the input reports its port");
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let health_url = format!("{base}{}", health::test_health_path());
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match client.get(format!("{base}/health")).send().await {
+                match client.get(&health_url).send().await {
                     Ok(response) if response.status().is_success() => break,
                     _ => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
             }
         })
         .await
-        .expect("the host-served system listener must answer /health");
+        .unwrap_or_else(|_| panic!("the host-served system listener must answer {health_url}"));
         (frontend, drt, base, stop_input)
     }
 
@@ -930,7 +931,10 @@ mod tests {
             .no_proxy()
             .build()
             .unwrap()
-            .get(format!("{base}/health?instances=true"))
+            .get(format!(
+                "{base}{}?instances=true",
+                health::test_health_path()
+            ))
             .send()
             .await
             .unwrap()
