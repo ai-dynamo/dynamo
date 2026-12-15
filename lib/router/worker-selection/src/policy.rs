@@ -287,7 +287,7 @@ impl WorkerSelectionPolicy {
 
     /// Opt in to runtime parameter updates with a pure replacement builder.
     /// The initial parameters define the patchable keys and reset values. Replacements must
-    /// require no new worker-input groups and preserve affinity behavior; queue and tracking state are retained.
+    /// require no new worker-input groups, preserve affinity behavior, and attach the same hints; queue and tracking state are retained.
     pub fn with_runtime_config(
         mut self,
         parameters: serde_json::Map<String, serde_json::Value>,
@@ -314,6 +314,7 @@ impl WorkerSelectionPolicy {
         &mut self,
         update: RuntimePolicyUpdate,
     ) -> Result<RuntimePolicyConfig, RuntimePolicyError> {
+        use crate::host::WorkerSelectionPolicyHostExt as _;
         let runtime = self
             .runtime
             .as_ref()
@@ -325,6 +326,7 @@ impl WorkerSelectionPolicy {
             .contains(replacement.required_worker_inputs())
             || self.exclusive_affinity != replacement.exclusive_affinity
             || self.worker_label != replacement.worker_label
+            || self.hint_types() != replacement.hint_types()
         {
             return Err(RuntimePolicyError::InvalidParameters(
                 "replacement changes routing requirements".into(),
@@ -1542,6 +1544,50 @@ mod row_source_tests {
                 vec![expected_worker; expected_calls],
                 "{case}"
             );
+        }
+    }
+
+    /// The host fixes what the attached hints need when it builds the partition, so a runtime
+    /// update must not change them.
+    #[test]
+    fn runtime_updates_keep_the_attached_hints() {
+        use crate::experimental::hint::{AttachHint, BookedWorkerHintContext, SelectionHint};
+
+        struct Empty;
+
+        impl SelectionHint for Empty {
+            const TYPE: &'static str = "test.empty";
+            const VERSION: &'static str = "1";
+            type Payload = ();
+
+            fn payload(&self, _context: &BookedWorkerHintContext<'_>) -> Option<()> {
+                Some(())
+            }
+        }
+
+        let build: RuntimePolicyBuilder = Arc::new(|parameters| {
+            let picker: Box<dyn WorkerPicker> = if parameters["hint"] == true {
+                Box::new(LowestCostPicker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(Empty)))
+            } else {
+                Box::new(LowestCostPicker)
+            };
+            Ok(WorkerSelectionPolicy::new("test", Vec::new(), picker))
+        });
+        for (initial, patched) in [(false, true), (true, false)] {
+            let parameters = serde_json::Map::from_iter([("hint".to_string(), initial.into())]);
+            let mut policy = build(parameters.clone())
+                .unwrap()
+                .with_runtime_config(parameters, build.clone());
+            let types = policy.hint_types();
+            let patch = serde_json::Map::from_iter([("hint".to_string(), patched.into())]);
+            assert!(
+                matches!(
+                    policy.update_runtime_config(RuntimePolicyUpdate::patch(0, patch)),
+                    Err(RuntimePolicyError::InvalidParameters(_))
+                ),
+                "hint {initial} -> {patched}"
+            );
+            assert_eq!(policy.hint_types(), types, "hint {initial} -> {patched}");
         }
     }
 

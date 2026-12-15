@@ -146,6 +146,18 @@ def test_unknown_mode_is_rejected():
         build_router_config(config)
 
 
+@pytest.mark.parametrize("mode", ["round-robin", "least-loaded", "direct"])
+def test_worker_policy_config_off_the_kv_path_is_rejected(tmp_path, mode):
+    """Only the KV path reads a policy file, as the frontend already enforces."""
+    policy = tmp_path / "router-policy.yaml"
+    policy.write_text("worker_selection:\n  aggregated: dynamo-default-cost-fn\n")
+    config, _ = parse_worker_router_config(
+        ["--router-mode", mode, "--router-policy-config", str(policy)]
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        build_router_config(config)
+
+
 @pytest.mark.parametrize("backend", ["vllm", "trtllm", "sglang"])
 def test_router_flags_do_not_collide_with_backend_flags(backend):
     """Guard against a backend later adding a flag the router group owns.

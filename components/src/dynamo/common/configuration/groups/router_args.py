@@ -537,6 +537,9 @@ def build_router_config(
             f"{', '.join(sorted(ROUTER_MODE_MAP))}"
         ) from error
 
+    # A worker that sets its own mode skips the frontend's resolve_router_mode, so
+    # apply its rule here: only the KV path reads a policy file.
+    resolve_router_mode(router_mode, getattr(config, "router_policy_config", None))
     mode = getattr(RouterMode, mode_attr)
     # Only KV routing consults KvRouterConfig; passing it for other modes would
     # imply tuning that is never read. The frontend rejects a policy file with
