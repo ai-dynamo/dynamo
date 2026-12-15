@@ -54,6 +54,7 @@ from .sglang_prepost import (
     create_parsers,
     detect_force_reasoning_from_template,
     preprocess_chat_request,
+    resolve_responses_template,
     resolve_skip_special_tokens,
 )
 from .sglang_prompt_renderer import (
@@ -680,11 +681,7 @@ class SglangProcessor:
             # Inline and pool postprocessing must use the same tool identities
             # as the prompt, including when parsers are recreated in the parent.
             request = responses_tools_request(
-                request,
-                self.tokenizer.get_chat_template(
-                    chat_template=request.get("chat_template"),
-                    tools=request.get("tools"),
-                ),
+                request, resolve_responses_template(self.tokenizer, request)
             )
         if self.debug_perf:
             active = enter_generator()

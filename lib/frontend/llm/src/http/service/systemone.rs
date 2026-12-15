@@ -11,8 +11,8 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dynamo_decisions::{
-    CanonicalRequest, DecisionError, Dialect, QuestionOutcome, Usage, project_response,
-    reduce_vocab_logprobs, render_question_prompt,
+    CanonicalRequest, DecisionError, Dialect, QuestionKind, QuestionOutcome, Usage,
+    project_response, reduce_vocab_logprobs, render_question_prompt,
 };
 use dynamo_runtime::{
     engine::{AsyncEngineContext, AsyncEngineContextProvider},
@@ -26,7 +26,7 @@ use super::{
     decision_lifecycle::{self, run_until_killed, spawn_blocking_with_permit},
     service_v2,
 };
-use dynamo_discovery::{SystemOneExecutionSelection, SystemOneSelectionError};
+use dynamo_discovery::{DecisionEngine, SystemOneExecutionSelection, SystemOneSelectionError};
 use dynamo_frontend_protocols::{
     Annotated,
     request_state::tracker::RequestTracker,
@@ -35,7 +35,10 @@ use dynamo_frontend_protocols::{
         VllmScoreCollector, build_native_score_request, causal_scoring_request,
         parse_candidate_scores,
     },
-    worker::{FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
+    worker::{
+        FinishReason, decision::DecisionWorkerRequest, llm_backend::LLMEngineOutput,
+        preprocessor::PreprocessedRequest,
+    },
 };
 use dynamo_generate_format::{Bound, ClientRequest, GenerateExchange, Worker};
 use dynamo_http_server::disconnect::create_connection_monitor;
@@ -50,6 +53,9 @@ mod backend_error;
 mod response;
 pub(super) use response::attach_request_ids;
 use response::{decision_error, error};
+
+#[path = "systemone/worker.rs"]
+mod worker;
 
 #[path = "systemone/http.rs"]
 mod http;
@@ -71,6 +77,11 @@ fn metric_endpoint(dialect: Dialect) -> Endpoint {
         Dialect::Jev => Endpoint::SystemOne,
         Dialect::OpenAi => Endpoint::Decisions,
     }
+}
+
+enum PreparedDecision {
+    DynamoFrontend(Vec<PreparedBranch>),
+    WorkerCanonicalV1(DecisionWorkerRequest),
 }
 
 struct PreparedBranch {
@@ -224,7 +235,7 @@ fn pin_to_placement(preprocessed: &mut PreprocessedRequest, placement: Placement
 async fn handle_request(
     state: Arc<service_v2::State>,
     request_id: String,
-    request: CanonicalRequest,
+    mut request: CanonicalRequest,
 ) -> Response {
     let dialect = request.dialect;
     if request.questions.is_empty() {
@@ -242,15 +253,28 @@ async fn handle_request(
         );
     }
 
-    let required_candidates = request
-        .questions
-        .iter()
-        .map(|question| question.candidates.len())
-        .max()
-        .unwrap_or_default();
+    let mut max_candidates = 0;
+    let (mut predicate, mut choice, mut score) = (false, false, false);
+    for question in &request.questions {
+        max_candidates = max_candidates.max(question.candidates.len());
+        match question.kind {
+            QuestionKind::Predicate => predicate = true,
+            QuestionKind::Choice => choice = true,
+            QuestionKind::Score => score = true,
+        }
+    }
+    let supports = |caps: &dynamo_decisions::Capabilities| {
+        request.questions.len() <= caps.max_questions
+            && max_candidates <= caps.max_candidates
+            && request.prompt_format_version == caps.prompt_format_version
+            && (dialect != Dialect::OpenAi || caps.measured_cache_reads)
+            && (!predicate || caps.supports_predicate)
+            && (!choice || caps.supports_choice)
+            && (!score || caps.supports_score)
+    };
     let selection = match state
         .manager()
-        .get_systemone_execution_selection(&request.model, required_candidates)
+        .get_systemone_execution_selection(&request.model, supports)
     {
         Ok(selection) => selection,
         Err(SystemOneSelectionError::NotFound) => {
@@ -271,7 +295,9 @@ async fn handle_request(
             );
         }
     };
-    if let Err(cause) = request.validate_capabilities(&selection.decision_capabilities()) {
+    if !supports(&selection.capabilities)
+        && let Err(cause) = request.validate_capabilities(&selection.capabilities)
+    {
         return decision_error(cause);
     }
 
@@ -287,49 +313,62 @@ async fn handle_request(
     };
 
     let max_input_tokens = state.systemone_max_input_tokens();
-    let preflight_permit = match state.systemone_preflight_admission().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return response::capacity_error(
-                dialect,
-                dynamo_error::http::overload_status_code(),
-                "System One preprocessing capacity is exhausted",
-            );
-        }
-    };
-    let preflight_started = Instant::now();
-    let selection_for_preflight = selection.clone();
+    // The HTTP alias has already been resolved against the catalog.
+    if matches!(&selection.engine, DecisionEngine::WorkerCanonicalV1(_)) {
+        request.model.clone_from(&selection.canonical_model);
+    }
     let request = Arc::new(request);
-    let preflight_request = request.clone();
-    let (branches, admission_permit) = match tokio::time::timeout_at(
-        deadline,
-        spawn_blocking_with_permit(admission_permit, move || {
-            let _preflight_permit = preflight_permit;
-            prepare_branches(
-                &preflight_request,
-                &selection_for_preflight,
-                max_input_tokens,
+    let preflight_started = Instant::now();
+    let (branches, admission_permit) = match &selection.engine {
+        DecisionEngine::WorkerCanonicalV1(_) => (
+            PreparedDecision::WorkerCanonicalV1(worker::prepare(request.clone(), max_input_tokens)),
+            admission_permit,
+        ),
+        DecisionEngine::DynamoFrontend { .. } => {
+            let preflight_permit = match state.systemone_preflight_admission().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return response::capacity_error(
+                        dialect,
+                        dynamo_error::http::overload_status_code(),
+                        "System One preprocessing capacity is exhausted",
+                    );
+                }
+            };
+            let selection_for_preflight = selection.clone();
+            let preflight_request = request.clone();
+            match tokio::time::timeout_at(
+                deadline,
+                spawn_blocking_with_permit(admission_permit, move || {
+                    let _preflight_permit = preflight_permit;
+                    prepare_branches(
+                        &preflight_request,
+                        &selection_for_preflight,
+                        max_input_tokens,
+                    )
+                    .map(PreparedDecision::DynamoFrontend)
+                }),
             )
-        }),
-    )
-    .await
-    {
-        Ok(Ok(Ok(prepared))) => prepared,
-        Ok(Ok(Err((status, message)))) => return error(dialect, status, message),
-        Err(_) => {
-            return error(
-                dialect,
-                StatusCode::GATEWAY_TIMEOUT,
-                "decision request deadline exceeded",
-            );
-        }
-        Ok(Err(cause)) => {
-            tracing::error!(error = %cause, "System One preflight task failed");
-            return error(
-                dialect,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal server error",
-            );
+            .await
+            {
+                Ok(Ok(Ok(prepared))) => prepared,
+                Ok(Ok(Err((status, message)))) => return error(dialect, status, message),
+                Err(_) => {
+                    return error(
+                        dialect,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "decision request deadline exceeded",
+                    );
+                }
+                Ok(Err(cause)) => {
+                    tracing::error!(error = %cause, "System One preflight task failed");
+                    return error(
+                        dialect,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal server error",
+                    );
+                }
+            }
         }
     };
 
@@ -340,12 +379,17 @@ async fn handle_request(
         SystemOnePhase::Preflight,
         preflight_started.elapsed().as_secs_f64(),
     );
-    metrics.observe_systemone_work(
-        metric_model,
-        branches.len(),
-        branches.iter().map(|branch| branch.prompt_ids.len()).sum(),
-        branches.iter().map(|branch| branch.label_ids.len()).sum(),
-    );
+    match &branches {
+        PreparedDecision::DynamoFrontend(branches) => metrics.observe_systemone_work(
+            metric_model,
+            branches.len(),
+            branches.iter().map(|branch| branch.prompt_ids.len()).sum(),
+            branches.iter().map(|branch| branch.label_ids.len()).sum(),
+        ),
+        PreparedDecision::WorkerCanonicalV1(_) => {
+            metrics.observe_systemone_admission(metric_model, request.questions.len());
+        }
+    }
 
     let parent = Context::with_id_and_metadata((), request_id.clone(), Default::default());
     let parent_context = parent.context();
@@ -382,6 +426,18 @@ fn prepare_branches(
     selection: &SystemOneExecutionSelection,
     max_input_tokens: usize,
 ) -> Result<Vec<PreparedBranch>, (StatusCode, String)> {
+    let DecisionEngine::DynamoFrontend {
+        backend,
+        preprocessor,
+        ..
+    } = &selection.engine
+    else {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "incorrect frontend execution mode".to_string(),
+        ));
+    };
+    let backend = *backend;
     let context_length = selection.card.effective_context_length() as usize;
     let mut total_input_tokens = 0_usize;
     let mut remaining_tokenization_work = tokenization_work_limit(
@@ -411,8 +467,7 @@ fn prepare_branches(
             remaining_tokenization_work,
             rendered.labels.len(),
         ));
-        let (prompt_ids, label_ids, encoding_bytes) = selection
-            .preprocessor
+        let (prompt_ids, label_ids, encoding_bytes) = preprocessor
             .render_systemone_question(
                 &selection.canonical_model,
                 &rendered.content,
@@ -475,7 +530,7 @@ fn prepare_branches(
                 .map_err(|message| (StatusCode::UNPROCESSABLE_ENTITY, message))?;
         remaining_tokenization_work -= prompt_ids.len() * (rendered.labels.len() + 2);
         remaining_encoding_bytes -= encoding_bytes;
-        let native = match selection.backend {
+        let native = match backend {
             ScoringBackend::Sglang => {
                 build_native_score_request(&prompt_ids, &label_ids, "validation")
             }
@@ -501,14 +556,61 @@ fn prepare_branches(
 
 async fn dispatch(
     selection: SystemOneExecutionSelection,
-    mut branches: Vec<PreparedBranch>,
+    prepared: PreparedDecision,
     request_id: String,
     parent_context: Arc<dyn AsyncEngineContext>,
     _admission_permit: OwnedSemaphorePermit,
     metrics: Arc<Metrics>,
     request: Arc<CanonicalRequest>,
 ) -> Response {
-    let dialect = request.dialect;
+    let result = match prepared {
+        PreparedDecision::DynamoFrontend(branches) => {
+            dispatch_frontend(
+                &selection,
+                branches,
+                &request_id,
+                parent_context.clone(),
+                metrics,
+            )
+            .await
+        }
+        PreparedDecision::WorkerCanonicalV1(native) => {
+            let result =
+                worker::execute(&selection, native, &request_id, parent_context.clone()).await;
+            if let Ok((_, usage)) = &result {
+                metrics.observe_systemone_tokens(
+                    &selection.canonical_model,
+                    usage.input_tokens as usize,
+                    None,
+                );
+            }
+            result
+        }
+    };
+    let (outcomes, usage) = match result {
+        Ok(result) => result,
+        Err(cause) => return dispatch_error(&request_id, &parent_context, cause, request.dialect),
+    };
+    let mut response =
+        match project_response(&request, &selection.canonical_model, &outcomes, &usage) {
+            Ok(body) => Json(body).into_response(),
+            Err(cause) => decision_error(cause),
+        };
+    attach_request_ids(&mut response, &request_id);
+    response
+}
+
+async fn dispatch_frontend(
+    selection: &SystemOneExecutionSelection,
+    mut branches: Vec<PreparedBranch>,
+    request_id: &str,
+    parent_context: Arc<dyn AsyncEngineContext>,
+    metrics: Arc<Metrics>,
+) -> Result<(Vec<QuestionOutcome>, Usage), DispatchError> {
+    let backend = selection
+        .execution()
+        .scoring_backend()
+        .ok_or_else(|| DispatchError::malformed("incorrect frontend execution mode"))?;
     let mut salt_bytes = [0_u8; 16];
     // Share sibling prefixes, but isolate requests until a trusted tenant scope exists.
     // Client metadata and request IDs are not authenticated cache identities.
@@ -516,20 +618,16 @@ async fn dispatch(
     let cache_salt = URL_SAFE_NO_PAD.encode(salt_bytes);
     let first = branches.remove(0);
     let first_started = Instant::now();
-    let first_result = match run_branch(
-        selection.clone(),
+    let first_result = run_branch(
+        selection,
         first,
-        request_id.clone(),
+        request_id,
         cache_salt.clone(),
         None,
         parent_context.clone(),
         metrics.clone(),
     )
-    .await
-    {
-        Ok(result) => result,
-        Err(cause) => return dispatch_error(&request_id, &parent_context, cause, dialect),
-    };
+    .await?;
     metrics.observe_systemone_phase(
         &selection.canonical_model,
         SystemOnePhase::FirstBranch,
@@ -542,9 +640,9 @@ async fn dispatch(
     let fanout_started = Instant::now();
     let mut siblings = stream::iter(branches.into_iter().map(|branch| {
         run_branch(
-            selection.clone(),
+            selection,
             branch,
-            request_id.clone(),
+            request_id,
             cache_salt.clone(),
             Some(placement),
             parent_context.clone(),
@@ -574,7 +672,7 @@ async fn dispatch(
     }
     drop(siblings);
     if let Some(cause) = failure {
-        return dispatch_error(&request_id, &parent_context, cause, dialect);
+        return Err(cause);
     }
 
     metrics.observe_systemone_phase(
@@ -586,7 +684,7 @@ async fn dispatch(
     results.sort_by_key(|result| result.index);
     let mut outcomes = Vec::with_capacity(results.len());
     let mut usage = Usage {
-        output_tokens: (results.len() * selection.backend.output_tokens()) as u64,
+        output_tokens: (results.len() * backend.output_tokens()) as u64,
         cached_tokens: Some(0),
         ..Default::default()
     };
@@ -598,17 +696,7 @@ async fn dispatch(
             .map(|(total, next)| total + next as u64);
         outcomes.push(result.answer);
     }
-    let mut response =
-        match project_response(&request, &selection.canonical_model, &outcomes, &usage) {
-            Ok(body) => Json(body).into_response(),
-            Err(cause) => decision_error(cause),
-        };
-    attach_request_ids(&mut response, &request_id);
-    response.headers_mut().insert(
-        HeaderName::from_static("x-dynamo-systemone-version"),
-        HeaderValue::from_static("1"),
-    );
-    response
+    Ok((outcomes, usage))
 }
 
 fn dispatch_error(
@@ -637,14 +725,23 @@ fn dispatch_error(
 }
 
 async fn run_branch(
-    selection: SystemOneExecutionSelection,
+    selection: &SystemOneExecutionSelection,
     mut prepared: PreparedBranch,
-    request_id: String,
+    request_id: &str,
     cache_salt: String,
     pinned: Option<Placement>,
     parent_context: Arc<dyn AsyncEngineContext>,
     metrics: Arc<Metrics>,
 ) -> Result<BranchResult, DispatchError> {
+    let DecisionEngine::DynamoFrontend {
+        backend, engine, ..
+    } = &selection.engine
+    else {
+        return Err(DispatchError::malformed(
+            "incorrect frontend execution mode",
+        ));
+    };
+    let backend = *backend;
     selection
         .validate_dispatch(pinned.map(|placement| placement.worker_id))
         .map_err(|_| {
@@ -660,7 +757,7 @@ async fn run_branch(
         request: mut preprocessed,
         exchange,
     } = bind_native(
-        selection.backend,
+        backend,
         &selection.canonical_model,
         selection.card.kv_cache_block_size,
         &native,
@@ -670,7 +767,7 @@ async fn run_branch(
     preprocessed
         .routing
         .get_or_insert_default()
-        .expected_output_tokens = Some(selection.backend.output_tokens() as u32);
+        .expected_output_tokens = Some(backend.output_tokens() as u32);
     let tracker = Arc::new(RequestTracker::new());
     tracker.record_isl(prepared.prompt_ids.len(), None);
     if let Some(placement) = pinned {
@@ -685,10 +782,10 @@ async fn run_branch(
         branch_context.kill();
         return Err(DispatchError::cancelled());
     }
-    let stream = run_until_killed(parent_context.as_ref(), selection.engine.generate(context))
+    let stream = run_until_killed(parent_context.as_ref(), engine.generate(context))
         .await
         .ok_or_else(DispatchError::cancelled)?
-        .map_err(|cause| backend_error::classify(cause.as_ref()))?;
+        .map_err(|cause| backend_error::classify(cause.as_ref(), StatusCode::BAD_REQUEST))?;
     let stream_context = stream.context();
     parent_context.link_child(stream_context.clone());
     if parent_context.is_killed() {
@@ -697,7 +794,7 @@ async fn run_branch(
     }
     let result = finish_branch(
         StartedBranch {
-            backend: selection.backend,
+            backend,
             prepared,
             tracker,
             stream,
@@ -752,11 +849,7 @@ fn bind_native(
 }
 
 fn stream_error(cause: dynamo_runtime::error::DynamoError) -> DispatchError {
-    if cause.class() == dynamo_runtime::error::ErrorClass::BackendProtocol {
-        DispatchError::malformed("invalid native scoring stream")
-    } else {
-        backend_error::classify(&cause)
-    }
+    backend_error::classify_stream(cause, StatusCode::BAD_REQUEST)
 }
 
 fn accept_frame(

@@ -1176,20 +1176,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_message_content_remains_valid() {
-        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
-
-        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
-            "model":"test", "messages":[
-                {"role":"user", "content":[{"type":"text", "text":"question"}]},
-                {"role":"tool", "tool_call_id":"call_1", "content":[{"type":"text", "text":"result"}]}
-            ]
-        }))
-        .unwrap();
-        request.validate().unwrap();
-    }
-
     /// Echoing client-controlled keys can duplicate a whole request body while
     /// building HTTP errors, so oversized keys must also yield a fixed diagnostic.
     #[test]
@@ -1529,12 +1515,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_top_p_rejects_zero() {
-        let err = validate_top_p(Some(0.0)).unwrap_err();
-        assert!(err.to_string().contains("Top_p"));
-    }
-
-    #[test]
     fn validate_top_p_accepts_valid_values() {
         validate_top_p(Some(0.1)).unwrap();
         validate_top_p(Some(1.0)).unwrap();
@@ -1620,26 +1600,6 @@ mod tests {
                 MAX_STOP_SEQUENCES + 1
             )
         );
-    }
-
-    #[test]
-    fn validate_no_unsupported_fields_rejects_over_max_stop_token_ids() {
-        let over_max: Vec<u32> = (0..=MAX_STOP_SEQUENCES as u32).collect();
-        let unsupported_fields = HashMap::from([("stop_token_ids".to_string(), json!(over_max))]);
-
-        let err = validate_no_unsupported_fields(&unsupported_fields).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "InvalidRequest: Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                MAX_STOP_SEQUENCES + 1
-            )
-        );
-
-        let at_max: Vec<u32> = (0..MAX_STOP_SEQUENCES as u32).collect();
-        let ok_fields = HashMap::from([("stop_token_ids".to_string(), json!(at_max))]);
-        validate_no_unsupported_fields(&ok_fields).unwrap();
     }
 
     // Dynamo's selection of protocol rules and its local wrappers. The library

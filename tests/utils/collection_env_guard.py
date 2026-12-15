@@ -63,6 +63,7 @@ SENSITIVE_PATTERNS = (
 # imports are made side-effect free.
 #   SGLANG_LOGGING_CONFIG_PATH / VLLM_CONFIGURE_LOGGING -- logging setup on import.
 #   VLLM_XPU_USE_SAMPLER_KERNEL -- set by vLLM XPU import path on some builds.
+#   PYTORCH_NVML_BASED_CUDA_CHECK -- set by `import vllm` on vLLM 0.35+.
 #   TLLM_LOG_LEVEL / OMPI_MCA_coll_ucc_enable -- set by `import tensorrt_llm`,
 #   which the trtllm test modules import at module scope.
 ALLOWED_COLLECTION_ENV_MUTATIONS = frozenset(
@@ -70,6 +71,7 @@ ALLOWED_COLLECTION_ENV_MUTATIONS = frozenset(
         "SGLANG_LOGGING_CONFIG_PATH",
         "VLLM_CONFIGURE_LOGGING",
         "VLLM_XPU_USE_SAMPLER_KERNEL",
+        "PYTORCH_NVML_BASED_CUDA_CHECK",
         "TLLM_LOG_LEVEL",
         "OMPI_MCA_coll_ucc_enable",
     }
