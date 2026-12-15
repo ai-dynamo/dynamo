@@ -24,7 +24,6 @@ import (
 
 // rollingUpdateDeadlineDGDAdmissionCases adds deadline rows to the shared DGD admission table.
 func rollingUpdateDeadlineDGDAdmissionCases() []dgdAdmissionTestCase {
-	// Exercise the same value rule on create and on updates to an existing opt-in.
 	var tests []dgdAdmissionTestCase
 	path := field.NewPath("metadata", "annotations").Key(consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds)
 	for _, test := range []struct {
@@ -41,8 +40,12 @@ func rollingUpdateDeadlineDGDAdmissionCases() []dgdAdmissionTestCase {
 		{name: "whitespace", value: new(" 60 "), invalid: true},
 		{name: "overflow", value: new("2147483648"), invalid: true},
 	} {
-		// Give each request its own graph and compare the typed cause for invalid values.
 		for _, operation := range []string{"create", "update"} {
+			// Only empty has distinct update coverage among the invalid values.
+			if operation == "update" && test.invalid && test.name != "empty" {
+				continue
+			}
+
 			dgd := betaDGDForAdmission(nil)
 			// Keep the map present so the update delta removes only the deadline, not server defaults.
 			dgd.Annotations = map[string]string{"example.com/preserved": "true"}

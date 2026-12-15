@@ -121,6 +121,11 @@ func UpdateResourceCount(resourceType, namespace, status string, count float64) 
 	resourcesTotal.WithLabelValues(resourceType, namespace, status).Set(count)
 }
 
+// DeleteResourceCount removes a resource count series that is no longer present.
+func DeleteResourceCount(resourceType, namespace, status string) {
+	resourcesTotal.DeleteLabelValues(resourceType, namespace, status)
+}
+
 // categorizeError categorizes Kubernetes errors for better metrics granularity
 func categorizeError(err error) string {
 	if err == nil {

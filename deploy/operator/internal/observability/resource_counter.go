@@ -19,6 +19,7 @@ package observability
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -33,6 +34,17 @@ import (
 
 const (
 	resourceCountInterval = 30 * time.Second
+)
+
+type resourceCountKey struct {
+	namespace string
+	status    string
+}
+
+// Keep the last snapshot with the process-wide gauges it describes.
+var (
+	resourceCountsMu        sync.Mutex
+	publishedResourceCounts = make(map[string]map[resourceCountKey]int)
 )
 
 // StateProvider defines the interface for resources that can report their state
@@ -115,8 +127,8 @@ func countResourcesByState[T any, PT StateProvider](
 	resourceType string,
 	toPtrFunc func(*T) PT,
 ) {
-	// Count by state and namespace
-	counts := make(map[string]map[string]int)
+	// Count only resources owned by this operator's scope.
+	counts := make(map[resourceCountKey]int)
 	for i := range items {
 		item := toPtrFunc(&items[i])
 		namespace := item.GetNamespace()
@@ -126,19 +138,21 @@ func countResourcesByState[T any, PT StateProvider](
 			continue
 		}
 
-		state := item.GetState()
-		if counts[namespace] == nil {
-			counts[namespace] = make(map[string]int)
-		}
-		counts[namespace][state]++
+		counts[resourceCountKey{namespace: namespace, status: item.GetState()}]++
 	}
 
-	// Update metrics
-	for namespace, stateCounts := range counts {
-		for state, count := range stateCounts {
-			UpdateResourceCount(resourceType, namespace, state, float64(count))
+	// Publish current series before pruning stale ones so a scrape never loses both.
+	resourceCountsMu.Lock()
+	defer resourceCountsMu.Unlock()
+	for key, count := range counts {
+		UpdateResourceCount(resourceType, key.namespace, key.status, float64(count))
+	}
+	for key := range publishedResourceCounts[resourceType] {
+		if _, present := counts[key]; !present {
+			DeleteResourceCount(resourceType, key.namespace, key.status)
 		}
 	}
+	publishedResourceCounts[resourceType] = counts
 }
 
 func updateDynamoGraphDeploymentCounts(ctx context.Context, c client.Client, excludedNamespaces ExcludedNamespaces, logger logr.Logger) {

@@ -126,7 +126,14 @@ func recordRestartTransition(
 	)
 }
 
+// Fail reports a failed reconcile using a non-nil error.
 func (r *workloadProgramResult) Fail(generation int64, reason Reason, err error) {
+	// A later reconcile error must not mask an already failed rollout.
+	if rollingUpdateFailed(r.Status.RollingUpdate) {
+		reason = reasonRollingUpdateDeadlineExceeded
+	}
+
+	// Keep the reconcile error in the message even when the deadline owns the reason.
 	r.Status.State = nvidiacomv1beta1.DGDStateFailed
 	meta.SetStatusCondition(&r.Status.Conditions, metav1.Condition{
 		Type:               "Ready",

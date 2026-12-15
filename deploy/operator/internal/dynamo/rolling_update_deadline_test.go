@@ -26,6 +26,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestResolveRollingUpdateProgressDeadline(t *testing.T) {
@@ -52,9 +53,10 @@ func TestResolveRollingUpdateProgressDeadline(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Set the annotation, preserving the distinction between empty and omitted")
-			dgd := &v1beta1.DynamoGraphDeployment{}
+			metadata := metav1.ObjectMeta{Annotations: map[string]string{}}
+			dgd := &v1beta1.DynamoGraphDeployment{ObjectMeta: metadata}
 			if test.value != nil {
-				dgd.Annotations = map[string]string{consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds: *test.value}
+				dgd.Annotations[consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds] = *test.value
 			}
 
 			t.Log("Check the duration, presence, and validity independently")
@@ -72,8 +74,9 @@ func TestResolveRollingUpdateProgressDeadline(t *testing.T) {
 
 func TestRollingUpdateProgressDeadlineDoesNotChangeWorkerHash(t *testing.T) {
 	t.Log("Hash a graph with a worker and no progress deadline")
+	metadata := metav1.ObjectMeta{Annotations: map[string]string{}}
 	dgd := &v1beta1.DynamoGraphDeployment{
-		Annotations: map[string]string{},
+		ObjectMeta: metadata,
 		Spec: v1beta1.DynamoGraphDeploymentSpec{
 			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "worker", ComponentType: consts.ComponentTypeWorker}},
 		},

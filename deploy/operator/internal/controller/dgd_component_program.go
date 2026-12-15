@@ -178,7 +178,6 @@ func (p *componentProgram) reconcileWorkerRollout(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	status *nvidiacomv1beta1.DynamoGraphDeploymentStatus,
 ) (time.Duration, error) {
-	// Migrate compatibility metadata before selecting the rollout path.
 	if err := p.rollout.migrateCurrentWorkerHashIfNeeded(ctx, dgd); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to migrate worker hash")
 		return 0, failWorkloadProgram(reasonFailedToMigrateWorkerHash, err)
@@ -292,7 +291,6 @@ func (p *componentProgram) reconcileManagedWorkerRollout(
 		}
 	}
 
-	// Carry the state machine's deadline requeue to the caller.
 	if reconcilingAttempt || triggerRollingUpdate {
 		requeueAfter, err := p.rollout.reconcileRollingUpdate(ctx, dgd, status)
 		if err != nil {

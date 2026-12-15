@@ -66,7 +66,6 @@ func (r *componentWorkloadsReconciler) Reconcile(
 	syncedDCDs := []*nvidiacomv1beta1.DynamoComponentDeployment{}
 	logger := log.FromContext(ctx)
 
-	// Apply replica targets for the phase computed by the workload program.
 	rollingUpdateCtx, err := r.rollout.buildRollingUpdateContext(ctx, dgd, rolloutPhase)
 	if err != nil {
 		return ReconcileResult{}, fmt.Errorf("failed to build rolling update context: %w", err)
@@ -120,7 +119,8 @@ func (r *componentWorkloadsReconciler) Reconcile(
 		syncedDCDs = append(syncedDCDs, syncedDCD)
 	}
 
-	if rollingUpdateCtx.InProgress() {
+	// A failed pass must not write old replica counts from a stale snapshot.
+	if rolloutPhase != nvidiacomv1beta1.RollingUpdatePhaseFailed && rollingUpdateCtx.InProgress() {
 		if err := r.rollout.scaleOldWorkerDCDs(ctx, dgd, rollingUpdateCtx); err != nil {
 			logger.Error(err, "failed to scale old worker DCDs")
 			return ReconcileResult{}, fmt.Errorf("failed to scale old worker DCDs: %w", err)

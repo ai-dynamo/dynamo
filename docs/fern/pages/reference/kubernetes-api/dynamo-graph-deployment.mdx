@@ -414,7 +414,9 @@ The operator maintains observed state under `status`.
   `metadata.annotations["nvidia.com/deployment-rolling-update-progress-deadline-seconds"]` on the DGD
   to a positive integer string from `"1"` to `"2147483647"`. The deadline is measured in seconds
   from `startTime`. If you omit the annotation, the rollout has no deadline. Adding, changing, or
-  removing this DGD metadata annotation does not change worker hashes or trigger a rollout.
+  removing this DGD metadata annotation does not change worker hashes or reset the rollout start
+  time. If you submit a different worker generation during a timed rollout, the new target gets
+  its own deadline window.
 </ParamField>
 
 <Indent>
@@ -423,19 +425,22 @@ The operator maintains observed state under `status`.
 
     <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>Pending</Badge> <Badge intent="note" minimal>InProgress</Badge> <Badge intent="note" minimal>Completed</Badge> <Badge intent="note" minimal>Failed</Badge></span>
 
-    If the rollout has not converged at the deadline, the operator sets `phase: Failed` and `status.state` to `failed` and
-    reports `Ready=False` with reason `rolling_update_deadline_exceeded`. The
-    `RollingUpdateDeadlineExceeded` condition identifies the failed worker generation. The operator
-    emits a `RollingUpdateFailed` Warning event on the transition and keeps the current worker hash
-    unchanged. For components with old worker deployments, it holds both old and new replica
-    targets at their existing values while the rollout is failed.
+    During a timed rollout, `RollingUpdateDeadlineExceeded=False` identifies the target worker
+    generation. The deadline remains active until old worker Pods terminate and the operator
+    observes that the old worker deployments are gone. If the deadline expires first, the condition
+    flips to `True`, the operator sets `phase: Failed` and `status.state: failed`, and `Ready=False`
+    reports reason `rolling_update_deadline_exceeded`. The operator emits a `RollingUpdateFailed`
+    Warning event and keeps the current worker hash unchanged. It holds both old and new worker
+    replica targets at their existing values while the rollout is failed. The deadline condition is
+    removed when the rollout completes or resumes without a deadline.
 
-    The rollout can complete if the replacement Pods recover and the old workers are drained.
-    You can also extend or remove the deadline to resume the same attempt, revert the worker spec to
-    restore the current generation and drain the abandoned replacement, or submit a new worker spec
-    to start a fresh attempt. The operator does not automatically restart the same failed worker
-    generation, even if its replacement deployments are missing or scaled to zero, or if a revert
-    itself timed out.
+    A failed rollout can still complete once the replacements are ready and the old workers are
+    gone. If the replacements reach their full desired ready replica counts and old worker
+    deployments still request replicas, the operator resumes draining with a fresh deadline
+    window. If the old deployments are already at zero replicas, a stuck terminating Pod doesn't
+    trigger another window. You can also extend or remove the deadline to resume the same attempt,
+    revert the worker spec to restore the current generation and drain the abandoned replacement,
+    or submit a new worker spec to start a fresh attempt.
   </ParamField>
   <ParamField path="startTime" type="metav1.Time">
     When the rolling update began.

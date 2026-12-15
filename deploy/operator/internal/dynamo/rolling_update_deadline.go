@@ -48,7 +48,6 @@ func ResolveRollingUpdateProgressDeadline(dgd *v1beta1.DynamoGraphDeployment) (t
 		return 0, false, nil
 	}
 
-	// Parse the configured deadline and reject invalid annotation values.
 	deadline, err := ParseRollingUpdateProgressDeadlineSeconds(value)
 	return deadline, true, err
 }
