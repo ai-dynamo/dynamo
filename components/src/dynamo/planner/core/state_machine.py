@@ -31,6 +31,7 @@ from dynamo.planner.core.budget import (
     proportional_clamp_pair,
     proportional_clamp_single,
 )
+from dynamo.planner.core.burst_scaling import BurstScalingMixin
 from dynamo.planner.core.load_scaling import EmittedLoadChange, LoadScalingMixin
 from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.request_flow import RequestFlowTracker
@@ -49,6 +50,7 @@ from dynamo.planner.core.types import (
 
 if TYPE_CHECKING:
     from dynamo.common.forward_pass_metrics import ForwardPassMetrics
+    from dynamo.planner.core.live_signals import LiveSignals
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +78,7 @@ def normalize_speculative_accept_length(
     return min(max(float(accept_length), 1.0), float(nextn + 1))
 
 
-class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
+class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScalingMixin):
     """Shared in-memory scaling state for all planner modes.
 
     Owns perf models, throughput lower bounds, worker inventory,
@@ -101,6 +103,11 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         self._has_prefill = config.mode in ("disagg", "prefill")
         self._has_decode = config.mode in ("disagg", "decode", "agg")
         self._is_easy = config.optimization_target != "sla"
+        # The frontend's Prometheus series for the burst_scaling options
+        # (core/live_signals.py). The host attaches and feeds it; None while
+        # no option needs it.
+        self.live_signals: Optional[LiveSignals] = None
+        self._burst_init()
 
         # Easy mode uses static thresholds -- no perf models needed.
         if not self._is_easy:
@@ -369,6 +376,7 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
             if decision.num_prefill is None and decision.num_decode is None:
                 decision = None
         self._after_load_decision(decision)
+        self._burst_settle_scale_ups(decision)
         return decision
 
     def _reconcile_dropped_load_change(self) -> None:
@@ -492,6 +500,7 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         only explicit prediction output so PROPOSE never re-runs prediction or
         depends on hidden predictor state.
         """
+        self._burst_observe_shape(predicted_isl, predicted_osl, predicted_kv_hit_rate)
         if not self._config.enable_throughput_scaling:
             self._diag_throughput_reason = "disabled"
             return None
@@ -516,6 +525,10 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
             return None
 
         demand_rps = predicted_num_req / traffic.duration_s
+        # burst_scaling.throughput: calibrate the utilization from observed
+        # misses, then size for the recent arrival peak.
+        self._burst_feedback_update()
+        demand_rps = self._burst_demand(demand_rps)
         self._observe_throughput_interval(demand_rps, predicted_osl)
         mode = self._config.mode
         if mode == "agg":
@@ -594,6 +607,7 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         self._decode_scaling_in_progress = counts.decode_scaling_in_progress
         self._pending_num_p = counts.pending_num_prefill
         self._pending_num_d = counts.pending_num_decode
+        self._burst_observe_inventory()
 
     def _pending_startup(self, component: str) -> int:
         return self._pending_num_p if component == "prefill" else self._pending_num_d

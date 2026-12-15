@@ -78,14 +78,10 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        // vLLM / HF: continue_final_message leaves the last turn open, which is
-        // incompatible with appending a new generation prompt. Validation already
-        // rejects the omitted/true add_generation_prompt combination; keep this
-        // guard so internal callers that skip ValidateRequest still match HF.
-        if self.common.continue_final_message == Some(true) {
-            return false;
-        }
-        self.common.add_generation_prompt.unwrap_or(true)
+        dynamo_renderer::request_rules::should_add_generation_prompt(
+            self.common.add_generation_prompt,
+            self.common.continue_final_message,
+        )
     }
 
     fn extract_text(&self) -> Option<TextInput> {

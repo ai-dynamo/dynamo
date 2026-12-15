@@ -17,14 +17,11 @@ path = "src/main.rs"
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
-dynamo-runtime = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
 dynamo-triton = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 

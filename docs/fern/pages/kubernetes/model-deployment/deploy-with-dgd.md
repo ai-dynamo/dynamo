@@ -5,11 +5,17 @@ title: Deploy with DGD
 subtitle: Author a DynamoGraphDeployment spec step by step — choose a model and backend, size parallelism for your hardware, then apply it and send requests.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 A **DynamoGraphDeployment (DGD)** is the Kubernetes Custom Resource (CRD) that describes how to deploy a model with Dynamo. You write the spec, `kubectl apply` it, and the Dynamo operator reconciles it into the running pods, services, and scheduling resources that serve your model. One DGD describes one inference graph: a Frontend plus one or more workers.
 
 This guide walks through authoring that spec end to end: choose a model, pick a backend, choose aggregated or disaggregated serving, size the topology and parallelism for your hardware, then apply the deployment and send it a request. Each step fills in more of a single DGD spec. Environment-specific values — namespace, runtime image, HuggingFace token — stay in shell variables and are filled into the spec at apply time with `envsubst`, so the same YAML file moves between clusters unchanged.
 
 The examples use the `nvidia.com/v1beta1` API: `spec.components` is a list, and each component carries a standard Kubernetes `podTemplate`. (The older `nvidia.com/v1alpha1` API used a `spec.services` map with `extraPodSpec`; the operator still serves it and converts between the two.)
+
+The examples run in-process workers. For workers that run as a sidecar beside a stock engine image, see [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx).
 
 ## Prerequisites
 
@@ -255,12 +261,14 @@ The launch module and the way each engine takes the model differ, which is why t
 | **Model argument** | `--model` | `--model-path` (+ `--served-model-name`) | `--model-path` (+ `--served-model-name`) |
 | **Where parallelism lives** | CLI flags | CLI flags | engine-config YAML (`--extra-engine-args`) |
 
-vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in the topology step). TensorRT-LLM is the exception: it reads **all** parallelism from the engine-config YAML referenced by `--extra-engine-args`, not from worker flags.
+vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in the topology step). TensorRT-LLM also has worker flags for parallelism, but this guide sets all parallelism in the engine-config YAML referenced by `--extra-engine-args`. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence).
 
 > [!IMPORTANT]
 > **Check the model works on your hardware and backend before you deploy.** Not every model, GPU, and backend combination is valid — a quantization can be unsupported on your GPU architecture (for example, FP8 needs Hopper/Ada or newer; some FP4/NVFP4 paths need Blackwell), or an engine may not yet implement a model's architecture. Confirm against the backend's supported-models list ([vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md)) and, for sizing, the [AIConfigurator support matrix](../../developer-guide/additional-resources/aiconfigurator-reference.md).
 
 You normally do not need to set the top-level `spec.backendFramework` field — the operator infers the backend from the worker command. Set it explicitly (`vllm`, `sglang`, or `trtllm`) only when a feature needs the framework known up front, such as GMS failover, or when the operator cannot infer it from the worker command, which includes every native sidecar engine launch.
+
+To run the engine's own server image with a Dynamo sidecar instead of `python3 -m dynamo.<backend>`, see [Deploy with a Sidecar Engine](deploy-with-a-sidecar-engine.mdx).
 
 For per-backend setup and tuning, see [vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), and [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md).
 
@@ -364,7 +372,7 @@ Now decide how many GPUs each worker needs and how to split the model across the
 - **Expert parallelism (EP)** applies to Mixture-of-Experts models only: it spreads a layer's experts across GPUs so no single GPU holds them all.
 - **`multinode.nodeCount`** is infrastructure, not a model split: it tells the operator how many physical nodes one worker spans. You set it when TP×PP exceeds the GPUs on a single node.
 
-The exact flag differs per backend. vLLM and SGLang take them as CLI args on the worker; TensorRT-LLM reads them from the engine-config YAML instead:
+The exact flag differs per backend. vLLM and SGLang take them as CLI args on the worker; for TensorRT-LLM this guide sets them in the engine-config YAML:
 
 | Knob | vLLM (CLI) | SGLang (CLI) | TensorRT-LLM (engine YAML) |
 |---|---|---|---|
@@ -458,7 +466,7 @@ To pick actual numbers, start from a **[recipe](https://github.com/ai-dynamo/dyn
 </Tabs>
 
 > [!IMPORTANT]
-> **TensorRT-LLM sets parallelism in the engine config, not on the CLI.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args` — `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size` — not worker flags. Edit them there. Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and keep the worker's `nvidia.com/gpu` limit equal to the product of those sizes.
+> **For TensorRT-LLM, set parallelism in the engine config.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args`: `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size`. A key in that file replaces the value from the worker flag that sets the same engine argument, such as `--tensor-parallel-size`, so edit the YAML file. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence). Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and keep the worker's `nvidia.com/gpu` limit equal to the product of those sizes.
 
 **Context length.** There is no uniform DGD field for maximum context length — it is an engine flag: `--max-model-len` (vLLM), `--context-length` (SGLang), or `max_seq_len` in the engine config (TensorRT-LLM). Longer context needs more free GPU memory for the KV cache, so it trades off against parallel size and concurrency. Set it when the default does not match your workload, for example `--max-model-len 32000`.
 

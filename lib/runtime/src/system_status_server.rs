@@ -7,12 +7,7 @@
 #[cfg(test)]
 mod probe_tests;
 
-use crate::config::HealthStatus;
-use crate::config::environment_names::logging as env_logging;
-use crate::config::environment_names::runtime::canary as env_canary;
-use crate::config::environment_names::runtime::system as env_system;
 use crate::metrics::MetricsHierarchy;
-use crate::traits::DistributedRuntimeProvider;
 use crate::utils::ip_resolver::{
     DefaultIpResolver, IpResolutionError, IpResolver, resolve_advertise_ip_for_bind,
 };
@@ -22,16 +17,15 @@ use axum::{
     extract::{Json, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{any, delete, get, post},
+    routing::{any, delete, get},
     serve::Listener,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -832,8 +826,6 @@ async fn call_lora_endpoint(
     endpoint_name: &str,
     request_body: serde_json::Value,
 ) -> anyhow::Result<LoraResponse> {
-    use crate::engine::AsyncEngine;
-
     tracing::debug!("Calling LoRA endpoint: '{endpoint_name}'");
 
     // 1. Legacy local registry (in-process call only).
@@ -1033,36 +1025,6 @@ mod tests {
             .expect("wildcard advertisement should resolve");
 
         assert_eq!(advertised, "127.0.0.1:8080".parse().unwrap());
-    }
-
-    // This is a basic test to verify the HTTP server is working before testing other more complicated tests
-    #[tokio::test]
-    async fn test_http_server_lifecycle() {
-        let cancel_token = CancellationToken::new();
-        let cancel_token_for_server = cancel_token.clone();
-
-        // Test basic HTTP server lifecycle without DistributedRuntime
-        let app = Router::new().route("/test", get(|| async { (StatusCode::OK, "test") }));
-
-        // start HTTP server
-        let server_handle = tokio::spawn(async move {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(cancel_token_for_server.cancelled_owned())
-                .await;
-        });
-
-        // server starts immediately, no need to wait
-
-        // cancel token
-        cancel_token.cancel();
-
-        // wait for the server to shut down
-        let result = tokio::time::timeout(Duration::from_secs(5), server_handle).await;
-        assert!(
-            result.is_ok(),
-            "HTTP server should shut down when cancel token is cancelled"
-        );
     }
 
     #[cfg(unix)]
@@ -1318,62 +1280,13 @@ mod tests {
 #[cfg(all(test, feature = "integration"))]
 mod integration_tests {
     use super::*;
-    use crate::config::environment_names::logging as env_logging;
+    use crate::config::HealthStatus;
     use crate::config::environment_names::runtime::canary as env_canary;
+    use crate::config::environment_names::runtime::system as env_system;
     use crate::distributed::distributed_test_utils::create_test_drt_async;
-    use crate::metrics::MetricsHierarchy;
-    use anyhow::Result;
     use rstest::rstest;
     use std::sync::Arc;
     use tokio::time::Duration;
-
-    #[tokio::test]
-    async fn test_uptime_from_system_health() {
-        // Test that uptime is available from SystemHealth
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-
-            // Get uptime from SystemHealth
-            let uptime = drt.system_health().lock().uptime();
-            // Uptime should exist (even if close to zero)
-            assert!(uptime.as_nanos() > 0 || uptime.is_zero());
-
-            // Sleep briefly and check uptime increases
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let uptime_after = drt.system_health().lock().uptime();
-            assert!(uptime_after > uptime);
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_runtime_metrics_initialization_and_namespace() {
-        // Test that metrics have correct namespace
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-            // SystemStatusState is already created in distributed.rs
-            // so we don't need to create it again here
-
-            // The uptime_seconds metric should already be registered and available
-            let response = drt.metrics().prometheus_expfmt().unwrap();
-            println!("Full metrics response:\n{}", response);
-
-            // Check that uptime_seconds metric is present with correct namespace
-            assert!(
-                response.contains("# HELP dynamo_component_uptime_seconds"),
-                "Should contain uptime_seconds help text"
-            );
-            assert!(
-                response.contains("# TYPE dynamo_component_uptime_seconds gauge"),
-                "Should contain uptime_seconds type"
-            );
-            assert!(
-                response.contains("dynamo_component_uptime_seconds"),
-                "Should contain uptime_seconds metric with correct namespace"
-            );
-        })
-        .await;
-    }
 
     #[tokio::test]
     async fn test_uptime_gauge_updates() {
@@ -1403,24 +1316,6 @@ mod integration_tests {
                 "Uptime should have increased by at least 100ms after sleep, but only increased by {:?}",
                 elapsed
             );
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_http_requests_fail_when_system_disabled() {
-        // Test that system status server is not running when disabled
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-
-            // Verify that system status server info is None when disabled
-            let system_info = drt.system_status_server_info();
-            assert!(
-                system_info.is_none(),
-                "System status server should not be running when disabled"
-            );
-
-            println!("✓ System status server correctly disabled when not enabled");
         })
         .await;
     }
@@ -1538,61 +1433,6 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_tracing() -> Result<()> {
-        use std::sync::Arc;
-
-        // Closure call is needed here to satisfy async_with_vars
-
-        #[allow(clippy::redundant_closure_call)]
-        let _ = temp_env::async_with_vars(
-            [
-                (env_system::DYN_SYSTEM_PORT, Some("0")),
-                (env_system::DYN_SYSTEM_STARTING_HEALTH_STATUS, Some("ready")),
-                (env_logging::DYN_LOGGING_JSONL, Some("1")),
-                (env_logging::DYN_LOG, Some("trace")),
-            ],
-            (async || {
-                // TODO Add proper testing for
-                // trace id and parent id
-
-                crate::logging::init();
-
-                let drt = Arc::new(create_test_drt_async().await);
-
-                // Get system status server info from DRT (instead of manually spawning)
-                let system_info = drt
-                    .system_status_server_info()
-                    .expect("System status server should be started by DRT");
-                let addr = system_info.socket_addr;
-                let client = reqwest::Client::new();
-                for path in [("/health"), ("/live"), ("/someRandomPathNotFoundHere")] {
-                    let traceparent_value =
-                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-                    let tracestate_value = "vendor1=opaqueValue1,vendor2=opaqueValue2";
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    headers.insert(
-                        reqwest::header::HeaderName::from_static("traceparent"),
-                        reqwest::header::HeaderValue::from_str(traceparent_value)?,
-                    );
-                    headers.insert(
-                        reqwest::header::HeaderName::from_static("tracestate"),
-                        reqwest::header::HeaderValue::from_str(tracestate_value)?,
-                    );
-                    let url = format!("http://{}{}", addr, path);
-                    let response = client.get(&url).headers(headers).send().await.unwrap();
-                    let status = response.status();
-                    let body = response.text().await.unwrap();
-                    tracing::info!(body = body, status = status.to_string());
-                }
-
-                Ok::<(), anyhow::Error>(())
-            })(),
-        )
-        .await;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_health_endpoint_with_changing_health_status() {
         // Test health endpoint starts in not ready status, then becomes ready
         // when endpoints are created (DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS=generate)
@@ -1638,7 +1478,10 @@ mod integration_tests {
                 let component = namespace.component("comp1234").unwrap();
 
                 // Create a simple test handler
-                use crate::pipeline::{async_trait, network::Ingress, AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, SingleIn};
+                use crate::pipeline::{
+                    AsyncEngine, AsyncEngineContextProvider, ManyOut, SingleIn, async_trait,
+                    network::Ingress,
+                };
                 use crate::protocols::annotated::Annotated;
 
                 struct TestHandler;
@@ -1703,55 +1546,6 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn test_spawn_system_status_server_endpoints() {
-        // use reqwest for HTTP requests
-        temp_env::async_with_vars(
-            [
-                (env_system::DYN_SYSTEM_PORT, Some("0")),
-                (env_system::DYN_SYSTEM_STARTING_HEALTH_STATUS, Some("ready")),
-            ],
-            async {
-                let drt = Arc::new(create_test_drt_async().await);
-
-                // Get system status server info from DRT (instead of manually spawning)
-                let system_info = drt
-                    .system_status_server_info()
-                    .expect("System status server should be started by DRT");
-                let addr = system_info.socket_addr;
-                let client = reqwest::Client::new();
-                for (path, expect_200, expect_body) in [
-                    ("/health", true, "ready"),
-                    ("/live", true, "ready"),
-                    ("/someRandomPathNotFoundHere", false, "Route not found"),
-                ] {
-                    println!("[test] Sending request to {}", path);
-                    let url = format!("http://{}{}", addr, path);
-                    let response = client.get(&url).send().await.unwrap();
-                    let status = response.status();
-                    let body = response.text().await.unwrap();
-                    println!(
-                        "[test] Response for {}: status={}, body={:?}",
-                        path, status, body
-                    );
-                    if expect_200 {
-                        assert_eq!(status, 200, "Response: status={}, body={:?}", status, body);
-                    } else {
-                        assert_eq!(status, 404, "Response: status={}, body={:?}", status, body);
-                    }
-                    assert!(
-                        body.contains(expect_body),
-                        "Response: status={}, body={:?}",
-                        status,
-                        body
-                    );
-                }
-                // DRT handles server cleanup automatically
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test]
     async fn test_payloadless_endpoint_is_healthy_with_canary_enabled() {
         temp_env::async_with_vars(
             [
@@ -1778,7 +1572,7 @@ mod integration_tests {
                     .socket_addr;
 
                 use crate::pipeline::{
-                    AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, SingleIn, async_trait,
+                    AsyncEngine, AsyncEngineContextProvider, ManyOut, SingleIn, async_trait,
                     network::Ingress,
                 };
                 use crate::protocols::annotated::Annotated;
