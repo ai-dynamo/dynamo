@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -14,12 +15,19 @@ const REPLY_SINGLE_CHOICE_STOP: u8 = 1;
 const REPLY_OTHER: u8 = 2;
 const REPLY_TOOL_CALL: u8 = 3;
 
-#[derive(Debug)]
 struct TokenHistory {
     inputs: RequestInputs,
     prompt: OnceLock<Arc<Vec<u32>>>,
     initial_prompt_len: OnceLock<usize>,
     output: Mutex<Vec<u32>>,
+}
+
+impl fmt::Debug for TokenHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenHistory")
+            .field("inputs", &self.inputs)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -189,9 +197,9 @@ impl RequestProgressUpdater {
         );
     }
 
-    /// Record prompt token IDs on the first attempt. On a migration retry whose prompt
-    /// carries already-generated tokens past the initial prompt, append any unrecorded
-    /// suffix into output tokens without mutating [`RequestProgress::prompt_tokens`].
+    /// Record prompt token IDs on the first attempt. On a retry, treat the replay suffix
+    /// past the initial prompt as authoritative for output tokens (replacing any tokens
+    /// observed before a discarded attempt) without mutating [`RequestProgress::prompt_tokens`].
     pub(crate) fn observe_prompt_tokens(&self, token_ids: &Arc<Vec<u32>>) {
         let Some(tokens) = self.observed.tokens.as_deref() else {
             return;
@@ -205,11 +213,10 @@ impl RequestProgressUpdater {
         if tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS)
             && let Some(&base) = tokens.initial_prompt_len.get()
         {
+            let replayed = token_ids.get(base..).unwrap_or_default();
             let mut output = tokens.output.lock();
-            let recorded = base.saturating_add(output.len());
-            if token_ids.len() > recorded {
-                output.extend_from_slice(&token_ids[recorded..]);
-            }
+            output.clear();
+            output.extend_from_slice(replayed);
         }
     }
 

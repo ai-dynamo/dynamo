@@ -1395,4 +1395,73 @@ mod tests {
         lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]));
         assert_eq!(progress.output_tokens(), vec![4, 5, 6, 7]);
     }
+
+    #[tokio::test]
+    async fn retry_with_fewer_replayed_tokens_discards_unforwarded_output() {
+        for (id, inputs, expect_prompt) in [
+            ("output-only-discard", RequestInputs::OUTPUT_TOKENS, false),
+            (
+                "combined-discard",
+                RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+                true,
+            ),
+        ] {
+            let rt = RequestClassifierRuntime::new(
+                Box::new(TokenInputClassifier { inputs }),
+                CancellationToken::new(),
+            );
+            let prompt = Arc::new(vec![10, 20, 30]);
+            let mut lc = rt.begin_request(id).unwrap();
+            lc.observe_prompt_tokens(&prompt);
+            let classified = rt
+                .classify_with(
+                    request(prompt.len(), 0).with_request_id(id),
+                    &WorkerInputRows::empty(),
+                )
+                .await
+                .unwrap();
+            let progress = classified.progress().clone();
+
+            // First attempt observes token A before a prefill failure discards it.
+            lc.observe_output_token_ids(&[101]);
+            assert_eq!(progress.output_tokens(), vec![101]);
+
+            // Retry replays the original prompt P with no generated suffix, then generates B.
+            lc.observe_prompt_tokens(&prompt);
+            assert!(progress.output_tokens().is_empty());
+            lc.observe_output_token_ids(&[202]);
+
+            assert_eq!(progress.output_tokens(), vec![202]);
+            assert_eq!(
+                progress.prompt_tokens(),
+                expect_prompt.then_some(prompt.as_slice())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn request_progress_debug_redacts_token_buffers() {
+        let rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = rt.begin_request("redact-debug").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![999_001, 999_002]));
+        let classified = rt
+            .classify_with(
+                request(2, 0).with_request_id("redact-debug"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        lc.observe_output_token_ids(&[999_003, 999_004]);
+
+        let debug = format!("{:?}", classified.progress());
+        assert!(!debug.contains("999001"), "prompt token leaked: {debug}");
+        assert!(!debug.contains("999002"), "prompt token leaked: {debug}");
+        assert!(!debug.contains("999003"), "output token leaked: {debug}");
+        assert!(!debug.contains("999004"), "output token leaked: {debug}");
+    }
 }
