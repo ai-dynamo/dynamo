@@ -525,6 +525,11 @@ RUN set -eux; \
     python3 -c 'import soundfile, torchaudio; from PIL import Image'
 {% endif %}
 
+# Remove git metadata inherited from the base image (source checkouts under
+# /sgl-workspace, uv's sdist cache); shipped images must not contain .git.
+RUN find / -xdev -name .git -prune -exec rm -rf {} + && \
+    [ -z "$(find / -xdev -name .git -print -quit)" ]
+
 USER dynamo
 ARG DYNAMO_COMMIT_SHA
 ENV DYNAMO_COMMIT_SHA=${DYNAMO_COMMIT_SHA}
