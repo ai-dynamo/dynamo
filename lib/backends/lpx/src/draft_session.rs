@@ -88,10 +88,6 @@ pub(crate) const BLOCK_VERSION: u32 = 1;
 /// The key in the block of the card of an adapter: the draft side keeps the
 /// prefix caches of two cache salts apart.
 const CACHE_SALT_KEY: &str = "cache_salt";
-/// The key of the model role in a model card.
-pub(crate) const MODEL_ROLE_KEY: &str = "model_role";
-/// The role of a worker of the draft model.
-pub(crate) const DRAFT_ROLE: &str = "draft";
 
 type Frame = Result<LLMEngineOutput, DynamoError>;
 
@@ -220,10 +216,7 @@ impl DraftSessionEngine {
         let engine_config = EngineConfig {
             model: name.clone(),
             served_model_name: Some(name.clone()),
-            runtime_data: HashMap::from([
-                (MODEL_ROLE_KEY.to_string(), json!(DRAFT_ROLE)),
-                (BLOCK_KEY.to_string(), block),
-            ]),
+            runtime_data: HashMap::from([(BLOCK_KEY.to_string(), block)]),
             llm: Some(LlmRegistration {
                 max_num_seqs: Some(u64::from(options.sessions)),
                 ..Default::default()
@@ -695,7 +688,6 @@ mod tests {
         assert_eq!(
             json!(config.runtime_data),
             json!({
-                "model_role": "draft",
                 "disagg_spec_decode": {"version": 1, "pairing": "group-0", "sessions": 24},
             })
         );

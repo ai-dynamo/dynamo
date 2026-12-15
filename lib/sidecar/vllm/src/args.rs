@@ -117,7 +117,7 @@ mod tests {
             "--route-to-encoder",
             "--enable-rl",
             "--runtime-data",
-            r#"model_role="target""#,
+            r#"draft_model="target-draft""#,
             "--runtime-data",
             r#"disagg_spec_decode={"version":1,"order":"session","pairing":"pair-a"}"#,
         ])
@@ -157,7 +157,7 @@ mod tests {
         assert!(worker.disaggregation_mode.is_decode());
         assert!(worker.route_to_encoder);
         assert!(worker.enable_rl);
-        assert_eq!(worker.runtime_data["model_role"], "target");
+        assert_eq!(worker.runtime_data["draft_model"], "target-draft");
         assert_eq!(
             worker.runtime_data["disagg_spec_decode"],
             serde_json::json!({"version": 1, "order": "session", "pairing": "pair-a"})

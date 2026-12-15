@@ -32,7 +32,7 @@ use dynamo_runtime::metrics::prometheus_names::labels;
 use futures::stream::BoxStream;
 use serde_json::json;
 
-use crate::draft_session::{BLOCK_KEY, BLOCK_VERSION, DRAFT_ROLE, MODEL_ROLE_KEY};
+use crate::draft_session::{BLOCK_KEY, BLOCK_VERSION};
 
 /// What [`DraftPrefillEngine::new`] needs to register one draft prefill
 /// server.
@@ -88,10 +88,7 @@ impl DraftPrefillEngine {
         let engine_config = EngineConfig {
             model: name.clone(),
             served_model_name: Some(name.clone()),
-            runtime_data: HashMap::from([
-                (MODEL_ROLE_KEY.to_string(), json!(DRAFT_ROLE)),
-                (BLOCK_KEY.to_string(), block),
-            ]),
+            runtime_data: HashMap::from([(BLOCK_KEY.to_string(), block)]),
             llm: Some(LlmRegistration {
                 kv_cache_block_size: Some(options.kv_cache_block_size),
                 ..Default::default()
@@ -191,7 +188,6 @@ mod tests {
         assert_eq!(
             json!(config.runtime_data),
             json!({
-                "model_role": "draft",
                 "disagg_spec_decode": {"version": 1, "url": "http://192.0.2.7:18481"},
             })
         );
