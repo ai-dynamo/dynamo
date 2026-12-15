@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Global Discovery Service Registration Storage
-subtitle: Keep pool registrations in memory or in a shared DynamoDB table
+subtitle: Keep pool registrations in memory, in a shared DynamoDB table, or in an Azure Cosmos DB container
 ---
 
 import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
@@ -13,22 +13,24 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 send with `POST /pools`, with every `--pool-discovery` value. With `registrations`, it lists the
 registered pools. With `karmada` or `mcs`, it joins them with the EndpointSlices that Multi-Cluster
 Services imports. The registration store decides where those registrations live, and each store works
-in every mode. This page explains when to use each store, how to set up DynamoDB, and how to run and
-verify the service. For every flag and endpoint, see
+in every mode. This page explains when to use each store, how to set up DynamoDB or Azure Cosmos DB,
+and how to run and verify the service. For every flag and endpoint, see
 [Global Discovery Service Configuration](../../reference/components/global-discovery-service-configuration.md).
 
 ## Choose a store
 
-| | `memory` (default) | `dynamodb` |
-| --- | --- | --- |
-| Replicas | One. Each replica keeps only the registrations it receives. | Any number. Every replica reads the same table. |
-| Restart | State is lost. | State survives. |
-| `complete` in `GET /pools` | `false` until one lease has passed after start. | The same, though a new replica lists every pool at once. |
-| Regions | One. | One, or several through a DynamoDB Global Table. |
-| Extra setup | None. | A table, IAM permissions, and AWS credentials for the pods. |
+| | `memory` (default) | `dynamodb` | `cosmosdb` |
+| --- | --- | --- | --- |
+| Replicas | One. Each replica keeps only the registrations it receives. | Any number. Every replica reads the same table. | Any number. Every replica reads the same container. |
+| Restart | State is lost. | State survives. | State survives. |
+| `complete` in `GET /pools` | `false` until one lease has passed after start. | The same, though a new replica lists every pool at once. | As `dynamodb`. |
+| Regions | One. | One, or several through a DynamoDB Global Table. | One, or the account's regions. |
+| Extra setup | None. | A table, IAM permissions, and AWS credentials for the pods. | A container, a Cosmos DB data-plane role, and an Entra ID identity for the pods. |
 
-Use `memory` for a single-replica development or lab deployment. Use `dynamodb` when the service must
-survive restarts without a gap in the pool list, run more than one replica, or span AWS regions.
+Use `memory` for a single-replica development or lab deployment. Use `dynamodb` on AWS, or `cosmosdb`
+on Azure, when the service must survive restarts without a gap in the pool list, run more than one
+replica, or span regions. The rest of this page up to [Use Azure Cosmos DB](#use-azure-cosmos-db)
+covers DynamoDB; leases, verification, and operations apply to both.
 
 ## Create the table
 
@@ -215,6 +217,96 @@ With Karmada, keep these DynamoDB flags and use the Karmada flags from the examp
 `--dynamodb-ensure-table` creates the table if it is missing and turns on TTL if it is off, on every
 start, without point-in-time recovery or replicas. Without the TTL permissions, it logs a warning and
 starts anyway. Do not use it in production.
+
+## Use Azure Cosmos DB
+
+`--registration-storage cosmosdb` keeps registrations in an Azure Cosmos DB for NoSQL container. It
+behaves as the DynamoDB store does: the same leases, polls, `complete` flag, and startup check.
+
+### Create the container
+
+The service never creates the container. Give it partition key path `/pk` and turn on TTL with a
+default of `-1`, so that each item's own `ttl` applies and pools nobody renews are deleted after a week:
+
+```bash
+az cosmosdb sql database create --account-name <account> --resource-group <group> --name dynamo
+az cosmosdb sql container create --account-name <account> --resource-group <group> \
+  --database-name dynamo --name global-discovery \
+  --partition-key-path /pk --ttl -1 --throughput 400
+```
+
+Size the throughput for renewals. Each costs about 11 request units (RU) for a typical registration,
+and the service takes `pools x relay replicas / heartbeat interval` of them a second: 400 RU/s covers
+about 36 a second, for example 90 pools with two relay replicas at a 5 second heartbeat. Polls add
+under 10 RU per replica every `--cosmos-poll-interval-secs`, even with 200 pools. Use autoscale or more
+throughput for a larger fleet; a throttled renewal returns 503 and the Pool Relay registers again on its
+next heartbeat.
+
+With replicas in several regions, add the regions to the account. Each replica sets
+`--cosmos-region` to its own region and reaches the nearest one. A pool written to another region than
+the one a replica reads stays listed for `--cosmos-replication-grace-secs` (default 60) past its lease,
+with `complete: false`, as with a Global Table. With one write region, that is every pool, for every
+replica that reads another region.
+
+### Grant access
+
+The service signs in with Microsoft Entra ID, never with account keys. On AKS, use workload identity:
+create a user-assigned managed identity, federate it with the service's ServiceAccount, and give it a
+Cosmos DB data-plane role on the account. The built-in Data Contributor role is the one tested:
+
+```bash
+az cosmosdb sql role assignment create --account-name <account> --resource-group <group> \
+  --scope / --role-definition-id 00000000-0000-0000-0000-000000000002 \
+  --principal-id <identity principal ID>
+```
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: global-discovery-service
+  namespace: global-discovery
+  annotations:
+    azure.workload.identity/client-id: <identity client ID>
+```
+
+Label the Pod template `azure.workload.identity/use: "true"` so that the webhook gives the Pod its
+token. `--cosmos-credential managed-identity` uses the node's managed identity instead.
+
+If the account allows no public network access, reach it through a private endpoint, with the
+`privatelink.documents.azure.com` private DNS zone linked to the cluster's virtual network.
+
+### Run it
+
+```yaml
+spec:
+  replicas: 2
+  template:
+    metadata:
+      labels:
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: global-discovery-service
+      containers:
+        - name: global-discovery
+          image: IMAGE
+          args:
+            - --listen=[::]:8080
+            - --pool-discovery=registrations
+            - --registration-storage=cosmosdb
+            - --cosmos-endpoint=https://<account>.documents.azure.com:443/
+            - --cosmos-database=dynamo
+            - --cosmos-container=global-discovery
+            - --cosmos-region=eastus
+            - --router=azure-eastus/global-router-0=http://10.42.0.5:50051
+```
+
+At startup, the service checks that the container's partition key is `/pk`, that it can read the
+container, and that it can write it (a conditional replace of an item that does not exist, so nothing
+is written). While a check fails, it logs why and tries again after a backoff of up to 30 seconds, and
+the Pod stays unready. It warns if the container's TTL is off. Without the workload identity's
+environment, it stops at once. With `--router-discovery registrations`, router replicas share the
+container in a partition of their own.
 
 ## How leases and expiry work
 

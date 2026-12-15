@@ -9,40 +9,18 @@
 //! only removes items that nobody has renewed for a week.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use aws_sdk_dynamodb::types::AttributeValue;
 use dynamo_global_common::PoolRegistration;
 
 use super::keys;
-use crate::backends::clock::millis;
-
 /// How long after its last registration an item stays in the table, as
 /// [`keys::EXPIRES_AT`].
-pub const GC_AFTER: Duration = Duration::from_secs(7 * 86_400);
-
-/// Whether a pool registered at `renewed_at_ms` with a lease of `lease_s`
-/// seconds is live at `now_ms`, allowing `skew` between the writer's clock
-/// and the reader's.
-pub fn is_live(renewed_at_ms: u64, lease_s: u64, skew: Duration, now_ms: u64) -> bool {
-    live_until_ms(renewed_at_ms, lease_s, skew) >= now_ms
-}
-
-/// The last Unix millisecond at which a pool registered at `renewed_at_ms`
-/// with a lease of `lease_s` seconds is live, allowing `skew`.
-pub fn live_until_ms(renewed_at_ms: u64, lease_s: u64, skew: Duration) -> u64 {
-    renewed_at_ms
-        .saturating_add(lease_s.saturating_mul(1_000))
-        .saturating_add(millis(skew))
-}
-
-/// blake3 hex of a registration's JSON.
-pub fn hash(registration_json: &str) -> String {
-    blake3::hash(registration_json.as_bytes())
-        .to_hex()
-        .to_string()
-}
+pub use crate::backends::polled::GC_AFTER;
+use crate::backends::polled::Record;
+pub(crate) use crate::backends::polled::Stored;
+pub use crate::backends::polled::{hash, is_live, live_until_ms};
 
 /// A registration ready to write. Its lists must already be sorted, so that
 /// the same pool always has the same JSON and hash.
@@ -53,6 +31,17 @@ pub(super) struct Encoded {
     pub hash: String,
 }
 
+impl From<&Record> for Encoded {
+    fn from(record: &Record) -> Self {
+        Self {
+            sort_key: keys::sort_key(&record.registration.key),
+            registration: record.json.clone(),
+            hash: record.hash.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn encode(registration: &PoolRegistration) -> Result<Encoded, serde_json::Error> {
     let json = serde_json::to_string(registration)?;
     Ok(Encoded {
@@ -137,30 +126,6 @@ pub(super) fn number(value: u64) -> AttributeValue {
     AttributeValue::N(value.to_string())
 }
 
-/// A pool's item as read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Stored {
-    pub registration: PoolRegistration,
-    pub hash: String,
-    pub renewed_at_ms: u64,
-    pub lease_s: u64,
-    /// The region of the table replica it was last written through. `None`
-    /// for an item written before the store recorded it.
-    pub written_in: Option<String>,
-}
-
-impl Stored {
-    pub fn is_live(&self, skew: Duration, now_ms: u64) -> bool {
-        is_live(self.renewed_at_ms, self.lease_s, skew, now_ms)
-    }
-
-    /// The last Unix millisecond at which this pool is live, unless it is
-    /// renewed.
-    pub fn live_until_ms(&self, skew: Duration) -> u64 {
-        live_until_ms(self.renewed_at_ms, self.lease_s, skew)
-    }
-}
-
 /// Reads a pool's item. Attributes it does not know are ignored.
 pub(super) fn decode(item: &HashMap<String, AttributeValue>) -> anyhow::Result<Stored> {
     let sort_key = string(item, keys::SK)?;
@@ -217,6 +182,8 @@ fn unsigned(item: &HashMap<String, AttributeValue>, name: &str) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use dynamo_global_common::{Capacity, PoolKey, PoolLocation};
     use url::Url;
 

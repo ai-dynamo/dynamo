@@ -223,11 +223,12 @@ since they work with every `--pool-discovery` value:
 | `--dynamodb-endpoint <url>` | none | endpoint override for dynamodb-local; an `http` or `https` URL |
 | `--dynamodb-poll-interval-secs <n>` | 2 | poll period, which `list` and watches answer from; plus `--heartbeat-interval-secs`, must be less than `--lease-duration-secs` plus `--lease-skew-secs` |
 | `--dynamodb-ensure-table` | off | create the table if it does not exist, and turn on its TTL if it is off, on every start (development; needs `CreateTable`, and for TTL `DescribeTimeToLive` and `UpdateTimeToLive`, without which it warns and starts) |
-| `--lease-skew-secs <n>` | 2 | clock skew allowed when evaluating leases; at most 86400 |
+| `--lease-skew-secs <n>` | 2 | clock skew allowed when evaluating leases; at most 86400. Under its own heading, since it also applies to `cosmosdb` |
 | `--dynamodb-replication-grace-secs <n>` | 60 | with a Global Table, how long past its lease a pool written through another region's replica stays listed, as `Estimated`; 0 drops it when its lease lapses; at most 86400 |
 
-The `--dynamodb-*` flags and `--lease-skew-secs` fail at startup without
-`--registration-storage dynamodb`, as flags of another `--pool-discovery` do.
+The `--dynamodb-*` flags fail at startup without `--registration-storage
+dynamodb`, as flags of another `--pool-discovery` do, and `--lease-skew-secs`
+with `memory`.
 
 Credentials come from the SDK default chain (environment, shared config, IRSA
 or EKS Pod Identity, instance role). `aws-config` is already in the workspace
@@ -267,7 +268,14 @@ dynamodb-local, its `--endpoint-url`.
 
 ## Code layout
 
+Since the Cosmos DB store ([`cosmosdb-store.md`](cosmosdb-store.md)), the
+logic that does not depend on DynamoDB (leases, the polled view, watches,
+completeness, the replication grace, flapping) is in `backends/polled.rs`,
+which `DynamoDbPoolStore` wraps over its table. Its behaviour is as described
+here.
+
 ```text
+lib/global/discovery-service/src/backends/polled.rs          PolledPoolStore over a PoolTable; leases, the view, watches
 lib/global/discovery-service/src/backends/dynamodb.rs        pub struct DynamoDbPoolStore, impl PoolRegistrar + Directory<PoolListing, PoolKey>
 lib/global/discovery-service/src/backends/dynamodb/keys.rs   sort key encoding and decoding (escaping), item attribute names
 lib/global/discovery-service/src/backends/dynamodb/codec.rs  PoolRegistration <-> item, hash, liveness check
@@ -320,7 +328,7 @@ heading or works everywhere.
 | `--dynamodb-table` missing with `dynamodb` | startup error |
 | `--dynamodb-poll-interval-secs + --heartbeat-interval-secs >= --lease-duration-secs + --lease-skew-secs` | usage error |
 | A `--dynamodb-table` that DynamoDB would refuse, an empty `--dynamodb-region`, or a `--dynamodb-endpoint` that is not `http` or `https` | usage error |
-| A `--dynamodb-*` flag or `--lease-skew-secs` without `--registration-storage dynamodb` | startup error |
+| A `--dynamodb-*` flag without `--registration-storage dynamodb`, or `--lease-skew-secs` with `memory` | startup error |
 | No region from `--dynamodb-region` or the SDK chain | startup error (`ConnectError::Config`) |
 | Table absent at startup without `--dynamodb-ensure-table` | logged, naming the table and the create-table command, and retried (`ConnectError::Table`) |
 | Table whose key is not `pk` (HASH, S) and `sk` (RANGE, S) | logged and retried (`ConnectError::Table`) |

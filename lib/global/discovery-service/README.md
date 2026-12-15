@@ -67,9 +67,14 @@ clients ignore the field. New clients accept older services that omit it as comp
 - `dynamodb`: in a DynamoDB table, so any number of replicas serve the same pools, and a restart loses
   nothing. As with `memory`, `complete` is `false` for one lease after a replica starts. A Global
   Table extends it across regions.
+- `cosmosdb`: the same, in an Azure Cosmos DB for NoSQL container, in one region or across the
+  account's regions. Router replicas registered with `--router-discovery registrations` share the
+  container.
 
 The DynamoDB design (item layout, leases, multi-region behavior, errors) is in
-[`docs/dynamodb-store.md`](docs/dynamodb-store.md).
+[`docs/dynamodb-store.md`](docs/dynamodb-store.md). Both shared stores use the same polled store
+(`src/backends/polled.rs`); [`docs/cosmosdb-store.md`](docs/cosmosdb-store.md) covers what Cosmos DB
+changes: the item layout, regions, the startup check, access, and cost.
 
 ## Build and test
 
@@ -87,6 +92,18 @@ accepts with any value:
 export GDS_TEST_DYNAMODB_ENDPOINT=http://localhost:8000
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
 cargo test -p dynamo-global-discovery-service
+```
+
+The Cosmos DB tests run against a real account and skip when no endpoint is set; there is no
+emulator for CI. The container must exist, with partition key path `/pk`. Sign in with the Azure CLI
+as an identity with a Cosmos DB data-plane role, or set `GDS_TEST_COSMOS_ACCESS_TOKEN` to a token
+from `az account get-access-token --resource https://cosmos.azure.com`:
+
+```bash
+export GDS_TEST_COSMOS_ENDPOINT=https://<account>.documents.azure.com:443/
+export GDS_TEST_COSMOS_DATABASE=dynamo GDS_TEST_COSMOS_CONTAINER=global-discovery
+export GDS_TEST_COSMOS_REGION=eastus
+cargo test -p dynamo-global-discovery-service --test cosmosdb_store
 ```
 
 Run the service against the memory store with one router replica:

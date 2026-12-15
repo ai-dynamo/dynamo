@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Leased router membership on the same trusted network as pool registration.
-//! An incarnation keeps one endpoint and writes through one DynamoDB region.
-//! Global Tables do not provide cross-region conditional-write fencing: IDs
-//! must be unique across incarnations and regions.
+//! An incarnation keeps one endpoint and, with DynamoDB, writes through one
+//! region. Neither Global Tables nor Cosmos DB accounts with several write
+//! regions provide cross-region conditional-write fencing: IDs must be unique
+//! across incarnations and regions.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,6 +17,7 @@ use dynamo_global_common::{RouterRegistration, RouterReplica, RouterReplicaId};
 use tokio_util::sync::CancellationToken;
 
 use super::clock::{Clock, SystemClock, millis};
+use super::cosmosdb::{self, Container, item::RouterItem};
 use super::dynamodb::DynamoDbConfig;
 use crate::pool_discovery::{
     Completeness, Directory, DiscoveryError, Lease, RouterRegistrar, Snapshot, WatchEvent,
@@ -41,6 +43,7 @@ enum Storage {
         table: String,
         region: String,
     },
+    CosmosDb(Arc<Container>),
 }
 
 /// A registration directory. HTTP callers read a fresh, paginated snapshot;
@@ -103,6 +106,36 @@ impl RouterStore {
         )
     }
 
+    /// Shares a checked Cosmos DB pool store's container, in its own
+    /// partition.
+    pub(crate) fn cosmosdb(
+        lease: Lease,
+        container: Arc<Container>,
+        clock: Arc<dyn Clock>,
+        skew: Duration,
+        grace: Duration,
+        poll_interval: Duration,
+    ) -> Self {
+        Self::new(
+            Storage::CosmosDb(container),
+            lease,
+            clock,
+            skew,
+            grace,
+            poll_interval,
+        )
+    }
+
+    /// The region reads come from, which rows written elsewhere get the
+    /// replication grace against.
+    fn read_region(&self) -> String {
+        match &self.storage {
+            Storage::Memory(_) => String::new(),
+            Storage::DynamoDb { region, .. } => region.clone(),
+            Storage::CosmosDb(container) => container.read_region().unwrap_or_default(),
+        }
+    }
+
     fn new(
         storage: Storage,
         lease: Lease,
@@ -151,6 +184,25 @@ impl RouterStore {
     async fn read(&self) -> Result<Vec<Stored>, DiscoveryError> {
         let (client, table) = match &self.storage {
             Storage::DynamoDb { client, table, .. } => (client, table),
+            Storage::CosmosDb(container) => {
+                let items = container
+                    .query(container.routers())
+                    .await
+                    .map_err(|error| container.unavailable("query", error))?;
+                return items
+                    .iter()
+                    .map(|item| {
+                        let item = cosmosdb::item::decode_router(item)
+                            .map_err(DiscoveryError::Unavailable)?;
+                        Ok(Stored {
+                            registration: item.registration,
+                            renewed_ms: item.renewed_at_ms,
+                            lease_ms: item.lease_ms,
+                            region: item.writer_region,
+                        })
+                    })
+                    .collect();
+            }
             Storage::Memory(rows) => {
                 let now = self.clock.now_ms();
                 let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
@@ -180,6 +232,77 @@ impl RouterStore {
             }
         }
         Ok(rows)
+    }
+}
+
+/// Why a router registration in Cosmos DB was refused.
+const ROUTER_MOVED: &str = "replica ID already belongs to another endpoint, or the heartbeat clock moved backwards; use \
+     a new incarnation ID";
+
+impl RouterStore {
+    /// Creates the replica's row, or replaces it if it keeps its URL and its
+    /// renewal time does not go backwards. A replace is conditional on the
+    /// ETag read, so a concurrent write is read again, once. Unlike DynamoDB,
+    /// the row does not have to keep its writer's region: a Cosmos DB
+    /// account's write region can move on failover.
+    async fn register_in_cosmosdb(
+        &self,
+        container: &Container,
+        registration: RouterRegistration,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<(), DiscoveryError> {
+        let partition = container.routers();
+        let id = cosmosdb::item::router_id(&registration.replica);
+        let row = RouterItem {
+            registration,
+            renewed_at_ms: now,
+            lease_ms,
+            writer_region: container.write_region().unwrap_or_default(),
+        };
+        let item = cosmosdb::item::encode_router(&row, partition);
+        for _ in 0..2 {
+            let current = container
+                .read_item(partition, &id)
+                .await
+                .map_err(|error| self.failed(container.unavailable("read", error)))?;
+            let written = match current {
+                None => container.create(partition, &item).await,
+                Some((current, etag)) => {
+                    let current = cosmosdb::item::decode_router(&current)
+                        .map_err(|error| self.failed(DiscoveryError::Unavailable(error)))?;
+                    if current.registration.url != row.registration.url
+                        || current.renewed_at_ms > now
+                    {
+                        return Err(DiscoveryError::Rejected(ROUTER_MOVED.into()));
+                    }
+                    container.replace(partition, &item, etag).await
+                }
+            };
+            match written {
+                Ok(()) => return Ok(()),
+                // Another write came first; read it and decide again.
+                Err(error)
+                    if error.status().is_conflict()
+                        || error.status().is_precondition_failed()
+                        || error.status().is_not_found() => {}
+                Err(error) => {
+                    return Err(self.failed(container.unavailable("write to", error)));
+                }
+            }
+        }
+        Err(self.failed(DiscoveryError::Unavailable(anyhow::anyhow!(
+            "router {} was written concurrently twice in {}",
+            row.registration.replica,
+            container.name()
+        ))))
+    }
+
+    /// Records that storage failed, so lists are not complete until a lease
+    /// after it recovers, and returns `error`.
+    fn failed(&self, error: DiscoveryError) -> DiscoveryError {
+        self.uncertain();
+        error
     }
 }
 
@@ -215,6 +338,10 @@ impl RouterRegistrar for RouterStore {
                         region: String::new(),
                     },
                 );
+            }
+            Storage::CosmosDb(container) => {
+                self.register_in_cosmosdb(container, registration, now, lease_ms)
+                    .await?;
             }
             Storage::DynamoDb {
                 client,
@@ -262,10 +389,7 @@ impl Directory<RouterReplica, RouterReplicaId> for RouterStore {
         };
         let now = read_started;
         let mut complete = self.is_complete(read_started);
-        let region = match &self.storage {
-            Storage::DynamoDb { region, .. } => region.as_str(),
-            _ => "",
-        };
+        let region = self.read_region();
         let mut items = Vec::new();
         for row in rows {
             let expires = row

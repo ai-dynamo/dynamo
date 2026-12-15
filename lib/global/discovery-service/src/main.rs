@@ -9,9 +9,9 @@
 //!   EndpointSlices that MCS imports, with the standard MCS labels (`mcs`)
 //!   or named the Karmada way (`karmada`), joined with registrations.
 //! - `--registration-storage`: where registrations are kept. Either in this
-//!   process (`memory`), so run one replica, or in a DynamoDB table that
-//!   every replica shares (`dynamodb`), in one region or, through a Global
-//!   Table, in several.
+//!   process (`memory`), so run one replica, or in a DynamoDB table
+//!   (`dynamodb`) or an Azure Cosmos DB container (`cosmosdb`) that every
+//!   replica shares, in one region or in several.
 //!
 //! ```bash
 //! cargo run -p dynamo-global-discovery-service -- \
@@ -28,6 +28,17 @@
 //!     --dynamodb-region us-west-2 --dynamodb-endpoint http://localhost:8000 \
 //!     --dynamodb-ensure-table
 //! ```
+//!
+//! With Cosmos DB, signed in with the Azure CLI:
+//!
+//! ```bash
+//! cargo run -p dynamo-global-discovery-service -- \
+//!     --router azure-eastus/global-router-0=http://10.42.0.5:50051 \
+//!     --registration-storage cosmosdb \
+//!     --cosmos-endpoint https://<account>.documents.azure.com:443/ \
+//!     --cosmos-database dynamo --cosmos-container global-discovery \
+//!     --cosmos-region eastus --cosmos-credential developer-tools
+//! ```
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -42,6 +53,9 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use dynamo_global_common::Lease;
+use dynamo_global_discovery_service::backends::cosmosdb::{
+    CosmosCredential, CosmosDbConfig, CosmosDbPoolStore,
+};
 use dynamo_global_discovery_service::backends::dynamodb::{
     ConnectError, DynamoDbConfig, DynamoDbPoolStore,
 };
@@ -84,10 +98,12 @@ const _: () = assert!(KUBE_CONNECT_TIMEOUT.as_secs() + KUBE_READ_TIMEOUT.as_secs
 /// than being ignored.
 const WITH_REGISTRATIONS: &str = "With --pool-discovery registrations";
 const WITH_MCS: &str = "With --pool-discovery mcs or karmada";
-/// The `--help` heading for the flags that only `--registration-storage
-/// dynamodb` reads, with any `--pool-discovery` value: every value keeps
+/// The `--help` headings for the flags that only some `--registration-storage`
+/// values read, with any `--pool-discovery` value: every value keeps
 /// registrations. Without that storage, such a flag fails at startup.
 const WITH_DYNAMODB: &str = "With --registration-storage dynamodb";
+const WITH_COSMOSDB: &str = "With --registration-storage cosmosdb";
+const WITH_SHARED_STORAGE: &str = "With --registration-storage dynamodb or cosmosdb";
 
 #[derive(Debug, Parser)]
 #[command(about = "Serve Global Router pool discovery over HTTP")]
@@ -161,13 +177,14 @@ struct Args {
     /// without which it warns and starts.
     #[arg(long, help_heading = WITH_DYNAMODB)]
     dynamodb_ensure_table: bool,
-    /// How far the clocks of replicas sharing a DynamoDB table may disagree.
-    /// A pool stays listed this much longer than its lease. At most a day.
+    /// How far the clocks of replicas sharing a table or container may
+    /// disagree. A pool stays listed this much longer than its lease. At most
+    /// a day.
     #[arg(
         long,
         default_value_t = 2,
         value_parser = clap::value_parser!(u64).range(..=MAX_LEASE_DURATION_SECS),
-        help_heading = WITH_DYNAMODB
+        help_heading = WITH_SHARED_STORAGE
     )]
     lease_skew_secs: u64,
     /// With a DynamoDB Global Table, how long past its lease a pool stays
@@ -182,6 +199,66 @@ struct Args {
         help_heading = WITH_DYNAMODB
     )]
     dynamodb_replication_grace_secs: u64,
+    /// The Cosmos DB for NoSQL account endpoint, as
+    /// `https://<account>.documents.azure.com:443/`. Needed with
+    /// `--registration-storage cosmosdb`.
+    #[arg(
+        long,
+        required_if_eq("registration_storage", "cosmosdb"),
+        value_parser = parse_cosmos_endpoint,
+        help_heading = WITH_COSMOSDB
+    )]
+    cosmos_endpoint: Option<Url>,
+    /// The database that holds `--cosmos-container`.
+    #[arg(
+        long,
+        required_if_eq("registration_storage", "cosmosdb"),
+        value_parser = NonEmptyStringValueParser::new(),
+        help_heading = WITH_COSMOSDB
+    )]
+    cosmos_database: Option<String>,
+    /// The container that keeps registrations, with partition key path
+    /// `/pk` and TTL on (default -1). The service never creates it.
+    #[arg(
+        long,
+        required_if_eq("registration_storage", "cosmosdb"),
+        value_parser = NonEmptyStringValueParser::new(),
+        help_heading = WITH_COSMOSDB
+    )]
+    cosmos_container: Option<String>,
+    /// The Azure region this replica runs in, as `eastus`. Requests go to the
+    /// account's nearest region first.
+    #[arg(
+        long,
+        required_if_eq("registration_storage", "cosmosdb"),
+        value_parser = NonEmptyStringValueParser::new(),
+        help_heading = WITH_COSMOSDB
+    )]
+    cosmos_region: Option<String>,
+    /// How the service signs in to Cosmos DB, through Microsoft Entra ID.
+    #[arg(long, value_enum, default_value_t = CosmosCredential::WorkloadIdentity, help_heading = WITH_COSMOSDB)]
+    cosmos_credential: CosmosCredential,
+    /// How often the service reads the container again. Lists come from
+    /// these reads, so this plus the heartbeat interval must be less than the
+    /// lease plus the skew: a renewal then shows before its lease runs out.
+    #[arg(
+        long,
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help_heading = WITH_COSMOSDB
+    )]
+    cosmos_poll_interval_secs: u64,
+    /// How long past its lease a pool stays listed when it was written to
+    /// another region of the account than the one this replica reads, since
+    /// its renewals may still be replicating. Lists are incomplete
+    /// meanwhile. 0 drops such a pool when its lease lapses. At most a day.
+    #[arg(
+        long,
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(..=MAX_LEASE_DURATION_SECS),
+        help_heading = WITH_COSMOSDB
+    )]
+    cosmos_replication_grace_secs: u64,
     /// Each PoolRelay Service is named `<DGD name><suffix>`. Give a suffix
     /// that starts with `-` after an `=`: `--pool-service-suffix=-relay`.
     #[arg(
@@ -286,6 +363,37 @@ enum RegistrationStorage {
     /// As with `memory`, lists are complete one lease after the service
     /// starts.
     Dynamodb,
+    /// In the Azure Cosmos DB container `--cosmos-container`, which every
+    /// replica shares. As with `memory`, lists are complete one lease after
+    /// the service starts.
+    Cosmosdb,
+}
+
+impl RegistrationStorage {
+    /// The heading of the flags this storage reads, besides the shared ones.
+    fn heading(self) -> Option<&'static str> {
+        match self {
+            Self::Memory => None,
+            Self::Dynamodb => Some(WITH_DYNAMODB),
+            Self::Cosmosdb => Some(WITH_COSMOSDB),
+        }
+    }
+
+    /// `--dynamodb-poll-interval-secs` or `--cosmos-poll-interval-secs`, for
+    /// a shared storage.
+    fn poll_interval_secs(self, args: &Args) -> Option<(&'static str, u64)> {
+        match self {
+            Self::Memory => None,
+            Self::Dynamodb => Some((
+                "--dynamodb-poll-interval-secs",
+                args.dynamodb_poll_interval_secs,
+            )),
+            Self::Cosmosdb => Some((
+                "--cosmos-poll-interval-secs",
+                args.cosmos_poll_interval_secs,
+            )),
+        }
+    }
 }
 
 fn parse_router(value: &str) -> Result<RouterReplica, String> {
@@ -303,6 +411,15 @@ fn parse_router(value: &str) -> Result<RouterReplica, String> {
 
 fn parse_dynamodb_endpoint(value: &str) -> Result<Url, String> {
     http_url(value, "http://localhost:8000")
+}
+
+/// An https URL: Cosmos DB accounts answer only over TLS.
+fn parse_cosmos_endpoint(value: &str) -> Result<Url, String> {
+    let url = http_url(value, "https://<account>.documents.azure.com:443/")?;
+    if url.scheme() != "https" {
+        return Err(format!("expected an https URL, not {url}"));
+    }
+    Ok(url)
 }
 
 /// A name DynamoDB accepts for a table: 3 to 255 letters, digits, `_`, `-`
@@ -361,11 +478,19 @@ where
     };
     let conflict = if let Some(flag) = given(&|arg| arg.get_help_heading() == Some(refused)) {
         Some(format!("--{flag} works only {}", refused.to_lowercase()))
-    } else if parsed.registration_storage != RegistrationStorage::Dynamodb {
-        given(&|arg| arg.get_help_heading() == Some(WITH_DYNAMODB))
-            .map(|flag| format!("--{flag} works only {}", WITH_DYNAMODB.to_lowercase()))
     } else {
-        None
+        // A storage's own flags, and the shared ones without a shared
+        // storage, are refused.
+        let storage = parsed.registration_storage.heading();
+        [WITH_DYNAMODB, WITH_COSMOSDB, WITH_SHARED_STORAGE]
+            .into_iter()
+            .filter(|heading| {
+                Some(*heading) != storage && !(*heading == WITH_SHARED_STORAGE && storage.is_some())
+            })
+            .find_map(|heading| {
+                given(&|arg| arg.get_help_heading() == Some(heading))
+                    .map(|flag| format!("--{flag} works only {}", heading.to_lowercase()))
+            })
     };
     if let Some(message) = conflict {
         return Err(command.error(ErrorKind::ArgumentConflict, message));
@@ -376,13 +501,12 @@ where
             format!("check --heartbeat-interval-secs and --lease-duration-secs: {error}"),
         ));
     }
-    // In every mode, lists come from polls of the DynamoDB table. A pool's
+    // In every mode, lists come from polls of the shared table. A pool's
     // renewal must show in one before its lease and the skew run out, or a
     // live pool would drop out of lists between polls.
-    if parsed.registration_storage == RegistrationStorage::Dynamodb
-        && parsed
-            .dynamodb_poll_interval_secs
-            .saturating_add(parsed.heartbeat_interval_secs)
+    if let Some((flag, poll_interval_secs)) =
+        parsed.registration_storage.poll_interval_secs(&parsed)
+        && poll_interval_secs.saturating_add(parsed.heartbeat_interval_secs)
             >= parsed
                 .lease_duration_secs
                 .saturating_add(parsed.lease_skew_secs)
@@ -390,13 +514,10 @@ where
         return Err(command.error(
             ErrorKind::ValueValidation,
             format!(
-                "--dynamodb-poll-interval-secs {} plus --heartbeat-interval-secs {} must be less \
-                 than --lease-duration-secs {} plus --lease-skew-secs {}: lists come from polls of \
-                 the table, and a renewal must show in one before the pool's lease runs out",
-                parsed.dynamodb_poll_interval_secs,
-                parsed.heartbeat_interval_secs,
-                parsed.lease_duration_secs,
-                parsed.lease_skew_secs
+                "{flag} {poll_interval_secs} plus --heartbeat-interval-secs {} must be less than \
+                 --lease-duration-secs {} plus --lease-skew-secs {}: lists come from polls of the \
+                 table, and a renewal must show in one before the pool's lease runs out",
+                parsed.heartbeat_interval_secs, parsed.lease_duration_secs, parsed.lease_skew_secs
             ),
         ));
     }
@@ -502,24 +623,45 @@ async fn registration_storage(
             Ok((store.clone(), store, Arc::new(RouterStore::memory(lease))))
         }
         RegistrationStorage::Dynamodb => {
-            let store = connect_dynamodb(lease, dynamodb_config(args)?).await?;
+            let config = dynamodb_config(args)?;
+            let table = format!("DynamoDB table {}", config.table);
+            let store =
+                connect_with_retries(&table, || DynamoDbPoolStore::connect(lease, config.clone()))
+                    .await?;
+            let routers = Arc::new(store.router_store());
+            Ok((store.clone(), store, routers))
+        }
+        RegistrationStorage::Cosmosdb => {
+            let config = cosmosdb_config(args)?;
+            let container = format!(
+                "Cosmos DB container {}/{}",
+                config.database, config.container
+            );
+            let store = connect_with_retries(&container, || {
+                CosmosDbPoolStore::connect(lease, config.clone())
+            })
+            .await?;
             let routers = Arc::new(store.router_store());
             Ok((store.clone(), store, routers))
         }
     }
 }
 
-/// Connects to the DynamoDB table. While the table cannot be checked, as
-/// during a DynamoDB or STS outage, or before the table exists, this tries
-/// again after a backoff instead of exiting, which would keep the Pod in
-/// CrashLoopBackOff after the table is back. Nothing listens meanwhile, so
-/// the Pod stays unready. A missing AWS region fails at once.
-async fn connect_dynamodb(lease: Lease, config: DynamoDbConfig) -> Result<Arc<DynamoDbPoolStore>> {
-    let table = config.table.clone();
+/// Connects to the shared `table`. While it cannot be checked, as during an
+/// outage of the database or its identity service, or before the table
+/// exists, this tries again after a backoff instead of exiting, which would
+/// keep the Pod in CrashLoopBackOff after the table is back. Nothing listens
+/// meanwhile, so the Pod stays unready. A configuration that cannot work,
+/// as without an AWS region or an Azure workload identity, fails at once.
+async fn connect_with_retries<S, F, Fut>(table: &str, connect: F) -> Result<Arc<S>>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Arc<S>, ConnectError>>,
+{
     // From 0.8 s, doubling to 30 s, with jitter. It never runs out.
     let mut backoff = DefaultBackoff::default();
     loop {
-        match DynamoDbPoolStore::connect(lease, config.clone()).await {
+        match connect().await {
             Ok(store) => return Ok(store),
             Err(ConnectError::Table(error)) => {
                 let retry_in = backoff.next().unwrap_or(Duration::from_secs(30));
@@ -527,13 +669,14 @@ async fn connect_dynamodb(lease: Lease, config: DynamoDbConfig) -> Result<Arc<Dy
                     table,
                     error = %format!("{error:#}"),
                     ?retry_in,
-                    "cannot use the DynamoDB table for registrations yet; trying again"
+                    "cannot use the table for registrations yet; trying again"
                 );
                 tokio::time::sleep(retry_in).await;
             }
             Err(error) => {
-                return Err(anyhow::Error::new(error)
-                    .context(format!("use DynamoDB table {table} for registrations")));
+                return Err(
+                    anyhow::Error::new(error).context(format!("use {table} for registrations"))
+                );
             }
         }
     }
@@ -577,6 +720,32 @@ fn dynamodb_config(args: &Args) -> Result<DynamoDbConfig> {
         lease_skew: Duration::from_secs(args.lease_skew_secs),
         replication_grace: Duration::from_secs(args.dynamodb_replication_grace_secs),
         ensure_table: args.dynamodb_ensure_table,
+    })
+}
+
+fn cosmosdb_config(args: &Args) -> Result<CosmosDbConfig> {
+    let (Some(endpoint), Some(database), Some(container), Some(region)) = (
+        &args.cosmos_endpoint,
+        &args.cosmos_database,
+        &args.cosmos_container,
+        &args.cosmos_region,
+    ) else {
+        bail!(
+            "--registration-storage cosmosdb needs --cosmos-endpoint, --cosmos-database, \
+             --cosmos-container and --cosmos-region"
+        );
+    };
+    Ok(CosmosDbConfig {
+        credential: args.cosmos_credential,
+        poll_interval: Duration::from_secs(args.cosmos_poll_interval_secs),
+        lease_skew: Duration::from_secs(args.lease_skew_secs),
+        replication_grace: Duration::from_secs(args.cosmos_replication_grace_secs),
+        ..CosmosDbConfig::new(
+            endpoint.clone(),
+            database.clone(),
+            container.clone(),
+            region.clone(),
+        )
     })
 }
 
@@ -732,7 +901,13 @@ mod tests {
             let id = arg.get_id().as_str();
             let headed = matches!(
                 arg.get_help_heading(),
-                Some(WITH_REGISTRATIONS | WITH_MCS | WITH_DYNAMODB)
+                Some(
+                    WITH_REGISTRATIONS
+                        | WITH_MCS
+                        | WITH_DYNAMODB
+                        | WITH_COSMOSDB
+                        | WITH_SHARED_STORAGE
+                )
             );
             assert_ne!(
                 EVERY_VALUE.contains(&id),
@@ -954,28 +1129,179 @@ mod tests {
             &["--dynamodb-endpoint", "http://localhost:8000"],
             &["--dynamodb-poll-interval-secs", "1"],
             &["--dynamodb-ensure-table"],
-            &["--lease-skew-secs", "3"],
             &["--dynamodb-replication-grace-secs", "30"],
         ] {
-            let mut args = vec!["gds"];
-            args.extend_from_slice(flag);
-            let error = parse_args(args).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
-            let reason = format!(
-                "{} works only with --registration-storage dynamodb",
-                flag[0]
-            );
-            assert!(error.to_string().contains(&reason), "{error}");
+            for storage in [&["gds"][..], &cosmosdb(&[])] {
+                let mut args = storage.to_vec();
+                args.extend_from_slice(flag);
+                let error = parse_args(args).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+                let reason = format!(
+                    "{} works only with --registration-storage dynamodb",
+                    flag[0]
+                );
+                assert!(error.to_string().contains(&reason), "{error}");
+            }
         }
         // Every DynamoDB flag has the heading, and only those.
         for arg in Args::command().get_arguments() {
             let id = arg.get_id().as_str();
             assert_eq!(
                 arg.get_help_heading() == Some(WITH_DYNAMODB),
-                id.starts_with("dynamodb_") || id == "lease_skew_secs",
+                id.starts_with("dynamodb_"),
                 "{id}"
             );
         }
+    }
+
+    /// `--registration-storage cosmosdb` and the container, then `extra`.
+    fn cosmosdb<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec![
+            "gds",
+            "--registration-storage",
+            "cosmosdb",
+            "--cosmos-endpoint",
+            "https://account.documents.azure.com:443/",
+            "--cosmos-database",
+            "dynamo",
+            "--cosmos-container",
+            "global-discovery",
+            "--cosmos-region",
+            "eastus",
+        ];
+        args.extend_from_slice(extra);
+        args
+    }
+
+    #[test]
+    fn cosmosdb_needs_its_container_and_has_defaults() {
+        let all = cosmosdb(&[]);
+        for flag in [
+            "--cosmos-endpoint",
+            "--cosmos-database",
+            "--cosmos-container",
+            "--cosmos-region",
+        ] {
+            let mut args = all.clone();
+            let at = args.iter().position(|arg| *arg == flag).unwrap();
+            args.drain(at..at + 2);
+            let error = parse_args(args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{error}");
+            assert!(error.to_string().contains(flag), "{error}");
+        }
+
+        let args = parse_args(all).unwrap();
+        assert_eq!(args.registration_storage, RegistrationStorage::Cosmosdb);
+        assert_eq!(
+            cosmosdb_config(&args).unwrap(),
+            CosmosDbConfig::new(
+                Url::parse("https://account.documents.azure.com:443/").unwrap(),
+                "dynamo",
+                "global-discovery",
+                "eastus"
+            )
+        );
+    }
+
+    #[test]
+    fn cosmosdb_flags_set_the_store() {
+        let flags = cosmosdb(&[
+            "--cosmos-credential",
+            "managed-identity",
+            "--cosmos-poll-interval-secs",
+            "1",
+            "--lease-skew-secs",
+            "0",
+            "--cosmos-replication-grace-secs",
+            "30",
+        ]);
+        let mut with_karmada = karmada(&[]);
+        with_karmada.extend_from_slice(&flags[1..]);
+        for args in [flags, with_karmada] {
+            let config = cosmosdb_config(&parse_args(args).unwrap()).unwrap();
+            assert_eq!(config.credential, CosmosCredential::ManagedIdentity);
+            assert_eq!(config.poll_interval, Duration::from_secs(1));
+            assert_eq!(config.lease_skew, Duration::ZERO);
+            assert_eq!(config.replication_grace, Duration::from_secs(30));
+            assert_eq!(config.partition_prefix, "");
+        }
+    }
+
+    #[test]
+    fn a_cosmosdb_flag_needs_cosmosdb() {
+        for flag in [
+            &[
+                "--cosmos-endpoint",
+                "https://account.documents.azure.com:443/",
+            ][..],
+            &["--cosmos-database", "dynamo"],
+            &["--cosmos-container", "global-discovery"],
+            &["--cosmos-region", "eastus"],
+            &["--cosmos-credential", "developer-tools"],
+            &["--cosmos-poll-interval-secs", "1"],
+            &["--cosmos-replication-grace-secs", "30"],
+        ] {
+            for storage in [&["gds"][..], &dynamodb(&[])] {
+                let mut args = storage.to_vec();
+                args.extend_from_slice(flag);
+                let error = parse_args(args).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+                let reason = format!(
+                    "{} works only with --registration-storage cosmosdb",
+                    flag[0]
+                );
+                assert!(error.to_string().contains(&reason), "{error}");
+            }
+        }
+        for arg in Args::command().get_arguments() {
+            let id = arg.get_id().as_str();
+            assert_eq!(
+                arg.get_help_heading() == Some(WITH_COSMOSDB),
+                id.starts_with("cosmos_"),
+                "{id}"
+            );
+        }
+    }
+
+    /// The lease skew applies to either shared storage, and not to memory.
+    #[test]
+    fn the_lease_skew_needs_a_shared_storage() {
+        assert!(parse_args(dynamodb(&["--lease-skew-secs", "3"])).is_ok());
+        assert!(parse_args(cosmosdb(&["--lease-skew-secs", "3"])).is_ok());
+        let error = parse_args(["gds", "--lease-skew-secs", "3"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+        assert!(
+            error.to_string().contains(
+                "--lease-skew-secs works only with --registration-storage dynamodb or cosmosdb"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_cosmos_endpoint_is_https() {
+        let mut args = cosmosdb(&[]);
+        args[4] = "http://localhost:8081/";
+        let error = parse_args(args).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+        assert!(
+            error.to_string().contains("expected an https URL"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cosmosdb_polls_see_a_renewal_before_its_lease_lapses() {
+        // 11 + 5 < 15 + 2, but 12 + 5 is not.
+        assert!(parse_args(cosmosdb(&["--cosmos-poll-interval-secs", "11"])).is_ok());
+        let error = parse_args(cosmosdb(&["--cosmos-poll-interval-secs", "12"])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("--cosmos-poll-interval-secs 12 plus --heartbeat-interval-secs 5"),
+            "{error}"
+        );
     }
 
     #[test]
