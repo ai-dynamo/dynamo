@@ -3,16 +3,20 @@
 
 """Unit tests for the multimodal preprocessing process pool.
 
-Pool processes here run standard-library callables in place of TensorRT-LLM
-input processors, so no TensorRT-LLM install, model, or GPU is needed.
+Pool processes here run standard-library callables, or functions of this module,
+in place of TensorRT-LLM input processors, so no TensorRT-LLM install, model, or
+GPU is needed.
 """
 
+import dataclasses
 import functools
 import logging
 import multiprocessing.spawn
 import operator
+import os
 import pickle
 import threading
+import time
 from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 from unittest import mock
@@ -33,8 +37,21 @@ pytestmark = [
     pytest.mark.pre_merge,
 ]
 
-# Pool processes unpickle the builder by reference, so it uses only builtins.
+# Pool processes unpickle builders and processors by reference, so they are
+# builtins or are defined at the top level of this module.
 _BUILD = functools.partial(operator.itemgetter(0), [operator.add])
+
+
+@dataclasses.dataclass(slots=True)
+class _SamplingParams:
+    max_tokens: int
+    stop: list[str]
+
+
+def _cap_max_tokens(inputs, sampling_params):
+    """A processor that caps max_tokens in place, as Whisper's does."""
+    sampling_params.max_tokens = min(sampling_params.max_tokens, 444)
+    return inputs
 
 
 @pytest.fixture
@@ -95,6 +112,22 @@ def test_unpicklable_request_is_processed_locally(pool, local):
 
 
 @pytest.mark.timeout(60)
+def test_sampling_params_set_by_the_processor_reach_the_caller(local):
+    build = functools.partial(operator.itemgetter(0), [_cap_max_tokens])
+    pool = PreprocessPool(1, build, local)
+    try:
+        stop = ["</s>"]
+        sampling_params = _SamplingParams(max_tokens=1000, stop=stop)
+
+        assert pool("inputs", sampling_params) == "inputs"
+        assert sampling_params.max_tokens == 444
+        # Fields the processor did not set keep their objects.
+        assert sampling_params.stop is stop
+    finally:
+        pool.close()
+
+
+@pytest.mark.timeout(60)
 def test_pool_processes_do_not_run_the_main_module(monkeypatch, tmp_path, local):
     get_preparation_data = multiprocessing.spawn.get_preparation_data
 
@@ -113,7 +146,33 @@ def test_pool_processes_do_not_run_the_main_module(monkeypatch, tmp_path, local)
         assert pool([1], [2]) == [1, 2]
     finally:
         pool.close()
-    assert multiprocessing.spawn.get_preparation_data is with_unimportable_main
+
+
+@pytest.mark.timeout(60)
+def test_processes_other_threads_start_keep_the_main_module(monkeypatch, local):
+    get_preparation_data = multiprocessing.spawn.get_preparation_data
+    other_data = {}
+
+    def start_other_process():
+        other_data.update(multiprocessing.spawn.get_preparation_data("other"))
+
+    def with_main_module(name):
+        data = get_preparation_data(name)
+        data["init_main_from_name"] = "dynamo_worker_main"
+        if name != "other":
+            # Another thread starts a process while the pool process starts.
+            other = threading.Thread(target=start_other_process)
+            other.start()
+            other.join()
+        return data
+
+    monkeypatch.setattr(multiprocessing.spawn, "get_preparation_data", with_main_module)
+    pool = PreprocessPool(1, _BUILD, local)
+    try:
+        pool.wait_until_ready()
+    finally:
+        pool.close()
+    assert other_data["init_main_from_name"] == "dynamo_worker_main"
 
 
 @pytest.mark.timeout(60)
@@ -124,6 +183,25 @@ def test_startup_failure_is_raised(local):
             pool.wait_until_ready()
     finally:
         pool.close()
+
+
+@pytest.mark.timeout(60)
+def test_terminate_stops_processes_that_are_still_starting(local):
+    started_before = set(multiprocessing.active_children())
+    # Building the processor takes longer than the test may run.
+    pool = PreprocessPool(1, functools.partial(time.sleep, 120), local)
+    with pytest.raises(TimeoutError):
+        pool.wait_until_ready(timeout_s=0.5)
+    processes = set(multiprocessing.active_children()) - started_before
+    assert processes
+
+    pool.terminate()
+
+    # The executor also reaps its processes, which can make is_alive() report a
+    # reaped process as alive, so ask the OS.
+    for process in processes:
+        with pytest.raises(ProcessLookupError):
+            os.kill(process.pid, 0)
 
 
 def test_routes_only_the_llm_input_processor(pool):
@@ -186,12 +264,17 @@ def test_start_routes_once_the_processes_are_ready():
 def test_start_does_not_route_when_the_processes_fail():
     module, llm = _module(), _llm()
     original = module.create_input_processor_with_hash
-    with mock.patch.object(
-        PreprocessPool, "wait_until_ready", side_effect=TimeoutError("slow")
+    with (
+        mock.patch.object(
+            PreprocessPool, "wait_until_ready", side_effect=TimeoutError("slow")
+        ),
+        mock.patch.object(PreprocessPool, "terminate") as terminate,
     ):
         with pytest.raises(TimeoutError):
             PreprocessPool.start(module, llm, _calls(llm), 2)
 
+    # Processes that may still be starting are stopped rather than waited for.
+    terminate.assert_called_once_with()
     assert module.create_input_processor_with_hash is original
 
 

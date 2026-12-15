@@ -16,6 +16,7 @@ from tensorrt_llm import LLM, MultimodalEncoder
 from tensorrt_llm.llmapi.llm import BaseLLM
 from transformers import PretrainedConfig
 
+from dynamo.llm.exceptions import EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.engine_monitor import TrtllmEngineMonitor
 from dynamo.trtllm.preprocess_pool import (
@@ -30,6 +31,10 @@ logger = logging.getLogger(__name__)
 # (missing @register_vision_encoder). These handle vision encoding
 # inside the main model (prefill/decode) instead.
 _UNSUPPORTED_STANDALONE_ENCODER_ARCHS = {"Llama4ForConditionalGeneration"}
+
+# Requests that may hold decoded media per preprocessing thread: one being
+# preprocessed and one waiting for it.
+_PREPROCESS_SLOTS_PER_THREAD = 2
 
 
 def _release_preprocessed_inputs(future: Future[Any]) -> None:
@@ -66,6 +71,10 @@ class TensorRTLLMEngine:
         # one without a pool. The executor is created on first use.
         self._preprocess_threads = 1
         self._preprocess_executor: Optional[ThreadPoolExecutor] = None
+        # Bounds the requests that hold decoded media until it is preprocessed.
+        self.preprocess_slots = asyncio.Semaphore(_PREPROCESS_SLOTS_PER_THREAD)
+        # Set once shutdown starts, after which no new preprocessing starts.
+        self._preprocess_closed = False
         self.disaggregation_mode = (
             disaggregation_mode
             if disaggregation_mode is not None
@@ -155,6 +164,9 @@ class TensorRTLLMEngine:
             raise
         self._preprocess_pool = pool
         self._preprocess_threads = num_processes
+        self.preprocess_slots = asyncio.Semaphore(
+            _PREPROCESS_SLOTS_PER_THREAD * num_processes
+        )
 
     async def preprocess(
         self, inputs: Any, sampling_params: Any, disaggregated_params: Any
@@ -162,8 +174,10 @@ class TensorRTLLMEngine:
         """Run the LLM's input preprocessing for one request off the event loop.
 
         Requests are preprocessed one at a time, or one per process when a
-        preprocessing pool runs.
+        preprocessing pool runs. Raises EngineShutdown once shutdown has started.
         """
+        if self._preprocess_closed:
+            raise EngineShutdown("Engine was shut down during preprocessing.")
         if self._preprocess_executor is None:
             self._preprocess_executor = ThreadPoolExecutor(
                 max_workers=self._preprocess_threads,
@@ -178,19 +192,32 @@ class TensorRTLLMEngine:
             disaggregated_params,
         )
         try:
-            return await asyncio.wrap_future(future)
+            preprocessed = await asyncio.wrap_future(future)
         except asyncio.CancelledError:
             # Preprocessing that already started still finishes, and its result
             # holds shared tensors until they are released.
             if not future.cancel():
                 future.add_done_callback(_release_preprocessed_inputs)
             raise
+        if self._preprocess_closed:
+            # The LLM is shutting down and cannot take these inputs.
+            _release_preprocessed_inputs(future)
+            raise EngineShutdown("Engine was shut down during preprocessing.")
+        return preprocessed
 
     async def cleanup(self) -> None:
         await self.stop_health_monitor()
-        self.shutdown()
+        self._preprocess_closed = True
+        try:
+            if self._preprocess_executor is not None:
+                # Running preprocessing still uses the LLM, so wait for it off the
+                # event loop.
+                await asyncio.to_thread(self._preprocess_executor.shutdown)
+        finally:
+            self.shutdown()
 
     def shutdown(self) -> None:
+        self._preprocess_closed = True
         if self._preprocess_executor is not None:
             self._preprocess_executor.shutdown(wait=False, cancel_futures=True)
             self._preprocess_executor = None
