@@ -3069,8 +3069,6 @@ mod tests {
         handle.abort();
     }
 
-    /// Every inference endpoint rejected by the disabled-endpoint gate must be
-    /// counted under its own endpoint label.
     #[tokio::test]
     async fn disabled_endpoint_rejections_are_counted_for_all_endpoints() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
