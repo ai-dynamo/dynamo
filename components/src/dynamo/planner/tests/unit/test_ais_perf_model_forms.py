@@ -20,6 +20,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
+from aisim_core.data import ensure
 from aisim_core.sdk import ForwardPassPerfModelConfig
 from pydantic import ValidationError
 
@@ -392,8 +393,6 @@ def test_explicit_default_predicts_with_ready_root_despite_environment_override(
 def test_explicit_dataset_pin_propagates_missing_default_error(
     no_op_latency_data, tmp_path, monkeypatch, pin_env, pin_value
 ):
-    from aisim_core.data.ensure import MissingDataError
-
     root, written = _local_interpolation_config(tmp_path)
     written["systems_paths"] = ["default", str(root)]
 
@@ -415,12 +414,19 @@ def test_explicit_dataset_pin_propagates_missing_default_error(
         value = pin_value
     monkeypatch.setenv(pin_env, value)
 
-    with pytest.raises(MissingDataError):
+    with pytest.raises(ensure.MissingDataError):
         resolve_config_systems_paths(written)
-    with pytest.raises(MissingDataError):
+    with pytest.raises(ensure.MissingDataError):
         create_perf_model(written)
-    with pytest.raises(MissingDataError):
+    with pytest.raises(ensure.MissingDataError):
         estimate_canonical_num_gpu_blocks(written)
+
+    local_only = {**written, "systems_paths": [str(root)]}
+    if pin_env in {"AISIM_DATASET", "AISIM_DATA_LOCAL"}:
+        with pytest.raises(ensure.MissingDataError):
+            resolve_config_systems_paths(local_only)
+    else:
+        assert resolve_config_systems_paths(local_only) == local_only
 
 
 def test_explicit_op_latency_pin_refuses_mixed_root_fallback_and_reports_recovery(

@@ -70,28 +70,32 @@ def op_data_errors() -> tuple[type[Exception], ...]:
     return tuple(errors)
 
 
-_EXPLICIT_DATASET_PIN_ENV_VARS = (
-    "AISIM_DATASET",
-    "AISIM_DATA_LOCAL",
-    "AISIM_OP_LATENCY_DATASET",
-    "AISIM_OP_LATENCY_LOCAL",
-)
+def _has_dataset_pin() -> bool:
+    return bool(os.environ.get("AISIM_DATASET") or os.environ.get("AISIM_DATA_LOCAL"))
 
 
-def _has_explicit_dataset_pin() -> bool:
-    """Whether the environment explicitly pins a dataset or the default op-latency root.
-
-    ``AISIM_DATASET`` and ``AISIM_DATA_LOCAL`` pin every estimator (including
-    ``fpm_regression``); ``AISIM_OP_LATENCY_DATASET`` and ``AISIM_OP_LATENCY_LOCAL``
-    pin the ``"default"`` op-latency root. In either case, failing to resolve
-    ``"default"`` must propagate rather than silently falling back to another
-    directory in ``systems_paths``.
-    """
-    return any(os.environ.get(name) for name in _EXPLICIT_DATASET_PIN_ENV_VARS)
+def _has_op_latency_pin() -> bool:
+    return bool(
+        os.environ.get("AISIM_OP_LATENCY_DATASET")
+        or os.environ.get("AISIM_OP_LATENCY_LOCAL")
+    )
 
 
 def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve native roots once, allowing local fallback unless an explicit pin is set."""
+    """Apply dataset pins before resolving any remaining native default roots."""
+    if _has_dataset_pin():
+        # Native callers bypass the SDK's best_available, which verifies the pin
+        # and can replace both the roots and the backend version. Snapshots own
+        # their inputs and the loader's readiness check must not recurse.
+        from aisim_core.data.ensure import ensure_data, ensuring, pin_from_environment
+
+        estimator = config.get("estimator_config")
+        if not ensuring() and not (
+            isinstance(estimator, Mapping)
+            and estimator.get("state_snapshot") is not None
+        ):
+            config = ensure_data(config, pin_from_environment()).config
+
     roots = config.get("systems_paths", ())
     if not any(
         isinstance(entry, str) and entry.lower() == "default" for entry in roots
@@ -115,7 +119,7 @@ def resolve_config_systems_paths(config: Mapping[str, Any]) -> dict[str, Any]:
             if (
                 not isinstance(entry, str)
                 or entry.lower() != "default"
-                or _has_explicit_dataset_pin()
+                or _has_op_latency_pin()
             ):
                 raise
             missing_default = error
@@ -152,7 +156,7 @@ def create_perf_model(config, *, best_available=None):
     try:
         return construct(request)
     except op_data_errors():
-        if _has_explicit_dataset_pin() or not local_roots:
+        if _has_dataset_pin() or _has_op_latency_pin() or not local_roots:
             raise
         return construct(replace(request, systems_paths=tuple(local_roots)))
 

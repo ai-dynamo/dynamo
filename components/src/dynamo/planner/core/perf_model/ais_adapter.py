@@ -243,9 +243,10 @@ class PlannerEnginePerfModel:
                     "; the fpm_regression fallback, which needs no op-latency "
                     f"data, cannot serve this config: {fallback_refusal}"
                 )
+            pin_advice = []
             for setting in ("AISIM_DATASET", "AISIM_DATA_LOCAL"):
                 if os.environ.get(setting):
-                    fallback_advice += (
+                    pin_advice.append(
                         f"; {setting}={os.environ[setting]} remains authoritative "
                         "for every estimator; populate that dataset in AISIM_DATA_CACHE "
                         "or provide its local copy with AISIM_DATA_LOCAL"
@@ -266,10 +267,11 @@ class PlannerEnginePerfModel:
                     "AISIM_OP_LATENCY_LOCAL",
                 ):
                     if os.environ.get(setting):
-                        fallback_advice += (
+                        pin_advice.append(
                             f"; {setting}={os.environ[setting]} pins the default "
                             f"op-latency root; fix or unset it{omit_advice}"
                         )
+            fallback_advice += "".join(pin_advice)
             logger.error(
                 "Failed to initialize AIS engine perf model for %s: the AISimulate "
                 "op-latency data could not be loaded. The perf model stays "
