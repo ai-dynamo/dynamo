@@ -140,10 +140,6 @@ The worker memory and shared-memory requests match the tested configuration.
 
 <div data-recipe-framework="sglang" data-sku="gb300">
 
-- For `deploy-generic.yaml`, nodes with Extended GPU Memory (EGM) enabled. As in
-  InferenceX, the prefill ranks keep their Engram rows in host memory, which
-  needs EGM. On nodes without EGM, such as AWS GB300 instances, use
-  `deploy-aws-roce.yaml`, which keeps the rows in GPU memory.
 - For `deploy-aws-roce.yaml`, the AWS DRA driver with the
   `roce.networking.k8s.aws` device class: each prefill Pod claims four RoCE
   NICs and each decode Pod claims eight.
@@ -330,18 +326,15 @@ startup, through the directory
 worker can rejoin alone. Before each deployment, empty that directory in the
 model cache, and restart all prefill Pods together.
 
-On nodes with Extended GPU Memory (EGM), apply the generic manifest. It keeps
-the prefill Engram rows in host memory, as InferenceX does:
+InferenceX keeps the prefill Engram rows in host memory, which needs Extended
+GPU Memory (EGM); this recipe keeps them in GPU memory.
 
 ```bash
 kubectl apply -f recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/deploy-generic.yaml -n "${NAMESPACE}"
 ```
 
-On AWS GB300 instances, which run without EGM, apply the AWS variant instead.
-Without EGM, host placement fails at load with `CUDA_ERROR_INVALID_HANDLE`. The
-AWS variant keeps the Engram rows in GPU memory, which takes about 13.5 GB per
-prefill GPU and shrinks the KV cache. It also gives Mooncake the nodes' RoCE
-NICs; KV still moves over MNNVL.
+On AWS GB300 instances, the AWS variant adds the nodes' RoCE NICs for Mooncake;
+KV still moves over MNNVL:
 
 ```bash
 kubectl apply -f recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/deploy-aws-roce.yaml -n "${NAMESPACE}"
@@ -558,8 +551,7 @@ Results for the InferenceX AgentX workload: the public multi-turn coding-agent
 trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s, with mean
 input of 140,448 tokens and mean output of 1,032 tokens. The run used the
 InferenceX AgentX harness with DSpark's acceptance length fixed at 3.51, as
-InferenceX measures it, two prefill workers per node, and the AWS variant's
-GPU placement of the Engram rows, without its RoCE NICs.
+InferenceX measures it, two prefill workers per node, and the generic manifest.
 
 | Workload | Recipe | Framework | SKU | Concurrency | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) | TTFT P90 (ms) |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -670,7 +662,7 @@ loopback and serves every local rank. The Dynamo sidecar handles the
 | Chunked prefill / max prefill tokens | 65,536 / 32,768 | Runtime default |
 | Static memory fraction | 0.85 | 0.75 |
 | Prefix caching | On, plus a HiCache host-memory tier (2.9x the GPU pool, write-back) | Runtime default |
-| Engram | Rows sharded across the 14 prefill ranks, in host memory (generic) or GPU memory (AWS variant) | Reads rows from the prefill shards |
+| Engram | Rows sharded across the 14 prefill ranks, in GPU memory | Reads rows from the prefill shards |
 | KV transfer | Mooncake over MNNVL | Mooncake over MNNVL |
 
 The frontend routes prefill with KV-aware routing and soft session affinity

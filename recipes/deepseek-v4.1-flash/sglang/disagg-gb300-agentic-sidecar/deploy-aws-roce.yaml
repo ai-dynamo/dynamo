@@ -137,13 +137,12 @@ data:
     enable-metrics: true
     weight-loader-prefetch-checkpoints: true
     model-loader-extra-config: {enable_multithread_load: true}
-    # The 14 prefill ranks split Engram rows over their host memory and meet once,
-    # at startup, through group_store. SGLang needs it empty for each deployment
+    # The 14 prefill ranks split Engram rows among themselves and meet once, at
+    # startup, through group_store. SGLang needs it empty for each deployment
     # and no server can reclaim its slot alone (InferenceX uses the job's new log
     # directory): empty it and restart every prefill Pod together.
-    # Host placement, as InferenceX, needs nodes with Extended GPU Memory (EGM);
-    # without it, loading fails with CUDA_ERROR_INVALID_HANDLE. The aws-roce
-    # variant places the rows in GPU memory instead.
+    # InferenceX uses host placement, which needs Extended GPU Memory (EGM); GPU
+    # placement costs about 13.5 GB of HBM per prefill GPU.
     engram-config: {placement: gpu, replication: group_shards, group_size: 14, group_store: /shared-model-cache/.dsv41-flash-sglang-gb300-engram-group-store}
 ---
 apiVersion: resource.nvidia.com/v1beta1

@@ -12,5 +12,4 @@ sortOptions:
 resources:
   - "../../base"
 components:
-  - "components/engram-gpu"
   - "../../components/aws-roce"

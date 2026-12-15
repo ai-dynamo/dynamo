@@ -6,10 +6,6 @@ matrix:
   variant:
     - name: generic
       components: []
-    # AWS GB300 nodes run without EGM, so prefill Engram rows go in GPU memory.
     - name: aws-roce
       components:
         - kustomize/components/aws-roce
-      templates:
-        - source: kustomize/templates/engram-gpu
-          path: components/engram-gpu
