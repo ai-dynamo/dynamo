@@ -1970,43 +1970,12 @@ class TestGenerateLocally:
             RequestError(
                 "Guided decoding error: Request 7 failed to accept last new token: 42."
             ),
-            RequestError(
-                "Guided decoding error: [12:00:00] json_schema_converter.cc:1: "
-                "Internal compiler failure"
-            ),
-            RequestError(
-                "Guided decoding error: [12:00:00] regex_converter.cc:1: "
-                "Internal matcher failure"
-            ),
-            RequestError(
-                "Guided decoding error: Request 7 failed to accept last new token: "
-                "[12:00:00] /project/cpp/json_schema_converter.cc:4950: "
-                "Cannot find field $defs in #/$defs/missing"
-            ),
-            RequestError(
-                "Guided decoding error: [12:00:00] grammar_parser.cc:1: "
-                "Internal parser failure"
-            ),
-            RequestError(
-                "Guided decoding error: [12:00:00] /project/cpp/grammar_parser.cc:106: "
-                "EBNF lexer error at line 3, column 9: Expect ] in character class"
-            ),
-            RequestError(
-                "Guided decoding error: [12:00:00] /project/cpp/json_schema_converter.cc:4950: "
-                "Cannot find field a~1b in #/$defs/a~1b"
-            ),
         ],
         ids=[
             "fatal-error",
             "request-error",
             "guided-internal-error",
             "guided-token-error",
-            "schema-internal-error",
-            "regex-internal-error",
-            "wrapped-schema-rejection",
-            "grammar-internal-error",
-            "generated-ebnf-error",
-            "escaped-ref",
         ],
     )
     async def test_error_during_iteration_keeps_existing_handling(self, error):
@@ -2162,10 +2131,6 @@ class TestGenerateLocally:
                 {"grammar": "root ::= foo"},
             ),
             (
-                "Guided decoding error: [04:39:57] /project/cpp/json_schema_converter.cc:4944: $ref must be a string",
-                {"json": {"$ref": 1}},
-            ),
-            (
                 'Guided decoding error: [04:39:57] /project/cpp/grammar_parser.cc:106: EBNF lexer error at line 1, column 14: Expect " in string literal',
                 {"grammar": 'root ::= "abc'},
             ),
@@ -2189,7 +2154,6 @@ class TestGenerateLocally:
             "schema-length-range",
             "unclosed-group",
             "ebnf-undefined-rule",
-            "non-string-ref",
             "ebnf-lexer-error",
             "path-with-spaces",
             "windows-path-with-spaces",
@@ -3151,83 +3115,222 @@ def test_trtllm_handler_matches_shared():
     assert wrapper_top == direct_top
 
 
-_BRANCHES = {"$defs": {"branch": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}}
+_BRANCHES = {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+
+
+def _xgrammar_error(source: str, diagnostic: str) -> str:
+    return f"Guided decoding error: [04:03:41] /project/cpp/{source}: {diagnostic}"
 
 
 @pytest.mark.core
 @pytest.mark.parametrize(
-    "diagnostic,guided_decoding,client_error",
+    "error_msg,guided_decoding,client_error",
     [
         (
-            "Cannot find field 0 in #/$defs/branch/anyOf/0",
-            {"json": {**_BRANCHES, "$ref": "#/$defs/branch/anyOf/0"}},
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field 0 in #/anyOf/0"
+            ),
+            {"json": {**_BRANCHES, "$ref": "#/anyOf/0"}},
             False,
         ),
         (
-            "Cannot find field 2 in #/$defs/branch/anyOf/2",
-            {"json": {**_BRANCHES, "$ref": "#/$defs/branch/anyOf/2"}},
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field 2 in #/anyOf/2"
+            ),
+            {"json": {**_BRANCHES, "$ref": "#/anyOf/2"}},
             True,
         ),
         (
-            "Cannot find field a~1b in #/$defs/a~1b",
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field 01 in #/anyOf/01"
+            ),
+            {"json": {**_BRANCHES, "$ref": "#/anyOf/01"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field " + "9" * 5000 + " in #/anyOf/" + "9" * 5000,
+            ),
+            {"json": {**_BRANCHES, "$ref": "#/anyOf/" + "9" * 5000}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field a~1b in #/$defs/a~1b",
+            ),
             {"json": {"$defs": {"a/b": {}}, "$ref": "#/$defs/a~1b"}},
             False,
         ),
         (
-            "Cannot find field a~1c in #/$defs/a~1c",
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field a~1c in #/$defs/a~1c",
+            ),
             {"json": '{"$defs": {"a/b": {}}, "$ref": "#/$defs/a~1c"}'},
             True,
         ),
         (
-            "Cannot find field $defs in #/$defs/missing",
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field str in #/$defs/str"
+            ),
+            {
+                "json": {
+                    "$defs": {
+                        "s": {
+                            "$id": "https://example.com/s",
+                            "$defs": {"str": {"type": "string"}},
+                            "$ref": "#/$defs/str",
+                        }
+                    },
+                    "$ref": "#/$defs/s",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field $defs in #/$defs/missing",
+            ),
             {"regex": "a"},
             False,
         ),
-        ("enum array must not be empty", {"json": {"enum": []}}, True),
-        ("enum must be an array", {"json": {"enum": "abc"}}, True),
         (
-            "prefixItems must be an array",
+            "Guided decoding error: Request 7 failed to accept last new token: "
+            + _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field $defs in #/$defs/missing",
+            )[len("Guided decoding error: ") :],
+            {"json": {"$ref": "#/$defs/missing"}},
+            False,
+        ),
+        (
+            _xgrammar_error("json_schema_converter.cc:1", "Internal compiler failure"),
+            {"json": {"type": "object"}},
+            False,
+        ),
+        (
+            _xgrammar_error("json_schema_converter.cc:1462", "enum must be an array"),
+            {"json": {"enum": "abc"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1466", "enum array must not be empty"
+            ),
+            {"json": {"enum": []}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1184", "prefixItems must be an array"
+            ),
             {"json": {"type": "array", "prefixItems": {}}},
             True,
         ),
         (
-            "maxProperties must be a non-negative integer",
+            _xgrammar_error(
+                "json_schema_converter.cc:1421",
+                "maxProperties must be a non-negative integer",
+            ),
             {"json": {"type": "object", "maxProperties": -1}},
             True,
         ),
         (
-            "EBNF lexer error at line 1, column 11: Character class should not contain newline",
+            _xgrammar_error(
+                "json_schema_converter.cc:1136", "maxLength must be an integer"
+            ),
+            {"json": {"type": "string", "maxLength": 2.0}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1353", "propertyNames must be an object"
+            ),
+            {"json": {"type": "object", "propertyNames": True}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1190", "prefixItems contains false"
+            ),
+            {"json": {"type": "array", "prefixItems": [False]}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:918",
+                "Integer constraint must be a whole number",
+            ),
+            {"json": {"type": "integer", "minimum": 1.5}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:279",
+                "Regex parsing error at position 3: Lookahead is not supported yet.",
+            ),
+            {"json": {"type": "string", "pattern": "(?=é)é"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:335",
+                "Regex parsing error at position 4: Unmatched ')'",
+            ),
+            {"regex": "abc)"},
+            True,
+        ),
+        (
+            _xgrammar_error("regex_converter.cc:1", "Internal matcher failure"),
+            {"regex": "a"},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "grammar_parser.cc:106",
+                "EBNF lexer error at line 1, column 11: "
+                "Character class should not contain newline",
+            ),
             {"json": {"type": "string", "pattern": "[\n]"}},
+            False,
+        ),
+        (
+            _xgrammar_error("grammar_parser.cc:1", "Internal parser failure"),
+            {"grammar": 'root ::= "a"'},
             False,
         ),
     ],
     ids=[
         "valid-array-ref",
         "missing-array-ref",
+        "leading-zero-index",
+        "oversized-index",
         "valid-escaped-ref",
         "missing-escaped-ref-in-json-text",
+        "ref-in-nested-resource",
         "missing-ref-without-schema",
-        "empty-enum",
+        "wrapped-schema-rejection",
+        "schema-internal-error",
         "non-array-enum",
+        "empty-enum",
         "non-array-prefix-items",
         "negative-max-properties",
+        "whole-number-float-bound",
+        "boolean-property-names",
+        "false-prefix-item",
+        "fractional-integer-minimum",
+        "unsupported-regex-feature",
+        "unmatched-paren",
+        "regex-internal-error",
         "generated-ebnf-error",
+        "grammar-internal-error",
     ],
 )
-def test_guided_decoding_error_classification(
-    diagnostic, guided_decoding, client_error
-):
+def test_guided_decoding_error_classification(error_msg, guided_decoding, client_error):
     """Only a confirmed problem in the client's constraint becomes a 400."""
-    error_msg = (
-        "Guided decoding error: [04:03:41] /project/cpp/"
-        + (
-            "grammar_parser.cc:106: "
-            if diagnostic.startswith("EBNF")
-            else "json_schema_converter.cc:4950: "
-        )
-        + diagnostic
-    )
-
     result = guided_decoding_error_to_invalid_argument(error_msg, guided_decoding)
 
     if client_error:
