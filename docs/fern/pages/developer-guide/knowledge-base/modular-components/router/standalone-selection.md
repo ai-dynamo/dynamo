@@ -289,11 +289,12 @@ blocks. `decode_busy` compares it against the worker's `total_kv_blocks` at
 `conditional_disagg_decode_busy_threshold` and is omitted when either the
 threshold or the capacity is unknown.
 
-A booking response may also carry a `kv_hint` when another worker of the same
-backend role holds a
-longer cached prefix than the chosen worker and advertises a source control
-endpoint for the matching DP rank. The hint is a versioned action envelope
-whose `message_id` is the `selection_id`:
+A booking response may also carry a `kv_hint` when the policy's picker attaches
+a hint to its pick and the chosen worker advertises `router_hint`. The hint is a
+versioned action envelope whose `message_id` is the `selection_id`. The `kvcr`
+policy attaches a `kv.fetch` action when another worker of the same backend role
+holds a longer cached prefix than the chosen worker and advertises a source
+control endpoint for the matching DP rank:
 
 ```json
 {
@@ -316,9 +317,9 @@ whose `message_id` is the `selection_id`:
 ```
 
 `block_hashes` are root-aligned external sequence hashes; entry `i` is request
-block `i`, and the target decides which suffix to fetch from the source. Hints
-require a local event-driven primary indexer (no approximate or remote primary)
-and are never attached to query-only `select` responses.
+block `i`, and the target decides which suffix to fetch from the source. A
+`kv.fetch` action requires a local event-driven primary indexer (no approximate
+or remote primary). Hints are never attached to query-only `select` responses.
 
 ### Advisory selection
 

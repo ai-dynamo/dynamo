@@ -154,8 +154,9 @@ def test_worker_policy_config_off_the_kv_path_is_rejected(tmp_path, mode):
     config, _ = parse_worker_router_config(
         ["--router-mode", mode, "--router-policy-config", str(policy)]
     )
-    with pytest.raises(ValueError, match="mutually exclusive"):
+    with pytest.raises(ValueError, match="mutually exclusive") as error:
         build_router_config(config)
+    assert "--router-mode kv" in str(error.value)
 
 
 @pytest.mark.parametrize("backend", ["vllm", "trtllm", "sglang"])

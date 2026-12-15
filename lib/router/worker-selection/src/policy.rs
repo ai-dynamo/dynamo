@@ -1619,7 +1619,6 @@ mod row_source_tests {
             }
         }
 
-        // An attached rule never sees the out-of-range row.
         let hinted = OutOfRange.attach_hint(WorkerInputs::NONE, |_, _, _| -> Option<Never> {
             panic!("the rule ran on an out-of-range row")
         });

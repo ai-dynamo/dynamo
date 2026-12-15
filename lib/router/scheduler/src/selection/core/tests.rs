@@ -4904,7 +4904,6 @@ mod attached_hints {
     };
     use dynamo_worker_selection::{WorkerCandidates, WorkerScorer};
 
-    /// A policy of `scorer` and [`LowestCostPicker`] with `attach` applied to the picker.
     fn policy<P: WorkerPicker + 'static>(
         scorer: fn() -> Box<dyn WorkerScorer>,
         attach: fn(LowestCostPicker) -> P,
@@ -5072,8 +5071,7 @@ mod attached_hints {
     #[tokio::test]
     async fn attached_hints_are_numbered_in_attach_order_and_none_is_skipped() {
         let _serial = SERIAL.lock().await;
-        // The fetch rule decides by request ID; the recorder attaches to every pick. Both
-        // requests go to worker 2, which has a copy to fetch.
+        // Worker 2 has a fetchable copy.
         fn fetch_then_record(picker: LowestCostPicker) -> impl WorkerPicker {
             picker
                 .attach_hint(WorkerInputs::NONE, |request, _, _| {

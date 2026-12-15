@@ -541,7 +541,6 @@ impl SelectionCore {
             (Some(endpoint), total_kv_blocks)
         };
         let effective_prefill = effective_prefill_tokens(isl_tokens, response.cached_tokens);
-        // Hint payloads are built for bookings only, never for previews.
         let kv_hint = if book {
             build_kv_hint_for_booked_worker(
                 &entry,
@@ -607,8 +606,6 @@ impl SelectionCore {
                     routing_hashes,
                     session_id,
                     session_context,
-                    // The replayed booking builds the hints this selection decided, with the
-                    // copy it found for the worker.
                     kv_copy: (!response.hints.is_empty())
                         .then(|| {
                             response

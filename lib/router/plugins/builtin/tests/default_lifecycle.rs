@@ -268,7 +268,9 @@ async fn kvcr_service(policy_yaml: &str) -> (SelectionService, tempfile::NamedTe
     };
     let mut registry = default_registry();
     register(&mut registry).unwrap();
+    // The default host takes no ZMQ ingress, so the index holds only the prefixes seeded below.
     let service = SelectionServiceBuilder::new(config, WorkerType::Aggregated, registry)
+        .host(Default::default())
         .indexer_threads(1)
         .build()
         .await
