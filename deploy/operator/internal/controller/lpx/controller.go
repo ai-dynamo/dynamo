@@ -24,8 +24,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -48,17 +50,21 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 		return nil
 	}
 
+	c, err := newGraphClient(mgr.GetConfig(), client.Options{HTTPClient: mgr.GetHTTPClient(), Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()}, mgr.GetCache())
+	if err != nil {
+		return fmt.Errorf("unable to create the LPXGraphDeployment client: %w", err)
+	}
+
 	r := &graphReconciler{
 		recorder:              mgr.GetEventRecorder("lpxgraphdeployment"),
 		runtimeConfig:         runtimeConfig,
 		config:                config,
 		dockerSecretRetriever: secrets,
 		apiReader:             mgr.GetAPIReader(),
-		Client:                mgr.GetClient(),
+		Client:                c,
 	}
 
 	if runtimeConfig.Gate.Enabled(features.Grove) {
-		var err error
 		r.modelRegistry, err = newLPXModelRegistry(config)
 		if err != nil {
 			return err
@@ -70,6 +76,16 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 	}
 
 	return nil
+}
+
+// newGraphClient returns the client of the reconciler: it reads through reader,
+// and a read waits until reader has observed the earlier writes of this client.
+// The Pod list of a Cyborg placement pass must have the stages that earlier passes
+// wrote: a Pod whose stage the list misses holds no rank, and an other Pod of
+// that rank would get a stage while the first one runs with its own.
+func newGraphClient(config *rest.Config, options client.Options, reader cache.Cache) (client.Client, error) {
+	options.Cache = &client.CacheOptions{Reader: reader, EnableReadYourWritesConsistency: new(true)}
+	return client.New(config, options)
 }
 
 func (r *graphReconciler) GetRecorder() events.EventRecorder {

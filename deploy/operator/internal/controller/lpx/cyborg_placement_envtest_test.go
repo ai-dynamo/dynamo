@@ -6,10 +6,16 @@
 package lpx
 
 import (
+	"context"
+	"maps"
+	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/podcache"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/require"
@@ -17,6 +23,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -80,6 +87,102 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(floating), floating))
 	require.Empty(t, floating.Spec.NodeSelector)
 	require.Empty(t, floating.Labels[cyborgFabricPodLabel])
+}
+
+// TestLPXCyborgPlacementWaitsForItsStageWrite checks that a placement pass reads a
+// Pod list that has the stage writes of the earlier passes, also when the Pod cache
+// has not observed them yet.
+func TestLPXCyborgPlacementWaitsForItsStageWrite(t *testing.T) {
+	ctx := t.Context()
+
+	env := operatorenv.New(operatorenv.Options{
+		SetupWebhooks: func(ctrl.Manager, operatorenv.WebhookSetupOptions) error { return nil },
+	}).RunT(t)
+	clique := &grovev1alpha1.PodClique{
+		Name: "pcs-0-lpx-0-cond", Namespace: env.Namespace(), UID: "clique-uid",
+		Labels:      map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod},
+		Annotations: map[string]string{lpxv1alpha1.PodRoleAnnotation: lpxv1alpha1.PodRoleCyborgWorker, lpx.DeploymentNameAnnotation: "llama"},
+	}
+	clique.Spec.Replicas = 2
+
+	t.Log("Plan P1 gives fabric pod a the first of two stages; plan P2 has an other shape")
+	p1 := pipelineStage{index: 0, count: 2, split: "1,1"}
+	p2 := &cyborgPipeline{stages: map[string]pipelineStage{
+		"a": {index: 1, count: 2, split: "2,1"},
+		"b": {index: 0, count: 2, split: "2,1"},
+	}}
+
+	t.Log("The Pod cache holds the event of the Pod version with the P1 stage until the test releases it")
+	pinned := func(index int, fabricPod string) *corev1.Pod {
+		pod := newTestAPIServerCyborgPod(clique, index)
+		pod.Labels[cyborgFabricPodLabel] = fabricPod
+		pod.Labels[cyborgFabricPodRankLabel] = "0"
+		pod.Labels[cyborgReplicaIndexLabel] = strconv.Itoa(index)
+		return pod
+	}
+	b, a := pinned(0, "b"), pinned(1, "a")
+	held := a.Name
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCache := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseCache)
+	podCache, err := cache.New(env.RESTConfig(), cache.Options{
+		Scheme:            env.Scheme(),
+		DefaultNamespaces: map[string]cache.Config{env.Namespace(): {}},
+		ByObject: map[client.Object]cache.ByObject{&corev1.Pod{}: {Transform: func(obj any) (any, error) {
+			if pod, ok := obj.(*corev1.Pod); ok && pod.Name == held && pod.Annotations[cyborgPipelineStageAnnotation] != "" {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return podcache.Transform(obj)
+		}}},
+	})
+	require.NoError(t, err)
+	cacheCtx, stopCache := context.WithCancel(context.Background())
+	t.Cleanup(stopCache)
+	go func() { _ = podCache.Start(cacheCtx) }()
+	require.True(t, podCache.WaitForCacheSync(ctx))
+
+	c, err := newGraphClient(env.RESTConfig(), client.Options{Scheme: env.Scheme()}, podCache)
+	require.NoError(t, err)
+	r := &graphReconciler{Client: c}
+
+	t.Log("Two placed Pods of rank 0 have no stage: B in fabric pod b with the lower Grove index, and A in fabric pod a")
+	require.NoError(t, r.Create(ctx, b))
+	require.NoError(t, r.Create(ctx, a))
+	require.Len(t, listTestCyborgPods(t, ctx, r, clique), 2)
+
+	t.Log("An earlier pass wrote the P1 stage to A, and the Pod cache has not observed that write")
+	staged := a.DeepCopy()
+	maps.Copy(staged.Annotations, p1.annotations())
+	require.NoError(t, r.Patch(ctx, staged, client.MergeFromWithOptions(a, client.MergeFromWithOptimisticLock{})))
+	stale := &corev1.PodList{}
+	require.NoError(t, podCache.List(ctx, stale, client.InNamespace(env.Namespace())))
+	for _, pod := range stale.Items {
+		require.Empty(t, pod.Annotations[cyborgPipelineStageAnnotation], "the cache of %s is stale", pod.Name)
+	}
+
+	t.Log("When a pass for plan P2 starts, and the cache observes the stage write while the pass runs")
+	start := time.Now()
+	time.AfterFunc(500*time.Millisecond, releaseCache)
+	require.NoError(t, r.placeCyborgPods(ctx, clique, []string{"a", "b"}, 1, p2))
+	t.Logf("The pass took %s", time.Since(start))
+
+	t.Log("Then B waits for A, the Pod with a stage and the same rank, and A keeps only its P1 stage until it is gone")
+	require.NoError(t, env.Client().Get(ctx, client.ObjectKeyFromObject(b), b))
+	for _, key := range []string{cyborgPipelineStageAnnotation, cyborgPipelineStageCountAnnotation, cyborgPipelineStagesAnnotation} {
+		require.NotContains(t, b.Annotations, key, "two Pods must not answer as one stage of one pipeline")
+	}
+	switch err := env.Client().Get(ctx, client.ObjectKeyFromObject(a), a); {
+	case apierrors.IsNotFound(err):
+	default:
+		require.NoError(t, err)
+		for key, value := range p1.annotations() {
+			require.Equal(t, value, a.Annotations[key])
+		}
+	}
 }
 
 // newTestAPIServerCyborgPod returns the Pod that Grove creates for clique at index,
