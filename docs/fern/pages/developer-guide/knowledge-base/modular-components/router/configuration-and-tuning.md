@@ -122,7 +122,7 @@ link no catalog and reject a configured policy type at startup.
 | `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
 | `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then prefix overlap on device and in host-pinned (CPU offload) memory. Prefers the worker holding the largest weighted prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce its thresholds exactly. Host-pinned blocks count at the router-wide host cache weight (`--router-host-cache-hit-weight`, `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, or `host_cache_hit_weight` under the `router` section; default `0.75`). Set it to `0.0` for device-only ranking. Unlike the default policy, this policy doesn't accept `host_cache_hit_weight` in its own `parameters`; setting it there fails at startup. |
-| `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
+| `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests, or with `balance_by: bound_sessions` to the worker with the fewest live sessions bound to it; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the worker with the fewest active requests. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
 Name the policy type under each worker role in the same YAML file that `--router-policy-config`
 already points at:
@@ -249,22 +249,27 @@ rather than being silently ignored. It selects the least-loaded worker once the 
 largest count is more than 1.1 times the smallest; otherwise it prefers the worker holding the
 largest weighted overlap when that overlap covers more than 50% of the request's blocks.
 
-`dynamo-sticky-min-load` accepts two parameters:
+`dynamo-sticky-min-load` accepts three parameters:
 
 ```yaml
-    - name: dynamo-sticky-min-load
-      type: dynamo-sticky-min-load
-      parameters:
-        max_idle_secs: 14400
-        eviction_interval_secs: 60
+worker_selection:
+  aggregated:
+    type: dynamo-sticky-min-load
+    parameters:
+      max_idle_secs: 14400
+      eviction_interval_secs: 60
+      balance_by: active_requests
 ```
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `max_idle_secs` | `14400` | Seconds a session binding may go unused before it is dropped. Must be greater than `0`. |
-| `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
+| `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings under `balance_by: active_requests`. |
+| `balance_by` | `active_requests` | What the policy counts to place a new session. `active_requests` counts the requests in flight on each worker. `bound_sessions` counts the live sessions bound to each worker, including sessions that are idle between requests, and breaks ties by active requests. |
 
-Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes. Requests that cannot be bound go to the least-loaded worker.
+Under `bound_sessions`, a binding leaves the counts as soon as it has been idle for `max_idle_secs`, so a worker whose sessions timed out takes new sessions at once. The idle time runs from the session's last routed request, not from the end of its response, so set `max_idle_secs` longer than your longest request. Requests that create no binding go to the worker with the fewest active requests, as under `active_requests`: they add no later load to the worker, so the session counts do not apply to them. The counts cover only the sessions that this router bound; they are not shared between router replicas and are separate from the `--router-session-affinity-ttl-secs` table.
+
+Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes. Requests that cannot be bound go to the worker with the fewest active requests.
 
 #### Override the Selection
 
