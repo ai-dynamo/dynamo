@@ -209,6 +209,14 @@ impl RouterPolicyConfig {
             .unwrap_or(1)
     }
 
+    pub(crate) fn has_non_queueing_class(&self) -> bool {
+        self.root
+            .iter()
+            .chain(self.models.values())
+            .flat_map(|profile| profile.classes())
+            .any(|class| class.never_queues())
+    }
+
     /// Whether this document configures queue policy profiles.
     pub fn has_routing_profiles(&self) -> bool {
         self.root.is_some() || !self.models.is_empty()

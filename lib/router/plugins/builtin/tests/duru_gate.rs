@@ -528,6 +528,28 @@ async fn disabled_alpha_keeps_waiter_queued_past_resume_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn impossible_resume_does_not_block_a_new_session() {
+    let (scheduler, cancel, _configs) = scheduler_with_duru(10, "\n    alpha: null");
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let mut seed = harness.submit(turn("a1", "a", None, 520, false)).await;
+    assert_eq!(poll_once(&mut seed), Poll::Ready(Some(worker())));
+    harness.finish_with_context("a1", 521);
+    harness.settle().await;
+
+    // A needs 621 tokens, more than the 544-token resume ceiling even when idle.
+    let mut paused = harness.submit(turn("a2", "a", None, 521, false)).await;
+    assert!(poll_once(&mut paused).is_pending());
+    // B needs 560 tokens and fits under the normal 640-token limit.
+    let mut fresh = harness.submit(turn("b1", "b", None, 460, false)).await;
+    assert_eq!(poll_once(&mut fresh), Poll::Ready(Some(worker())));
+    assert!(poll_once(&mut paused).is_pending());
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_queued_turns_reserve_resume_room_for_one_session() {
     let (scheduler, cancel, _configs) = scheduler_with_duru(
         16,
@@ -552,7 +574,8 @@ async fn two_queued_turns_reserve_resume_room_for_one_session() {
     let mut first = harness.submit(turn("s1", "s", None, 400, false)).await;
     let mut second = harness.submit(turn("s2", "s", None, 400, false)).await;
     tokio::time::advance(Duration::from_secs(1)).await;
-    let mut fresh = harness.submit(turn("f", "fresh", None, 550, false)).await;
+    // 600 + 420 fits the full capacity, but a feasible resume keeps the 800-token limit.
+    let mut fresh = harness.submit(turn("f", "fresh", None, 420, false)).await;
     assert!(poll_once(&mut first).is_pending() && poll_once(&mut fresh).is_pending());
 
     harness.finish_with_context("b", 600);
@@ -561,7 +584,7 @@ async fn two_queued_turns_reserve_resume_room_for_one_session() {
     harness.settle().await;
     assert_eq!(poll_once(&mut first), Poll::Ready(Some(worker())));
     assert!(poll_once(&mut second).is_pending());
-    // 400 + 550 fits the worker's 1,024 tokens once the only paused session resumes.
+    // 400 + 420 fits the worker's 1,024 tokens once the only paused session resumes.
     assert_eq!(poll_once(&mut fresh), Poll::Ready(Some(worker())));
     cancel.cancel();
 }

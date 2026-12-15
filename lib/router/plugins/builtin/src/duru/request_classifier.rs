@@ -48,39 +48,55 @@ struct RequestMeta {
     routing_tokens: usize,
     prompt_hashes: Vec<u64>,
     standalone_cached_tokens: usize,
-    // Logical context already charged to W, updated under the classifier state lock.
-    accounted_context: Cell<usize>,
+    // Prompt and output counts already charged to W, under the classifier state lock.
+    accounted_tokens: Cell<(usize, usize)>,
 }
 
 impl RequestMeta {
-    fn logical_context(&self, progress: &RequestProgress) -> usize {
+    fn token_counts(&self, progress: &RequestProgress, completed: Option<usize>) -> (usize, usize) {
+        // The worker can expand image placeholders. The context total alone cannot
+        // distinguish that expansion from generated tokens.
+        if let Some((prompt, output)) = progress.mm_token_counts() {
+            return (prompt.unwrap_or(self.prompt_tokens), output);
+        }
         let context = progress.context_tokens();
         // Until output overtakes routing padding, the high-water mark hides short replies.
-        if self.prompt_tokens < self.routing_tokens && context == self.routing_tokens {
-            return self
-                .prompt_tokens
-                .saturating_add(progress.output_tokens().len());
-        }
-        context
+        let observed = if self.prompt_tokens < self.routing_tokens && context == self.routing_tokens
+        {
+            self.prompt_tokens
+                .saturating_add(progress.output_tokens().len())
+        } else {
+            context
+        };
+        (
+            self.prompt_tokens,
+            observed
+                .max(completed.unwrap_or(0))
+                .saturating_sub(self.prompt_tokens),
+        )
     }
 
-    fn take_work(&self, observed: usize, shared: &SharedState) -> f64 {
-        let previous = self.accounted_context.get();
-        if observed <= previous {
+    fn take_work(&self, (prompt, output): (usize, usize), shared: &SharedState) -> f64 {
+        let (previous_prompt, previous_output) = self.accounted_tokens.get();
+        if (prompt, output) == (previous_prompt, previous_output) {
             return 0.0;
         }
-        self.accounted_context.set(observed);
-        if previous == self.prompt_tokens {
-            return shared.cost_model.estimate_request_work_secs(
-                self.prompt_tokens,
-                self.standalone_cached_tokens,
-                observed,
-                shared.config.prefill_budget,
-            );
+        self.accounted_tokens.set((prompt, output));
+        if previous_output == 0 || prompt != previous_prompt || output < previous_output {
+            // A late worker report replaces the provisional prompt estimate.
+            let estimate = |p: usize, n| {
+                shared.cost_model.estimate_request_work_secs(
+                    p,
+                    self.standalone_cached_tokens,
+                    p.saturating_add(n),
+                    shared.config.prefill_budget,
+                )
+            };
+            return estimate(prompt, output) - estimate(previous_prompt, previous_output);
         }
         // The first output paid for prefill. Each later token adds one decode step.
-        (previous..observed)
-            .map(|k| shared.cost_model.decode_step_secs(k))
+        (previous_output..output)
+            .map(|k| shared.cost_model.decode_step_secs(prompt.saturating_add(k)))
             .sum()
     }
 }
@@ -90,7 +106,8 @@ struct RankedAdmissions {
     candidates: Vec<(String, Instant, Option<f64>)>,
     valid_until: Instant,
     alpha_wake: Option<Instant>,
-    established: usize,
+    resumable: HashSet<LaneKey>,
+    snapshot_id: u64,
 }
 
 struct DuruInnerState {
@@ -121,9 +138,22 @@ impl DuruInnerState {
     }
 
     // Score one root without scanning other roots.
-    fn request_score(&mut self, id: &str, shared: &SharedState, now: Instant) -> Option<f64> {
+    fn request_score(
+        &mut self,
+        id: &str,
+        shared: &SharedState,
+        now: Instant,
+        settled: Option<&mut HashSet<String>>,
+    ) -> Option<f64> {
         let meta = &self.ta.requests.get(id)?.meta;
-        if self.ta.in_flight_requests().len() > 0 {
+        if self.ta.in_flight_requests().len() > 0
+            && !settled
+                .as_ref()
+                .is_some_and(|roots| roots.contains(&meta.root_id))
+        {
+            if let Some(roots) = settled {
+                roots.insert(meta.root_id.clone());
+            }
             let work = self
                 .live_u
                 .active_sessions(&meta.root_id)
@@ -132,10 +162,10 @@ impl DuruInnerState {
                 .map(|request| {
                     request
                         .meta
-                        .take_work(request.meta.logical_context(&request.progress), shared)
+                        .take_work(request.meta.token_counts(&request.progress, None), shared)
                 })
                 .sum::<f64>();
-            if work > 0.0 {
+            if work != 0.0 {
                 self.live_u.record_work(&meta.root_id, work, now);
             }
         }
@@ -152,8 +182,8 @@ impl DuruInnerState {
         for request in self.ta.in_flight_requests() {
             let work = request
                 .meta
-                .take_work(request.meta.logical_context(&request.progress), shared);
-            if work > 0.0 {
+                .take_work(request.meta.token_counts(&request.progress, None), shared);
+            if work != 0.0 {
                 self.live_u.record_work(&request.meta.root_id, work, now);
             }
         }
@@ -376,7 +406,7 @@ impl RequestClassifier for DuruClassifier {
                         prompt_tokens,
                         routing_tokens: info.isl_tokens(),
                         standalone_cached_tokens,
-                        accounted_context: Cell::new(prompt_tokens),
+                        accounted_tokens: Cell::new((prompt_tokens, 0)),
                     }
                 })
                 .map_err(|error| Box::new(error) as Box<RequestClassifierError>)?;
@@ -387,7 +417,7 @@ impl RequestClassifier for DuruClassifier {
             self.inner
                 .config
                 .backend_priority_scale
-                .and_then(|_| inner.request_score(request_id, &self.inner, now))
+                .and_then(|_| inner.request_score(request_id, &self.inner, now, None))
         };
 
         if let Some(priority) = self.inner.config.quantize_priority(ingress_score) {
@@ -437,14 +467,12 @@ impl RequestClassifier for DuruClassifier {
                 && let Some(request) = inner.ta.requests.get(id)
             {
                 let meta = &request.meta;
-                let observed = meta
-                    .logical_context(&request.progress)
-                    .max(context_tokens.unwrap_or(0));
-                let remaining = meta.take_work(observed, &self.inner);
-                if remaining > 0.0 {
+                let counts = meta.token_counts(&request.progress, context_tokens);
+                let remaining = meta.take_work(counts, &self.inner);
+                if remaining != 0.0 {
                     inner.live_u.record_work(&meta.root_id, remaining, now);
                 }
-                let record_hashes = completed || observed > meta.prompt_tokens;
+                let record_hashes = completed || counts.1 > 0;
                 let output_hashes = if record_hashes && !request.session_final {
                     self.inner.output_hashes(meta, &request.progress)
                 } else {
@@ -510,18 +538,18 @@ impl DispatchGate for DuruGate {
         let ranking = inner
             .ranking
             .take()
-            .filter(|r| now < r.valid_until)
+            .filter(|r| now < r.valid_until && r.snapshot_id == capacities.id())
             .unwrap_or_else(|| {
                 reused = false;
                 inner.live_u.advance(now);
                 // Settle each running request once, even if many siblings are queued.
                 inner.refresh_in_flight_work(&self.inner, now);
                 let mut alpha_wake = None;
-                let mut paused_sessions = HashSet::new();
+                let mut resumable = HashSet::new();
                 let mut candidates: Vec<_> = inner
                     .ta
-                    .queued_admissions()
-                    .map(|(id, request, arrival, first)| {
+                    .queued_admissions(&capacities)
+                    .map(|(id, request, arrival, can_resume)| {
                         let session = request.session_id.as_str();
                         let meta = &request.meta;
                         let cached = inner.history.cached_tokens(
@@ -555,8 +583,8 @@ impl DispatchGate for DuruGate {
                                     Some(alpha_wake.map_or(at, |prev: Instant| prev.min(at)));
                             }
                         }
-                        if !first {
-                            paused_sessions.insert(session);
+                        if can_resume {
+                            resumable.insert(LaneKey::new(session));
                         }
                         (id.to_owned(), arrival, score)
                     })
@@ -567,7 +595,8 @@ impl DispatchGate for DuruGate {
                 let deadline = now + RANKING_TTL;
                 RankedAdmissions {
                     candidates,
-                    established: paused_sessions.len(),
+                    resumable,
+                    snapshot_id: capacities.id(),
                     alpha_wake,
                     valid_until: alpha_wake.map_or(deadline, |at| at.min(deadline)),
                 }
@@ -580,16 +609,17 @@ impl DispatchGate for DuruGate {
             .filter(|at| *at > now)
             .min();
         inner.winner = None;
+        let mut settled = HashSet::new();
+        if reused && config.alpha.is_some() {
+            inner.live_u.advance(now);
+        }
         for (index, (id, _, cached_score)) in ranking.candidates.iter().enumerate().rev() {
             let mut score = *cached_score;
-            // Reuse the order, but a sibling may have streamed enough work to revoke the exception.
-            if reused
-                && let Some(alpha) = config.alpha
-                && DuruPolicy::may_force_admit(Some(alpha), score)
-            {
-                inner.live_u.advance(now);
+            // Running children can move the root's score above or below alpha.
+            // Read their progress once per root so waiting siblings share the same work estimate.
+            if reused && let Some(alpha) = config.alpha {
                 inner.refresh_cache_credit(id, self.inner.block_size);
-                score = inner.request_score(id, &self.inner, now);
+                score = inner.request_score(id, &self.inner, now, Some(&mut settled));
                 if !DuruPolicy::may_force_admit(Some(alpha), score)
                     && let Some(request) = inner.ta.requests.get(id)
                     && let Some(at) =
@@ -605,7 +635,7 @@ impl DispatchGate for DuruGate {
                 &capacities,
                 now,
                 AdmissionOptions {
-                    use_resume_ceiling_for_new: ranking.established > 0,
+                    use_resume_ceiling_for_new: !ranking.resumable.is_empty(),
                     allow_alpha_exception: DuruPolicy::may_force_admit(config.alpha, score),
                     allow_timeout_force: false,
                 },
@@ -652,7 +682,7 @@ impl DispatchGate for DuruGate {
                 .live_u
                 .set_capacity(self.inner.capacity(&capacities), now);
             let config = &self.inner.config;
-            let score = inner.request_score(id, &self.inner, now);
+            let score = inner.request_score(id, &self.inner, now, None);
             let force = DuruPolicy::may_force_admit(config.alpha, score);
             return match inner.ta.check_with_policy(
                 id,
@@ -715,11 +745,6 @@ impl DispatchGate for DuruGate {
         let needs_recheck = {
             let mut inner = self.inner.state.lock();
             inner.refresh_cache_credit(request_id, self.inner.block_size);
-            let established = inner
-                .ta
-                .requests
-                .get(request_id)
-                .is_some_and(|m| inner.ta.has_program(&m.session_id));
             let changed = inner
                 .ta
                 .dispatched(request_id, target, &capacities, Instant::now());
@@ -730,7 +755,11 @@ impl DispatchGate for DuruGate {
                 && let Some(ranking) = &mut inner.ranking
             {
                 ranking.candidates.remove(index);
-                ranking.established = ranking.established.saturating_sub(usize::from(established));
+                if let Some(session) = head.info().session_context() {
+                    ranking
+                        .resumable
+                        .remove(&LaneKey::new(session.session_id()));
+                }
             }
             changed && inner.ta.has_queued_requests()
         };
@@ -746,6 +775,11 @@ pub(crate) fn request_classifier_provider(
     if parameters.max_policy_classes() > 1 {
         return Err(RequestClassifierProviderError::new(
             "Duru supports only one policy class per profile",
+        ));
+    }
+    if parameters.has_non_queueing_class() {
+        return Err(RequestClassifierProviderError::new(
+            "Duru requires positive per-worker queue limits when set, including in model overrides",
         ));
     }
     let config: DuruConfig = parameters.deserialize()?;
@@ -922,6 +956,74 @@ mod tests {
     async fn routing_padding_does_not_hide_short_replies_or_earn_prefix_credit() {
         check_streamed_turn(false, 64, None).await;
         check_streamed_turn(true, 64, None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_expanded_prompt_is_not_decode_work() {
+        use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
+        use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
+        use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
+        use tokio_util::sync::CancellationToken;
+
+        let classifier = test_classifier(DuruConfig::default());
+        let shared = Arc::clone(&classifier.inner);
+        let cancel = CancellationToken::new();
+        let (scheduler, _configs) = local_test_scheduler(
+            HashMap::from([(1, Default::default())]),
+            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            16,
+            cancel.clone(),
+        );
+        assert!(scheduler.install_request_classifier(Box::new(classifier), cancel.clone()));
+        let mut turn = scheduler.begin_request_lifecycle("mm").unwrap().unwrap();
+        turn.observe_prompt_tokens(&Arc::new(vec![1; 100]));
+        turn.observe_mm_routing_info(&[], std::iter::empty());
+        turn.observe_context_tokens(100);
+        let mut request = test_schedule_request(
+            ScheduleMode::TrackedWithLifecycle {
+                request_id: "mm".into(),
+            },
+            100,
+        );
+        request.session_context = Some(SessionContext::new("s".into(), None, None, None));
+        scheduler.schedule_request_admitted(request).await.unwrap();
+        turn.sent(WorkerWithDpRank::new(1, 0));
+        turn.observe_output_tokens(1);
+        turn.observe_output_token_ids(&[2]);
+        turn.observe_context_tokens(1001);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let check_work = |prompt, output| {
+            let mut state = shared.state.lock();
+            state.refresh_in_flight_work(&shared, Instant::now());
+            let work = shared.cost_model.estimate_request_work_secs(
+                prompt,
+                0,
+                prompt + output,
+                shared.config.prefill_budget,
+            );
+            assert!((state.live_u.measured("s").unwrap() * work - 1.0).abs() < 1e-9);
+        };
+        // With no split yet, count only the one generated ID as output.
+        check_work(100, 1);
+        turn.observe_mm_usage(1000, 1);
+        check_work(1000, 1);
+        // A second output is discarded on retry. Its charge must be removed.
+        turn.observe_output_token_ids(&[3]);
+        check_work(1000, 2);
+        turn.prepare_retry();
+        turn.observe_prompt_tokens(&Arc::new(vec![1; 101]));
+        turn.sent(WorkerWithDpRank::new(1, 0));
+        turn.observe_mm_usage(1001, 0);
+        turn.complete();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.state.lock().ta.requests.contains_key("mm") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        check_work(1000, 1);
+        cancel.cancel();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1112,6 +1214,45 @@ mod tests {
         tokio::time::advance(wake - Instant::now()).await;
         gate.prepare(&mut |_, _, _| true);
         assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_siblings_gain_an_alpha_exception_on_first_output() {
+        // A, B and C have the same parent. A is running while B and C wait.
+        // A's first output changes the parent's score for both waiting children.
+        let mut config = DuruConfig::default();
+        config.thunderagent.buffer_per_program = 5000;
+        let mut classifier = test_classifier(config);
+        let gate = classifier.dispatch_gate().unwrap();
+        let updater = start_child(&mut classifier, 64).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        for id in ["b", "c"] {
+            classify(
+                &mut classifier,
+                classify_request(64, Some(id), Some(child(id)), None),
+            )
+            .unwrap();
+        }
+        let b = child("b");
+        let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
+        // The initial lookahead gives U = 10 / 63.2, too low to force admission.
+        gate.prepare(&mut |_, _, _| true);
+        assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
+
+        tokio::time::advance(Duration::from_millis(10)).await;
+        updater.update_context_tokens(65);
+        // A's first token gives U = 20 / 3.2. Even if A generates more tokens
+        // between the checks for B and C, both should qualify in this pass.
+        let mut tried = 0;
+        gate.prepare(&mut |_, _, _| {
+            tried += 1;
+            updater.update_context_tokens(100);
+            false
+        });
+        assert_eq!(tried, 2);
+        // The next pass must see the additional work, even with the same cached order.
+        gate.prepare(&mut |_, _, _| panic!("the root no longer qualifies"));
+        assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
     }
 
     #[tokio::test(start_paused = true)]

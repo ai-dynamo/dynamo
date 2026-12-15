@@ -6815,11 +6815,12 @@ worker_selection:
 #[tokio::test]
 #[serial_test::serial]
 async fn classifier_token_inputs_capture_prompt_and_primary_choice_output() {
-    check_classifier_token_inputs(false).await;
-    check_classifier_token_inputs(true).await;
+    check_classifier_token_inputs(false, false).await;
+    check_classifier_token_inputs(true, false).await;
+    check_classifier_token_inputs(false, true).await;
 }
 
-async fn check_classifier_token_inputs(multimodal: bool) {
+async fn check_classifier_token_inputs(multimodal: bool, worker_expands: bool) {
     use dynamo_admission::{RequestInputs, RequestProgress};
 
     struct TokenCaptureClassifier {
@@ -6862,6 +6863,10 @@ async fn check_classifier_token_inputs(multimodal: bool) {
     let mut content = request();
     content.token_ids = Arc::new(vec![10, 20, 30]);
     use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
+    if worker_expands {
+        content.multi_modal_uuids =
+            Some(HashMap::from([("image".into(), vec![Some("img".into())])]));
+    }
     content.mm_routing_info = multimodal.then(|| MmRoutingInfo {
         routing_token_ids: vec![10, 90, 90, 90, 30, 0, 0, 0],
         expanded_prompt_len: 5,
@@ -6898,6 +6903,20 @@ async fn check_classifier_token_inputs(multimodal: bool) {
             }))
             .await;
     }
+    if worker_expands {
+        guard
+            .on_item(&Annotated::from_data(LLMEngineOutput {
+                completion_usage: Some(dynamo_protocols::types::CompletionUsage {
+                    prompt_tokens: 1000,
+                    completion_tokens: 4,
+                    total_tokens: 1004,
+                    prompt_tokens_details: None,
+                    completion_tokens_details: None,
+                }),
+                ..Default::default()
+            }))
+            .await;
+    }
     guard.complete().await;
 
     let progress = retained
@@ -6909,8 +6928,16 @@ async fn check_classifier_token_inputs(multimodal: bool) {
     assert_eq!(progress.output_tokens(), vec![4, 5, 6]);
     assert_eq!(
         progress.mm_routing_tokens(),
-        multimodal.then_some(&[10, 90, 90, 90, 30][..])
+        if worker_expands {
+            Some(&[][..])
+        } else {
+            multimodal.then_some(&[10, 90, 90, 90, 30][..])
+        }
     );
+    if worker_expands {
+        assert_eq!(progress.mm_token_counts(), Some((Some(1000), 4)));
+        assert_eq!(progress.context_tokens(), 1004);
+    }
     assert_eq!(
         progress.mm_block_hashes(0),
         if multimodal { &[42][..] } else { &[] }

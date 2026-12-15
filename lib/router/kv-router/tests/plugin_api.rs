@@ -98,6 +98,7 @@ impl RequestClassifier for ContractClassifier {
         let _: Vec<u32> = progress.output_tokens();
         let _: Option<&[u32]> = progress.mm_routing_tokens();
         let _: &[u64] = progress.mm_block_hashes(0);
+        let _: Option<(Option<usize>, usize)> = progress.mm_token_counts();
         let _: Option<tokio::time::Instant> = request.due_at();
         Ok(request)
     }

@@ -18,6 +18,14 @@ const REPLY_TOOL_CALL: u8 = 3;
 struct MmRoutingInfo {
     tokens: Box<[u32]>,
     block_hashes: Vec<Vec<u64>>,
+    usage: Mutex<MmUsage>,
+}
+
+#[derive(Default)]
+struct MmUsage {
+    replayed: usize,
+    prompt: Option<usize>,
+    output: usize,
 }
 
 struct TokenHistory {
@@ -175,6 +183,14 @@ impl RequestProgress {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Worker-reported prompt length (if known) and generated token count for a
+    /// multimodal request. With OUTPUT_TOKENS, streamed IDs also count between reports.
+    pub fn mm_token_counts(&self) -> Option<(Option<usize>, usize)> {
+        let tokens = self.observed.tokens.as_deref()?;
+        let usage = tokens.mm.get()?.usage.lock();
+        Some((usage.prompt, usage.output.max(tokens.output.lock().len())))
+    }
+
     /// Full cloned snapshot of streamed primary-choice (`index == 0`) output token IDs
     /// observed so far when the classifier declared [`RequestInputs::OUTPUT_TOKENS`]. Empty
     /// when not requested.
@@ -243,10 +259,16 @@ impl RequestProgressUpdater {
             }
             return;
         }
-        if tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS)
-            && let Some(&base) = tokens.initial_prompt_len.get()
-        {
-            let replayed = token_ids.get(base..).unwrap_or_default();
+        let Some(&base) = tokens.initial_prompt_len.get() else {
+            return;
+        };
+        let replayed = token_ids.get(base..).unwrap_or_default();
+        if let Some(mm) = tokens.mm.get() {
+            let mut usage = mm.usage.lock();
+            usage.replayed = replayed.len();
+            usage.output = replayed.len();
+        }
+        if tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS) {
             let mut output = tokens.output.lock();
             output.clear();
             output.extend_from_slice(replayed);
@@ -265,8 +287,20 @@ impl RequestProgressUpdater {
                 Box::new(MmRoutingInfo {
                     tokens: routing_tokens.into(),
                     block_hashes: block_hashes.collect(),
+                    usage: Mutex::default(),
                 })
             });
+        }
+    }
+
+    pub(crate) fn observe_mm_usage(&self, prompt: usize, output: usize) {
+        if let Some(mm) = self.observed.tokens.as_deref().and_then(|t| t.mm.get()) {
+            let mut usage = mm.usage.lock();
+            // A retry includes the previously generated suffix in its prompt.
+            if prompt > usage.replayed {
+                usage.prompt = Some(prompt - usage.replayed);
+            }
+            usage.output = usage.replayed.saturating_add(output);
         }
     }
 

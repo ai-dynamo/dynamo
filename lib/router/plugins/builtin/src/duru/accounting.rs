@@ -165,8 +165,10 @@ impl LiveU {
 
     pub fn record_work(&mut self, root: &str, work_secs: f64, now: Instant) {
         self.advance(now);
-        if work_secs.is_finite() && work_secs > 0.0 {
-            *self.work.entry(root.to_owned()).or_insert(0.0) += work_secs;
+        if work_secs.is_finite() && work_secs != 0.0 {
+            // A corrected prompt length or discarded retry output can reduce the estimate.
+            let work = self.work.entry(root.to_owned()).or_insert(0.0);
+            *work = (*work + work_secs).max(0.0);
         }
     }
 

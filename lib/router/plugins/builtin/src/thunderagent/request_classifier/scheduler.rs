@@ -216,10 +216,6 @@ impl<M> State<M> {
         }
     }
 
-    pub(crate) fn has_program(&self, session_id: &str) -> bool {
-        self.programs.contains_key(session_id)
-    }
-
     /// Start policy accounting only after the request passes registration checks.
     pub(crate) fn register_with_meta(
         &mut self,
@@ -438,16 +434,38 @@ impl<M> State<M> {
     }
 
     /// All waiting candidates. Only the host can determine which one heads a keyed lane.
+    /// The flag marks paused turns that could resume on an empty live rank.
     pub(crate) fn queued_admissions(
         &self,
+        capacities: &WorkerCapacitySnapshot,
     ) -> impl Iterator<Item = (&str, &RequestState<M>, Instant, bool)> {
-        self.requests.iter().filter_map(|(id, req)| {
+        let ceiling = (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0);
+        let mut largest = None;
+        self.requests.iter().filter_map(move |(id, req)| {
             let program = self.programs.get(&req.session_id);
-            (req.phase == RequestPhase::Queued
-                && !req.session_final
-                && !self.in_flight.contains_key(&req.session_id)
-                && program.is_none_or(|p| p.lifecycle != ProgramLifecycle::Active))
-            .then_some((id.as_str(), req, req.registered_at, program.is_none()))
+            if req.phase != RequestPhase::Queued
+                || req.session_final
+                || self.in_flight.contains_key(&req.session_id)
+                || program.is_some_and(|p| p.lifecycle == ProgramLifecycle::Active)
+            {
+                return None;
+            }
+            let can_resume = program.is_some_and(|p| {
+                let capacity = match req.pinned_worker {
+                    Some(pin) => capacities.capacity(pin).filter(|_| capacities.is_live(pin)),
+                    None => *largest.get_or_insert_with(|| {
+                        capacities
+                            .iter()
+                            .filter(|(worker, _)| capacities.is_live(*worker))
+                            .map(|(_, tokens)| tokens)
+                            .max()
+                    }),
+                };
+                capacity.is_some_and(|tokens| {
+                    self.buffered_program_tokens(p) <= scale_tokens(tokens, ceiling)
+                })
+            });
+            Some((id.as_str(), req, req.registered_at, can_resume))
         })
     }
 
