@@ -532,6 +532,10 @@ class ThunderAgentScheduler:
 
         Smallest-ACTING-first then mark REASONING, as upstream. Candidate order is taken
         once per replica instead of rescanning the table on every pause.
+
+        Never pauses or marks a replica's last active program: draining it frees room
+        for no one else on that replica, and an oversized program resumed alone would
+        be re-paused and resumed again forever.
         """
         threshold = self._cfg.pause_threshold
         pause_target = min(self._cfg.pause_target, threshold)
@@ -539,7 +543,7 @@ class ThunderAgentScheduler:
 
         for key, entry in usage.items():
             base_used = entry.used
-            if base_used <= entry.capacity * threshold:
+            if base_used <= entry.capacity * threshold or len(entry.programs) <= 1:
                 continue
 
             target_limit = entry.capacity * pause_target
@@ -551,7 +555,7 @@ class ThunderAgentScheduler:
                 key=lambda p: p.token_total,
             )
             for program in acting:
-                if entry.used <= target_limit:
+                if entry.used <= target_limit or len(entry.programs) <= 1:
                     break
                 if program.marked_for_pause:
                     continue
@@ -569,7 +573,10 @@ class ThunderAgentScheduler:
                     (p for p in entry.programs if p.status == ProgramStatus.REASONING),
                     key=lambda p: p.token_total,
                 )
+                unmarked = sum(1 for p in entry.programs if not p.marked_for_pause)
                 for program in reasoning:
+                    if unmarked <= 1:
+                        break
                     if program.marked_for_pause:
                         continue
                     if program.lifecycle != ProgramLifecycle.ACTIVE:
@@ -577,6 +584,7 @@ class ThunderAgentScheduler:
                     program.marked_for_pause = True
                     self._stat_marked_for_pause += 1
                     marked_this_tick += 1
+                    unmarked -= 1
 
             if paused_this_tick or marked_this_tick:
                 logger.info(
@@ -648,7 +656,8 @@ class ThunderAgentScheduler:
         """Best-fit-decreasing restore of paused programs. Caller holds ``self._lock``.
 
         Keeps ``usage`` in step as it resumes -- invariant maintenance, since a replica only
-        accepts a resume while it stays under the resume ceiling.
+        accepts a resume while it stays under the resume ceiling. The one exception is a
+        program larger than the ceiling: it resumes alone onto an idle replica.
         """
         if not self._table.paused:
             return
@@ -674,52 +683,77 @@ class ThunderAgentScheduler:
             0.0, self._cfg.pause_threshold - self._cfg.resume_hysteresis
         )
         buffer = self._cfg.buffer_per_program
-        backend_caps = [
-            (key, int(entry.capacity * resume_ceiling) - entry.used)
-            for key, entry in usage.items()
-        ]
-        backend_caps = [(key, r) for key, r in backend_caps if r > buffer]
+        # (replica, remaining room under the resume ceiling, resume limit). An idle
+        # replica with a positive limit is kept even when its room is at most one
+        # buffer: it is the only place an oversized program can ever go.
+        backend_caps: list[tuple[ReplicaKey, int, int]] = []
+        for key, entry in usage.items():
+            limit = int(entry.capacity * resume_ceiling)
+            remaining = limit - entry.used
+            if remaining > buffer or (entry.used == 0 and limit > 0):
+                backend_caps.append((key, remaining, limit))
         if not backend_caps:
             return
 
-        backend_caps.sort(key=lambda x: -x[1])
+        backend_caps.sort(key=lambda x: (-x[1], -x[2]))
 
-        total_capacity = sum(r for _, r in backend_caps)
+        # A program whose requirement exceeds every replica's room can still resume,
+        # alone, on an idle replica: there its requirement is capped at the replica's
+        # resume limit. Otherwise it would wait for the forced-resume timeout.
+        max_remaining = backend_caps[0][1]
+        idle_limits = sorted(
+            (limit for _, rem, limit in backend_caps if rem == limit and limit > 0),
+            reverse=True,
+        )
+        total_capacity = sum(rem for _, rem, _ in backend_caps)
         resumable_programs: list[Program] = []
         cumulative = 0
         for program in paused_programs:
             required = program.token_total + buffer
-            if cumulative + required <= total_capacity:
+            if required <= max_remaining:
+                if cumulative + required <= total_capacity:
+                    resumable_programs.append(program)
+                    cumulative += required
+            elif idle_limits and cumulative + idle_limits[0] <= total_capacity:
+                # Reserve a whole idle replica. An oversized program with no idle
+                # replica is skipped without charging capacity, so it cannot starve
+                # smaller paused programs that do fit.
+                cumulative += idle_limits.pop(0)
                 resumable_programs.append(program)
-                cumulative += required
 
         if not resumable_programs:
             return
 
         resumable_programs.sort(key=lambda p: -p.token_total)
-        min_required = min(p.token_total for p in resumable_programs) + buffer
 
         resumed_this_tick = 0
         for program in resumable_programs:
             if not backend_caps:
                 break
-            replica, remaining = backend_caps[0]
-            if min_required > remaining:
-                break
             required = program.token_total + buffer
-            if required > remaining:
+            # First (roomiest) replica that fits. A capped requirement fits only an
+            # idle replica, which may not be first in a heterogeneous cluster.
+            match: Optional[tuple[int, int]] = None
+            for idx, (_, remaining, limit) in enumerate(backend_caps):
+                effective_required = min(required, limit) if limit > 0 else required
+                if effective_required <= remaining:
+                    match = (idx, effective_required)
+                    break
+            if match is None:
                 continue
+            idx, effective_required = match
+            replica, remaining, limit = backend_caps[idx]
             self._resume_program(program, replica)
             entry = usage[replica]
             entry.programs.append(program)
             entry.used += self._program_tokens(program) + buffer
             resumed_this_tick += 1
-            updated_remaining = remaining - required
+            updated_remaining = remaining - effective_required
             if updated_remaining > buffer:
-                backend_caps[0] = (replica, updated_remaining)
-                backend_caps.sort(key=lambda x: -x[1])
+                backend_caps[idx] = (replica, updated_remaining, limit)
+                backend_caps.sort(key=lambda x: (-x[1], -x[2]))
             else:
-                backend_caps.pop(0)
+                backend_caps.pop(idx)
 
         if resumed_this_tick:
             logger.info(
