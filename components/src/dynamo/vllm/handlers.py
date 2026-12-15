@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import replace
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Callable,
@@ -148,6 +149,9 @@ from .multimodal_utils.request_processor import (
     VllmMultimodalRequestProcessor,
 )
 from .state_agent import state_agent_settings
+
+if TYPE_CHECKING:
+    from .decision_worker import DecisionWorker
 
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
@@ -3726,7 +3730,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             encode_worker_client=encode_worker_client,
         )
         self._first_token_source = first_token_source
-        self._decision_worker = None
+        self._decision_worker: Optional["DecisionWorker"] = None
         self._external_encoder_handoff_consumer: Optional[
             ExternalEncoderHandoffConsumer
         ] = None

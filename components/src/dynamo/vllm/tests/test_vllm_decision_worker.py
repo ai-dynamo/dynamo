@@ -488,17 +488,22 @@ async def test_preparation_keeps_thread_owned_during_repeated_cancellation():
 
     def render():
         entered.set()
-        release.wait(timeout=2)
+        release.wait()
 
     task = asyncio.create_task(decisions._prepare(render))
-    await asyncio.wait_for(asyncio.to_thread(entered.wait, 1), 2)
-    task.cancel()
-    await asyncio.sleep(0)
-    task.cancel()
-    assert not task.done()
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 1)
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 1), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
 
 
 @pytest.mark.asyncio
@@ -609,27 +614,32 @@ async def test_cancelled_preparation_retains_admission_until_thread_settles():
 
     def prepare(state, questions):
         entered.set()
-        release.wait(timeout=2)
+        release.wait()
         return [[0, 1, 2]]
 
     instance.strategy.prepare = prepare
     task = asyncio.create_task(
         instance.execute(envelope(), context(cancelled=cancelled), None)
     )
-    assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 1), 2)
-    cancelled.set()
-    for _ in range(20):
-        await asyncio.sleep(0)
-    assert instance.admission.locked()
-    assert not task.done()
-    with pytest.raises(WorkerOverloaded):
-        await instance.execute(envelope(), context("other"), None)
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 1)
-    assert not instance.admission.locked()
-    assert not instance.engine.calls
-    instance.engine.abort.assert_not_awaited()
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 1), 2)
+        cancelled.set()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert instance.admission.locked()
+        assert not task.done()
+        with pytest.raises(WorkerOverloaded):
+            await instance.execute(envelope(), context("other"), None)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert not instance.admission.locked()
+        assert not instance.engine.calls
+        instance.engine.abort.assert_not_awaited()
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
 
 
 @pytest.mark.skipif(

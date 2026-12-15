@@ -32,11 +32,11 @@ The public contracts are the supported text-evaluation subset of [OpenAI Decisio
 
 Use the exact model alias returned by `GET /v1/models`. Supported inputs, candidate counts, and accounting depend on the model/executor profile. Dynamo currently admits at most 128 questions per request, subject to independent aggregate resource limits. These APIs accept text inputs; image, audio, and video inputs are not supported by the documented profiles.
 
-## Worker execution options
+## Worker Execution Options
 
-Both routes accept an optional `read_kwargs` JSON object for framework-native execution options. Dynamo forwards it to the selected decision worker, which validates the options before inference. Supported keys and values depend on the serving framework, runtime version, and model. Omit the field, or send `{}`, to use the configured defaults. With the OpenAI and TypeSafe Python SDKs, pass `{"read_kwargs": options}` using `extra_body`.
+Both routes accept an optional `read_kwargs` JSON object for framework-native execution options. Dynamo forwards it to the selected decision worker, which validates the options before inference. Supported keys and values depend on the serving framework, runtime version, and model. Omit the field, or send `{}`, to use the configured defaults. With the official OpenAI and Jev/TypeSafe Python SDKs, pass `{"read_kwargs": options}` using `extra_body`.
 
-Nonempty `read_kwargs` requires worker-owned execution. Frontend-scored profiles reject it. The serving framework validates the options. Invalid options return HTTP 400 on `/v1/decisions` and HTTP 422 on `/v1/systemone`.
+Nonempty `read_kwargs` requires worker-owned execution. Frontend-scored profiles reject it. Invalid options return HTTP 400 on `/v1/decisions` and HTTP 422 on `/v1/systemone`.
 
 For example, a vLLM Nemotron Decision runtime that supports per-request packing accepts:
 
