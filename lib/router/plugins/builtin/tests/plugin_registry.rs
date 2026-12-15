@@ -177,6 +177,42 @@ models:
 }
 
 #[test]
+fn duru_rejects_profiles_that_bypass_the_gate() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let resolve = |classifier: &str, profile: &str| {
+        let (_file, config) = config(&format!(
+            "request_classifier:\n  type: {classifier}\n{profile}\n"
+        ));
+        registry.resolve_plugins(&config)
+    };
+
+    for limit in [
+        "request_queue_limit_per_worker",
+        "raw_isl_token_queue_limit_per_worker",
+        "cached_token_queue_limit_per_worker",
+    ] {
+        let profile =
+            |value| format!("policy_classes: [{{name: standard, quantum: 1, {limit}: {value}}}]");
+        let valid = profile(1);
+        let zero = profile(0);
+        resolve("duru", &valid).unwrap();
+        resolve("thunderagent", &zero).unwrap();
+        for invalid in [&zero, &format!("{valid}\nmodels:\n  example:\n    {zero}")] {
+            let error = resolve("duru", invalid)
+                .err()
+                .expect("zero limits bypass the gate");
+            assert!(
+                error
+                    .to_string()
+                    .contains("positive per-worker queue limits"),
+                "{limit}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn registering_named_policies_does_not_replace_the_hosts_default() {
     let fallback = dynamo_router_policies::default_factory();
     let mut registry = dynamo_kv_router::plugins::RouterPluginRegistry::default()

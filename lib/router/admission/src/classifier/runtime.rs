@@ -538,6 +538,14 @@ impl RequestLifecycle {
         }
     }
 
+    /// Report the worker's cumulative counts for this attempt separately from the context floor.
+    pub fn observe_mm_usage(&self, prompt_tokens: usize, completion_tokens: usize) {
+        if self.phase != LifecyclePhase::Terminal {
+            self.progress_updater
+                .observe_mm_usage(prompt_tokens, completion_tokens);
+        }
+    }
+
     /// Append streamed primary-choice output token IDs when the installed classifier opted into
     /// [`RequestInputs::OUTPUT_TOKENS`].
     pub fn observe_output_token_ids(&mut self, token_ids: &[u32]) {
@@ -1607,6 +1615,36 @@ mod tests {
             assert_eq!(progress.context_tokens(), 4);
             assert!(!format!("{progress:?}").contains("99900"));
         }
+    }
+
+    #[tokio::test]
+    async fn mm_usage_counts_replayed_output_once() {
+        let rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::MM_ROUTING_INFO | RequestInputs::OUTPUT_TOKENS,
+                events: None,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = rt.begin_request("mm").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2]));
+        lc.observe_mm_routing_info(&[], std::iter::empty());
+        let classified = rt
+            .classify_with(
+                request(2, 0).with_request_id("mm"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        let progress = classified.progress();
+        lc.observe_output_token_ids(&[3, 4]);
+        assert_eq!(progress.mm_token_counts(), Some((None, 2)));
+        lc.observe_mm_usage(1000, 2);
+        lc.prepare_retry();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3]));
+        assert_eq!(progress.mm_token_counts(), Some((Some(1000), 1)));
+        lc.observe_mm_usage(1001, 2);
+        assert_eq!(progress.mm_token_counts(), Some((Some(1000), 3)));
     }
 
     #[tokio::test]

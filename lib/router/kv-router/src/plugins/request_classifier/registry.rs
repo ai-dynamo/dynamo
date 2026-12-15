@@ -30,12 +30,18 @@ pub type RequestClassifierProvider = Arc<
 pub struct RequestClassifierParameters {
     parameters: serde_yaml::Value,
     max_policy_classes: usize,
+    has_non_queueing_class: bool,
 }
 
 impl RequestClassifierParameters {
     /// Largest number of classes in any one policy profile, including model overrides.
     pub fn max_policy_classes(&self) -> usize {
         self.max_policy_classes
+    }
+
+    /// Whether any class bypasses the dispatch gate, including in model overrides.
+    pub fn has_non_queueing_class(&self) -> bool {
+        self.has_non_queueing_class
     }
 
     /// Deserialize the parameter mapping into the plugin's own configuration type.
@@ -136,6 +142,7 @@ impl RequestClassifierRegistry {
             classifier.classifier_type(),
             classifier.parameters().clone(),
             policy.max_policy_classes(),
+            policy.has_non_queueing_class(),
         )
         .map(Some)
     }
@@ -147,6 +154,7 @@ impl RequestClassifierRegistry {
         classifier_type: &str,
         parameters: serde_yaml::Value,
         max_policy_classes: usize,
+        has_non_queueing_class: bool,
     ) -> Result<RequestClassifierFactory, RequestClassifierRegistryError> {
         let provider = self.providers.get(classifier_type).ok_or_else(|| {
             RequestClassifierRegistryError::UnknownType {
@@ -157,6 +165,7 @@ impl RequestClassifierRegistry {
         provider(&RequestClassifierParameters {
             parameters,
             max_policy_classes,
+            has_non_queueing_class,
         })
         .map_err(|source| RequestClassifierRegistryError::Provider {
             classifier_type: classifier_type.to_owned(),
