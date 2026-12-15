@@ -1481,17 +1481,13 @@ fn apply_tracked_mm_replacements(
         {
             // This mirrors the legacy worker event path used by models such
             // as Nemotron, whose image and video embeddings share <image>.
-            normalize_mm_token_runs(&worker_block, image_token_id, &mm_hashes)
-                .map(|(tokens, runs)| {
-                    // The worker keeps one hash per feature run, so an image with no
-                    // features in this block loses its hash, which the engine keeps.
-                    anyhow::ensure!(
-                        runs >= mm_hashes.len(),
-                        "KV-event normalization drops a media hash"
-                    );
-                    Ok(tokens)
-                })
-                .transpose()?
+            normalize_mm_token_runs(&worker_block, image_token_id, &mm_hashes).and_then(
+                |(tokens, runs)| {
+                    // With fewer runs than images, the worker drops a hash that the engine
+                    // keeps, so the metadata branch makes this block miss instead.
+                    (runs >= mm_hashes.len()).then_some(tokens)
+                },
+            )
         } else {
             None
         };
@@ -1560,6 +1556,41 @@ fn expand_mm_routing_tokens(
     expanded
 }
 
+/// Whether each image's fixed tokens share their blocks with the image's feature
+/// tokens. Then every block normalizes to the plain expansion.
+#[cfg(feature = "mm-routing")]
+fn fixed_tokens_share_feature_blocks(
+    prepend_bos: bool,
+    placeholders: &[usize],
+    image_parts: &[Vec<ImagePart>],
+    image_token_id: TokenIdType,
+    block_size: usize,
+) -> bool {
+    let mut shift = usize::from(prepend_bos);
+    placeholders
+        .iter()
+        .zip(image_parts)
+        .all(|(&placeholder, parts)| {
+            let [
+                ImagePart::Tokens(before),
+                ImagePart::Features(features @ 1..),
+                ImagePart::Tokens(after),
+            ] = parts.as_slice()
+            else {
+                return false;
+            };
+            if before.contains(&image_token_id) || after.contains(&image_token_id) {
+                return false;
+            }
+            let start = placeholder + shift;
+            let first = start + before.len();
+            let last = first + *features - 1;
+            shift += before.len() + *features + after.len() - 1;
+            start / block_size == first / block_size
+                && last / block_size == (last + after.len()) / block_size
+        })
+}
+
 #[cfg(feature = "mm-routing")]
 struct ImageRoutingInputs<'a> {
     tokenizer: &'a dyn Tokenizer,
@@ -1621,7 +1652,15 @@ impl ImageRoutingInputs<'_> {
         {
             return None;
         }
-        if self.track_fixed_tokens {
+        if self.track_fixed_tokens
+            && !fixed_tokens_share_feature_blocks(
+                self.prepend_bos.is_some(),
+                &placeholders,
+                &image_parts,
+                image_token_id,
+                self.block_size,
+            )
+        {
             let replacements: Vec<_> = images
                 .iter()
                 .zip(&image_parts)
@@ -1629,8 +1668,6 @@ impl ImageRoutingInputs<'_> {
                     tracked_image_replacement(image_token_id, image.mm_hash, parts)
                 })
                 .collect();
-            // A block where an image has no feature run makes the worker swap or drop
-            // that image's hash, so those layouts fall back.
             return apply_tracked_mm_replacements(
                 self.prepend_bos,
                 &replacements,
@@ -14926,21 +14963,25 @@ mod tests {
             width: 1920,
             height: 1080,
         });
-        // Three text tokens keep each <img> out of the block that holds the
-        // previous image's features, where routing falls back.
         let routing = preprocessor
-            .build_mm_exact_routing_info(&entries, &[7, 18, 8, 8, 8, 18, 9, 9, 9, 18, 10])
+            .build_mm_exact_routing_info(&entries, &[7, 18, 8, 18, 9, 18, 10])
             .expect("Nemotron routing info should be exact");
 
         // vLLM 0.28 budgets these three images to 1,323 tokens each. Each
         // image also contributes its atomic <img> and </img> delimiters.
-        assert_eq!(routing.expanded_prompt_len, 8 + 3 * (1323 + 2));
+        assert_eq!(routing.expanded_prompt_len, 4 + 3 * (1323 + 2));
         assert_eq!(routing.routing_token_ids.len(), 3984);
         assert_eq!(routing.routing_token_ids[0], 7);
         assert_eq!(routing.routing_token_ids[1], 19);
         assert_eq!(routing.routing_token_ids[1325], 20);
         assert_eq!(routing.routing_token_ids[1326], 8);
-        assert!(routing.block_mm_infos.iter().all(Option::is_none));
+        // Block 82 holds the first image's last features and the second image's <img>.
+        let tagged = routing.block_mm_infos.iter().enumerate();
+        let tagged: Vec<_> = tagged
+            .filter(|(_, info)| info.is_some())
+            .map(|(block, _)| block)
+            .collect();
+        assert_eq!(tagged, [82]);
 
         let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         let generate = GenerateImageRouting {
@@ -14999,16 +15040,15 @@ mod tests {
         };
 
         // Text lengths 0..16 put <img> and </img> at every block offset.
-        let mut fallbacks = Vec::new();
+        let mut misses = Vec::new();
         for images in [vec![image(1)], vec![image(1), image(2)]] {
             for text_len in 0..16 {
                 let mut token_ids = vec![7; text_len];
                 token_ids.extend(std::iter::repeat_n(18, images.len()));
                 token_ids.extend([8; 16]);
-                let Some((routing, prompt_len, infos)) = inputs.expand(&images, &token_ids) else {
-                    fallbacks.push((images.len(), text_len));
-                    continue;
-                };
+                let label = format!("{} image(s) after {text_len} text tokens", images.len());
+                let (routing, prompt_len, infos) =
+                    inputs.expand(&images, &token_ids).expect(&label);
 
                 // vLLM's placeholder range runs from <img> (19) through </img> (20),
                 // and a block's KV event names every range it overlaps.
@@ -15056,11 +15096,11 @@ mod tests {
                         .tokens_hash
                     })
                     .collect();
-                let label = format!("{} image(s) after {text_len} text tokens", images.len());
-                assert_eq!(
-                    router_hashes(&routing, &infos)[..worker_hashes.len()],
-                    worker_hashes,
-                    "{label}"
+                let hashes = router_hashes(&routing, &infos);
+                misses.extend(
+                    (0..worker_hashes.len())
+                        .filter(|&block| hashes[block] != worker_hashes[block])
+                        .map(|block| (images.len(), text_len, block)),
                 );
 
                 // A request that changes only the second image misses every block it touches.
@@ -15074,9 +15114,80 @@ mod tests {
                 }
             }
         }
-        // A block that holds features of image A and only <img> of image B, or
-        // only </img> of A and features of B, makes the worker drop or swap a hash.
-        assert_eq!(fallbacks, [(2, 5), (2, 7)]);
+        // Where B shows only <img> after A's run, or A shows only </img> before B's run, the
+        // worker drops a hash that vLLM keeps, so the router misses that one block.
+        assert_eq!(misses, [(2, 5, 127), (2, 7, 128)]);
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn nemotron_tracking_guard_keeps_plain_expansion() {
+        let model_dir = tempfile::tempdir().unwrap();
+        mm_routing::dmm::tests::write_nemotron_omni_configs(model_dir.path());
+        let counter =
+            mm_routing::image::ImageRoutingProcessor::try_new("nemotron", model_dir.path())
+                .unwrap();
+        let tokenizer = mm_routing::dmm::tests::RoutingTestTokenizer;
+        let images: Vec<_> = (1..=3)
+            .map(|mm_hash| MmImageEntry {
+                mm_hash,
+                width: 1920,
+                height: 1080,
+            })
+            .collect();
+        let mut layouts = [0; 2];
+        for (block_size, bos) in [(16, None), (16, Some(1)), (32, None)] {
+            for (count, gap) in [(1, 0), (2, 0), (2, 3), (3, 0), (3, 3)] {
+                for text_len in 0..block_size {
+                    let mut token_ids = vec![7; text_len];
+                    for _ in 0..count {
+                        token_ids.push(18);
+                        token_ids.extend(std::iter::repeat_n(8, gap));
+                    }
+                    token_ids.extend([9; 16]);
+                    let images = &images[..count];
+                    let placeholders: Vec<_> = (0..token_ids.len())
+                        .filter(|&index| token_ids[index] == 18)
+                        .collect();
+                    let parts = routing_image_parts(&tokenizer, &counter, &token_ids, images, 4096)
+                        .unwrap();
+                    let shared = fixed_tokens_share_feature_blocks(
+                        bos.is_some(),
+                        &placeholders,
+                        &parts,
+                        18,
+                        block_size,
+                    );
+                    layouts[usize::from(shared)] += 1;
+                    if !shared {
+                        continue;
+                    }
+                    let replacements: Vec<_> = images
+                        .iter()
+                        .zip(&parts)
+                        .map(|(image, parts)| tracked_image_replacement(18, image.mm_hash, parts))
+                        .collect();
+                    let (tracked, prompt_len, infos) = apply_tracked_mm_replacements(
+                        bos,
+                        &replacements,
+                        &token_ids,
+                        block_size,
+                        Some(18),
+                        None,
+                        mm_routing::KvEventMmIdentity::MmMetadata,
+                    )
+                    .unwrap();
+                    let plain =
+                        expand_mm_routing_tokens(bos, &placeholders, images, &parts, &token_ids);
+                    let label = format!(
+                        "{count} image(s), block {block_size}, text {text_len}, gap {gap}, bos {bos:?}"
+                    );
+                    assert_eq!(tracked[..prompt_len], plain[..], "{label}");
+                    assert!(infos.iter().all(Option::is_none), "{label}");
+                }
+            }
+        }
+        assert!(layouts.iter().all(|&count| count > 0), "{layouts:?}");
     }
 
     #[cfg(feature = "mm-routing")]
