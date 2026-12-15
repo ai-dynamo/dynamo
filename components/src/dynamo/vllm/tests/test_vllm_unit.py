@@ -3502,7 +3502,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         ),
     )
     vllm_config = Mock(
-        additional_config=None, lora_config=None, model_config=Mock(max_model_len=2048)
+        additional_config={}, lora_config=None, model_config=Mock(max_model_len=2048)
     )
     vllm_config.num_hash_lookahead_tokens = 0
 

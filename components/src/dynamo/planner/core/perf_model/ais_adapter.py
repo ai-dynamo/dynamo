@@ -346,7 +346,7 @@ class PlannerEnginePerfModel:
         context_limit = (caps.context_length or None) if caps is not None else None
         if self._config.backend == "vllm" and allocation is None:
             allocation = "unreported"
-        mixed_chunk = True
+        mixed_chunk: Optional[bool] = True
         chunk_size = None
         page_size = 1
         if self._config.backend == "sglang":
