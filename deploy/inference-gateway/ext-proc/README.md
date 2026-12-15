@@ -88,6 +88,19 @@ Closing these gaps is part of the Runtime EPP's production readiness,
   for approximate-cache learning. The EPP never dispatches, so it records none.
 - **No decode progress.** A picker policy that declares `DECODE_PROGRESS` reads streamed-output
   observations from the frontend's own bookings. The EPP sees no output, so it supplies none.
+- **A held prefill booking can expire.** The EPP keeps a KV prefill booking from the pick
+  until the prefill-complete callback, and nothing touches its request lease meanwhile. The
+  reaper scans once per `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default 300 s) and reclaims
+  a quiet lease on its second scan, so a prefill not complete one to two intervals after the
+  pick loses its booking. The request still completes, this router undercounts that worker's
+  load for the rest of the prefill, peer routers keep their copy, and the later release is a
+  no-op. Before the plan interface, the EPP held the prefill booking directly
+  (`PrefillReservation`), with no lease, so it did not expire. The EPP's decode booking
+  already expired this way after its one touch at prefill-complete, and the frontend's
+  bookings get no touch while in prefill either: output progress keeps a lease alive, and the
+  replica-sync keepalive skips a booking still in prefill (see the
+  [booking lifecycle](../../../lib/router/host/src/README.md#booking-lifecycle-kv)). Not built:
+  an EPP keepalive that touches its held prefill and decode bookings every half interval.
 
 ### Keeping this list current
 
