@@ -593,6 +593,17 @@ jobs:
       copy_timeout_minutes: 20
     secrets: inherit
 
+  vllm-cuda135-copy-to-acr:
+    name: vllm-runtime-cuda135
+    needs: [compute-release-mode, vllm-cuda135-build]
+    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
+    uses: $/.github/workflows/shared-copy.yml
+    with:
+      target_tag_plain: ${{ format('{0}-rubin-cuda135-nightly', needs.vllm-cuda135-build.outputs.target_tag_plain) }}
+      cuda_version: '["13.5"]'
+      copy_timeout_minutes: 20
+    secrets: inherit
+
   frontend-copy-to-acr:
     name: frontend-nightly
     needs: [compute-release-mode, frontend-build]
