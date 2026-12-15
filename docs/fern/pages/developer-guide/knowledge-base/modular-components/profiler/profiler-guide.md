@@ -21,37 +21,7 @@ The profiler accepts a `DynamoGraphDeploymentRequestSpec` (DGDR) as input and us
 
 The profiler follows this pipeline:
 
-```mermaid
-flowchart TD
-    Input["DGDR Spec"] --> Validate["Validate + Gate Checks"]
-    Validate --> Strategy{searchStrategy?}
-
-    Strategy -->|rapid| AICCheck{"AIC supports\nmodel/hw/backend?"}
-    Strategy -->|thorough| Enumerate["Enumerate candidates\nvia AIC"]
-
-    AICCheck -->|yes| Simulate["AIC Simulation\n+ Picking"]
-    AICCheck -->|no| Naive["Naive Config\nGeneration"]
-
-    Enumerate --> Deploy["Deploy + Benchmark\neach candidate"]
-    Deploy --> Pick["AIC Picking"]
-
-    Simulate --> DGDGen["DGD Generation"]
-    Pick --> DGDGen
-    Naive --> DGDGen
-
-    DGDGen --> Interpolation["Interpolation\nCurves"]
-
-    Interpolation --> MockerCheck{mocker?}
-    MockerCheck -->|yes| MockerBase["generate_mocker_config()"]
-    MockerCheck -->|no| PlannerCheck
-    MockerBase --> PlannerCheck{planner?}
-    PlannerCheck -->|yes| AddPlanner["add_planner_to_config()"]
-    PlannerCheck -->|no| ProfileCheck
-    AddPlanner --> ProfileCheck{"needs profile data?\n(thorough mocker or\nthorough throughput planner)"}
-    ProfileCheck -->|yes| AddProfile["add_profile_data_to_config()"]
-    ProfileCheck -->|no| Final
-    AddProfile --> Final["final_config.yaml"]
-```
+![The profiler takes a DGDR spec, validates it and applies gate checks, then branches on searchStrategy. Rapid: if AIC supports the model, hardware and backend, AIC simulates and picks a configuration; otherwise the profiler generates a naive configuration. Thorough: AIC enumerates candidates, each is deployed and benchmarked on real GPUs, and AIC picks. All paths lead to DGD generation. If profile data is needed, the profiler builds interpolation curves on real GPUs (thorough sweep, disaggregated pick only). Final assembly then layers the mocker base if mocker is enabled, KV-aware routing on the frontend if the KV router is enabled, the planner service if the planner is enabled, and the profile data if needed, and writes final_config.yaml.](../../../../../assets/img/profiler-pipeline.svg)
 
 ### Stage-by-stage walkthrough
 
@@ -67,10 +37,11 @@ flowchart TD
 
 5. **Interpolation** (planner bootstrap/mocker): When mocker or planner bootstrap data is requested, the profiler generates detailed performance interpolation curves — TTFT vs ISL for prefill, ITL vs KV-cache utilization for decode. In thorough sweeping, these are stored as NPZ files and later packaged into a ConfigMap during final assembly. In rapid sweeping, consumers use AIC performance-model flags, planner `ais_perf_model`, or in-process interpolation instead, so no profile-data ConfigMap is generated.
 
-6. **Final Assembly** (3 composable layers):
+6. **Final Assembly** (4 composable layers):
    1. **Mocker base**: If mocker is enabled, the base DGD is swapped for the mocker DGD template (`generate_mocker_config`). Otherwise the AIC-picked DGD is kept.
-   2. **Planner service**: If the planner is enabled, the Planner pod and its planner-config ConfigMap are injected into the DGD (`add_planner_to_config`).
-   3. **Profile data**: In thorough sweeping, if mocker is enabled or planner throughput-based scaling is enabled, the interpolation data ConfigMap is created and mounted into all consumers — the Planner service and/or mocker workers (`add_profile_data_to_config`). Rapid sweeping does not create this ConfigMap.
+   2. **KV router**: If `features.kvRouter.enabled` is true, the frontend gets `DYN_ROUTER_MODE=kv` (`enable_kv_router`). An explicit `--router-mode` in the frontend's args still wins.
+   3. **Planner service**: If the planner is enabled, the Planner pod and its planner-config ConfigMap are injected into the DGD (`add_planner_to_config`).
+   4. **Profile data**: In thorough sweeping, if mocker is enabled or planner throughput-based scaling is enabled, the interpolation data ConfigMap is created and mounted into all consumers: the Planner service and/or mocker workers (`add_profile_data_to_config`). Rapid sweeping does not create this ConfigMap.
 
    The result is written to `final_config.yaml`.
 
