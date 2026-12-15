@@ -415,14 +415,14 @@ class AISCoreEnginePerfModel:
         if self._limits.prefill_chunk_size is not None and (
             self._worker_type == "prefill" or shares_budget is False
         ):
-            plans = [
+            standalone_plans = [
                 self._standalone_prefill_plan(row.queued_requests)
                 for row in metrics_by_rank
             ]
-            if any(plan is None for plan in plans):
+            if any(plan is None for plan in standalone_plans):
                 return EngineLoadStatus.SATURATED
             return self._standalone_prefill_time(
-                [plan for plan in plans if plan is not None], metrics_by_rank
+                [plan for plan in standalone_plans if plan is not None], metrics_by_rank
             )
 
         mixed = self._worker_type == "aggregated" and shares_budget is not False
