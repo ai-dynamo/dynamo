@@ -505,6 +505,7 @@ impl RequestLifecycle {
     pub fn prepare_retry(&mut self) {
         if self.phase != LifecyclePhase::Terminal {
             self.phase = LifecyclePhase::Registered;
+            self.context_tokens = None;
         }
     }
 
@@ -1286,12 +1287,34 @@ mod tests {
 
     struct TokenInputClassifier {
         inputs: RequestInputs,
+        events: Option<mpsc::UnboundedSender<RecordedEvent>>,
     }
 
     #[async_trait]
     impl RequestClassifier for TokenInputClassifier {
         fn required_request_inputs(&self) -> RequestInputs {
             self.inputs
+        }
+
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            let Some(events) = self.events.as_ref() else {
+                return;
+            };
+            let recorded = match event {
+                ClassifyEvent::Sent { request_id, worker } => {
+                    RecordedEvent::Sent(request_id, worker)
+                }
+                ClassifyEvent::Responding { .. } => return,
+                ClassifyEvent::Completed {
+                    request_id,
+                    worker,
+                    context_tokens,
+                } => RecordedEvent::Completed(request_id, worker, context_tokens),
+                ClassifyEvent::Aborted {
+                    request_id, worker, ..
+                } => RecordedEvent::Aborted(request_id, worker),
+            };
+            let _ = events.send(recorded);
         }
     }
 
@@ -1300,6 +1323,7 @@ mod tests {
         let none_rt = RequestClassifierRuntime::new(
             Box::new(TokenInputClassifier {
                 inputs: RequestInputs::NONE,
+                events: None,
             }),
             CancellationToken::new(),
         );
@@ -1319,6 +1343,7 @@ mod tests {
         let prompt_only_rt = RequestClassifierRuntime::new(
             Box::new(TokenInputClassifier {
                 inputs: RequestInputs::PROMPT_TOKENS,
+                events: None,
             }),
             CancellationToken::new(),
         );
@@ -1342,6 +1367,7 @@ mod tests {
         let output_only_rt = RequestClassifierRuntime::new(
             Box::new(TokenInputClassifier {
                 inputs: RequestInputs::OUTPUT_TOKENS,
+                events: None,
             }),
             CancellationToken::new(),
         );
@@ -1363,6 +1389,7 @@ mod tests {
         let both_rt = RequestClassifierRuntime::new(
             Box::new(TokenInputClassifier {
                 inputs: RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+                events: None,
             }),
             CancellationToken::new(),
         );
@@ -1378,8 +1405,10 @@ mod tests {
         let progress = classified.progress().clone();
         assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
 
+        lc.sent(WorkerWithDpRank::new(1, 0));
         lc.observe_output_token_ids(&[4, 5]);
         // Retry with exact already-observed suffix does not duplicate tokens.
+        lc.prepare_retry();
         lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5]));
         assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
         assert_eq!(progress.output_tokens(), vec![4, 5]);
@@ -1388,6 +1417,7 @@ mod tests {
         lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6]));
         assert_eq!(progress.output_tokens(), vec![4, 5, 6]);
 
+        lc.sent(WorkerWithDpRank::new(2, 0));
         lc.observe_output_token_ids(&[7]);
         lc.complete();
         // Post-terminal updates are ignored.
@@ -1406,11 +1436,17 @@ mod tests {
                 true,
             ),
         ] {
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
             let rt = RequestClassifierRuntime::new(
-                Box::new(TokenInputClassifier { inputs }),
+                Box::new(TokenInputClassifier {
+                    inputs,
+                    events: Some(event_tx),
+                }),
                 CancellationToken::new(),
             );
             let prompt = Arc::new(vec![10, 20, 30]);
+            let worker1 = WorkerWithDpRank::new(1, 0);
+            let worker2 = WorkerWithDpRank::new(2, 0);
             let mut lc = rt.begin_request(id).unwrap();
             lc.observe_prompt_tokens(&prompt);
             let classified = rt
@@ -1422,20 +1458,46 @@ mod tests {
                 .unwrap();
             let progress = classified.progress().clone();
 
-            // First attempt observes token A before a prefill failure discards it.
+            // First attempt sets initial context to 3, dispatches, and observes token A
+            // before a prefill failure discards A and parks the lifecycle for retry.
+            lc.observe_context_tokens(prompt.len());
+            lc.sent(worker1);
+            lc.observe_output_tokens(1);
             lc.observe_output_token_ids(&[101]);
             assert_eq!(progress.output_tokens(), vec![101]);
+            assert_eq!(progress.context_tokens(), 4);
 
-            // Retry replays the original prompt P with no generated suffix, then generates B.
+            lc.prepare_retry();
+
+            // Second attempt replays only the original 3-token prompt P, then generates B.
             lc.observe_prompt_tokens(&prompt);
+            lc.observe_context_tokens(prompt.len());
             assert!(progress.output_tokens().is_empty());
+            lc.sent(worker2);
+            lc.observe_output_tokens(1);
             lc.observe_output_token_ids(&[202]);
+            lc.complete();
 
             assert_eq!(progress.output_tokens(), vec![202]);
             assert_eq!(
                 progress.prompt_tokens(),
                 expect_prompt.then_some(prompt.as_slice())
             );
+            assert_eq!(progress.context_tokens(), 4);
+
+            assert_eq!(
+                event_rx.recv().await,
+                Some(RecordedEvent::Sent(id.to_string(), worker1))
+            );
+            assert_eq!(
+                event_rx.recv().await,
+                Some(RecordedEvent::Sent(id.to_string(), worker2))
+            );
+            assert_eq!(
+                event_rx.recv().await,
+                Some(RecordedEvent::Completed(id.to_string(), worker2, Some(4)))
+            );
+            assert!(event_rx.try_recv().is_err());
         }
     }
 
@@ -1444,6 +1506,7 @@ mod tests {
         let rt = RequestClassifierRuntime::new(
             Box::new(TokenInputClassifier {
                 inputs: RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+                events: None,
             }),
             CancellationToken::new(),
         );

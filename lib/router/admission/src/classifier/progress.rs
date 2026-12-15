@@ -87,6 +87,14 @@ impl RequestProgress {
         )
     }
 
+    /// Monotonic high-water mark of context tokens observed across all attempts of this
+    /// request.
+    ///
+    /// Because this value never decreases across retries, it can include tokens from a
+    /// discarded attempt that were not forwarded to the client. For logical work accounting
+    /// at completion, use [`super::ClassifyEvent::Completed`]'s `context_tokens` (which
+    /// resets to the expanded replay length on retry) or [`Self::prompt_tokens`] /
+    /// [`Self::output_tokens`] when opted in.
     #[inline]
     pub fn context_tokens(&self) -> usize {
         self.observed.context_tokens.load(Ordering::Relaxed)

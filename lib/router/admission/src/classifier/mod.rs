@@ -271,6 +271,11 @@ pub enum ClassifyEvent {
     Completed {
         request_id: String,
         worker: WorkerWithDpRank,
+        /// Final context token count of the completed attempt (expanded replay prompt plus
+        /// output tokens generated on that attempt). Resets on retry so discarded tokens
+        /// from an earlier attempt are not counted; use this for logical work accounting
+        /// rather than [`RequestProgress::context_tokens`], which is a monotonic high-water
+        /// mark across attempts.
         context_tokens: Option<usize>,
     },
     Aborted {
