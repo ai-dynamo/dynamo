@@ -10,15 +10,6 @@ use std::path::Path;
 
 use dynamo_frontend_protocols::TokenIdType;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImagePromptKind {
-    /// The planner's token layout replaces each image placeholder.
-    Planner,
-    /// Kimi-K3's renderer emits one structural `<|media_pad|>` per image, but
-    /// the backend replaces it with a dimension-bearing media block.
-    KimiK3,
-}
-
 pub use super::dmm::ImageRoutingProcessor;
 
 /// Runtime contract available to an exact-routing image processor.
@@ -28,16 +19,9 @@ pub(crate) enum ImageRoutingRuntime {
     VllmNativeGenerate,
 }
 
-/// Bundle of routing-side token info resolved from a model's HF JSON
-/// configs. All fields default to `None` when the corresponding lookup
-/// fails — callers disable the respective routing path without erroring.
-///
-/// Built by [`resolve_routing_tokens`]; reads `tokenizer_config.json` at
-/// most once.
+/// Routing-side token info from `tokenizer_config.json`, built by
+/// [`resolve_routing_tokens`].
 pub(crate) struct RoutingTokens {
-    /// Image-placeholder token id the chat template emits per image, from the
-    /// counter's planner. `None` disables MM-aware routing.
-    pub(crate) image_token_id: Option<TokenIdType>,
     /// `bos_token` string from `tokenizer_config.json` when
     /// `add_bos_token: true`. Caller encodes via its model tokenizer to
     /// produce the routing-side prepend id. `None` for models that don't
@@ -45,51 +29,27 @@ pub(crate) struct RoutingTokens {
     pub(crate) bos_token_string: Option<String>,
 }
 
-impl RoutingTokens {
-    /// Return the placeholder id when the static model prerequisites for exact
-    /// MM routing are available. The frontend applies runtime tokenizer and
-    /// prompt-validation gates separately.
-    pub(crate) fn exact_routing_image_token_id(
-        &self,
-        image_token_counter_available: bool,
-    ) -> Option<TokenIdType> {
-        self.image_token_id
-            .filter(|_| image_token_counter_available)
-    }
-}
-
-/// Resolve all routing-side token info from a model directory in a single
-/// pass. Reads `tokenizer_config.json` once for BOS. Replaces the
-/// in-`preprocessor.rs` `read_image_token_id_from_config` /
-/// `read_bos_token_from_config` helpers so config parsing lives next to
-/// the rest of the MM-routing token resolution. `counter` is the processor
-/// already selected for image-token counting, so counting and layout
-/// classification share one model-family selection.
-pub(crate) fn resolve_routing_tokens(
-    model_id: &str,
-    model_dir: &Path,
-    counter: Option<&ImageRoutingProcessor>,
-) -> RoutingTokens {
-    let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
-
-    let image_token_id = counter.map(ImageRoutingProcessor::placeholder_token_id);
-    // The MM router e2e test checks for this line at startup.
-    if let Some(token_id) = image_token_id {
-        tracing::debug!(
-            target: "mm_routing",
-            model_id = %model_id,
-            image_token_id = token_id,
-            "resolved image-placeholder token id"
-        );
-    }
-    let bos_token_string = tokenizer_config
+/// Read the BOS token from `tokenizer_config.json`.
+pub(crate) fn resolve_routing_tokens(model_dir: &Path) -> RoutingTokens {
+    let bos_token_string = read_json(model_dir, "tokenizer_config.json")
         .as_ref()
         .and_then(extract_bos_token_from_tokenizer_config);
+    RoutingTokens { bos_token_string }
+}
 
-    RoutingTokens {
+pub(crate) fn routing_placeholder_token_id(
+    model_id: &str,
+    counter: &ImageRoutingProcessor,
+) -> TokenIdType {
+    let image_token_id = counter.placeholder_token_id();
+    // The MM router e2e test checks for this line at startup.
+    tracing::debug!(
+        target: "mm_routing",
+        model_id = %model_id,
         image_token_id,
-        bos_token_string,
-    }
+        "resolved image-placeholder token id"
+    );
+    image_token_id
 }
 
 /// Resolve the worker-side placeholder id from static model prerequisites.
@@ -101,7 +61,7 @@ pub fn resolve_exact_routing_image_token_id(
     model_dir: &Path,
 ) -> Option<TokenIdType> {
     let counter = ImageRoutingProcessor::try_new(model_id, model_dir).ok()?;
-    resolve_routing_tokens(model_id, model_dir, Some(&counter)).exact_routing_image_token_id(true)
+    Some(routing_placeholder_token_id(model_id, &counter))
 }
 
 /// Read + parse a JSON file under `model_dir`. Warns on read or parse
@@ -245,11 +205,8 @@ mod tests {
         dmm::tests::write_nemotron_omni_configs(model_dir.path());
         let model_id = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8";
         let counter = ImageRoutingProcessor::try_new(model_id, model_dir.path()).unwrap();
-        let resolved = resolve_routing_tokens(model_id, model_dir.path(), Some(&counter));
 
         assert!(counter.uses_request_context_budget());
-        assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
-        assert_eq!(resolved.image_token_id, Some(18));
         assert_eq!(
             resolve_exact_routing_image_token_id(model_id, model_dir.path()),
             Some(18)
@@ -318,14 +275,7 @@ mod tests {
                 ImageRoutingProcessor::try_new("/models/internal-checkpoint", model_dir.path())
                     .unwrap();
 
-            assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::KimiK3);
-            let resolved = resolve_routing_tokens(
-                "/models/internal-checkpoint",
-                model_dir.path(),
-                Some(&counter),
-            );
-
-            assert_eq!(resolved.image_token_id, Some(163605));
+            assert!(counter.is_kimi_k3());
             assert_eq!(
                 resolve_exact_routing_image_token_id(
                     "/models/internal-checkpoint",

@@ -1581,7 +1581,7 @@ impl ImageRoutingInputs<'_> {
         }
         // Kimi's structural-token span in worker KV events is unverified.
         // Boundary blocks may need MM metadata this projection cannot supply.
-        if self.counter.routing_prompt_kind() == mm_routing::image::ImagePromptKind::KimiK3 {
+        if self.counter.is_kimi_k3() {
             return None;
         }
         let placeholder_count = token_ids
@@ -1668,16 +1668,13 @@ impl GenerateImageRouting {
                 &model_dir,
                 mm_routing::image::ImageRoutingRuntime::VllmNativeGenerate,
             )?;
-            let routing_tokens = mm_routing::image::resolve_routing_tokens(
-                mdc.source_path(),
-                &model_dir,
-                Some(&counter),
-            );
+            let routing_tokens = mm_routing::image::resolve_routing_tokens(&model_dir);
             // Generate must preserve the caller's supplied token sequence.
             if routing_tokens.bos_token_string.is_some() {
                 return Ok(None);
             }
-            let image_token_id = counter.placeholder_token_id();
+            let image_token_id =
+                mm_routing::image::routing_placeholder_token_id(mdc.source_path(), &counter);
             let tokenizer = tokenizer.map_or_else(|| mdc.tokenizer(), Ok)?;
             let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
             Ok(Some(Arc::new(Self {
@@ -3181,11 +3178,7 @@ impl OpenAIPreprocessor {
                         // One-shot config/tokenizer_config read for all
                         // routing-side token info. Parsing lives next to the
                         // spec resolution in the MM-routing module.
-                        let routing_tokens = mm_routing::image::resolve_routing_tokens(
-                            model_id,
-                            model_dir,
-                            counter.as_ref(),
-                        );
+                        let routing_tokens = mm_routing::image::resolve_routing_tokens(model_dir);
                         // Exact routing needs the counter, the placeholder id and a
                         // tokenizer that encodes the image prompt. The worker resolves
                         // the same static prerequisites; the frontend-issued MM UUID
@@ -3204,7 +3197,14 @@ impl OpenAIPreprocessor {
                                 .is_ok()
                         });
                         (
-                            routing_tokens.exact_routing_image_token_id(tokenizer_ok),
+                            counter
+                                .as_ref()
+                                .map(|counter| {
+                                    mm_routing::image::routing_placeholder_token_id(
+                                        model_id, counter,
+                                    )
+                                })
+                                .filter(|_| tokenizer_ok),
                             routing_tokens.bos_token_string,
                         )
                     };

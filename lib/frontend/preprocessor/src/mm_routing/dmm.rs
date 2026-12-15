@@ -23,7 +23,7 @@ use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::{EncodeSegment, Encoding, traits::Tokenizer};
 
-use super::image::{ImagePromptKind, ImageRoutingRuntime};
+use super::image::ImageRoutingRuntime;
 use super::{VideoRoutingInput, VideoRoutingReplacement};
 
 enum Planner {
@@ -213,12 +213,8 @@ impl ImageRoutingProcessor {
         Ok(())
     }
 
-    /// Return the backend-exact prompt shape of the planner's family.
-    pub(crate) fn routing_prompt_kind(&self) -> ImagePromptKind {
-        match self.planner {
-            Planner::KimiK3(_) => ImagePromptKind::KimiK3,
-            _ => ImagePromptKind::Planner,
-        }
+    pub(crate) fn is_kimi_k3(&self) -> bool {
+        matches!(self.planner, Planner::KimiK3(_))
     }
 
     /// The chat-template image placeholder.
@@ -714,11 +710,6 @@ pub(crate) mod tests {
             // transformers refuses an aspect ratio over 200.
             assert!(processor.count_tokens(1, 255).is_err(), "{model_type}");
             assert_eq!(
-                processor.routing_prompt_kind(),
-                ImagePromptKind::Planner,
-                "{model_type}"
-            );
-            assert_eq!(
                 resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
                 Some(image_token_id),
                 "{model_type}"
@@ -831,7 +822,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(processor.count_tokens(w, h).unwrap(), expected, "{w}x{h}");
         }
-        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             Some(163605)
@@ -902,7 +892,6 @@ pub(crate) mod tests {
         }
         // transformers refuses an aspect ratio over 200.
         assert!(processor.count_tokens(1, 255).is_err());
-        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             Some(151655)
@@ -939,7 +928,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(processor.count_tokens(w, h).unwrap(), expected);
         }
-        assert_eq!(processor.routing_prompt_kind(), ImagePromptKind::Planner);
         assert_eq!(
             resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
             Some(154854)
@@ -1242,7 +1230,6 @@ pub(crate) mod tests {
             ] {
                 assert_eq!(counter.count_tokens(w, h).unwrap(), expected);
             }
-            assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
             assert_eq!(
                 resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
                 Some(200054)
