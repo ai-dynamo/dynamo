@@ -916,7 +916,6 @@ async def test_oversized_paused_program_above_pause_threshold_does_not_repause(
     if waiter is not None:
         decision = await asyncio.wait_for(waiter, timeout=0.5)
         assert decision.assigned_replica_hint == (1, 0)
-        # The turn completes without a deferred pause.
         await router.after_request("p1", prompt_tokens=900, completion_tokens=0)
         assert router._table.programs["p1"].lifecycle == ProgramLifecycle.ACTIVE
         assert router._stat_pauses == pauses_before
