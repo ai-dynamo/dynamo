@@ -111,7 +111,7 @@ spec:
                 - '131072'
               env:
                 - name: MODEL_NAME
-                  value: /shared-model-cache/hub/models--nvidia--NVIDIA-Nemotron-3.5-Decision-8B-BF16/snapshots/c335fa3a3bdd713ada7e8db0926be2b85e398682
+                  value: /shared-model-cache/hub/models--nvidia--NVIDIA-Nemotron-3.5-Decision-8B-BF16/snapshots/23d5cfcfa6df559b92b1d4be81c7d980055f829e
                 - name: SERVED_MODEL_NAME
                   value: nemotron-decision
                 - name: HF_HUB_OFFLINE

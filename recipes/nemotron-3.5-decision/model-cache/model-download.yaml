@@ -49,11 +49,11 @@ spec:
             - name: MODEL_NAME
               value: nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4
             - name: MODEL_REVISION
-              value: 03bc2f39311ecac1e7d6d519a0cc2e3136371203
+              value: ef1a265d1bb1cf78685ef48cf249a9e3e0b28535
             - name: BF16_MODEL_NAME
               value: nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16
             - name: BF16_MODEL_REVISION
-              value: c335fa3a3bdd713ada7e8db0926be2b85e398682
+              value: 23d5cfcfa6df559b92b1d4be81c7d980055f829e
             - name: HF_HOME
               value: /shared-model-cache
             - name: HF_XET_HIGH_PERFORMANCE
