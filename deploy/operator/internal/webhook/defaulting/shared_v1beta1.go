@@ -17,6 +17,9 @@ type dynamoComponentDeploymentSharedSpecDefaultOptions struct {
 	provider               string
 	providerSelected       bool
 	providerMinimum        bool
+	// storedReplicas is the stored object's replica count for this component on
+	// UPDATE, and nil on CREATE or when the stored object has no count for it.
+	storedReplicas *int32
 }
 
 func defaultDynamoComponentDeploymentSharedSpec(
@@ -32,8 +35,14 @@ func defaultDynamoComponentDeploymentSharedSpec(
 		)
 	}
 
+	// The scaling adapter owns an adapter-managed count, so an UPDATE that omits it
+	// keeps the stored count; every other omitted count defaults to 1.
 	if opts.defaultReplicas && !component.IsLPX() && component.Replicas == nil {
-		component.Replicas = new(int32(1))
+		if component.ScalingAdapter != nil && opts.storedReplicas != nil {
+			component.Replicas = new(*opts.storedReplicas)
+		} else {
+			component.Replicas = new(int32(1))
+		}
 	}
 	if opts.providerSelected && opts.provider == consts.WorkloadProviderGrove &&
 		!opts.providerMinimum && component.MinAvailable == nil {
