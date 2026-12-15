@@ -1,34 +1,126 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 name: CodeQL
 
+# Switch the repository from default to advanced CodeQL setup at rollout.
 on:
+  push:
+    branches: ['**']
   pull_request:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   codeql:
-    name: Analyze Codebase
+    name: Analyze (${{ matrix.language }})
+    if: github.event_name != 'push' || github.ref_protected || github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read
+      packages: read
       security-events: write
 
     strategy:
       fail-fast: false
       matrix:
-        language: [ 'python' ]
+        include:
+          - language: actions
+            build-mode: none
+          - language: c-cpp
+            build-mode: none
+          - language: go
+            build-mode: autobuild
+          - language: javascript-typescript
+            build-mode: none
+          - language: python
+            build-mode: none
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
 
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@42947a340483f03ba47bb1a039b2c519aab3df85  # v3.37.8
+      - name: Setup Go
+        if: matrix.language == 'go'
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
         with:
-            languages: ${{matrix.language}}
-            queries: +security-and-quality
+          go-version-file: deploy/operator/go.mod
+          cache-dependency-path: '**/go.sum'
+
+      - name: Initialize CodeQL
+        id: codeql
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: security-extended
+          dependency-caching: true
+
+      - name: Autobuild Go
+        if: matrix.language == 'go'
+        uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@42947a340483f03ba47bb1a039b2c519aab3df85  # v3.37.8
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
         with:
-            category: "/language:${{matrix.language}}"
+          category: /language:${{ matrix.language }}
 
+  codeql-rust:
+    name: Analyze (rust)
+    if: github.event_name != 'push' || github.ref_protected || github.ref_name == github.event.repository.default_branch
+    runs-on:
+      group: Fastchecker
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Configure Rust extractor cache
+        id: rust-cache
+        shell: bash
+        run: |
+          if (( $(nproc) < 8 )); then
+            echo '::error::Rust CodeQL requires an eight-vCPU runner.'
+            exit 1
+          fi
+          toolchain=$(rustc --version --verbose | sha256sum | cut -d ' ' -f 1)
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET_DIR=$RUNNER_TEMP/codeql-rust-target" >> "$GITHUB_ENV"
+
+      - name: Initialize CodeQL
+        id: codeql
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          languages: rust
+          build-mode: none
+          queries: security-extended
+          threads: 8
+
+      - name: Restore Cargo cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            ${{ runner.temp }}/codeql-rust-target
+          key: codeql-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-cache.outputs.toolchain }}-${{ steps.codeql.outputs.codeql-version }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.sha }}
+          restore-keys: |
+            codeql-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-cache.outputs.toolchain }}-${{ steps.codeql.outputs.codeql-version }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}-
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          category: /language:rust
