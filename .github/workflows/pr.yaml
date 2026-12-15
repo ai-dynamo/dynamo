@@ -690,6 +690,16 @@ jobs:
       actions: read
     secrets: inherit
 
+  vllm-cuda135-copy-to-acr:
+    name: vllm-runtime-cuda135
+    needs: [vllm-cuda135-build]
+    uses: $/.github/workflows/shared-copy.yml
+    with:
+      target_tag_plain: ${{ format('{0}-rubin-cuda135', needs.vllm-cuda135-build.outputs.target_tag_plain) }}
+      cuda_version: '["13.5"]'
+      copy_timeout_minutes: 20
+    secrets: inherit
+
   sglang-efa-build:
     name: sglang-runtime-efa
     needs: [changed-files]
