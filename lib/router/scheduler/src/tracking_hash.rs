@@ -17,8 +17,9 @@ use zeroize::Zeroizing;
 use crate::identity::RoutingPartitionRef;
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::{
-    BlockHashOptions, complete_block_count, compute_block_hash_for_seq, compute_seq_hash_for_block,
-    compute_seq_hash_for_tokens_with_seeds,
+    BlockHashOptions, complete_block_count, compute_block_hash_for_seq,
+    compute_block_hash_for_seq_with_seed, compute_next_seq_hash_with_seed,
+    compute_seq_hash_for_block, compute_seq_hash_for_tokens_with_seeds,
 };
 
 pub const KEY_SIZE: usize = 32;
@@ -91,6 +92,37 @@ impl Clone for TrackingHashConfig {
     }
 }
 
+/// Request-scoped keyed hashing for incrementally extending a logical prompt.
+pub struct KeyedTrackingHash {
+    block_seed: u64,
+    chain_seed: u64,
+}
+
+impl KeyedTrackingHash {
+    /// Extend the chain by one complete token window, using the same encoding as prompt hashing.
+    pub fn extend(
+        &self,
+        window: &[u32],
+        block_size: u32,
+        options: BlockHashOptions<'_>,
+        parent: Option<SequenceHash>,
+    ) -> Option<(LocalBlockHash, SequenceHash)> {
+        if block_size == 0 || window.len() != block_size as usize + options.lookahead() {
+            return None;
+        }
+        let block =
+            compute_block_hash_for_seq_with_seed(window, block_size, options, self.block_seed)
+                .into_iter()
+                .next()?;
+        Some((
+            block,
+            parent.map_or(block.0, |p| {
+                compute_next_seq_hash_with_seed(p, block, self.chain_seed)
+            }),
+        ))
+    }
+}
+
 /// Runtime tracking-hash state. Secret bytes are intentionally excluded from
 /// serialization and debug output.
 pub struct TrackingHashContext {
@@ -132,10 +164,25 @@ impl TrackingHashContext {
         self.key_id.as_deref()
     }
 
+    /// Resolve the keyed block and chain computation once per streamed request.
+    pub fn keyed_tracking_hash(
+        &self,
+        scope: TrackingHashScope<'_>,
+        options: BlockHashOptions<'_>,
+    ) -> Option<KeyedTrackingHash> {
+        (self.algorithm == TrackingHashAlgorithm::KeyedXxh3V1).then(|| {
+            let (block_seed, chain_seed) = self.derive_seeds(scope, options);
+            KeyedTrackingHash {
+                block_seed,
+                chain_seed,
+            }
+        })
+    }
+
     /// Compute sequence identities for active tracking. Public mode may reuse
     /// already-computed public block hashes; keyed mode must hash canonical
     /// block bytes under its derived block seed.
-    pub(crate) fn compute_sequence_hashes(
+    pub fn compute_sequence_hashes(
         &self,
         scope: TrackingHashScope<'_>,
         tokens: &[u32],
@@ -179,11 +226,7 @@ impl TrackingHashContext {
         assume_kv_reuse: bool,
         precomputed_public_block_hashes: Option<&[LocalBlockHash]>,
     ) -> Vec<SequenceHash> {
-        let num_blocks = complete_block_count(
-            tokens.len(),
-            scope.block_size,
-            options.is_eagle.unwrap_or(false),
-        );
+        let num_blocks = complete_block_count(tokens.len(), scope.block_size, options.lookahead());
         if num_blocks == 0 {
             return Vec::new();
         }
@@ -212,10 +255,12 @@ impl TrackingHashContext {
         frame_fixed(&mut hasher, 4, &scope.block_size.to_le_bytes());
         frame_optional_string(&mut hasher, 5, normalize_optional(options.cache_namespace));
         frame_optional_string(&mut hasher, 6, normalize_optional(options.lora_name));
+        // One byte per lookahead keeps the legacy Eagle flag encoding: plain is
+        // `[0]` and the one-token window is `[1]`.
         frame_fixed(
             &mut hasher,
             7,
-            &[u8::from(options.is_eagle.unwrap_or(false))],
+            &[u8::try_from(options.lookahead()).unwrap_or(u8::MAX)],
         );
 
         let digest = hasher.finalize();
@@ -295,6 +340,38 @@ mod tests {
                 Some(&public_blocks),
             ),
             compute_seq_hash_for_block(&public_blocks)
+        );
+    }
+
+    #[test]
+    fn incremental_hash_requires_one_complete_window() {
+        let (_, config) = keyed_config("test", &[1; KEY_SIZE]);
+        let context = TrackingHashContext::new(config);
+        let options = BlockHashOptions::default();
+        let keyed = context
+            .keyed_tracking_hash(scope("model", "group"), options)
+            .unwrap();
+        assert!(keyed.extend(&[], 0, options, None).is_none());
+        assert!(keyed.extend(&[1], 2, options, None).is_none());
+        assert!(keyed.extend(&[1, 2], 2, options, None).is_some());
+        let lookahead = BlockHashOptions {
+            lookahead_tokens: Some(2),
+            ..options
+        };
+        assert!(keyed.extend(&[1, 2, 3], 2, lookahead, None).is_none());
+        assert!(keyed.extend(&[1, 2, 3, 4], 2, lookahead, None).is_some());
+        assert!(
+            keyed
+                .extend(
+                    &[1, 2],
+                    2,
+                    BlockHashOptions {
+                        lookahead_tokens: Some(1),
+                        ..options
+                    },
+                    None
+                )
+                .is_none()
         );
     }
 
@@ -407,7 +484,7 @@ mod tests {
                 scope("model-a", "group-a"),
                 &tokens,
                 BlockHashOptions {
-                    is_eagle: Some(true),
+                    lookahead_tokens: Some(1),
                     ..Default::default()
                 },
                 None,
@@ -449,7 +526,7 @@ mod tests {
             scope("model", "default"),
             &tokens,
             BlockHashOptions {
-                is_eagle: Some(true),
+                lookahead_tokens: Some(1),
                 ..Default::default()
             },
             None,

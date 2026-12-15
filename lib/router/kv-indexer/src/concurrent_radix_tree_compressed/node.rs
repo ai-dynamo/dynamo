@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use rustc_hash::FxHashMap;
 
+use super::ConcurrentRadixTreeCompressed;
 use super::children::{ChildInsertResult, NodeChildren};
 use super::state::CrtcNodeState;
 use super::types::*;
@@ -46,6 +47,25 @@ pub(super) struct Node {
     anchor: bool,
     state: RwLock<CrtcNodeState>,
     children: NodeChildren,
+}
+
+impl ConcurrentRadixTreeCompressed {
+    /// The raw listener registry has stopped all native writers and retired their ranks.
+    /// A reader may still hold a dead edge. Detach it before new stores can re-cover
+    /// its native block IDs. Keep the entire tree if it still has any live coverage.
+    pub(crate) fn discard_retired_native_roots(&self) -> bool {
+        if !self.anchor_nodes.is_empty() {
+            return false;
+        }
+        let root = &self.root;
+        let _gate = root.shape_gate.write();
+        let mut retired = true;
+        root.children.for_each_child(|_, child| {
+            retired = retired && child.is_holderless() && !child.has_children();
+        });
+        root.clear_children_if_unreachable(retired);
+        retired
+    }
 }
 
 impl Node {
@@ -654,12 +674,23 @@ impl Node {
         let edge_len = state.edge.len();
         let walk_len = edge_len.min(input.sequence.len() - input.seq_pos);
 
+        // The child lookup already matched the first block hash.
         let mut edge_match_len = 1;
         for i in 1..walk_len {
             if state.edge[i].0 != input.sequence.at(input.seq_pos + i) {
                 break;
             }
             edge_match_len += 1;
+        }
+        // One call per edge, with the matched blocks as a slice.
+        if let Some(observer) = input.observer.as_deref_mut() {
+            observer.observe_edge(crate::MatchEdge {
+                full_workers: &state.full_edge_workers,
+                worker_cutoffs: &state.worker_cutoffs,
+                first_node: input.first_node,
+                first_position: input.seq_pos + 1,
+                blocks: &state.edge[..edge_match_len],
+            });
         }
 
         let edge_hash_at = |depth: usize| -> ExternalSequenceBlockHash {

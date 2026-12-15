@@ -13,14 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Optional
 
 from dynamo.planner.config.backend_components import WORKER_COMPONENT_NAMES
 from dynamo.planner.config.defaults import SubComponentType
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -89,98 +86,3 @@ def build_worker_info_from_defaults(
             component_name=names.decode_worker_component_name,
             endpoint=names.decode_worker_endpoint,
         )
-
-
-def resolve_worker_info(
-    backend: str,
-    require_prefill: bool,
-    require_decode: bool,
-    connector: Any = None,
-    config_model_name: str = "",
-    no_operation: bool = False,
-) -> tuple[WorkerInfo, WorkerInfo]:
-    """Build WorkerInfo for prefill/decode and resolve model name.
-
-    If the connector has a ``get_worker_info`` method (KubernetesConnector),
-    MDC is queried first with fallback to DGD container-arg parsing, then
-    hard-coded defaults.  Otherwise hard-coded defaults are used directly.
-
-    The resolved model name is written into both WorkerInfo objects so callers
-    can read it from either ``prefill_info.model_name`` or
-    ``decode_info.model_name``.
-
-    Returns:
-        (prefill_worker_info, decode_worker_info)
-    """
-    can_query_mdc = connector is not None and hasattr(connector, "get_worker_info")
-
-    # --- Build WorkerInfo ---
-    prefill_info = WorkerInfo()
-    decode_info = WorkerInfo()
-
-    if can_query_mdc:
-        if require_prefill:
-            prefill_info = connector.get_worker_info(SubComponentType.PREFILL, backend)
-        if require_decode:
-            decode_info = connector.get_worker_info(SubComponentType.DECODE, backend)
-    else:
-        if require_prefill:
-            prefill_info = build_worker_info_from_defaults(
-                backend, SubComponentType.PREFILL
-            )
-        if require_decode:
-            decode_info = build_worker_info_from_defaults(
-                backend, SubComponentType.DECODE
-            )
-
-    if require_prefill:
-        logger.info(f"Prefill WorkerInfo: {prefill_info.summary()}")
-    if require_decode:
-        logger.info(f"Decode WorkerInfo: {decode_info.summary()}")
-
-    # Cross-validate model names
-    p_model = prefill_info.model_name
-    d_model = decode_info.model_name
-    if (
-        require_prefill
-        and require_decode
-        and p_model
-        and d_model
-        and p_model != d_model
-    ):
-        logger.warning(
-            f"Model name mismatch between prefill ({p_model}) and "
-            f"decode ({d_model}) WorkerInfo"
-        )
-
-    # --- Resolve model name and write back into both WorkerInfo ---
-    if no_operation:
-        if not config_model_name:
-            raise ValueError(
-                "Model name is required in no-operation mode. "
-                "Please set model_name in the config."
-            )
-        model_name = config_model_name
-    else:
-        mdc_model = decode_info.model_name or prefill_info.model_name
-        if mdc_model:
-            model_name = mdc_model
-            logger.info(f"Using model name from MDC: {model_name}")
-        elif can_query_mdc:
-            model_name = connector.get_model_name(
-                require_prefill=require_prefill,
-                require_decode=require_decode,
-            )
-            logger.info(f"Detected model name from DGD container args: {model_name}")
-        elif config_model_name:
-            model_name = config_model_name
-            logger.info(f"Using model name from config: {model_name}")
-        else:
-            raise ValueError(
-                "Could not determine model name. Please set model_name in the config."
-            )
-
-    prefill_info.model_name = model_name
-    decode_info.model_name = model_name
-
-    return prefill_info, decode_info

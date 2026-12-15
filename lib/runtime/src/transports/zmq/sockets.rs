@@ -5,9 +5,9 @@
 //! publishers and listeners share.
 
 use super::{MultipartMessage, ipv6_option_for};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tmq::{
-    Context, Multipart, SocketBuilder,
+    AsZmqSocket, Context, Multipart, SocketBuilder,
     pull::{Pull, pull},
     subscribe::{Subscribe, subscribe},
 };
@@ -49,6 +49,20 @@ where
     T: tmq::FromZmqSocket<T>,
 {
     configure_common_builder(builder).set_sndtimeo(ZMQ_SNDTIMEOUT_MS)
+}
+
+/// Connect an existing socket to another peer with the address family of that endpoint.
+pub fn connect_zmq_socket(socket: &impl AsZmqSocket, endpoint: &str) -> Result<()> {
+    let ipv6 = ipv6_option_for(endpoint)?;
+    let socket = socket.get_socket();
+    // ZMQ snapshots this option per connection; keep hostname resolution on IPv4.
+    socket
+        .set_ipv6(ipv6)
+        .with_context(|| format!("Failed to set ZMQ_IPV6 for {endpoint}"))?;
+    socket
+        .connect(endpoint)
+        .with_context(|| format!("Failed to connect ZMQ socket to {endpoint}"))?;
+    Ok(())
 }
 
 pub async fn connect_sub_socket(endpoint: &str, topic: Option<&str>) -> Result<SubSocket> {

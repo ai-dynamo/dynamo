@@ -112,9 +112,6 @@ pub trait AsyncTransportEngine<T: Data + PipelineIO, U: Data + PipelineIO>:
 mod sealed {
     use super::*;
 
-    #[allow(dead_code)]
-    pub struct Token;
-
     pub trait Connectable {
         type DataType: Data;
     }
