@@ -163,20 +163,18 @@ mod tests {
     async fn health_require_model_tracks_worker_set_readiness_and_drain() {
         let core = FrontendCore::new(Default::default()).unwrap();
         let router = core.handle().build_system_routes(&[]).unwrap().router;
-        let probe = |path: &'static str| {
+        let probe = |path: &str| {
             let router = router.clone();
-            async move {
-                router
-                    .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                    .await
-                    .unwrap()
-                    .status()
-            }
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            async move { router.oneshot(request).await.unwrap().status() }
         };
-        let require_model = "/health?require_model=true";
+        let health_path =
+            std::env::var("DYN_HTTP_SVC_HEALTH_PATH").unwrap_or_else(|_| "/health".to_string());
+        let require_model = format!("{health_path}?require_model=true");
+        let ignore_model = format!("{health_path}?require_model=false");
 
-        assert_eq!(probe("/health").await, StatusCode::OK);
-        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe(&health_path).await, StatusCode::OK);
+        assert_eq!(probe(&require_model).await, StatusCode::SERVICE_UNAVAILABLE);
 
         let add_worker_set = |key: &str, role, peer| {
             let mut card = ModelDeploymentCard::default();
@@ -190,18 +188,18 @@ mod tests {
         };
 
         add_worker_set("decode", WorkerType::Decode, WorkerType::Prefill);
-        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe(&require_model).await, StatusCode::SERVICE_UNAVAILABLE);
 
         add_worker_set("prefill", WorkerType::Prefill, WorkerType::Decode);
-        assert_eq!(probe(require_model).await, StatusCode::OK);
+        assert_eq!(probe(&require_model).await, StatusCode::OK);
 
         core.catalog().remove_worker_set("llama", "prefill");
-        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(probe("/health?require_model=false").await, StatusCode::OK);
+        assert_eq!(probe(&require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe(&ignore_model).await, StatusCode::OK);
 
         add_worker_set("prefill", WorkerType::Prefill, WorkerType::Decode);
-        assert_eq!(probe(require_model).await, StatusCode::OK);
+        assert_eq!(probe(&require_model).await, StatusCode::OK);
         core.lifecycle_controller().start_draining();
-        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe(&require_model).await, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
