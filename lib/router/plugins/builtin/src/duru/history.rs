@@ -1,12 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Per-session canonical block-hash history for eviction-immune standalone (`T_alone`) accounting.
-//!
-//! Each canonical `SequenceHash` chains every preceding block's hash along with LoRA,
-//! `cache_namespace`, and multimodal metadata, so a prefix match against a session's own prior
-//! `(prompt + output)` block hashes is simply the leading run of prompt hashes present in the
-//! session's set. Branches receive reuse credit at KV-block granularity while retained.
+//! Duru estimates standalone prefix reuse from a session's own prompt and output tokens.
+//! Each complete block includes its predecessor's hash, so a shared suffix after a
+//! divergence cannot earn credit. These hashes are local to the classifier.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -118,7 +115,7 @@ impl SessionBlockHistory {
         root_id
     }
 
-    /// Record the canonical block hashes materialized during a turn (prompt + streamed output)
+    /// Record the block hashes materialized during a turn (prompt + streamed output)
     /// and release the turn's active reference.
     pub fn finish_turn(
         &mut self,

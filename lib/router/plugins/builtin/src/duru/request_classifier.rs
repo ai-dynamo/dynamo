@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -43,14 +44,26 @@ enum DuruClassifierError {
 #[derive(Debug)]
 struct RequestMeta {
     root_id: String,
-    // Logical length excludes multimodal padding counted in the worker's input length.
     prompt_tokens: usize,
+    routing_tokens: usize,
+    prompt_hashes: Vec<u64>,
     standalone_cached_tokens: usize,
     // Logical context already charged to W, updated under the classifier state lock.
     accounted_context: Cell<usize>,
 }
 
 impl RequestMeta {
+    fn logical_context(&self, progress: &RequestProgress) -> usize {
+        let context = progress.context_tokens();
+        // Until output overtakes routing padding, the high-water mark hides short replies.
+        if self.prompt_tokens < self.routing_tokens && context == self.routing_tokens {
+            return self
+                .prompt_tokens
+                .saturating_add(progress.output_tokens().len());
+        }
+        context
+    }
+
     fn take_work(&self, observed: usize, shared: &SharedState) -> f64 {
         let previous = self.accounted_context.get();
         if observed <= previous {
@@ -100,10 +113,7 @@ impl DuruInnerState {
             let meta = &mut request.meta;
             meta.standalone_cached_tokens = self.history.cached_tokens(
                 &request.session_id,
-                request
-                    .progress
-                    .prompt_sequence_hashes()
-                    .unwrap_or_default(),
+                &meta.prompt_hashes,
                 meta.prompt_tokens,
                 block_size,
             );
@@ -122,7 +132,7 @@ impl DuruInnerState {
                 .map(|request| {
                     request
                         .meta
-                        .take_work(request.progress.context_tokens(), shared)
+                        .take_work(request.meta.logical_context(&request.progress), shared)
                 })
                 .sum::<f64>();
             if work > 0.0 {
@@ -142,7 +152,7 @@ impl DuruInnerState {
         for request in self.ta.in_flight_requests() {
             let work = request
                 .meta
-                .take_work(request.progress.context_tokens(), shared);
+                .take_work(request.meta.logical_context(&request.progress), shared);
             if work > 0.0 {
                 self.live_u.record_work(&request.meta.root_id, work, now);
             }
@@ -160,6 +170,7 @@ struct SharedState {
     config: DuruConfig,
     cost_model: CostModel,
     block_size: usize,
+    hash_builder: RandomState,
     state: Mutex<DuruInnerState>,
     capacity_cache: WorkerCapacityCache,
     recheck: OnceLock<DispatchRecheck>,
@@ -182,6 +193,7 @@ impl SharedState {
             config,
             cost_model,
             block_size,
+            hash_builder: RandomState::new(),
             state: Mutex::new(DuruInnerState {
                 ta,
                 live_u: LiveU::new(initial_capacity),
@@ -193,6 +205,45 @@ impl SharedState {
             capacity_cache: WorkerCapacityCache::new(capacity_provider),
             recheck: OnceLock::new(),
         }
+    }
+
+    fn block_hashes(&self, tokens: &[u32], prefix: &[u64]) -> Vec<u64> {
+        let Some(limit) = self
+            .config
+            .max_history_tokens_per_session
+            .checked_div(self.block_size)
+        else {
+            return Vec::new();
+        };
+        let mut parent = prefix.last().copied();
+        tokens
+            .chunks_exact(self.block_size)
+            .take(limit.saturating_sub(prefix.len()))
+            .map(|block| {
+                let hash = self.hash_builder.hash_one((parent, block));
+                parent = Some(hash);
+                hash
+            })
+            .collect()
+    }
+
+    fn output_hashes(&self, meta: &RequestMeta, progress: &RequestProgress) -> Vec<u64> {
+        let Some(prompt) = progress
+            .prompt_tokens()
+            .filter(|ids| ids.len() == meta.routing_tokens)
+        else {
+            return Vec::new();
+        };
+        let covered = meta.prompt_hashes.len() * self.block_size;
+        if self.block_size == 0
+            || self.config.max_history_tokens_per_session - covered < self.block_size
+        {
+            return Vec::new();
+        }
+        // Take one snapshot after retry reconciliation. Output may finish the prompt's last block.
+        let mut output = progress.output_tokens();
+        output.splice(..0, prompt[covered..].iter().copied());
+        self.block_hashes(&output, &meta.prompt_hashes)
     }
 
     fn capacity(&self, snapshot: &WorkerCapacitySnapshot) -> f64 {
@@ -250,7 +301,7 @@ impl RequestClassifier for DuruClassifier {
     }
 
     fn required_request_inputs(&self) -> RequestInputs {
-        RequestInputs::OUTPUT_HASHES
+        RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
     }
 
     fn classify(
@@ -270,8 +321,15 @@ impl RequestClassifier for DuruClassifier {
         let session_id = session.session_id().to_owned();
         let session_final = session.session_final() == Some(true);
         let progress = request.progress();
-        let prompt_tokens = progress.context_tokens();
-        let prompt_hashes = progress.prompt_sequence_hashes().unwrap_or_default();
+        let prompt_tokens = progress
+            .prompt_tokens()
+            .map_or_else(|| progress.context_tokens(), <[u32]>::len);
+        // A length mismatch can indicate multimodal expansion or padding. Token IDs
+        // alone do not identify the media, so skip reuse credit for that prompt.
+        let prompt_hashes = progress
+            .prompt_tokens()
+            .filter(|ids| ids.len() == info.isl_tokens())
+            .map_or_else(Vec::new, |ids| self.inner.block_hashes(ids, &[]));
         let registration = RequestRegistration::new(
             request_id.to_owned(),
             session_id.clone(),
@@ -296,7 +354,7 @@ impl RequestClassifier for DuruClassifier {
                 .register_with_meta(registration, now, || {
                     let standalone_cached_tokens = history.begin_turn(
                         &session_id,
-                        prompt_hashes,
+                        &prompt_hashes,
                         prompt_tokens,
                         self.inner.block_size,
                         now,
@@ -305,7 +363,9 @@ impl RequestClassifier for DuruClassifier {
                         history.resolve_root_id(session, self.inner.explicit_root(session));
                     RequestMeta {
                         root_id,
+                        prompt_hashes,
                         prompt_tokens,
+                        routing_tokens: info.isl_tokens(),
                         standalone_cached_tokens,
                         accounted_context: Cell::new(prompt_tokens),
                     }
@@ -368,26 +428,22 @@ impl RequestClassifier for DuruClassifier {
                 && let Some(request) = inner.ta.requests.get(id)
             {
                 let meta = &request.meta;
-                let observed = request
-                    .progress
-                    .context_tokens()
+                let observed = meta
+                    .logical_context(&request.progress)
                     .max(context_tokens.unwrap_or(0));
                 let remaining = meta.take_work(observed, &self.inner);
                 if remaining > 0.0 {
                     inner.live_u.record_work(&meta.root_id, remaining, now);
                 }
                 let record_hashes = completed || observed > meta.prompt_tokens;
-                let output_hashes = if record_hashes {
-                    request.progress.output_sequence_hashes()
+                let output_hashes = if record_hashes && !request.session_final {
+                    self.inner.output_hashes(meta, &request.progress)
                 } else {
                     Vec::new()
                 };
                 inner.history.finish_turn(
                     &request.session_id,
-                    request
-                        .progress
-                        .prompt_sequence_hashes()
-                        .unwrap_or_default(),
+                    &meta.prompt_hashes,
                     &output_hashes,
                     record_hashes,
                     request.session_final,
@@ -459,10 +515,7 @@ impl DispatchGate for DuruGate {
                         let meta = &request.meta;
                         let cached = inner.history.cached_tokens(
                             session,
-                            request
-                                .progress
-                                .prompt_sequence_hashes()
-                                .unwrap_or_default(),
+                            &meta.prompt_hashes,
                             meta.prompt_tokens,
                             self.inner.block_size,
                         );
@@ -825,15 +878,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn standalone_block_history_credits_only_uncached_work() {
-        check_padded_turn(false).await;
+        check_streamed_turn(false, 33).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn aborted_padded_turn_credits_generated_output() {
-        check_padded_turn(true).await;
+    async fn aborted_turn_credits_generated_output() {
+        check_streamed_turn(true, 33).await;
     }
 
-    async fn check_padded_turn(abort: bool) {
+    #[tokio::test(start_paused = true)]
+    async fn routing_padding_does_not_hide_short_replies_or_earn_prefix_credit() {
+        check_streamed_turn(false, 64).await;
+        check_streamed_turn(true, 64).await;
+    }
+
+    async fn check_streamed_turn(abort: bool, routing_tokens: usize) {
         use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
         use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
         use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
@@ -846,7 +905,7 @@ mod tests {
         });
         assert_eq!(
             classifier.required_request_inputs(),
-            RequestInputs::OUTPUT_HASHES
+            RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
         );
         let shared = Arc::clone(&classifier.inner);
         let cancel = CancellationToken::new();
@@ -869,20 +928,20 @@ mod tests {
             )
         };
 
-        // Turn 1: 33 prompt tokens (2 full blocks), padded to 48 for routing.
+        // Fifteen output tokens complete the block started by the 33rd prompt token.
         let mut first = scheduler.begin_request_lifecycle("r1").unwrap().unwrap();
         first.observe_context_tokens(33);
-        first.observe_prompt_sequence_hashes(vec![100, 200]);
+        first.observe_prompt_tokens(&Arc::new((0..33).collect()));
         scheduler
-            .schedule_request_admitted(turn("r1", 48))
+            .schedule_request_admitted(turn("r1", routing_tokens))
             .await
             .unwrap();
         first.sent(WorkerWithDpRank::new(1, 0));
         first.observe_output_tokens(15);
-        first.observe_output_sequence_hashes([300]);
+        first.observe_output_token_ids(&(33..48).collect::<Vec<_>>());
         // Classify the continuation before its predecessor has completed.
         let mut second = scheduler.begin_request_lifecycle("r2").unwrap().unwrap();
-        second.observe_prompt_sequence_hashes(vec![100, 200, 300, 400]);
+        second.observe_prompt_tokens(&Arc::new((0..64).collect()));
         let request = turn("r2", 64);
         let queued = tokio::spawn({
             let scheduler = Arc::clone(&scheduler);
@@ -922,7 +981,7 @@ mod tests {
             shared.state.lock().ta.requests["r2"]
                 .meta
                 .standalone_cached_tokens,
-            48
+            if routing_tokens == 33 { 48 } else { 0 }
         );
         cancel.cancel();
     }
