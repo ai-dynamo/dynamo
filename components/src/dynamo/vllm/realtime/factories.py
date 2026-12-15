@@ -33,14 +33,15 @@ ChatCompletionFactory = Callable[
 #: Prefill cumulative user-text updates alongside committed chat history, and
 #: return the engine request holding that prefix once updates end. Cancellation
 #: must complete engine cleanup before returning. Takes the same tool options as
-#: ``ChatCompletionFactory`` so both render one prefix. The last argument reports
-#: a commit; after it, feed nothing: the answer sends what the held request lacks.
+#: ``ChatCompletionFactory`` so both render one prefix. The last argument is set
+#: on commit; after it, feed nothing and return promptly: the answer sends what the
+#: held request lacks.
 TextPrefillFactory = Callable[
     [
         list[dict[str, Any]],
         AsyncGenerator[str, None],
         dict[str, Any],
-        Callable[[], bool],
+        asyncio.Event,
     ],
     Coroutine[Any, Any, "HeldTextRequest | None"],
 ]
@@ -481,7 +482,7 @@ def build_realtime_text_factories(
         messages: list[dict[str, Any]],
         updates: AsyncGenerator[str, None],
         tool_options: dict[str, Any],
-        committed: Callable[[], bool],
+        committed: asyncio.Event,
     ) -> HeldTextRequest | None:
         held: HeldTextRequest | None = None
         try:
@@ -489,18 +490,35 @@ def build_realtime_text_factories(
                 text = text[: text.rfind(" ") + 1].rstrip()
                 if not text:
                     continue
-                token_ids, request = await render_tokens(
-                    [*messages, {"role": "user", "content": text}],
-                    tool_options,
+                render = asyncio.ensure_future(
+                    render_tokens(
+                        [*messages, {"role": "user", "content": text}],
+                        tool_options,
+                    )
                 )
+                # A commit makes this render obsolete, so the handoff must not wait
+                # for it. Its result is never read once committed, so it cannot
+                # feed or close ``held``; the callback only marks a late error seen.
+                render.add_done_callback(
+                    lambda task: task.cancelled() or task.exception()
+                )
+                commit = asyncio.ensure_future(committed.wait())
+                try:
+                    await asyncio.wait(
+                        (render, commit), return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    commit.cancel()
+                    render.cancel()
                 # Once committed, the answer sends the rest; feeding now adds an engine
                 # step it waits on. Recheck after every await before feed().
-                if committed():
+                if committed.is_set():
                     break
+                token_ids, request = render.result()
                 if held is not None and not held.extends(token_ids):
                     await held.close()
                     held = None
-                    if committed():
+                    if committed.is_set():
                         break
                 if held is None:
                     # EngineCore's decoder needs a bool here; resolve the nullable

@@ -2281,7 +2281,7 @@ def test_text_serving_preserves_error_message(monkeypatch, caplog, operation):
                 )
             )
     else:
-        asyncio.run(prefill_text([], updates(), {}, lambda: False))
+        asyncio.run(prefill_text([], updates(), {}, asyncio.Event()))
         assert caplog.messages == [
             f"realtime text prefill disabled for this turn: {message}"
         ]
@@ -2337,7 +2337,7 @@ def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
 
     async def prefill():
         options = {} if requested is None else {"skip_special_tokens": requested}
-        held = await prefill_text([], updates(), options, lambda: False)
+        held = await prefill_text([], updates(), options, asyncio.Event())
         assert held is not None
         await held.close()
         return held.prefill_params
@@ -2350,7 +2350,10 @@ def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
     assert decoded.spaces_between_special_tokens is params.spaces_between_special_tokens
 
 
-def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch):
+@pytest.mark.parametrize("render_ends_before_handoff", [True, False])
+def test_text_prefill_render_finishing_after_commit_joins_the_answer(
+    monkeypatch, render_ends_before_handoff
+):
     prefix, suffix = "The passcode ", "is ready now "
     render_started = asyncio.Event()
     release_render = asyncio.Event()
@@ -2376,6 +2379,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
     )
 
     chunks = []
+    aborts = []
 
     async def generate(prompt, sampling_params, request_id, **kwargs):
         async for chunk in prompt:
@@ -2385,7 +2389,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
             yield SimpleNamespace(text="a", finished=answering)
 
     async def abort(request_id):
-        pass
+        aborts.append(request_id)
 
     engine = SimpleNamespace(
         model_config=None, renderer=None, generate=generate, abort=abort
@@ -2397,6 +2401,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
         chat_template_path=None,
     )
     full = list(f"{prefix}{suffix}?".encode())
+    prefix_ids = list(prefix.rstrip().encode())
     final = _sampling_params()
 
     async def run():
@@ -2406,9 +2411,14 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
         prefill.append(suffix)
         await render_started.wait()
         prefill.commit()
-        release_render.set()
-        held = await prefill.held()
+        if render_ends_before_handoff:
+            release_render.set()
+            held = await prefill.held()
+        else:
+            # The handoff must not wait for the obsolete suffix render.
+            held = await asyncio.wait_for(prefill.held(), timeout=1)
         assert held is not None
+        assert held.fed == prefix_ids
         token = _HELD_REQUEST.set(held)
         try:
             outputs = [
@@ -2419,11 +2429,15 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch
             ]
         finally:
             _HELD_REQUEST.reset(token)
+        # A late render must neither feed nor abort the request the answer owns.
+        release_render.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not aborts
         await held.close()
         return outputs
 
     assert asyncio.run(asyncio.wait_for(run(), timeout=5)) == ["a"]
-    prefix_ids = list(prefix.rstrip().encode())
     assert [chunk.prompt["prompt_token_ids"] for chunk in chunks] == [
         prefix_ids,
         full[len(prefix_ids) :],
