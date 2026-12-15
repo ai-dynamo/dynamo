@@ -79,6 +79,12 @@ import pytest
 import requests
 from huggingface_hub import snapshot_download
 
+try:
+    from vllm.models.glm5next.common import multimodal as glm5next_mm
+except ImportError:
+    # SGLang images have no vLLM; the vLLM tests skip there.
+    glm5next_mm = None
+
 from dynamo.prometheus_names import frontend_service, name_prefix
 from tests.mm_router.utils import COMMON_PROCESS_KWARGS, make_png_bytes
 from tests.utils.gpu_args import build_gpu_mem_args, build_vllm_gpu_mem_args
@@ -409,9 +415,8 @@ def start_glm_mm_services(
             # The router drops image blocks from wide-pad sources (#17126).
             pytest.skip("exact SGLang image routing needs #17082")
     elif backend == "vllm":
-        # Deferred so that collection never imports vLLM.
-        from vllm.models.glm5next.common import multimodal as glm5next_mm
-
+        if glm5next_mm is None:
+            pytest.skip("vLLM with GLM-5-Next support is not installed")
         if not hasattr(glm5next_mm, "Glm5NextMultiModalProcessor"):
             # vLLM 0.35.0 replaced the Python processor with one that
             # refuses media unless the Rust frontend renders it.
