@@ -405,6 +405,14 @@ impl<M> State<M> {
         self.next_retention_expiry
     }
 
+    pub(crate) fn in_flight_requests(&self) -> impl ExactSizeIterator<Item = &RequestState<M>> {
+        self.in_flight.values().map(|id| &self.requests[id])
+    }
+
+    pub(crate) fn in_flight_for_session(&self, session: &str) -> Option<&RequestState<M>> {
+        self.requests.get(self.in_flight.get(session)?)
+    }
+
     pub(crate) fn has_queued_requests(&self) -> bool {
         !self.queued.is_empty()
     }

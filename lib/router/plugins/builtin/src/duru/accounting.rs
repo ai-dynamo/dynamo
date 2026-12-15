@@ -156,6 +156,13 @@ impl LiveU {
         }
     }
 
+    pub fn active_sessions(&self, root: &str) -> impl Iterator<Item = &str> {
+        self.root_active
+            .get(root)
+            .into_iter()
+            .flat_map(|agents| agents.keys().map(String::as_str))
+    }
+
     pub fn record_work(&mut self, root: &str, work_secs: f64, now: Instant) {
         self.advance(now);
         if work_secs.is_finite() && work_secs > 0.0 {

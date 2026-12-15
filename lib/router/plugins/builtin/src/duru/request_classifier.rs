@@ -6,6 +6,7 @@
 //! Composes in-process `LiveU` fairness accounting with ThunderAgent's capacity/placement
 //! ledger so Duru runs natively on Dynamo's Rust router plugin surface without external IPC.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -45,6 +46,30 @@ struct RequestMeta {
     // Logical length excludes multimodal padding counted in the worker's input length.
     prompt_tokens: usize,
     standalone_cached_tokens: usize,
+    // Logical context already charged to W, updated under the classifier state lock.
+    accounted_context: Cell<usize>,
+}
+
+impl RequestMeta {
+    fn take_work(&self, observed: usize, shared: &SharedState) -> f64 {
+        let previous = self.accounted_context.get();
+        if observed <= previous {
+            return 0.0;
+        }
+        self.accounted_context.set(observed);
+        if previous == self.prompt_tokens {
+            return shared.cost_model.estimate_request_work_secs(
+                self.prompt_tokens,
+                self.standalone_cached_tokens,
+                observed,
+                shared.config.prefill_budget,
+            );
+        }
+        // The first output paid for prefill. Each later token adds one decode step.
+        (previous..observed)
+            .map(|k| shared.cost_model.decode_step_secs(k))
+            .sum()
+    }
 }
 
 struct RankedAdmissions {
@@ -82,6 +107,45 @@ impl DuruInnerState {
                 meta.prompt_tokens,
                 block_size,
             );
+        }
+    }
+
+    // Ingress and immediate admissions score one root without scanning other roots.
+    fn request_score(&mut self, id: &str, shared: &SharedState, now: Instant) -> Option<f64> {
+        let meta = &self.ta.requests.get(id)?.meta;
+        if self.ta.in_flight_requests().len() > 0 {
+            let work = self
+                .live_u
+                .active_sessions(&meta.root_id)
+                .filter_map(|session| self.ta.in_flight_for_session(session))
+                .filter(|request| request.meta.root_id == meta.root_id)
+                .map(|request| {
+                    request
+                        .meta
+                        .take_work(request.progress.context_tokens(), shared)
+                })
+                .sum::<f64>();
+            if work > 0.0 {
+                self.live_u.record_work(&meta.root_id, work, now);
+            }
+        }
+        self.live_u.effective_score(
+            &meta.root_id,
+            meta.prompt_tokens,
+            meta.standalone_cached_tokens,
+            &shared.cost_model,
+            shared.config.prefill_budget,
+        )
+    }
+
+    fn refresh_in_flight_work(&mut self, shared: &SharedState, now: Instant) {
+        for request in self.ta.in_flight_requests() {
+            let work = request
+                .meta
+                .take_work(request.progress.context_tokens(), shared);
+            if work > 0.0 {
+                self.live_u.record_work(&request.meta.root_id, work, now);
+            }
         }
     }
 
@@ -243,21 +307,18 @@ impl RequestClassifier for DuruClassifier {
                         root_id,
                         prompt_tokens,
                         standalone_cached_tokens,
+                        accounted_context: Cell::new(prompt_tokens),
                     }
                 })
                 .map_err(|error| Box::new(error) as Box<RequestClassifierError>)?;
             live_u.set_capacity(self.inner.capacity(&capacities), now);
             live_u.start_request(&meta.root_id, &session_id, now);
-            let score = live_u.effective_score(
-                &meta.root_id,
-                prompt_tokens,
-                meta.standalone_cached_tokens,
-                &self.inner.cost_model,
-                self.inner.config.prefill_budget,
-            );
             self.tracked_requests.insert(request_id.to_owned());
             inner.invalidate_gate_cache();
-            score
+            self.inner
+                .config
+                .backend_priority_scale
+                .and_then(|_| inner.request_score(request_id, &self.inner, now))
         };
 
         if let Some(priority) = self.inner.config.quantize_priority(ingress_score) {
@@ -294,86 +355,49 @@ impl RequestClassifier for DuruClassifier {
                 inner.refresh_cache_credit(request_id, self.inner.block_size);
             }
             let inner = &mut *inner;
-            match &event {
+            let terminal = match &event {
                 ClassifyEvent::Completed {
                     request_id,
                     context_tokens,
                     ..
-                } => {
-                    if let Some(request) = inner.ta.requests.get(request_id) {
-                        let meta = &request.meta;
-                        let observed = context_tokens
-                            .unwrap_or_else(|| request.progress.context_tokens())
-                            .max(meta.prompt_tokens);
-                        let estimated_secs = self.inner.cost_model.estimate_request_work_secs(
-                            meta.prompt_tokens,
-                            meta.standalone_cached_tokens,
-                            observed,
-                            self.inner.config.prefill_budget,
-                        );
-                        if estimated_secs > 0.0 {
-                            inner.live_u.record_work(&meta.root_id, estimated_secs, now);
-                        }
-                        let output_hashes = request.progress.output_sequence_hashes();
-                        inner.history.finish_turn(
-                            &request.session_id,
-                            request
-                                .progress
-                                .prompt_sequence_hashes()
-                                .unwrap_or_default(),
-                            &output_hashes,
-                            true,
-                            request.session_final,
-                            now,
-                        );
-                        inner
-                            .live_u
-                            .finish_request(&meta.root_id, &request.session_id, now);
-                    }
+                } => Some((request_id, *context_tokens, true)),
+                ClassifyEvent::Aborted { request_id, .. } => Some((request_id, None, false)),
+                _ => None,
+            };
+            if let Some((id, context_tokens, completed)) = terminal
+                && let Some(request) = inner.ta.requests.get(id)
+            {
+                let meta = &request.meta;
+                let observed = request
+                    .progress
+                    .context_tokens()
+                    .max(context_tokens.unwrap_or(0));
+                let remaining = meta.take_work(observed, &self.inner);
+                if remaining > 0.0 {
+                    inner.live_u.record_work(&meta.root_id, remaining, now);
                 }
-                ClassifyEvent::Aborted { request_id, .. } => {
-                    if let Some(request) = inner.ta.requests.get(request_id) {
-                        let meta = &request.meta;
-                        let observed = request.progress.context_tokens();
-                        let generated = observed > meta.prompt_tokens;
-                        if generated {
-                            let estimated_secs = self.inner.cost_model.estimate_request_work_secs(
-                                meta.prompt_tokens,
-                                meta.standalone_cached_tokens,
-                                observed,
-                                self.inner.config.prefill_budget,
-                            );
-                            if estimated_secs > 0.0 {
-                                inner.live_u.record_work(&meta.root_id, estimated_secs, now);
-                            }
-                        }
-                        let output_hashes = if generated {
-                            request.progress.output_sequence_hashes()
-                        } else {
-                            Vec::new()
-                        };
-                        inner.history.finish_turn(
-                            &request.session_id,
-                            request
-                                .progress
-                                .prompt_sequence_hashes()
-                                .unwrap_or_default(),
-                            &output_hashes,
-                            generated,
-                            request.session_final,
-                            now,
-                        );
-                        inner
-                            .live_u
-                            .finish_request(&meta.root_id, &request.session_id, now);
-                    }
-                }
-                _ => {}
+                let record_hashes = completed || observed > meta.prompt_tokens;
+                let output_hashes = if record_hashes {
+                    request.progress.output_sequence_hashes()
+                } else {
+                    Vec::new()
+                };
+                inner.history.finish_turn(
+                    &request.session_id,
+                    request
+                        .progress
+                        .prompt_sequence_hashes()
+                        .unwrap_or_default(),
+                    &output_hashes,
+                    record_hashes,
+                    request.session_final,
+                    now,
+                );
+                inner
+                    .live_u
+                    .finish_request(&meta.root_id, &request.session_id, now);
             }
-            let terminal = matches!(
-                event,
-                ClassifyEvent::Completed { .. } | ClassifyEvent::Aborted { .. }
-            );
+            let terminal = terminal.is_some();
             let freed = inner.ta.on_event(event, &capacities, now);
             inner.sync_expired_programs(now);
             if freed || terminal {
@@ -423,6 +447,8 @@ impl DispatchGate for DuruGate {
             .filter(|r| now < r.valid_until)
             .unwrap_or_else(|| {
                 inner.live_u.advance(now);
+                // Settle each running request once, even if many siblings are queued.
+                inner.refresh_in_flight_work(&self.inner, now);
                 let mut alpha_wake = None;
                 let mut paused_sessions = HashSet::new();
                 let mut candidates: Vec<_> = inner
@@ -543,16 +569,7 @@ impl DispatchGate for DuruGate {
                 .live_u
                 .set_capacity(self.inner.capacity(&capacities), now);
             let config = &self.inner.config;
-            let score = inner.ta.requests.get(id).and_then(|request| {
-                let meta = &request.meta;
-                inner.live_u.effective_score(
-                    &meta.root_id,
-                    meta.prompt_tokens,
-                    meta.standalone_cached_tokens,
-                    &self.inner.cost_model,
-                    config.prefill_budget,
-                )
-            });
+            let score = inner.request_score(id, &self.inner, now);
             let force = DuruPolicy::may_force_admit(config.alpha, score);
             return match inner.ta.check_with_policy(
                 id,
@@ -908,6 +925,87 @@ mod tests {
             48
         );
         cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sibling_score_counts_streamed_work_once_through_completion() {
+        use dynamo_kv_router::plugins::testing::request_progress_pair;
+
+        let mut classifier = test_classifier(DuruConfig {
+            backend_priority_scale: Some(1000.0),
+            ..Default::default()
+        });
+        let gate = classifier.dispatch_gate().unwrap();
+        let child = |id: &str| SessionContext::new(id.into(), Some("root".into()), None, None);
+        let worker = WorkerWithDpRank::new(1, 0);
+        classify(
+            &mut classifier,
+            classify_request(64, Some("a"), Some(child("a")), None),
+        )
+        .unwrap();
+        let (progress, updater) = request_progress_pair(64);
+        classifier
+            .inner
+            .state
+            .lock()
+            .ta
+            .requests
+            .get_mut("a")
+            .unwrap()
+            .progress = progress;
+        classifier
+            .on_event(ClassifyEvent::Sent {
+                request_id: "a".into(),
+                worker,
+            })
+            .await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        updater.update_context_tokens(164);
+
+        // A's 100 output tokens make U < 1. Using B's five-step lookahead would force admission.
+        let b = child("b");
+        let queued = classify(
+            &mut classifier,
+            classify_request(9800, Some("b"), Some(b.clone()), None),
+        )
+        .unwrap();
+        let expected =
+            |outputs: usize, elapsed: f64| elapsed / (0.0032 + (outputs - 1) as f64 * 0.015);
+        assert_eq!(
+            queued.backend_priority(),
+            Some((1000.0 * expected(100, 0.2)).round() as i32)
+        );
+        let check = |outputs, elapsed| {
+            gate.prepare(&mut |_, _, _| true);
+            let head =
+                DispatchHead::new(Some("b"), Some(&b), 9800, None, "default", Instant::now());
+            assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
+            let inner = classifier.inner.state.lock();
+            let score = inner.ranking.as_ref().unwrap().candidates[0].2.unwrap();
+            assert!((score - expected(outputs, elapsed)).abs() < 1e-9);
+        };
+        check(100, 0.2);
+        updater.update_context_tokens(169);
+        tokio::time::advance(RANKING_TTL).await;
+        check(105, 0.3);
+        tokio::time::advance(RANKING_TTL).await;
+        check(105, 0.4);
+        classifier
+            .on_event(ClassifyEvent::Completed {
+                request_id: "a".into(),
+                worker,
+                context_tokens: Some(171),
+            })
+            .await;
+        gate.prepare(&mut |_, _, _| true);
+        let score = classifier
+            .inner
+            .state
+            .lock()
+            .live_u
+            .measured("root")
+            .unwrap();
+        assert!((score - expected(107, 0.4)).abs() < 1e-9);
     }
 
     #[tokio::test(start_paused = true)]
