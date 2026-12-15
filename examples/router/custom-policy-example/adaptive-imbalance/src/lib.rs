@@ -574,7 +574,6 @@ mod tests {
 
     #[test]
     fn scorer_publishes_each_observed_worker_with_its_advertised_max_num_seqs() {
-        // No `slot_capacity` in the YAML: the loop needs each worker's advertised value.
         let (shared, policy) = adaptive_policy_for(load_aware_baseline(0.0), &parse("{}").unwrap());
 
         let worker = || CaseWorker::new().total_kv_blocks(1024);
