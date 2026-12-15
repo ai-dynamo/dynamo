@@ -43,7 +43,7 @@ _COMPILATION_REJECTION = re.compile(
     r"|(?:properties|patternProperties) must be an object"
     r"|(?:items|unevaluatedItems) must be a boolean or an object"
     r"|Value must be a number"
-    r"|multipleOf must be greater than 0"
+    r"|(?P<nonpositive_multiple>multipleOf must be greater than 0)"
     r"|(?P<integer_bound>"
     r"(?:maxLength|minItems|minContains|minProperties|maxProperties) must be an integer"
     r"|(?:maxItems|minProperties|maxProperties) must be a non-negative integer)"
@@ -125,13 +125,18 @@ def _submitted_schema(guided_decoding: dict[str, Any]) -> Any:
     return schema
 
 
-def _numeric_range_is_empty(schema: Any) -> bool:
+def _exact_numeric_schema(schema: Any) -> dict[str, Any] | None:
     if isinstance(schema, str):
         try:
             schema = json.loads(schema, parse_float=Decimal)
         except (ValueError, InvalidOperation):
-            return False
-    if not isinstance(schema, dict):
+            return None
+    return schema if isinstance(schema, dict) else None
+
+
+def _numeric_range_is_empty(schema: Any) -> bool:
+    schema = _exact_numeric_schema(schema)
+    if schema is None:
         return False
     # Parsed floats may have already lost the client's original precision.
     if any(
@@ -140,6 +145,18 @@ def _numeric_range_is_empty(schema: Any) -> bool:
         for key in ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum")
     ):
         return False
+    if schema.get("type") == "integer" and all(
+        type(schema[key]) is int
+        for key in ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum")
+        if key in schema
+    ):
+        return any(
+            schema[lower] + (lower == "exclusiveMinimum")
+            > schema[upper] - (upper == "exclusiveMaximum")
+            for lower in ("minimum", "exclusiveMinimum")
+            for upper in ("maximum", "exclusiveMaximum")
+            if lower in schema and upper in schema
+        )
     return any(
         schema[lower] > schema[upper]
         or (
@@ -174,6 +191,16 @@ def guided_decoding_error_to_invalid_argument(
     # and regexes, so an EBNF error is the client's only for a client grammar.
     if match["ebnf"] and guided_decoding.get("grammar") is None:
         return None
+    if match["nonpositive_multiple"]:
+        exact_schema = _exact_numeric_schema(guided_decoding.get("json"))
+        divisor = exact_schema.get("multipleOf") if exact_schema else None
+        if type(divisor) not in (int, Decimal) or (
+            isinstance(divisor, Decimal) and not divisor.is_finite()
+        ):
+            return None
+        return (
+            InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE) if divisor <= 0 else None
+        )
     missing_ref, integer_bound = match["missing_ref"], match["integer_bound"]
     unsatisfiable = match["unsatisfiable"]
     if missing_ref is None and integer_bound is None and unsatisfiable is None:
@@ -193,10 +220,26 @@ def guided_decoding_error_to_invalid_argument(
     ):
         return None
     # Keep integer bounds exact; xgrammar's double conversion can collapse them.
-    if unsatisfiable == "Invalid range: empty range" and not _numeric_range_is_empty(
-        guided_decoding.get("json")
-    ):
+    if unsatisfiable in (
+        "Invalid range: empty range",
+        "Invalid range: minimum greater than maximum",
+    ) and not _numeric_range_is_empty(guided_decoding.get("json")):
         return None
+    if unsatisfiable == "range contains no multipleOf value":
+        exact_schema = _exact_numeric_schema(guided_decoding.get("json"))
+        if exact_schema is None or exact_schema.get("type") != "integer":
+            return None
+        keys = (
+            "minimum",
+            "exclusiveMinimum",
+            "maximum",
+            "exclusiveMaximum",
+            "multipleOf",
+        )
+        if any(
+            type(exact_schema[key]) is not int for key in keys if key in exact_schema
+        ):
+            return None
     # Strict mode can close objects and arrays that the schema leaves open.
     if unsatisfiable is not None and (
         (

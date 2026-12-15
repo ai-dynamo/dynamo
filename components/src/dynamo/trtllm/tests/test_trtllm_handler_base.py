@@ -3474,6 +3474,92 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": '{"type":"number","multipleOf":1e-400}'},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": {"type": "integer", "multipleOf": 0}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": {"type": "number", "multipleOf": -1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": '{"type":"number","multipleOf":0.0}'},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": '{"type":"number","multipleOf":-1e-400}'},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": {"type": "number", "multipleOf": 0.0}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Invalid range: minimum greater than maximum",
+            ),
+            {
+                "json": '{"type":"integer","minimum":9007199254740992,"exclusiveMaximum":9007199254740993.0}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Invalid range: minimum greater than maximum",
+            ),
+            {"json": {"type": "integer", "exclusiveMinimum": 1, "exclusiveMaximum": 2}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": '{"type":"integer","minimum":9007199254740991,"maximum":9007199254740993.0,"multipleOf":3}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {"json": {"type": "integer", "minimum": 4, "maximum": 5, "multipleOf": 3}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Invalid range: minimum greater than maximum",
+            ),
+            {
+                "json": '{"type":"integer","exclusiveMinimum":9007199254740992,"maximum":9007199254740993.0}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:1136", "maxLength must be an integer"
             ),
             {"json": {"type": "string", "maxLength": 2.0}},
@@ -3575,6 +3661,17 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "contradictory-decimal-bounds-in-json-text",
         "parsed-float-bounds-with-unknown-precision",
         "decimal-exponent-out-of-range",
+        "positive-multiple-underflow",
+        "zero-integer-multiple",
+        "negative-integer-multiple",
+        "zero-decimal-multiple",
+        "negative-decimal-underflow",
+        "parsed-float-multiple-unknown-precision",
+        "integer-exclusive-upper-precision-loss",
+        "contradictory-integer-gap",
+        "decimal-multiple-range-precision-loss",
+        "integer-range-without-multiple",
+        "integer-exclusive-lower-precision-loss",
         "whole-number-float-bound",
         "boolean-property-names",
         "false-prefix-item",
