@@ -3110,47 +3110,61 @@ mod tests {
     /// A reset would reach the worker as a read error and turn the Stop into a kill.
     #[tokio::test]
     async fn stop_before_prologue_closes_without_resetting_the_worker() {
-        let server = test_server().await;
-        let context = Context::new(()).context();
-        let options = StreamOptions::builder()
-            .context(context.clone())
-            .enable_request_stream(false)
-            .enable_response_stream(true)
-            .build()
-            .unwrap();
-        let pending = server.register(options).await;
-        let (conn_info, provider) = pending.recv_stream.unwrap().into_parts();
-        let tcp_info: TcpStreamConnectionInfo = conn_info.try_into().unwrap();
+        temp_env::async_with_vars(
+            [
+                ("DYN_TCP_TLS_CERT_PATH", None::<&str>),
+                ("DYN_TCP_TLS_KEY_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", None),
+                ("DYN_TCP_TLS_CA_CERT_PATH", None),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
+            async {
+                let server = test_server().await;
+                let context = Context::new(()).context();
+                let options = StreamOptions::builder()
+                    .context(context.clone())
+                    .enable_request_stream(false)
+                    .enable_response_stream(true)
+                    .build()
+                    .unwrap();
+                let pending = server.register(options).await;
+                let (conn_info, provider) = pending.recv_stream.unwrap().into_parts();
+                let tcp_info: TcpStreamConnectionInfo = conn_info.try_into().unwrap();
 
-        let mut worker = TcpStream::connect(&tcp_info.address).await.unwrap();
-        let handshake = CallHomeHandshake {
-            subject: tcp_info.subject,
-            stream_type: StreamType::Response,
-        };
-        let mut framed = FramedWrite::new(&mut worker, TwoPartCodec::default());
-        futures::SinkExt::send(
-            &mut framed,
-            TwoPartMessage::from_header(serde_json::to_vec(&handshake).unwrap().into()),
+                let mut worker = TcpStream::connect(&tcp_info.address).await.unwrap();
+                let handshake = CallHomeHandshake {
+                    subject: tcp_info.subject,
+                    stream_type: StreamType::Response,
+                };
+                let mut framed = FramedWrite::new(&mut worker, TwoPartCodec::default());
+                futures::SinkExt::send(
+                    &mut framed,
+                    TwoPartMessage::from_header(serde_json::to_vec(&handshake).unwrap().into()),
+                )
+                .await
+                .unwrap();
+
+                context.stop_generating();
+                assert!(provider.await.unwrap().is_err());
+                // Read late, as a busy worker would, so that a reset has time to arrive.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                let mut frames = FramedRead::new(worker, TwoPartCodec::default());
+                let stop = frames
+                    .next()
+                    .await
+                    .expect("control frame")
+                    .expect("no reset");
+                assert_eq!(
+                    serde_json::from_slice::<ControlMessage>(stop.header().unwrap()).unwrap(),
+                    ControlMessage::Stop
+                );
+                assert!(frames.next().await.is_none(), "expected a clean close");
+            },
         )
-        .await
-        .unwrap();
-
-        context.stop_generating();
-        assert!(provider.await.unwrap().is_err());
-        // Read late, as a busy worker would, so that a reset has time to arrive.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let mut frames = FramedRead::new(worker, TwoPartCodec::default());
-        let stop = frames
-            .next()
-            .await
-            .expect("control frame")
-            .expect("no reset");
-        assert_eq!(
-            serde_json::from_slice::<ControlMessage>(stop.header().unwrap()).unwrap(),
-            ControlMessage::Stop
-        );
-        assert!(frames.next().await.is_none(), "expected a clean close");
+        .await;
     }
 
     #[tokio::test]
