@@ -68,6 +68,14 @@ In-process workers take engine and Dynamo flags on one command line. With a side
 
 Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engine's parser off (`--reasoning-parser none`) and set the Dynamo parser on the sidecar.
 
+## Engine Metrics
+
+An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`. A sidecar does not: port `9090` on `runtime` serves only Dynamo's own metrics. To keep engine metrics, enable the engine's metrics endpoint with its native flags and add a separate scrape target for it on `main`.
+
+## Model Files
+
+The sidecar reads the model and tokenizer files from the paths passed to the engine. If the engine loads from a local path, such as a PVC or a custom tokenizer path, mount the same volume into `runtime` at the same path; see [Shared Files Between Engine and Sidecar](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#shared-files-between-engine-and-sidecar).
+
 ## Restart the Engine and Sidecar Together
 
 Kubernetes restarts `main` and `runtime` separately. When the engine exits, only `main` restarts, and the running sidecar reconnects to the new engine. On Kubernetes 1.36 or later, you can instead restart the whole pod in place when the engine exits, so the sidecar starts again with it. Add a `RestartAllContainers` rule to `main`:
