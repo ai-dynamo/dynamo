@@ -161,6 +161,85 @@ pub(crate) fn sglang_eagle_enabled(speculative_algorithm: Option<&str>) -> bool 
         })
 }
 
+/// HF `model_type`s whose SGLang prefix tree keeps recurrent (Mamba or linear
+/// attention) state, mirroring `mambaish_config` in SGLang's
+/// `configs/hybrid_arch.py`. Families that are hybrid only for some
+/// checkpoints are decided by their layer layout instead.
+const RECURRENT_STATE_MODEL_TYPES: &[&str] = &[
+    "qwen3_next",
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "interns2_preview",
+    "jet_nemotron",
+    "jet_vlm",
+    "falcon_h1",
+    "nemotron_h",
+    "lfm2",
+    "lfm2_moe",
+    "lfm2_vl",
+    "zaya",
+    "mamba",
+    "mamba2",
+    "falcon_mamba",
+    "kimi_linear",
+    "glm5_next",
+];
+
+/// Per-layer kinds that carry recurrent state rather than a KV cache.
+const RECURRENT_LAYER_TYPES: &[&str] = &[
+    "linear_attention",
+    "mamba",
+    "mamba2",
+    "conv",
+    "short_conv",
+    "kda",
+    "lightning",
+];
+
+/// Whether SGLang's prefix tree for this model holds recurrent state.
+///
+/// SGLang keys such a tree by single tokens even under EAGLE
+/// (`UnifiedTreeCore.is_eagle = is_eagle and TREE_STATE not in families`), so
+/// its KV events stay unigram and the router must not hash bigrams for it.
+pub(crate) fn config_has_recurrent_state(config: &serde_json::Value) -> bool {
+    let nested = ["text_config", "llm_config", "language_config"]
+        .iter()
+        .filter_map(|key| config.get(*key));
+    std::iter::once(config).chain(nested).any(|config| {
+        let model_type = config.get("model_type").and_then(|v| v.as_str());
+        let layer_types = config
+            .get("layer_types")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str());
+        let hybrid_pattern = config
+            .get("hybrid_override_pattern")
+            .and_then(|v| v.as_str());
+        let linear_layer_ids = config
+            .get("linear_layer_ids")
+            .and_then(|v| v.as_array())
+            .is_some_and(|ids| !ids.is_empty());
+        model_type.is_some_and(|t| RECURRENT_STATE_MODEL_TYPES.contains(&t))
+            || layer_types
+                .into_iter()
+                .any(|kind| RECURRENT_LAYER_TYPES.contains(&kind))
+            || hybrid_pattern.is_some_and(|pattern| pattern.contains('M'))
+            || linear_layer_ids
+    })
+}
+
+/// Reads `config.json` from the model directory (or the tokenizer directory),
+/// `None` when neither is a readable local checkpoint.
+pub(crate) fn read_model_config(paths: &[&str]) -> Option<serde_json::Value> {
+    paths.iter().find_map(|dir| {
+        let text = std::fs::read_to_string(std::path::Path::new(dir).join("config.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    })
+}
+
 pub(crate) fn is_deepseek_v4_architecture(architecture: &str) -> bool {
     matches!(
         architecture,
@@ -380,6 +459,33 @@ mod tests {
     use dynamo_backend_common::{BackendError, DisaggregationMode, ErrorType};
 
     use super::*;
+
+    #[test]
+    fn recurrent_state_is_detected_like_sglang_mambaish_config() {
+        use serde_json::json;
+        let recurrent = [
+            json!({"model_type": "qwen3_next"}),
+            json!({"model_type": "qwen3_5_moe", "text_config": {"model_type": "qwen3_5_moe_text"}}),
+            json!({"text_config": {"layer_types": ["full_attention", "linear_attention"]}}),
+            json!({"model_type": "nemotron_h", "hybrid_override_pattern": "M-M*"}),
+            json!({"model_type": "granitemoehybrid", "layer_types": ["mamba", "attention"]}),
+            json!({"llm_config": {"hybrid_override_pattern": "MEM*"}}),
+            json!({"model_type": "bailing_hybrid", "linear_layer_ids": [0, 1]}),
+        ];
+        for config in recurrent {
+            assert!(config_has_recurrent_state(&config), "{config}");
+        }
+        let attention_only = [
+            json!({"model_type": "llama"}),
+            json!({"model_type": "gemma4", "text_config": {"layer_types": ["sliding_attention", "full_attention"]}}),
+            json!({"model_type": "granitemoehybrid", "layer_types": ["attention"]}),
+            json!({"model_type": "bailing_hybrid", "linear_layer_ids": []}),
+            json!({"model_type": "deepseek_v3"}),
+        ];
+        for config in attention_only {
+            assert!(!config_has_recurrent_state(&config), "{config}");
+        }
+    }
 
     fn server_info() -> pb::GetServerInfoResponse {
         pb::GetServerInfoResponse {
