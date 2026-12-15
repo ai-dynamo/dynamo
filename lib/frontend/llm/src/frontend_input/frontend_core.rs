@@ -164,6 +164,10 @@ impl LifecycleController {
         self.observer.inflight_count()
     }
 
+    pub(crate) fn expire_drain(&self) -> Duration {
+        self.observer.expire_drain()
+    }
+
     /// End phase 1 with the grace period open connections get to close. The
     /// first call sets it: an input that exits once the drain has finished calls
     /// this with zero, and must not replace the coordinator's remaining grace.

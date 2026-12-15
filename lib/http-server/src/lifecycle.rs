@@ -9,7 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+
+// After the inference drain expires, give writable SSE connections a bounded
+// opportunity to flush a terminal error before the server drops them.
+const STREAM_ERROR_FLUSH_GRACE: Duration = Duration::from_millis(250);
 
 /// Middleware that echoes `x-request-id` from request to response headers.
 pub async fn echo_request_id_header(
@@ -74,6 +78,7 @@ pub struct ServiceObserver {
     stage: AtomicU8,
     inflight_inference: AtomicU64,
     inflight_zero: Notify,
+    drain_expired: watch::Sender<bool>,
 }
 
 impl Default for ServiceObserver {
@@ -82,6 +87,7 @@ impl Default for ServiceObserver {
             stage: AtomicU8::new(ServiceStage::Ready.as_u8()),
             inflight_inference: AtomicU64::new(0),
             inflight_zero: Notify::new(),
+            drain_expired: watch::Sender::new(false),
         }
     }
 }
@@ -175,6 +181,21 @@ impl ServiceObserver {
         })
         .await
         .is_ok()
+    }
+
+    /// Subscribe while serving an SSE response that can report a drain timeout.
+    pub fn subscribe_drain_expiry(&self) -> watch::Receiver<bool> {
+        self.drain_expired.subscribe()
+    }
+
+    /// Notify active SSE responses that inference must stop and return the
+    /// remaining grace for connections to flush their terminal frames.
+    pub fn expire_drain(&self) -> Duration {
+        if self.drain_expired.send(true).is_ok() {
+            STREAM_ERROR_FLUSH_GRACE
+        } else {
+            Duration::ZERO
+        }
     }
 }
 
