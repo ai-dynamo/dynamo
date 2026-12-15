@@ -13,7 +13,6 @@ from typing import Any, Optional
 
 import tensorrt_llm.llmapi.llm as trtllm_llm_module
 from tensorrt_llm import LLM, MultimodalEncoder
-from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi.llm import BaseLLM
 from transformers import PretrainedConfig
 
@@ -241,7 +240,7 @@ class TensorRTLLMEngine:
             else:
                 future.add_done_callback(_release_preprocessed_inputs)
             raise
-        except (RequestError, ValueError, TypeError, NotImplementedError):
+        except (ValueError, TypeError, NotImplementedError):
             # An invalid request keeps its type, which the handler reports.
             raise
         except Exception as e:
