@@ -384,6 +384,7 @@ impl FrontendHandle {
             health::health_check_router(
                 observer.clone(),
                 self.discovery.clone(),
+                self.catalog.clone(),
                 std::env::var(HTTP_SVC_HEALTH_PATH_ENV).ok(),
             ),
             health::live_check_router(

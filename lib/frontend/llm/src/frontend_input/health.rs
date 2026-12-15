@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use axum::{Json, Router, http::Method, http::StatusCode, response::IntoResponse, routing::get};
+use dynamo_discovery::ModelManager;
 use dynamo_http_server::lifecycle::ServiceObserver;
 use dynamo_runtime::discovery::Discovery;
 use dynamo_runtime::instances::list_all_instances;
@@ -17,11 +18,13 @@ use super::route_doc::RouteDoc;
 struct HealthState {
     lifecycle: Arc<ServiceObserver>,
     discovery: Arc<dyn Discovery>,
+    catalog: Arc<ModelManager>,
 }
 
 pub(crate) fn health_check_router(
     lifecycle: Arc<ServiceObserver>,
     discovery: Arc<dyn Discovery>,
+    catalog: Arc<ModelManager>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let health_path = path.unwrap_or_else(|| "/health".to_string());
@@ -31,6 +34,7 @@ pub(crate) fn health_check_router(
         .with_state(HealthState {
             lifecycle,
             discovery,
+            catalog,
         });
     (docs, router)
 }
@@ -75,6 +79,8 @@ async fn live_handler(
 struct HealthQuery {
     #[serde(default)]
     instances: bool,
+    #[serde(default)]
+    require_model: bool,
 }
 
 async fn health_handler(
@@ -93,6 +99,17 @@ async fn health_handler(
     }
 
     let stage = state.lifecycle.stage().to_string();
+    if query.require_model && !state.catalog.has_any_ready_model() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "stage": stage,
+                "message": "No model is ready to serve"
+            })),
+        );
+    }
+
     // Opt-in: listing serializes every discovered instance on the async runtime, which costs
     // tens of milliseconds per probe on large deployments.
     if !query.instances {
@@ -127,4 +144,64 @@ async fn health_handler(
             "instances": instances
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend_input::FrontendCore;
+    use axum::{body::Body, http::Request};
+    use dynamo_discovery::{
+        WorkerSet,
+        engines::{StreamingEngineAdapter, make_echo_engine},
+    };
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_router_protocol::worker_type::WorkerType;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn health_require_model_tracks_worker_set_readiness_and_drain() {
+        let core = FrontendCore::new(Default::default()).unwrap();
+        let router = core.handle().build_system_routes(&[]).unwrap().router;
+        let probe = |path: &'static str| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let require_model = "/health?require_model=true";
+
+        assert_eq!(probe("/health").await, StatusCode::OK);
+        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        let add_worker_set = |key: &str, role, peer| {
+            let mut card = ModelDeploymentCard::default();
+            card.worker_type = Some(role);
+            card.needs = vec![vec![peer]];
+            let mut worker_set = WorkerSet::new("dep".to_string(), key.to_string(), card);
+            let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
+            worker_set.set_instance_watcher(rx);
+            worker_set.set_chat_engine(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
+            core.catalog().add_worker_set("llama", key, worker_set);
+        };
+
+        add_worker_set("decode", WorkerType::Decode, WorkerType::Prefill);
+        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        add_worker_set("prefill", WorkerType::Prefill, WorkerType::Decode);
+        assert_eq!(probe(require_model).await, StatusCode::OK);
+
+        core.catalog().remove_worker_set("llama", "prefill");
+        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe("/health?require_model=false").await, StatusCode::OK);
+
+        add_worker_set("prefill", WorkerType::Prefill, WorkerType::Decode);
+        assert_eq!(probe(require_model).await, StatusCode::OK);
+        core.lifecycle_controller().start_draining();
+        assert_eq!(probe(require_model).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

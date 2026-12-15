@@ -14,6 +14,7 @@ pub fn health_check_router(
     crate::frontend_input::health::health_check_router(
         state.service_observer(),
         state.discovery(),
+        state.manager_clone(),
         path,
     )
 }

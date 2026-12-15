@@ -47,8 +47,8 @@ The frontend `/health` endpoint returns `200 OK` while ready:
 ```
 
 With the `instances=true` query parameter, the response also lists the endpoints and instances
-currently visible through discovery. Building the list serializes every discovered instance, so keep
-readiness probes on the default form:
+currently visible through discovery. Building the list serializes every discovered instance. Omit
+`instances` from routine readiness probes.
 
 ```json
 {
@@ -74,6 +74,13 @@ returns `503 Service Unavailable` with status `not_ready` and a `stage` value th
 current lifecycle stage. This removes the Frontend from readiness routing before admitted responses
 finish.
 
+For a frontend whose model pool can change, set the Kubernetes readiness probe's
+`httpGet.path` to `/health?require_model=true`. This probe requires the frontend to
+be ready and at least one model in its catalog to have a usable serving engine
+and all required worker roles. It returns `503 Service Unavailable` when no model
+meets those conditions. The probe checks the catalog without sending an inference
+request. Omitting `require_model` or setting it to `false` uses lifecycle readiness.
+
 ## Model-Specific Serving Readiness
 
 `GET /v1/models/<model>/ready` checks the selected model's declared worker topology,
@@ -93,9 +100,8 @@ local serving state. A diagnostic client can therefore inspect a registered pref
 in a `503` response even while its required peer is absent. Registration of one role does not mean
 the model is ready to serve.
 
-`/health` and `/live` remain independent of model readiness. Operators opt in to model-specific
-Kubernetes readiness by selecting this endpoint as the frontend readiness probe; see
-[Configure Kubernetes Health Probes](../../kubernetes/operations/observability.mdx#check-and-customize-health-probes).
+Select this endpoint as the frontend readiness probe when the deployment requires a specific
+model. See [Configure Kubernetes Health Probes](../../kubernetes/operations/observability.mdx#check-and-customize-health-probes).
 Changing a probe does not add inference request gating or prevent requests over existing connections.
 
 <Warning>
