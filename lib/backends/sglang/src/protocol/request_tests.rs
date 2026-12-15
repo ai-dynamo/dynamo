@@ -359,6 +359,15 @@ fn logprob_requests_preserve_selected_only_and_prompt_opt_in() {
 
 #[test]
 fn unsupported_sampling_controls_are_rejected() {
+    for enabled in [false, true] {
+        let mut request = request();
+        request.sampling_options.watermarking = Some(enabled);
+        assert_invalid(
+            build(&request, DisaggregationMode::Aggregated).unwrap_err(),
+            "watermarking",
+        );
+    }
+
     for (options, label) in [
         (
             SamplingOptions {

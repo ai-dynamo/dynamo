@@ -1416,6 +1416,29 @@ Tool history, multimodal input, system or developer messages after the first
 user message, and assistant history with phase tags follow the model's existing
 overflow behavior.
 
+### Request watermarking
+
+On `/v1/chat/completions` and `/v1/completions`, set the top-level field
+`"watermarking": true` to request watermarking or `"watermarking": false` to opt out
+when the engine permits it. Omit the field or send `null` to use the engine default.
+The engine controls the algorithm, keys, and enforcement.
+
+**Rolling upgrades.** Omit `watermarking` or send `null` until all Dynamo workers
+serving the model have been upgraded. Older workers may ignore an explicit
+`true` or `false` value or raise a `TypeError`.
+
+| Updated Dynamo worker | Handling of explicit overrides |
+| --- | --- |
+| vLLM Python worker (excluding vLLM-Omni) | `SamplingParams.watermarking` |
+| vLLM gRPC sidecar | `GenerateRequest.watermarking` |
+| SGLang Python worker | `SamplingParams.watermark.enabled` |
+| TensorRT-LLM Python worker | Sets `SamplingParams.watermarking` or returns `InvalidArgument` if the installed TensorRT-LLM version lacks that field. |
+| SGLang gRPC, TensorRT-LLM gRPC, LPX, and TileRT sidecars | Return `InvalidArgument` for either explicit value. |
+| TokenSpeed Python worker | Returns `InvalidArgument` for either explicit value. |
+
+SGLang 1.0.0 rejects `--enable-watermark` when combined with its Rust server
+(which the gRPC sidecar requires) or with disaggregated prefill and decode.
+
 ### Log-probability limits
 
 `top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on

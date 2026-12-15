@@ -2158,9 +2158,10 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     expected_min_p,
 ):
     class RequestForSampling(SimpleNamespace):
-        model_fields = frozenset({"temperature", "top_k", "min_p"})
+        model_fields = frozenset({"temperature", "top_k", "min_p", "watermarking"})
 
     request_for_sampling = RequestForSampling(
+        watermarking=False,
         max_completion_tokens=None,
         max_tokens=1,
         logprobs=None,
@@ -2191,6 +2192,7 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     )
 
     def process_inputs(request_id, engine_inputs, sampling_params, supported_tasks):
+        assert sampling_params.watermarking is None
         # InputProcessor.process_inputs clones, which applies the greedy reset.
         return SimpleNamespace(
             sampling_params=sampling_params.clone(), mm_features=None
@@ -2223,12 +2225,17 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
 
     async for _ in processor._generator_inner(
-        {"model": "test", "messages": [{"role": "user", "content": "Hello"}]}
+        {
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "watermarking": False,
+        }
     ):
         pass
 
     assert captured["sampling_options"]["top_k"] == expected_top_k
     assert captured["sampling_options"]["min_p"] == expected_min_p
+    assert captured["sampling_options"]["watermarking"] is False
     # The worker's own generation-config defaults do not carry these, so a value
     # the config sets reaches it only from here.
     assert captured["sampling_options"]["seed"] == generation_config.get("seed")

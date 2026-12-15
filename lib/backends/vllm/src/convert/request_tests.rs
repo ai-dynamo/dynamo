@@ -221,6 +221,7 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
             request.sampling_options.temperature = Some(0.0);
             request.sampling_options.top_p = Some(1.0);
             request.sampling_options.seed = Some(0);
+            request.sampling_options.watermarking = Some(false);
             request.sampling_options.presence_penalty = Some(0.0);
             request.sampling_options.frequency_penalty = Some(0.0);
             request.sampling_options.repetition_penalty = Some(0.0);
@@ -238,6 +239,7 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
         )
         .unwrap();
         assert_eq!(wire.request_id, "zero-controls");
+        assert_eq!(wire.watermarking, explicit.then_some(false));
         assert_eq!(
             wire.prompt,
             Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {

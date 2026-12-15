@@ -625,6 +625,11 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
             "n must be 1 for the SGLang sidecar",
         ));
     }
+    if request.sampling_options.watermarking.is_some() {
+        return Err(client::invalid_request(
+            "watermarking is not supported by the SGLang sidecar",
+        ));
+    }
     if request.sampling_options.best_of.unwrap_or(1) != 1 {
         return Err(client::invalid_request(
             "best_of is not represented by SGLang's native gRPC proto",

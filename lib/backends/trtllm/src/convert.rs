@@ -863,6 +863,11 @@ fn validate_request(
         ));
     }
     let sampling = &request.sampling_options;
+    if sampling.watermarking.is_some() {
+        return Err(client::invalid_argument(
+            "watermarking is not supported by the TensorRT-LLM sidecar",
+        ));
+    }
     if sampling.include_stop_str_in_output == Some(true) {
         // Would map to `include_stop_in_output`; not yet tested end to end.
         return Err(client::invalid_argument(
