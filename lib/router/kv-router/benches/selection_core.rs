@@ -378,9 +378,11 @@ fn bench_select_and_reserve(c: &mut Criterion) {
 }
 
 /// Every worker holds a different-length prefix of the prompt, so every
-/// worker is a copy source and every unpinned booking chooses one.
-/// `credit0.5` reads `KV_COPY`, so every row reads its copy source; `credit0`
-/// finds only the booked worker's copy, at booking. Both send it as a `kv.fetch`.
+/// worker is a copy source. The workers that hold the whole prompt carry two
+/// held reservations, so every unpinned booking goes to a worker one block
+/// short and fetches the last block from a holder. `credit0.5` reads `KV_COPY`,
+/// so every row reads its copy source; `credit0` finds only the booked worker's
+/// copy, at booking. Both send it as a `kv.fetch`.
 fn bench_fetch_sources(c: &mut Criterion) {
     let mut group = c.benchmark_group("selection_core/fetch_sources");
     group.measurement_time(Duration::from_secs(5));
@@ -394,7 +396,21 @@ fn bench_fetch_sources(c: &mut Criterion) {
                 for worker_id in 1..=workers {
                     let blocks = worker_id as usize % prompt_blocks + 1;
                     seed_prefix(&core, worker_id, blocks).await;
+                    // `upsert_workers` already gave worker 1 the whole prompt.
+                    if blocks == prompt_blocks || worker_id == 1 {
+                        for hold in 0..2 {
+                            let mut request = reserve_request(format!("hold-{worker_id}-{hold}"));
+                            request.pinned_worker = Some(WorkerWithDpRank::new(worker_id, 0));
+                            core.select_and_reserve(request).await.expect("hold");
+                        }
+                    }
                 }
+                let probe = core
+                    .select_and_reserve(reserve_request("probe".to_string()))
+                    .await
+                    .expect("reserve");
+                core.free_reservation("probe").await.expect("free");
+                assert!(probe.kv_hint.is_some(), "an unpinned booking sent no fetch");
             });
             let mut sequence = 0u64;
             group.bench_with_input(BenchmarkId::new(name, workers), &core, |b, core| {

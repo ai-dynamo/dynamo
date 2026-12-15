@@ -5072,25 +5072,26 @@ mod attached_hints {
     #[tokio::test]
     async fn attached_hints_are_numbered_in_attach_order_and_none_is_skipped() {
         let _serial = SERIAL.lock().await;
-        // The fetch rule attaches only to picks of worker 2; the recorder to every pick.
+        // The fetch rule decides by request ID; the recorder attaches to every pick. Both
+        // requests go to worker 2, which has a copy to fetch.
         fn fetch_then_record(picker: LowestCostPicker) -> impl WorkerPicker {
             picker
-                .attach_hint(WorkerInputs::NONE, |_, rows, picked| {
-                    (rows.candidates()[picked].worker().worker_id == 2).then_some(TestFetch)
+                .attach_hint(WorkerInputs::NONE, |request, _, _| {
+                    (request.info().request_id() == Some("fetch")).then_some(TestFetch)
                 })
                 .attach_hint(WorkerInputs::NONE, |_, _, _| Some(Recorder))
         }
         let (core, _entry, tokens) =
             attached_hint_fixture(policy(overlap, fetch_then_record), hint_capable).await;
-        let to_2 = reserve_pinned(&core, "to-worker-2", &tokens, 2).await;
+        let skipped = reserve_pinned(&core, "skip", &tokens, 2).await;
         assert_eq!(
-            actions(&to_2.kv_hint.expect("both hints")),
-            ["a1:kv.fetch", "a2:test.record"]
-        );
-        let to_1 = reserve_pinned(&core, "to-worker-1", &tokens, 1).await;
-        assert_eq!(
-            actions(&to_1.kv_hint.expect("the recorder's hint")),
+            actions(&skipped.kv_hint.expect("the recorder's hint")),
             ["a1:test.record"]
+        );
+        let fetched = reserve_pinned(&core, "fetch", &tokens, 2).await;
+        assert_eq!(
+            actions(&fetched.kv_hint.expect("both hints")),
+            ["a1:kv.fetch", "a2:test.record"]
         );
     }
 

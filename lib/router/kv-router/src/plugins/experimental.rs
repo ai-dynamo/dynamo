@@ -30,10 +30,15 @@ pub use dynamo_worker_selection::experimental::decode_progress;
 /// Hints a worker-selection picker attaches to its pick: KV actions the router sends to the
 /// booked worker's engine, such as KVCR's `kv.fetch`.
 ///
-/// [`AttachHint::attach_hint`] wraps a picker with a rule that decides, for each pick, which hint
-/// to send. After the router books the picked worker, it builds the hint's payload with
-/// [`SelectionHint::payload`]. Only workers that advertise `router_hint` receive hints, and an
-/// engine ignores an action type it has no handler for.
+/// [`AttachHint::attach_hint`](hint::AttachHint::attach_hint) wraps a picker with a rule that
+/// decides, for each pick, which hint to send. After the router books the picked worker, it builds
+/// the hint's payload with [`SelectionHint::payload`](hint::SelectionHint::payload). Only workers
+/// that advertise `router_hint` receive hints, and an engine ignores an action type it has no
+/// handler for.
+///
+/// [`KvFetch`](hint::KvFetch) sends a fetch only when the router keeps a KV index, which needs a
+/// component that reads [`WorkerInputs::CACHE`](super::worker_selection::WorkerInputs::CACHE),
+/// and only when another worker holds a longer prefix of the prompt than the booked worker.
 ///
 /// ```
 /// use dynamo_kv_router::plugins::experimental::hint::{
@@ -47,6 +52,11 @@ pub use dynamo_worker_selection::experimental::decode_progress;
 /// struct FirstRow;
 ///
 /// impl WorkerPicker for FirstRow {
+///     // Reading cache hits makes the router keep the KV index that `KvFetch` needs.
+///     fn required_worker_inputs(&self) -> WorkerInputs {
+///         WorkerInputs::CACHE
+///     }
+///
 ///     fn pick(
 ///         &self,
 ///         _: &WorkerSelectionRequest<'_>,

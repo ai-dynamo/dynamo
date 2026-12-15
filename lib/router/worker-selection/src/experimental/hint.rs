@@ -12,7 +12,8 @@
 //! The rule only decides. After the router books the picked worker, it calls the hint's
 //! [`SelectionHint::payload`] with what it knows about the booked worker
 //! ([`BookedWorkerHintContext`]), and puts every payload into one `KvHint` with the request.
-//! A preview never builds a payload, and a booking that fails builds none.
+//! A preview never builds a payload. A booking can still fail after its payloads are built, for
+//! example when its session moved to another worker; the router then sends none of them.
 //!
 //! Only workers that advertise `router_hint` receive hints, and the engine can ignore any action.
 //! This module is experimental: names and signatures can change without a deprecation period.
