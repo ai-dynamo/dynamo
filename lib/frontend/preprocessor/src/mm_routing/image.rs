@@ -275,7 +275,7 @@ mod tests {
                 ImageRoutingProcessor::try_new("/models/internal-checkpoint", model_dir.path())
                     .unwrap();
 
-            assert!(counter.is_kimi_k3());
+            assert!(!counter.supports_generate_image_routing());
             assert_eq!(
                 resolve_exact_routing_image_token_id(
                     "/models/internal-checkpoint",

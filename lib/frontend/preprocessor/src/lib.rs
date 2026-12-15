@@ -1588,9 +1588,7 @@ impl ImageRoutingInputs<'_> {
         if data_urls.is_empty() || self.block_size == 0 {
             return None;
         }
-        // Blocks that hold only Kimi structural tokens or Nemotron <img> delimiters need MM
-        // metadata this projection cannot supply; vLLM also reuses Nemotron images across budgets.
-        if self.counter.is_kimi_k3() || self.counter.uses_request_context_budget() {
+        if !self.counter.supports_generate_image_routing() {
             return None;
         }
         let placeholder_count = token_ids

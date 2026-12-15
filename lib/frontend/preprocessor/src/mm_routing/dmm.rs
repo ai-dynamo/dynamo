@@ -221,8 +221,13 @@ impl ImageRoutingProcessor {
         Ok(())
     }
 
-    pub(crate) fn is_kimi_k3(&self) -> bool {
-        matches!(self.planner, Planner::KimiK3(_))
+    pub(crate) fn supports_generate_image_routing(&self) -> bool {
+        match &self.planner {
+            Planner::Family(_) => true,
+            // Generate sends no MM metadata for blocks that hold only structural tokens, and
+            // vLLM can reuse a cached Nemotron image planned under another context budget.
+            Planner::KimiK3(_) | Planner::NemotronVl(_) => false,
+        }
     }
 
     /// The chat-template image placeholder.
