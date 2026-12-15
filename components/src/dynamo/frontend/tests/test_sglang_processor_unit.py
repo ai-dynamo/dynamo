@@ -101,6 +101,7 @@ from dynamo.llm.exceptions import (
     Unknown,
     WorkerUnavailable,
 )
+from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.thinking_budget import apply_thinking_budget
 
 # Needs sglang packages (gpu_1 container), but does not allocate GPU VRAM.
@@ -227,19 +228,12 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
     @pytest.mark.core
     def test_omitted_sampling_fields_get_model_defaults_on_worker(self):
         """The SGLang worker fills omitted fields from generation_config.json."""
-        # Imported here: the SGLang worker module is slow to load, and few
-        # tests in this file need it.
-        from dynamo.sglang.request_handlers.llm.decode_handler import (
-            DecodeWorkerHandler,
-        )
-
         handler = object.__new__(DecodeWorkerHandler)
         handler.use_sglang_tokenizer = False
         handler.config = types.SimpleNamespace(
             server_args=types.SimpleNamespace(),
             dynamo_args=types.SimpleNamespace(enable_rl=False),
         )
-        # A generation config that sets all five fields.
         defaults = {
             "temperature": 0.6,
             "top_p": 0.95,
