@@ -21,7 +21,6 @@ from dynamo.common.utils.output_modalities import RequestType
 try:
     import torch
 
-    from dynamo.common.utils.output_modalities import RequestType
     from dynamo.vllm.omni.output_formatter import (
         AudioAggregateState,
         AudioFormatter,
@@ -30,7 +29,6 @@ try:
         OutputFormatter,
         TextFormatter,
         _build_completion_usage,
-        _error_chunk,
     )
 except ImportError:
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
@@ -85,6 +83,8 @@ class TestTextFormatter:
         ro.outputs = []
         chunk = f.format(ro, "req-1")
         assert "Error" in chunk["choices"][0]["delta"]["content"]
+        assert chunk["choices"][0]["finish_reason"] == "error"
+        assert chunk["model"] == "test-model"
 
     def test_finish_reason_included(self):
         f = TextFormatter(model_name="test-model")
@@ -117,17 +117,6 @@ class TestTextFormatter:
         assert chunk["usage"]["prompt_tokens"] == 5  # 5 prompt token IDs
         assert chunk["usage"]["completion_tokens"] == 3  # 3 completion token IDs
         assert chunk["usage"]["total_tokens"] == 8
-
-
-# ── Helpers ────────────────────────────────────────────────
-
-
-class TestErrorChunk:
-    def test_error_chunk_format(self):
-        chunk = _error_chunk("req-1", "my-model", "something broke")
-        assert chunk["choices"][0]["delta"]["content"] == "Error: something broke"
-        assert chunk["choices"][0]["finish_reason"] == "error"
-        assert chunk["model"] == "my-model"
 
 
 # ── DiffusionFormatter ─────────────────────────────────────
@@ -214,36 +203,10 @@ class TestDiffusionFormatterPrepareImages:
             ]
 
     @pytest.mark.asyncio
-    async def test_b64_json(self):
-        f = _make_diffusion_formatter()
-        img = MagicMock()
-        img.save = lambda b, **kwargs: b.write(b"fake_png_data")
-        results = await f._prepare_images([img], "req-1", "b64_json")
-        assert len(results) == 1
-        assert results[0].startswith("data:image/png;base64,")
-
-    @pytest.mark.asyncio
-    async def test_b64_default_when_none(self):
-        f = _make_diffusion_formatter()
-        img = MagicMock()
-        img.save = lambda b, **kwargs: b.write(b"data")
-        results = await f._prepare_images([img], "req-1", None)
-        assert results[0].startswith("data:image/png;base64,")
-
-    @pytest.mark.asyncio
     async def test_invalid_format(self):
         f = _make_diffusion_formatter()
         with pytest.raises(ValueError, match="Unsupported response_format"):
             await f._prepare_images([MagicMock()], "req-1", "invalid")
-
-    @pytest.mark.asyncio
-    async def test_multiple_images(self):
-        f = _make_diffusion_formatter()
-        imgs = [MagicMock() for _ in range(3)]
-        for img in imgs:
-            img.save = lambda b, **kwargs: b.write(b"px")
-        results = await f._prepare_images(imgs, "req-1", "b64_json")
-        assert len(results) == 3
 
 
 def _generated_images(count: int, size: tuple[int, int] = (8, 8)) -> list:
@@ -253,7 +216,8 @@ def _generated_images(count: int, size: tuple[int, int] = (8, 8)) -> list:
 
 class TestDiffusionFormatterImage:
     @pytest.mark.asyncio
-    async def test_b64_outputs_report_decoded_encoding_and_size(self):
+    @pytest.mark.parametrize("response_format", ["b64_json", None])
+    async def test_b64_outputs_report_decoded_encoding_and_size(self, response_format):
         from dynamo.common.utils.output_modalities import RequestType
 
         f = _make_diffusion_formatter()
@@ -266,7 +230,7 @@ class TestDiffusionFormatterImage:
             images,
             "req-formats",
             request_type=RequestType.IMAGE_GENERATION,
-            response_format="b64_json",
+            response_format=response_format,
             output_format="png",
         )
 
@@ -404,36 +368,6 @@ class TestDiffusionFormatterImage:
         # The chat shape is unchanged: image accounting is an images-API field.
         assert "usage" not in chunk
         assert "nvext" not in chunk
-
-    @pytest.mark.asyncio
-    async def test_image_generation_b64_format(self):
-        from dynamo.common.utils.output_modalities import RequestType
-
-        f = _make_diffusion_formatter()
-        img = MagicMock()
-        img.save = lambda b, **kwargs: b.write(b"px")
-        chunk = await f._encode_image(
-            [img],
-            "req-1",
-            response_format="b64_json",
-            request_type=RequestType.IMAGE_GENERATION,
-        )
-        assert chunk["data"][0]["b64_json"] is not None
-
-    @pytest.mark.asyncio
-    async def test_image_generation_default_format_returns_b64(self):
-        from dynamo.common.utils.output_modalities import RequestType
-
-        f = _make_diffusion_formatter()
-        img = MagicMock()
-        img.save = lambda b, **kwargs: b.write(b"px")
-        chunk = await f._encode_image(
-            [img],
-            "req-1",
-            response_format=None,
-            request_type=RequestType.IMAGE_GENERATION,
-        )
-        assert chunk["data"][0]["b64_json"] is not None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -715,6 +649,7 @@ class TestDiffusionFormatterVideo:
             )
 
         assert result["status"] == "completed"
+        assert result["data"][0]["output_format"] == "mp4"
         assert result["data"][0]["audio_sample_rate"] is None
         vp9.assert_called_once()
         mux.assert_not_called()
@@ -857,13 +792,6 @@ class TestDiffusionFormatterVideo:
 
 
 class TestBuildCompletionUsage:
-    def test_basic(self):
-        ro = _make_request_output("hello", finish_reason="stop")
-        usage = _build_completion_usage(ro)
-        assert usage["prompt_tokens"] == 5
-        assert usage["completion_tokens"] == 3
-        assert usage["total_tokens"] == 8
-
     def test_no_prompt_tokens(self):
         ro = _make_request_output()
         ro.prompt_token_ids = None
@@ -1634,6 +1562,7 @@ class TestOutputFormatter:
             stage, "req-1", request_type=RequestType.AUDIO_GENERATION, **self._FULL_CTX
         )
         assert chunk["status"] == "completed"
+        assert base64.b64decode(chunk["data"][0]["b64_json"]).startswith(b"RIFF")
 
     @pytest.mark.asyncio
     async def test_unknown_type_returns_none(self):
@@ -1714,36 +1643,14 @@ class TestAudioFormatterOutputFormat:
         return {"audio": np.zeros(100, dtype=np.float32), "sr": 24000}
 
     @pytest.mark.asyncio
-    async def test_output_format_mp3_passed_as_codec(self):
-        f = self._make_formatter()
-        mm = self._make_mm_output()
-        with patch.object(
-            f, "_encode_audio", return_value=(b"bytes", "audio/mpeg")
-        ) as mock_enc:
-            await f.format(mm, "r1", response_format="b64_json", output_format="mp3")
-        _, args, _ = mock_enc.mock_calls[0]
-        assert args[2] == "mp3"
-
-    @pytest.mark.asyncio
-    async def test_output_format_none_defaults_to_wav(self):
-        f = self._make_formatter()
-        mm = self._make_mm_output()
-        with patch.object(
-            f, "_encode_audio", return_value=(b"bytes", "audio/wav")
-        ) as mock_enc:
-            await f.format(mm, "r2", response_format="b64_json", output_format=None)
-        _, args, _ = mock_enc.mock_calls[0]
-        assert args[2] == "wav"
-
-    @pytest.mark.asyncio
     async def test_audio_data_carries_output_format_b64_path(self):
         f = self._make_formatter()
         mm = self._make_mm_output()
-        with patch.object(f, "_encode_audio", return_value=(b"bytes", "audio/flac")):
-            result = await f.format(
-                mm, "r3", response_format="b64_json", output_format="flac"
-            )
+        result = await f.format(
+            mm, "r3", response_format="b64_json", output_format="flac"
+        )
         assert result["data"][0]["output_format"] == "flac"
+        assert base64.b64decode(result["data"][0]["b64_json"]).startswith(b"fLaC")
 
     @pytest.mark.asyncio
     async def test_audio_data_carries_output_format_url_path(self):
@@ -1821,34 +1728,6 @@ class TestDiffusionFormatterVideoOutputFormat:
         assert result["data"][0]["url"] == "http://x/v.mp4"
         assert result["data"][0].get("b64_json") is None
         mock_upload.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_video_b64_response_format(self):
-        import base64
-
-        from dynamo.common.utils.output_modalities import RequestType
-        from dynamo.vllm.omni.output_formatter import DiffusionFormatter
-
-        f = DiffusionFormatter(model_name="test", media_fs=None, media_http_url=None)
-        stage = MagicMock()
-        stage.images = [MagicMock()]
-
-        p1, p2, p3, p4, p5 = self._patches()
-        with p1, p2, p3, p4 as mock_upload, p5:
-            result = await f.format(
-                stage,
-                "r6",
-                request_type=RequestType.VIDEO_GENERATION,
-                fps=16,
-                response_format="b64_json",
-            )
-
-        assert result is not None
-        assert result["data"][0]["output_format"] == "mp4"
-        assert result["data"][0].get("url") is None
-        assert result["data"][0]["b64_json"] is not None
-        base64.b64decode(result["data"][0]["b64_json"])  # must be valid base64
-        mock_upload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_video_default_response_format_is_url(self):

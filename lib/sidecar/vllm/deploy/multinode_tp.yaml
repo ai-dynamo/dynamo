@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: multinode vLLM tensor parallelism (TP) with explicit leader and worker templates.
+# Multinode vLLM tensor parallelism (TP) with explicit leader and worker templates.
 # Each engine group spans two Pods with the multiprocessing executor. Only the
 # leader runs the Dynamo sidecar. The worker runs a headless engine that holds
 # the remaining TP ranks.
@@ -23,7 +23,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -38,7 +38,7 @@ spec:
         spec:
           initContainers:
           - name: runtime
-            image: <your-registry>/dynamo-sidecar:1.6.0
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-vllm-sidecar
             args:
@@ -48,7 +48,7 @@ spec:
           containers:
           - name: main
             # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
-            image: vllm/vllm-openai:v0.32.0
+            image: vllm/vllm-openai:<tag>
             env:
             - name: VLLM_USE_RUST_FRONTEND
               value: '1'
@@ -108,7 +108,7 @@ spec:
         spec:
           containers:
           - name: main
-            image: vllm/vllm-openai:v0.32.0
+            image: vllm/vllm-openai:<tag>
             env:
             # Required here too: vLLM reads it to skip GPU image normalization.
             - name: VLLM_USE_RUST_FRONTEND
