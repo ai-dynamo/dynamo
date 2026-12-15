@@ -90,7 +90,7 @@ impl HandoffBlameTracker {
                 state.prefill_to_decodes.clear();
                 state.decode_to_prefills.clear();
             }
-            state
+            let new_pair = state
                 .prefill_to_decodes
                 .entry(prefill_worker_id)
                 .or_default()
@@ -133,7 +133,9 @@ impl HandoffBlameTracker {
                 Blame::Decode {
                     corroborated: false,
                 }
-            } else if decode_pool_len < HANDOFF_BLAME_THRESHOLD {
+            } else if decode_pool_len < HANDOFF_BLAME_THRESHOLD && !new_pair {
+                // Keep the first timeout as evidence against the sole decode worker.
+                // A second prefill would implicate decode, a repeat implicates prefill.
                 Self::clear_blamed_worker(
                     &mut state.prefill_to_decodes,
                     &mut state.decode_to_prefills,
@@ -162,7 +164,7 @@ impl HandoffBlameTracker {
                         decode_worker_id,
                         decode_pool_len,
                         threshold = HANDOFF_BLAME_THRESHOLD,
-                        "prefill worker timed out KV handoff with singleton decode pool — falling back to per-worker prefill quarantine"
+                        "prefill worker repeatedly timed out KV handoff with singleton decode pool — falling back to per-worker prefill quarantine"
                     );
                 }
                 prefill_client.report_instance_down(prefill_worker_id);

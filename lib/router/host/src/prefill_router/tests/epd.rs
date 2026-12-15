@@ -2013,7 +2013,7 @@ async fn single_prefill_quarantines_hung_decode_on_first_timeout() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn single_decode_quarantines_hung_prefill_on_first_timeout() {
+async fn single_decode_quarantines_hung_prefill_on_repeated_pair_timeout() {
     use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS;
 
     temp_env::async_with_vars([(DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS, Some("1"))], async {
@@ -2055,13 +2055,11 @@ async fn single_decode_quarantines_hung_prefill_on_first_timeout() {
             1,
             "single decode worker must remain available"
         );
-        let avail_prefills = harness.prefill_client.instance_ids_avail();
         assert_eq!(
-            avail_prefills.len(),
-            1,
-            "hung prefill must be quarantined on first timeout when decode pool has <2 workers"
+            harness.prefill_client.instance_ids_avail().len(),
+            2,
+            "one timeout cannot distinguish a hung prefill from a hung singleton decode"
         );
-        assert!(!avail_prefills.contains(&bad_prefill));
 
         let resp2: Vec<_> = harness
             .pipeline
@@ -2081,15 +2079,51 @@ async fn single_decode_quarantines_hung_prefill_on_first_timeout() {
         let attempts = decode_dispatch.attempts.lock().clone();
         assert_eq!(
             attempts.len(),
-            3,
-            "req1 timeout -> req1 healthy retry -> req2 direct to healthy prefill: {attempts:?}"
+            4,
+            "expected a retry per request: {attempts:?}"
         );
         assert_eq!(attempts[0].0, Some(bad_prefill));
         assert_ne!(attempts[1].0, Some(bad_prefill));
-        assert_eq!(attempts[2].0, attempts[1].0);
+        assert_eq!(attempts[2], attempts[0]);
+        assert_eq!(attempts[3], attempts[1]);
+        let available = harness.prefill_client.instance_ids_avail();
+        assert_eq!(available.len(), 1);
+        assert!(!available.contains(&bad_prefill));
+        assert_eq!(harness.decode_client.instance_ids_avail().len(), 1);
 
         tokio::time::resume();
         harness.runtime.shutdown();
     })
     .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn single_decode_timeout_preserves_healthy_prefills() {
+    use crate::prefill_router::{HandoffBlameOutcome, HandoffBlameTracker};
+
+    let harness = build_pd_harness_with_pools(
+        "singleton-decode-timeouts",
+        RouterMode::RoundRobin,
+        3,
+        1,
+        Arc::new(RecordingDecodeDispatch::default()),
+    )
+    .await;
+    let tracker = HandoffBlameTracker::default();
+    let prefills = &harness.prefill_client;
+    let decodes = &harness.decode_client;
+    let workers = prefills.instance_ids_avail();
+    let decode = decodes.instance_ids_avail()[0];
+    let timeout = |prefill| tracker.record_timeout(prefill, decode, prefills, decodes);
+    let pending = HandoffBlameOutcome::SuspectPrefill {
+        prefill_quarantined: false,
+    };
+    assert_eq!(timeout(workers[0]), pending);
+    tracker.record_success(workers[0], decode);
+    assert_eq!(timeout(workers[0]), pending);
+    assert_eq!(timeout(workers[1]), HandoffBlameOutcome::QuarantinedDecode);
+    assert_eq!(prefills.instance_ids_avail().len(), 3);
+    assert!(decodes.instance_ids_avail().is_empty());
+    harness.runtime.shutdown();
 }
