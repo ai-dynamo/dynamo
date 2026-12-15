@@ -101,9 +101,14 @@ cargo hack check --locked -p dynamo-kv-router --each-feature --all-targets
 ## Pre-split paths (migration map)
 
 `dynamo-kv-router` is the composition crate. Every path below was a shim over a stage, the
-kernel, or a vocabulary crate. The 1.7 paths keep resolving through 1.9 as deprecated named
-re-exports in `src/compat.rs` (plain structs warn with the new path) and are removed in 1.10;
-see the deprecations page. In-tree hosts import the owner's `host` module; plugins import
+kernel, or a vocabulary crate. Paths in the supported public 1.7 Rust API keep resolving
+through 1.9 as deprecated named re-exports in `src/compat.rs` (plain structs warn with the new
+path) and are removed in 1.10. Being importable in 1.7 does not by itself make an internal item
+supported: the internal wire enums `protocols::{RouterRequest, RouterResponse}` are gone in 1.8.
+Some other 1.7 paths under the families below are also gone in 1.8, for example
+`indexer::KvIndexerBuilder` and the `services::indexer::{lookup, recording, session_updates}`
+modules. The **Removed** table on the deprecations page lists these paths with their
+replacements. In-tree hosts import the owner's `host` module; plugins import
 `plugins::worker_selection` or `plugins::request_classifier`.
 
 | Pre-split path | Owner |
