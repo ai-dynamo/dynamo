@@ -141,7 +141,8 @@ See [Profile and Simulate RL Rollouts](operations-and-simulation.md) for request
 ## Upstream Resources
 
 - [Dynamo rollout backend](https://github.com/verl-project/verl-recipe/tree/66f0e2ccb55d65a7be9b6bbda0d1276a909174ac/dynamo)
-- [Dynamo trainer configuration](https://github.com/verl-project/verl-recipe/blob/66f0e2ccb55d65a7be9b6bbda0d1276a909174ac/dynamo/config/dynamo_trainer.yaml)
+- [Validation trainer configuration](https://github.com/verl-project/verl-recipe/blob/66f0e2ccb55d65a7be9b6bbda0d1276a909174ac/dynamo/config/dynamo_trainer.yaml)
+- [Colocated V1 trainer configuration](https://github.com/verl-project/verl-recipe/blob/66f0e2ccb55d65a7be9b6bbda0d1276a909174ac/dynamo/config/dynamo_trainer_v1_colocate.yaml)
 - [Required verl version](https://github.com/verl-project/verl-recipe/blob/66f0e2ccb55d65a7be9b6bbda0d1276a909174ac/dynamo/REQUIRED_VERL.txt)
 - [Validation smoke](https://github.com/verl-project/verl-recipe/blob/66f0e2ccb55d65a7be9b6bbda0d1276a909174ac/dynamo/tests/smoke/smoke_vllm_generate.sh)
 - [Colocated training smoke](https://github.com/verl-project/verl-recipe/blob/66f0e2ccb55d65a7be9b6bbda0d1276a909174ac/dynamo/tests/smoke/smoke_dynamo_v1_colocate.sh)
