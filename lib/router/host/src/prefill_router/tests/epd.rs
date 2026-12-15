@@ -806,11 +806,7 @@ async fn conditional_disagg_events_keep_the_prefill_router_log_target() {
         .await
         .unwrap();
     let preview = failing
-        .preview_decode(
-            &SingleIn::new(inference_request()),
-            EncoderHandoff::None,
-            false,
-        )
+        .preview(&SingleIn::new(inference_request()))
         .await
         .unwrap();
     drop(capture);
@@ -823,6 +819,92 @@ async fn conditional_disagg_events_keep_the_prefill_router_log_target() {
             (FALLBACK.to_string(), TARGET.to_string()),
         ]
     );
+    fixture.runtime.shutdown();
+}
+
+/// The prefill leg starts on an empty context, and `StageRouter::dispatch`
+/// reads the encoder handoff from the leg, so the leg has to carry whether
+/// its export can be released.
+#[test]
+fn prefill_leg_carries_the_export_release_capability() {
+    let handoffs = |export: bool, release: Option<bool>| {
+        let mut request = inference_request();
+        if export {
+            request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+        }
+        let mut request = SingleIn::new(request);
+        if let Some(release) = release {
+            request.insert(
+                ENCODER_RESULT_RELEASE_SUPPORTED,
+                EncoderResultReleaseSupported(release),
+            );
+        }
+        let client = EncoderHandoff::for_request(&request);
+        let (req, context) = request.into_parts();
+        let leg = prefill_leg(req, &context, None).unwrap();
+        (client, EncoderHandoff::for_request(&leg))
+    };
+    for (export, release, expected) in [
+        (true, Some(true), EncoderHandoff::Releasable),
+        (true, Some(false), EncoderHandoff::MustConsume),
+        (true, None, EncoderHandoff::MustConsume),
+        (false, Some(true), EncoderHandoff::None),
+    ] {
+        let (client, leg) = handoffs(export, release);
+        assert!(
+            client == expected && leg == expected,
+            "export={export}, release={release:?}"
+        );
+    }
+}
+
+/// `StageRouter::dispatch` reads the handoff from the prefill leg and the
+/// client's state from the context it is given: an export that can be
+/// released is not sent once its client has stopped, and with no client
+/// context the leg is sent whatever the client did.
+#[tokio::test]
+async fn dispatch_holds_back_a_releasable_export_once_its_client_stopped() {
+    let fixture = ConditionalFixture::with_cancellation("releasable-dispatch", true).await;
+    fixture
+        .router
+        .set_test_binding(Some(fixture.binding(false)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    for with_client in [true, false] {
+        let mut request = inference_request();
+        request.encoder_result = Some(serde_json::json!({"opaque": "releasable"}));
+        let mut request = SingleIn::new(request);
+        request.insert(
+            ENCODER_RESULT_RELEASE_SUPPORTED,
+            EncoderResultReleaseSupported(true),
+        );
+        let client = request.context();
+        let (req, context) = request.into_parts();
+        let leg = prefill_leg(req, &context, None).unwrap();
+        let plan = fixture.router.schedule(&leg).await.unwrap();
+        assert!(matches!(plan, PrefillPlan::Booked { .. }));
+
+        client.stop_generating();
+        let before = fixture.dispatch.phases.lock().len();
+        let dispatched = fixture
+            .router
+            .dispatch(leg, plan, with_client.then_some(client))
+            .await;
+        if with_client {
+            let Err(error) = dispatched else {
+                panic!("a releasable export must not be sent for a stopped client");
+            };
+            assert!(
+                match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[]),
+                "{error}"
+            );
+            assert_eq!(fixture.dispatch.phases.lock().len(), before);
+        } else {
+            assert!(dispatched.is_ok(), "a leg with no client must be sent");
+            assert_eq!(fixture.dispatch.phases.lock().len(), before + 1);
+        }
+    }
     fixture.runtime.shutdown();
 }
 

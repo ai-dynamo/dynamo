@@ -29,6 +29,7 @@ use crate::{
     encoder_router::EncoderResultReleaseSupported,
     routing_host::cancelled_error,
     session_affinity::{AffinityTarget, SessionAffinityMode},
+    stage_router::StageRouter,
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
 use dynamo_frontend_protocols::response_merge::{
@@ -465,13 +466,13 @@ impl
     ///    encoder export that needs a prefill worker, `Active` continues.
     ///    The request's LoRA policy must allow a prefill stage, and Direct
     ///    routing mode then requires a preselected prefill worker.
-    /// 4. Conditional disagg, when enabled: `preview_decode` (the body of
-    ///    `StageRouter::preview`) decides whether the request stays on its
-    ///    decode worker. If it does, the admitted decode plan is dispatched
-    ///    without a prefill hop.
-    /// 5. Otherwise `prefill_and_decode` selects the prefill worker,
-    ///    dispatches to it, waits for prefill as far as decode needs, and
-    ///    sends the decode leg.
+    /// 4. Conditional disagg, when enabled: `StageRouter::preview` decides
+    ///    whether the request stays on its decode worker. If it does, the
+    ///    admitted decode plan is dispatched without a prefill hop.
+    /// 5. Otherwise `prefill_and_decode` builds the prefill leg, runs it
+    ///    through `StageRouter::schedule` and `StageRouter::dispatch` under
+    ///    the Prefill phase barrier, waits for prefill as far as decode
+    ///    needs, and sends the decode leg.
     async fn generate(
         &self,
         request: SingleIn<PreprocessedRequest>,
@@ -525,13 +526,7 @@ impl
 
         let passthrough_phase = req.phase();
         let request = context.map(|_| req);
-        // Call the inherent method, not `StageRouter::preview`: the trait
-        // call would box its future and recompute `handoff` and
-        // `requires_prefill` on every request.
-        if let PrefillPreview::LocalDecode(decision) = self
-            .preview_decode(&request, handoff, requires_prefill)
-            .await?
-        {
+        if let PrefillPreview::LocalDecode(decision) = self.preview(&request).await? {
             return self
                 .dispatch_local_decode(request, decision, client_requested_bypass_marker)
                 .await;
@@ -798,29 +793,35 @@ impl PrefillRouter {
         let prefill_context = prefill_leg(req.clone(), &context, session_affinity)?;
         let prefill_engine_ctx = prefill_context.context();
 
-        // A tracker barrier may have outlived the target or its serving generation.
-        let Some(binding) = self.binding_for_request(Some(&req))? else {
-            self.validate_passthrough(&req, requires_prefill)?;
-            drop(prefill_phase_barrier);
-            {
-                let _permit = tracker.set_phase(passthrough_phase).await;
+        // `schedule` resolves the binding again, since a tracker barrier may
+        // have outlived the target or its serving generation, then books a
+        // KV worker or takes a built-in mode's reservations. It runs on the
+        // leg's context, which the client cannot stop.
+        let plan = match self
+            .schedule(&prefill_context)
+            .await
+            .inspect_err(log_prefill_failure)?
+        {
+            PrefillPlan::Untargeted => {
+                self.validate_passthrough(&req, requires_prefill)?;
+                drop(prefill_phase_barrier);
+                {
+                    let _permit = tracker.set_phase(passthrough_phase).await;
+                }
+                return next.generate(context.map(|_| req)).await;
             }
-            return next.generate(context.map(|_| req)).await;
+            plan => plan,
         };
-        require_direct_prefill_worker(&binding, req.routing.as_ref())?;
         let RemotePrefill {
             outcome,
             topology_constraints,
             completion,
         } = async {
-            // Selection books a KV worker or takes a built-in mode's
-            // reservations; dispatch prepares the request for the worker it
-            // is sent to and links the prefill to the client's cancellation.
-            let plan = self
-                .select_prefill_worker(binding, &prefill_context)
-                .await?;
+            // `dispatch` prepares the leg for the worker it is sent to and,
+            // given the client's context, links the prefill to the client's
+            // cancellation.
             let dispatched = self
-                .dispatch_prefill(prefill_context, plan, handoff, Some(engine_ctx.clone()))
+                .dispatch(prefill_context, plan, Some(engine_ctx.clone()))
                 .await?;
             self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await

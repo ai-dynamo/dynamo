@@ -39,15 +39,15 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   - `admission.rs`: consumes the prefill stream, in the foreground or as a background task.
   - `handoff.rs`: keeps prefill running while decode runs and reports prefill failures.
   - `conditional_bypass.rs`: conditional disaggregation's decision to skip remote prefill.
-  - `stage.rs`: `PrefillRouter` as a `StageRouter`, `PrefillPlan`, and the plan and dispatch
-    steps `generate` is composed from.
+  - `stage.rs`: `PrefillRouter` as a `StageRouter`, which `generate` runs the prefill stage
+    through, `PrefillPlan`, and the prefill leg its `schedule` and `dispatch` take.
   - `schedule_tests.rs`: `schedule` as the Runtime EPP uses it, and binding availability.
   - `provider.rs`: `PrefillEndpointProvider`, the only way the prefill hop reaches the model
     manager: one per-worker runtime-config lookup per request (`prefill_worker_info`) and the
     `KvRouter` of the prefill worker set.
 - `stage_router.rs`: `StageRouter`, the `schedule` / `preview` / `dispatch` interface shared by
-  single-stage routers. `PrefillRouter` implements it so far. The frontend calls all three; the
-  Runtime EPP calls only `schedule`.
+  single-stage routers. `PrefillRouter` implements it so far. Its `generate` calls all three;
+  the Runtime EPP calls only `schedule`.
 - `encoder_router.rs`: `EncoderRouter`, the optional encode hop for multimodal inputs.
   - `encoder_router/cleanup.rs`: releases unused outputs at their original encoder.
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
