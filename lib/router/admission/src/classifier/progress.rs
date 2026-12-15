@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+
+use super::RequestInputs;
 
 const REPLY_UNKNOWN: u8 = 0;
 // A later non-stop outcome can disqualify a stop from short retention.
@@ -11,9 +15,18 @@ const REPLY_OTHER: u8 = 2;
 const REPLY_TOOL_CALL: u8 = 3;
 
 #[derive(Debug)]
+struct TokenHistory {
+    inputs: RequestInputs,
+    prompt: OnceLock<Vec<u32>>,
+    initial_prompt_len: OnceLock<usize>,
+    output: Mutex<Vec<u32>>,
+}
+
+#[derive(Debug)]
 struct Observed {
     context_tokens: AtomicUsize,
     reply_end: AtomicU8,
+    tokens: Option<Box<TokenHistory>>,
 }
 
 /// Lock-free access to what the host has observed for one request: its latest logical
@@ -34,9 +47,25 @@ pub struct RequestProgressUpdater {
 
 impl RequestProgress {
     pub(crate) fn new(initial_context_tokens: usize) -> (Self, RequestProgressUpdater) {
+        Self::new_with_inputs(initial_context_tokens, RequestInputs::NONE)
+    }
+
+    pub(crate) fn new_with_inputs(
+        initial_context_tokens: usize,
+        request_inputs: RequestInputs,
+    ) -> (Self, RequestProgressUpdater) {
+        let tokens = (!request_inputs.is_empty()).then(|| {
+            Box::new(TokenHistory {
+                inputs: request_inputs,
+                prompt: OnceLock::new(),
+                initial_prompt_len: OnceLock::new(),
+                output: Mutex::new(Vec::new()),
+            })
+        });
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(REPLY_UNKNOWN),
+            tokens,
         });
         (
             Self {
@@ -84,6 +113,26 @@ impl RequestProgress {
             reply_end => Some(reply_end == REPLY_SINGLE_CHOICE_STOP),
         }
     }
+    /// Prompt token IDs captured before classification when the classifier declared
+    /// [`RequestInputs::PROMPT_TOKENS`]. Remains stable across migration retries; returns
+    /// `None` when not requested or not yet observed.
+    pub fn prompt_tokens(&self) -> Option<&[u32]> {
+        self.observed
+            .tokens
+            .as_deref()
+            .and_then(|tokens| tokens.prompt.get())
+            .map(Vec::as_slice)
+    }
+
+    /// Streamed primary-choice (`index == 0`) output token IDs observed so far when the
+    /// classifier declared [`RequestInputs::OUTPUT_TOKENS`]. Empty when not requested.
+    pub fn output_tokens(&self) -> Vec<u32> {
+        self.observed
+            .tokens
+            .as_deref()
+            .filter(|tokens| tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS))
+            .map_or_else(Vec::new, |tokens| tokens.output.lock().clone())
+    }
 }
 
 impl RequestProgressUpdater {
@@ -124,5 +173,42 @@ impl RequestProgressUpdater {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+    }
+
+    /// Record prompt token IDs on the first attempt. On a migration retry whose prompt
+    /// carries already-generated tokens past the initial prompt, append any unrecorded
+    /// suffix into output tokens without mutating [`RequestProgress::prompt_tokens`].
+    pub(crate) fn observe_prompt_tokens(&self, token_ids: &[u32]) {
+        let Some(tokens) = self.observed.tokens.as_deref() else {
+            return;
+        };
+        if tokens.initial_prompt_len.set(token_ids.len()).is_ok() {
+            if tokens.inputs.contains(RequestInputs::PROMPT_TOKENS) {
+                let _ = tokens.prompt.set(token_ids.to_vec());
+            }
+            return;
+        }
+        if tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS)
+            && let Some(&base) = tokens.initial_prompt_len.get()
+        {
+            let mut output = tokens.output.lock();
+            let recorded = base.saturating_add(output.len());
+            if token_ids.len() > recorded {
+                output.extend_from_slice(&token_ids[recorded..]);
+            }
+        }
+    }
+
+    /// Append streamed primary-choice output token IDs when [`RequestInputs::OUTPUT_TOKENS`]
+    /// was requested.
+    pub(crate) fn observe_output_token_ids(&self, token_ids: &[u32]) {
+        if token_ids.is_empty() {
+            return;
+        }
+        if let Some(tokens) = self.observed.tokens.as_deref()
+            && tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS)
+        {
+            tokens.output.lock().extend_from_slice(token_ids);
+        }
     }
 }

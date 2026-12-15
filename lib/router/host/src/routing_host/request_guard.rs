@@ -866,6 +866,12 @@ impl RequestGuard {
         };
         lifecycle.responding();
         lifecycle.observe_output_tokens(new_tokens);
+        if let Some(data) = item.data.as_ref()
+            && data.index.unwrap_or(0) == 0
+            && !data.token_ids.is_empty()
+        {
+            lifecycle.observe_output_token_ids(&data.token_ids);
+        }
         if let Some(total_tokens) = item
             .data
             .as_ref()

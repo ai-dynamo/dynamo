@@ -19,7 +19,7 @@ use dynamo_worker_selection::WorkerInputRows;
 
 use super::{
     AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, RequestClassifier,
-    RequestClassifierError, RequestProgress, RequestProgressUpdater,
+    RequestClassifierError, RequestInputs, RequestProgress, RequestProgressUpdater,
 };
 
 /// Why classification did not produce a classified request. The kernel maps each variant
@@ -101,6 +101,7 @@ pub struct RequestClassifierRuntime {
     classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
     // Read once at install so classification never takes the classifier lock to ask.
     worker_inputs: WorkerInputs,
+    request_inputs: RequestInputs,
     live_requests: Mutex<HashMap<String, LiveRequest>>,
     // Shared with the delivery task, which releases each terminal event once
     // `on_event` has returned for it.
@@ -123,6 +124,7 @@ impl RequestClassifierRuntime {
     pub fn new(classifier: Box<dyn RequestClassifier>, shutdown: CancellationToken) -> Arc<Self> {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let worker_inputs = classifier.required_worker_inputs();
+        let request_inputs = classifier.required_request_inputs();
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
@@ -170,6 +172,7 @@ impl RequestClassifierRuntime {
         Arc::new(Self {
             classifier,
             worker_inputs,
+            request_inputs,
             live_requests: Mutex::new(HashMap::new()),
             pending_terminals,
             events,
@@ -277,7 +280,8 @@ impl RequestClassifierRuntime {
                 ));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let (progress, progress_updater) = RequestProgress::new(0);
+                let (progress, progress_updater) =
+                    RequestProgress::new_with_inputs(0, self.request_inputs);
                 entry.insert(LiveRequest {
                     generation: NEXT_LIFECYCLE_GENERATION.fetch_add(1, Ordering::Relaxed),
                     overrides: None,
@@ -467,6 +471,40 @@ impl RequestLifecycle {
                 .map_or(context_tokens, |current| current.max(context_tokens)),
         );
         self.progress_updater.update_context_tokens(context_tokens);
+    }
+
+    /// Optional request inputs declared by the installed classifier.
+    #[inline]
+    pub fn required_request_inputs(&self) -> RequestInputs {
+        self.runtime.request_inputs
+    }
+
+    /// Record prompt token IDs before classification when the installed classifier opted into
+    /// [`RequestInputs::PROMPT_TOKENS`] or [`RequestInputs::OUTPUT_TOKENS`].
+    pub fn observe_prompt_tokens(&mut self, token_ids: &[u32]) {
+        if self.phase == LifecyclePhase::Terminal
+            || !self
+                .runtime
+                .request_inputs
+                .intersects(RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS)
+        {
+            return;
+        }
+        self.progress_updater.observe_prompt_tokens(token_ids);
+    }
+
+    /// Append streamed primary-choice output token IDs when the installed classifier opted into
+    /// [`RequestInputs::OUTPUT_TOKENS`].
+    pub fn observe_output_token_ids(&mut self, token_ids: &[u32]) {
+        if self.phase == LifecyclePhase::Terminal
+            || !self
+                .runtime
+                .request_inputs
+                .contains(RequestInputs::OUTPUT_TOKENS)
+        {
+            return;
+        }
+        self.progress_updater.observe_output_token_ids(token_ids);
     }
 
     /// Write capability for this request's [`RequestProgress`], for what the host observes
@@ -1255,5 +1293,117 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), runtime.classifier.lock())
                 .await
                 .expect("shutdown did not release the classifier lock held by on_event");
+    }
+
+    struct TokenInputClassifier {
+        inputs: RequestInputs,
+    }
+
+    #[async_trait]
+    impl RequestClassifier for TokenInputClassifier {
+        fn required_request_inputs(&self) -> RequestInputs {
+            self.inputs
+        }
+    }
+
+    #[tokio::test]
+    async fn token_inputs_are_opt_in_and_reconcile_migration_retries() {
+        let none_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::NONE,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = none_rt.begin_request("none").unwrap();
+        lc.observe_prompt_tokens(&[1, 2, 3]);
+        lc.observe_output_token_ids(&[4, 5]);
+        let classified = none_rt
+            .classify_with(
+                request(3, 0).with_request_id("none"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(classified.progress().prompt_tokens(), None);
+        assert!(classified.progress().output_tokens().is_empty());
+
+        let prompt_only_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::PROMPT_TOKENS,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = prompt_only_rt.begin_request("prompt-only").unwrap();
+        lc.observe_prompt_tokens(&[10, 20, 30]);
+        lc.observe_output_token_ids(&[40]);
+        lc.observe_prompt_tokens(&[10, 20, 30, 40, 50]);
+        let classified = prompt_only_rt
+            .classify_with(
+                request(3, 0).with_request_id("prompt-only"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            classified.progress().prompt_tokens(),
+            Some(&[10, 20, 30][..])
+        );
+        assert!(classified.progress().output_tokens().is_empty());
+
+        let output_only_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::OUTPUT_TOKENS,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = output_only_rt.begin_request("output-only").unwrap();
+        lc.observe_prompt_tokens(&[1, 2, 3, 4]);
+        lc.observe_output_token_ids(&[5, 6]);
+        // Retry carries original prompt + already-streamed tokens + one missed token.
+        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5, 6, 7]);
+        let classified = output_only_rt
+            .classify_with(
+                request(4, 0).with_request_id("output-only"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(classified.progress().prompt_tokens(), None);
+        assert_eq!(classified.progress().output_tokens(), vec![5, 6, 7]);
+
+        let both_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = both_rt.begin_request("both").unwrap();
+        lc.observe_prompt_tokens(&[1, 2, 3]);
+        let classified = both_rt
+            .classify_with(
+                request(3, 0).with_request_id("both"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        let progress = classified.progress().clone();
+        assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
+
+        lc.observe_output_token_ids(&[4, 5]);
+        // Retry with exact already-observed suffix does not duplicate tokens.
+        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5]);
+        assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
+        assert_eq!(progress.output_tokens(), vec![4, 5]);
+
+        // Retry with one extra token reconciles only the missing suffix.
+        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(progress.output_tokens(), vec![4, 5, 6]);
+
+        lc.observe_output_token_ids(&[7]);
+        lc.complete();
+        // Post-terminal updates are ignored.
+        lc.observe_output_token_ids(&[8]);
+        lc.observe_prompt_tokens(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(progress.output_tokens(), vec![4, 5, 6, 7]);
     }
 }

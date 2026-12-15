@@ -280,6 +280,55 @@ pub enum ClassifyEvent {
     },
 }
 
+/// Opt-in request-signal groups a [`RequestClassifier`] can declare through
+/// [`RequestClassifier::required_request_inputs`].
+///
+/// The host reads this once at install and records each group only when requested, so
+/// classifiers that do not opt in pay no per-request storage or streaming overhead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RequestInputs(u8);
+
+impl RequestInputs {
+    /// No optional request inputs.
+    pub const NONE: Self = Self(0);
+    /// Prompt token IDs, readable through [`RequestProgress::prompt_tokens`].
+    pub const PROMPT_TOKENS: Self = Self(1 << 0);
+    /// Streamed primary-choice output token IDs, readable through
+    /// [`RequestProgress::output_tokens`].
+    pub const OUTPUT_TOKENS: Self = Self(1 << 1);
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+impl std::ops::BitOr for RequestInputs {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for RequestInputs {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// User-provided request classifier.
 ///
 /// [`Self::classify`] is synchronous and runs under the router-wide classifier lock: it reads
@@ -301,6 +350,12 @@ pub trait RequestClassifier: Send + 'static {
     /// [`WorkerInputs::NONE`].
     fn required_worker_inputs(&self) -> WorkerInputs {
         WorkerInputs::NONE
+    }
+
+    /// Declare optional per-request signal groups the host records on [`RequestProgress`].
+    /// The host reads this once at install and records each group only when requested.
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::NONE
     }
 
     /// `workers` covers every worker rank eligible for this request under its pin, allowed

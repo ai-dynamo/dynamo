@@ -144,6 +144,9 @@ impl RoutingHost {
                 .map_err(|error| classifier_failure_response(request.context().id(), &error))?
                 .map(Box::new);
         }
+        if let Some(lifecycle) = lifecycle.as_mut() {
+            lifecycle.observe_prompt_tokens(&request.token_ids);
+        }
 
         let (mut selection, affinity) = match select().await {
             Ok(selection) => selection,
