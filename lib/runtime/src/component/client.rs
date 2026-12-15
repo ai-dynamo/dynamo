@@ -2010,7 +2010,6 @@ mod tests {
         rt.shutdown();
     }
 
-    /// Counts the ERROR events the client module logs.
     struct ErrorCounter(Arc<std::sync::atomic::AtomicUsize>);
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCounter {
