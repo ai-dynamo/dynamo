@@ -54,6 +54,16 @@ from dynamo.vllm.omni.utils import (
 logger = logging.getLogger(__name__)
 
 
+def _cmaf_failure(request_id: str) -> str:
+    """What a client is told when its CMAF stream fails.
+
+    The frontend forwards this text to the client, so it names the request and
+    nothing else: the cause, which can quote a path or ffmpeg's stderr, goes to
+    the log under the same request id.
+    """
+    return f"CMAF video stream failed (request {request_id})"
+
+
 class OmniStageRouter:
     """Pure message broker for multi-stage omni pipelines."""
 
@@ -149,6 +159,25 @@ class OmniStageRouter:
             except ValueError as exc:
                 raise InvalidArgument(str(exc)) from exc
 
+        # Set by the frontend's CMAF route only: nothing a client sends can
+        # select CMAF output on another route.
+        cmaf = request_type == RequestType.VIDEO_GENERATION and is_cmaf_request(
+            request.get("extra_args")
+        )
+        if cmaf:
+            # The stream is encoded in this process. If it cannot be, say so
+            # before the stages generate a clip nobody can be sent.
+            try:
+                self._formatter.check_cmaf_ready()
+            except RuntimeError as e:
+                logger.error(
+                    "Router: CMAF request %s refused before generation: %s",
+                    request_id,
+                    e,
+                )
+                yield self._formatter.cmaf_error(request_id, _cmaf_failure(request_id))
+                return
+
         stage_outputs: List[StageOutput] = []
         for stage_idx, stage_cfg in enumerate(self.stage_configs):
             model_stage = getattr(
@@ -237,11 +266,7 @@ class OmniStageRouter:
         if output_format is not None:
             fmt_ctx["output_format"] = output_format
 
-        # Set by the frontend's CMAF route only: nothing a client sends can
-        # select CMAF output on another route.
-        if request_type == RequestType.VIDEO_GENERATION and is_cmaf_request(
-            request.get("extra_args")
-        ):
+        if cmaf:
             async for chunk in self._stream_cmaf(
                 final,
                 request_id,
@@ -330,9 +355,7 @@ class OmniStageRouter:
             # and the frontend forwards this response's error to the client. The
             # detail stays in the log, under the request id the client is given.
             logger.error("Router: CMAF stream failed for %s: %s", request_id, e)
-            yield self._formatter.cmaf_error(
-                request_id, f"CMAF video stream failed (request {request_id})"
-            )
+            yield self._formatter.cmaf_error(request_id, _cmaf_failure(request_id))
 
     async def _fetch_final_output(
         self,

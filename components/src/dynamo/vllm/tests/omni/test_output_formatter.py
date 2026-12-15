@@ -1988,6 +1988,38 @@ class TestDiffusionFormatterStreamCmaf:
         assert fake_cmaf_encoder.enc is None
 
     @pytest.mark.asyncio
+    async def test_a_partial_output_is_refused(self, fake_cmaf_encoder):
+        """A chunk of a clip the engine is still generating is not streamed.
+
+        It is the worker's configuration that produces one, so the error is not
+        a ``ValueError``, which a worker reports as the client's mistake.
+        """
+        stage = _video_stage(8)
+        stage.finished = False
+        f = _make_diffusion_formatter()
+
+        with pytest.raises(RuntimeError, match="partial video output") as err:
+            await _collect(f.stream_cmaf(stage, "req-1", fps=16))
+
+        assert not isinstance(err.value, ValueError)
+        assert fake_cmaf_encoder.enc is None
+
+    @pytest.mark.asyncio
+    async def test_an_output_marked_finished_is_streamed(self, fake_cmaf_encoder):
+        """The engine's final output carries ``finished=True``; it is the clip."""
+        stage = _video_stage(8)
+        stage.finished = True
+        f = _make_diffusion_formatter()
+
+        out = await _collect(f.stream_cmaf(stage, "req-1", fps=16, gop_frames=8))
+
+        assert [frame["cmaf"] for frame in out] == [
+            CMAF_METADATA_TAG,
+            CMAF_INIT_TAG,
+            segment_tag(1),
+        ]
+
+    @pytest.mark.asyncio
     async def test_generated_audio_is_reported_and_the_video_still_streams(
         self, fake_cmaf_encoder
     ):
@@ -2153,6 +2185,30 @@ class TestOutputFormatterStreamCmaf:
 
         assert out == []
         assert fake_cmaf_encoder.enc is None
+
+    @pytest.mark.parametrize(
+        "label, streamed",
+        [
+            ("image", True),
+            ("video", True),
+            ("text", False),
+            ("audio", False),
+            ("unknown", False),
+            (None, False),
+        ],
+    )
+    def test_streams_cmaf_tells_which_stages_those_are(self, label, streamed):
+        """A caller can ask before it starts a stream."""
+        f = OutputFormatter(model_name="test-model")
+        assert f.streams_cmaf(_video_stage(label=label)) is streamed
+
+    def test_the_readiness_check_reports_an_unusable_worker(self, monkeypatch):
+        """The dispatcher exposes the check a caller runs before generation."""
+        from dynamo.common.utils import cmaf_encoder
+
+        monkeypatch.setenv(cmaf_encoder.ENV_FFMPEG_PATH, "/nonexistent/ffmpeg")
+        with pytest.raises(RuntimeError, match="not an executable file"):
+            OutputFormatter(model_name="test-model").check_cmaf_ready()
 
     def test_cmaf_error_is_a_failed_video_response(self):
         """The dispatcher exposes the terminal error the router yields."""

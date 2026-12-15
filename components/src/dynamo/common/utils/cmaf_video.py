@@ -27,7 +27,7 @@ import numpy as np
 
 # ---------------------------------------------------------------------------
 # Wire tags. Must stay in sync with the frame-kind mapping in the Rust route
-# (lib/llm/src/http/service/openai.rs).
+# (lib/frontend/llm/src/http/service/openai.rs).
 # ---------------------------------------------------------------------------
 
 CMAF_METADATA_TAG = "cmaf:metadata"
@@ -38,13 +38,15 @@ CMAF_SEGMENT_TAG_PREFIX = "cmaf:segment:"
 # route sets it, in ``extra_args`` -- the worker-boundary field a client cannot
 # populate: the frontend never deserializes a client-sent ``extra_args`` and
 # nests every unknown request field under ``extra_args["media_passthrough"]``.
-# Must match ``CMAF_STREAM_EXTRA_ARG`` in lib/llm/src/protocols/openai/videos.rs.
+# Must match ``CMAF_STREAM_EXTRA_ARG`` in
+# lib/frontend/protocols/src/openai/videos.rs.
 CMAF_STREAM_EXTRA_ARG = "cmaf_stream"
 
-# Segment length in frames. Must be a multiple of four: once frames arrive
-# incrementally the Wan2.1 causal VAE emits them 1, 4, 4, 4, ..., and a
-# multiple-of-four segment keeps the carry into the next segment at a constant
-# one frame instead of oscillating. See DEP 0017.
+# Segment length in frames, which is also the keyframe interval: every segment
+# starts on a keyframe. Any positive number of frames is valid. A multiple of
+# four is a good fit for Wan2.1, not a requirement: its causal VAE emits frames
+# 1, 4, 4, 4, ..., so once frames arrive incrementally such a segment keeps the
+# carry into the next segment at a constant one frame. See DEP 0017.
 ENV_CMAF_GOP_FRAMES = "DYN_CMAF_GOP_FRAMES"
 DEFAULT_CMAF_GOP_FRAMES = 8
 
@@ -71,7 +73,7 @@ def cmaf_gop_frames() -> int:
     """Frames per CMAF segment (env: ``DYN_CMAF_GOP_FRAMES``).
 
     Raises:
-        ValueError: If the value is not a positive multiple of four.
+        ValueError: If the value is not a positive integer.
     """
     raw = (os.environ.get(ENV_CMAF_GOP_FRAMES) or "").strip()
     if not raw:
@@ -80,9 +82,9 @@ def cmaf_gop_frames() -> int:
         gop = int(raw)
     except ValueError as err:
         raise ValueError(f"{ENV_CMAF_GOP_FRAMES}={raw!r} is not an integer") from err
-    if gop <= 0 or gop % 4 != 0:
+    if gop <= 0:
         raise ValueError(
-            f"{ENV_CMAF_GOP_FRAMES}={gop} must be a positive multiple of 4; "
+            f"{ENV_CMAF_GOP_FRAMES}={gop} must be a positive integer; "
             f"default is {DEFAULT_CMAF_GOP_FRAMES}."
         )
     return gop

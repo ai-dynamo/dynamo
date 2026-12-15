@@ -9,7 +9,9 @@ Clients of `POST /v1/videos` wait for the whole clip to be generated, encoded,
 and stored before the first frame plays. This route streams the encoding and
 delivery instead: once generation has completed, the clip goes out as CMAF
 (fragmented MP4), an init segment followed by media fragments, each one playable
-as it arrives. Generation itself is not incremental yet.
+as it arrives. The route waits for the complete clip: output that an engine emits
+while it is still generating, which vLLM-Omni's `streaming_output` enables for
+some pipelines, is not consumed yet, and a request that receives it fails.
 
 ```
 POST /v1/videos/stream/cmaf
@@ -29,17 +31,19 @@ The timeline is authored by one long-lived ffmpeg process per request, so
 client does no timestamp arithmetic. Requesting this route is the only trigger:
 nothing in a request body switches a plain `/v1/videos` call to CMAF output.
 
-The encoder is software VP9 (`libvpx-vp9`), the same codec `/v1/videos` produces,
-run from `DYN_FFMPEG_PATH` (default `/usr/local/bin/ffmpeg`).
-`DYN_CMAF_GOP_FRAMES` sets the segment length (default 8 frames; must be a
-positive multiple of 4). The stream carries one video track; generated audio is
-not included. The vLLM-Omni backend implements this route.
+The encoder is software VP9 (`libvpx-vp9`), the same codec `/v1/videos` produces.
+The ffmpeg binary is the first of these that is set: `DYN_FFMPEG_PATH`,
+`IMAGEIO_FFMPEG_EXE` (the variable that selects ffmpeg for `/v1/videos`), then
+`/usr/local/bin/ffmpeg`. `DYN_CMAF_GOP_FRAMES` sets the segment length in frames
+(default 8; any positive integer). The worker checks both before generation
+starts, so a worker that cannot encode the stream fails the request at once.
+The stream carries one video track; generated audio is not included. The
+vLLM-Omni backend implements this route.
 
 > [!NOTE]
 > Not every runtime image ships `/usr/local/bin/ffmpeg`. If the worker refuses
-> to start a stream because that path is not executable, point
-> `DYN_FFMPEG_PATH` at an ffmpeg the image does carry that includes
-> `libvpx-vp9`.
+> a request because that path is not executable, point `DYN_FFMPEG_PATH` at an
+> ffmpeg the image does carry that includes `libvpx-vp9`.
 
 ## Run it
 

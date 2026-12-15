@@ -100,7 +100,7 @@ class TestIterCmafChunks:
 
 
 class TestCmafGopFrames:
-    """DYN_CMAF_GOP_FRAMES must be a positive multiple of four."""
+    """DYN_CMAF_GOP_FRAMES must be a positive integer."""
 
     def test_default_when_unset(self, monkeypatch):
         """Unset env falls back to the default GOP."""
@@ -117,9 +117,15 @@ class TestCmafGopFrames:
         monkeypatch.setenv(cmaf_video.ENV_CMAF_GOP_FRAMES, "16")
         assert cmaf_video.cmaf_gop_frames() == 16
 
-    @pytest.mark.parametrize("bad", ["6", "0", "-4", "eight", "8.0"])
-    def test_rejects_anything_but_a_positive_multiple_of_four(self, monkeypatch, bad):
-        """Off the VAE's temporal stride of 4 the carry oscillates (DEP 0017)."""
+    @pytest.mark.parametrize("gop", ["1", "6", "15", "30"])
+    def test_accepts_a_size_that_is_not_a_multiple_of_four(self, monkeypatch, gop):
+        """A multiple of four suits one model's decoder; it is not a rule."""
+        monkeypatch.setenv(cmaf_video.ENV_CMAF_GOP_FRAMES, gop)
+        assert cmaf_video.cmaf_gop_frames() == int(gop)
+
+    @pytest.mark.parametrize("bad", ["0", "-4", "eight", "8.0"])
+    def test_rejects_anything_but_a_positive_integer(self, monkeypatch, bad):
+        """Zero, a negative number, and a non-integer are refused by name."""
         monkeypatch.setenv(cmaf_video.ENV_CMAF_GOP_FRAMES, bad)
         with pytest.raises(ValueError, match=cmaf_video.ENV_CMAF_GOP_FRAMES):
             cmaf_video.cmaf_gop_frames()

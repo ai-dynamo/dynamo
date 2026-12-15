@@ -30,6 +30,7 @@ import numpy as np
 from dynamo.common.utils.cmaf_video import (
     CMAF_INIT_TAG,
     DEFAULT_CMAF_GOP_FRAMES,
+    cmaf_gop_frames,
     segment_tag,
 )
 
@@ -37,8 +38,12 @@ logger = logging.getLogger(__name__)
 
 # The ffmpeg binary to run. imageio, which the batch path uses, returns nothing
 # until encoding completes, so it cannot hand back fragments; this path drives
-# the CLI directly. The default is the LGPL build the runtime images ship.
+# the CLI directly. IMAGEIO_FFMPEG_EXE is the variable that already tells the
+# batch path which ffmpeg to run, so it is honoured here too: an operator who
+# relocates ffmpeg with it moves both paths. The default is the LGPL build the
+# runtime images ship.
 ENV_FFMPEG_PATH = "DYN_FFMPEG_PATH"
+ENV_IMAGEIO_FFMPEG_EXE = "IMAGEIO_FFMPEG_EXE"
 DEFAULT_FFMPEG_PATH = "/usr/local/bin/ffmpeg"
 
 CMAF_VIDEO_ENCODER = "libvpx-vp9"
@@ -88,19 +93,50 @@ _VISUAL_SAMPLE_ENTRY_BODY = 78
 
 
 def cmaf_ffmpeg_path() -> str:
-    """Resolve the ffmpeg binary for the CMAF path (env: ``DYN_FFMPEG_PATH``).
+    """Resolve the ffmpeg binary for the CMAF path.
+
+    The first of these that is set wins: ``DYN_FFMPEG_PATH``, then
+    ``IMAGEIO_FFMPEG_EXE``, then ``/usr/local/bin/ffmpeg``. A blank value counts
+    as unset. A variable that is set is not skipped when its binary is missing:
+    the setting is wrong, and falling through would hide that.
 
     Raises:
         RuntimeError: If the binary is not an executable file.
     """
-    path = (os.environ.get(ENV_FFMPEG_PATH) or "").strip() or DEFAULT_FFMPEG_PATH
+    path, source = DEFAULT_FFMPEG_PATH, "the default"
+    for name in (ENV_FFMPEG_PATH, ENV_IMAGEIO_FFMPEG_EXE):
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            path, source = value, name
+            break
     if not os.path.isfile(path) or not os.access(path, os.X_OK):
         raise RuntimeError(
-            f"CMAF streaming needs an ffmpeg binary, but {path!r} is not an "
-            f"executable file. Point {ENV_FFMPEG_PATH} at an ffmpeg carrying "
-            f"{CMAF_VIDEO_ENCODER}."
+            f"CMAF streaming needs an ffmpeg binary, but {path!r} (from {source}) "
+            f"is not an executable file. Point {ENV_FFMPEG_PATH} or "
+            f"{ENV_IMAGEIO_FFMPEG_EXE} at an ffmpeg carrying {CMAF_VIDEO_ENCODER}."
         )
     return path
+
+
+def check_cmaf_ready() -> None:
+    """Fail now if this worker cannot start a CMAF session.
+
+    Resolves what :class:`StreamingCmafEncoder` reads from the environment --
+    the segment length and the ffmpeg binary -- so a request can be refused
+    before the engine generates a clip that could not be streamed. ffmpeg is
+    not run: a binary without the encoder still fails when the session starts.
+
+    Raises:
+        RuntimeError: If ``DYN_CMAF_GOP_FRAMES`` is not a positive integer, or
+            the ffmpeg binary is not an executable file. Both are the worker's
+            configuration, never the request's, so neither is a ``ValueError``:
+            a worker reports that one to the client as an invalid argument.
+    """
+    try:
+        cmaf_gop_frames()
+    except ValueError as err:
+        raise RuntimeError(str(err)) from err
+    cmaf_ffmpeg_path()
 
 
 def build_cmaf_ffmpeg_command(

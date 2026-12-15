@@ -418,6 +418,16 @@ class OmniHandler(BaseOmniHandler):
         cmaf = request_type == RequestType.VIDEO_GENERATION and is_cmaf_request(
             getattr(parsed_request, "extra_args", None)
         )
+        if cmaf:
+            # A worker that cannot encode the stream says so here, not after
+            # the engine has generated a clip nobody can be sent.
+            try:
+                self.output_formatter.check_cmaf_ready()
+            except RuntimeError as error:
+                logger.error(
+                    "CMAF request %s refused before generation: %s", request_id, error
+                )
+                raise
 
         async def preload_inputs() -> EngineInputs:
             """Load request media and build the inputs before generation starts."""
@@ -500,8 +510,19 @@ class OmniHandler(BaseOmniHandler):
                     # LLM path: set top-level lora_request for text generation
                     per_request_kwargs["lora_request"] = admitted_lora_request
 
+            cmaf_streamed = False
             async for stage_output in self.engine_client.generate(**per_request_kwargs):
                 if cmaf:
+                    if self.output_formatter.streams_cmaf(stage_output):
+                        # One encoder session is one stream. A second one would
+                        # send the client another init segment and restart the
+                        # segment numbers.
+                        if cmaf_streamed:
+                            raise RuntimeError(
+                                "CMAF streaming carries one video per request, but "
+                                "the engine returned a second video output"
+                            )
+                        cmaf_streamed = True
                     # The formatter streams a diffusion stage, whichever way the
                     # runtime labels it, and yields nothing for any other stage.
                     # A failure raises: the frontend reports it in the stream's

@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import io
+import logging
 from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -3088,21 +3089,26 @@ class TestCmafStreaming:
     """The aggregated handler streams CMAF for the frontend's CMAF route, and only for it."""
 
     @staticmethod
-    def _video_stage(label="image", frames=20):
-        """A diffusion stage output holding one generated clip."""
+    def _video_stage(label="image", frames=20, **attrs):
+        """A diffusion stage output holding one generated clip.
+
+        ``attrs`` are set on it as given, such as the engine's ``finished``.
+        """
         import numpy as np
 
         return SimpleNamespace(
             final_output_type=label,
             images=[np.zeros((frames, 8, 8, 3), dtype=np.float32)],
+            **attrs,
         )
 
     @staticmethod
-    async def _run(request, stage_outputs):
+    async def _run(request, stage_outputs, started=None):
         """Drive the handler over ``stage_outputs`` and collect the responses.
 
         Uses a real OutputFormatter; only the engine, the abort monitor and the
-        input build are stubbed.
+        input build are stubbed. ``started``, a list, gets an entry when the
+        engine is asked to generate.
         """
         from dynamo.vllm.omni.output_formatter import OutputFormatter
 
@@ -3112,6 +3118,8 @@ class TestCmafStreaming:
 
         async def fake_generate(**kwargs):
             """Replay the scripted stage outputs as the engine's stream."""
+            if started is not None:
+                started.append(kwargs.get("request_id"))
             for stage_output in stage_outputs:
                 yield stage_output
 
@@ -3165,6 +3173,7 @@ class TestCmafStreaming:
         ]
         assert fake_cmaf_encoder.enc.fps == 16
         assert fake_cmaf_encoder.enc.closed
+        assert fake_cmaf_encoder.ready_checks == 1
 
     @pytest.mark.asyncio
     async def test_a_stage_without_frames_is_not_framed(self, fake_cmaf_encoder):
@@ -3207,6 +3216,8 @@ class TestCmafStreaming:
             chunks = await self._run(request, [self._video_stage("video")])
 
         assert fake_cmaf_encoder.enc is None
+        # The batch route encodes through imageio: it has no use for the check.
+        assert fake_cmaf_encoder.ready_checks == 0
         assert len(chunks) == 1
         (response,) = chunks
         assert response["status"] == "completed" and response["progress"] == 100
@@ -3250,3 +3261,60 @@ class TestCmafStreaming:
 
         assert callable(seen["cancelled"])
         assert seen["fps"] == 16
+
+    @pytest.mark.asyncio
+    async def test_a_worker_that_cannot_encode_refuses_before_generation(
+        self, fake_cmaf_encoder, caplog
+    ):
+        """The ffmpeg binary and the segment length are checked first.
+
+        Checked only when the encoder starts, a missing ffmpeg cost the whole
+        generation before the request failed.
+        """
+        fake_cmaf_encoder.ready_error = RuntimeError(
+            "CMAF streaming needs an ffmpeg binary, but '/usr/local/bin/ffmpeg' "
+            "(from the default) is not an executable file."
+        )
+        started: list = []
+
+        with caplog.at_level(logging.ERROR, logger="dynamo.vllm.omni.omni_handler"):
+            with pytest.raises(RuntimeError, match="not an executable file"):
+                await self._run(
+                    self._cmaf_request(), [self._video_stage("video")], started
+                )
+
+        assert started == [], "the engine generated a clip that cannot be streamed"
+        assert fake_cmaf_encoder.built == 0
+        assert "CMAF request req-1 refused before generation" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_partial_engine_output_is_refused(self, fake_cmaf_encoder):
+        """A chunk of a clip still being generated is not a clip to stream.
+
+        vLLM-Omni's ``streaming_output`` makes some pipelines emit one output
+        per chunk. An encoder session for each would send the client a new init
+        segment, and restart the segment numbers, with every chunk; so the
+        first chunk fails the request, before any encoder starts.
+        """
+        chunk = self._video_stage("video", frames=8, finished=False)
+        final = self._video_stage("video", frames=8, finished=True)
+
+        with pytest.raises(RuntimeError, match="partial video output"):
+            await self._run(self._cmaf_request(), [chunk, final])
+
+        assert fake_cmaf_encoder.built == 0
+
+    @pytest.mark.asyncio
+    async def test_a_second_video_output_is_refused(self, fake_cmaf_encoder):
+        """One request is one stream, whatever the engine returns after it."""
+        outputs = [
+            self._video_stage("video", frames=8, finished=True),
+            self._video_stage("video", frames=8, finished=True),
+        ]
+
+        with pytest.raises(RuntimeError, match="second video output"):
+            await self._run(self._cmaf_request(), outputs)
+
+        # The first clip was streamed and its session closed; no second session.
+        assert fake_cmaf_encoder.built == 1
+        assert fake_cmaf_encoder.enc.closed
