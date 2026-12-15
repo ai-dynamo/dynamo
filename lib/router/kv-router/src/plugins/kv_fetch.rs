@@ -18,6 +18,14 @@ pub(crate) const KV_FETCH_ACTION_VERSION: &str = "1.0";
 /// A fetch of the booked worker's KV copy. The `kvcr` policy that `dynamo-router-policies` ships
 /// attaches it to its picker with a rule that returns it for every pick; the payload sends nothing
 /// when there is no copy. A custom policy can attach it the same way.
+///
+/// A fetch needs the router's KV index, which the router keeps only when some component of the
+/// policy reads [`WorkerInputs::CACHE`] or [`WorkerInputs::KV_COPY`]; a policy that reads neither
+/// can declare `CACHE` on the rule that attaches the fetch. It also needs another worker that
+/// holds a longer prefix of the prompt than the booked worker.
+///
+/// [`WorkerInputs::CACHE`]: dynamo_worker_selection::WorkerInputs::CACHE
+/// [`WorkerInputs::KV_COPY`]: dynamo_worker_selection::WorkerInputs::KV_COPY
 pub struct KvFetch;
 
 impl SelectionHint for KvFetch {
