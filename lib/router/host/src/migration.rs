@@ -18,7 +18,7 @@ use dynamo_frontend_protocols::{
     request_state::{migration::MigrationState, tracker::RequestPhase},
     worker::{
         llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
-        preprocessor::MultimodalData,
+        preprocessor::{MultimodalData, MultimodalDataMap},
     },
 };
 use dynamo_metrics::request::Metrics;
@@ -617,7 +617,7 @@ where
         if slf.attempts.has_remaining() {
             slf.exceed_max_seq_len(0); // disable migration if prompt len > max_seq_len
         }
-        slf.release_replay_prompt_if_final();
+        slf.release_replay_state_if_final();
         Ok(slf)
     }
 
@@ -709,7 +709,7 @@ where
             let error = DynamoError::from(err.as_ref());
             tracing::warn!(class = %error.class(), reason = %error.reason(), "Cannot recreate stream");
         } else {
-            self.release_replay_prompt_if_final();
+            self.release_replay_state_if_final();
             return None;
         }
         self.track_response(&response);
@@ -775,8 +775,16 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
+            // The final attempt takes the media instead of copying it. Inline media can be
+            // megabytes per request, and nothing replays it once no attempt remains.
+            let final_media = self.take_media_if_final();
+            let mut attempt_request =
+                replay_request(&self.request, (attempt > 0).then_some(self.prompt_len));
+            if final_media.is_some() {
+                attempt_request.multi_modal_data = final_media;
+            }
             let mut request = Context::with_id_and_metadata(
-                replay_request(&self.request, (attempt > 0).then_some(self.prompt_len)),
+                attempt_request,
                 self.context.id().to_string(),
                 self.metadata.clone(),
             );
@@ -1045,13 +1053,35 @@ where
         }
     }
 
-    /// Once no further attempt can be dispatched, the prompt is only replay state: the
-    /// dispatched attempt holds its own reference for as long as it needs one. Release it so a
-    /// long prompt is not pinned for the rest of the response stream.
-    fn release_replay_prompt_if_final(&mut self) {
+    /// Once no further attempt can be dispatched, the prompt and any URL or inline media are
+    /// only replay state: the dispatched attempt holds what it needs for as long as it needs
+    /// it. Release both so a long prompt or a large inline payload is not pinned for the rest
+    /// of the response stream.
+    fn release_replay_state_if_final(&mut self) {
         if !self.attempts.has_remaining() && !self.request.token_ids.is_empty() {
             self.request.token_ids = Arc::default();
         }
+        drop(self.take_media_if_final());
+    }
+
+    /// Once no further attempt can be dispatched, URL and inline `data:` media is only replay
+    /// state, like the prompt. Hand it to the caller so a multi-megabyte inline video is not
+    /// pinned for the rest of the response stream. Frontend-decoded media stays: its
+    /// descriptors own registered memory, and this change does not alter that lifetime.
+    fn take_media_if_final(&mut self) -> Option<MultimodalDataMap> {
+        if self.attempts.has_remaining() {
+            return None;
+        }
+        let holds_decoded = self.request.multi_modal_data.as_ref().is_some_and(|media| {
+            media
+                .values()
+                .flatten()
+                .any(|item| matches!(item, MultimodalData::Decoded(_)))
+        });
+        if holds_decoded {
+            return None;
+        }
+        self.request.multi_modal_data.take()
     }
 
     /// Delivered tokens the next dispatch carries in its prompt. A prompt-embedding request is
@@ -1108,7 +1138,7 @@ where
                 self.metrics
                     .inc_migration_max_seq_len_exceeded(&self.model_name);
                 self.attempts.disable();
-                self.release_replay_prompt_if_final();
+                self.release_replay_state_if_final();
                 return true;
             }
         }
