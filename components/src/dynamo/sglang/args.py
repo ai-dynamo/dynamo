@@ -934,9 +934,14 @@ async def parse_args(args: list[str]) -> Config:
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
 
+        if getattr(server_args, "enable_forward_pass_metrics", False):
+            # Newer SGLang defers model-specific CP defaults until engine startup.
+            resolve_once = getattr(server_args, "resolve_once", None)
+            if resolve_once is not None:
+                resolve_once()
         effective_args = resolved_server_args(server_args)
         # SGLang 0.5.23 and 1.0.0 bind one socket from every CP rank.
-        # Remove this guard once a reliable upstream capability is available.
+        # Remove when supported SGLang versions include the CP-rank gate in sglang#29879.
         if (
             getattr(effective_args, "enable_forward_pass_metrics", False)
             and (getattr(effective_args, "attn_cp_size", None) or 1) > 1

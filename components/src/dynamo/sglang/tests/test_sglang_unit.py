@@ -64,11 +64,15 @@ from dynamo.sglang.args import (
     use_modelexpress_remote_instance,
 )
 from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
+from dynamo.sglang.gateway import validate_gateway_mode
 from dynamo.sglang.health_check import (
     SglangDisaggHealthCheckPayload,
     SglangPrefillHealthCheckPayload,
 )
-from dynamo.sglang.publisher import finish_worker_teardown
+from dynamo.sglang.publisher import (
+    finish_worker_teardown,
+    set_forward_pass_metrics_worker_id,
+)
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
@@ -2150,7 +2154,7 @@ async def test_forward_pass_metrics_with_attention_cp(
     effective_args = SimpleNamespace()
     raw_args = SimpleNamespace()
 
-    def resolve(parsed_args):
+    def from_cli_args(parsed_args):
         raw_args.__dict__.update(
             disaggregation_mode="null",
             dllm_algorithm=None,
@@ -2159,9 +2163,12 @@ async def test_forward_pass_metrics_with_attention_cp(
             kv_events_config=None,
         )
         effective_args.__dict__.update(raw_args.__dict__)
-        effective_args.attn_cp_size = effective_cp_size
         if legacy:
             raw_args.attn_cp_size = effective_cp_size
+        else:
+            raw_args.resolve_once = lambda: setattr(
+                effective_args, "attn_cp_size", effective_cp_size
+            )
         return raw_args
 
     def declare(server_args, source, **fields):
@@ -2169,7 +2176,7 @@ async def test_forward_pass_metrics_with_attention_cp(
         assert source == "dynamo.fpm_attention_cp"
         effective_args.__dict__.update(fields)
 
-    monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", resolve)
+    monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", from_cli_args)
     monkeypatch.setattr(
         sglang_compat,
         "sglang_resolved_view",
@@ -2185,12 +2192,17 @@ async def test_forward_pass_metrics_with_attention_cp(
             await parse_args(sys.argv[1:])
         return
     with caplog.at_level(logging.WARNING):
-        await parse_args(sys.argv[1:])
+        config = await parse_args(sys.argv[1:])
     final_args = resolved_server_args(raw_args)
+    assert final_args.attn_cp_size == effective_cp_size
     assert final_args.enable_forward_pass_metrics is (effective_cp_size == 1)
     if not legacy:
         assert raw_args.enable_forward_pass_metrics is True
     assert ("Disabled forward_pass_metrics" in caplog.text) is (effective_cp_size > 1)
+    if effective_cp_size > 1:
+        validate_gateway_mode(raw_args, config.dynamo_args, 2)
+        set_forward_pass_metrics_worker_id(raw_args, None)
+        assert not hasattr(final_args, "forward_pass_metrics_ipc_name")
 
 
 @pytest.mark.asyncio
