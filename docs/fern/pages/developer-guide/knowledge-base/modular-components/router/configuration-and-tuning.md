@@ -117,6 +117,8 @@ router:
 
 ### AIS Prefill Load Model
 
+For offline deployments with a Hugging Face model ID, [prefetch the model configuration into the AISim cache](../../../../reference/components/mocker-cli-reference.mdx#offline-model-preparation) before starting the Frontend. The Router needs a ready estimator at startup and cannot train one from traffic.
+
 With `--router-prefill-load-model ais`, the router predicts each request's prefill time with an AIS perf model and decays the oldest active prefill on each worker, instead of holding prompt load until the first token. It needs `--router-mode kv` and prefill-token tracking:
 
 ```bash

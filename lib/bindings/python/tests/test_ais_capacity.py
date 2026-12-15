@@ -178,18 +178,22 @@ def test_session_decode_preserves_stride_kv_and_verification_width(
     ]
 
 
-def test_session_rejects_cold_regression(monkeypatch):
+@pytest.mark.parametrize(
+    "warning", [None, "Run aisim data fetch --category model-config --model org/model"]
+)
+def test_session_rejects_cold_regression(monkeypatch, warning):
     from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     from dynamo._internal.ais import AisSession
 
     class Cold(_CanonicalEstimator):
         def diagnostics(self):
-            return {"readiness": "insufficient_data"}
+            return {"readiness": "insufficient_data", "last_warning": warning}
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", Cold)
-    with pytest.raises(ValueError, match="cold fpm_regression"):
+    with pytest.raises(ValueError, match="cold fpm_regression") as exc:
         AisSession(config={"model": "model", "estimation_mode": "fpm_regression"})
+    assert str(exc.value).endswith(warning or "before use")
 
 
 @pytest.mark.parametrize("nextn,attention_dp", [(0, 1), (2, 1), (0, 2), (2, 2)])
