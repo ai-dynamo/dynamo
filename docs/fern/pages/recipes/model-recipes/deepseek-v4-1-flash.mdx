@@ -231,6 +231,12 @@ kustomize build recipes/deepseek-v4.1-flash/vllm/disagg-b200-agentic > "${CLUSTE
 </div>
 <div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
 
+<Warning>
+**Experimental.** This recipe was validated only with the AgentX benchmark at
+concurrency 6600 (InferenceX variant `override_7p1d_dep2_dep16_c6600`), not
+through the standard recipe QA or SLA validation.
+</Warning>
+
 The 14 prefill ranks share the Engram embedding and meet once, at startup,
 through `/shared-model-cache/.dsv41-flash-vllm-gb300-engram-peers`. No prefill
 worker can rejoin alone. Before each deployment, delete that file from the model
