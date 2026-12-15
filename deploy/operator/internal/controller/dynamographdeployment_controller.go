@@ -62,6 +62,7 @@ const (
 	reasonNoMultinodeOrchestrator             Reason = "no_multinode_orchestrator_available"
 	reasonFailedToReconcileResources          Reason = "failed_to_reconcile_the_resources"
 	reasonRollingUpdateFailed                 Reason = "rolling_update_failed"
+	reasonRollingUpdateDeadlineExceeded       Reason = "rolling_update_deadline_exceeded"
 	reasonWaitingForCheckpoint                Reason = "waiting_for_checkpoint"
 	reasonComponentCrashLooping               Reason = "component_crash_looping"
 	reasonSelectedWorkloadProviderUnavailable Reason = "selected_workload_provider_unavailable"

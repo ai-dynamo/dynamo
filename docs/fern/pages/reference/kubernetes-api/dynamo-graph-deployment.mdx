@@ -362,6 +362,8 @@ The operator maintains observed state under `status`.
 
 <ParamField path="status.state" type="string" default="initializing">
   High-level textual status of the graph deployment lifecycle. It is `failed`, even during a rolling update, while a Deployment-backed or Grove-managed component has a crash-looping container. A Deployment-backed component reports it through the DCD `Available` condition. DisaggregatedSet workers and LeaderWorkerSet-backed components are not covered: LeaderWorkerSet recreates the whole group at the first container restart.
+
+  It is also `failed` when an operator-managed rolling update exceeds its progress deadline.
 </ParamField>
 
 <ParamField path="status.conditions" type="[]metav1.Condition">
@@ -407,6 +409,12 @@ The operator maintains observed state under `status`.
 
 <ParamField path="status.rollingUpdate" type="RollingUpdateStatus">
   Progress of operator-managed rolling updates. Currently supported only for single-node, non-Grove deployments. See the [RollingUpdateStatus API](full-api-reference.mdx#rollingupdatestatus).
+
+  To set a deadline for an operator-managed worker rollout, set
+  `metadata.annotations["nvidia.com/deployment-rolling-update-progress-deadline-seconds"]` on the DGD
+  to a positive integer string from `"1"` to `"2147483647"`. The deadline is measured in seconds
+  from `startTime`. If you omit the annotation, the rollout has no deadline. Adding, changing, or
+  removing this DGD metadata annotation does not change worker hashes or trigger a rollout.
 </ParamField>
 
 <Indent>
@@ -414,6 +422,20 @@ The operator maintains observed state under `status`.
     Current phase of the rolling update.
 
     <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>Pending</Badge> <Badge intent="note" minimal>InProgress</Badge> <Badge intent="note" minimal>Completed</Badge> <Badge intent="note" minimal>Failed</Badge></span>
+
+    If the rollout has not converged at the deadline, the operator sets `phase: Failed` and `status.state` to `failed` and
+    reports `Ready=False` with reason `rolling_update_deadline_exceeded`. The
+    `RollingUpdateDeadlineExceeded` condition identifies the failed worker generation. The operator
+    emits a `RollingUpdateFailed` Warning event on the transition and keeps the current worker hash
+    unchanged. For components with old worker deployments, it holds both old and new replica
+    targets at their existing values while the rollout is failed.
+
+    The rollout can complete if the replacement Pods recover and the old workers are drained.
+    You can also extend or remove the deadline to resume the same attempt, revert the worker spec to
+    restore the current generation and drain the abandoned replacement, or submit a new worker spec
+    to start a fresh attempt. The operator does not automatically restart the same failed worker
+    generation, even if its replacement deployments are missing or scaled to zero, or if a revert
+    itself timed out.
   </ParamField>
   <ParamField path="startTime" type="metav1.Time">
     When the rolling update began.
@@ -421,7 +443,7 @@ The operator maintains observed state under `status`.
     <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Time" target="_blank">metav1.Time</a>
   </ParamField>
   <ParamField path="endTime" type="metav1.Time">
-    When the rolling update completed, successfully or failed.
+    When the rolling update completed or exceeded its progress deadline.
 
     <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Time" target="_blank">metav1.Time</a>
   </ParamField>

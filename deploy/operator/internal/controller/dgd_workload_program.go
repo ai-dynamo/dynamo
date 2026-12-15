@@ -141,9 +141,12 @@ func (r *workloadProgramResult) applyReconcileResult(
 	generation int64,
 	result ReconcileResult,
 ) {
+	// A failed rollout can coexist with ready old workloads; expose the rollout failure.
 	r.Status.State = result.State
 	r.Status.Components = result.ComponentStatus
-	if result.State != nvidiacomv1beta1.DGDStateFailed && rollingUpdateInProgress(r.Status.RollingUpdate) {
+	if rollingUpdateFailed(r.Status.RollingUpdate) {
+		r.Status.State = nvidiacomv1beta1.DGDStateFailed
+	} else if result.State != nvidiacomv1beta1.DGDStateFailed && rollingUpdateInProgress(r.Status.RollingUpdate) {
 		r.Status.State = nvidiacomv1beta1.DGDStatePending
 	}
 	meta.SetStatusCondition(&r.Status.Conditions, readyCondition(generation, r.Status, result))
@@ -155,6 +158,17 @@ func readyCondition(
 	status nvidiacomv1beta1.DynamoGraphDeploymentStatus,
 	workloads ReconcileResult,
 ) metav1.Condition {
+	// Surface the deadline even when the old generation is still serving.
+	if rollingUpdateFailed(status.RollingUpdate) {
+		return metav1.Condition{
+			Type:               "Ready",
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             string(reasonRollingUpdateDeadlineExceeded),
+			Message:            "Rolling update exceeded its progress deadline",
+		}
+	}
+
 	if workloads.State != nvidiacomv1beta1.DGDStateFailed && rollingUpdateInProgress(status.RollingUpdate) {
 		return metav1.Condition{
 			Type:               "Ready",
@@ -184,6 +198,11 @@ func rollingUpdateInProgress(status *nvidiacomv1beta1.RollingUpdateStatus) bool 
 	}
 	return status.Phase == nvidiacomv1beta1.RollingUpdatePhasePending ||
 		status.Phase == nvidiacomv1beta1.RollingUpdatePhaseInProgress
+}
+
+// rollingUpdateFailed reports whether the attempt exceeded its deadline. A nil status means no attempt.
+func rollingUpdateFailed(status *nvidiacomv1beta1.RollingUpdateStatus) bool {
+	return rollingUpdatePhase(status) == nvidiacomv1beta1.RollingUpdatePhaseFailed
 }
 
 func rollingUpdatePhase(status *nvidiacomv1beta1.RollingUpdateStatus) nvidiacomv1beta1.RollingUpdatePhase {

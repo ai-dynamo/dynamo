@@ -65,6 +65,7 @@ type dgdAdmissionTestCase struct {
 	wantCELErr             string
 	wantAdmissionErrs      []string
 	wantWebhookErrs        []string
+	wantFieldErrors        field.ErrorList
 	wantWarnings           []string
 	notWantErr             string
 	wantPodAnnotations     map[string]string
@@ -4995,6 +4996,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	t.Log("Validate explicit Retune ownership and type-selected frontend wiring in both APIs")
 	tests = append(tests, retuneDGDAdmissionCases(t)...)
 
+	t.Log("Validate the managed rollout deadline on create and update")
+	tests = append(tests, rollingUpdateDeadlineDGDAdmissionCases()...)
+
 	t.Log("Own one topology fixture for all DGD admission scenarios")
 	createTestClusterTopology(t, admissionEnv.ForTest(t))
 
@@ -5015,6 +5019,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				wantCELError:       tt.wantCELErr,
 				wantAdmissionErrs:  tt.wantAdmissionErrs,
 				wantWebhookErrors:  tt.wantWebhookErrs,
+				wantFieldErrors:    tt.wantFieldErrors,
 				wantWarnings:       tt.wantWarnings,
 				notWantError:       tt.notWantErr,
 			}

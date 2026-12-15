@@ -78,7 +78,7 @@ func (r *disaggregatedSetWorkloadsReconciler) Reconcile(
 	if err != nil {
 		return ReconcileResult{}, failWorkloadProgram(reasonRollingUpdateFailed, err)
 	}
-	rollingUpdateCtx, err := r.rollout.buildRollingUpdateContext(ctx, dgd)
+	rollingUpdateCtx, err := r.rollout.buildRollingUpdateContext(ctx, dgd, rollingUpdatePhase(dgd.Status.RollingUpdate))
 	if err != nil {
 		return ReconcileResult{}, fmt.Errorf("failed to build rolling update context: %w", err)
 	}

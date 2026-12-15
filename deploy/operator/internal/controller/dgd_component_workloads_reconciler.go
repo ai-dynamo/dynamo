@@ -54,10 +54,11 @@ func newComponentWorkloadsReconciler(
 }
 
 // Reconcile syncs one DCD per component of dgd and returns their readiness. The
-// graph fails while any DCD reports a crash-looping container.
+// graph fails while any DCD reports a crash-looping container. dgd must be non-nil; restartState may be nil when no restart is active.
 func (r *componentWorkloadsReconciler) Reconcile(
 	ctx context.Context,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	rolloutPhase nvidiacomv1beta1.RollingUpdatePhase,
 	restartState *dynamo.RestartState,
 	checkpointInfos map[string]*checkpoint.CheckpointInfo,
 ) (ReconcileResult, error) {
@@ -65,7 +66,8 @@ func (r *componentWorkloadsReconciler) Reconcile(
 	syncedDCDs := []*nvidiacomv1beta1.DynamoComponentDeployment{}
 	logger := log.FromContext(ctx)
 
-	rollingUpdateCtx, err := r.rollout.buildRollingUpdateContext(ctx, dgd)
+	// Apply replica targets for the phase computed by the workload program.
+	rollingUpdateCtx, err := r.rollout.buildRollingUpdateContext(ctx, dgd, rolloutPhase)
 	if err != nil {
 		return ReconcileResult{}, fmt.Errorf("failed to build rolling update context: %w", err)
 	}
