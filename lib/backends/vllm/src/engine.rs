@@ -8,17 +8,17 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dynamo_backend_common::args::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, GenerateContext, KvEventSource, LLMEngine,
     LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl, WorkerConfig,
 };
-use dynamo_llm::lora::{LoRADownloader, lora_serving_enabled};
+use dynamo_lora::{LoRADownloader, lora_serving_enabled};
 use dynamo_runtime::component::Endpoint;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -47,6 +47,9 @@ pub struct VllmEngine {
     /// Cancelled once vLLM stops serving after `start`, with the reason set first.
     lost: CancellationToken,
     lost_reason: Arc<std::sync::OnceLock<String>>,
+    /// vLLM's `readiness` health service, followed for the worker; set by
+    /// `start` when vLLM reports one (vLLM 0.34.0 and later).
+    readiness: std::sync::OnceLock<watch::Receiver<bool>>,
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`. `None` when
     /// the server predates vllm-proto 0.6 and its reasoning parser is unknown.
@@ -142,6 +145,7 @@ impl VllmEngine {
             cancel: CancellationToken::new(),
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
+            readiness: std::sync::OnceLock::new(),
             engine_gates_reasoning: None,
         }
     }
@@ -769,6 +773,10 @@ impl LLMEngine for VllmEngine {
                 self.transport.retry_interval,
             )
             .await?;
+        // `None`: this vLLM has no `readiness` service, so nothing is followed.
+        let is_ready = client
+            .check_readiness(startup_deadline, self.transport.retry_interval)
+            .await?;
         let (model, server) = client.discover(startup_deadline).await?;
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
@@ -790,6 +798,7 @@ impl LLMEngine for VllmEngine {
             .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
         let connection_count = client.connection_count();
         let health = client.health_channel();
+        let readiness_channel = is_ready.map(|is_ready| (client.health_channel(), is_ready));
         self.client
             .set(client)
             .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
@@ -813,6 +822,22 @@ impl LLMEngine for VllmEngine {
                 }
             }
         });
+        if let Some((channel, is_ready)) = readiness_channel {
+            let (ready, readiness) = watch::channel(is_ready);
+            self.readiness
+                .set(readiness)
+                .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
+            let (stop, lost) = (self.cancel.child_token(), self.lost.clone());
+            let retry_interval = self.transport.retry_interval;
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    // vLLM drops its health services once it stops serving.
+                    _ = lost.cancelled() => {}
+                    () = client::follow_readiness(channel, ready, open_timeout, retry_interval) => {}
+                }
+            });
+        }
         Ok(engine_config)
     }
 
@@ -1210,6 +1235,10 @@ impl LLMEngine for VllmEngine {
         client::engine_shutdown(format!("vLLM engine lost: {reason}"))
     }
 
+    fn readiness(&self) -> Option<watch::Receiver<bool>> {
+        self.readiness.get().cloned()
+    }
+
     async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
         let client = self
             .client
@@ -1286,8 +1315,8 @@ async fn resolve_routing_image_token_id(
     model: &DiscoveredModel,
     startup_deadline: Instant,
 ) -> Option<u32> {
-    use dynamo_llm::preprocessor::mm_routing::image::resolve_exact_routing_image_token_id;
     use dynamo_model_card::local_model::LocalModel;
+    use dynamo_preprocessor::mm_routing::image::resolve_exact_routing_image_token_id;
     use std::path::PathBuf;
     use tokio::time::timeout_at;
 

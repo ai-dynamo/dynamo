@@ -15,6 +15,7 @@ fn routing_metadata(
         tower_connector_lora_enabled,
         lora_name,
         supports_content_parts: true,
+        image_routing: None,
     }
 }
 
@@ -716,4 +717,260 @@ fn content_parts_become_the_workers_multimodal_input() {
     };
     let request = serde_json::from_value(raw).unwrap();
     assert!(preprocessed_from_generate(request, "test-model", None, "id", &old_worker).is_err());
+}
+
+/// The chat preprocessor's image routing for a model that expands each image
+/// placeholder (99) to three image tokens.
+struct ThreeTokensPerImage;
+
+impl dynamo_generate_format::ImageRouting for ThreeTokensPerImage {
+    fn project(&self, token_ids: &[u32], data_urls: &[&str]) -> Option<ImageRoutingProjection> {
+        let mm_hashes: Vec<u64> = data_urls
+            .iter()
+            .map(|url| xxhash_rust::xxh3::xxh3_64(url.as_bytes()))
+            .collect();
+        let mut images = mm_hashes.iter();
+        let mut routing_token_ids = Vec::new();
+        for &token_id in token_ids {
+            if token_id == 99 {
+                let pad = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(*images.next()?);
+                routing_token_ids.extend([pad; 3]);
+            } else {
+                routing_token_ids.push(token_id);
+            }
+        }
+        if images.next().is_some() {
+            return None;
+        }
+        let expanded_prompt_len = routing_token_ids.len();
+        routing_token_ids.resize(expanded_prompt_len.div_ceil(4) * 4, 0);
+        Some(ImageRoutingProjection {
+            info: MmRoutingInfo {
+                routing_token_ids,
+                block_mm_infos: Vec::new(),
+                expanded_prompt_len,
+            },
+            mm_hashes,
+        })
+    }
+}
+
+#[test]
+fn content_parts_routing_matches_worker_events_and_preserves_execution_payload() {
+    let image_a = "data:image/png;base64,QUFBQQ==";
+    let image_b = "data:image/png;base64,QkJCQg==";
+    let raw = json!({
+        "token_ids": [10, 99, 11, 12, 99, 13, 14, 15],
+        "sampling_params": {},
+        "content_parts": [
+            {"type": "image_url", "url": image_a},
+            {"type": "image_url", "url": image_b},
+        ],
+    });
+    let routing = ThreeTokensPerImage;
+    let worker = Worker {
+        image_routing: Some(&routing),
+        ..routing_metadata(4, false, None)
+    };
+    let routed = project(&raw, &worker);
+    let unrouted = project(&raw, &routing_metadata(4, false, None));
+
+    assert_eq!(routed.token_ids, unrouted.token_ids);
+    assert_eq!(
+        serde_json::to_value(&routed.multi_modal_data).unwrap(),
+        serde_json::to_value(&unrouted.multi_modal_data).unwrap()
+    );
+    assert_eq!(routed.multi_modal_order, unrouted.multi_modal_order);
+    assert_eq!(
+        routed.extra_args.as_ref().unwrap()["vllm_tito"],
+        unrouted.extra_args.as_ref().unwrap()["vllm_tito"]
+    );
+    // Each image's cache identity is its routing hash, not the derived uuid.
+    assert!(routed.multi_modal_uuids.is_none());
+    let mm_hashes: Vec<String> = [image_a, image_b]
+        .iter()
+        .map(|url| format!("{:016x}", xxhash_rust::xxh3::xxh3_64(url.as_bytes())))
+        .collect();
+    assert_eq!(
+        routed.extra_args.as_ref().unwrap()["mm_hashes"],
+        json!(mm_hashes)
+    );
+
+    // The worker expands each placeholder and tags each block's images with
+    // the forwarded hash. Block 3 holds the end of the second image.
+    let worker_prompt = [10, 99, 99, 99, 11, 12, 99, 99, 99, 13, 14, 15];
+    let block_images = [vec![0], vec![1], vec![1]];
+    let mm = routed
+        .mm_routing_info
+        .as_ref()
+        .expect("content_parts routing");
+    assert_eq!(mm.expanded_prompt_len, worker_prompt.len());
+    let request_hashes = dynamo_kv_hashing::routing::compute_block_hash_for_seq(
+        &mm.routing_token_ids,
+        4,
+        dynamo_kv_hashing::routing::BlockHashOptions::default(),
+    );
+    assert_eq!(request_hashes.len(), block_images.len());
+    for (index, (tokens, images)) in worker_prompt.chunks(4).zip(&block_images).enumerate() {
+        let extra_keys = images
+            .iter()
+            .map(|&image| {
+                dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((
+                    format!("{}{}", mm_hashes[image], "0".repeat(48)),
+                    0,
+                ))
+            })
+            .collect();
+        let mm_extra_info =
+            dynamo_kv_events::zmq_wire::extra_keys_to_block_mm_infos(Some(vec![Some(extra_keys)]))
+                .and_then(|infos| infos.into_iter().next().flatten());
+        let event_block = dynamo_kv_events::zmq_wire::create_stored_block_from_parts(
+            4,
+            index as u64,
+            tokens,
+            dynamo_kv_events::zmq_wire::StoredBlockOptions {
+                mm_extra_info,
+                image_token_id: Some(99),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            request_hashes[index], event_block.tokens_hash,
+            "block {index}"
+        );
+    }
+
+    let image_identity = format!(
+        "xxh3-128:{:032x}",
+        xxhash_rust::xxh3::xxh3_128(image_a.as_bytes())
+    );
+    let mixed = project(
+        &json!({
+            "token_ids": [10, 99, 11, 99],
+            "sampling_params": {},
+            "content_parts": [
+                {"type": "image_url", "url": image_a},
+                {"type": "image_url", "url": "https://example.com/b.png"},
+            ],
+        }),
+        &worker,
+    );
+    assert!(mixed.mm_routing_info.is_none());
+    assert_eq!(
+        mixed.multi_modal_uuids.as_ref().unwrap()["image_url"],
+        vec![Some(image_identity.clone()), None]
+    );
+    assert_eq!(
+        unrouted.multi_modal_uuids.as_ref().unwrap()["image_url"][0],
+        Some(image_identity)
+    );
+
+    // These keep token-only routing.
+    let remote = "https://example.com/a.png";
+    for (name, token_ids, parts, block_size, lora_name) in [
+        (
+            "LoRA",
+            json!([10, 99]),
+            json!([{"type": "image_url", "url": image_a}]),
+            4,
+            Some("adapter"),
+        ),
+        (
+            "no KV routing",
+            json!([10, 99]),
+            json!([{"type": "image_url", "url": image_a}]),
+            0,
+            None,
+        ),
+        (
+            "remote URL",
+            json!([10, 99]),
+            json!([{"type": "image_url", "url": remote}]),
+            4,
+            None,
+        ),
+        (
+            "uuid only",
+            json!([10, 99]),
+            json!([{"type": "image_url", "uuid": "seen"}]),
+            4,
+            None,
+        ),
+        (
+            "client uuid",
+            json!([10, 99]),
+            json!([{"type": "image_url", "url": image_a, "uuid": "mine"}]),
+            4,
+            None,
+        ),
+        (
+            "mixed media",
+            json!([10, 99, 99]),
+            json!([
+                {"type": "image_url", "url": image_a},
+                {"type": "video_url", "url": "data:video/mp4;base64,AAAA"},
+            ]),
+            4,
+            None,
+        ),
+        (
+            "projection unavailable",
+            json!([10, 11]),
+            json!([{"type": "image_url", "url": image_a}]),
+            4,
+            None,
+        ),
+    ] {
+        let raw = json!({"token_ids": token_ids, "sampling_params": {}, "content_parts": parts});
+        let hooked = Worker {
+            image_routing: Some(&routing),
+            ..routing_metadata(block_size, false, lora_name)
+        };
+        let routed = project(&raw, &hooked);
+        let unrouted = project(&raw, &routing_metadata(block_size, false, lora_name));
+        assert!(routed.mm_routing_info.is_none(), "{name}");
+        assert!(
+            routed
+                .extra_args
+                .as_ref()
+                .unwrap()
+                .get("mm_hashes")
+                .is_none(),
+            "{name}"
+        );
+        assert_eq!(
+            routed.multi_modal_uuids, unrouted.multi_modal_uuids,
+            "{name}"
+        );
+        assert_eq!(routed.extra_args, unrouted.extra_args, "{name}");
+    }
+
+    // Fallback identities must not enable image-token rewriting in KV events.
+    let worker_tokens = [10, 99, 99, 11];
+    let fallback_hash = dynamo_kv_hashing::routing::compute_block_hash_for_seq(
+        &worker_tokens,
+        4,
+        dynamo_kv_hashing::routing::BlockHashOptions::default(),
+    )[0];
+    for request in [&unrouted, &mixed] {
+        let uuid = request.multi_modal_uuids.as_ref().unwrap()["image_url"][0]
+            .as_ref()
+            .unwrap();
+        let mm_extra_info =
+            dynamo_kv_events::zmq_wire::extra_keys_to_block_mm_infos(Some(vec![Some(vec![
+                dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((uuid.clone(), 0)),
+            ])]))
+            .and_then(|infos| infos.into_iter().next().flatten());
+        let event_block = dynamo_kv_events::zmq_wire::create_stored_block_from_parts(
+            4,
+            0,
+            &worker_tokens,
+            dynamo_kv_events::zmq_wire::StoredBlockOptions {
+                mm_extra_info,
+                image_token_id: Some(99),
+                ..Default::default()
+            },
+        );
+        assert_eq!(event_block.tokens_hash, fallback_hash);
+    }
 }

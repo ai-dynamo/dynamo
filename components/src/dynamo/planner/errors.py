@@ -30,8 +30,6 @@ __all__ = [
     "ModelNameNotFoundError",
     "DeploymentModelNameMismatchError",
     "UserProvidedModelNameMismatchError",
-    "BackendFrameworkNotFoundError",
-    "BackendFrameworkInvalidError",
     "SubComponentNotFoundError",
     "DuplicateSubComponentError",
     "DeploymentValidationError",
@@ -140,30 +138,6 @@ class UserProvidedModelNameMismatchError(PlannerError):
         message = f"Model name {model_name} does not match expected model name {user_provided_model_name}"
         self.message = message
         super().__init__(self.message)
-
-
-class BackendFrameworkNotFoundError(PlannerError):
-    """Raised when the backend framework is not supported.
-
-    This occurs when the DynamoGraphDeployment contains an unsupported backend framework.
-    """
-
-    def __init__(self):
-        message = "Backend framework not found on DynamoGraphDeployment"
-        super().__init__(message)
-
-
-class BackendFrameworkInvalidError(PlannerError):
-    """Raised when the backend framework does not exist.
-
-    This occurs when the DynamoGraphDeployment contains an unsupported backend framework.
-    """
-
-    def __init__(self, backend_framework: str):
-        self.backend_framework = backend_framework
-
-        message = f"Backend framework {backend_framework} is invalid"
-        super().__init__(message)
 
 
 class SubComponentNotFoundError(ComponentError):

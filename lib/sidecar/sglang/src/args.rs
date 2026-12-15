@@ -61,7 +61,7 @@ mod tests {
     use std::time::Duration;
 
     use clap::Parser;
-    use dynamo_backend_common::args::StructuralTagFlag;
+    use dynamo_backend_common::structural_tag::StructuralTagFlag;
 
     use super::*;
 

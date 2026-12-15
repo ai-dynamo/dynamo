@@ -29,7 +29,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
 from io import BytesIO
-from typing import Any, Callable, Dict, List, Optional, cast
+from pathlib import Path
+from typing import Any, Callable, ClassVar, Dict, List, Optional, cast
 
 import psutil
 import requests
@@ -104,6 +105,9 @@ class BasePayload:
 
     def before_request(self) -> None:
         """Prepare observations immediately before each HTTP request attempt."""
+
+    def accepts_status_code(self, status_code: int) -> bool:
+        return status_code == self.expected_status_code
 
     def response_handler(self, response: Any) -> str:
         """Extract a text representation of the response for logging/validation."""
@@ -507,6 +511,305 @@ class ChatPayload(BasePayload):
             f"Expected {self.expected_num_choices} choices, "
             f"got {len(choices)}: {result}"
         )
+
+
+@dataclass
+class EncoderImagePayload(ChatPayload):
+    """Image output, usage parity and one dispatch per configured EPD stage."""
+
+    color: str = field(default="green", kw_only=True)
+    split: bool = field(default=False, kw_only=True)
+    baseline_path: Path | None = field(default=None, kw_only=True)
+    is_baseline: bool = field(default=False, kw_only=True)
+    _env: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _before: tuple[float, ...] = field(default=(), init=False, repr=False)
+
+    def bind_environment(self, env: dict[str, str]) -> None:
+        self._env = env
+
+    def _stage_counts(self, *, require_present: bool) -> tuple[float, ...]:
+        name = (
+            f"{prometheus_names.name_prefix.COMPONENT}_"
+            f"{prometheus_names.work_handler.REQUESTS_TOTAL}"
+        )
+        counts = []
+        for index in range(1, 4 if self.split else 3):
+            port = self._env[f"DYN_SYSTEM_PORT{index}"]
+            response = requests.get(f"http://{self.host}:{port}/metrics", timeout=5)
+            response.raise_for_status()
+            samples = find_metric_samples(
+                response.text, name, {prometheus_names.labels.ENDPOINT: "generate"}
+            )
+            if require_present and not samples:
+                raise ValueError(f"Missing {name} on port {port}")
+            counts.append(sum(samples))
+        return tuple(counts)
+
+    def before_request(self) -> None:
+        if not self.is_baseline:
+            self._before = self._stage_counts(require_present=False)
+
+    def process_response(self, response: Any) -> str:
+        if self.baseline_path is None:
+            raise ValueError("Missing aggregate baseline path")
+        observation = self._validate_observation(response, self.baseline_path)
+        content = self.response_handler(response)
+        self.validate(response, content)
+        if self.is_baseline:
+            self.baseline_path.write_text(json.dumps(observation))
+        return content
+
+    def _validate_observation(
+        self, response: Any, baseline_path: Path
+    ) -> dict[str, Any]:
+        result = response.json()
+        usage = result["usage"]
+        if type(usage["prompt_tokens"]) is not int or usage["prompt_tokens"] <= 64:
+            raise ValueError(f"Expected expanded prompt usage: {usage!r}")
+        if (
+            type(usage["completion_tokens"]) is not int
+            or usage["completion_tokens"] <= 0
+        ):
+            raise ValueError(f"Expected positive completion usage: {usage!r}")
+        if usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]:
+            raise ValueError(f"Inconsistent token usage: {usage!r}")
+        if (usage.get("prompt_tokens_details") or {}).get("cached_tokens") not in (
+            None,
+            0,
+        ):
+            raise ValueError(f"Expected uncached image request: {usage!r}")
+        if result["choices"][0].get("finish_reason") != "stop":
+            raise ValueError(f"Unexpected EPD finish reason: {result['choices'][0]!r}")
+        observation = {
+            "request": {k: v for k, v in self.body.items() if k != "model"},
+            "color": self.color,
+            "usage": {"prompt_tokens": usage["prompt_tokens"]},
+        }
+        if not self.is_baseline:
+            if observation != json.loads(baseline_path.read_text()):
+                raise ValueError(
+                    f"EPD response differs from aggregate baseline: {observation!r}"
+                )
+            after = self._stage_counts(require_present=True)
+            if len(self._before) != len(after) or any(
+                end - start != 1 for start, end in zip(self._before, after)
+            ):
+                raise ValueError(
+                    f"Expected one request per stage: {self._before!r} -> {after!r}"
+                )
+            if self.split:
+                workers = (result.get("nvext") or {}).get("worker_id")
+                if (
+                    not isinstance(workers, dict)
+                    or type(workers.get("prefill_worker_id")) is not int
+                    or type(workers.get("decode_worker_id")) is not int
+                    or workers["prefill_worker_id"] == workers["decode_worker_id"]
+                ):
+                    raise ValueError(
+                        f"Expected distinct prefill and decode workers: {workers!r}"
+                    )
+        return observation
+
+    def validate(self, response: Any, content: str) -> None:
+        # Only generated-content failures may retry; stage and usage failures are final.
+        super().validate(response, content)
+        choice = response.json()["choices"][0]
+        answer = choice["message"].get("content")
+        if (
+            not isinstance(answer, str)
+            or answer.strip().rstrip(".").lower() != self.color
+        ):
+            raise AssertionError(choice)
+
+
+@dataclass
+class MediaAccuracyPayload(ChatPayload):
+    """Native media accuracy and expanded usage through the public frontend."""
+
+    media_part: ClassVar[str]
+    require_expanded_prompt: ClassVar[bool] = True
+    media_source: Callable[[int], str] = field(kw_only=True, repr=False)
+    _iteration: int = field(default=0, init=False, repr=False)
+    _request_body: dict = field(default_factory=dict, init=False, repr=False)
+
+    def body_for_iteration(self, iteration: int) -> dict:
+        self._iteration = iteration
+        body = deepcopy(self.body)
+        content = body["messages"][0]["content"]
+        content[0] = {
+            "type": self.media_part,
+            self.media_part: {"url": self.media_source(iteration)},
+        }
+        self._request_body = body
+        return body
+
+    def process_response(self, response: Any) -> str:
+        self._validate_usage(response)
+        return super().process_response(response)
+
+    def validate(self, response: Any, content: str) -> None:
+        self._validate_usage(response)
+        super().validate(response, content)
+
+    def _validate_usage(self, response: Any) -> dict[str, Any]:
+        result = response.json()
+        usage = result["usage"]
+        for name in ("prompt_tokens", "completion_tokens"):
+            if type(usage.get(name)) is not int or usage[name] <= 0:
+                raise ValueError(f"Invalid media token usage: {usage}")
+        if usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]:
+            raise ValueError(f"Invalid media token usage: {usage}")
+        if result["choices"][0]["finish_reason"] not in ("stop", "length"):
+            raise ValueError(f"Unexpected media finish reason: {result}")
+        if self.require_expanded_prompt:
+            prompt_ids = result.get("nvext", {}).get("prompt_token_ids")
+            if not isinstance(prompt_ids, list) or not prompt_ids:
+                raise ValueError(f"Missing media prompt token IDs: {result}")
+            if usage["prompt_tokens"] <= len(prompt_ids):
+                raise ValueError(f"Media prompt usage was not expanded: {usage}")
+        return result
+
+
+@dataclass
+class ImageAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "image_url"
+    expected_colors: tuple[str, str] = ("red", "blue")
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        colors = [
+            word
+            for word in re.findall(r"[a-z]+", content.lower())
+            if word in ("red", "blue")
+        ]
+        assert colors[:2] == list(self.expected_colors), content
+
+
+@dataclass
+class VideoAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "video_url"
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        assert {"triangle", "triangular"}.intersection(
+            re.findall(r"[a-z]+", content.lower())
+        ), content
+
+
+@dataclass
+class AudioAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "audio_url"
+    require_expanded_prompt: ClassVar[bool] = False
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        assert "thoughts affected hester" in " ".join(
+            re.findall(r"[a-z]+", content.lower())
+        ), content
+
+
+@dataclass
+class ImageCacheIdentityPayload(ImageAccuracyPayload):
+    """Warm one image, isolate aliases, then reject stale identity for changed pixels."""
+
+    cache_block_size: int = 64
+    _observed: list[tuple[int, int, float]] = field(
+        default_factory=list, init=False, repr=False
+    )
+
+    def before_request(self) -> None:
+        if self._iteration != 1 or len(self._observed) > 1:
+            return
+        self._wait_for_complete_prompt(self._observed[0][0])
+
+    def _wait_for_complete_prompt(self, prompt: int) -> None:
+        expected = (prompt // self.cache_block_size) / math.ceil(
+            prompt / self.cache_block_size
+        )
+        probe = deepcopy(self._request_body)
+        # Query-only selections have no final chunk and therefore no timing.
+        probe.update(stream=False, max_tokens=1)
+        probe["nvext"] = {"extra_fields": ["timing", "worker_id"]}
+        deadline = time.monotonic() + 60
+        observed = None
+        while time.monotonic() < deadline:
+            response = requests.post(self.url(), json=probe, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+            try:
+                require_router_worker_id(result)
+            except AssertionError as error:
+                raise ValueError(
+                    "Image routing probe omitted worker identity"
+                ) from error
+            usage = result.get("usage", {})
+            if usage.get("prompt_tokens") != prompt:
+                raise ValueError(f"Image probe prompt usage changed: {result}")
+            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+            # Fail before a readiness probe can repair missing primary-request caching.
+            complete_tokens = (
+                (prompt - 1) // self.cache_block_size * self.cache_block_size
+            )
+            if type(cached) is not int or cached < complete_tokens:
+                raise ValueError(f"Image probe found incomplete cached prompt: {usage}")
+            observed = result.get("nvext", {}).get("timing", {}).get("kv_hit_rate")
+            if isinstance(observed, (float, int)) and observed >= expected - 1e-9:
+                return
+            time.sleep(0.1)
+        raise ValueError(
+            f"Image KV events did not cover complete prompt blocks: {observed} < {expected}"
+        )
+
+    def process_response(self, response: Any) -> str:
+        self.expected_colors = (
+            ("blue", "red") if self._iteration == 3 else ("red", "blue")
+        )
+        result = self._validate_usage(response)
+        usage = result["usage"]
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if type(cached) is not int or not 0 <= cached <= usage["prompt_tokens"]:
+            raise ValueError(f"Invalid image cached token count: {usage}")
+        hit_rate = result.get("nvext", {}).get("timing", {}).get("kv_hit_rate")
+        if type(hit_rate) not in (float, int) or not 0 <= hit_rate <= 1:
+            raise ValueError(f"Invalid image KV hit rate: {result}")
+        prompt = usage["prompt_tokens"]
+        if prompt < self.cache_block_size * 2:
+            raise ValueError(f"Image prompt does not span enough cache blocks: {usage}")
+        if self._observed and prompt != self._observed[0][0]:
+            raise ValueError(f"Image prompt usage changed: {prompt}, {self._observed}")
+        if len(self._observed) == self._iteration:
+            if self._iteration == 1:
+                complete_tokens = (
+                    (prompt - 1) // self.cache_block_size * self.cache_block_size
+                )
+                expected = (prompt // self.cache_block_size) / math.ceil(
+                    prompt / self.cache_block_size
+                )
+                if cached <= self._observed[0][1] or cached < complete_tokens:
+                    raise ValueError(f"Repeated image did not reuse its cache: {usage}")
+                if hit_rate < expected - 1e-9:
+                    raise ValueError(
+                        f"Repeated image KV hit rate is too low: {hit_rate}"
+                    )
+            elif self._iteration in (2, 3):
+                if cached >= self._observed[1][1]:
+                    raise ValueError(
+                        f"Different image identity reused cached tokens: {usage}"
+                    )
+                if self._iteration == 2 and hit_rate >= self._observed[1][2]:
+                    raise ValueError(
+                        f"Alias image identity reused router cache: {hit_rate}"
+                    )
+            # Content retries warm this request; retain only its first cache observation.
+            self._observed.append((prompt, cached, hit_rate))
+            if self._iteration == 2:
+                self._wait_for_complete_prompt(prompt)
+        elif len(self._observed) != self._iteration + 1:
+            raise ValueError("Image identity requests ran out of order")
+        return super().process_response(response)
+
+    def final_validation(self) -> None:
+        assert len(self._observed) == 4, "All image identity cases must execute"
 
 
 @dataclass
@@ -1772,8 +2075,7 @@ class ClearKVBlocksPayload(ChatPayload):
         prompt_tokens = (usage or {}).get("prompt_tokens")
         if usage is None or prompt_tokens is None or prompt_tokens <= 0:
             raise AssertionError(
-                f"{phase}: response carried no prompt-token usage evidence: "
-                f"{usage!r}"
+                f"{phase}: response carried no prompt-token usage evidence: {usage!r}"
             )
         details = usage.get("prompt_tokens_details")
         if not isinstance(details, dict) or "cached_tokens" not in details:
@@ -1818,8 +2120,7 @@ class ClearKVBlocksPayload(ChatPayload):
             )
 
         clear_url = (
-            f"http://{self.host}:{self.system_ports[0]}"
-            "/engine/control/clear_kv_blocks"
+            f"http://{self.host}:{self.system_ports[0]}/engine/control/clear_kv_blocks"
         )
         response = requests.post(clear_url, json={}, timeout=self.timeout)
         response.raise_for_status()
@@ -1968,8 +2269,7 @@ class ElasticEPScalePayload(ChatPayload):
         if self._scaled:
             return
         scale_url = (
-            f"http://{self.host}:{self.system_ports[0]}"
-            "/engine/control/scale_elastic_ep"
+            f"http://{self.host}:{self.system_ports[0]}/engine/control/scale_elastic_ep"
         )
         logger.info(
             "Scaling elastic EP to data_parallel_size=%s via %s",
@@ -3600,16 +3900,14 @@ class TRTLLMMetricsPayload(MetricsPayload):
                 # stats arrive from the engine. Any rank reporting a positive
                 # block count proves the polling thread published.
                 name=f"{total_blocks} (positive on some rank)",
-                pattern=lambda name: (
-                    rf"{total_blocks}(?:\{{[^}}]*\}})?\s+([\d.eE+-]+)"
-                ),
+                pattern=lambda name: rf"{total_blocks}(?:\{{[^}}]*\}})?\s+([\d.eE+-]+)",
                 validator=lambda value: any(float(v) > 0 for v in value),
                 error_msg=lambda name, value: (
                     f"{name}: every rank reported a non-positive block count "
                     f"(values: {value}). The stats polling thread never "
                     f"published iteration stats."
                 ),
-                success_msg=lambda name, value: (f"SUCCESS: {name} (values: {value})"),
+                success_msg=lambda name, value: f"SUCCESS: {name} (values: {value})",
                 multiline=True,
             ),
             MetricCheck(
@@ -3632,7 +3930,7 @@ class TRTLLMMetricsPayload(MetricsPayload):
                     f"(values: {value}). The engine's request metrics are not "
                     f"reaching the collector."
                 ),
-                success_msg=lambda name, value: (f"SUCCESS: {name} (values: {value})"),
+                success_msg=lambda name, value: f"SUCCESS: {name} (values: {value})",
                 multiline=True,
             ),
         ]
@@ -3879,10 +4177,9 @@ class AudioSpeechPayload(BasePayload):
         frame_count = len(frames) // (sample_width * channels)
 
         if self.expected_sample_rate is not None:
-            assert sample_rate == self.expected_sample_rate, (
-                f"Expected {self.expected_sample_rate} Hz audio, "
-                f"got {sample_rate} Hz"
-            )
+            assert (
+                sample_rate == self.expected_sample_rate
+            ), f"Expected {self.expected_sample_rate} Hz audio, got {sample_rate} Hz"
 
         duration_s = frame_count / sample_rate if sample_rate else 0.0
         assert duration_s >= self.min_duration_s, (

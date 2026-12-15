@@ -12,6 +12,7 @@ pub use dynamo_kv_hints::{
 };
 pub use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::protocols::WorkerConfigLike;
@@ -184,7 +185,7 @@ impl KvCopySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvCopyLocations<'a> {
     source_address: String,
-    chain: &'a [ExternalSequenceBlockHash],
+    chain: Cow<'a, [ExternalSequenceBlockHash]>,
     local_prefix_blocks: usize,
     source_prefix_blocks: usize,
 }
@@ -198,8 +199,8 @@ impl<'a> KvCopyLocations<'a> {
 
     /// The request's root-aligned block hashes: `chain()[i]` is request block `i`. It covers at
     /// least the source's prefix.
-    pub fn chain(&self) -> &'a [ExternalSequenceBlockHash] {
-        self.chain
+    pub fn chain(&self) -> &[ExternalSequenceBlockHash] {
+        &self.chain
     }
 
     /// The target's device and host-pinned prefix, in blocks, when the router found the source.
@@ -211,6 +212,11 @@ impl<'a> KvCopyLocations<'a> {
     /// `chain().len()`.
     pub fn source_prefix_blocks(&self) -> usize {
         self.source_prefix_blocks
+    }
+
+    pub(crate) fn with_native_chain(mut self, chain: Cow<'a, [ExternalSequenceBlockHash]>) -> Self {
+        self.chain = chain;
+        self
     }
 }
 
@@ -246,7 +252,7 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
     }
     Some(KvCopyLocations {
         source_address: source_address.to_string(),
-        chain: &candidates.block_hashes,
+        chain: Cow::Borrowed(&candidates.block_hashes),
         local_prefix_blocks: copy.local_prefix_blocks,
         source_prefix_blocks: choice.prefix_blocks,
     })

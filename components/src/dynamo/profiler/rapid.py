@@ -20,11 +20,11 @@ import logging
 import pandas as pd
 import yaml
 from aisim.generator.api import generate_backend_artifacts
-from aisim.generator.module_bridge import task_config_to_generator_config
 from aisim.generator.naive import build_naive_generator_params
-from aisim.legacy_cli.main import _execute_tasks, build_default_tasks
-from aisim.sdk.task_v2 import Task
 
+from dynamo.profiler.aic.cli_main import _execute_tasks, build_default_tasks
+from dynamo.profiler.aic.module_bridge import task_config_to_generator_config
+from dynamo.profiler.aic.task_v2 import Task
 from dynamo.profiler.utils.config import clamp_total_gpus_to_budget
 from dynamo.profiler.utils.dgdr_v1beta1_types import DynamoGraphDeploymentRequestSpec
 from dynamo.profiler.utils.model_cache_paths import model_cache_path_in_pvc
@@ -108,6 +108,10 @@ def _generate_dgd_from_pick(
                     int(row["total_gpus_needed"]),
                     original_total_gpus,
                 )
+                # The generator sizes workers from the row's own total when it
+                # has one, so cap that as well.
+                row = row.copy()
+                row["total_gpus_needed"] = clamped_total_gpus
             tc.total_gpus = clamped_total_gpus
 
         k8s_overrides = _build_k8s_overrides(dgdr, tc.primary_backend_name)
