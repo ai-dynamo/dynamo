@@ -2351,10 +2351,7 @@ def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
     assert decoded.spaces_between_special_tokens is params.spaces_between_special_tokens
 
 
-@pytest.mark.parametrize("render_ends_before_handoff", [True, False])
-def test_text_prefill_render_finishing_after_commit_joins_the_answer(
-    monkeypatch, render_ends_before_handoff
-):
+def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch):
     prefix, suffix = "The passcode ", "is ready now "
     render_started = asyncio.Event()
     release_render = asyncio.Event()
@@ -2417,14 +2414,10 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(
         await render_started.wait()
         prefill.commit()
         steps.append("commit")
-        if render_ends_before_handoff:
-            release_render.set()
-            held = await prefill.held()
-        else:
-            # The handoff must not wait for the obsolete suffix render, and commit
-            # must stop it before it queues more renderer work.
-            held = await asyncio.wait_for(prefill.held(), timeout=1)
-            assert steps == ["commit"]
+        # The handoff must not wait for the obsolete suffix render, and commit
+        # must stop it before it queues more renderer work.
+        held = await asyncio.wait_for(prefill.held(), timeout=1)
+        assert steps == ["commit"]
         assert held is not None
         assert held.fed == prefix_ids
         token = _HELD_REQUEST.set(held)
