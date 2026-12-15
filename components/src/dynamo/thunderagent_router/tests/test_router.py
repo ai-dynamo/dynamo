@@ -851,9 +851,17 @@ async def start_paused_turn(
 @pytest.mark.asyncio
 async def test_oversized_paused_program_resumes_on_idle_replica():
     """The #20923 repro: 760 tokens + 100 buffer = 860 > the 850 resume limit."""
-    router, capacity = make_router()
-    await pause_program(router, "p1", 760)
-    capacity.workers = {(1, 0): 1000}
+    router, _ = make_router({(1, 0): 1000})
+    await router.before_request("p1", estimated_prompt_tokens=760)
+    await router.before_request("p2", estimated_prompt_tokens=30)
+
+    # Both turns are in flight at 990 tokens. Defer both pauses until completion.
+    await router._scheduler_tick()
+    for pid, tokens in [("p1", 760), ("p2", 30)]:
+        assert router._table.programs[pid].marked_for_pause
+        await router.after_request(pid, prompt_tokens=tokens, completion_tokens=0)
+        assert router._table.programs[pid].lifecycle == ProgramLifecycle.PAUSED
+    await router.end_program("p2")
 
     waiter = await start_paused_turn(router, "p1")
     await router._scheduler_tick()
@@ -937,9 +945,12 @@ async def test_oversized_unplaceable_program_does_not_starve_smaller_paused_prog
     """A higher-priority program that fits nowhere must not use up the tick's budget."""
     router, capacity = make_router()
     await pause_program(router, "p_big", 760)
-    await pause_program(router, "p_small", 200)
-    await hold_replica(router, "holder", (1, 0), 30)
-    capacity.workers = {(1, 0): 1000}
+    # Each replica has 720 free. Charging 860 against 1440 would leave only
+    # 580 for the smaller program, which needs 600.
+    await pause_program(router, "p_small", 500)
+    await hold_replica(router, "holder1", (1, 0), 30)
+    await hold_replica(router, "holder2", (2, 0), 30)
+    capacity.workers = {(1, 0): 1000, (2, 0): 1000}
     big_waiter = await start_paused_turn(router, "p_big")  # REASONING: resumed first
 
     await router._scheduler_tick()
@@ -947,7 +958,7 @@ async def test_oversized_unplaceable_program_does_not_starve_smaller_paused_prog
     assert router._table.programs["p_big"].lifecycle == ProgramLifecycle.PAUSED
     p_small = router._table.programs["p_small"]
     assert p_small.lifecycle == ProgramLifecycle.ACTIVE
-    assert p_small.assigned_replica == (1, 0)
+    assert p_small.assigned_replica in capacity.workers
 
     big_waiter.cancel()
     with pytest.raises(asyncio.CancelledError):

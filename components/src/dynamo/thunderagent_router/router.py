@@ -533,9 +533,8 @@ class ThunderAgentScheduler:
         Smallest-ACTING-first then mark REASONING, as upstream. Candidate order is taken
         once per replica instead of rescanning the table on every pause.
 
-        Never pauses or marks a replica's last active program: draining it frees room
-        for no one else on that replica, and an oversized program resumed alone would
-        be re-paused and resumed again forever.
+        Skip a sole active program so an oversized program resumed alone does not
+        immediately pause again. With multiple turns in flight, mark them all.
         """
         threshold = self._cfg.pause_threshold
         pause_target = min(self._cfg.pause_target, threshold)
@@ -566,17 +565,14 @@ class ThunderAgentScheduler:
                 entry.used -= freed
                 paused_this_tick += 1
 
-            if entry.used > target_limit:
+            if entry.used > target_limit and len(entry.programs) > 1:
                 # Marking does not free anything now; it defers the pause to
                 # after_request. Upstream keeps marking until the candidates run out.
                 reasoning = sorted(
                     (p for p in entry.programs if p.status == ProgramStatus.REASONING),
                     key=lambda p: p.token_total,
                 )
-                unmarked = sum(1 for p in entry.programs if not p.marked_for_pause)
                 for program in reasoning:
-                    if unmarked <= 1:
-                        break
                     if program.marked_for_pause:
                         continue
                     if program.lifecycle != ProgramLifecycle.ACTIVE:
@@ -584,7 +580,6 @@ class ThunderAgentScheduler:
                     program.marked_for_pause = True
                     self._stat_marked_for_pause += 1
                     marked_this_tick += 1
-                    unmarked -= 1
 
             if paused_this_tick or marked_this_tick:
                 logger.info(
