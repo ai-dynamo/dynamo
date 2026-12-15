@@ -1318,9 +1318,18 @@ async fn test_frontend_emits_one_info_line_per_request() {
             for key in ["start_time", "end_time", "elapsed_ms"] {
                 assert!(event.fields.contains_key(key), "missing {key}: {event:?}");
             }
-            // Identity lives on the span so the readable line carries it once.
-            assert!(!event.fields.contains_key("model"), "{event:?}");
-            assert!(!event.fields.contains_key("request_id"), "{event:?}");
+            // Exporters that read only the event, such as OTLP logs, need the identity;
+            // the readable formatter drops the copy the span already shows.
+            assert_eq!(
+                event.fields.get("model").map(String::as_str),
+                Some("one-line"),
+                "{event:?}"
+            );
+            assert_eq!(
+                event.fields.get("request_id"),
+                event.span_fields.get("request_id"),
+                "{event:?}"
+            );
 
             // The readable formatter merges these span fields into the line, so
             // they must already be recorded when the event fires.
@@ -1450,7 +1459,7 @@ async fn test_pooling_family_completion_line_carries_request_fields() {
 }
 
 /// The capture enables every level, so the `responses` handler's debug span, which has
-/// no `model` field, is current when the guard records the model.
+/// no `model` or `http_status` field, is current when the guard is created.
 #[tokio::test]
 async fn test_completion_line_keeps_model_under_handler_span() {
     let (listener, port) = bind_random_port().await;
@@ -1492,11 +1501,13 @@ async fn test_completion_line_keeps_model_under_handler_span() {
             .collect();
         assert_eq!(completed.len(), 1, "{events:#?}");
         let event = completed[0];
-        let model = event
-            .fields
-            .get("model")
-            .or_else(|| event.span_fields.get("model"));
-        assert_eq!(model.map(String::as_str), Some("spanned"), "{event:?}");
+        for (key, value) in [("model", "spanned"), ("http_status", "200")] {
+            assert_eq!(
+                event.span_fields.get(key).map(String::as_str),
+                Some(value),
+                "{key}: {event:?}"
+            );
+        }
     }
 
     cancel_token.cancel();
@@ -1529,6 +1540,9 @@ impl
         );
         let metrics = LLMMetricAnnotation {
             output_tokens: 1,
+            cached_tokens: Some(3),
+            decode_worker_id: Some(7),
+            decode_dp_rank: Some(2),
             timing: Some(serde_json::from_value(serde_json::json!({
                 "request_received_ms": 0,
                 "prefill_time_ms": 12.5,
@@ -1544,8 +1558,8 @@ impl
     }
 }
 
-/// A batch routes each prompt on its own, so no one prompt's router timing is reported as
-/// the request's.
+/// A batch routes each prompt on its own, so no one prompt's router timing, cache count, or
+/// worker is reported as the request's.
 #[tokio::test]
 async fn test_batch_completion_line_omits_prompt_timing() {
     let (listener, port) = bind_random_port().await;
@@ -1594,12 +1608,75 @@ async fn test_batch_completion_line_omits_prompt_timing() {
             assert_eq!(span.get("model").map(String::as_str), Some("timed"));
             assert_eq!(span.get("http_status").map(String::as_str), Some("200"));
         }
+        for (key, value) in [
+            ("prefill_ms", "12.50"),
+            ("cached_tokens", "3"),
+            ("decode_worker_id", "7"),
+            ("decode_dp_rank", "2"),
+        ] {
+            assert_eq!(
+                single.get(key).map(String::as_str),
+                Some(value),
+                "{key}: {single:?}"
+            );
+            assert!(!batch.contains_key(key), "{key}: {batch:?}");
+        }
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// `/generate` creates the guard inside its own `generate` span, which has no
+/// `http_status` field; a rejection still records the status on the request span.
+#[tokio::test]
+async fn test_generate_rejection_records_http_status() {
+    dynamo_generate_format::test_formats::install();
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_engine_apis(true)
+        .build()
+        .unwrap();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let (captured, guard) = request_log::capture();
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/generate"))
+        .json(&serde_json::json!({
+            "input_ids": [1, 2],
+            "sampling_params": {"max_new_tokens": 1},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let _ = response.bytes().await.unwrap();
+    captured.wait_for_completed(1).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 1, "{events:#?}");
+        let event = completed[0];
         assert_eq!(
-            single.get("prefill_ms").map(String::as_str),
-            Some("12.50"),
-            "{single:?}"
+            event.span_fields.get("http_status").map(String::as_str),
+            Some("404"),
+            "{event:?}"
         );
-        assert!(!batch.contains_key("prefill_ms"), "{batch:?}");
+        assert_eq!(
+            event.fields.get("error_type").map(String::as_str),
+            Some("not_found"),
+            "{event:?}"
+        );
     }
 
     cancel_token.cancel();

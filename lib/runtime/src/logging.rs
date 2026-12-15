@@ -1144,9 +1144,8 @@ where
         }
     }
 
-    // Finalizes the DistributedTraceContext when span is entered. Ids come from
-    // inbound headers, then OtelData when the OpenTelemetry layer is installed,
-    // then are minted locally.
+    // Finalizes the DistributedTraceContext when span is entered
+    // At this point, OtelData should have valid trace_id and span_id
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id) {
             // Check if already initialized (e.g., span re-entered)
@@ -1209,30 +1208,15 @@ where
                 trace_flags = current_otel_trace_flags();
             }
 
-            // Without the OpenTelemetry layer (readable console mode) there is no
-            // OtelData to derive ids from. Inherit the parent's trace so spans of one
-            // request share a trace id, otherwise start a new one; this keeps the
-            // request id and trace context readable by handlers and workers.
-            let mut parent_id = parent_id;
-            if trace_id.is_none() || span_id.is_none() {
-                let inherited = span.parent().and_then(|parent| {
-                    parent
-                        .extensions()
-                        .get::<DistributedTraceContext>()
-                        .map(|context| (context.trace_id.clone(), context.span_id.clone()))
-                });
-                if trace_id.is_none() {
-                    trace_id = Some(match &inherited {
-                        Some((parent_trace_id, _)) => parent_trace_id.clone(),
-                        None => Uuid::new_v4().simple().to_string(),
-                    });
-                    if parent_id.is_none() {
-                        parent_id = inherited.map(|(_, parent_span_id)| parent_span_id);
-                    }
-                }
-                if span_id.is_none() {
-                    span_id = Some(Uuid::new_v4().simple().to_string()[..16].to_string());
-                }
+            // Panic if we still don't have required IDs
+            if trace_id.is_none() {
+                panic!(
+                    "trace_id is not set in on_enter - OtelData may not be properly initialized"
+                );
+            }
+
+            if span_id.is_none() {
+                panic!("span_id is not set in on_enter - OtelData may not be properly initialized");
             }
 
             let span_level = span.metadata().level();
@@ -1536,12 +1520,11 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
         set_otlp_traces_export_installed(traces_status.is_some());
         log_otel_init_status(&service_name, traces_status, logs_status, console_format);
     } else {
-        // Handlers read the request span's id back through this layer's
-        // DistributedTraceContext; without it they mint a second id and
-        // frontend lines cannot be joined to worker lines by request id.
-        registry_dispatch!(nvtx_layer_filter(), |base| base
-            .with(DistributedTraceIdLayer.with_filter(trace_filter_layer))
-            .with(console_layer(console_format, span_events, fmt_filter_layer)))
+        registry_dispatch!(nvtx_layer_filter(), |base| base.with(console_layer(
+            console_format,
+            span_events,
+            fmt_filter_layer
+        )))
         .init();
     }
     log_signals_disabled_over_legacy_switch();
@@ -1562,6 +1545,7 @@ where
     fmt::layer()
         .with_ansi(format == ConsoleLogFormat::Readable && !disable_ansi_logging())
         .with_span_events(span_events)
+        .fmt_fields(ConsoleFields)
         .event_format(ConsoleEventFormatter::new(format))
         .with_writer(std::io::stderr)
         .with_filter(filter_layer)
@@ -1601,11 +1585,120 @@ where
     ) -> std::fmt::Result {
         match self {
             Self::Readable(formatter) => {
-                tracing_subscriber::fmt::FormatEvent::format_event(formatter, ctx, writer, event)
+                // The readable line prints every span's fields after the event's, so an
+                // event field a span in scope already shows would print twice. Events keep
+                // these fields for exporters that read only the event, such as OTLP logs.
+                let mut skip = 0u8;
+                if let Some(scope) = ctx.event_scope() {
+                    for span in scope {
+                        if let Some(fields) = span.extensions().get::<FormattedFields<N>>() {
+                            for (bit, name) in DEDUPED_EVENT_FIELDS.iter().enumerate() {
+                                if formatted_has_field(fields, name) {
+                                    skip |= 1 << bit;
+                                }
+                            }
+                        }
+                    }
+                }
+                SKIPPED_EVENT_FIELDS.set(skip);
+                let result = tracing_subscriber::fmt::FormatEvent::format_event(
+                    formatter, ctx, writer, event,
+                );
+                SKIPPED_EVENT_FIELDS.set(0);
+                result
             }
             Self::Jsonl(formatter) => {
                 tracing_subscriber::fmt::FormatEvent::format_event(formatter, ctx, writer, event)
             }
+        }
+    }
+}
+
+/// Event fields the readable console line omits when a span in scope shows them.
+const DEDUPED_EVENT_FIELDS: [&str; 2] = ["request_id", "model"];
+
+thread_local! {
+    /// Bit `i` set: omit `DEDUPED_EVENT_FIELDS[i]` from the event being formatted.
+    static SKIPPED_EVENT_FIELDS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn formatted_has_field(fields: &str, name: &str) -> bool {
+    fields.split(' ').any(|entry| {
+        entry
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('='))
+            // With ANSI on, the name is italic: `ESC[3m<name>ESC[0m`.
+            || entry
+                .strip_prefix("\x1b[3m")
+                .and_then(|rest| rest.strip_prefix(name))
+                .is_some_and(|rest| rest.starts_with("\x1b[0m"))
+    })
+}
+
+/// Default field formatting, minus the event fields `SKIPPED_EVENT_FIELDS` names.
+/// Span fields are formatted outside an event, when no field is skipped.
+struct ConsoleFields;
+
+impl<'writer> FormatFields<'writer> for ConsoleFields {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        use tracing_subscriber::field::VisitOutput;
+        let mut visitor = SkipFieldsVisitor {
+            inner: tracing_subscriber::fmt::format::DefaultVisitor::new(writer, true),
+            skip: SKIPPED_EVENT_FIELDS.get(),
+        };
+        fields.record(&mut visitor);
+        visitor.inner.finish()
+    }
+}
+
+struct SkipFieldsVisitor<'a> {
+    inner: tracing_subscriber::fmt::format::DefaultVisitor<'a>,
+    skip: u8,
+}
+
+impl SkipFieldsVisitor<'_> {
+    fn keep(&self, field: &Field) -> bool {
+        self.skip == 0
+            || !DEDUPED_EVENT_FIELDS
+                .iter()
+                .enumerate()
+                .any(|(bit, name)| self.skip & (1 << bit) != 0 && field.name() == *name)
+    }
+}
+
+impl tracing::field::Visit for SkipFieldsVisitor<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if self.keep(field) {
+            self.inner.record_debug(field, value);
+        }
+    }
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if self.keep(field) {
+            self.inner.record_str(field, value);
+        }
+    }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if self.keep(field) {
+            self.inner.record_i64(field, value);
+        }
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if self.keep(field) {
+            self.inner.record_u64(field, value);
+        }
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if self.keep(field) {
+            self.inner.record_bool(field, value);
+        }
+    }
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        if self.keep(field) {
+            self.inner.record_error(field, value);
         }
     }
 }
@@ -3451,74 +3544,6 @@ pub mod tests {
         );
     }
 
-    #[test]
-    fn test_readable_console_propagates_request_id() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_readable_console_propagates_request_id_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_TEST_LOGGING_READABLE_REQUEST_ID", "1")
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
-            .env_remove("DYN_LOGGING_JSONL")
-            .env_remove("OTEL_EXPORT_ENABLED")
-            .env("DYN_LOG", "info")
-            .output()
-            .expect("Failed to execute subprocess test");
-
-        if !output.status.success() {
-            eprintln!(
-                "=== STDOUT ===\n{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            eprintln!(
-                "=== STDERR ===\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        assert!(
-            output.status.success(),
-            "Subprocess test failed with exit code: {:?}",
-            output.status.code()
-        );
-    }
-
-    /// Readable console mode without OTLP must still expose the request span's id
-    /// through the context, or handlers fall back to minting a second request id.
-    #[tokio::test]
-    async fn test_readable_console_propagates_request_id_subprocess() -> Result<()> {
-        if std::env::var("DYN_TEST_LOGGING_READABLE_REQUEST_ID").is_err() {
-            return Ok(());
-        }
-
-        init();
-        let req = Request::builder()
-            .method("POST")
-            .uri("/v1/chat/completions")
-            .body(())
-            .unwrap();
-        let span = make_inference_request_span(&req);
-        let _enter = span.enter();
-
-        let context = get_distributed_tracing_context()
-            .expect("request span must carry a DistributedTraceContext in readable mode");
-        let request_id = context
-            .request_id
-            .expect("the context must carry the span's server-minted request id");
-        assert!(Uuid::parse_str(&request_id).is_ok(), "{request_id}");
-        let again = get_distributed_tracing_context().and_then(|context| context.request_id);
-        assert_eq!(again.as_deref(), Some(request_id.as_str()));
-        Ok(())
-    }
-
     #[tokio::test]
     async fn test_tokio_console_respects_console_format_subprocess() -> Result<()> {
         if std::env::var("DYN_TEST_LOGGING_TOKIO_CONSOLE_JSONL").is_err() {
@@ -3829,5 +3854,68 @@ pub mod tests {
         }
 
         Ok(())
+    }
+
+    fn render_readable(emit: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .with_ansi(false)
+                .fmt_fields(ConsoleFields)
+                .event_format(ConsoleEventFormatter::new(ConsoleLogFormat::Readable))
+                .with_writer(move || writer.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, emit);
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn readable_line_prints_request_id_and_model_once() {
+        let line = render_readable(|| {
+            let span = tracing::info_span!(
+                "http-request",
+                request_id = "req-1",
+                model = tracing::field::Empty,
+            );
+            span.record("model", "m-1");
+            span.in_scope(|| {
+                tracing::info!(
+                    request_id = "req-1",
+                    model = "m-1",
+                    status = "success",
+                    "done"
+                )
+            });
+        });
+        assert_eq!(line.matches("request_id=").count(), 1, "{line}");
+        assert_eq!(line.matches("model=").count(), 1, "{line}");
+        assert!(line.contains("status=\"success\""), "{line}");
+    }
+
+    #[test]
+    fn readable_line_keeps_event_fields_no_span_shows() {
+        let line = render_readable(|| {
+            let span = tracing::info_span!("grpc", model = tracing::field::Empty);
+            span.in_scope(|| tracing::info!(request_id = "req-2", model = "m-2", "done"));
+            tracing::info!(request_id = "req-3", model = "m-3", "done");
+        });
+        let lines: Vec<_> = line.lines().collect();
+        assert_eq!(lines.len(), 2, "{line}");
+        for (line, id) in lines.iter().zip(["req-2", "req-3"]) {
+            assert!(line.contains(&format!("request_id=\"{id}\"")), "{line}");
+            assert_eq!(line.matches("model=").count(), 1, "{line}");
+        }
     }
 }

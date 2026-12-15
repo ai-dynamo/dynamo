@@ -333,6 +333,9 @@ async fn handler(
         .unwrap_or(dynamo_discovery::UNKNOWN_METRIC_MODEL);
     let tracker = Arc::new(RequestTracker::new());
     tracker.record_isl(input_tokens, None);
+    // The guard records `http_status` and the summary on the HTTP request span, which
+    // the `generate` span below does not declare.
+    let request_span = tracing::Span::current();
     let dispatch_span = tracing::info_span!(
         target: "request_span", "generate", request_id = %request_id,
         x_request_id = %public_request_id, model = %metric_model,
@@ -341,7 +344,8 @@ async fn handler(
         prefill_worker_id = tracing::field::Empty, decode_worker_id = tracing::field::Empty,
     );
     let (mut inflight_guard, collector) = dispatch_span.in_scope(|| {
-        let inflight = state.metrics_clone().create_inflight_guard(
+        let inflight = state.metrics_clone().create_inflight_guard_in(
+            request_span,
             metric_model,
             dynamo_metrics::request::Endpoint::Generate,
             streaming,

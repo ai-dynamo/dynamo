@@ -2103,7 +2103,7 @@ async fn completions_batch(
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
-    response_collector.disable_timing();
+    response_collector.mark_batch();
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -3169,7 +3169,7 @@ async fn handler_chat_completions(
                 (request, allowed_tools, runtime_catalog),
                 stream_handle,
                 lifecycle,
-                request_lifecycle.clone(),
+                (request_lifecycle.clone(), tracing::Span::current()),
                 terminal.clone(),
             ),
             terminal.clone(),
@@ -4659,7 +4659,8 @@ async fn chat_completions(
     ),
     stream_handle: ConnectionHandle,
     lifecycle: LifecycleTrace,
-    request_lifecycle: tracing::Span,
+    // The lifecycle span this task runs in, and the HTTP request span.
+    (request_lifecycle, request_span): (tracing::Span, tracing::Span),
     terminal: LifecycleTerminal,
 ) -> Result<Response, ErrorResponse> {
     // Covers the handler body only: template resolution, validation, engine
@@ -4712,8 +4713,10 @@ async fn chat_completions(
         tracing::trace!("Received chat completions request: {:?}", request.content());
     }
 
-    // Create inflight_guard early to ensure all errors (including validation) are counted
-    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+    // Create inflight_guard early to ensure all errors (including validation) are counted.
+    // It records on the HTTP request span, not the lifecycle span this task runs in.
+    let mut inflight_guard = state.metrics_clone().create_inflight_guard_in(
+        request_span,
         &metric_model,
         Endpoint::ChatCompletions,
         streaming,
@@ -5535,7 +5538,15 @@ async fn handler_responses(
     .await;
 
     let response = tokio::spawn(
-        responses(state, template, request, stream_handle, tool_indices).in_current_span(),
+        responses(
+            state,
+            template,
+            request,
+            stream_handle,
+            tool_indices,
+            tracing::Span::current(),
+        )
+        .in_current_span(),
     )
     .await
     .map_err(|e| {
@@ -5561,6 +5572,7 @@ async fn responses(
     mut request: Context<NvCreateResponse>,
     stream_handle: ConnectionHandle,
     tool_indices: Option<ResponseToolIndices>,
+    request_span: tracing::Span,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -5597,7 +5609,9 @@ async fn responses(
 
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
-    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+    // `responses` has its own span at DEBUG; the guard records on the HTTP request span.
+    let mut inflight_guard = state.metrics_clone().create_inflight_guard_in(
+        request_span,
         &metric_model,
         Endpoint::Responses,
         streaming,
