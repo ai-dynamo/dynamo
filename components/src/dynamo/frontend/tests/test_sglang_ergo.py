@@ -354,6 +354,7 @@ def test_catalog_prompt_retains_reference_but_grammar_uses_allowed_subset(
     assert result.native_payload["sampling_params"]["structural_tag"]["tools"] == [
         "report"
     ]
+    assert len(bridge.chat.converted) == 2
     assert bridge.chat.converted[-1]["tools"][1] == reference
     converted_request = result.chat_request if portable else result.chat_request.fields
     assert converted_request["tools"] == [allowed]
@@ -373,7 +374,80 @@ def test_explicit_chat_catalog_precedes_responses_catalog(bridge):
     }
     result = bridge.preprocess(body)
     assert result.prompt_token_ids[-1] == 1
-    assert len(bridge.chat.converted) == 2
+    assert len(bridge.chat.converted) == 1
+
+
+@pytest.mark.parametrize(
+    "catalog_key", ["chat_template_tools", "responses_declared_template_tools"]
+)
+@pytest.mark.parametrize("portable", [False, True])
+def test_matching_tool_catalog_converts_request_once(bridge, catalog_key, portable):
+    tool = {"type": "function", "function": {"name": "report"}}
+    body = {**request(), "tools": [tool], catalog_key: [copy.deepcopy(tool)]}
+    original = copy.deepcopy(body)
+
+    result = bridge.preprocess(body, portable=portable)
+
+    assert result.prompt_token_ids[-1] == 1
+    assert len(bridge.chat.converted) == 1
+    assert body == original
+
+
+class SamplingServingChat(ServingChat):
+    def _validate_request(self, request):
+        error = super()._validate_request(request)
+        if error:
+            return error
+        stop = request.fields.get("stop")
+        if stop is not None and not (
+            isinstance(stop, str)
+            or (isinstance(stop, list) and all(isinstance(s, str) for s in stop))
+        ):
+            return "native stop must contain strings"
+        if request.fields.get("top_k") == 0:
+            return "native top_k must be positive or -1"
+        return None
+
+    def _convert_to_internal_request(self, request):
+        adapted, converted = super()._convert_to_internal_request(request)
+        for key in ("stop", "stop_token_ids", "top_k"):
+            if key in request.fields:
+                adapted.sampling_params[key] = request.fields[key]
+        return adapted, converted
+
+
+@pytest.mark.parametrize("portable", [False, True])
+@pytest.mark.parametrize(
+    "stop, expected_stop, expected_ids",
+    [
+        ([32, 34], None, [34, 90, 32]),
+        (["DONE", 32], ["DONE"], [34, 90, 32]),
+        (32, None, [34, 90, 32]),
+    ],
+)
+def test_native_sampling_normalizes_dynamo_stops_and_top_k(
+    bridge, portable, stop, expected_stop, expected_ids
+):
+    bridge.chat = SamplingServingChat()
+    body = {**request(), "stop": stop, "stop_token_ids": [34, 90], "top_k": 0}
+    original = copy.deepcopy(body)
+
+    result = bridge.preprocess(body, portable=portable)
+
+    sampling = result.native_payload["sampling_params"]
+    assert sampling.get("stop") == expected_stop
+    assert sampling["stop_token_ids"] == expected_ids
+    assert sampling["top_k"] == -1
+    assert bridge.chat.converted[0]["top_k"] == -1
+    assert body == original
+
+
+@pytest.mark.parametrize("top_k", [-1, 1, 5])
+def test_native_sampling_preserves_supported_top_k(bridge, top_k):
+    bridge.chat = SamplingServingChat()
+    result = bridge.preprocess({**request(), "stop": ["DONE"], "top_k": top_k})
+    assert result.native_payload["sampling_params"]["stop"] == ["DONE"]
+    assert result.native_payload["sampling_params"]["top_k"] == top_k
 
 
 @pytest.mark.parametrize("native_template", [False, True])
@@ -480,6 +554,87 @@ def test_capability_gate_keeps_existing_renderers(
         )
         is None
     )
+
+
+@pytest.fixture
+def bridge_config_kwargs():
+    return dict(
+        served_model_name="adapter",
+        tool_call_parser=None,
+        reasoning_parser=None,
+        trust_remote_code=False,
+        chat_template_override=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "config, tokenizer_config, parser",
+    [
+        ({"model_type": "ergo"}, {}, None),
+        ({"architectures": ["ErgoForCausalLM"]}, {}, None),
+        ({"model_type": "llama"}, {"tokenizer_class": "ErgoTokenizer"}, None),
+        ({"model_type": "llama"}, {}, "ergo"),
+    ],
+)
+def test_ergo_without_native_adapter_fails_model_setup(
+    monkeypatch, tmp_path, bridge_config_kwargs, config, tokenizer_config, parser
+):
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(tokenizer_config))
+
+    def missing(name):
+        raise ModuleNotFoundError("missing native adapter API", name=name)
+
+    monkeypatch.setattr(native.importlib, "import_module", missing)
+    with pytest.raises(RuntimeError, match="native Ergo chat-encoding adapter"):
+        native.resolve_bridge_config(
+            str(tmp_path),
+            object(),
+            **{**bridge_config_kwargs, "reasoning_parser": parser},
+        )
+
+
+def test_non_ergo_keeps_renderer_without_native_adapter(
+    monkeypatch, tmp_path, bridge_config_kwargs
+):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+
+    def missing(name):
+        raise ModuleNotFoundError("missing native adapter API", name=name)
+
+    monkeypatch.setattr(native.importlib, "import_module", missing)
+    assert (
+        native.resolve_bridge_config(str(tmp_path), object(), **bridge_config_kwargs)
+        is None
+    )
+
+
+@pytest.mark.parametrize("spec, registered", [(None, True), ("ergo", False)])
+def test_ergo_without_usable_adapter_fails_model_setup(
+    monkeypatch, tmp_path, bridge_config_kwargs, spec, registered
+):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "ergo"}))
+    modules = {
+        "sglang.srt.entrypoints.openai.chat_encoding": types.SimpleNamespace(
+            resolve_chat_encoding_spec=lambda **_kwargs: spec
+        ),
+        "sglang.srt.entrypoints.openai.chat_encoding_adapters": types.SimpleNamespace(
+            has_chat_encoding_adapter=lambda _spec: registered
+        ),
+    }
+    monkeypatch.setattr(native.importlib, "import_module", modules.__getitem__)
+    with pytest.raises(RuntimeError, match="native Ergo chat-encoding adapter"):
+        native.resolve_bridge_config(str(tmp_path), object(), **bridge_config_kwargs)
+
+
+def test_ergo_custom_template_cannot_fall_back_to_jinja(tmp_path, bridge_config_kwargs):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "ergo"}))
+    with pytest.raises(RuntimeError, match="custom chat templates"):
+        native.resolve_bridge_config(
+            str(tmp_path),
+            object(),
+            **{**bridge_config_kwargs, "chat_template_override": "{{ messages }}"},
+        )
 
 
 class OutputAdapter:

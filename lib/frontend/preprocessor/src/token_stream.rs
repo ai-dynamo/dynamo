@@ -248,7 +248,9 @@ impl Choice {
             data.top_logprobs = None;
             if !matches!(
                 &data.finish_reason,
-                Some(FinishReason::Error(_) | FinishReason::Cancelled)
+                Some(
+                    FinishReason::Error(_) | FinishReason::Cancelled | FinishReason::ContentFilter
+                )
             ) {
                 data.finish_reason = None;
             }
@@ -264,7 +266,15 @@ impl Choice {
         let mut consumed = 0;
         let mut stop = None;
         for &id in &data.token_ids {
-            let (step, source) = self.decoder.step_with_decoded_text(id)?;
+            let (step, source) = if config.protocol.is_boundary(id) {
+                self.decoder.step_control_with_decoded_text(
+                    id,
+                    &config.tokenizer,
+                    config.skip_special_tokens,
+                )?
+            } else {
+                self.decoder.step_with_decoded_text(id)?
+            };
             consumed += 1;
             // Ignoring an end token must also keep the native parser open.
             let ignored_end = config.stops.ignore_eos.unwrap_or(false)
@@ -289,7 +299,13 @@ impl Choice {
             top.truncate(consumed);
         }
         if stop.is_some() || data.finish_reason.is_some() {
-            let successful = !matches!(
+            let locally_stoppable = !matches!(
+                data.finish_reason,
+                Some(
+                    FinishReason::Error(_) | FinishReason::Cancelled | FinishReason::ContentFilter
+                )
+            );
+            let flush_decoder = !matches!(
                 data.finish_reason,
                 Some(FinishReason::Error(_) | FinishReason::Cancelled)
             );
@@ -298,7 +314,7 @@ impl Choice {
                 && stop.is_none()
                 && matches!(data.finish_reason, Some(FinishReason::Length));
             let flush_stop = self.finish(
-                stop.is_none() && successful,
+                stop.is_none() && flush_decoder,
                 suppress_unterminated_call,
                 &mut out,
             )?;
@@ -306,7 +322,7 @@ impl Choice {
                 stop = flush_stop;
             }
             // A local stop must not hide the worker's failure or cancellation.
-            if let Some(stop) = stop.filter(|_| successful) {
+            if let Some(stop) = stop.filter(|_| locally_stoppable) {
                 let (reason, detail) = stop.reasons();
                 data.finish_reason = Some(reason);
                 data.stop_reason = detail;
@@ -432,6 +448,56 @@ mod tests {
         fn special_token_ids(&self) -> Result<Vec<u32>> {
             Ok(vec![1, 7, 8, 9, 10, 11, 248])
         }
+    }
+
+    struct CountingTokenizer(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl traits::Encoder for CountingTokenizer {
+        fn encode(&self, text: &str) -> Result<Encoding> {
+            TestTokenizer.encode(text)
+        }
+
+        fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Encoding>> {
+            TestTokenizer.encode_batch(texts)
+        }
+    }
+
+    impl traits::Decoder for CountingTokenizer {
+        fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<traits::DecodeResult> {
+            self.0
+                .fetch_add(ids.len(), std::sync::atomic::Ordering::Relaxed);
+            TestTokenizer.decode(ids, skip_special_tokens)
+        }
+    }
+
+    impl traits::Tokenizer for CountingTokenizer {
+        fn token_to_id(&self, piece: &str) -> Result<Option<u32>> {
+            TestTokenizer.token_to_id(piece)
+        }
+
+        fn special_token_ids(&self) -> Result<Vec<u32>> {
+            TestTokenizer.special_token_ids()
+        }
+    }
+
+    fn native_byte_fixture() -> (Tokenizer, ErgoProtocol, Vec<u32>) {
+        let native: Arc<dyn traits::Tokenizer> = Arc::new(
+            dynamo_tokenizers::ErgoTokenizer::from_serialized(include_bytes!(
+                "../../llm/tests/data/sample-models/mock-ergo/tokenizer.model"
+            ))
+            .unwrap(),
+        );
+        let protocol = ergo_protocol(native.as_ref()).unwrap();
+        // The vendor replay [475, 9, 379, 421] has the same byte/CONTROL shape.
+        // Resolve the byte pieces in the checked-in synthetic tokenizer instead.
+        let token = |piece| native.token_to_id(piece).unwrap().unwrap();
+        let tokens = vec![
+            token("<0xE2>"),
+            protocol.reasoning_close,
+            token("<0x82>"),
+            token("<0xAC>"),
+        ];
+        (native.into(), protocol, tokens)
     }
     fn ids(text: &str) -> Vec<u32> {
         text.chars().map(|ch| ch as u32 + 1000).collect()
@@ -657,6 +723,105 @@ mod tests {
         assert!(context.is_stopped());
     }
 
+    #[test]
+    fn control_boundaries_keep_pending_utf8_in_its_original_channel() {
+        let (tokenizer, protocol, tokens) = native_byte_fixture();
+        assert_eq!(tokenizer.decode(&tokens, true).unwrap().as_str(), "€");
+        for skip_special_tokens in [false, true] {
+            let expected_reasoning: String = tokenizer
+                .decode(&tokens[..1], skip_special_tokens)
+                .unwrap()
+                .into();
+            let expected_content: String = tokenizer
+                .decode(&tokens[2..], skip_special_tokens)
+                .unwrap()
+                .into();
+            assert!(!expected_reasoning.contains('€'));
+            assert!(!expected_content.contains('€'));
+            for chunk_size in 1..=tokens.len() {
+                let (mut config, _) = setup(json!({"chat_template_kwargs":{"thinking":true}}), &[]);
+                config.tokenizer = tokenizer.clone();
+                config.protocol = protocol;
+                config.skip_special_tokens = skip_special_tokens;
+                let mut choice = config.choice().unwrap();
+                let mut events = Vec::new();
+                let mut accounted = Vec::new();
+                for chunk in tokens.chunks(chunk_size) {
+                    let mut frame = BackendOutput {
+                        token_ids: chunk.to_vec(),
+                        ..Default::default()
+                    };
+                    choice.process(&mut frame, &config).unwrap();
+                    accounted.extend(frame.token_ids);
+                    events.extend(frame.token_parser_output.unwrap().events);
+                }
+                let mut terminal = BackendOutput {
+                    finish_reason: Some(FinishReason::Length),
+                    ..Default::default()
+                };
+                choice.process(&mut terminal, &config).unwrap();
+                events.extend(terminal.token_parser_output.unwrap().events);
+                assert_eq!(reasoning(&events), expected_reasoning);
+                assert_eq!(text(&events), expected_content);
+                assert_eq!(accounted, tokens);
+                assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
+            }
+        }
+    }
+
+    #[test]
+    fn byte_boundary_flush_keeps_cross_channel_stop_matching_active() {
+        let (tokenizer, protocol, tokens) = native_byte_fixture();
+        let stop = "��";
+        for chunk_size in 1..=tokens.len() {
+            let (mut config, _) = setup(json!({"chat_template_kwargs":{"thinking":true}}), &[stop]);
+            config.tokenizer = tokenizer.clone();
+            config.protocol = protocol;
+            config.skip_special_tokens = true;
+            let (events, terminal) = process(&config, &tokens, chunk_size);
+            assert!(reasoning(&events).is_empty());
+            assert!(text(&events).is_empty());
+            assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
+            assert_eq!(
+                terminal.stop_reason,
+                Some(dynamo_protocols::types::StopReason::String(stop.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_control_decoding_does_linear_work_and_keeps_accounting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut previous_work = None;
+        for count in [2048, 4096] {
+            let work = Arc::new(AtomicUsize::new(0));
+            let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CountingTokenizer(work.clone()));
+            let (mut config, _) = setup(json!({}), &[]);
+            config.tokenizer = tokenizer.into();
+            let mut choice = config.choice().unwrap();
+            let tokens = vec![config.protocol.reasoning_open; count];
+            let mut frame = BackendOutput {
+                token_ids: tokens.clone(),
+                finish_reason: Some(FinishReason::Length),
+                ..Default::default()
+            };
+            choice.process(&mut frame, &config).unwrap();
+            assert_eq!(frame.token_ids, tokens);
+            assert!(frame.token_parser_output.unwrap().events.is_empty());
+            assert_eq!(frame.finish_reason, Some(FinishReason::Length));
+            let current_work = work.load(Ordering::Relaxed);
+            assert!(
+                current_work <= count * 2,
+                "decoded {current_work} IDs for {count} inputs"
+            );
+            if let Some(previous_work) = previous_work {
+                assert!(current_work <= previous_work * 3);
+            }
+            previous_work = Some(current_work);
+        }
+    }
+
     #[tokio::test]
     async fn multiple_choices_stop_only_after_all_end_and_only_if_engine_needs_it() {
         use dynamo_runtime::{engine::AsyncEngineContextProvider, pipeline::Context};
@@ -867,9 +1032,16 @@ mod tests {
         for reason in [
             FinishReason::Error("worker failed".into()),
             FinishReason::Cancelled,
+            FinishReason::ContentFilter,
         ] {
             // Model EOS, interaction close, and a stop string inside one token.
-            for tokens in [vec![1], vec![248], vec![35791]] {
+            let completed_call = [
+                vec![10],
+                ids(r#"{"name":"f","arguments":{}}"#),
+                vec![11, 35791],
+            ]
+            .concat();
+            for tokens in [vec![1], vec![248], vec![35791], completed_call] {
                 let (config, _) = setup(json!({}), &["ox"]);
                 let source = futures::stream::iter([Annotated::from_data(BackendOutput {
                     token_ids: tokens.clone(),
@@ -884,7 +1056,7 @@ mod tests {
                 assert_eq!(terminal.finish_reason.as_ref(), Some(&reason), "{tokens:?}");
                 assert!(terminal.stop_reason.is_none(), "{tokens:?}");
 
-                if matches!(reason, FinishReason::Error(_)) {
+                if matches!(reason, FinishReason::Error(_) | FinishReason::ContentFilter) {
                     let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
                         "model":"neutral", "messages":[{"role":"user", "content":"go"}]
                     }))
@@ -900,17 +1072,45 @@ mod tests {
                             })
                         })
                         .collect();
-                    assert!(parsed.iter().any(|item| item.error.is_some()));
-                    let error = DeltaAggregator::apply(
+                    let aggregated = DeltaAggregator::apply(
                         futures::stream::iter(parsed),
                         ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
                     )
-                    .await
-                    .unwrap_err();
-                    assert!(error.to_string().contains("worker failed"), "{error}");
+                    .await;
+                    if matches!(reason, FinishReason::Error(_)) {
+                        let error = aggregated.unwrap_err();
+                        assert!(error.to_string().contains("worker failed"), "{error}");
+                    } else {
+                        let response = aggregated.unwrap();
+                        assert_eq!(
+                            response.inner.choices[0].finish_reason,
+                            Some(dynamo_protocols::types::FinishReason::ContentFilter)
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_content_filter_finish_is_preserved_after_a_frontend_stop() {
+        let (config, _) = setup(json!({}), &["ox"]);
+        let mut choice = config.choice().unwrap();
+        let mut first = BackendOutput {
+            token_ids: vec![35791],
+            ..Default::default()
+        };
+        choice.process(&mut first, &config).unwrap();
+        assert_eq!(first.finish_reason, Some(FinishReason::Stop));
+        let mut trailer = BackendOutput {
+            token_ids: ids("not output"),
+            finish_reason: Some(FinishReason::ContentFilter),
+            ..Default::default()
+        };
+        choice.process(&mut trailer, &config).unwrap();
+        assert_eq!(trailer.finish_reason, Some(FinishReason::ContentFilter));
+        assert!(trailer.token_ids.is_empty());
+        assert!(trailer.token_parser_output.unwrap().events.is_empty());
     }
 
     #[test]

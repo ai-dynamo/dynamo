@@ -233,7 +233,7 @@ impl DeltaGenerator {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
-            token_parsed_choices: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -262,7 +262,7 @@ impl DeltaGenerator {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
-            token_parsed_choices: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -576,7 +576,8 @@ mod tests {
                 ],
             }));
             let response = generator.choice_from_postprocessor(backend).unwrap();
-            assert_eq!(response.token_parsed_choices, vec![0]);
+            assert_eq!(response.token_parsed_choices.as_slice(), &[0]);
+            assert!(!response.token_parsed_choices.spilled());
             let choices = &response.inner.choices;
             assert_eq!(choices.len(), 4);
             assert_eq!(

@@ -535,17 +535,17 @@ impl TekkenMetadata {
     }
 }
 
-/// Model info for Mistral-native checkpoints, which have no `config.json`:
-/// BOS/EOS and the vocabulary size come from `tekken.json`.
-struct TekkenModelInfo {
+/// Metadata supplied by a native tokenizer when no HF config is present.
+struct NativeModelInfo {
+    model_type: &'static str,
     bos_token_id: Option<TokenIdType>,
     eos_token_ids: Vec<TokenIdType>,
     vocab_size: usize,
 }
 
-impl ModelInfo for TekkenModelInfo {
+impl ModelInfo for NativeModelInfo {
     fn model_type(&self) -> String {
-        "mistral".to_string()
+        self.model_type.to_owned()
     }
 
     fn bos_token_id(&self) -> Option<TokenIdType> {
@@ -1753,11 +1753,34 @@ impl ModelDeploymentCard {
         None
     }
 
-    /// Model info from `config.json`, or from `tekken.json` for Mistral-native
-    /// checkpoints, which have no `config.json`.
+    /// Model info from `config.json`, or a native tokenizer without HF metadata.
     pub fn resolved_model_info(&self) -> Result<Option<Arc<dyn ModelInfo>>> {
         if let Some(model_info) = &self.model_info {
             return model_info.get_model_info().map(Some);
+        }
+        if self.has_native_ergo_metadata() {
+            let path = self
+                .tokenizer
+                .as_ref()
+                .map(TokenizerKind::checked_file)
+                .and_then(CheckedFile::path)
+                .context("Native Ergo model has no local tokenizer.model")?;
+            anyhow::ensure!(
+                path.file_name()
+                    .is_some_and(|name| name == "tokenizer.model"),
+                "Native Ergo metadata requires tokenizer.model"
+            );
+            let tokenizer = dynamo_tokenizers::ErgoTokenizer::from_file(
+                path.to_str().context("Ergo tokenizer path is not UTF-8")?,
+            )?;
+            let vocab_size = dynamo_tokenizers::traits::Tokenizer::vocab_size(&tokenizer)
+                .context("Ergo tokenizer has no vocabulary bound")?;
+            return Ok(Some(Arc::new(NativeModelInfo {
+                model_type: "ergo",
+                bos_token_id: tokenizer.bos_token_id(),
+                eos_token_ids: tokenizer.eos_token_id().into_iter().collect(),
+                vocab_size,
+            })));
         }
         let Some(checked_file) = self.tokenizer.as_ref().and_then(TokenizerKind::tekken_file)
         else {
@@ -1767,7 +1790,8 @@ impl ModelDeploymentCard {
         let Some(eos_token_id) = metadata.special_token_id("</s>") else {
             anyhow::bail!("tekken tokenizer has no </s> token");
         };
-        Ok(Some(Arc::new(TekkenModelInfo {
+        Ok(Some(Arc::new(NativeModelInfo {
+            model_type: "mistral",
             bos_token_id: metadata.special_token_id("<s>"),
             eos_token_ids: vec![eos_token_id],
             vocab_size: metadata.config.default_vocab_size,
@@ -1776,22 +1800,33 @@ impl ModelDeploymentCard {
 
     /// Identify native Ergo processing from model metadata or parser selection.
     pub fn is_ergo_model(&self) -> bool {
-        self.has_ergo_metadata(self.tokenizer.as_ref().map(TokenizerKind::checked_file))
-            .unwrap_or(false)
+        self.has_native_ergo_metadata()
             || dynamo_model_card_types::parser_family::configured_family(
                 self.runtime_config.tool_call_parser.as_deref(),
                 self.runtime_config.reasoning_parser.as_deref(),
             ) == Some("ergo")
     }
 
+    /// Positive checkpoint metadata, independent of requested parser overrides.
+    pub fn has_native_ergo_metadata(&self) -> bool {
+        self.has_ergo_metadata(self.tokenizer.as_ref().map(TokenizerKind::checked_file))
+            .unwrap_or(false)
+    }
+
     fn has_ergo_metadata(&self, tokenizer_file: Option<&CheckedFile>) -> Result<bool> {
+        if tokenizer_file
+            .and_then(CheckedFile::path)
+            .and_then(Path::parent)
+            .is_some_and(|directory| declares_ergo_tokenizer(directory).unwrap_or(false))
+        {
+            return Ok(true);
+        }
         Ok(self
-            .resolved_model_info()?
-            .is_some_and(|info| info.model_type() == "ergo")
-            || tokenizer_file
-                .and_then(CheckedFile::path)
-                .and_then(Path::parent)
-                .is_some_and(|directory| declares_ergo_tokenizer(directory).unwrap_or(false)))
+            .model_info
+            .as_ref()
+            .map(ModelInfoType::get_model_info)
+            .transpose()?
+            .is_some_and(|info| info.model_type() == "ergo"))
     }
 
     /// Load the tokenizer as a generic, backend-agnostic `Tokenizer` trait object.
@@ -2498,7 +2533,10 @@ impl ModelDeploymentCard {
             (None, hf) => hf,
         };
         // Keep HF metadata on dual-format cards for the Python chat processors.
-        let model_info = if native_only {
+        let model_info = if native_only
+            || (!local_path.join("config.json").exists()
+                && declares_ergo_tokenizer(local_path).unwrap_or(false))
+        {
             None
         } else {
             Some(ModelInfoType::from_disk(local_path)?)

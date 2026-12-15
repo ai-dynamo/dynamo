@@ -2585,6 +2585,8 @@ pub struct OpenAIPreprocessor {
     /// variants are initialized independently on demand.
     embedding_tokenizers: Option<EmbeddingTokenizerState>,
     model_info: Arc<dyn ModelInfo>,
+    /// Resolved once from the same checkpoint metadata as native tokenizer loading.
+    native_ergo: bool,
     /// Exclusive bound for client token ids (`nvext.token_data`, token
     /// prompts, and embedding token input), from `token_id_bound`.
     token_id_bound: Option<usize>,
@@ -2720,7 +2722,7 @@ fn resolve_qwen_video_processor_contract(
 
 impl OpenAIPreprocessor {
     fn is_ergo(&self) -> bool {
-        self.model_info.model_type() == "ergo"
+        self.native_ergo
     }
     fn omitted_max_tokens_default(
         prompt_len: usize,
@@ -3378,12 +3380,14 @@ impl OpenAIPreprocessor {
 
         let envelope = RequestEnvelope::from_card(&mdc);
         let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
+        let native_ergo = mdc.has_native_ergo_metadata();
         let Some(model_info) = mdc.resolved_model_info()? else {
             anyhow::bail!(
                 "Blank ModelDeploymentCard cannot be used for pre-processing, no model_info"
             );
         };
-        if validate_chat_parsers && model_info.model_type() == "ergo" {
+        if validate_chat_parsers && native_ergo {
+            prompt::validate_native_ergo_template(&mdc)?;
             for selector in [
                 &mut mdc.runtime_config.tool_call_parser,
                 &mut mdc.runtime_config.reasoning_parser,
@@ -3788,6 +3792,7 @@ impl OpenAIPreprocessor {
             tokenizer,
             embedding_tokenizers,
             model_info,
+            native_ergo,
             token_id_bound,
             runtime_config,
             runtime_configs,
@@ -7675,7 +7680,7 @@ impl OpenAIPreprocessor {
                     llm_metrics,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
-                    token_parsed_choices: Vec::new(),
+                    token_parsed_choices: Default::default(),
                 }),
                 id: a.id,
                 event: a.event,
@@ -7829,7 +7834,7 @@ impl OpenAIPreprocessor {
                                 llm_metrics,
                                 tool_call_completion: Vec::new(),
                                 model_eos: Vec::new(),
-                                token_parsed_choices: Vec::new(),
+                                token_parsed_choices: Default::default(),
                             }),
                             id: None,
                             event: None,
@@ -9574,7 +9579,7 @@ impl
             if let Some(config) = ergo_config {
                 token_stream::parse_stream(response_stream, config, context.clone())
             } else {
-                Box::pin(response_stream)
+                response_stream
             };
 
         // transform the postprocessor stream (no boxing yet) - detokenize
@@ -10126,6 +10131,195 @@ mod ergo_integration_tests {
         (preprocessor, dir)
     }
 
+    fn card_with_tokenizer_declared_ergo(
+        config_model_type: Option<&str>,
+    ) -> (ModelDeploymentCard, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(model_type) = config_model_type {
+            std::fs::write(
+                dir.path().join("config.json"),
+                json!({
+                    "architectures": [], "model_type": model_type, "vocab_size": 400,
+                    "bos_token_id": 2, "eos_token_id": 1, "max_position_embeddings": 8192
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("tokenizer.model"), MODEL).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"tokenizer_class":"ErgoTokenizer"}"#,
+        )
+        .unwrap();
+        let mut card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        assert!(card.runtime_config.tool_call_parser.is_none());
+        assert!(card.runtime_config.reasoning_parser.is_none());
+        (card, dir)
+    }
+
+    #[tokio::test]
+    async fn tokenizer_declared_ergo_uses_native_prompt_and_parser_contract() {
+        for config_model_type in [Some("ergo"), Some("llama"), None] {
+            let (card, _dir) = card_with_tokenizer_declared_ergo(config_model_type);
+            let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+            assert!(preprocessor.is_ergo(), "{config_model_type:?}");
+            assert_eq!(
+                preprocessor.runtime_config.tool_call_parser.as_deref(),
+                Some("ergo"),
+                "{config_model_type:?}"
+            );
+            assert_eq!(
+                preprocessor.runtime_config.reasoning_parser.as_deref(),
+                Some("ergo"),
+                "{config_model_type:?}"
+            );
+            for case in fixtures() {
+                let request: NvCreateChatCompletionRequest =
+                    serde_json::from_value(case.request).unwrap();
+                let (mut common, _, _) = preprocessor
+                    .preprocess_request(&request, None)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{config_model_type:?}/{}: {error:#}", case.name)
+                    });
+                assert_eq!(
+                    common.token_ids.as_slice(),
+                    case.token_ids.as_slice(),
+                    "{config_model_type:?}/{}",
+                    case.name
+                );
+                ErgoStreamConfig::prepare(
+                    preprocessor.tokenizer.clone(),
+                    &request,
+                    request.inner.stream.unwrap_or(false),
+                    &mut common,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    common.require_reasoning, case.require_reasoning,
+                    "{config_model_type:?}/{}",
+                    case.name
+                );
+                assert!(common.token_id_parsing);
+            }
+        }
+    }
+
+    #[test]
+    fn native_ergo_rejects_operator_chat_templates() {
+        use dynamo_model_card::{checked_file::CheckedFile, model_card::PromptFormatterArtifact};
+
+        for json_template in [false, true] {
+            for formatter_slot in [false, true] {
+                let (mut card, dir) = card_with_tokenizer_declared_ergo(Some("llama"));
+                let path = dir.path().join(if json_template {
+                    "override.json"
+                } else {
+                    "override.jinja"
+                });
+                std::fs::write(
+                    &path,
+                    if json_template {
+                        r#"{"chat_template":"custom"}"#
+                    } else {
+                        "custom {{ messages[0]['content'] }}"
+                    },
+                )
+                .unwrap();
+                let file = CheckedFile::from_disk(&path).unwrap();
+                let artifact = if json_template {
+                    PromptFormatterArtifact::HfChatTemplateJson {
+                        is_custom: true,
+                        file,
+                    }
+                } else {
+                    PromptFormatterArtifact::HfChatTemplateJinja {
+                        is_custom: true,
+                        file,
+                    }
+                };
+                if formatter_slot {
+                    card.prompt_formatter = Some(artifact);
+                } else {
+                    card.chat_template_file = Some(artifact);
+                }
+                let error = OpenAIPreprocessor::new(card)
+                    .err()
+                    .expect("native Ergo cannot use an operator template");
+                let diagnostic = format!("{error:#}");
+                assert!(diagnostic.contains("Custom chat templates"), "{diagnostic}");
+                assert!(diagnostic.contains("CONTROL-token framing"), "{diagnostic}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_ergo_ignores_discovered_default_chat_template() {
+        use dynamo_model_card::{checked_file::CheckedFile, model_card::PromptFormatterArtifact};
+
+        let (mut card, dir) = card_with_tokenizer_declared_ergo(Some("llama"));
+        let path = dir.path().join("chat_template.jinja");
+        std::fs::write(&path, "discovered default {{ messages[0]['content'] }}").unwrap();
+        card.chat_template_file = Some(PromptFormatterArtifact::HfChatTemplateJinja {
+            is_custom: false,
+            file: CheckedFile::from_disk(&path).unwrap(),
+        });
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        let case = fixtures().into_iter().next().unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(case.request).unwrap();
+        let (common, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert_eq!(common.token_ids.as_slice(), case.token_ids.as_slice());
+    }
+
+    #[tokio::test]
+    async fn ordinary_model_keeps_operator_chat_template_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("override.jinja");
+        std::fs::write(&path, "custom {{ messages[0]['content'] }}").unwrap();
+        let card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            Some(path.as_path()),
+        )
+        .unwrap();
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"alias", "messages":[{"role":"user", "content":"hello"}]
+        }))
+        .unwrap();
+        let (common, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        let expected = preprocessor.tokenizer.encode("custom hello").unwrap();
+        assert_eq!(common.token_ids.as_slice(), expected.token_ids());
+    }
+
+    #[test]
+    fn ordinary_model_cannot_select_ergo_parser() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        card.runtime_config.tool_call_parser = Some("ergo".into());
+        assert!(
+            card.is_ergo_model(),
+            "parser fallback remains available to callers"
+        );
+        assert!(!card.has_native_ergo_metadata());
+        let error = OpenAIPreprocessor::new(card)
+            .err()
+            .expect("parser flags cannot make an ordinary checkpoint native Ergo");
+        assert!(format!("{error:#}").contains("requires an Ergo checkpoint"));
+    }
+
     struct TokenReplayBackend {
         token_ids: Vec<u32>,
     }
@@ -10484,38 +10678,41 @@ mod ergo_integration_tests {
 
     #[tokio::test]
     async fn ergo_native_null_thinking_survives_alias_normalization() {
-        let (preprocessor, _dir) = preprocessor(false);
         let mut expected = None;
-        for thinking in [
-            json!({"thinking": false}),
-            json!({"thinking": null, "enable_thinking": true}),
-        ] {
-            let mut request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
-                "model": "ergo-fixture",
-                "messages": [{"role": "user", "content": "go"}],
-                "chat_template_kwargs": thinking,
-            }))
-            .unwrap();
-            request
-                .normalize_reasoning_template_args_for_model(true)
+        for config_model_type in [Some("ergo"), Some("llama"), None] {
+            let (card, _dir) = card_with_tokenizer_declared_ergo(config_model_type);
+            let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+            for thinking in [
+                json!({"thinking": false}),
+                json!({"thinking": null, "enable_thinking": true}),
+            ] {
+                let mut request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "ergo-fixture",
+                    "messages": [{"role": "user", "content": "go"}],
+                    "chat_template_kwargs": thinking,
+                }))
                 .unwrap();
-            let (mut common, _, _) = preprocessor
-                .preprocess_request(&request, None)
-                .await
+                request
+                    .normalize_reasoning_template_args_for_model(preprocessor.is_ergo())
+                    .unwrap();
+                let (mut common, _, _) = preprocessor
+                    .preprocess_request(&request, None)
+                    .await
+                    .unwrap();
+                ErgoStreamConfig::prepare(
+                    preprocessor.tokenizer.clone(),
+                    &request,
+                    false,
+                    &mut common,
+                    None,
+                )
                 .unwrap();
-            ErgoStreamConfig::prepare(
-                preprocessor.tokenizer.clone(),
-                &request,
-                false,
-                &mut common,
-                None,
-            )
-            .unwrap();
-            assert!(!common.require_reasoning);
-            if let Some(expected) = &expected {
-                assert_eq!(&common.token_ids, expected);
-            } else {
-                expected = Some(common.token_ids);
+                assert!(!common.require_reasoning, "{config_model_type:?}");
+                if let Some(expected) = &expected {
+                    assert_eq!(&common.token_ids, expected, "{config_model_type:?}");
+                } else {
+                    expected = Some(common.token_ids);
+                }
             }
         }
     }
@@ -11820,6 +12017,57 @@ mod extra_args_media_copy_tests {
             Ok(preprocessor) => preprocessor,
             Err(_) => panic!("test preprocessor unexpectedly shared"),
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_chat_does_not_reload_model_family_per_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountedModelInfo {
+            inner: Arc<dyn ModelInfo>,
+            family_reads: Arc<AtomicUsize>,
+        }
+
+        impl ModelInfo for CountedModelInfo {
+            fn model_type(&self) -> String {
+                self.family_reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.model_type()
+            }
+
+            fn bos_token_id(&self) -> Option<TokenIdType> {
+                self.inner.bos_token_id()
+            }
+
+            fn eos_token_ids(&self) -> Vec<TokenIdType> {
+                self.inner.eos_token_ids()
+            }
+
+            fn max_position_embeddings(&self) -> Option<usize> {
+                self.inner.max_position_embeddings()
+            }
+
+            fn vocab_size(&self) -> Option<usize> {
+                self.inner.vocab_size()
+            }
+        }
+
+        let mut preprocessor = test_preprocessor();
+        let family_reads = Arc::new(AtomicUsize::new(0));
+        preprocessor.model_info = Arc::new(CountedModelInfo {
+            inner: preprocessor.model_info.clone(),
+            family_reads: family_reads.clone(),
+        });
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"alias", "messages":[{"role":"user", "content":"hello"}]
+        }))
+        .unwrap();
+
+        preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+
+        assert_eq!(family_reads.load(Ordering::Relaxed), 0);
     }
 
     fn inline_data_url() -> String {
@@ -14684,7 +14932,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
-            token_parsed_choices: Vec::new(),
+            token_parsed_choices: Default::default(),
         })
     }
 

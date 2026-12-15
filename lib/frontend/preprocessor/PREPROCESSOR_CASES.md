@@ -119,6 +119,12 @@ output, allowing either bare JSON or reasoning followed by guided JSON. When a
 reasoning parser is configured, `chat_template_args` are forwarded as
 request-local reasoning metadata.
 
+Rust Ergo uses the shared structural-tag named-tool policy: exactly one call to
+the selected function, regardless of `parallel_tool_calls`, as for other model
+families. The native SGLang chat processor retains upstream Ergo policy, which
+permits repeated calls to that function when `parallel_tool_calls` is omitted or
+true. Set it to false when one call is required through either processor.
+
 **Wrong value silently produces:** bare JSON consumed as reasoning, or valid
 reasoning omitted from `reasoning_content`.
 

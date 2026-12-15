@@ -493,7 +493,10 @@ where
                                         data.text = result.released_text;
                                         if !matches!(
                                             data.finish_reason,
-                                            Some(FinishReason::Error(_))
+                                            Some(
+                                                FinishReason::Error(_)
+                                                    | FinishReason::ContentFilter
+                                            )
                                         ) {
                                             let (reason, stop) = trigger.reasons();
                                             data.finish_reason = Some(reason);
@@ -644,7 +647,10 @@ where
                 // A failed generation may carry EOS in its final token batch.
                 // Local stop detection must not turn the worker's error into success.
                 if finish_reason.is_some()
-                    && !matches!(data.finish_reason, Some(FinishReason::Error(_)))
+                    && !matches!(
+                        data.finish_reason,
+                        Some(FinishReason::Error(_) | FinishReason::ContentFilter)
+                    )
                     && !(self.retain_model_stop_token_text
                         && matches!(
                             data.finish_reason,
@@ -1105,7 +1111,7 @@ impl Decoder {
         token_id: TokenIdType,
         needs_token_text: bool,
     ) -> Result<StepResult> {
-        self.step_with_trace(token_id, needs_token_text, None)
+        self.step_with_trace(token_id, needs_token_text, None, None)
     }
 
     /// The exact pre-stop bytes and admitted bytes from the same decode step.
@@ -1116,7 +1122,26 @@ impl Decoder {
         token_id: TokenIdType,
     ) -> Result<(StepResult, Option<String>)> {
         let mut decoded_text = None;
-        let result = self.step_with_trace(token_id, false, Some(&mut decoded_text))?;
+        let result = self.step_with_trace(token_id, false, Some(&mut decoded_text), None)?;
+        Ok((result, decoded_text))
+    }
+
+    /// Finish an ordinary-text segment before a model CONTROL token, without
+    /// flushing the stop-string jail. CONTROL IDs have no contextual text and
+    /// must not join byte-fallback fragments from different parser channels.
+    pub(crate) fn step_control_with_decoded_text(
+        &mut self,
+        token_id: TokenIdType,
+        tokenizer: &Tokenizer,
+        skip_special_tokens: bool,
+    ) -> Result<(StepResult, Option<String>)> {
+        let mut decoded_text = None;
+        let result = self.step_with_trace(
+            token_id,
+            false,
+            Some(&mut decoded_text),
+            Some((tokenizer, skip_special_tokens)),
+        )?;
         Ok((result, decoded_text))
     }
 
@@ -1125,6 +1150,7 @@ impl Decoder {
         token_id: TokenIdType,
         needs_token_text: bool,
         trace: Option<&mut Option<String>>,
+        control_tokenizer: Option<(&Tokenizer, bool)>,
     ) -> Result<StepResult> {
         let below_min_tokens = self.generated_tokens < self.min_tokens;
         // increment the generated tokens
@@ -1155,10 +1181,22 @@ impl Decoder {
         // Decode caller-visible content. Track IDs retained by the incremental decoder so
         // a migration checkpoint can replay them instead of losing buffered byte fallback.
         let detokenize_start = self.tracker.as_ref().map(|_| Instant::now());
-        self.pending_token_ids.push(token_id);
         let mut decoded_text = {
             let _nvtx = dynamo_nvtx_keyed_range!("detokenize", self.nvtx_key);
-            self.decode_stream.step(token_id)?
+            if let Some((tokenizer, skip_special_tokens)) = control_tokenizer {
+                let mut pending = self.decode_stream.finish()?;
+                self.decode_stream = tokenizer.decode_stream(&[], skip_special_tokens);
+                self.pending_token_ids.clear();
+                let control_text: String =
+                    tokenizer.decode(&[token_id], skip_special_tokens)?.into();
+                if !control_text.is_empty() {
+                    pending.get_or_insert_default().push_str(&control_text);
+                }
+                pending
+            } else {
+                self.pending_token_ids.push(token_id);
+                self.decode_stream.step(token_id)?
+            }
         };
         if decoded_text.is_some() {
             self.pending_token_ids.clear();

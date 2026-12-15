@@ -190,6 +190,21 @@ fn terminal_outcome_for_stream_error(signal: &StreamErrorSignal) -> Option<Termi
     }
 }
 
+fn terminal_outcome_after_drain(
+    context: &dyn AsyncEngineContext,
+    signal: &StreamErrorSignal,
+) -> TerminalOutcome {
+    terminal_outcome_for_stream_error(signal).unwrap_or_else(|| {
+        // A frontend stop gracefully ends generation; disconnects and timeout
+        // paths kill the context. Draining a stopped stream is still success.
+        if context.is_killed() {
+            TerminalOutcome::Cancelled
+        } else {
+            TerminalOutcome::Success
+        }
+    })
+}
+
 fn classify_lifecycle_response(
     response: impl std::future::Future<Output = Result<Response, ErrorResponse>>,
     terminal: LifecycleTerminal,
@@ -5135,13 +5150,7 @@ async fn chat_completions(
                 }
                 yield item;
             }
-            if let Some(outcome) = terminal_outcome_for_stream_error(&monitor_error_signal) {
-                terminal.finish(outcome);
-            } else if ctx.is_stopped() || ctx.is_killed() {
-                terminal.finish(TerminalOutcome::Cancelled);
-            } else {
-                terminal.finish(TerminalOutcome::Success);
-            }
+            terminal.finish(terminal_outcome_after_drain(ctx.as_ref(), &monitor_error_signal));
         };
 
         let mut sse_stream = Sse::new(stream);
@@ -9883,6 +9892,32 @@ mod tests {
         .await;
     }
 
+    #[test]
+    fn graceful_frontend_stop_is_success_but_kills_and_errors_are_not() {
+        let context = Context::new(()).context();
+        let signal = StreamErrorSignal::default();
+        assert!(matches!(
+            terminal_outcome_after_drain(context.as_ref(), &signal),
+            TerminalOutcome::Success
+        ));
+        context.stop_generating();
+        assert!(context.is_stopped());
+        assert!(matches!(
+            terminal_outcome_after_drain(context.as_ref(), &signal),
+            TerminalOutcome::Success
+        ));
+        context.kill();
+        assert!(matches!(
+            terminal_outcome_after_drain(context.as_ref(), &signal),
+            TerminalOutcome::Cancelled
+        ));
+        signal.set(ErrorType::ResponseTimeout);
+        assert!(matches!(
+            terminal_outcome_after_drain(context.as_ref(), &signal),
+            TerminalOutcome::TimedOut
+        ));
+    }
+
     #[derive(Clone, Default)]
     struct LifecycleOutcomeCapture(
         Arc<std::sync::Mutex<Vec<String>>>,
@@ -11763,7 +11798,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
-                token_parsed_choices: Vec::new(),
+                token_parsed_choices: Default::default(),
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -12582,7 +12617,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
-                token_parsed_choices: Vec::new(),
+                token_parsed_choices: Default::default(),
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -13428,7 +13463,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
-            token_parsed_choices: Vec::new(),
+            token_parsed_choices: Default::default(),
         };
         Annotated {
             id: Some("test-id".to_string()),
@@ -14586,7 +14621,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
-            token_parsed_choices: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 

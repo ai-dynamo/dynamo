@@ -770,10 +770,8 @@ fn python_catalog_metadata_keeps_native_tool_views_separate() {
             ..Default::default()
         };
         let payload = chat.python_chat_processor_request_json(config).unwrap();
-        assert_eq!(
-            payload["responses_declared_template_tools"],
-            chat.declared_template_tools().unwrap()
-        );
+        assert!(payload.get("responses_declared_template_tools").is_none());
+        assert_eq!(payload["tools"], chat.declared_template_tools().unwrap());
         for field in ["tools", "tool_choice", "messages"] {
             assert_eq!(payload[field], before[field], "outer {field}: {parser:?}");
             assert_eq!(
@@ -786,5 +784,98 @@ fn python_catalog_metadata_keeps_native_tool_views_separate() {
             parser == Some("muse_spark_open")
         );
         assert!(payload.get("chat_template_tools").is_none());
+    }
+}
+
+#[test]
+fn loaded_search_tools_keep_aliases_in_native_prompts_and_python_catalogs() {
+    for namespaced in [false, true] {
+        for restricted in [false, true] {
+            let loaded = if namespaced {
+                json!([
+                    {"type":"namespace","name":"fs","tools":[func("status")]},
+                    {"type":"namespace","name":"db","tools":[func("status")]}
+                ])
+            } else {
+                json!([func("status")])
+            };
+            let selected = if namespaced && restricted {
+                json!({"type":"function","namespace":"fs","name":"status"})
+            } else if namespaced {
+                json!({"type":"function","name":"fs.status"})
+            } else {
+                json!({"type":"function","name":"status"})
+            };
+            let choice = if restricted {
+                json!({"type":"allowed_tools","mode":"required","tools":[selected]})
+            } else {
+                selected
+            };
+            let req: NvCreateResponse = serde_json::from_value(json!({
+                "model":"m", "tools":[{"type":"tool_search","execution":"client"}],
+                "tool_choice":choice,
+                "input":[
+                    {"role":"user","content":"Find status"},
+                    {"type":"tool_search_call","call_id":"search-1","execution":"client","arguments":{}},
+                    {"type":"tool_search_output","call_id":"search-1","execution":"client","tools":loaded}
+                ]
+            })).unwrap();
+            let mut chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+            chat.normalize_responses_tools(false).unwrap();
+            let expected = if namespaced {
+                vec!["tool_search", "fs__status", "db__status"]
+            } else {
+                vec!["tool_search", "status"]
+            };
+            let raw = serde_json::to_value(chat.raw_tools().unwrap()).unwrap();
+            assert_eq!(tool_names(&raw), expected);
+            let payload = chat
+                .python_chat_processor_request_json(Default::default())
+                .unwrap();
+            let catalog = payload
+                .get("responses_declared_template_tools")
+                .unwrap_or(&payload["tools"]);
+            assert_eq!(tool_names(catalog), expected);
+            assert_eq!(
+                payload.get("responses_declared_template_tools").is_some(),
+                restricted
+            );
+            if restricted {
+                assert_eq!(payload["tools"].as_array().unwrap().len(), 1);
+            }
+            let ergo = prompt_tools(&ErgoFormatter, &chat, "```json\n", "\n```");
+            if restricted {
+                assert_eq!(tool_names(&ergo), expected);
+            } else {
+                assert_eq!(
+                    tool_names(&ergo),
+                    [if namespaced { "fs__status" } else { "status" }]
+                );
+            }
+            let mistral = prompt_tools(
+                &MistralFormatter::new(13, None).unwrap(),
+                &chat,
+                "[AVAILABLE_TOOLS]",
+                "[/AVAILABLE_TOOLS]",
+            );
+            assert_eq!(tool_names(&mistral), expected);
+        }
+    }
+}
+
+#[test]
+fn python_catalog_omits_duplicate_complete_tool_metadata() {
+    for native in [false, true] {
+        let req: NvCreateResponse = serde_json::from_value(json!({
+            "model":"m", "input":"hi", "tools":[func("first"),func("second")]
+        }))
+        .unwrap();
+        let mut chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        chat.normalize_responses_tools(native).unwrap();
+        let payload = chat
+            .python_chat_processor_request_json(Default::default())
+            .unwrap();
+        assert!(payload.get("responses_declared_template_tools").is_none());
+        assert_eq!(tool_names(&payload["tools"]), ["first", "second"]);
     }
 }

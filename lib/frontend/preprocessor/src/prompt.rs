@@ -183,10 +183,28 @@ pub(super) fn prompt_formatter_with_history_from_mdc(
     prompt_formatter_with_history_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
 }
 
+pub(super) fn validate_native_ergo_template(mdc: &ModelDeploymentCard) -> Result<()> {
+    anyhow::ensure!(
+        !mdc.chat_template_file
+            .as_ref()
+            .is_some_and(PromptFormatterArtifact::is_custom)
+            && !mdc
+                .prompt_formatter
+                .as_ref()
+                .is_some_and(PromptFormatterArtifact::is_custom),
+        "Custom chat templates are not supported for native Ergo: they cannot preserve its CONTROL-token framing"
+    );
+    Ok(())
+}
+
 fn prompt_formatter_with_history_from_mdc_with(
     mdc: &ModelDeploymentCard,
     request_control_tokens_as_text: bool,
 ) -> Result<(PromptFormatter, PromptToolHistory)> {
+    let native_ergo = mdc.has_native_ergo_metadata();
+    if native_ergo {
+        validate_native_ergo_template(mdc)?;
+    }
     // Keep model-card eligibility and verification here. The renderer only
     // needs version/settings, not the tokenizer or its deployment card.
     let tekken = mdc
@@ -195,7 +213,9 @@ fn prompt_formatter_with_history_from_mdc_with(
         .and_then(TokenizerKind::tekken_file)
         .map(TekkenMetadata::from_checked_file)
         .transpose()?;
-    let model_type = if tekken.is_none() {
+    let model_type = if native_ergo {
+        Some("ergo".to_owned())
+    } else if tekken.is_none() {
         mdc.model_info
             .as_ref()
             .and_then(|info| info.get_model_info().ok())

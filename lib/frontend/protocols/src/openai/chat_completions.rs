@@ -319,7 +319,7 @@ pub struct NvCreateChatCompletionStreamResponse {
     /// must bypass unary text parsing: literal marker text is ordinary content.
     #[serde(skip)]
     #[schema(ignore)]
-    pub token_parsed_choices: Vec<u32>,
+    pub token_parsed_choices: smallvec::SmallVec<[u32; 1]>,
     #[serde(skip)]
     pub message_boundary: Option<MessageBoundary>,
     #[serde(flatten)]

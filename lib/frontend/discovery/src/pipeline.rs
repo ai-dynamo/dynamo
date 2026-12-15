@@ -290,6 +290,27 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
     })
 }
 
+fn pipeline_migration(
+    card: &ModelDeploymentCard,
+    configured_limit: u32,
+    max_seq_len: Option<u32>,
+    metrics: Arc<Metrics>,
+    requires_continuation: bool,
+) -> Arc<Migration> {
+    // Both Rust and Python Ergo processors retain native state that replay
+    // cannot restore. Resolve that policy once while assembling the pipeline.
+    let limit = if card.is_ergo_model() {
+        0
+    } else {
+        configured_limit
+    };
+    if requires_continuation {
+        Migration::requiring_continuation(card, limit, max_seq_len, metrics)
+    } else {
+        Migration::from_mdc(card, limit, max_seq_len, metrics)
+    }
+}
+
 impl PreprocessedRouting {
     /// The normal way to build an inference pipeline. Connect this directly to HTTP layer.
     pub fn build_pipeline<Req, Resp>(
@@ -314,8 +335,9 @@ impl PreprocessedRouting {
         let frontend = SegmentSource::<SingleIn<Req>, ManyOut<Annotated<Resp>>>::new();
         let preprocessor_op = preprocessor.into_operator();
         let token_backend = Backend::from_tokenizer(tokenizer).into_operator();
-        let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
-            .into_operator_for::<BackendOutput>();
+        let migration =
+            pipeline_migration(card, migration_limit, migration_max_seq_len, metrics, false)
+                .into_operator_for::<BackendOutput>();
         let prefill_op = self.prefill_router.into_operator();
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
@@ -353,11 +375,13 @@ impl PreprocessedRouting {
             SingleIn<PreprocessedRequest>,
             ManyOut<Annotated<LLMEngineOutput>>,
         >::new();
-        let migration = if requires_continuation {
-            Migration::requiring_continuation(card, migration_limit, migration_max_seq_len, metrics)
-        } else {
-            Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
-        }
+        let migration = pipeline_migration(
+            card,
+            migration_limit,
+            migration_max_seq_len,
+            metrics,
+            requires_continuation,
+        )
         .into_operator_for::<LLMEngineOutput>();
         let prefill_op = self.prefill_router.into_operator();
         let encoder_op = self.encoder_router.into_operator();
@@ -379,10 +403,208 @@ impl PreprocessedRouting {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anyhow::{Error, Result};
+    use dynamo_frontend_protocols::request_state::migration::RequestContinuation;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::checked_file::CheckedFile;
+    use dynamo_model_card::model_card::{ModelInfoType, TokenizerKind};
+    use dynamo_router_host::migration::HasTokenIds;
     use dynamo_runtime::DistributedRuntime;
+    use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContextProvider};
+    use dynamo_runtime::error::{DynamoError, ErrorType};
+    use dynamo_runtime::pipeline::{ResponseStream, ServerStreamingEngine, async_trait};
+    use dynamo_runtime::protocols::maybe_error::MaybeError;
+    use futures::StreamExt;
+    use serde::de::DeserializeOwned;
 
     use super::super::ModelManager;
     use super::*;
+
+    struct ReplayContinuation;
+
+    impl RequestContinuation for ReplayContinuation {
+        fn next_attempt(&self, _: usize, _: &mut PreprocessedRequest) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct FailingWorker<Resp> {
+        calls: Arc<AtomicUsize>,
+        midstream: bool,
+        output: fn(u32) -> Resp,
+    }
+
+    #[async_trait]
+    impl<Resp: Data + DeserializeOwned>
+        AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<Resp>>, Error>
+        for FailingWorker<Resp>
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<Resp>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let error = DynamoError::builder()
+                .error_type(if self.midstream {
+                    ErrorType::Disconnected
+                } else {
+                    ErrorType::CannotConnect
+                })
+                .message("worker failed")
+                .build();
+            if !self.midstream {
+                return Err(error.into());
+            }
+            let mut responses: Vec<_> = (0..3)
+                .map(|id| Annotated::from_data((self.output)(id)))
+                .collect();
+            responses.push(Annotated::from_err(error));
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter(responses)),
+                request.context(),
+            ))
+        }
+    }
+
+    async fn assert_pipeline_dispatches<Resp: Data + HasTokenIds + DeserializeOwned>(
+        card: &ModelDeploymentCard,
+        output: fn(u32) -> Resp,
+        requires_continuation: bool,
+        midstream: bool,
+        expected_calls: usize,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker: ServerStreamingEngine<PreprocessedRequest, Annotated<Resp>> =
+            Arc::new(FailingWorker {
+                calls: calls.clone(),
+                midstream,
+                output,
+            });
+        let mut request = PreprocessedRequest::builder()
+            .model(card.display_name.clone())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions {
+                max_tokens: Some(8),
+                ..Default::default()
+            })
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        request.extra_args = Some(serde_json::json!({
+            "sglang_tito": {"sampling_params": {"max_new_tokens": 8}}
+        }));
+        // Python-native processors do not set the Rust parser guard. The
+        // pipeline's configured budget must prevent replay independently.
+        assert!(!request.token_id_parsing);
+        if requires_continuation {
+            request.continuation = Some(Arc::new(ReplayContinuation));
+        }
+        let metrics = Arc::new(Metrics::new());
+        let migration = pipeline_migration(card, 3, None, metrics.clone(), requires_continuation);
+        let result = migration.generate(Context::new(request), worker).await;
+        if midstream {
+            let responses = result.unwrap().collect::<Vec<_>>().await;
+            assert_eq!(responses.len(), 4);
+            assert!(responses[..3].iter().all(|response| !response.is_error()));
+            assert_eq!(
+                responses[3].err().unwrap().error_type(),
+                ErrorType::Disconnected
+            );
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        if expected_calls == 1 {
+            assert_eq!(
+                metrics.get_migration_new_request_count(&card.display_name),
+                0
+            );
+            assert_eq!(
+                metrics.get_migration_ongoing_request_count(&card.display_name),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_pipeline_migration_does_not_replay_native_state() {
+        for (model_type, tokenizer_class, expect_ergo) in [
+            (Some("ergo"), None, true),
+            (Some("llama"), Some("ErgoTokenizer"), true),
+            (None, Some("ErgoTokenizer"), true),
+            (Some("llama"), Some("LlamaTokenizer"), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut card = ModelDeploymentCard::with_name_only("migration-fixture");
+            if let Some(model_type) = model_type {
+                let path = dir.path().join("config.json");
+                std::fs::write(
+                    &path,
+                    serde_json::json!({
+                        "architectures": [], "model_type": model_type,
+                        "vocab_size": 400, "eos_token_id": 1
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                card.model_info = Some(ModelInfoType::HfConfigJson(
+                    CheckedFile::from_disk(&path).unwrap(),
+                ));
+            }
+            if let Some(tokenizer_class) = tokenizer_class {
+                std::fs::write(
+                    dir.path().join("tokenizer_config.json"),
+                    serde_json::json!({"tokenizer_class": tokenizer_class}).to_string(),
+                )
+                .unwrap();
+            }
+            let tokenizer_path = dir.path().join("tokenizer.model");
+            std::fs::write(&tokenizer_path, b"metadata-only fixture").unwrap();
+            card.tokenizer = Some(TokenizerKind::TikTokenModel(
+                CheckedFile::from_disk(&tokenizer_path).unwrap(),
+            ));
+            assert!(card.runtime_config.tool_call_parser.is_none());
+            assert!(card.runtime_config.reasoning_parser.is_none());
+            let rust_output = |id| BackendOutput {
+                token_ids: vec![id],
+                ..Default::default()
+            };
+            let python_output = |id| LLMEngineOutput {
+                token_ids: vec![id],
+                ..Default::default()
+            };
+            if expect_ergo {
+                for midstream in [false, true] {
+                    assert_pipeline_dispatches(&card, rust_output, false, midstream, 1).await;
+                    for requires_continuation in [false, true] {
+                        assert_pipeline_dispatches(
+                            &card,
+                            python_output,
+                            requires_continuation,
+                            midstream,
+                            1,
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                assert_pipeline_dispatches(&card, rust_output, false, false, 4).await;
+                for requires_continuation in [false, true] {
+                    assert_pipeline_dispatches(
+                        &card,
+                        python_output,
+                        requires_continuation,
+                        false,
+                        4,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn invalid_runtime_lora_configuration_fails_before_waiting_for_workers() {

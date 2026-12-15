@@ -56,7 +56,7 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
     }
 
     fn template_tools(&self) -> Option<minijinja::value::Value> {
-        self.native_template_tools()
+        self.renderer_template_tools()
     }
 
     fn raw_tools(&self) -> Option<Value> {

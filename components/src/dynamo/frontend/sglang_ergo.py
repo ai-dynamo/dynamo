@@ -4,8 +4,8 @@
 """Native SGLang chat conversion and token-ID output for Ergo.
 
 Other model families retain Dynamo's existing renderer and parser paths.
-SGLang's serving modules are loaded when the bridge is selected: they are
-optional on older supported SGLang builds and read a model-owned runtime context.
+SGLang's serving modules are loaded when the bridge is selected. Ergo requires
+the native adapter; other families can use older supported SGLang builds.
 Configuration is explicit and picklable so the pool and inline paths agree.
 """
 
@@ -37,6 +37,22 @@ _NATIVE_CONTEXT_LOCK = RLock()
 
 # The worker-side key for a native SGLang request (dynamo.sglang.engine_generate).
 NATIVE_PAYLOAD_KEY = "sglang_tito"
+
+_ERGO_NATIVE_BUILD = (
+    "https://github.com/sgl-project/sglang/tree/"
+    "2bff9ed8637509a02f473cfd6aa2c591823b0819"
+)
+
+
+def _ergo_adapter_error(reason: str) -> RuntimeError:
+    return RuntimeError(
+        "Ergo requires SGLang's native Ergo chat-encoding adapter; "
+        f"{reason}. Use --dyn-chat-processor dynamo or the native-Ergo "
+        f"SGLang source build at {_ERGO_NATIVE_BUILD} "
+        "or a newer compatible build with the Ergo adapter registered. "
+        "The stock SGLang 1.0.0 frontend does not provide this adapter."
+    )
+
 
 # GenerateReqInput fields the worker owns: it replaces the prompt with the routed
 # token ids, the request id with its own, and sets streaming and PD bootstrap.
@@ -82,6 +98,8 @@ def _config_namespace(model_path: str) -> SimpleNamespace | None:
     except (OSError, json.JSONDecodeError) as exc:
         logger.debug("No config.json for chat-encoding resolution: %s", exc)
         return None
+    if not isinstance(config, dict):
+        return None
     text_config = config.get("text_config")
     if isinstance(text_config, dict) and not config.get("architectures"):
         config = {**text_config, **config}
@@ -89,6 +107,35 @@ def _config_namespace(model_path: str) -> SimpleNamespace | None:
         architectures=config.get("architectures") or [],
         model_type=config.get("model_type") or "",
     )
+
+
+def _declares_ergo(
+    model_path: str,
+    hf_config: SimpleNamespace | None,
+    tokenizer: Any,
+    tool_call_parser: str | None,
+    reasoning_parser: str | None,
+) -> bool:
+    if "ergo" in (tool_call_parser, reasoning_parser):
+        return True
+    if hf_config is not None and (
+        hf_config.model_type == "ergo"
+        or (
+            isinstance(hf_config.architectures, list)
+            and "ErgoForCausalLM" in hf_config.architectures
+        )
+    ):
+        return True
+    if type(tokenizer).__name__ == "ErgoTokenizer":
+        return True
+    try:
+        with open(
+            os.path.join(model_path, "tokenizer_config.json"), encoding="utf-8"
+        ) as f:
+            config = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(config, dict) and config.get("tokenizer_class") == "ErgoTokenizer"
 
 
 def resolve_bridge_config(
@@ -104,8 +151,15 @@ def resolve_bridge_config(
     default_thinking_mode: str | None = None,
 ) -> ChatEncodingBridgeConfig | None:
     """Select the token-native Ergo adapter without rerouting other models."""
+    hf_config = _config_namespace(model_path)
+    requires_ergo = _declares_ergo(
+        model_path, hf_config, tokenizer, tool_call_parser, reasoning_parser
+    )
     if chat_template_override is not None:
-        # A Jinja override asks for the template path explicitly.
+        if requires_ergo:
+            raise _ergo_adapter_error(
+                "custom chat templates cannot preserve its native CONTROL framing"
+            )
         return None
     try:
         chat_encoding = importlib.import_module(
@@ -121,16 +175,23 @@ def resolve_bridge_config(
             "sglang.srt.entrypoints.openai.chat_encoding",
             "sglang.srt.entrypoints.openai.chat_encoding_adapters",
         }:
+            if requires_ergo:
+                raise _ergo_adapter_error("the native adapter API is missing") from exc
             return None
         raise
-    hf_config = _config_namespace(model_path)
     if hf_config is None:
+        if requires_ergo:
+            raise _ergo_adapter_error("the checkpoint has no usable model config")
         return None
     spec = chat_encoding.resolve_chat_encoding_spec(
         hf_config=hf_config, tokenizer=tokenizer, tool_call_parser=tool_call_parser
     )
-    if spec != "ergo" or not chat_encoding_adapters.has_chat_encoding_adapter(spec):
+    if spec != "ergo":
+        if requires_ergo:
+            raise _ergo_adapter_error("the installed build does not select Ergo")
         return None
+    if not chat_encoding_adapters.has_chat_encoding_adapter(spec):
+        raise _ergo_adapter_error("the installed build has no registered Ergo adapter")
     native_reasoning, native_tools = chat_encoding_adapters.ADAPTER_OUTPUT_PARSERS.get(
         spec, (None, None)
     )
@@ -339,6 +400,7 @@ class SglangChatEncodingBridge:
         ).ChatCompletionRequest
 
         request = sglang_chat_fields(request)
+        request = _native_sampling_fields(request)
         template_kwargs = request.get("chat_template_kwargs") or {}
         effective_kwargs = apply_default_thinking_mode_to_template_kwargs(
             template_kwargs,
@@ -378,7 +440,7 @@ class SglangChatEncodingBridge:
         catalog = request.get("chat_template_tools")
         if catalog is None:
             catalog = request.get("responses_declared_template_tools")
-        if catalog is not None:
+        if catalog is not None and catalog != request.get("tools"):
             # Dynamo separates prompt-visible catalog from callable tools.
             # Native SGLang has no allowed_tools catalog extension, so retain
             # its subset sampling/grammar while rendering its full catalog.
@@ -422,6 +484,41 @@ class SglangChatEncodingBridge:
             return AdapterStreamingPostProcessor(
                 self.output, chat_request, context_scope=self._context_scope
             )
+
+
+def _native_sampling_fields(request: dict[str, Any]) -> dict[str, Any]:
+    stop = request.get("stop")
+    token_stops: list[int] = []
+    if type(stop) is int:
+        token_stops = [stop]
+    elif isinstance(stop, list):
+        token_stops = [item for item in stop if type(item) is int]
+    if not token_stops and request.get("top_k") != 0:
+        return request
+    request = dict(request)
+    if request.get("top_k") == 0:
+        request["top_k"] = -1
+    if token_stops:
+        existing = request.get("stop_token_ids")
+        if existing is None:
+            existing = []
+        if not isinstance(existing, list) or any(
+            type(item) is not int for item in existing
+        ):
+            raise ChatEncodingBridgeError(
+                "stop_token_ids must be a list of integer token IDs"
+            )
+        request["stop_token_ids"] = list(dict.fromkeys([*existing, *token_stops]))
+        text_stops = (
+            [item for item in stop if type(item) is not int]
+            if isinstance(stop, list)
+            else []
+        )
+        if text_stops:
+            request["stop"] = text_stops
+        else:
+            request.pop("stop")
+    return request
 
 
 def sglang_chat_fields(request: dict[str, Any]) -> dict[str, Any]:

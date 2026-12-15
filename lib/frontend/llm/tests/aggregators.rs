@@ -195,7 +195,7 @@ fn make_stream_delta(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
-        token_parsed_choices: Vec::new(),
+        token_parsed_choices: Default::default(),
     })
 }
 
@@ -922,7 +922,7 @@ fn make_stream_delta_with_reasoning(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
-        token_parsed_choices: Vec::new(),
+        token_parsed_choices: Default::default(),
     })
 }
 

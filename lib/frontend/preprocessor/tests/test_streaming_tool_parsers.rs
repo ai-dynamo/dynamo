@@ -127,7 +127,7 @@ fn load_test_data(file_path: &str) -> TestData {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
-                token_parsed_choices: Vec::new(),
+                token_parsed_choices: Default::default(),
             };
 
             Annotated {
@@ -1442,7 +1442,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
-                token_parsed_choices: Vec::new(),
+                token_parsed_choices: Default::default(),
             }),
             event: None,
             comment: None,
@@ -2219,7 +2219,7 @@ fn make_glm47_chunk(
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
-            token_parsed_choices: Vec::new(),
+            token_parsed_choices: Default::default(),
         }),
         event: None,
         comment: None,
@@ -2447,7 +2447,7 @@ fn deepseek_v4_partial_invoke_chunk() -> Annotated<NvCreateChatCompletionStreamR
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
-            token_parsed_choices: Vec::new(),
+            token_parsed_choices: Default::default(),
         }),
         event: None,
         comment: None,
