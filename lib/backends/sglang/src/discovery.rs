@@ -218,17 +218,36 @@ pub(crate) fn config_has_recurrent_state(config: &serde_json::Value) -> bool {
         let hybrid_pattern = config
             .get("hybrid_override_pattern")
             .and_then(|v| v.as_str());
-        let linear_layer_ids = config
-            .get("linear_layer_ids")
-            .and_then(|v| v.as_array())
-            .is_some_and(|ids| !ids.is_empty());
         model_type.is_some_and(|t| RECURRENT_STATE_MODEL_TYPES.contains(&t))
             || layer_types
                 .into_iter()
                 .any(|kind| RECURRENT_LAYER_TYPES.contains(&kind))
             || hybrid_pattern.is_some_and(|pattern| pattern.contains('M'))
-            || linear_layer_ids
+            || bailing_has_linear_layers(config)
+            || granite_defaults_to_mamba(model_type, config)
     })
+}
+
+/// SGLang derives Bailing's `linear_layer_ids` from `layer_group_size`: an
+/// integer `g` puts full attention on every `g`-th layer and linear attention
+/// on the rest, and a list marks linear-attention layers with 1.
+fn bailing_has_linear_layers(config: &serde_json::Value) -> bool {
+    if let Some(ids) = config.get("linear_layer_ids").and_then(|v| v.as_array()) {
+        return !ids.is_empty();
+    }
+    match config.get("layer_group_size") {
+        Some(serde_json::Value::Number(size)) => size.as_u64().is_some_and(|size| size > 1),
+        Some(serde_json::Value::Array(schedule)) => {
+            schedule.iter().any(|layer| layer.as_u64() == Some(1))
+        }
+        _ => false,
+    }
+}
+
+/// Granite hybrid without `layer_types` gets SGLang's default layout, which is
+/// mostly Mamba; an explicit list is classified by its entries.
+fn granite_defaults_to_mamba(model_type: Option<&str>, config: &serde_json::Value) -> bool {
+    model_type == Some("granitemoehybrid") && config.get("layer_types").is_none_or(|v| v.is_null())
 }
 
 /// Reads `config.json` from the model directory (or the tokenizer directory),
@@ -471,6 +490,12 @@ mod tests {
             json!({"model_type": "granitemoehybrid", "layer_types": ["mamba", "attention"]}),
             json!({"llm_config": {"hybrid_override_pattern": "MEM*"}}),
             json!({"model_type": "bailing_hybrid", "linear_layer_ids": [0, 1]}),
+            // Published Bailing checkpoints carry only `layer_group_size`.
+            json!({"model_type": "bailing_hybrid", "layer_group_size": 8}),
+            json!({"model_type": "bailing_hybrid", "layer_group_size": [1, 0, 1, 0]}),
+            // Granite without `layer_types` takes SGLang's mostly-Mamba default.
+            json!({"model_type": "granitemoehybrid"}),
+            json!({"model_type": "granitemoehybrid", "layer_types": null}),
         ];
         for config in recurrent {
             assert!(config_has_recurrent_state(&config), "{config}");
@@ -480,6 +505,8 @@ mod tests {
             json!({"model_type": "gemma4", "text_config": {"layer_types": ["sliding_attention", "full_attention"]}}),
             json!({"model_type": "granitemoehybrid", "layer_types": ["attention"]}),
             json!({"model_type": "bailing_hybrid", "linear_layer_ids": []}),
+            json!({"model_type": "bailing_hybrid", "layer_group_size": 1}),
+            json!({"model_type": "bailing_hybrid", "layer_group_size": [0, 0]}),
             json!({"model_type": "deepseek_v3"}),
         ];
         for config in attention_only {
