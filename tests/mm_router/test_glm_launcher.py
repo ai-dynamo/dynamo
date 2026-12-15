@@ -49,6 +49,7 @@ pytestmark = [
             ("local_mistral", True),
             ("local_mistral_auto", True),
             ("override_qwen", True),
+            ("redirect_qwen", True),
             ("remote_qwen", True),
             ("remote_mistral", True),
             ("storage_glm", True),
@@ -121,6 +122,18 @@ def test_glm_launcher_checks_processor_before_workers(
             override = tmp_path / "selected-config.json"
             override.write_text('{"model_type": "qwen3_vl"}')
             extra_args.extend(["--hf_config_path", str(override)])
+        if model_kind == "redirect_qwen":
+            utils = tmp_path / "vllm/transformers_utils"
+            utils.mkdir()
+            (utils / "__init__.py").write_text("")
+            (utils / "utils.py").write_text(
+                "def maybe_model_redirect(source):\n"
+                "    assert source == 'private/Qwen-config'\n"
+                f"    with open({str(tmp_path / 'redirect.txt')!r}, 'w') as calls:\n"
+                "        calls.write(source)\n"
+                f"    return {str(checkpoint)!r}\n"
+            )
+            extra_args.extend(["--hf-config-path", "private/Qwen-config"])
         if model_kind in ("remote_qwen", "remote_mistral"):
             hub = tmp_path / "huggingface_hub"
             hub.mkdir()
@@ -186,11 +199,15 @@ def test_glm_launcher_checks_processor_before_workers(
         "exit 1\n"
     )
     python.chmod(0o755)
+    curl = tmp_path / "curl"
+    curl.write_text("#!/bin/bash\nexit 1\n")
+    curl.chmod(0o755)
     env = {
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "PYTHONPATH": f"{tmp_path}:{root / 'components/src'}",
         "VLLM_EXTRA_ARGS": "",
+        "VLLM_MODEL_REDIRECT_PATH": "unused" if model_kind == "redirect_qwen" else "",
         "DYN_LAUNCH_WAIT_ALL": "",
         "DYN_MANAGED_PORTS": "1" if "router" in script else "",
         "DYN_LORA_PATH": str(tmp_path / "loras"),
@@ -221,6 +238,8 @@ def test_glm_launcher_checks_processor_before_workers(
             else "compatible preflight reached process startup"
         )
         assert expected in result.stderr
+    if model_kind == "redirect_qwen":
+        assert (tmp_path / "redirect.txt").read_text() == "private/Qwen-config"
     if model_kind in ("remote_qwen", "remote_mistral"):
         calls = [
             json.loads(line)

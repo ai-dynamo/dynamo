@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import importlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -46,6 +47,10 @@ def check_glm5next_image_support(
     if model_fetch.needs_local_model_path(model):
         model = asyncio.run(model_fetch.fetch_model(model, ignore_weights=True))
     config_source = hf_config_path or model
+    if os.environ.get("VLLM_MODEL_REDIRECT_PATH"):
+        from vllm.transformers_utils.utils import maybe_model_redirect
+
+        config_source = maybe_model_redirect(config_source)
     if "://" in config_source:
         runai = importlib.import_module("vllm.transformers_utils.runai_utils")
         if runai.is_runai_obj_uri(config_source):
@@ -126,9 +131,9 @@ def parse_glm5next_preflight_args(argv: list[str]) -> argparse.Namespace:
         option.startswith(("--limit-mm-per-prompt.", "--limit_mm_per_prompt."))
         for option in argv
     ):
-        vllm_parser = importlib.import_module("vllm.utils.argparse_utils")
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-        class PreflightParser(vllm_parser.FlexibleArgumentParser):
+        class PreflightParser(FlexibleArgumentParser):
             def parse_known_args(self, args=None, namespace=None):
                 known, _ = super().parse_known_args(args, namespace)
                 return known, []
