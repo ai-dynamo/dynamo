@@ -24,12 +24,17 @@ _COMPILATION_REJECTION = re.compile(
     r"(?:json_schema_converter\.cc:\d+: (?="
     r'Unsupported type "[^"\n]*"$'
     r"|Cannot find field [^\n]+ in #[^\n]*$"
-    r"|Invalid range: minimum greater than maximum$"
+    r"|\$ref must be a string$"
+    r"|Invalid range: (?:minimum greater than maximum|empty range)$"
     r"|minLength \d+ is greater than maxLength \d+$"
-    r"|minItems is greater than maxItems: \d+ > \d+$"
-    r"|enum array must not be empty$)"
+    r"|min(?:Items|Properties) is greater than max(?:Items|Properties): \d+ > \d+$"
+    r"|enum array must not be empty$"
+    r"|properties must be an object$"
+    r"|items must be a boolean or an object$"
+    r"|required must be an array$)"
     r"|regex_converter\.cc:\d+: (?=Regex parsing error at position \d+: )"
-    r"|grammar_parser\.cc:\d+: (?=EBNF parser error at line \d+, column \d+: ))"
+    r"|grammar_parser\.cc:\d+: "
+    r"(?=EBNF (?:lexer|parser) error at line \d+, column \d+: ))"
     r"(?P<diagnostic>[^\n]+)"
 )
 
