@@ -79,9 +79,8 @@ class CancellableRequest:
         self._request_thread = None
         self._lock = threading.Lock()
         self._active_sockets = []
-        # Line iterator of the streaming response, kept until cancel(). Closing
-        # an unfinished requests line iterator makes urllib3 close the
-        # connection, which would cancel the request before the test does.
+        # Kept until cancel(): closing an unfinished line iterator makes urllib3
+        # close the connection, cancelling the request before the test does.
         self._stream_lines = None
 
     def post(self, *args, **kwargs):
