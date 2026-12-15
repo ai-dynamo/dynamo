@@ -321,6 +321,7 @@ mod tests {
                         input_sequence_hashes: vec![11],
                     }),
                     model: "test-model".to_string(),
+                    prompt_len: 2,
                     x_request_id: None,
                 }),
                 request_id: request_id.to_string(),

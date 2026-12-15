@@ -9058,21 +9058,14 @@ impl
         let response_stream = match next.generate(common_request).await {
             Ok(stream) => stream,
             Err(error) => {
-                let mut typed_errors = error
-                    .chain()
-                    .filter_map(|cause| cause.downcast_ref::<DynamoError>());
-                if typed_errors
-                    .next()
-                    .is_some_and(|error| error.error_type() != ErrorType::Cancelled)
-                    && !typed_errors.any(|error| error.error_type() == ErrorType::Cancelled)
+                if !dynamo_runtime::error::request_was_cancelled(error.as_ref())
+                    && error.chain().any(|cause| cause.is::<DynamoError>())
                 {
                     if let Some(trace_state) = trace_state {
                         trace_state.finish_before_stream();
                     }
                     if let Some(payload) = payload_handle {
-                        tokio::spawn(async move {
-                            payload.emit(None, Some("backend_error_before_stream".into()));
-                        });
+                        payload.emit(None, Some("error_before_stream".into()));
                     }
                 }
                 return Err(error);
@@ -17009,7 +17002,7 @@ mod tests {
                 request.tracker.as_ref().unwrap().record_isl(input, None);
             }
             let error = DynamoError::builder()
-                .error_type(self.error_type.clone())
+                .error_type(self.error_type)
                 .message("test rejection")
                 .build();
             if self.in_stream {
@@ -17065,6 +17058,11 @@ mod tests {
             (ErrorType::InvalidArgument, None, false),
             (ErrorType::InvalidArgument, Some(47), false),
             (ErrorType::Cancelled, None, false),
+            (
+                ErrorType::Backend(dynamo_error::BackendError::Cancelled),
+                None,
+                false,
+            ),
         ] {
             let input = Arc::new(AtomicUsize::new(0));
             let request: NvCreateChatCompletionRequest =
@@ -17080,7 +17078,7 @@ mod tests {
                 preprocessor.as_ref(),
                 context,
                 Arc::new(RejectBackendRequest {
-                    error_type: error_type.clone(),
+                    error_type,
                     backend_input,
                     in_stream,
                     rendered_input: input.clone(),
@@ -17110,8 +17108,14 @@ mod tests {
                 rendered_input, 0,
                 "the real frontend must reach the backend"
             );
-            if error_type == ErrorType::Cancelled {
-                assert!(receiver.try_recv().is_err());
+            if matches!(
+                error_type,
+                ErrorType::Cancelled | ErrorType::Backend(dynamo_error::BackendError::Cancelled)
+            ) {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
                 continue;
             }
 
@@ -17137,7 +17141,7 @@ mod tests {
                     if !in_stream {
                         assert_eq!(
                             payload.payload_drop_reason.as_deref(),
-                            Some("backend_error_before_stream")
+                            Some("error_before_stream")
                         );
                     }
                     payload_count += 1;
