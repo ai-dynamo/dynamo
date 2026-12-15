@@ -109,8 +109,8 @@ vllm:
     enterprise:
       cuda13.2:
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
-        runtime_image_tag: 20261210-a72210e
-        baseline_sbom: vllm-base-enterprise-nightly@6ecb5cba
+        runtime_image_tag: 20261214-cdba56a
+        baseline_sbom: vllm-base-enterprise-nightly@2f26a099
   xpu:
     base_image: vllm/vllm-openai-xpu
     runtime_image: vllm/vllm-openai-xpu
