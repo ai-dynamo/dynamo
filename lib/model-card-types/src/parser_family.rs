@@ -35,6 +35,9 @@ pub const NEMOTRON_V3_UNIFIED_FAMILY: &str = "nemotron_v3";
 /// The registry maps the `mistral` parser name to it, and the unified
 /// parser rejects pre-v11 tokenizers at model setup.
 pub const MISTRAL_UNIFIED_FAMILY: &str = "mistral_4";
+/// Solar Open2: `<|think:start|>` reasoning, usually opened by the prompt, plus
+/// `<|tool_call:start|>` key/value tool calls.
+pub const SOLAR_OPEN2_UNIFIED_FAMILY: &str = "solar_open2";
 
 /// Read the statically linked catalog once after any startup registrations.
 pub static PARSER_REGISTRY: LazyLock<Vec<UnifiedParserRegistration>> =

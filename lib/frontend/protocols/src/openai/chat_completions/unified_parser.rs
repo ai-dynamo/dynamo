@@ -62,6 +62,7 @@ use dynamo_model_card_types::parser_family::{
     BEAM_UNIFIED_FAMILY, DEEPSEEK_V4_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, FAMILY_NAMES,
     GEMMA4_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K2_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY,
     MUSE_UNIFIED_FAMILY, NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY,
+    SOLAR_OPEN2_UNIFIED_FAMILY,
 };
 use dynamo_model_card_types::parser_family::{KIMI_K3_UNIFIED_FAMILY, MISTRAL_UNIFIED_FAMILY};
 pub use dynamo_model_card_types::parser_family::{
@@ -808,9 +809,10 @@ fn reasoning_marker_prefill(
     let entry =
         registration(family).ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?;
     let descriptor = &entry.descriptor;
-    Ok(descriptor
+    descriptor
         .has_reasoning_boundary(content)
-        .then(|| descriptor.infer_batch_starting_state(content)))
+        .then(|| detect_prefill(family, content))
+        .transpose()
 }
 
 fn starts_bare_json(content: &str) -> bool {
@@ -6897,10 +6899,27 @@ pub(crate) mod tests {
             "an apostrophe in prose must not hide a later control marker"
         );
         assert!(detect_prefill("unknown", "answer").is_err());
+        assert_eq!(
+            detect_prefill(SOLAR_OPEN2_UNIFIED_FAMILY, "reason<|think:end|>answer").unwrap(),
+            UnifiedParserStartingState::Reasoning
+        );
+        assert_eq!(
+            detect_prefill(SOLAR_OPEN2_UNIFIED_FAMILY, "answer").unwrap(),
+            UnifiedParserStartingState::None
+        );
     }
 
     #[test]
     fn solar_batch_recovers_reasoning_opened_by_the_prompt() {
+        assert_eq!(
+            structured_json_response_prefill(
+                "solar_open2",
+                "private thought<|think:end|>{\"answer\":1}",
+                true,
+            )
+            .unwrap(),
+            Some(UnifiedParserStartingState::Reasoning),
+        );
         for (input, reasoning, text) in [
             (
                 "private thought<|think:end|>answer",
@@ -15027,7 +15046,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn all_family_native_calls() -> [(&'static str, &'static str); 10] {
+    fn all_family_native_calls() -> [(&'static str, &'static str); 11] {
         [
             (
                 "minimax_m3",
@@ -15068,6 +15087,10 @@ pub(crate) mod tests {
             (
                 "qwen3",
                 "<tool_call><function=get_weather><parameter=city>Tokyo</parameter></function></tool_call>",
+            ),
+            (
+                "solar_open2",
+                "<|tool_call:start|>get_weather\n<|tool_arg:start|>city<|tool_arg:value|>Tokyo<|tool_arg:end|>\n<|tool_call:end|>",
             ),
         ]
     }
@@ -15287,6 +15310,7 @@ pub(crate) mod tests {
                     "<|eom|>",
                     "<|start|>assistant to=user<|message|>answer<|eot|>",
                 ),
+                "solar_open2" => ("<|think:start|>", "<|think:end|>", "answer"),
                 _ => ("<think>", "</think>", "answer"),
             };
             for prefilling in [false, true] {
@@ -15579,10 +15603,14 @@ pub(crate) mod tests {
     fn all_registered_families_route_to_one_unified_owner() {
         for (family, _) in all_family_native_calls() {
             assert_eq!(configured_family(Some(family), Some(family)), Some(family));
-            assert!(
+            // Solar Open2's think and tool markers are ordinary tokens, so its
+            // parser keeps the default special-token skipping.
+            assert_eq!(
                 create_unified_parser_for_family(family, &[])
                     .unwrap()
-                    .preserve_special_tokens()
+                    .preserve_special_tokens(),
+                family != SOLAR_OPEN2_UNIFIED_FAMILY,
+                "{family}"
             );
         }
         assert_eq!(
