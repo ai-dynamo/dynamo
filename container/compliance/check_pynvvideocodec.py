@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import csv
 import fnmatch
-import glob
 import os
 import re
 import sys
@@ -96,23 +95,36 @@ def check(pinned: str, policy: CodecPolicy, path: list[str] | None = None) -> No
     # <prefix>/external/ffmpeg (RECORD row ../../../external/ffmpeg/...); 3.0.0
     # ships none. A tarball there that the RECORD does not declare was left by
     # another install, such as the base image's copy.
-    record = installed[0].read_text("RECORD") or ""
+    rows = [
+        row
+        for row in csv.reader((installed[0].read_text("RECORD") or "").splitlines())
+        if row
+    ]
+    if not rows:
+        # pip and uv always write one. Without it, zero declared tarballs and
+        # zero on disk would pass vacuously.
+        raise GuardError(
+            f"{PACKAGE} has a missing or empty RECORD, so the tarball check "
+            f"would pass vacuously"
+        )
+    prefix = os.path.normpath(os.path.join(site, os.pardir, os.pardir, os.pardir))
+    external = os.path.join(prefix, "external", "ffmpeg")
+    # Paths under external/ffmpeg, not basenames, so a tarball left in another
+    # directory cannot stand in for the declared one.
     declared = sorted(
-        os.path.basename(row[0])
-        for row in csv.reader(record.splitlines())
-        if row and row[0].endswith((".tar.xz", ".tar.gz", ".tar.bz2"))
+        os.path.relpath(os.path.normpath(os.path.join(site, row[0])), external)
+        for row in rows
+        if row[0].endswith((".tar.xz", ".tar.gz", ".tar.bz2"))
     )
     if len(declared) > 1:
         raise GuardError(
             f"expected at most one source tarball in the RECORD, found {declared}"
         )
-    prefix = os.path.normpath(os.path.join(site, os.pardir, os.pardir, os.pardir))
-    external = os.path.join(prefix, "external", "ffmpeg")
+    # Walked, not globbed, for the same reason as the libraries above.
     tarballs = sorted(
-        os.path.basename(p)
-        for p in glob.glob(
-            os.path.join(external, "**", "ffmpeg-*.tar.*"), recursive=True
-        )
+        os.path.relpath(os.path.join(d, f), external)
+        for d, _, files in os.walk(external)
+        for f in fnmatch.filter(files, "ffmpeg-*.tar.*")
     )
     print("bundled FFmpeg source tarballs under", external, "->", tarballs)
     if tarballs != declared:

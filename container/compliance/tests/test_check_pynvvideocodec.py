@@ -57,8 +57,17 @@ def _install(
         (external / tarball).parent.mkdir(parents=True, exist_ok=True)
         (external / tarball).write_bytes(b"")
     rows = declared if declared is not None else tarballs
+    # pip lists every file it installs, so a real RECORD is never empty.
     (dist / "RECORD").write_text(
-        "".join(f"{os.path.relpath(external / t, site)},,\n" for t in rows)
+        "".join(
+            f"{os.path.relpath(p, site)},,\n"
+            for p in (
+                dist / "METADATA",
+                dist / "RECORD",
+                *(pkg / lib for lib in libs),
+                *(external / t for t in rows),
+            )
+        )
     )
     return site
 
@@ -117,6 +126,36 @@ def test_a_leftover_tarball_in_a_subdirectory_fails(tmp_path):
     # 2.x wheels put the tarball under external/ffmpeg/src/, so search below it.
     site = _install(tmp_path, tarballs=("src/ffmpeg-9.0.1.tar.xz",), declared=())
     with pytest.raises(GuardError, match="the RECORD declares"):
+        _check(site)
+
+
+def test_a_leftover_tarball_in_a_hidden_directory_fails(tmp_path):
+    # A recursive glob skips hidden directories.
+    site = _install(tmp_path, tarballs=(".old/ffmpeg-9.0.1.tar.xz",), declared=())
+    with pytest.raises(GuardError, match="the RECORD declares"):
+        _check(site)
+
+
+def test_a_tarball_elsewhere_does_not_stand_in_for_the_declared_one(tmp_path):
+    site = _install(
+        tmp_path,
+        tarballs=("old/ffmpeg-9.0.1.tar.xz",),
+        declared=("src/ffmpeg-9.0.1.tar.xz",),
+    )
+    with pytest.raises(GuardError, match="the RECORD declares"):
+        _check(site)
+
+
+@pytest.mark.parametrize("record", [None, ""], ids=["missing", "empty"])
+def test_a_missing_or_empty_record_fails(tmp_path, record):
+    # Otherwise the 3.0.0 layout, which passes.
+    site = _install(tmp_path, tarballs=())
+    path = site / f"PyNvVideoCodec-{PINNED}.dist-info" / "RECORD"
+    if record is None:
+        path.unlink()
+    else:
+        path.write_text(record)
+    with pytest.raises(GuardError, match="missing or empty RECORD"):
         _check(site)
 
 
