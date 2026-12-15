@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	controllerevents "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/events"
 	lpxcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/lpx"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gpu"
@@ -80,7 +81,7 @@ func (o DynamoModelSetupOptions) modelEndpointClient() *modelendpoint.Client {
 func SetupDynamoComponentDeployment(mgr ctrl.Manager, opts DynamoComponentDeploymentSetupOptions) error {
 	if err := (&DynamoComponentDeploymentReconciler{
 		Client:                mgr.GetClient(),
-		Recorder:              mgr.GetEventRecorder("dynamocomponentdeployment"),
+		Recorder:              controllerevents.NewRecorder(mgr.GetEventRecorder("dynamocomponentdeployment")),
 		Config:                opts.Config,
 		RuntimeConfig:         opts.RuntimeConfig,
 		DockerSecretRetriever: opts.DockerSecretRetriever,
@@ -96,7 +97,7 @@ func SetupDynamoGraphDeployment(mgr ctrl.Manager, opts DynamoGraphDeploymentSetu
 	}
 	if err := (&DynamoGraphDeploymentReconciler{
 		Client:                mgr.GetClient(),
-		Recorder:              mgr.GetEventRecorder("dynamographdeployment"),
+		Recorder:              controllerevents.NewRecorder(mgr.GetEventRecorder("dynamographdeployment")),
 		Config:                opts.Config,
 		RuntimeConfig:         opts.RuntimeConfig,
 		RestConfig:            mgr.GetConfig(),
@@ -112,7 +113,7 @@ func SetupDynamoGraphDeploymentScalingAdapter(mgr ctrl.Manager, opts SetupOption
 	if err := (&DynamoGraphDeploymentScalingAdapterReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),
-		Recorder:      mgr.GetEventRecorder("dgdscalingadapter"),
+		Recorder:      controllerevents.NewRecorder(mgr.GetEventRecorder("dgdscalingadapter")),
 		Config:        opts.Config,
 		RuntimeConfig: opts.RuntimeConfig,
 	}).SetupWithManager(mgr); err != nil {
@@ -125,7 +126,7 @@ func SetupDynamoGraphDeploymentRequest(mgr ctrl.Manager, opts DynamoGraphDeploym
 	if err := (&DynamoGraphDeploymentRequestReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
-		Recorder:                mgr.GetEventRecorder("dynamographdeploymentrequest"),
+		Recorder:                controllerevents.NewRecorder(mgr.GetEventRecorder("dynamographdeploymentrequest")),
 		Config:                  opts.Config,
 		RuntimeConfig:           opts.RuntimeConfig,
 		GPUDiscoveryCache:       opts.gpuDiscoveryCache(),
@@ -184,7 +185,7 @@ func SetupDynamoGraphDeploymentRunV1beta2(mgr ctrl.Manager, opts DynamoGraphDepl
 func SetupDynamoModel(mgr ctrl.Manager, opts DynamoModelSetupOptions) error {
 	if err := (&DynamoModelReconciler{
 		Client:         mgr.GetClient(),
-		Recorder:       mgr.GetEventRecorder("dynamomodel"),
+		Recorder:       controllerevents.NewRecorder(mgr.GetEventRecorder("dynamomodel")),
 		EndpointClient: opts.modelEndpointClient(),
 		Config:         opts.Config,
 		RuntimeConfig:  opts.RuntimeConfig,
@@ -197,7 +198,7 @@ func SetupDynamoModel(mgr ctrl.Manager, opts DynamoModelSetupOptions) error {
 func SetupFailoverCascade(mgr ctrl.Manager) error {
 	if err := (&failoverCascadeReconciler{
 		Client:   mgr.GetClient(),
-		recorder: mgr.GetEventRecorder("gms-failover-cascade"),
+		recorder: controllerevents.NewRecorder(mgr.GetEventRecorder("gms-failover-cascade")),
 	}).setupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create failover cascade controller: %w", err)
 	}
@@ -221,7 +222,7 @@ func SetupTopologyLabel(mgr ctrl.Manager, opts SetupOptions) error {
 		NodeReader:    mgr.GetAPIReader(),
 		Config:        opts.Config,
 		RuntimeConfig: opts.RuntimeConfig,
-		Recorder:      mgr.GetEventRecorder("topology-label"),
+		Recorder:      controllerevents.NewRecorder(mgr.GetEventRecorder("topology-label")),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create TopologyLabel controller: %w", err)
 	}

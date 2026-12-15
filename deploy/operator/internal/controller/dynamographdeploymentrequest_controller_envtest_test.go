@@ -34,6 +34,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	controllerevents "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/events"
 	commonController "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gpu"
@@ -4068,7 +4069,7 @@ var _ = Describe("DGDR Profiling Failure Attribution", func() {
 		reconciler = &DynamoGraphDeploymentRequestReconciler{
 			Client:    k8sClient,
 			APIReader: k8sClient,
-			Recorder:  recorder,
+			Recorder:  controllerevents.NewRecorder(recorder),
 			Config: &configv1alpha1.OperatorConfiguration{
 				Namespace: configv1alpha1.NamespaceConfiguration{
 					Restricted: envtestNamespace,
@@ -4521,7 +4522,7 @@ var _ = Describe("DGDR Profiling Failure Attribution", func() {
 	})
 
 	Context("Profiler failure reported in the output ConfigMap", func() {
-		It("Should cap the Event note and keep the full message in the conditions", func() {
+		It("Should cap the fake recorder note and keep the full message in persisted conditions", func() {
 			ctx := context.Background()
 			dgdr := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{
 				Name: "test-dgdr-long-profiler-error", Namespace: envtestNamespace,
@@ -4570,7 +4571,7 @@ var _ = Describe("DGDR Profiling Failure Attribution", func() {
 			Expect(recorder.Events).Should(HaveLen(1))
 			note, found := strings.CutPrefix(<-recorder.Events, corev1.EventTypeWarning+" "+MessageProfilingCheckFailed+" ")
 			Expect(found).Should(BeTrue())
-			Expect(len(note)).Should(BeNumerically("<=", commonController.MaxEventNoteBytes))
+			Expect(len(note)).Should(BeNumerically("<=", 1024))
 			Expect(utf8.ValidString(note)).Should(BeTrue())
 			Expect(strings.HasPrefix(fullMessage, note)).Should(BeTrue())
 			Expect(note).Should(HaveLen(1023))

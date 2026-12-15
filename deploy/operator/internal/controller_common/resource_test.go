@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
+	controllerevents "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/events"
 	"github.com/bsm/gomega"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/events"
@@ -1304,6 +1305,7 @@ func TestSyncResourceDeleteUsesObservedPreconditions(t *testing.T) {
 }
 
 func TestSyncResourceCapsEventNote(t *testing.T) {
+	t.Log("Set up a failed create with a long multibyte diagnostic and a wrapped fake recorder")
 	g := gomega.NewGomegaWithT(t)
 	scheme := runtime.NewScheme()
 	g.Expect(corev1.AddToScheme(scheme)).To(gomega.Succeed())
@@ -1318,8 +1320,9 @@ func TestSyncResourceCapsEventNote(t *testing.T) {
 		}).
 		Build()
 	recorder := events.NewFakeRecorder(16)
-	r := syncResourceTestReconciler{Client: kubeClient, recorder: recorder}
+	r := syncResourceTestReconciler{Client: kubeClient, recorder: controllerevents.NewRecorder(recorder)}
 
+	t.Log("A failed create returns the full error and records a bounded note")
 	_, _, err := SyncResource(
 		context.Background(),
 		r,
@@ -1330,11 +1333,12 @@ func TestSyncResourceCapsEventNote(t *testing.T) {
 	)
 	g.Expect(err).To(gomega.MatchError(createErr))
 
+	t.Log("The fake recorder note fits the byte limit and keeps whole characters")
 	g.Expect(recorder.Events).To(gomega.HaveLen(1))
 	note, found := strings.CutPrefix(<-recorder.Events, corev1.EventTypeWarning+" CreateConfigMap ")
 	g.Expect(found).To(gomega.BeTrue())
 	full := "Failed to create ConfigMap default: " + createErr.Error()
-	g.Expect(len(note)).To(gomega.BeNumerically("<=", MaxEventNoteBytes))
+	g.Expect(len(note)).To(gomega.BeNumerically("<=", 1024))
 	g.Expect(utf8.ValidString(note)).To(gomega.BeTrue())
 	g.Expect(strings.HasPrefix(full, note)).To(gomega.BeTrue())
 	g.Expect(note).To(gomega.HavePrefix("Failed to create "))

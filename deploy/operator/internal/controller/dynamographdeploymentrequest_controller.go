@@ -522,7 +522,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) handlePendingPhase(ctx context.
 
 		// Validate the spec
 		if err := r.validateSpec(ctx, dgdr); err != nil {
-			r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, nvidiacomv1beta1.EventReasonValidationFailed, "Validate", "%s", commonController.EventNote(err.Error()))
+			r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, nvidiacomv1beta1.EventReasonValidationFailed, "Validate", "%s", err.Error())
 			return r.updatePhaseWithCondition(ctx, dgdr, nvidiacomv1beta1.DGDRPhaseFailed, nvidiacomv1beta1.ConditionTypeValidation, metav1.ConditionFalse, nvidiacomv1beta1.EventReasonValidationFailed, err.Error())
 		}
 
@@ -549,7 +549,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) handlePendingPhase(ctx context.
 	// Create profiling job (online or AIC)
 	waitForObservation, err := r.createProfilingJob(ctx, dgdr)
 	if err != nil {
-		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, nvidiacomv1beta1.EventReasonProfilingJobFailed, "Create", "%s", commonController.EventNote(err.Error()))
+		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, nvidiacomv1beta1.EventReasonProfilingJobFailed, "Create", "%s", err.Error())
 		return r.updatePhaseWithCondition(ctx, dgdr, nvidiacomv1beta1.DGDRPhaseFailed, nvidiacomv1beta1.ConditionTypeProfiling, metav1.ConditionFalse, MessageJobCreationFailed, err.Error())
 	}
 	if waitForObservation {
@@ -665,7 +665,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) handleProfilingPhase(ctx contex
 	// Note: We watch the Job via Owns(), so we'll be triggered automatically on Job changes
 	completed, err := r.checkProfilingJobStatus(ctx, dgdr)
 	if err != nil {
-		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, MessageProfilingCheckFailed, "Get", "%s", commonController.EventNote(err.Error()))
+		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, MessageProfilingCheckFailed, "Get", "%s", err.Error())
 		// Job failed - keep profilingPhase set so users can see where it died.
 		// profilingPhase is already current: set to Initializing on entry,
 		// then updated by updateProfilingSubPhase() above (reads output ConfigMap).
@@ -724,8 +724,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) handleProfilingPhase(ctx contex
 			Reason:             failureReason,
 			Message:            failureMessage,
 		})
-		// Only the Event's copy is cut; the conditions above keep the full message.
-		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, MessageProfilingCheckFailed, "Get", "%s", commonController.EventNote(failureMessage))
+		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, MessageProfilingCheckFailed, "Get", "%s", failureMessage)
 		if err := r.Status().Update(ctx, dgdr); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -743,7 +742,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) handleProfilingPhase(ctx contex
 			return ctrl.Result{}, err
 		}
 		dgdr.ClearProfilingPhase()
-		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, MessageGenerationFailed, "Update", "%s", commonController.EventNote(err.Error()))
+		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, MessageGenerationFailed, "Update", "%s", err.Error())
 		return r.updatePhaseWithCondition(ctx, dgdr, nvidiacomv1beta1.DGDRPhaseFailed, nvidiacomv1beta1.ConditionTypeSpecGenerated, metav1.ConditionFalse, MessageGenerationFailed, err.Error())
 	}
 	dgdr.ClearProfilingPhase()
@@ -767,7 +766,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) handleProfilingPhase(ctx contex
 		logger.Error(err, "Failed to create additional resources after profiling")
 		// Don't fail the DGDR, just log the error - ConfigMaps can be created manually
 		r.Recorder.Eventf(dgdr, nil, corev1.EventTypeWarning, "ConfigMapCreationFailed", "Create",
-			"%s", commonController.EventNote(fmt.Sprintf("Failed to create ConfigMaps from profiling output: %v", err)))
+			"Failed to create ConfigMaps from profiling output: %v", err)
 	}
 
 	// If autoApply is enabled, transition to Deploying phase
@@ -865,7 +864,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) handleDeployingPhase(ctx contex
 		condMessage = fmt.Sprintf("DGD %s is in %s state", dgd.Name, string(dgd.Status.State))
 
 		for _, errMsg := range r.getDGDPodImagePullErrors(ctx, dgdr.Namespace, dgd.Name) {
-			r.Recorder.Eventf(dgdr, dgd, corev1.EventTypeWarning, nvidiacomv1beta1.EventReasonImagePullFailed, "Get", "%s", commonController.EventNote(errMsg))
+			r.Recorder.Eventf(dgdr, dgd, corev1.EventTypeWarning, nvidiacomv1beta1.EventReasonImagePullFailed, "Get", "%s", errMsg)
 		}
 	}
 
@@ -1025,7 +1024,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) createDGD(ctx context.Context, 
 			logger.Info("DGD already exists, requeueing for identity confirmation")
 			return ctrl.Result{RequeueAfter: dgdCollisionRequeueDelay}, nil
 		}
-		r.Recorder.Eventf(dgdr, dgd, corev1.EventTypeWarning, MessageDeploymentCreationFailed, "Create", "%s", commonController.EventNote(err.Error()))
+		r.Recorder.Eventf(dgdr, dgd, corev1.EventTypeWarning, MessageDeploymentCreationFailed, "Create", "%s", err.Error())
 		// Admission webhook denials and other permanent API rejections (400/403/422)
 		// will never succeed on retry — surface them as a terminal failure instead of
 		// looping forever.
@@ -1162,7 +1161,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) failDeploymentNameCollision(
 	if err != nil {
 		return result, err
 	}
-	r.Recorder.Eventf(dgdr, liveDGD, corev1.EventTypeWarning, ReasonDeploymentNameCollision, "Get", "%s", commonController.EventNote(message))
+	r.Recorder.Eventf(dgdr, liveDGD, corev1.EventTypeWarning, ReasonDeploymentNameCollision, "Get", "%s", message)
 
 	return result, nil
 }

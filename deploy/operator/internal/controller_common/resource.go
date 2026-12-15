@@ -364,8 +364,7 @@ func recordResourceEvent(
 	args ...any,
 ) {
 	if recorder := r.GetRecorder(); recorder != nil {
-		// Cap the formatted note: errors in args can make it longer than the API server accepts.
-		recorder.Eventf(object, nil, eventType, reason, action, "%s", EventNote(fmt.Sprintf(messageFmt, args...)))
+		recorder.Eventf(object, nil, eventType, reason, action, messageFmt, args...)
 	}
 }
 
