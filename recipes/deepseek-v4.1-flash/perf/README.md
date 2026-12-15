@@ -24,6 +24,19 @@ Set `ENDPOINT` and `CONCURRENCY` in [`perf.yaml`](perf.yaml):
 Run one target per namespace. The benchmark Job is scheduled on the same node
 as the frontend.
 
+### GB300 sidecar recipe
+
+The [vLLM GB300 sidecar recipe](../vllm/disagg-gb300-agentic-sidecar/)
+reproduces the InferenceX AgentX point at concurrency 6600. To compare
+throughput with InferenceX, which fixes DSpark's acceptance length at 3.51
+(5 draft tokens, thinking on), use the commented `--speculative-config` line in
+`kustomize/base/deploy.yaml`, with
+`"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.51`, in
+place of the active one on both workers before deploying.
+
+Drafts are then accepted synthetically, so responses are not real text. Keep
+the active line for serving.
+
 ## Performance Targets
 
 The benchmark targets are:

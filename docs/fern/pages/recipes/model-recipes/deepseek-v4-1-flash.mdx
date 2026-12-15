@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "DeepSeek-V4.1-Flash"
-subtitle: "Serve DeepSeek-V4.1-Flash with Dynamo on B200, GB200, and H200 using aggregated or disaggregated workers."
+subtitle: "Serve DeepSeek-V4.1-Flash with Dynamo on B200, GB200, GB300, and H200 using aggregated or disaggregated workers."
 ---
 
 import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes use eight GPUs, sparse-indexer logits, and DSpark speculative decoding. H200 uses eight GPUs, with CUTLASS MoE, EPLB, and DSpark-3. SGLang recipes are also available for GB200.
+Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes use eight GPUs, sparse-indexer logits, and DSpark speculative decoding. H200 uses eight GPUs, with CUTLASS MoE, EPLB, and DSpark-3. On GB300, a 30-GPU vLLM recipe runs the stock vLLM image beside the Dynamo sidecar, with seven DEP2 prefill workers and one DEP16 decode worker. SGLang recipes are also available for GB200.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -24,6 +24,8 @@ Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes u
 <span className="dynamo-target-picker-dim">GPU</span>
 <input type="radio" id="recipe-sku-gb200" name="recipe-sku" value="gb200" defaultChecked />
 <label htmlFor="recipe-sku-gb200">GB200</label>
+<input type="radio" id="recipe-sku-gb300" name="recipe-sku" value="gb300" />
+<label htmlFor="recipe-sku-gb300">GB300</label>
 <input type="radio" id="recipe-sku-b200" name="recipe-sku" value="b200" />
 <label htmlFor="recipe-sku-b200">B200</label>
 <input type="radio" id="recipe-sku-h200" name="recipe-sku" value="h200" />
@@ -47,6 +49,18 @@ Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes u
 <span><b>GPUs</b> 8x GB200</span>
 <span><b>Layout</b> One TP4 prefill worker and one TP4 decode worker</span>
 <span><b>Configuration</b> MXFP4 sparse-indexer KV and sparse-indexer logits</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+<span><b>Status</b> No aggregated GB300 recipe. Select Disaggregated.</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+<span><b>Model</b> deepseek-ai/DeepSeek-V4.1-Flash</span>
+<span><b>GPUs</b> 30x GB300</span>
+<span><b>Layout</b> Seven DEP2 prefill workers and one DEP16 decode worker across four Pods</span>
+<span><b>Configuration</b> Dynamo sidecar beside the stock vLLM image, NIXL over MNNVL, host-memory prefix cache</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="gb300" data-variant="agg disagg">
+<span><b>Status</b> No SGLang recipe for GB300. Select vLLM.</span>
 </div>
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="b200" data-variant="agg">
 <span><b>Model</b> deepseek-ai/DeepSeek-V4.1-Flash</span>
@@ -94,21 +108,36 @@ Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes u
 
 ## Prerequisites
 
+<div data-sku="gb200 b200 h200">
+
 - A Kubernetes cluster with a compatible Dynamo operator and eight B200, GB200, or H200 GPUs.
 - Per frontend: 16 CPU cores and 128 GiB of host memory on B200/GB200, or 4 CPU cores and 8 GiB on H200.
 - Per worker: four GPUs, 16 CPU cores, 512 GiB of host memory, 64 GiB of ephemeral storage, and capacity for a 200 GiB shared-memory volume.
-- A populated ReadWriteMany model-cache PVC, referenced as `shared-model-cache` by the recipes.
 
 The worker memory and shared-memory requests match the tested configuration.
 
-<div data-recipe-framework="vllm">
+</div>
+
+<div data-sku="gb300">
+
+- A Kubernetes cluster with Dynamo operator 1.7.0 or later, for multinode sidecar roles, and 30 GB300 GPUs on ARM64 nodes in one NVLink domain.
+- Per frontend: 16 CPU cores and 128 GiB of host memory.
+- Per prefill Pod (seven): two GPUs, 48 CPU cores, 400 GiB of host memory, 64 GiB of ephemeral storage, and a 96 GiB shared-memory volume. Each prefill rank keeps a 170 GiB prefix cache in host memory.
+- Per decode Pod (four): four GPUs, 120 CPU cores, 600 GiB of host memory, 64 GiB of ephemeral storage, and a 96 GiB shared-memory volume.
+- Each worker Pod also runs the Dynamo sidecar, which requests 4 CPU cores and 16 GiB of host memory.
+
+</div>
+
+- A populated ReadWriteMany model-cache PVC, referenced as `shared-model-cache` by the recipes.
+
+<div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
 
 - Kustomize v5.8.1 and a filled [cluster Kustomization](https://github.com/ai-dynamo/dynamo/blob/main/recipes/templates/kustomize/README.md) for placement, cache binding, registry credentials, and networking.
 - ARM64 worker nodes for GB200 or AMD64 worker nodes for B200/H200.
 
 </div>
 
-<div data-recipe-framework="vllm" data-variant="disagg">
+<div data-recipe-framework="vllm" data-sku="gb200 b200 h200" data-variant="disagg">
 
 - The recipe Kustomization supplies UCX transport settings. For B200 and GB200,
   add the cluster's RDMA device and interface settings.
@@ -125,7 +154,7 @@ The worker memory and shared-memory requests match the tested configuration.
 
 </div>
 
-<div data-sku="gb200" data-variant="disagg">
+<div data-sku="gb200 gb300" data-variant="disagg">
 
 - NVIDIA DRA and ComputeDomain support, with the workers placed in one NVLink clique.
 
@@ -140,7 +169,7 @@ export NAMESPACE=your-namespace
 export CLUSTER_CONFIG=/path/to/your/filled-cluster-kustomization
 ```
 
-<div data-recipe-framework="vllm">
+<div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
 
 Render the selected configuration to a local file:
 
@@ -200,7 +229,34 @@ kustomize build recipes/deepseek-v4.1-flash/vllm/disagg-b200-agentic > "${CLUSTE
 [Source Kustomization](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/vllm/disagg-b200-agentic/kustomization.yaml)
 
 </div>
-<div data-recipe-framework="vllm">
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+
+The 14 prefill ranks share the Engram embedding and meet once, at startup,
+through `/shared-model-cache/.dsv41-flash-vllm-gb300-engram-peers`. No prefill
+worker can rejoin alone. Before each deployment, delete that file from the model
+cache, and restart all prefill Pods together.
+
+```bash
+kubectl apply -f recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/deploy-generic.yaml -n "${NAMESPACE}"
+```
+
+[Source Kustomization](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/kustomization.yaml)
+
+The manifest sets no node placement, registry credentials, or PVC binding. Add
+them with your own Kustomization over `kustomize/overlays/generic`.
+
+Each prefill Pod claims its own ComputeDomain channel, and the NVIDIA DRA driver
+provides one channel per node, so as written the seven prefill Pods use seven
+nodes (11 GB300 nodes in all). To place two prefill workers per node, as
+InferenceX does (eight nodes), split `PrefillWorker` into one component per node
+and give each pair a shared, named ResourceClaim. The published result used
+that placement.
+
+Weight loading and kernel autotuning exceed vLLM's default 10-minute engine
+timeout, so the recipe allows up to two hours for startup.
+
+</div>
+<div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
 
 Use the [cluster Kustomization guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/templates/kustomize/README.md) to configure node placement, registry access, model storage, and networking. Set its single `resources` entry to `recipe.yaml`, then apply:
 
@@ -248,6 +304,14 @@ kubectl port-forward svc/dsv41-flash-vllm-gb200-agg-agentic-frontend 8000:8000 -
 
 ```bash
 kubectl port-forward svc/dsv41-flash-vllm-gb200-disagg-agentic-frontend 8000:8000 -n "${NAMESPACE}"
+```
+
+</div>
+
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+
+```bash
+kubectl port-forward svc/dsv41-flash-vllm-gb300-disagg-agentic-frontend 8000:8000 -n "${NAMESPACE}"
 ```
 
 </div>
@@ -317,7 +381,28 @@ For disaggregated SGLang, HTTP 200 can still contain `content: null` and zero co
 
 ## Measured Performance
 
-<div data-recipe-framework="vllm">
+<div data-recipe-framework="vllm" data-sku="gb300">
+
+Results for the InferenceX AgentX workload: the public multi-turn coding-agent
+trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s, with mean
+input of 141,570 tokens and mean output of 1,028 tokens. The run used the
+InferenceX AgentX harness with DSpark's acceptance length fixed at 3.51, as
+InferenceX measures it, and two prefill workers per node.
+
+| Workload | Recipe | Framework | SKU | Concurrency | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) | TTFT P90 (ms) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Agentic (AgentX coding-agent trace) | Disaggregated (7 DEP2 prefill, 1 DEP16 decode; Dynamo sidecar) | vLLM | GB300 | 6,600 | 8,558 | 149.08 | 2,329 | 8,519 |
+
+Total throughput, input included, was 1,187,362 tok/s/GPU. The
+[InferenceX run of the same configuration on Slurm](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/43089248484)
+measured 8,419 output tok/s/GPU, 149.47 tok/s per user, and TTFT P50/P90 of
+2,651/9,822 ms.
+
+[Benchmark notes](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/perf/README.md#gb300-sidecar-recipe).
+
+</div>
+
+<div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
 
 Results for the agentic workload (64K input tokens, 400 output tokens), using
 eight B200, GB200, or H200 GPUs. Output throughput includes reasoning tokens.
@@ -350,7 +435,35 @@ No published benchmark results.
 
 ## Configurations
 
-<div data-recipe-framework="vllm">
+<div data-recipe-framework="vllm" data-sku="gb300">
+
+The GB300 recipe ports the InferenceX AgentX configuration at concurrency 6600
+from Slurm to Kubernetes without changing engine settings. Each worker Pod runs
+`vllm serve` with vLLM's gRPC server as the `main` container, and the Dynamo
+sidecar as a native sidecar container that reaches it on loopback. The Dynamo
+sidecar handles the `deepseek_v41` reasoning and tool-call parsing.
+
+| Setting | Prefill (7 workers) | Decode (1 worker) |
+| --- | --- | --- |
+| Parallelism | DEP2: TP1, DP2, expert parallel | DEP16 over four Pods: TP1, DP16, expert parallel, hybrid load-balanced DP |
+| Speculative decoding | DSpark, 5 draft tokens | DSpark, 5 draft tokens, fused Markov |
+| MoE backend | `deep_gemm_mega_moe` | `deep_gemm_mega_moe` |
+| Attention backend | `FLASHMLA_MEGA_ATTN_DSV41`, MXFP4 indexer KV, sparse logits | `FLASHMLA_MEGA_ATTN_DSV41`, MXFP4 indexer KV, sparse logits |
+| KV cache dtype | `fp8` | `fp8` |
+| EPLB | `symm_mem`, 2 redundant experts | `symm_mem`, 16 redundant experts |
+| Max context tokens | 1,048,576 | 1,048,576 |
+| Max sequences | 64 | 128 |
+| Max batched tokens | 32,768 | 1,280 |
+| Prefix caching | On, plus a 170 GiB host-memory tier per rank | Off |
+| KV transfer | NIXL push over UCX `cuda_ipc` across MNNVL | NIXL consumer |
+
+The frontend routes prefill with KV-aware routing and soft session affinity
+(4-hour TTL), predicting cache state from its own routing decisions rather than
+engine KV events, and sends decode to the least-loaded DP rank.
+
+</div>
+
+<div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
 
 All vLLM targets use expert parallelism, expert load balancing (EPLB), KV-aware
 routing, and DSpark with three draft tokens and block verification. Adaptive
