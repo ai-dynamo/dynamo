@@ -139,7 +139,6 @@ def test_glm_launcher_checks_processor_before_workers(
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "PYTHONPATH": f"{tmp_path}:{root / 'components/src'}",
         "VLLM_EXTRA_ARGS": "",
-        # Compatible builds stop at the existing port guard, before spawning.
         "DYN_MANAGED_PORTS": "1",
         "DYN_SYSTEM_PORT1": "",
         "NUM_WORKERS": "1",
