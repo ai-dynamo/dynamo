@@ -939,7 +939,10 @@ async fn engine_loss_withdraws_worker_and_fails_the_process() {
 async fn vllm_withdrawn_readiness_leaves_routing_and_returns() {
     tokio::time::timeout(
         Duration::from_secs(60),
-        withdrawn_readiness_leaves_routing_and_returns(RouterMode::RoundRobin),
+        withdrawn_readiness_leaves_routing_and_returns(
+            RouterMode::RoundRobin,
+            HowWithdrawn::NotServing,
+        ),
     )
     .await
     .expect("process scenario exceeded its overall deadline");
@@ -949,17 +952,44 @@ async fn vllm_withdrawn_readiness_leaves_routing_and_returns() {
 async fn vllm_withdrawn_readiness_leaves_kv_routing_and_returns() {
     tokio::time::timeout(
         Duration::from_secs(60),
-        withdrawn_readiness_leaves_routing_and_returns(RouterMode::KV),
+        withdrawn_readiness_leaves_routing_and_returns(RouterMode::KV, HowWithdrawn::NotServing),
     )
     .await
     .expect("process scenario exceeded its overall deadline");
 }
 
+#[tokio::test]
+async fn vllm_unreadable_readiness_leaves_routing_and_returns() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        withdrawn_readiness_leaves_routing_and_returns(
+            RouterMode::RoundRobin,
+            HowWithdrawn::Unreadable,
+        ),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HowWithdrawn {
+    /// vLLM reports `readiness` NOT_SERVING.
+    NotServing,
+    /// vLLM's `readiness` service is gone, so the open watch ends and
+    /// reopening it fails: the sidecar cannot read readiness, while
+    /// vLLM's overall health stays SERVING.
+    Unreadable,
+}
+
 /// A vLLM engine that withdraws readiness (paused, asleep, or faulted under
-/// fault tolerance, for example) leaves routing while the sidecar keeps
-/// running, and serves again once readiness returns. The model card stays, so
-/// the frontend answers 503 for the model meanwhile, not 404.
-async fn withdrawn_readiness_leaves_routing_and_returns(router_mode: RouterMode) {
+/// fault tolerance, for example), or whose readiness service is gone, leaves
+/// routing while the sidecar keeps running, and serves again once readiness
+/// returns. The model card stays, so the frontend answers 503 for the model
+/// meanwhile, not 404.
+async fn withdrawn_readiness_leaves_routing_and_returns(
+    router_mode: RouterMode,
+    how: HowWithdrawn,
+) {
     let env = Environment::new().await;
     let control = Controller::default();
     let mut peer = vllm::Fixture::start(
@@ -975,7 +1005,10 @@ async fn withdrawn_readiness_leaves_routing_and_returns(router_mode: RouterMode)
     let frontend = Frontend::start_with_router_mode(&env, router_mode).await;
     healthy::<vllm::Fixture>(&env, &router, &control, "before-withdrawal").await;
 
-    peer.set_readiness(false).await;
+    match how {
+        HowWithdrawn::NotServing => peer.set_readiness(false).await,
+        HowWithdrawn::Unreadable => peer.remove_readiness().await,
+    }
     bounded("withdrawn readiness leaves routing", async {
         while !env.registrations("backend").await.is_empty()
             || router.selectable_worker_ids().is_ok()
