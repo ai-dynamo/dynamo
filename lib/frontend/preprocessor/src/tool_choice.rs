@@ -1028,6 +1028,11 @@ fn forced_choice_keeps_native_format(
     unified_family: Option<&str>,
     tool_choice: &ToolChoice,
 ) -> bool {
+    // TODO(parser removal): move reasoning-only kimi_k25's guided-JSON fallback
+    // to frontend-crates selector guidance; the kimi_k2 alias must not remove it.
+    if tool_call_parser.is_none() && reasoning_parser == Some("kimi_k25") {
+        return false;
+    }
     requires_native_tool_call_format(
         unified_family.or(tool_call_parser).or(reasoning_parser),
         tool_choice,
@@ -2920,6 +2925,26 @@ mod tests {
         for (tool, reasoning, choice, expected) in [
             (
                 None,
+                "kimi_k25",
+                json!("required"),
+                GuidedToolConstraint::GuidedJsonRequired,
+            ),
+            (
+                None,
+                "kimi_k25",
+                json!({"type": "function", "function": {"name": "get_weather"}}),
+                GuidedToolConstraint::GuidedJsonNamed {
+                    tool_name: "get_weather".into(),
+                },
+            ),
+            (
+                None,
+                "kimi_k2",
+                json!("required"),
+                GuidedToolConstraint::None,
+            ),
+            (
+                None,
                 "kimi_k3",
                 json!({"type": "function", "function": {"name": "get_weather"}}),
                 GuidedToolConstraint::None,
@@ -2958,7 +2983,7 @@ mod tests {
             );
             assert_eq!(
                 guided.and_then(|guided| guided.json.as_ref()).is_some(),
-                expected == GuidedToolConstraint::GuidedJsonRequired
+                expected.installs_guided_json()
             );
         }
     }
