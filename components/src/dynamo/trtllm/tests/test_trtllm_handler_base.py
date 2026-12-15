@@ -3274,6 +3274,117 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:1421",
+                "maxProperties must be a non-negative integer",
+            ),
+            {"json": {"type": "object", "maxProperties": 2147483648}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1411",
+                "minProperties must be a non-negative integer",
+            ),
+            {"json": {"type": "object", "minProperties": 2147483648}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {
+                "json": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 5, "maxLength": 1},
+                        {"type": "integer"},
+                    ]
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "optional": {"type": "string", "minLength": 5, "maxLength": 1}
+                    },
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {"json": {"type": ["string", "integer"], "minLength": 5, "maxLength": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1466", "enum array must not be empty"
+            ),
+            {"json": {"anyOf": [{"enum": []}, {"type": "integer"}]}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {"json": {"type": "string", "minLength": 5, "maxLength": 1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minProperties is greater than the number of properties,"
+                " but additional properties aren't allowed: 1 > 0",
+            ),
+            {"json": {"type": "object", "minProperties": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minProperties is greater than the number of properties,"
+                " but additional properties aren't allowed: 1 > 0",
+            ),
+            {
+                "json": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": False,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minItems is greater than the number of prefixItems,"
+                " but additional items are not allowed: 1 > 0",
+            ),
+            {"json": {"type": "array", "minItems": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minItems is greater than the number of prefixItems,"
+                " but additional items are not allowed: 1 > 0",
+            ),
+            {"json": {"type": "array", "minItems": 1, "items": False}},
+            True,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:1136", "maxLength must be an integer"
             ),
             {"json": {"type": "string", "maxLength": 2.0}},
@@ -3355,6 +3466,17 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "empty-enum",
         "non-array-prefix-items",
         "negative-max-properties",
+        "overflowing-max-properties",
+        "overflowing-min-properties",
+        "contradictory-any-of-branch",
+        "contradictory-optional-property",
+        "contradictory-one-type-of-many",
+        "empty-enum-in-any-of",
+        "contradictory-root-string",
+        "open-object-strict-mode",
+        "closed-object-contradiction",
+        "open-array-strict-mode",
+        "closed-array-contradiction",
         "whole-number-float-bound",
         "boolean-property-names",
         "false-prefix-item",
