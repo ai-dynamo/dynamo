@@ -32,7 +32,8 @@ throughput with InferenceX, which fixes DSpark's acceptance length at 3.51
 (5 draft tokens, thinking on), use the commented `--speculative-config` line in
 `kustomize/base/deploy.yaml`, with
 `"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.51`, in
-place of the active one on both workers before deploying.
+place of the active one on both workers, then deploy the rendered output:
+`kustomize build recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/kustomize/overlays/generic | kubectl apply -n "${NAMESPACE}" -f -`.
 
 Drafts are then accepted synthetically, so responses are not real text. Keep
 the active line for serving.

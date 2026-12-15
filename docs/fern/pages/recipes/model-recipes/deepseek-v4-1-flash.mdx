@@ -120,11 +120,12 @@ The worker memory and shared-memory requests match the tested configuration.
 
 <div data-sku="gb300">
 
-- A Kubernetes cluster with Dynamo operator 1.7.0 or later, for multinode sidecar roles, and 30 GB300 GPUs on ARM64 nodes in one NVLink domain.
+- A Kubernetes cluster with Dynamo operator 1.7.0 or later, for multinode sidecar roles, and 30 GB300 GPUs on ARM64 nodes in one NVLink domain: 11 nodes as written, or 8 with two prefill workers per node.
 - Per frontend: 16 CPU cores and 128 GiB of host memory.
 - Per prefill Pod (seven): two GPUs, 48 CPU cores, 400 GiB of host memory, 64 GiB of ephemeral storage, and a 96 GiB shared-memory volume. Each prefill rank keeps a 170 GiB prefix cache in host memory.
 - Per decode Pod (four): four GPUs, 120 CPU cores, 600 GiB of host memory, 64 GiB of ephemeral storage, and a 96 GiB shared-memory volume.
 - Each worker Pod also runs the Dynamo sidecar, which requests 4 CPU cores and 16 GiB of host memory.
+- Kustomize v5.8.1 and your own Kustomization over `kustomize/overlays/generic`, if the cluster needs node placement, registry credentials, or PVC binding.
 
 </div>
 
@@ -240,16 +241,38 @@ through the standard recipe QA or SLA validation.
 The 14 prefill ranks share the Engram embedding and meet once, at startup,
 through `/shared-model-cache/.dsv41-flash-vllm-gb300-engram-peers`. No prefill
 worker can rejoin alone. Before each deployment, delete that file from the model
-cache, and restart all prefill Pods together.
+cache. A one-off Pod works even when no other Pod mounts the cache:
+
+```bash
+kubectl run engram-cleanup -n "${NAMESPACE}" --rm -i --restart=Never --image=busybox \
+  --overrides='{"spec":{"volumes":[{"name":"cache","persistentVolumeClaim":{"claimName":"shared-model-cache"}}],"containers":[{"name":"engram-cleanup","image":"busybox","command":["rm","-f","/shared-model-cache/.dsv41-flash-vllm-gb300-engram-peers"],"volumeMounts":[{"name":"cache","mountPath":"/shared-model-cache"}]}]}}'
+```
+
+`deploy-generic.yaml` sets no node placement, registry credentials, or PVC
+binding. If your cluster needs none of these, apply it as is:
 
 ```bash
 kubectl apply -f recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/deploy-generic.yaml -n "${NAMESPACE}"
 ```
 
+Otherwise, write your own Kustomization with
+`recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/kustomize/overlays/generic`
+as its resource, add those settings to it, and apply its output:
+
+```bash
+set -o pipefail
+kustomize build <your-kustomization> | kubectl apply -n "${NAMESPACE}" -f -
+```
+
 [Source Kustomization](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/kustomization.yaml)
 
-The manifest sets no node placement, registry credentials, or PVC binding. Add
-them with your own Kustomization over `kustomize/overlays/generic`.
+To restart the prefill workers, run the cleanup Pod again, then delete every
+prefill Pod at once. The operator recreates them, and they form a new peer group:
+
+```bash
+kubectl delete pod -n "${NAMESPACE}" \
+  -l nvidia.com/dynamo-graph-deployment-name=dsv41-flash-vllm-gb300-disagg-agentic,nvidia.com/dynamo-component=PrefillWorker
+```
 
 Each prefill Pod claims its own ComputeDomain channel, and the NVIDIA DRA driver
 provides one channel per node, so as written the seven prefill Pods use seven
@@ -259,12 +282,14 @@ and give each pair a shared, named ResourceClaim. The published result used
 that placement.
 
 Weight loading and kernel autotuning exceed vLLM's default 10-minute engine
-timeout, so the recipe allows up to two hours for startup.
+timeout, so the recipe raises it to one hour (`VLLM_ENGINE_READY_TIMEOUT_S=3600`,
+with the same deadline on the sidecar) and gives the startup probe up to two hours.
 
 By default, Kubernetes restarts only the container that exits: the engine
 (`main`) or the sidecar (`runtime`). To restart every container of a worker Pod
 in place when either one exits with an error, apply `deploy-restart-together.yaml`
-instead. It needs Kubernetes 1.36 or later, or 1.35 with the
+instead, or use `kustomize/overlays/restart-together` as your Kustomization's
+resource. It needs Kubernetes 1.36 or later, or 1.35 with the
 `RestartAllContainersOnContainerExits` feature gate; see
 [Restart the Engine and Sidecar Together](../../kubernetes/model-deployment/migrate-to-sidecar-backends.md#restart-the-engine-and-sidecar-together).
 
@@ -274,7 +299,7 @@ kubectl apply -f recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/d
 
 The measured run used `deploy-generic.yaml`. Either way, a restarted prefill
 engine cannot rejoin the Engram peer group alone: delete the peer file and
-restart all prefill Pods together.
+restart all prefill Pods together, with the commands above.
 
 </div>
 <div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
@@ -408,7 +433,11 @@ Results for the InferenceX AgentX workload: the public multi-turn coding-agent
 trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s, with mean
 input of 141,570 tokens and mean output of 1,028 tokens. The run used the
 InferenceX AgentX harness with DSpark's acceptance length fixed at 3.51, as
-InferenceX measures it, and two prefill workers per node.
+InferenceX measures it, and two prefill workers per node; the checked-in
+manifest uses real acceptance and one prefill worker per node. The run served
+checkpoint snapshot `314113f8a7dadb388215396ba5fbee2c610a04d6`, and its
+frontend and sidecar were Dynamo nightly `20261211-e7ebd6f`, because the 1.8.0
+images were not yet published.
 
 | Workload | Recipe | Framework | SKU | Concurrency | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) | TTFT P90 (ms) |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
