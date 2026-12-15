@@ -464,11 +464,11 @@ func TestEnvtestCandidateHuggingFaceTokenOverrides(t *testing.T) {
 	customToken := corev1.EnvVar{
 		Name: "HF_TOKEN",
 		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: "private-token"}, Key: "access-token",
+			Name: "private-token", Key: "access-token",
 		}},
 	}
 	configSource := corev1.EnvFromSource{ConfigMapRef: &corev1.ConfigMapEnvSource{
-		LocalObjectReference: corev1.LocalObjectReference{Name: "worker-config"},
+		Name: "worker-config",
 	}}
 	const keyRef = `[{"name":"HF_TOKEN","valueFrom":{"secretKeyRef":{"name":"private-token","key":"access-token"}}}]`
 	const componentOverride = `{"components":[{"name":"worker","podTemplate":{"spec":{"containers":[{"name":"main",%s}]}}}]}`
@@ -512,7 +512,7 @@ func TestEnvtestCandidateHuggingFaceTokenOverrides(t *testing.T) {
 			specOverride: fmt.Sprintf(componentOverride, `"envFrom":[{"secretRef":{"name":"private-token"}}]`),
 			frontendEnv:  []corev1.EnvVar{defaultToken},
 			workerEnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{Name: "private-token"},
+				Name: "private-token",
 			}}},
 		},
 		{
@@ -520,7 +520,7 @@ func TestEnvtestCandidateHuggingFaceTokenOverrides(t *testing.T) {
 			specOverride: fmt.Sprintf(componentOverride, `"envFrom":[{"secretRef":{"name":"hf-token-secret"}},{"configMapRef":{"name":"worker-config"}}]`),
 			frontendEnv:  []corev1.EnvVar{defaultToken},
 			workerEnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{Name: "hf-token-secret"},
+				Name: "hf-token-secret",
 			}}, configSource},
 		},
 	}
