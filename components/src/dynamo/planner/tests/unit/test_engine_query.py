@@ -917,7 +917,7 @@ def test_aggregated_decode_uses_learned_prefill_mix():
         worker_type="aggregated",
         estimate=lambda _metrics: 12.0,
     )
-    model.tune_with_fpms(
+    model._prefill_workload.observe_iterations(
         [
             [
                 ForwardPassMetrics(
@@ -930,7 +930,8 @@ def test_aggregated_decode_uses_learned_prefill_mix():
                     wall_time=0.012,
                 )
             ]
-        ]
+        ],
+        attention_dp_size=1,
     )
 
     estimate_s = model.get_scheduled_decode_itl(

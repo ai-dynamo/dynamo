@@ -1,11 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Translate verified TRT-LLM grammar compilation rejections into client errors."""
+"""Classify TRT-LLM request errors: grammar rejections and engine death."""
 
 import re
 
+from tensorrt_llm.executor.utils import RequestError
+
 from dynamo.llm.exceptions import InvalidArgument
+
+try:
+    from tensorrt_llm.executor.utils import EngineDeadError
+except ImportError:  # Older TRT-LLM releases do not define it.
+    EngineDeadError = None
 
 # Temporary workaround until TRT-LLM preserves a typed error or code across the
 # executor boundary. The guided-decoding prefix alone also covers engine bugs.
@@ -26,3 +33,17 @@ def guided_decoding_error_to_invalid_argument(error_msg: str) -> InvalidArgument
     if _COMPILATION_REJECTION.fullmatch(error_msg.partition("\n")[0]):
         return InvalidArgument(error_msg)
     return None
+
+
+# TRT-LLM's executor sends this prefix to every pending request when its event
+# loop dies; until RequestError carries a typed code, the prefix is the signal.
+_EVENT_LOOP_FAILURE_PREFIX = "Event loop terminated with error:"
+
+
+def reports_engine_death(error: BaseException) -> bool:
+    """Whether the error means the whole engine failed, not just this request."""
+    if EngineDeadError is not None and isinstance(error, EngineDeadError):
+        return True
+    return isinstance(error, RequestError) and str(error).startswith(
+        _EVENT_LOOP_FAILURE_PREFIX
+    )

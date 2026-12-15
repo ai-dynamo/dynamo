@@ -17,6 +17,7 @@ from dynamo.common.kv_state_agent import (
     validate_advertise_host,
     worker_raw_topic,
 )
+from dynamo.common.utils.env import env_bool
 from dynamo.llm import KvStateAttachmentOwner, WorkerType
 from dynamo.runtime import Endpoint
 
@@ -112,6 +113,10 @@ def state_agent_settings_from_engine_args(
 def validate_state_agent_worker(config: Any) -> None:
     if state_agent_settings(config) is None:
         return
+    if env_bool("DYN_VLLM_RECURRENT_KV_EVENTS"):
+        raise ValueError(
+            "Recurrent KV events require a direct publisher; state-agent capability negotiation is not supported yet"
+        )
     unsupported = None
     if config.headless:
         unsupported = "headless"

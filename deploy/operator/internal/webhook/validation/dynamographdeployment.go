@@ -66,10 +66,12 @@ type dynamoGraphDeploymentValidation struct {
 }
 
 type dynamoGraphDeploymentSpecValidationOptions struct {
+	alphaServices           map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec
 	pcsName                 string
 	generation              int64
 	workloadProvider        string
 	componentFrameworks     map[string]string
+	backendFrameworkErr     error
 	grovePathway            bool
 	grovePathwayRequirement string
 	oldComponents           map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
@@ -79,50 +81,34 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	oldGroveUpdateStrategy  grovev1alpha1.UpdateStrategyType
 }
 
-// Validate performs stateless validation on the v1beta1 DynamoGraphDeployment.
+// Validate validates current state on a converted storage-version DynamoGraphDeployment.
+// Shared rules run for every source API; Alpha validation only supplements inputs
+// unavailable after conversion.
 // ctx and deployment must not be nil.
 func (v *DynamoGraphDeploymentValidator) Validate(
 	ctx context.Context,
 	deployment *nvidiacomv1beta1.DynamoGraphDeployment,
 	runtimeVersionSource runtimeVersionValidationSource,
 ) (admission.Warnings, error) {
-	return v.validate(ctx, deployment, nil, runtimeVersionSource, false)
-}
-
-func (v *DynamoGraphDeploymentValidator) validate(
-	ctx context.Context,
-	deployment *nvidiacomv1beta1.DynamoGraphDeployment,
-	oldDeployment *nvidiacomv1beta1.DynamoGraphDeployment,
-	runtimeVersionSource runtimeVersionValidationSource,
-	ratchetRuntimeVersion bool,
-) (admission.Warnings, error) {
 	validation := &dynamoGraphDeploymentValidation{
-		ctx:                   ctx,
-		mgr:                   v.mgr,
-		runtimeVersionSource:  runtimeVersionSource,
-		ratchetRuntimeVersion: ratchetRuntimeVersion,
+		ctx:                  ctx,
+		mgr:                  v.mgr,
+		runtimeVersionSource: runtimeVersionSource,
 	}
 
-	allErrs := validation.validateDynamoGraphDeployment(deployment, oldDeployment)
 	alpha, err := alphaDynamoGraphDeploymentForValidation(deployment)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
 	}
-
-	// Alpha source lists retain their complete ordered old values for ratcheting.
-	var oldAlpha *nvidiacomv1alpha1.DynamoGraphDeployment
-	if oldDeployment != nil && validation.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
-		oldAlpha, err = alphaDynamoGraphDeploymentForValidation(oldDeployment)
-		if err != nil {
-			return nil, fmt.Errorf("cannot validate old preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
-		}
-	}
-	allErrs = append(allErrs, validation.validateDynamoGraphDeploymentV1alpha1(alpha, oldAlpha)...)
+	allErrs := validation.validateDynamoGraphDeployment(deployment, nil, alpha.Spec.Services)
+	allErrs = append(allErrs, validation.validateDynamoGraphDeploymentV1alpha1(alpha, nil)...)
 
 	return validation.warnings, invalidDynamoGraphDeploymentError(deployment, allErrs)
 }
 
-// ValidateUpdate performs stateful validation comparing old and new v1beta1 DGD objects.
+// ValidateUpdate performs complete validation and compares old and new v1beta1 DGD objects.
+// Shared rules consume converted values for every source API. Alpha validation is
+// supplemental; submitted field paths do not change shared rule ownership.
 // ctx, oldDGD, and newDGD must not be nil. runtimeVersionSource identifies the request's source API.
 // If userInfo is nil, replica changes for DGDSA-enabled components fail closed.
 func (v *DynamoGraphDeploymentValidator) ValidateUpdate(
@@ -142,16 +128,25 @@ func (v *DynamoGraphDeploymentValidator) ValidateUpdate(
 		operatorPrincipal:     operatorPrincipal,
 	}
 
-	allErrs := validation.validateDynamoGraphDeploymentUpdate(newDGD, oldDGD)
-	if validation.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
-		newAlpha, err := alphaDynamoGraphDeploymentForValidation(newDGD)
-		if err != nil {
-			return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
-		}
-		oldAlpha, err := alphaDynamoGraphDeploymentForValidation(oldDGD)
+	newAlpha, err := alphaDynamoGraphDeploymentForValidation(newDGD)
+	if err != nil {
+		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
+	}
+	allErrs := validation.validateDynamoGraphDeployment(newDGD, oldDGD, newAlpha.Spec.Services)
+
+	// Alpha source lists retain their complete ordered old values for ratcheting.
+	var oldAlpha *nvidiacomv1alpha1.DynamoGraphDeployment
+	if validation.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
+		oldAlpha, err = alphaDynamoGraphDeploymentForValidation(oldDGD)
 		if err != nil {
 			return nil, fmt.Errorf("cannot validate old preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
 		}
+	}
+	allErrs = append(allErrs, validation.validateDynamoGraphDeploymentV1alpha1(newAlpha, oldAlpha)...)
+
+	// New-state failures must not hide independent update errors.
+	allErrs = append(allErrs, validation.validateDynamoGraphDeploymentUpdate(newDGD, oldDGD)...)
+	if validation.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
 		allErrs = append(allErrs, validation.validateDynamoGraphDeploymentSpecUpdateV1alpha1(
 			&newAlpha.Spec,
 			&oldAlpha.Spec,
@@ -168,9 +163,8 @@ func (v *DynamoGraphDeploymentValidator) ValidateUpdate(
 // for an arbitrary period, so durable controller-owned metadata still has to be
 // protected, but any rule that judges the new object on its own can refuse the
 // cleanup update a legacy object needs and leave it impossible to finalize. The
-// spec update traversal is not purely comparative: it validates new-state GPU
-// memory service settings, and the v1alpha1 compatibility view returns a hard
-// error for an object that cannot round-trip.
+// v1alpha1 compatibility view returns a hard error for an object that cannot
+// round-trip.
 //
 // ctx, oldDGD, and newDGD must not be nil. If userInfo is nil, provider
 // materialization fails closed.
@@ -204,6 +198,7 @@ func (v *DynamoGraphDeploymentValidator) ValidateTerminatingUpdate(
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	oldDGD *nvidiacomv1beta1.DynamoGraphDeployment,
+	alphaServices map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, v.validateObjectMeta(
@@ -256,9 +251,11 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		)
 	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
+		alphaServices:           alphaServices,
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
+		backendFrameworkErr:     frameworkErr,
 		grovePathway:            grovePathway,
 		grovePathwayRequirement: grovePathwayRequirement,
 		oldComponents:           oldComponents,
@@ -282,6 +279,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	if dgd.HasLPXComponent() && !grovePathway {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "components"), grovePathwayRequirement))
 	}
+	allErrs = append(allErrs, validateGroveMultinodeRestartAnnotation(dgd, grovePathway, grovePathwayRequirement)...)
 
 	return allErrs
 }
@@ -359,9 +357,16 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 	allErrs := field.ErrorList{}
 
-	// LPX cardinality determines the root overrides and shared draft/target contract.
-	lpxComponentCount, independentEngineCount := 0, 0
+	// Count graph-scoped owners before validating each component's local fields.
+	lpxComponentCount, independentEngineCount, frontendCount, plannerCount := 0, 0, 0, 0
 	for i := range spec.Components {
+		component := &spec.Components[i]
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypeFrontend {
+			frontendCount++
+		}
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner {
+			plannerCount++
+		}
 		if spec.Components[i].IsLPX() {
 			lpxComponentCount++
 			if dynamolpx.ServesEndpoint(&spec.Components[i]) {
@@ -416,6 +421,17 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
 
+		// Ordinary Planners also attempt cleanup against the graph's Retune Leases.
+		if component.Retune != nil && component.Retune.Enabled {
+			retunePath := componentPath.Child("retune")
+			if frontendCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one frontend component selected by type"))
+			}
+			if plannerCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one Planner component in the DGD"))
+			}
+		}
+
 		// Draft fanout expands models; the target owns the shared endpoint and availability.
 		if lpxComponentCount == 2 && independentEngineCount == 1 && component.IsLPX() {
 			replicas := k8sptr.Deref(component.Replicas, 1)
@@ -425,6 +441,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				}
 				if component.ModelRef != nil {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("modelRef"), "the shared target owns the serving endpoint"))
+				}
+				if component.ProviderOverride != nil {
+					allErrs = append(allErrs, field.Forbidden(componentPath.Child("providerOverride"), "shared LPX draft has no independent Grove scaling group; configure providerOverride on the target component"))
 				}
 				if k8sptr.Deref(component.MinAvailable, 1) != 1 {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("minAvailable"), "draft minAvailable must be omitted or 1; the shared target owns minimum availability"))
@@ -482,6 +501,35 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		// Phase-1 power accounting reads scalar GPU resources and cannot account for DRA devices.
 		allErrs = append(allErrs, v.validateDGDComponentPowerAnnotation(component, componentPath)...)
 
+		// Runtime power is compatible only with its own annotation writer and serving pathways.
+		if component.Experimental != nil && component.Experimental.Power != nil {
+			powerPath := componentPath.Child("experimental", "power")
+			if !dynamo.IsWorkerComponent(string(component.ComponentType)) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits require a worker, prefill, or decode component; LPX is outside this scope"))
+			}
+			if plannerCount > 0 {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are unsupported with Planner, which reads power limits at startup"))
+			}
+			if opts.workloadProvider == consts.WorkloadProviderDisaggregatedSet ||
+				(opts.workloadProvider == consts.WorkloadProviderComponent && component.IsMultinode()) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are outside the validated scope for the selected workload provider and component topology"))
+			}
+			if _, exists := dgdPowerLimit(component); exists {
+				source := componentPath.Child("podTemplate", "metadata", "annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if _, exists := spec.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+				source := fldPath.Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if service := opts.alphaServices[component.ComponentName]; service != nil {
+				if _, exists := service.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+					source := fldPath.Child("services").Key(component.ComponentName).Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+					allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with preserved v1alpha1 "+source.String()))
+				}
+			}
+		}
+
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
 		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
@@ -491,10 +539,16 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			v.ctx, component, opts.oldComponents[component.ComponentName], componentPath, v.runtimeVersionSource,
 		)...)
 
+		// Shared semantics stay on converted values; only diagnostics use the source collection.
+		sourcePath := componentPath
+		if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
+			sourcePath = fldPath.Child("services").Key(component.ComponentName)
+		}
 		allErrs = append(allErrs, v.validateDynamoComponentDeploymentSharedSpec(
 			component,
 			componentPath,
 			dynamoComponentDeploymentSharedSpecValidationOptions{
+				sourcePath:                        sourcePath,
 				grovePathway:                      opts.grovePathway,
 				validateInferencePoolAvailability: validateInferencePoolAvailability,
 				providerOverridesSupported:        true,
@@ -506,9 +560,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			},
 		)...)
 	}
-	if v.hasRuntimeVersionSource(runtimeVersionSourceV1Beta1) {
-		allErrs = append(allErrs, validateRolePodTemplatesPlannerRuntime(spec, fldPath)...)
-	}
+	allErrs = append(allErrs, validateRolePodTemplatesPlannerRuntime(spec, fldPath, v.runtimeVersionSource)...)
 
 	// Validate conductor requirements on the converted graph.
 	for index := range spec.Components {
@@ -525,14 +577,28 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			}
 		}
 	}
-	if hasLPXComponent && independentEngineCount != lpxComponentCount && !(lpxComponentCount == 2 && independentEngineCount == 1) {
-		allErrs = append(allErrs, field.Forbidden(componentsPath, fmt.Sprintf(
-			"LPX components must each declare a conductor role or an agent %q sidecar, or form a shared draft and target pair", consts.RuntimeContainerName)))
-	}
 
 	// The source-alpha recursion owns its differently named root envs field.
-	if !v.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
+	if v.runtimeVersionSource != runtimeVersionSourceV1Alpha1 {
 		allErrs = append(allErrs, v.validateEnvVars(spec.Env, opts.oldEnv, fldPath.Child("env"), opts.orderedEnvironment)...)
+	}
+
+	// Report every backend framework resolution failure rendering would hit, so no admitted graph fails later.
+	backendFrameworkPath := fldPath.Child("backendFramework")
+	if opts.backendFrameworkErr != nil {
+		allErrs = append(allErrs, field.Invalid(backendFrameworkPath, spec.BackendFramework, opts.backendFrameworkErr.Error()))
+	} else if spec.BackendFramework != "" {
+		// Graph resolution returns an explicit value without detection, so check each component against it.
+		for i := range spec.Components {
+			component := &spec.Components[i]
+			if _, err := dynamo.DetermineBackendFrameworkForComponent(component, spec.BackendFramework); err != nil {
+				allErrs = append(allErrs, field.Invalid(
+					backendFrameworkPath,
+					spec.BackendFramework,
+					fmt.Sprintf("component %q: %v", component.ComponentName, err),
+				))
+			}
+		}
 	}
 
 	if spec.Restart != nil {
@@ -833,6 +899,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentUpdate(
 		&newDGD.Spec,
 		&oldDGD.Spec,
 		field.NewPath("spec"),
+		strings.ToLower(newDGD.Annotations[consts.KubeAnnotationEnableBackendFrameworkChange]) == consts.KubeLabelValueTrue,
+		oldDGD.Annotations[consts.AnnotationCurrentWorkerHash] != "" && oldDGD.Annotations[consts.AnnotationCurrentWorkerHashV2] == "",
 	)...)
 	if oldDGD.Status.RollingUpdate != nil {
 		phase := oldDGD.Status.RollingUpdate.Phase
@@ -874,13 +942,9 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 		))
 	}
 
-	// A newly materialized provider must name a program the controller
-	// implements. The create-side metadata rules do not run while an object is
-	// terminating, so this has to hold on the update path as well. Only
-	// materialization needs it: once a provider exists, the immutability rule
-	// below rejects any change to it, so checking the value again there would
-	// report the same annotation twice.
-	if !oldProviderExists && newProviderExists &&
+	// Ordinary updates validate provider values in the new-state traversal.
+	// Terminating updates skip it, so newly materialized values still need checking here.
+	if !newObjectMeta.DeletionTimestamp.IsZero() && !oldProviderExists && newProviderExists &&
 		!isSupportedWorkloadProvider(newProvider) {
 		allErrs = append(allErrs, field.NotSupported(
 			annotationsPath.Key(consts.KubeAnnotationWorkloadProvider),
@@ -906,10 +970,14 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 }
 
 // validateDynamoGraphDeploymentSpecUpdate validates a spec update. newSpec, oldSpec, and fldPath must not be nil.
+// backendFrameworkChangeEnabled reports whether the graph opted in to changing spec.backendFramework.
+// workerHashMigrationPending reports whether the stored graph carries only the v1 worker hash.
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdate(
 	newSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	oldSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	fldPath *field.Path,
+	backendFrameworkChangeEnabled bool,
+	workerHashMigrationPending bool,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 
@@ -947,33 +1015,24 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 	for i := range newSpec.Components {
 		newComponent := &newSpec.Components[i]
 		oldComponent, exists := oldComponents[newComponent.ComponentName]
-
-		// Enforce the same LPX gate when the stateful validator is called independently.
-		allErrs = append(allErrs, lpxComponentGateErrors(
-			v.ctx, newComponent, oldComponent, componentsPath.Index(i), v.runtimeVersionSource,
-		)...)
 		if !exists {
 			continue
 		}
 
-		// Ratchet the shared multinode type contract because DGD updates skip the stateless traversal.
-		allErrs = append(allErrs, validateMultinodeComponentType(
-			newComponent,
-			oldComponent,
-			componentsPath.Index(i).Child("multinode"),
-		)...)
+		// Preserve submitted field paths without reimplementing shared rules in Alpha.
+		sourcePath := componentsPath.Index(i)
+		if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
+			sourcePath = fldPath.Child("services").Key(newComponent.ComponentName)
+		}
 
-		// The stateless DGD validation run before this update traversal validates
-		// every complete role template. The legacy update path has only one
-		// component-level resource shape.
-		validateGPUMemoryServiceNewState := !dynamo.HasRolePodTemplates(newComponent)
+		// Compare existing components after the complete new-state traversal.
 		allErrs = append(allErrs, v.validateDynamoComponentDeploymentSharedSpecUpdate(
 			newComponent,
 			oldComponent,
 			componentsPath.Index(i),
+			sourcePath,
 			canModifyReplicas,
 			nvidiacomv1beta1.DynamoGraphDeploymentGVK.GroupKind(),
-			validateGPUMemoryServiceNewState,
 		)...)
 		allErrs = append(allErrs, v.validateDynamoGraphDeploymentSharedSpecUpdate(
 			newComponent,
@@ -982,13 +1041,34 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 		)...)
 	}
 
+	// A backend framework change is opt-in and stays rejected while a component depends on the framework.
 	if newSpec.BackendFramework != oldSpec.BackendFramework {
-		v.warn("Changing spec.backendFramework may cause unexpected behavior")
-		allErrs = append(allErrs, field.Invalid(
-			fldPath.Child("backendFramework"),
-			newSpec.BackendFramework,
-			"is immutable and cannot be changed after creation",
-		))
+		backendFrameworkPath := fldPath.Child("backendFramework")
+		if !backendFrameworkChangeEnabled {
+			v.warn("Changing spec.backendFramework may cause unexpected behavior")
+			allErrs = append(allErrs, field.Invalid(
+				backendFrameworkPath,
+				newSpec.BackendFramework,
+				"is immutable and cannot be changed after creation",
+			))
+		} else {
+			// Migration records the submitted spec as the running generation, so a change before it reuses the old worker DCD.
+			if workerHashMigrationPending {
+				allErrs = append(allErrs, field.Forbidden(
+					backendFrameworkPath,
+					fmt.Sprintf("cannot be changed until the operator sets annotation %s; retry after its next reconcile", consts.AnnotationCurrentWorkerHashV2),
+				))
+			}
+			for i := range newSpec.Components {
+				newComponent := &newSpec.Components[i]
+				for _, blocker := range backendFrameworkChangeBlockers(newComponent, oldComponents[newComponent.ComponentName]) {
+					allErrs = append(allErrs, field.Forbidden(
+						backendFrameworkPath,
+						fmt.Sprintf("cannot be changed while component %q %s before or after the update", newComponent.ComponentName, blocker),
+					))
+				}
+			}
+		}
 	}
 
 	topologyPath := fldPath.Child("topologyConstraint")
@@ -1151,6 +1231,49 @@ func (v *dynamoGraphDeploymentValidation) validateDGDComponentPowerAnnotation(
 				consts.KubeAnnotationGPUPowerLimit,
 			),
 		))
+	}
+	return allErrs
+}
+
+func validateGroveMultinodeRestartAnnotation(
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	grovePathway bool,
+	grovePathwayRequirement string,
+) field.ErrorList {
+	value, exists := dgd.Annotations[consts.KubeAnnotationGroveRecreateGroupOnPodRestart]
+	if !exists || value == consts.KubeLabelValueFalse {
+		return nil
+	}
+	annotationPath := field.NewPath("metadata", "annotations").Key(consts.KubeAnnotationGroveRecreateGroupOnPodRestart)
+	if value != consts.KubeLabelValueTrue {
+		return field.ErrorList{field.NotSupported(
+			annotationPath,
+			value,
+			[]string{consts.KubeLabelValueTrue, consts.KubeLabelValueFalse},
+		)}
+	}
+	var allErrs field.ErrorList
+	if !grovePathway {
+		allErrs = append(allErrs, field.Invalid(annotationPath, value, grovePathwayRequirement))
+	}
+	hasMultinode := false
+	for i := range dgd.Spec.Components {
+		comp := &dgd.Spec.Components[i]
+		if comp.GetNumberOfNodes() <= 1 {
+			continue
+		}
+		hasMultinode = true
+		if reason := dynamo.GroveMultinodeRestartUnsupportedReason(comp); reason != "" {
+			allErrs = append(allErrs, field.Invalid(
+				field.NewPath("spec", "components").Index(i),
+				comp.ComponentName,
+				fmt.Sprintf("component %q uses %s, which is not supported with annotation %q",
+					comp.ComponentName, reason, consts.KubeAnnotationGroveRecreateGroupOnPodRestart),
+			))
+		}
+	}
+	if !hasMultinode {
+		allErrs = append(allErrs, field.Invalid(annotationPath, value, "requires at least one multinode component"))
 	}
 	return allErrs
 }

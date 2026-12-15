@@ -116,6 +116,9 @@ def _clean(worker: str, **kw: Any) -> ForwardPassMetrics:
 def _load_tick(model: AISCoreEnginePerfModel, tick: list[list[Any]]) -> None:
     """One load tick: its passes tune the fit and are the pass-mix sample."""
     model.tune_with_fpms(tick)
+    model._prefill_workload.observe_iterations(
+        tick, attention_dp_size=model._attention_dp_size
+    )
     model.observe_load_tick(tick)
 
 
@@ -271,10 +274,18 @@ def test_only_a_load_tick_samples_the_pass_mix(monkeypatch):
             QUERY, add_next_request=False, expected=expected
         )
 
+    # The benchmark calibrates the fit. It never contributes a prefill to
+    # the decode workload, including after the fit is rebuilt and replayed.
+    model.load_benchmark_fpms(
+        [_pass("benchmark", prefill_tokens=8192, prefill_requests=1)]
+    )
+    assert estimate(False) == pytest.approx(0.010)
+
     # Four load ticks of one worker, the first one a mixed pass.
     mixed = _pass("w0", prefill_tokens=300, prefill_requests=2)
     for latest in [mixed] + [_clean("w0")] * 3:
         model.add_observations({("w0", 0): latest})
+    assert estimate(False) == pytest.approx(0.0225)
     assert estimate(True) == pytest.approx(_harmonic(0.25, 0.010, 0.045))
 
     # A changed engine limit rebuilds the model, which is tuned with the four
