@@ -16,9 +16,8 @@ except ImportError:  # Older TRT-LLM releases do not define it.
 
 # Temporary workaround until TRT-LLM preserves a typed error or code across the
 # executor boundary. The guided-decoding prefix alone also covers engine bugs.
-# Recognize only verified xgrammar compile rejections of the request's schema,
-# regex or grammar; other text from the same files, such as internal check
-# failures, stays a server error.
+# Recognize only verified xgrammar rejections of the request's input; internal
+# check failures from the same files stay server errors.
 _COMPILATION_REJECTION = re.compile(
     r"^Guided decoding error: (?:\[\d{2}:\d{2}:\d{2}\] )?(?:\S*[/\\])?"
     r"(?:json_schema_converter\.cc:\d+: (?="
