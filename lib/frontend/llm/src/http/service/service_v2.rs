@@ -1478,7 +1478,12 @@ impl HttpServiceConfigBuilder {
         system_routes: SystemRoutes,
     ) -> Result<HostedHttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
-        let built = Self::build_transport(&config, &frontend, system_routes)?;
+        let built = Self::build_transport(
+            &config,
+            &frontend,
+            system_routes,
+            State::has_any_http_ready_model,
+        )?;
         Ok(HostedHttpService {
             state: built.state,
             router: built.router,
@@ -1490,6 +1495,17 @@ impl HttpServiceConfigBuilder {
     }
 
     pub fn build(self) -> Result<HttpService, anyhow::Error> {
+        self.build_with_model_readiness(State::has_any_http_ready_model)
+    }
+
+    pub(crate) fn build_kserve_companion(self) -> Result<HttpService, anyhow::Error> {
+        self.build_with_model_readiness(|state| state.manager().has_any_ready_model())
+    }
+
+    fn build_with_model_readiness(
+        self,
+        model_ready: fn(&State) -> bool,
+    ) -> Result<HttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
         let core = FrontendCore::new(FrontendCoreConfig {
             metrics_prefix: config.metrics_config.prefix(),
@@ -1503,7 +1519,7 @@ impl HttpServiceConfigBuilder {
         })?;
         let frontend = core.handle().clone();
         let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
-        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
+        let mut built = Self::build_transport(&config, &frontend, system_routes, model_ready)?;
 
         // Admin routes are served on their own listener, so they are documented after the
         // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
@@ -1572,6 +1588,7 @@ impl HttpServiceConfigBuilder {
         config: &HttpServiceConfig,
         frontend: &FrontendHandle,
         embedded_system: SystemRoutes,
+        model_ready: fn(&State) -> bool,
     ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
@@ -1637,7 +1654,7 @@ impl HttpServiceConfigBuilder {
                 let state = state.clone();
                 embedded_system
                     .router
-                    .with_state(Arc::new(move || state.has_any_http_ready_model()))
+                    .with_state(Arc::new(move || model_ready(&state)))
             }),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(

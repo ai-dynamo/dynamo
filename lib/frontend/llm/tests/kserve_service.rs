@@ -49,6 +49,7 @@ pub mod kserve_test {
     };
     use dynamo_llm::grpc::service::kserve::KserveService;
     use dynamo_llm::grpc::service::kserve::inference as kserve_inference;
+    use dynamo_llm::http::service::health::configured_health_path;
     use dynamo_runtime::{
         CancellationToken,
         pipeline::{
@@ -2112,12 +2113,26 @@ pub mod kserve_test {
     #[tokio::test]
     async fn test_live_ready() {
         let grpc_port = TestPort::LiveReady as u16;
+        let (http_listener, http_port) = bind_random_port().await;
         let service = KserveService::builder().port(grpc_port).build().unwrap();
 
-        // start server
-        let _running = RunningService::spawn(service.clone());
+        let running = RunningService::spawn(service.clone());
+        service
+            .http_service()
+            .spawn_with_listener(running.token.clone(), http_listener)
+            .await;
 
         let mut client = get_ready_client(grpc_port, 5).await;
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let health_url = format!(
+            "http://127.0.0.1:{http_port}{}?require_model=true",
+            configured_health_path()
+        );
+        let probe = || async { http_client.get(&health_url).send().await.unwrap().status() };
 
         // Check server liveness
         let server_live_request = tonic::Request::new(ServerLiveRequest {});
@@ -2133,6 +2148,7 @@ pub mod kserve_test {
             !server_ready,
             "Server should not be ready without model registered"
         );
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
         // Check model readiness for unregistered model
         let model_ready_request = tonic::Request::new(ModelReadyRequest {
@@ -2176,6 +2192,7 @@ pub mod kserve_test {
         let server_ready_response = client.server_ready(server_ready_request).await.unwrap();
         let server_ready = server_ready_response.get_ref().ready;
         assert!(server_ready, "Server should be ready with model registered");
+        assert_eq!(probe().await, reqwest::StatusCode::OK);
 
         // Check model readiness for unregistered model
         let model_ready_request = tonic::Request::new(ModelReadyRequest {
