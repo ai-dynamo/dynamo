@@ -132,10 +132,18 @@ pub struct DraftSessionArgs {
     pub quasar_draft_api_port: u16,
 
     /// The number of sessions that the draft decoder can have open at one
-    /// time. The adapter publishes it; the frontend sends no more requests
-    /// than this.
+    /// time. The adapter has no more open sessions than this.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub sessions: u32,
+
+    /// The number of session requests that the adapter accepts at one time.
+    /// The adapter publishes it; the frontend sends no more requests than
+    /// this. The default is `--sessions`, and a smaller number is an error.
+    /// A request above `--sessions` waits in the adapter for a free session
+    /// of the draft decoder. During that wait, the frontend runs the target
+    /// prefill of the request.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub session_requests: Option<u32>,
 
     /// The pairing tag. A target decoder works only with the adapter that
     /// publishes the same tag.
@@ -202,6 +210,7 @@ impl DraftSessionArgs {
             status_port: self.quasar_status_port,
             draft_api_port: self.quasar_draft_api_port,
             sessions: self.sessions,
+            session_requests: self.session_requests.unwrap_or(self.sessions),
             pairing: self.pairing,
             api_key: std::env::var(DRAFT_PREFILL_API_KEY_ENV)
                 .ok()
@@ -323,6 +332,14 @@ mod tests {
         assert!(options.cache_salt);
         assert_eq!(options.release_timeout, Duration::from_secs(700));
 
+        let options = DraftSessionArgs::try_parse_from(
+            arguments.into_iter().chain(["--session-requests", "36"]),
+        )
+        .unwrap()
+        .options();
+        assert_eq!(options.sessions, 24);
+        assert_eq!(options.session_requests, 36);
+
         let options = DraftSessionArgs::try_parse_from(arguments)
             .unwrap()
             .options();
@@ -335,6 +352,7 @@ mod tests {
         assert_eq!(options.status_port, 18091);
         assert_eq!(options.draft_api_port, 49120);
         assert_eq!(options.sessions, 24);
+        assert_eq!(options.session_requests, 24);
         assert_eq!(options.pairing, "group-0");
         assert_eq!(options.pod_address, "adapter.example");
         assert_eq!(options.prefilled_relay_port, 0);

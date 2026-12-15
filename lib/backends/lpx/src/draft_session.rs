@@ -49,6 +49,12 @@
 //! until "released" comes, until its connection ends, or until the release
 //! limit has passed.
 //!
+//! The adapter can publish a larger number than the draft decoder has
+//! sessions. The frontend then has more requests open than the draft decoder
+//! has sessions, and the requests above that number wait in the adapter. The
+//! frontend starts the target prefill of a request together with its session
+//! request, thus the target prefill of a request that waits is in progress.
+//!
 //! The frontend selects the draft prefill server of each session and puts
 //! the base URL of that server in the request. The adapter gives the URL to
 //! the draft decoder and uses it for the release of the mirror. The adapter
@@ -127,10 +133,15 @@ pub struct DraftSessionOptions {
     /// `draft_api` in the session descriptor.
     pub draft_api_port: u16,
     /// The number of sessions that the draft decoder can have open at one
-    /// time. The adapter publishes it; the frontend sends no more requests
-    /// than this. The adapter also has no more open sessions than this: a
-    /// request that finds no free session waits.
+    /// time. The adapter has no more open sessions than this: a request
+    /// that finds no free session waits.
     pub sessions: u32,
+    /// The number of session requests that the adapter accepts at one time.
+    /// The adapter publishes it; the frontend sends no more requests than
+    /// this. It is not less than `sessions`. With a larger number, the
+    /// requests above `sessions` wait in the adapter, and the frontend runs
+    /// their target prefill during that wait.
+    pub session_requests: u32,
     /// The pairing tag. A target decoder works only with the adapter that
     /// publishes the same tag.
     pub pairing: String,
@@ -194,6 +205,12 @@ impl DraftSessionEngine {
                 "the session adapter needs the address of its Pod",
             ));
         }
+        if options.session_requests < options.sessions {
+            return Err(invalid_argument(
+                "the session adapter cannot accept fewer session requests than the draft \
+                 decoder has sessions",
+            ));
+        }
         // The draft decoder and the draft prefill servers are peers in the
         // cluster, thus a proxy from the environment does not apply.
         let http = reqwest::Client::builder()
@@ -223,7 +240,7 @@ impl DraftSessionEngine {
         let mut block = json!({
             "version": BLOCK_VERSION,
             "pairing": options.pairing,
-            "sessions": options.sessions,
+            "sessions": options.session_requests,
         });
         if options.cache_salt {
             block[CACHE_SALT_KEY] = json!(true);
@@ -233,7 +250,7 @@ impl DraftSessionEngine {
             served_model_name: Some(name.clone()),
             runtime_data: HashMap::from([(BLOCK_KEY.to_string(), block)]),
             llm: Some(LlmRegistration {
-                max_num_seqs: Some(u64::from(options.sessions)),
+                max_num_seqs: Some(u64::from(options.session_requests)),
                 ..Default::default()
             }),
             ..Default::default()
@@ -693,6 +710,7 @@ mod tests {
             status_port,
             draft_api_port: 49120,
             sessions: 24,
+            session_requests: 24,
             pairing: "group-0".to_string(),
             api_key: Some("test-key".to_string()),
             pod_address: "127.0.0.1".to_string(),
@@ -1194,6 +1212,36 @@ mod tests {
         }
         opened.sort_unstable();
         assert_eq!(opened, (0..12).collect::<Vec<_>>());
+    }
+
+    /// The adapter publishes the number of session requests that it accepts,
+    /// which can be larger than the number of sessions of the draft decoder.
+    /// A smaller number is an error: the frontend would then never use some
+    /// sessions.
+    #[tokio::test]
+    async fn adapter_publishes_the_number_of_session_requests() {
+        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (status_port, _status) = http_server("ready\n").await;
+        let port = quasar.local_addr().unwrap().port();
+        let larger = DraftSessionOptions {
+            session_requests: 36,
+            ..options(port, status_port)
+        };
+        let (engine, _worker) = DraftSessionEngine::connect(larger).await.unwrap();
+        let config = engine.start(0).await.unwrap();
+        assert_eq!(config.llm.unwrap().max_num_seqs, Some(36));
+        assert_eq!(
+            json!(config.runtime_data),
+            json!({
+                "disagg_spec_decode": {"version": 1, "pairing": "group-0", "sessions": 36},
+            })
+        );
+
+        let smaller = DraftSessionOptions {
+            session_requests: 23,
+            ..options(port, status_port)
+        };
+        assert!(DraftSessionEngine::connect(smaller).await.is_err());
     }
 
     /// With one session, the requests get the session in the order of their
