@@ -10,7 +10,7 @@
 //! settle the ledger. Every path that can release a held head reports `true` so the caller can
 //! wake the queue, and a path that cannot reports `false` so it does not.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
@@ -28,16 +28,16 @@ enum ProgramStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProgramLifecycle {
+enum ProgramLifecycle {
     Active,
     Paused,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Program {
+struct Program {
     status: ProgramStatus,
-    pub(crate) lifecycle: ProgramLifecycle,
-    pub(crate) assigned_worker: Option<WorkerWithDpRank>,
+    lifecycle: ProgramLifecycle,
+    assigned_worker: Option<WorkerWithDpRank>,
     token_total: usize,
     /// Live token counts while reasoning, or a late reply-end signal while idle.
     request_progress: Option<RequestProgress>,
@@ -45,7 +45,7 @@ pub(crate) struct Program {
     /// program rather than re-read from `request_progress` so concurrent output-token growth
     /// never causes [`State::subtract_charge`] to underflow another program's usage.
     booked_charge: Option<(WorkerWithDpRank, usize)>,
-    pub(crate) step_count: usize,
+    step_count: usize,
     marked_for_pause: bool,
     acting_since: Option<Instant>,
 }
@@ -72,11 +72,12 @@ enum RequestPhase {
     Dispatched,
 }
 
-pub(crate) struct RequestState {
-    session_id: String,
+pub(crate) struct RequestState<M> {
+    pub(crate) session_id: String,
     input_tokens: usize,
-    progress: RequestProgress,
-    session_final: bool,
+    pub(crate) progress: RequestProgress,
+    pub(crate) session_final: bool,
+    pub(crate) meta: M,
     pinned_worker: Option<WorkerWithDpRank>,
     phase: RequestPhase,
     /// When the request entered the ledger; the forced-dispatch timeout counts from here.
@@ -136,9 +137,21 @@ struct PauseCandidates {
     reasoning: Vec<(usize, String)>,
 }
 
-pub(crate) struct State {
+pub(crate) struct AdmissionOptions {
+    pub(crate) use_resume_ceiling_for_new: bool,
+    pub(crate) allow_alpha_exception: bool,
+    pub(crate) allow_timeout_force: bool,
+}
+
+pub(crate) enum ResumePolicy {
+    Greedy,
+    Ranked,
+}
+
+pub(crate) struct State<M = ()> {
     config: ThunderAgentConfig,
-    pub(crate) programs: HashMap<String, Program>,
+    resume_policy: ResumePolicy,
+    programs: HashMap<String, Program>,
     paused_programs: HashSet<String>,
     marked_for_pause: usize,
     /// Each rank's charge: the sum of [`Program::booked_charge`] over its active programs, kept
@@ -146,7 +159,7 @@ pub(crate) struct State {
     normal_usage: HashMap<WorkerWithDpRank, usize>,
     /// The active programs on each rank, so a rank over its threshold visits only its own.
     active_by_worker: HashMap<WorkerWithDpRank, HashSet<String>>,
-    pub(crate) requests: HashMap<String, RequestState>,
+    pub(crate) requests: HashMap<String, RequestState<M>>,
     /// The dispatched request of each session with a turn in flight: one turn at a time.
     in_flight: HashMap<String, String>,
     /// Queued requests per session, so retention and eviction skip sessions with work waiting.
@@ -173,9 +186,21 @@ struct RoomCache {
 }
 
 impl State {
-    pub(crate) fn new(config: ThunderAgentConfig) -> Self {
+    /// Records a classified request. The gate decides when it goes.
+    pub(crate) fn register(
+        &mut self,
+        request: RequestRegistration,
+        now: Instant,
+    ) -> Result<(), ThunderAgentError> {
+        self.register_with_meta(request, now, || ()).map(|_| ())
+    }
+}
+
+impl<M> State<M> {
+    pub(crate) fn new(config: ThunderAgentConfig, resume_policy: ResumePolicy) -> Self {
         Self {
             config,
+            resume_policy,
             programs: HashMap::new(),
             paused_programs: HashSet::new(),
             marked_for_pause: 0,
@@ -191,12 +216,17 @@ impl State {
         }
     }
 
-    /// Records a classified request. The gate decides when it goes.
-    pub(crate) fn register(
+    pub(crate) fn has_program(&self, session_id: &str) -> bool {
+        self.programs.contains_key(session_id)
+    }
+
+    /// Start policy accounting only after the request passes registration checks.
+    pub(crate) fn register_with_meta(
         &mut self,
         request: RequestRegistration,
         now: Instant,
-    ) -> Result<(), ThunderAgentError> {
+        make_meta: impl FnOnce() -> M,
+    ) -> Result<&M, ThunderAgentError> {
         let RequestRegistration {
             request_id,
             session_id,
@@ -205,30 +235,32 @@ impl State {
             session_final,
             pinned_worker,
         } = request;
-        if self.requests.contains_key(&request_id) {
-            return Err(ThunderAgentError::DuplicateRequestId(request_id));
-        }
-        if self.requests.len() >= self.config.max_tracked_requests {
+        let at_limit = self.requests.len() >= self.config.max_tracked_requests;
+        let entry = match self.requests.entry(request_id) {
+            Entry::Occupied(entry) => {
+                return Err(ThunderAgentError::DuplicateRequestId(entry.key().clone()));
+            }
+            Entry::Vacant(entry) => entry,
+        };
+        if at_limit {
             return Err(ThunderAgentError::RequestLimitExceeded {
                 limit: self.config.max_tracked_requests,
             });
         }
         *self.queued.entry(session_id.clone()).or_default() += 1;
-        self.requests.insert(
-            request_id,
-            RequestState {
-                session_id,
-                input_tokens,
-                progress,
-                session_final,
-                pinned_worker,
-                phase: RequestPhase::Queued,
-                registered_at: now,
-                prior_program: None,
-                began_program: false,
-            },
-        );
-        Ok(())
+        let state = entry.insert(RequestState {
+            meta: make_meta(),
+            session_id,
+            input_tokens,
+            progress,
+            session_final,
+            pinned_worker,
+            phase: RequestPhase::Queued,
+            registered_at: now,
+            prior_program: None,
+            began_program: false,
+        });
+        Ok(&state.meta)
     }
 
     /// Whether the queue head `request_id` may dispatch now, and where it should go. Settles
@@ -241,7 +273,16 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> DispatchDecision {
-        self.check_with_policy(request_id, capacities, now, false, false, true)
+        self.check_with_policy(
+            request_id,
+            capacities,
+            now,
+            AdmissionOptions {
+                use_resume_ceiling_for_new: false,
+                allow_alpha_exception: false,
+                allow_timeout_force: true,
+            },
+        )
     }
 
     /// Policy-parameterized check shared with Duru: optionally overrides the new-program
@@ -253,9 +294,7 @@ impl State {
         request_id: &str,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
-        use_resume_ceiling_for_new: bool,
-        allow_alpha_exception: bool,
-        allow_timeout_force: bool,
+        options: AdmissionOptions,
     ) -> DispatchDecision {
         self.expire_retained_programs(now);
         let go = DispatchDecision::go;
@@ -278,15 +317,15 @@ impl State {
                 .filter(|worker| capacities.is_live(*worker)));
         }
         let forced_at = request.registered_at + self.config.resume_timeout();
-        let forced_by_timeout = allow_timeout_force && now >= forced_at;
-        let forced = forced_by_timeout || allow_alpha_exception;
+        let forced_by_timeout = options.allow_timeout_force && now >= forced_at;
+        let forced = forced_by_timeout || options.allow_alpha_exception;
         let input_tokens = request.input_tokens;
         let request_pin = request.pinned_worker;
         // A hold wakes at the next retention expiry: room can come from one with no turn
         // starting or ending.
         let next_expiry = self.next_retention_expiry;
         let hold = || DispatchDecision::Hold {
-            until: if allow_timeout_force {
+            until: if options.allow_timeout_force {
                 Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at)))
             } else {
                 next_expiry
@@ -332,7 +371,7 @@ impl State {
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
         };
-        let use_resume_ceiling = resume || use_resume_ceiling_for_new;
+        let use_resume_ceiling = resume || options.use_resume_ceiling_for_new;
         let ceiling = if use_resume_ceiling {
             (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
         } else {
@@ -391,19 +430,16 @@ impl State {
     }
 
     /// All waiting candidates. Only the host can determine which one heads a keyed lane.
-    pub(crate) fn queued_admissions(&self) -> impl Iterator<Item = (&str, &str, Instant, bool)> {
+    pub(crate) fn queued_admissions(
+        &self,
+    ) -> impl Iterator<Item = (&str, &RequestState<M>, Instant, bool)> {
         self.requests.iter().filter_map(|(id, req)| {
             let program = self.programs.get(&req.session_id);
             (req.phase == RequestPhase::Queued
                 && !req.session_final
                 && !self.in_flight.contains_key(&req.session_id)
                 && program.is_none_or(|p| p.lifecycle != ProgramLifecycle::Active))
-            .then_some((
-                id.as_str(),
-                req.session_id.as_str(),
-                req.registered_at,
-                program.is_none(),
-            ))
+            .then_some((id.as_str(), req, req.registered_at, program.is_none()))
         })
     }
 
@@ -417,17 +453,6 @@ impl State {
         target: Option<WorkerWithDpRank>,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
-    ) -> bool {
-        self.dispatched_with_options(request_id, target, capacities, now, true)
-    }
-
-    pub(crate) fn dispatched_with_options(
-        &mut self,
-        request_id: &str,
-        target: Option<WorkerWithDpRank>,
-        capacities: &WorkerCapacitySnapshot,
-        now: Instant,
-        allow_greedy_resume: bool,
     ) -> bool {
         let Some(request) = self.requests.get(request_id) else {
             return false;
@@ -478,7 +503,7 @@ impl State {
             request.prior_program = prior;
             request.began_program = true;
         }
-        self.reconcile_with_options(capacities, now, allow_greedy_resume) || freed
+        self.reconcile(capacities, now) || freed
     }
 
     pub(crate) fn on_event(
@@ -486,25 +511,6 @@ impl State {
         event: ClassifyEvent,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
-    ) -> bool {
-        self.on_event_with_options(event, capacities, now, true)
-    }
-
-    pub(crate) fn on_event_without_greedy_resume(
-        &mut self,
-        event: ClassifyEvent,
-        capacities: &WorkerCapacitySnapshot,
-        now: Instant,
-    ) -> bool {
-        self.on_event_with_options(event, capacities, now, false)
-    }
-
-    fn on_event_with_options(
-        &mut self,
-        event: ClassifyEvent,
-        capacities: &WorkerCapacitySnapshot,
-        now: Instant,
-        allow_greedy_resume: bool,
     ) -> bool {
         let changed = match event {
             ClassifyEvent::Sent { request_id, worker }
@@ -515,13 +521,7 @@ impl State {
             {
                 // The host dispatched without asking the gate (a class that never queues):
                 // commit as if it had, with the worker it chose.
-                return self.dispatched_with_options(
-                    &request_id,
-                    Some(worker),
-                    capacities,
-                    now,
-                    allow_greedy_resume,
-                );
+                return self.dispatched(&request_id, Some(worker), capacities, now);
             }
             ClassifyEvent::Sent { request_id, worker } => self.sent(&request_id, worker),
             ClassifyEvent::Completed {
@@ -537,7 +537,7 @@ impl State {
         if !changed {
             return false;
         }
-        self.reconcile_with_options(capacities, now, allow_greedy_resume);
+        self.reconcile(capacities, now);
         true
     }
 
@@ -557,20 +557,14 @@ impl State {
     /// paused programs that fit, and pauses idle programs on ranks over the threshold. Returns
     /// whether any program changed. Per-rank charges are maintained by every program change,
     /// so this visits only the paused programs and the programs of ranks over their threshold.
-    fn reconcile_with_options(
-        &mut self,
-        capacities: &WorkerCapacitySnapshot,
-        now: Instant,
-        allow_greedy_resume: bool,
-    ) -> bool {
+    fn reconcile(&mut self, capacities: &WorkerCapacitySnapshot, now: Instant) -> bool {
         debug_assert_eq!(self.normal_usage, self.recomputed_normal_usage());
         let expired = self.expire_retained_programs(now);
         let cleared = self.clear_removed_workers(capacities);
         let mut usage = self.normal_usage.clone();
-        let resumed = if allow_greedy_resume {
-            self.greedy_resume(capacities, &mut usage)
-        } else {
-            false
+        let resumed = match self.resume_policy {
+            ResumePolicy::Greedy => self.greedy_resume(capacities, &mut usage),
+            ResumePolicy::Ranked => false,
         };
         let paused = self.pause_until_safe(capacities, &mut usage);
         expired || cleared || resumed || paused
@@ -1342,7 +1336,7 @@ mod tests {
     }
 
     fn state(config: ThunderAgentConfig) -> State {
-        State::new(config)
+        State::new(config, ResumePolicy::Greedy)
     }
 
     fn capacities(values: &[(u64, usize)]) -> WorkerCapacitySnapshot {
@@ -1483,7 +1477,16 @@ mod tests {
         // With the 100-token buffer, this needs 900 tokens. Only the ordinary ceiling fits.
         register(&mut state, "r", "s", 800, now);
         assert!(matches!(
-            state.check_with_policy("r", &cards, now, true, false, true),
+            state.check_with_policy(
+                "r",
+                &cards,
+                now,
+                AdmissionOptions {
+                    use_resume_ceiling_for_new: true,
+                    allow_alpha_exception: false,
+                    allow_timeout_force: true,
+                }
+            ),
             DispatchDecision::Hold { .. }
         ));
         assert!(state.room_cache.is_some());

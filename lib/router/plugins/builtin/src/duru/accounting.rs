@@ -14,6 +14,21 @@ use super::calibration::CostModel;
 
 pub(super) const MIN_RECHECK_DELAY: Duration = Duration::from_millis(1);
 
+#[derive(Debug, Default)]
+struct Entitlement {
+    seconds: f64,
+    share_at_start: Option<f64>,
+}
+
+impl Entitlement {
+    fn total(&self, shared_seconds: f64) -> f64 {
+        self.seconds
+            + self
+                .share_at_start
+                .map_or(0.0, |start| shared_seconds - start)
+    }
+}
+
 /// Tracks per-root accumulated fair-share entitlement `E` and standalone work `W`,
 /// producing normalized slowdown `U = E / W` (higher means more underserved).
 #[derive(Debug)]
@@ -24,7 +39,9 @@ pub struct LiveU {
     last: Option<Instant>,
     // root -> session -> number of queued or running inference requests
     root_active: HashMap<String, HashMap<String, usize>>,
-    entitlement: HashMap<String, f64>,
+    shared_seconds: f64,
+    rounding_error: f64,
+    entitlement: HashMap<String, Entitlement>,
     work: HashMap<String, f64>,
 }
 
@@ -36,6 +53,8 @@ impl LiveU {
             idle: BTreeSet::new(),
             last: None,
             root_active: HashMap::new(),
+            shared_seconds: 0.0,
+            rounding_error: 0.0,
             entitlement: HashMap::new(),
             work: HashMap::new(),
         }
@@ -59,12 +78,21 @@ impl LiveU {
                 let active_roots = self.root_active.len();
                 if active_roots > 0 {
                     let share = self.capacity / active_roots as f64;
-                    for (root, agents) in &self.root_active {
-                        let delta = dt * (agents.len() as f64).min(share);
-                        *self
-                            .entitlement
-                            .get_mut(root)
-                            .expect("active root has entitlement") += delta;
+                    if share <= 1.0 {
+                        // Every active root has at least one agent, so all earn the same share.
+                        // Compensated summation preserves small increments after long uptimes.
+                        let delta = dt * share - self.rounding_error;
+                        let next = self.shared_seconds + delta;
+                        self.rounding_error = (next - self.shared_seconds) - delta;
+                        self.shared_seconds = next;
+                    } else {
+                        for (root, agents) in &self.root_active {
+                            let delta = dt * (agents.len() as f64).min(share);
+                            self.entitlement
+                                .get_mut(root)
+                                .expect("active root has entitlement")
+                                .seconds += delta;
+                        }
                     }
                 }
             }
@@ -96,7 +124,11 @@ impl LiveU {
         }
         let agents = self.root_active.entry(root.to_owned()).or_default();
         *agents.entry(agent.to_owned()).or_default() += 1;
-        self.entitlement.entry(root.to_owned()).or_insert(0.0);
+        self.entitlement
+            .entry(root.to_owned())
+            .or_default()
+            .share_at_start
+            .get_or_insert(self.shared_seconds);
         self.work.entry(root.to_owned()).or_insert(0.0);
     }
 
@@ -113,6 +145,12 @@ impl LiveU {
         }
         if agents.is_empty() {
             self.root_active.remove(root);
+            let e = self
+                .entitlement
+                .get_mut(root)
+                .expect("active root has entitlement");
+            e.seconds = e.total(self.shared_seconds);
+            e.share_at_start = None;
             self.idle_since.insert(root.to_owned(), now);
             self.idle.insert((now, root.to_owned()));
         }
@@ -125,12 +163,16 @@ impl LiveU {
         }
     }
 
+    fn entitlement_secs(&self, root: &str) -> Option<f64> {
+        Some(self.entitlement.get(root)?.total(self.shared_seconds))
+    }
+
     pub fn measured(&self, root: &str) -> Option<f64> {
         let w = self.work.get(root).copied().unwrap_or(0.0);
         if !w.is_finite() || w <= 0.0 {
             return None;
         }
-        let e = self.entitlement.get(root).copied().unwrap_or(0.0);
+        let e = self.entitlement_secs(root).unwrap_or(0.0);
         let u = e / w;
         u.is_finite().then_some(u)
     }
@@ -148,7 +190,7 @@ impl LiveU {
         if let Some(u) = self.measured(root) {
             return Some(u);
         }
-        let e = self.entitlement.get(root).copied()?;
+        let e = self.entitlement_secs(root)?;
         let lookahead = model.next_five_secs(prompt_tokens, known_cached_tokens, prefill_budget)?;
         let u = e / lookahead;
         u.is_finite().then_some(u)
@@ -178,7 +220,7 @@ impl LiveU {
             .copied()
             .filter(|w| w.is_finite() && *w > 0.0)
             .or(lookahead_secs)?;
-        let e = self.entitlement.get(root).copied().unwrap_or(0.0);
+        let e = self.entitlement_secs(root).unwrap_or(0.0);
         let needed_e = alpha * denom;
         if e >= needed_e {
             return None;
@@ -243,6 +285,51 @@ mod tests {
         assert!(!live.work.contains_key("a"));
         assert!(!live.entitlement.contains_key("a"));
         assert!(live.work.contains_key("b"));
+    }
+
+    #[test]
+    fn entitlement_tracks_active_intervals_across_capacity_changes() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut live = LiveU::new(1.0);
+        live.start_request("a", "parent", at(0));
+        live.record_work("a", 1.0, at(0));
+        live.start_request("a", "child", at(1));
+        live.start_request("b", "b", at(2));
+        live.start_request("b", "b", at(3));
+        live.set_capacity(4.0, at(4));
+        assert_eq!(live.measured("a"), Some(3.0));
+        assert_eq!(live.entitlement_secs("b"), Some(1.0));
+
+        // A has two agents, B has two requests from a single agent.
+        live.finish_request("a", "parent", at(5));
+        live.finish_request("b", "b", at(5));
+        live.set_capacity(1.0, at(6));
+        assert_eq!(live.measured("a"), Some(6.0));
+        assert_eq!(live.entitlement_secs("b"), Some(3.0));
+        live.finish_request("a", "child", at(8));
+        live.start_request("a", "parent", at(10));
+        live.advance(at(12));
+        assert_eq!(live.measured("a"), Some(8.0));
+        assert_eq!(live.entitlement_secs("b"), Some(7.0));
+        assert_eq!(
+            live.next_alpha_crossing("a", None, 9.0, at(12)),
+            Some(at(14))
+        );
+    }
+
+    #[test]
+    fn small_shares_still_accumulate_after_long_uptime() {
+        let mut live = LiveU::new(1.0);
+        let start = Instant::now();
+        live.start_request("a", "a", start);
+        let now = start + Duration::from_secs(10_000_000);
+        live.set_capacity(0.001, now);
+        live.start_request("b", "b", now);
+        for i in 1..=10_000 {
+            live.advance(now + Duration::from_micros(i));
+        }
+        assert!((live.entitlement_secs("b").unwrap() - 5e-6).abs() < 1e-9);
     }
 
     #[test]

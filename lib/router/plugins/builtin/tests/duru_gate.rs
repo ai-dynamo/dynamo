@@ -15,6 +15,9 @@ use std::time::Duration;
 
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierContext;
+use dynamo_kv_router::plugins::worker_selection::{
+    RoutingPartitionRef, SelectionConfig, WorkerSelectionPolicyContext, WorkerType,
+};
 use dynamo_kv_router::plugins::{WorkerCapacity, WorkerInfo};
 use dynamo_kv_router::protocols::WorkerWithDpRank;
 use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
@@ -23,10 +26,14 @@ use dynamo_kv_router::scheduling::{
     ScheduleRequest, SessionContext,
 };
 use dynamo_kv_router::test_utils::{
-    SimpleWorkerConfig, TestScheduler as Scheduler, local_test_scheduler, test_schedule_request,
+    NoopSequencePublisher, SimpleWorkerConfig, test_schedule_request,
 };
 use dynamo_kv_router::{KvRouterConfig, WorkerId};
+use dynamo_scheduler::host::LocalScheduler;
+use dynamo_slot_tracker::ActiveSequencesMultiWorker;
 use tokio_util::sync::CancellationToken;
+
+type Scheduler = LocalScheduler<NoopSequencePublisher, SimpleWorkerConfig>;
 
 type Admission =
     Pin<Box<dyn Future<Output = Result<AdmittedSchedulingResponse, KvSchedulerError>>>>;
@@ -43,19 +50,20 @@ fn scheduler_with_duru(
     kv_blocks: u64,
     parameters_yaml: &str,
 ) -> (Arc<Scheduler>, CancellationToken, WorkerConfigs) {
+    scheduler_with_duru_workers(1, kv_blocks, parameters_yaml)
+}
+
+fn scheduler_with_duru_workers(
+    worker_count: u64,
+    kv_blocks: u64,
+    parameters_yaml: &str,
+) -> (Arc<Scheduler>, CancellationToken, WorkerConfigs) {
     let config = SimpleWorkerConfig {
         max_num_batched_tokens: Some(10_000),
         total_kv_blocks: Some(kv_blocks),
         ..Default::default()
     };
     let cancel = CancellationToken::new();
-    let (scheduler, configs) = local_test_scheduler(
-        HashMap::from([(0, config)]),
-        PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
-        BLOCK_SIZE,
-        cancel.clone(),
-    );
-
     let policy = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
         policy.path(),
@@ -72,17 +80,52 @@ worker_selection:
     .unwrap();
     let mut registry = dynamo_router_policies::default_registry();
     dynamo_router_policies::register(&mut registry).unwrap();
-    let plugins = registry
-        .resolve_plugins(&KvRouterConfig {
-            router_policy_config: Some(policy.path().display().to_string()),
-            ..Default::default()
-        })
-        .unwrap();
+    let router_config = KvRouterConfig {
+        router_policy_config: Some(policy.path().display().to_string()),
+        ..Default::default()
+    };
+    let plugins = registry.resolve_plugins(&router_config).unwrap();
+    let selector = plugins.worker_selection().unwrap()(WorkerSelectionPolicyContext::new(
+        &SelectionConfig::from(&router_config),
+        WorkerType::Aggregated,
+        RoutingPartitionRef::new("model", "default"),
+    ));
+    let slots = ActiveSequencesMultiWorker::new(
+        NoopSequencePublisher,
+        BLOCK_SIZE as usize,
+        (0..worker_count).map(|id| (id, (0, 1))).collect(),
+        false,
+        0,
+        "test",
+    );
+    let (configs, workers) =
+        tokio::sync::watch::channel((0..worker_count).map(|id| (id, config.clone())).collect());
+    let scheduler = Arc::new(Scheduler::new(
+        Arc::new(slots),
+        workers,
+        PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+        BLOCK_SIZE,
+        selector,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Duration::from_secs(60),
+        true,
+        cancel.clone(),
+        "test",
+        false,
+    ));
     let context = RequestClassifierContext::new(BLOCK_SIZE, move || {
-        vec![WorkerInfo::new(
-            worker(),
-            WorkerCapacity::new(Some(10_000), Some(kv_blocks)),
-        )]
+        (0..worker_count)
+            .map(|id| {
+                WorkerInfo::new(
+                    WorkerWithDpRank::new(id, 0),
+                    WorkerCapacity::new(Some(10_000), Some(kv_blocks)),
+                )
+            })
+            .collect()
     });
     let classifier = plugins.request_classifier().unwrap()(context);
     assert!(scheduler.install_request_classifier(classifier, cancel.clone()));
@@ -380,6 +423,80 @@ async fn default_alpha_forces_underserved_waiter() {
         .unwrap();
     assert_eq!(admitted.response.best_worker, worker());
 
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn duru_selector_follows_the_gate_target_when_allowed() {
+    let (scheduler, cancel, _configs) = scheduler_with_duru_workers(2, 100, "\n    alpha: null");
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let target = WorkerWithDpRank::new(1, 0);
+    // Seed the session on worker 1. Only the first turn is pinned.
+    for (id, pin) in [("seed", Some(target)), ("follow", None)] {
+        let mut admission = harness
+            .submit(ScheduleRequest {
+                pinned_worker: pin,
+                ..turn(id, "session", None, 128, false)
+            })
+            .await;
+        assert_eq!(poll_once(&mut admission), Poll::Ready(Some(target)));
+        let lifecycle = harness.lifecycles.get_mut(id).unwrap();
+        lifecycle.sent(target);
+        lifecycle.observe_context_tokens(129);
+        lifecycle.complete();
+        harness.settle().await;
+    }
+
+    // Both workers have room, but only worker 0 is allowed on this turn.
+    let mut restricted = harness
+        .submit(ScheduleRequest {
+            allowed_worker_ids: Some([0].into()),
+            ..turn("restricted", "session", None, 128, false)
+        })
+        .await;
+    assert_eq!(poll_once(&mut restricted), Poll::Ready(Some(worker())));
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_alpha_wakes_continuations_pinned_to_each_others_workers() {
+    let (scheduler, cancel, _configs) = scheduler_with_duru_workers(2, 10, " {}");
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let a = worker();
+    let b = WorkerWithDpRank::new(1, 0);
+    let pinned = |id, session, target| ScheduleRequest {
+        pinned_worker: Some(target),
+        ..turn(id, session, None, 400, false)
+    };
+    for (id, session, target) in [("a1", "a", a), ("b1", "b", b)] {
+        let mut seed = harness.submit(pinned(id, session, target)).await;
+        assert_eq!(poll_once(&mut seed), Poll::Ready(Some(target)));
+        let lifecycle = harness.lifecycles.get_mut(id).unwrap();
+        lifecycle.sent(target);
+        lifecycle.observe_context_tokens(401);
+        lifecycle.complete();
+    }
+    harness.settle().await;
+
+    // Both reservations fit alone, but neither worker has room for both.
+    let mut a2 = harness.submit(pinned("a2", "a", b)).await;
+    let mut b2 = harness.submit(pinned("b2", "b", a)).await;
+    assert!(poll_once(&mut a2).is_pending());
+    assert!(poll_once(&mut b2).is_pending());
+    let (a2, b2) = tokio::time::timeout(Duration::from_millis(100), async {
+        tokio::try_join!(a2, b2)
+    })
+    .await
+    .expect("alpha must wake both continuations without external traffic")
+    .unwrap();
+    assert_eq!(a2.response.best_worker, b);
+    assert_eq!(b2.response.best_worker, a);
     cancel.cancel();
 }
 

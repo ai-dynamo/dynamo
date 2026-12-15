@@ -264,6 +264,10 @@ impl CostModel {
         final_context_tokens: usize,
         prefill_budget: usize,
     ) -> f64 {
+        let output_tokens = final_context_tokens.saturating_sub(prompt_tokens);
+        if output_tokens == 0 {
+            return 0.0;
+        }
         let budget = prefill_budget.max(1);
         let mut total = 0.0;
         let mut d = known_cached_tokens.min(prompt_tokens);
@@ -272,8 +276,8 @@ impl CostModel {
             total += self.prefill_step_secs(p, d);
             d += p;
         }
-        let decode_tokens = final_context_tokens.saturating_sub(prompt_tokens);
-        for step in 1..=decode_tokens {
+        // Prefill produces the first output token.
+        for step in 1..output_tokens {
             total += self.decode_step_secs(prompt_tokens + step);
         }
         total
@@ -362,6 +366,21 @@ mod tests {
         // Decode midpoint K=320 between 128 (10ms) and 512 (14ms) -> 12ms.
         let decode_mid = tables.decode_cost_ms(320);
         assert!((decode_mid - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn first_output_token_is_charged_as_prefill_only() {
+        let model = CostModel::LinearFallback {
+            prefill_ms_per_token: 0.05,
+            decode_ms_per_step: 15.0,
+        };
+        for (output_tokens, expected_ms) in [(0, 0.0), (1, 3.2), (2, 18.2)] {
+            let secs = model.estimate_request_work_secs(64, 0, 64 + output_tokens, 512);
+            assert!(
+                (secs * 1000.0 - expected_ms).abs() < 1e-9,
+                "{output_tokens} output tokens: {secs}s"
+            );
+        }
     }
 
     #[test]

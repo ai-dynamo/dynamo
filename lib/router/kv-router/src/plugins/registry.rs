@@ -375,7 +375,7 @@ impl RouterPluginRegistry {
         parameters: serde_yaml::Value,
     ) -> Result<RequestClassifierFactory, RequestClassifierRegistryError> {
         self.request_classifiers
-            .resolve_type_with(classifier_type, parameters)
+            .resolve_type_with(classifier_type, parameters, 1)
     }
 
     fn available_policy_types(&self) -> String {

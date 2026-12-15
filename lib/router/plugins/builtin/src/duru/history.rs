@@ -6,8 +6,7 @@
 //! Each canonical `SequenceHash` chains every preceding block's hash along with LoRA,
 //! `cache_namespace`, and multimodal metadata, so a prefix match against a session's own prior
 //! `(prompt + output)` block hashes is simply the leading run of prompt hashes present in the
-//! session's set. This preserves exact branching and multi-turn reuse semantics at KV-block
-//! granularity while keeping memory 8-32x smaller than storing raw token IDs.
+//! session's set. Branches receive reuse credit at KV-block granularity while retained.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -27,13 +26,21 @@ struct SessionEntry {
 }
 
 /// Plugin-local record of KV block hashes materialized by each session's own prior turns.
-#[derive(Default)]
 pub struct SessionBlockHistory {
+    max_blocks_per_session: usize,
     sessions: HashMap<String, SessionEntry>,
     idle: BTreeSet<(Instant, String)>,
 }
 
 impl SessionBlockHistory {
+    pub fn new(max_tokens_per_session: usize, block_size: usize) -> Self {
+        Self {
+            max_blocks_per_session: max_tokens_per_session.checked_div(block_size).unwrap_or(0),
+            sessions: HashMap::new(),
+            idle: BTreeSet::new(),
+        }
+    }
+
     /// Mark a request active for `session_id` and return how many prompt tokens this session
     /// could reuse from KV cache if running alone (`solo_context`), immune to cross-agent
     /// eviction on shared GPUs.
@@ -124,8 +131,21 @@ impl SessionBlockHistory {
     ) {
         if let Some(entry) = self.sessions.get_mut(session_id) {
             if record_hashes {
-                entry.blocks.extend(prompt_hashes.iter().copied());
-                entry.blocks.extend(output_hashes.iter().copied());
+                let turn = prompt_hashes
+                    .iter()
+                    .chain(output_hashes)
+                    .copied()
+                    .take(self.max_blocks_per_session);
+                for hash in turn.clone() {
+                    if entry.blocks.len() < self.max_blocks_per_session {
+                        entry.blocks.insert(hash);
+                    } else if !entry.blocks.contains(&hash) {
+                        // Keep a contiguous prefix of this turn. Forgotten branches lose
+                        // standalone reuse credit until a later turn records them again.
+                        entry.blocks = turn.collect();
+                        break;
+                    }
+                }
             }
             entry.active = entry.active.saturating_sub(1);
             entry.closing |= session_final;
@@ -158,7 +178,7 @@ mod tests {
 
     #[test]
     fn multi_turn_reuses_prompt_and_output_blocks_and_caps_at_prompt_minus_one() {
-        let mut history = SessionBlockHistory::default();
+        let mut history = SessionBlockHistory::new(1024, 16);
         let t0 = Instant::now();
 
         // Turn 1: cold session -> 0 standalone cached tokens.
@@ -178,8 +198,38 @@ mod tests {
     }
 
     #[test]
+    fn overflow_keeps_the_latest_turn_without_evicting_on_a_hit() {
+        let mut history = SessionBlockHistory::new(63, 16); // Three complete blocks.
+        let now = Instant::now();
+        history.begin_turn("s", &[1, 2], 32, 16, now);
+        history.finish_turn("s", &[1, 2], &[3], true, false, now);
+        history.begin_turn("s", &[1, 2], 32, 16, now);
+        history.finish_turn("s", &[1, 2], &[], true, false, now);
+        assert_eq!(history.cached_tokens("s", &[1, 2, 3], 49, 16), 48);
+
+        history.begin_turn("s", &[1, 4], 32, 16, now);
+        history.finish_turn("s", &[1, 4], &[5], true, false, now);
+        assert_eq!(history.sessions["s"].blocks.len(), 3);
+        assert_eq!(history.cached_tokens("s", &[1, 4, 5], 49, 16), 48);
+        assert_eq!(history.cached_tokens("s", &[1, 2, 3], 49, 16), 16);
+    }
+
+    #[test]
+    fn oversized_turn_keeps_only_the_prefix_that_fits() {
+        let now = Instant::now();
+        for (limit, credit) in [(0, 0), (15, 0), (32, 32)] {
+            let mut history = SessionBlockHistory::new(limit, 16);
+            let prompt = [1, 2, 3];
+            history.begin_turn("s", &prompt, 48, 16, now);
+            history.finish_turn("s", &prompt, &[4], true, false, now);
+            assert_eq!(history.sessions["s"].blocks.len(), credit / 16);
+            assert_eq!(history.cached_tokens("s", &prompt, 48, 16), credit);
+        }
+    }
+
+    #[test]
     fn divergence_stops_at_first_unseen_block() {
-        let mut history = SessionBlockHistory::default();
+        let mut history = SessionBlockHistory::new(1024, 16);
         let t0 = Instant::now();
 
         assert_eq!(history.begin_turn("s1", &[1, 2, 3], 48, 16, t0), 0);
