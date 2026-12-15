@@ -1828,6 +1828,8 @@ fn record_disabled_endpoint_rejection(
         return;
     };
     let request_id = super::openai::get_or_create_request_id(headers);
+    // This gate runs before the body is read, so streaming requests are
+    // recorded as unary; there is no way to know `stream` yet.
     let mut inflight_guard = state.metrics_clone().create_inflight_guard(
         dynamo_discovery::UNKNOWN_METRIC_MODEL,
         endpoint,
@@ -2698,8 +2700,6 @@ mod tests {
         handle.abort();
     }
 
-    /// Every inference endpoint rejected by the disabled-endpoint gate must be
-    /// counted under its own endpoint label.
     #[tokio::test]
     async fn disabled_endpoint_rejections_are_counted_for_all_endpoints() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
