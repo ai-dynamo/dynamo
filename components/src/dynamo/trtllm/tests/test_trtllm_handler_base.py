@@ -33,6 +33,7 @@ from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 from dynamo.common.backend.logprobs import extract_from_completion_output
 from dynamo.llm.exceptions import EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
+from dynamo.trtllm.errors import guided_decoding_error_to_invalid_argument
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT, TrtllmHealthCheckPayload
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 from dynamo.trtllm.request_handlers.handler_base import (
@@ -2134,57 +2135,57 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
-        "error_msg,expected",
+        "error_msg,guided_decoding",
         [
             (
                 'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
-                'Guided decoding error: Unsupported type "invalid_type"',
+                {"json": {"type": "invalid_type"}},
             ),
             (
                 "Guided decoding error: [12:00:00] regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
-                "Guided decoding error: Regex parsing error at position 11: Unclosed '['",
+                {"regex": "[abc"},
             ),
             (
                 "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4950: Cannot find field $defs in #/$defs/missing\nStack trace:\n...",
-                "Guided decoding error: Cannot find field $defs in #/$defs/missing",
+                {"json": {"$ref": "#/$defs/missing"}},
             ),
             (
                 "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4944: minLength 5 is greater than maxLength 1",
-                "Guided decoding error: minLength 5 is greater than maxLength 1",
+                {"json": {"type": "string", "minLength": 5, "maxLength": 1}},
             ),
             (
                 "Guided decoding error: [04:03:41] /project/cpp/regex_converter.cc:83: Regex parsing error at position 5: The parenthesis is not closed.",
-                "Guided decoding error: Regex parsing error at position 5: The parenthesis is not closed.",
+                {"regex": "(abc"},
             ),
             (
                 'Guided decoding error: [04:03:41] /project/cpp/grammar_parser.cc:820: EBNF parser error at line 1, column 10: Rule "foo" is not defined',
-                'Guided decoding error: EBNF parser error at line 1, column 10: Rule "foo" is not defined',
+                {"grammar": "root ::= foo"},
             ),
             (
                 "Guided decoding error: [04:39:57] /project/cpp/json_schema_converter.cc:4944: $ref must be a string",
-                "Guided decoding error: $ref must be a string",
+                {"json": {"$ref": 1}},
             ),
             (
                 'Guided decoding error: [04:39:57] /project/cpp/grammar_parser.cc:106: EBNF lexer error at line 1, column 14: Expect " in string literal',
-                'Guided decoding error: EBNF lexer error at line 1, column 14: Expect " in string literal',
+                {"grammar": 'root ::= "abc'},
             ),
             (
                 "Guided decoding error: [12:00:00] /work/My Checkout/cpp/regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
-                "Guided decoding error: Regex parsing error at position 11: Unclosed '['",
+                {"regex": "[abc"},
             ),
             (
                 "Guided decoding error: [12:00:00] C:\\xgrammar src\\cpp\\json_schema_converter.cc:902: $ref must be a string",
-                "Guided decoding error: $ref must be a string",
+                {"json": {"$ref": 1}},
             ),
             (
                 "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4944: minLength 0 is greater than maxLength -2",
-                "Guided decoding error: minLength 0 is greater than maxLength -2",
+                {"json": {"type": "string", "maxLength": -2}},
             ),
         ],
         ids=[
             "invalid-schema",
             "malformed-regex",
-            "missing-ref-path",
+            "missing-ref",
             "schema-length-range",
             "unclosed-group",
             "ebnf-undefined-rule",
@@ -2198,7 +2199,7 @@ class TestGenerateLocally:
     async def test_guided_decoding_error_during_iteration_raises_invalid_argument(
         self,
         error_msg,
-        expected,
+        guided_decoding,
     ):
         """A grammar rejection from the engine is a client error, not a shutdown."""
         handler = self._make_handler()
@@ -2217,15 +2218,13 @@ class TestGenerateLocally:
         request = {
             "token_ids": [1, 2, 3],
             "stop_conditions": {"max_tokens": 10},
-            "sampling_options": {},
+            "sampling_options": {"guided_decoding": guided_decoding},
         }
-        if "EBNF" in error_msg:
-            request["sampling_options"]["guided_decoding"] = {"grammar": 'root ::= "a"'}
         with pytest.raises(InvalidArgument) as exc_info:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
 
-        assert str(exc_info.value) == expected
+        assert str(exc_info.value) == "Invalid structured-output constraint"
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
@@ -3150,3 +3149,88 @@ def test_trtllm_handler_matches_shared():
     )
     assert wrapper_lp == direct_lp
     assert wrapper_top == direct_top
+
+
+_BRANCHES = {"$defs": {"branch": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}}
+
+
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "diagnostic,guided_decoding,client_error",
+    [
+        (
+            "Cannot find field 0 in #/$defs/branch/anyOf/0",
+            {"json": {**_BRANCHES, "$ref": "#/$defs/branch/anyOf/0"}},
+            False,
+        ),
+        (
+            "Cannot find field 2 in #/$defs/branch/anyOf/2",
+            {"json": {**_BRANCHES, "$ref": "#/$defs/branch/anyOf/2"}},
+            True,
+        ),
+        (
+            "Cannot find field a~1b in #/$defs/a~1b",
+            {"json": {"$defs": {"a/b": {}}, "$ref": "#/$defs/a~1b"}},
+            False,
+        ),
+        (
+            "Cannot find field a~1c in #/$defs/a~1c",
+            {"json": '{"$defs": {"a/b": {}}, "$ref": "#/$defs/a~1c"}'},
+            True,
+        ),
+        (
+            "Cannot find field $defs in #/$defs/missing",
+            {"regex": "a"},
+            False,
+        ),
+        ("enum array must not be empty", {"json": {"enum": []}}, True),
+        ("enum must be an array", {"json": {"enum": "abc"}}, True),
+        (
+            "prefixItems must be an array",
+            {"json": {"type": "array", "prefixItems": {}}},
+            True,
+        ),
+        (
+            "maxProperties must be a non-negative integer",
+            {"json": {"type": "object", "maxProperties": -1}},
+            True,
+        ),
+        (
+            "EBNF lexer error at line 1, column 11: Character class should not contain newline",
+            {"json": {"type": "string", "pattern": "[\n]"}},
+            False,
+        ),
+    ],
+    ids=[
+        "valid-array-ref",
+        "missing-array-ref",
+        "valid-escaped-ref",
+        "missing-escaped-ref-in-json-text",
+        "missing-ref-without-schema",
+        "empty-enum",
+        "non-array-enum",
+        "non-array-prefix-items",
+        "negative-max-properties",
+        "generated-ebnf-error",
+    ],
+)
+def test_guided_decoding_error_classification(
+    diagnostic, guided_decoding, client_error
+):
+    """Only a confirmed problem in the client's constraint becomes a 400."""
+    error_msg = (
+        "Guided decoding error: [04:03:41] /project/cpp/"
+        + (
+            "grammar_parser.cc:106: "
+            if diagnostic.startswith("EBNF")
+            else "json_schema_converter.cc:4950: "
+        )
+        + diagnostic
+    )
+
+    result = guided_decoding_error_to_invalid_argument(error_msg, guided_decoding)
+
+    if client_error:
+        assert str(result) == "Invalid structured-output constraint"
+    else:
+        assert result is None
