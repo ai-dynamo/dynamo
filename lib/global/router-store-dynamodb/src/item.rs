@@ -4,20 +4,13 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use dynamo_global_router::affinity::{AffinityBinding, AffinityError, AffinityKey};
+use dynamo_global_router::affinity::{
+    AffinityBinding, AffinityError, AffinityKey, storage_digest as digest,
+};
 
 type Item = HashMap<String, AttributeValue>;
 
-/// Full BLAKE3 digest over length-prefixed UTF-8 fields. The derivation context
-/// and key prefixes are part of the v1 storage schema and must stay stable.
-fn digest(parts: &[&str]) -> String {
-    let mut hasher = blake3::Hasher::new_derive_key("dynamo.global_router.affinity.v1");
-    for part in parts {
-        hasher.update(&(part.len() as u64).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    hasher.finalize().to_hex().to_string()
-}
+// The key prefixes are part of the v1 storage schema and must stay stable.
 
 pub(crate) fn key(key: &AffinityKey) -> Item {
     HashMap::from([

@@ -148,7 +148,6 @@ pub(crate) struct AffinityArgs {
 }
 
 impl AffinityArgs {
-    /// Whether bindings live in a store shared between replicas.
     pub(crate) fn uses_shared_store(&self) -> bool {
         matches!(self.store, Store::Dynamodb | Store::Cosmosdb)
     }
@@ -160,6 +159,10 @@ impl AffinityArgs {
         idle: Duration,
         shutdown: CancellationToken,
     ) -> Result<(Arc<dyn SessionAffinity>, AffinityConfig, AffinityMetrics)> {
+        // Also enforced here for construction outside the CLI parser.
+        if self.uses_shared_store() && self.scope.is_none() {
+            bail!("--affinity-scope is required for a shared store");
+        }
         let scope = self.scope.as_deref().unwrap_or("default");
         if scope.trim().is_empty() || self.policy.trim().is_empty() {
             bail!("--affinity-scope and --affinity-policy must be nonempty");
@@ -190,10 +193,6 @@ impl AffinityArgs {
             }
             Store::Cosmosdb => Arc::new(self.cosmos_store(&config).await?),
             Store::Dynamodb => {
-                // Also enforce this here for construction outside the CLI parser.
-                self.scope
-                    .as_ref()
-                    .context("--affinity-scope is required for DynamoDB")?;
                 let table = self
                     .table
                     .clone()
@@ -288,9 +287,6 @@ impl AffinityArgs {
             .cosmos_region
             .as_deref()
             .context("--affinity-cosmos-region is required")?;
-        self.scope
-            .as_ref()
-            .context("--affinity-scope is required for Cosmos DB")?;
         let credential: Arc<dyn azure_core::credentials::TokenCredential> =
             match self.cosmos_credential {
                 CosmosCredential::WorkloadIdentity => WorkloadIdentityCredential::new(None)?,

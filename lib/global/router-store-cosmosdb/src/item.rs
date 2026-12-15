@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_global_router::affinity::{AffinityBinding, AffinityError, AffinityKey};
+use dynamo_global_router::affinity::{AffinityBinding, AffinityError, AffinityKey, storage_digest};
 use serde_json::{Value, json};
 
 /// How long Cosmos DB keeps an item after it expires, before its TTL deletes
@@ -9,23 +9,18 @@ use serde_json::{Value, json};
 /// must stay readable past `expiresAt`; the TTL only cleans up.
 const CLEANUP_AFTER_EXPIRY_SECS: u64 = 24 * 60 * 60;
 
-/// The item's id, which is also its partition key. A full BLAKE3 digest over
-/// length-prefixed UTF-8 fields; the derivation context and prefix are part
-/// of the v1 storage schema and must stay stable. Cosmos DB ids may not
-/// contain `/`, `\`, `?` or `#`, so the prefix uses `-`.
+/// The item's id, which is also its partition key. The prefix is part of the
+/// v1 storage schema and must stay stable. Cosmos DB ids may not contain `/`,
+/// `\`, `?` or `#`, so the prefix uses `-`.
 pub(crate) fn id(key: &AffinityKey) -> String {
-    let mut hasher = blake3::Hasher::new_derive_key("dynamo.global_router.affinity.v1");
-    for part in [
-        &*key.scope,
+    let digest = storage_digest(&[
+        &key.scope,
         &key.tenant,
         &key.session,
         &key.model,
-        &*key.policy,
-    ] {
-        hasher.update(&(part.len() as u64).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    format!("affinity-v1-{}", hasher.finalize().to_hex())
+        &key.policy,
+    ]);
+    format!("affinity-v1-{digest}")
 }
 
 pub(crate) fn encode(key: &AffinityKey, binding: &AffinityBinding) -> Value {

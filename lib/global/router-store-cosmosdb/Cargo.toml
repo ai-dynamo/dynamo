@@ -14,7 +14,6 @@ repository.workspace = true
 dynamo-global-router = { workspace = true }
 async-trait = { workspace = true }
 azure_data_cosmos = { workspace = true }
-blake3 = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

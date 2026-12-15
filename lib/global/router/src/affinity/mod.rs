@@ -21,6 +21,7 @@ pub use selector::{AffinityConfig, AffinitySelector, BreakerConfig, StoreTimer};
 pub use stats::{AffinityStats, CacheStats};
 pub use store::{
     AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected, WriteOutcome,
+    storage_digest,
 };
 pub use tenant::{ANONYMOUS_TENANT, tenant_id};
 pub use tracker::{AffinitySnapshot, SessionAffinity, StoreBackedSessionAffinity};

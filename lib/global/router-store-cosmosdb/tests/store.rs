@@ -122,7 +122,6 @@ fn binding(region: &str, revision: &str) -> AffinityBinding {
     }
 }
 
-/// Exactly one of two concurrent writes applies.
 fn one_applied(outcomes: [WriteOutcome; 2]) -> bool {
     outcomes.contains(&WriteOutcome::Applied) && outcomes.contains(&WriteOutcome::Conflict)
 }

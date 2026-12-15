@@ -3144,7 +3144,6 @@ dependencies = [
  "azure_core",
  "azure_data_cosmos",
  "azure_identity",
- "blake3",
  "dynamo-global-common",
  "dynamo-global-router",
  "serde_json",
@@ -3158,7 +3157,6 @@ version = "1.9.0"
 dependencies = [
  "async-trait",
  "aws-sdk-dynamodb",
- "blake3",
  "dynamo-global-common",
  "dynamo-global-router",
  "serde_json",

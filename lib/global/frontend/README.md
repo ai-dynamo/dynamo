@@ -277,28 +277,13 @@ latest write committed in the contacted region.
 Use provisioned or autoscale throughput, and give the account a region where
 the frontend runs: `--affinity-cosmos-region` names the frontend's region, and
 requests go to the account's nearest region first. Serverless accounts do not
-fit the budget: a point read took about 21 ms inside Cosmos DB alone. Measured
-from an AKS pod in East US against a provisioned 400 RU/s container in East US
-2, through a private endpoint (median, after warm-up):
-
-| Operation | ms |
-|---|---|
-| Read an existing binding | 7.6 |
-| Read a missing binding | 12.9 |
-| Create | 11.0 |
-| New session (missing read, then create) | 23.9 |
-
-A new session needs more than the default 20 ms there. In a run of 1,500
-multi-turn conversations, two frontend replicas with the default budget never
-stored a binding, and the prefix cache hit rate was 25%. With
-`--affinity-timeout-ms 50` they bound 1,499 conversations, store time
-averaged 10.5 ms per request, 3.4% of requests routed without affinity, and
-the prefix cache hit rate was 79%. The container peaked at 62% of its 400 RU/s
-at about 48 requests a second. In the frontend's own region these calls should
-take a few milliseconds each and fit the default budget, but measure before
-relying on it. A new client also spends about 130 ms on its first operation,
-which the budget cuts off; the first requests after a start route without
-affinity.
+fit the budget: a point read took about 21 ms inside Cosmos DB alone. From AKS
+through a private endpoint to the pod's own region, a read took 3 to 5 ms and a
+new session (a read that finds nothing, then a create) about 11 ms, within the
+default budget. One region away, from East US to East US 2, a new session took
+about 24 ms and needed `--affinity-timeout-ms 50`. A new client also spends 25
+to 150 ms on its first operations, which the budget cuts off, so the first
+requests after a start route without affinity.
 
 The frontend authenticates with Microsoft Entra ID, never an account key.
 `--affinity-cosmos-credential` selects how:

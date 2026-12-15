@@ -13,11 +13,11 @@
 mod item;
 
 use async_trait::async_trait;
+use azure_data_cosmos::CosmosError;
 use azure_data_cosmos::clients::ContainerClient;
 use azure_data_cosmos::options::{
     ItemReadOptions, ItemWriteOptions, OperationOptions, Precondition, ReadConsistencyStrategy,
 };
-use azure_data_cosmos::{CosmosError, CosmosStatus};
 use dynamo_global_router::affinity::{
     AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected, WriteOutcome,
 };
@@ -80,11 +80,8 @@ impl CosmosDbAffinityStore {
 }
 
 fn backend(operation: &str, error: &CosmosError) -> AffinityError {
-    AffinityError::Backend(format!("{operation}: {} ({error})", status(error.status())))
-}
-
-fn status(status: CosmosStatus) -> String {
-    status.status_code().to_string()
+    let status = error.status().status_code();
+    AffinityError::Backend(format!("{operation}: {status} ({error})"))
 }
 
 #[async_trait]
