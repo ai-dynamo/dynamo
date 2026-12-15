@@ -37,10 +37,10 @@ from dynamo.sglang._compat import (
     ConfigArgumentMerger,
     add_sglang_cli_compat,
     kv_events_config_with_dynamo_format,
+    override_server_args,
     resolved_server_args,
     sglang_default_mla_attention_backend,
     sglang_dsa_supports_decode_context_parallel,
-    sglang_fpm_has_single_cp_owner,
     sglang_uses_mla_backend,
 )
 from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
@@ -874,35 +874,6 @@ async def parse_args(args: list[str]) -> Config:
         parsed_args.enable_forward_pass_metrics = True
         logging.info("Enabled forward_pass_metrics from %s", fpm_source)
 
-    # All attention-CP ranks of a DP rank bind the same FPM socket. DeepSeek V4
-    # sets the CP size from --enable-prefill-cp alone, so check both fields.
-    if (
-        getattr(parsed_args, "enable_forward_pass_metrics", False)
-        and (
-            (getattr(parsed_args, "attn_cp_size", None) or 1) > 1
-            or getattr(parsed_args, "enable_prefill_cp", False)
-        )
-        and not sglang_fpm_has_single_cp_owner()
-    ):
-        reason = (
-            "the installed SGLang starts a forward-pass metrics publisher on "
-            "every attention context-parallel rank, and those ranks race to bind "
-            "the same socket (--attn-cp-size > 1 or --enable-prefill-cp)"
-        )
-        if fpm_explicit:
-            raise ValueError(
-                f"--enable-forward-pass-metrics is not supported here: {reason}. "
-                "Remove --enable-forward-pass-metrics or run without attention "
-                "context parallelism."
-            )
-        parsed_args.enable_forward_pass_metrics = False
-        logging.warning(
-            "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
-            "not receive forward-pass metrics from this worker.",
-            fpm_source,
-            reason,
-        )
-
     if (
         parsed_args.dllm_algorithm
         and getattr(parsed_args, "max_running_requests", None) is None
@@ -962,6 +933,36 @@ async def parse_args(args: list[str]) -> Config:
         )
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
+
+        effective_args = resolved_server_args(server_args)
+        # SGLang 0.5.23 and 1.0.0 bind one socket from every CP rank.
+        # Remove this guard once a reliable upstream capability is available.
+        if (
+            getattr(effective_args, "enable_forward_pass_metrics", False)
+            and (getattr(effective_args, "attn_cp_size", None) or 1) > 1
+        ):
+            reason = (
+                "the installed SGLang starts a forward-pass metrics publisher on "
+                "every attention context-parallel rank, and those ranks race to bind "
+                "the same socket (effective attention CP size > 1)"
+            )
+            if fpm_explicit:
+                raise ValueError(
+                    f"--enable-forward-pass-metrics is not supported here: {reason}. "
+                    "Remove --enable-forward-pass-metrics or run without attention "
+                    "context parallelism."
+                )
+            override_server_args(
+                server_args,
+                "dynamo.fpm_attention_cp",
+                enable_forward_pass_metrics=False,
+            )
+            logging.warning(
+                "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
+                "not receive forward-pass metrics from this worker.",
+                fpm_source,
+                reason,
+            )
 
     if getattr(server_args, "schedule_low_priority_values_first", False):
         raise ValueError(

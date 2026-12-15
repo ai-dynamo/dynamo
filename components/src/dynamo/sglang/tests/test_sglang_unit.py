@@ -2119,51 +2119,78 @@ async def test_forward_pass_metrics_enabled_from_env(monkeypatch, mock_sglang_cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
-    ("cp_args", "explicit", "single_owner", "expected"),
+    ("cp_args", "effective_cp_size"),
     [
-        (["--attn-cp-size", "4"], False, False, False),
-        (["--enable-prefill-cp", "--cp-strategy", "zigzag"], False, False, False),
-        (["--attn-cp-size", "4"], True, False, ValueError),
-        (["--attn-cp-size", "4"], False, True, True),
-        ([], False, False, True),
+        (["--attn-cp-size", "4"], 4),
+        (["--enable-prefill-cp", "--cp-strategy", "zigzag", "--tp-size", "1"], 1),
+        (["--enable-prefill-cp", "--cp-strategy", "zigzag", "--tp-size", "4"], 1),
+        (["--enable-prefill-cp", "--cp-strategy", "interleave", "--tp-size", "4"], 4),
+        ([], 1),
     ],
 )
 async def test_forward_pass_metrics_with_attention_cp(
-    monkeypatch, mock_sglang_cli, caplog, cp_args, explicit, single_owner, expected
+    monkeypatch,
+    mock_sglang_cli,
+    caplog,
+    tmp_path,
+    cp_args,
+    effective_cp_size,
+    explicit,
+    legacy,
 ):
-    """All attention-CP ranks would bind one FPM socket unless SGLang picks one."""
+    """Use the resolved CP width, including changes from the prefill CP flag."""
     if explicit:
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         cp_args = [*cp_args, "--enable-forward-pass-metrics"]
     else:
-        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "23456")
-    monkeypatch.setattr(
-        "dynamo.sglang.args.sglang_fpm_has_single_cp_owner", lambda: single_owner
-    )
-    seen = {}
+        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
+    effective_args = SimpleNamespace()
+    raw_args = SimpleNamespace()
 
     def resolve(parsed_args):
-        seen["fpm"] = parsed_args.enable_forward_pass_metrics
-        return SimpleNamespace(
+        raw_args.__dict__.update(
             disaggregation_mode="null",
             dllm_algorithm=None,
+            attn_cp_size=parsed_args.attn_cp_size,
             enable_forward_pass_metrics=parsed_args.enable_forward_pass_metrics,
             kv_events_config=None,
-            get_model_config=lambda: SimpleNamespace(is_multimodal=False),
         )
+        effective_args.__dict__.update(raw_args.__dict__)
+        effective_args.attn_cp_size = effective_cp_size
+        if legacy:
+            raw_args.attn_cp_size = effective_cp_size
+        return raw_args
 
-    monkeypatch.setattr("dynamo.sglang.args.ServerArgs.from_cli_args", resolve)
-    mock_sglang_cli("--model", "/tmp", *cp_args)
+    def declare(server_args, source, **fields):
+        assert server_args is raw_args
+        assert source == "dynamo.fpm_attention_cp"
+        effective_args.__dict__.update(fields)
 
-    if expected is ValueError:
+    monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", resolve)
+    monkeypatch.setattr(
+        sglang_compat,
+        "sglang_resolved_view",
+        None if legacy else lambda _: effective_args,
+    )
+    monkeypatch.setattr(
+        sglang_compat, "declare_resolution", None if legacy else declare
+    )
+    mock_sglang_cli("--model", str(tmp_path), *cp_args)
+
+    if explicit and effective_cp_size > 1:
         with pytest.raises(ValueError, match="attention context-parallel rank"):
             await parse_args(sys.argv[1:])
         return
     with caplog.at_level(logging.WARNING):
         await parse_args(sys.argv[1:])
-    assert seen["fpm"] is expected
-    assert ("Disabled forward_pass_metrics" in caplog.text) is (not expected)
+    final_args = resolved_server_args(raw_args)
+    assert final_args.enable_forward_pass_metrics is (effective_cp_size == 1)
+    if not legacy:
+        assert raw_args.enable_forward_pass_metrics is True
+    assert ("Disabled forward_pass_metrics" in caplog.text) is (effective_cp_size > 1)
 
 
 @pytest.mark.asyncio
