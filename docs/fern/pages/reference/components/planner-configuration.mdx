@@ -218,7 +218,8 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     with `AISIM_DATA_LOCAL`; changing `fallback_policy` does not bypass the pin.
     `AISIM_OP_LATENCY_DATASET` and `AISIM_OP_LATENCY_LOCAL` explicitly pin `"default"` op-latency root
     resolution: when `"default"` appears in `systems_paths` and cannot be loaded, the data error propagates
-    instead of falling back to another directory in `systems_paths`. Unlike `AISIM_DATASET`
+    instead of falling back to another directory in `systems_paths`; fix or unset the pin, or omit `"default"`
+    from `systems_paths`. Unlike `AISIM_DATASET`
     and `AISIM_DATA_LOCAL`, an unavailable op-latency pin still allows Planner SLA fallback to `fpm_regression`
     when `estimation_mode` is `auto` or `fallback_policy` is `allow` or `regression`.
   </ParamField>
