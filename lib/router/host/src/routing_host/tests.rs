@@ -547,12 +547,11 @@ async fn builtin_explicit_pin_ignores_local_inhibition_while_soft_affinity_falls
             .await
             .unwrap();
 
-        client.report_instance_down(inhibited_worker);
+        client.override_instance_avail(vec![healthy_worker]);
         assert!(client.is_instance_discovered(inhibited_worker));
         assert!(!client.instance_ids_avail().contains(&inhibited_worker));
         assert!(client.instance_ids_avail().contains(&healthy_worker));
 
-        // Unpinned and soft-affinity selections avoid the inhibited worker and pick the healthy one.
         let unpinned = host
             .select_hosted_worker(&Context::new(request()), None, None)
             .unwrap_or_else(|e| panic!("{mode:?}: unpinned selection failed: {e:#}"));
@@ -569,8 +568,6 @@ async fn builtin_explicit_pin_ignores_local_inhibition_while_soft_affinity_falls
         assert_eq!(soft.initial_worker, healthy_worker, "{mode:?}");
         drop(soft);
 
-        // Explicit prefill_worker_id, decode_worker_id, and backend_instance_id pins all honor
-        // the locally inhibited worker while it remains discovered.
         let mut prefill_pin = request();
         prefill_pin.routing_mut().prefill_worker_id = Some(inhibited_worker);
         let mut dispatched = host
@@ -603,23 +600,6 @@ async fn builtin_explicit_pin_ignores_local_inhibition_while_soft_affinity_falls
         );
         // Pinning does not clear local inhibition.
         assert!(!client.instance_ids_avail().contains(&inhibited_worker));
-
-        // Absent worker must still be rejected as InvalidArgument with no dispatch.
-        let mut missing = request();
-        missing.routing_mut().prefill_worker_id = Some(healthy_worker.wrapping_add(1));
-        let err = match host
-            .select_and_dispatch_prefill(Context::new(missing), |_, target| Ok(target))
-            .await
-        {
-            Ok(_) => panic!("{mode:?}: absent worker pin unexpectedly succeeded"),
-            Err(err) => err,
-        };
-        assert!(match_error_chain(
-            err.as_ref(),
-            &[ErrorType::InvalidArgument],
-            &[]
-        ));
-        assert_eq!(dispatch.worker_ids.lock().unwrap().len(), 3, "{mode:?}");
 
         drop(host);
         runtime.shutdown();

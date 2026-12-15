@@ -41,17 +41,11 @@ impl HostedOccupancy {
     ) -> Result<HostedOccupancySelection> {
         if let Some(worker_id) = pinned_worker {
             router.ensure_discovered(worker_id)?;
-            let reservation = self.state.reserve(worker_id);
-            return Ok(HostedOccupancySelection {
-                worker_id,
-                candidate_count: 1,
-                occupancy: reservation.load(),
-                reservation: Some(reservation),
-            });
         }
-        if let Some(worker_id) = preferred_worker
-            && router.ensure_routable(worker_id).is_ok()
-        {
+        let target_worker = pinned_worker.or_else(|| {
+            preferred_worker.filter(|&worker_id| router.ensure_routable(worker_id).is_ok())
+        });
+        if let Some(worker_id) = target_worker {
             let reservation = self.state.reserve(worker_id);
             return Ok(HostedOccupancySelection {
                 worker_id,
