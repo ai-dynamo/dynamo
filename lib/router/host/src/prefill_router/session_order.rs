@@ -19,7 +19,8 @@
 //!    request fails after the prefill leg completed its transfer, send a release request to a
 //!    target decoder: the blocks of the transfer then return to the pool.
 //! 5. Send the decode request with the descriptor of the adapter, only to a target decoder
-//!    that has the pairing tag of the adapter.
+//!    that has the pairing tag of the adapter. A restriction of the request to some decoders
+//!    stays: the request goes only to a decoder that is in the two sets.
 //! 6. Stop the adapter request when the decode stream ends.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -98,6 +99,35 @@ pub(super) fn is_full(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 type LlmStream = ManyOut<Annotated<LLMEngineOutput>>;
+
+/// Refuse the session order for a router mode that is not the KV mode. Only KV routing
+/// applies `allowed_worker_ids`. In a different mode, a decode request can go to a decoder
+/// that is not paired with the adapter of its session.
+pub fn check_session_order_router_mode(router_mode: RouterMode) -> Result<()> {
+    if !router_mode.is_kv_routing() {
+        anyhow::bail!(
+            "the session order of speculative decoding needs the KV router mode, and the \
+             router mode is {router_mode:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Permit only `decoders` for the request. A restriction that the request has stays: the
+/// result is the intersection of the two sets. Return false, and change nothing, when the
+/// intersection is empty.
+fn permit_only(request: &mut PreprocessedRequest, decoders: HashSet<WorkerId>) -> bool {
+    let routing = request.routing_mut();
+    let permitted: HashSet<WorkerId> = match &routing.allowed_worker_ids {
+        Some(allowed) => decoders.intersection(allowed).copied().collect(),
+        None => decoders,
+    };
+    if permitted.is_empty() {
+        return false;
+    }
+    routing.allowed_worker_ids = Some(permitted);
+    true
+}
 
 /// Return the draft model when the card of a decode worker asks for the session order.
 pub fn session_draft_model(card: &ModelDeploymentCard) -> Option<String> {
@@ -238,8 +268,14 @@ impl SessionOrder {
             .as_ref()
             .and_then(|routing| routing.cache_namespace.as_deref());
 
+        let allowed = request
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.allowed_worker_ids.as_ref());
+
         let mut candidates = Vec::new();
         let mut mixes_salts = false;
+        let mut not_permitted = false;
         {
             let decoders = self.decoders.borrow();
             for (adapter_id, config) in adapters.configs.borrow().iter() {
@@ -248,10 +284,20 @@ impl SessionOrder {
                     continue;
                 };
                 // An adapter is of use only when a target decoder has its pairing tag.
-                if !decoders
-                    .values()
-                    .any(|decoder| pairing(decoder) == Some(tag))
+                let mut paired = decoders
+                    .iter()
+                    .filter(|(_, decoder)| pairing(decoder) == Some(tag))
+                    .map(|(decoder_id, _)| decoder_id)
+                    .peekable();
+                if paired.peek().is_none() {
+                    continue;
+                }
+                // The request can permit only some decoders. The session is of use only
+                // when the request permits a decoder of the pair.
+                if let Some(allowed) = allowed
+                    && !paired.any(|decoder_id| allowed.contains(decoder_id))
                 {
+                    not_permitted = true;
                     continue;
                 }
                 // A draft side without the capability has one prefix cache for all salts.
@@ -283,6 +329,14 @@ impl SessionOrder {
                 .public_message(message)
                 .build()
                 .into());
+        }
+        if candidates.is_empty() && not_permitted {
+            return Err(draft_error(format!(
+                "the request permits no target decoder that is paired with an adapter of \
+                 draft model {}",
+                self.draft_model
+            ))
+            .into());
         }
         if candidates.is_empty() {
             return Err(draft_error(format!(
@@ -512,48 +566,48 @@ impl Session {
             })
     }
 
+    /// The target decoders that have the pairing tag of the adapter. With `release`, only
+    /// those that can do a release.
+    fn paired_decoders(&self, release: bool) -> HashSet<WorkerId> {
+        self.decoders
+            .borrow()
+            .iter()
+            .filter(|(_, config)| {
+                pairing(config) == Some(self.pairing.as_str())
+                    && (!release
+                        || block(config).and_then(|block| block.get(RELEASE_ONLY)?.as_bool())
+                            == Some(true))
+            })
+            .map(|(decoder_id, _)| *decoder_id)
+            .collect()
+    }
+
     /// Put the descriptor into the decode request. Permit only the target decoders that have
-    /// the pairing tag of the adapter.
-    pub(super) fn prepare_decode(&self, request: &mut PreprocessedRequest, descriptor: Value) {
+    /// the pairing tag of the adapter and that the request permits. Fail when there is no
+    /// such decoder: the cards changed after the session opened.
+    pub(super) fn prepare_decode(
+        &self,
+        request: &mut PreprocessedRequest,
+        descriptor: Value,
+    ) -> Result<(), DynamoError> {
         set_block(
             request,
             json!({"version": VERSION, "descriptor": descriptor}),
         );
-        let paired: HashSet<WorkerId> = self
-            .decoders
-            .borrow()
-            .iter()
-            .filter(|(_, config)| pairing(config) == Some(self.pairing.as_str()))
-            .map(|(decoder_id, _)| *decoder_id)
-            .collect();
-        request.routing_mut().allowed_worker_ids = Some(paired);
+        if permit_only(request, self.paired_decoders(false)) {
+            return Ok(());
+        }
+        Err(draft_error(format!(
+            "the request permits no target decoder that is paired with adapter {}",
+            self.adapter_id
+        )))
     }
 
     /// Make the decode request a release request. Permit only the target decoders of the
     /// pair that can do a release. Return false when the request permits no such decoder.
     pub(super) fn prepare_release(&self, request: &mut PreprocessedRequest) -> bool {
         set_block(request, json!({"version": VERSION, RELEASE_ONLY: true}));
-        let able: HashSet<WorkerId> = self
-            .decoders
-            .borrow()
-            .iter()
-            .filter(|(_, config)| {
-                pairing(config) == Some(self.pairing.as_str())
-                    && block(config).and_then(|block| block.get(RELEASE_ONLY)?.as_bool())
-                        == Some(true)
-            })
-            .map(|(decoder_id, _)| *decoder_id)
-            .collect();
-        let routing = request.routing_mut();
-        let permitted: HashSet<WorkerId> = match routing.allowed_worker_ids.take() {
-            Some(allowed) => able.intersection(&allowed).copied().collect(),
-            None => able,
-        };
-        if permitted.is_empty() {
-            return false;
-        }
-        routing.allowed_worker_ids = Some(permitted);
-        true
+        permit_only(request, self.paired_decoders(true))
     }
 
     /// Wait until the adapter request fails. The adapter keeps the request open, thus an end

@@ -187,13 +187,16 @@ session. The prefill workers of the draft model stand for the draft prefill serv
 5. When the prefill result and the first frame of the adapter are there, send the decode
    request with `extra_args.disagg_spec_decode = {"version": 1, "descriptor": D}`.
    `routing.allowed_worker_ids` permits only the decoders whose `pairing` is that of the
-   adapter. The first frame does not go to the client.
+   adapter. When the request has `allowed_worker_ids`, the result is the intersection of
+   the two sets: step 2 uses only an adapter that has a permitted decoder in its pair, and
+   the request fails when there is none. The first frame does not go to the client.
 6. When the decode stream ends or the client drops it, stop the adapter request. The session
    count of the adapter is free when the adapter closes its stream.
 
 The first frame of the adapter has a time limit of 30 s. A failure of the adapter request
 fails the client request and stops the other legs. There are no retries. Only KV routing
-applies `allowed_worker_ids`, thus the session order needs the KV router mode.
+applies `allowed_worker_ids`, thus the session order needs the KV router mode. For a
+different router mode, the frontend refuses the model when it configures the worker set.
 
 The adapter request can fail after the prefill leg completed its transfer. Only a decoder
 releases the blocks of a completed transfer: it receives them. The decode request of the

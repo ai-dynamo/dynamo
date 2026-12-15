@@ -682,6 +682,12 @@ impl ModelWatcher {
             // the decode leg. Decode has that term only with this setting.
             let session_draft_model =
                 dynamo_router_host::prefill_router::session_draft_model(&card);
+            if session_draft_model.is_some() {
+                // Refuse the model here, at configuration time, and not each request.
+                dynamo_router_host::prefill_router::check_session_order_router_mode(
+                    router_config.router_mode,
+                )?;
+            }
             let mut decode_kv_config = router_config.kv_router_config.clone();
             decode_kv_config.conditional_disagg_enabled |= session_draft_model.is_some();
 

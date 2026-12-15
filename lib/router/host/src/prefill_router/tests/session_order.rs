@@ -207,6 +207,8 @@ struct Rig {
     decode: Arc<RecordingDecode>,
     prefill_params: serde_json::Value,
     descriptor: serde_json::Value,
+    /// The cards of the target decoders. A test can change them.
+    decoder_cards: CardSender,
     // The cards and the live workers stay for the full test.
     _cards: Vec<CardSender>,
     _workers: Vec<(Endpoint, Client, u64)>,
@@ -319,7 +321,8 @@ impl Rig {
             decode: Arc::new(RecordingDecode::default()),
             prefill_params,
             descriptor,
-            _cards: vec![adapter_sender, draft_prefill_sender, decoder_sender],
+            decoder_cards: decoder_sender,
+            _cards: vec![adapter_sender, draft_prefill_sender],
             _workers: workers,
             _distributed: distributed,
         }
@@ -511,6 +514,87 @@ async fn session_order_fails_early_without_the_url_of_a_draft_prefill_server() {
     assert!(rig.prefill_worker.requests.lock().is_empty());
     assert!(rig.adapter.requests.lock().is_empty());
     assert!(rig.decode.requests.lock().is_empty());
+}
+
+fn restricted_request(decoders: &[u64]) -> PreprocessedRequest {
+    let mut request = inference_request();
+    request.routing_mut().allowed_worker_ids = Some(decoders.iter().copied().collect());
+    request
+}
+
+#[tokio::test]
+async fn request_restricted_to_a_different_pair_fails_before_a_leg_starts() {
+    let rig = Rig::new(Cards::default()).await;
+    // The two sets are disjoint: the request permits only a decoder of a different pair.
+    let task = rig.send(restricted_request(&[UNPAIRED_DECODER]));
+    let error = match within(task).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("permits no target decoder"),
+        "{error:#}"
+    );
+    assert!(rig.prefill_worker.requests.lock().is_empty());
+    assert!(rig.adapter.requests.lock().is_empty());
+    assert!(rig.decode.requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn decode_request_keeps_the_restriction_of_the_request() {
+    const ABSENT_DECODER: u64 = 999;
+    let rig = Rig::new(Cards::default()).await;
+    let task = rig.send(restricted_request(&[PAIRED_DECODER, ABSENT_DECODER]));
+    rig.legs_are_open().await;
+    rig.prefill_worker.gate.notify_one();
+    rig.adapter.gate.notify_one();
+    let _response = within(task).await.unwrap().unwrap();
+    // The pairing does not add a decoder, and the restriction does not add a pair.
+    let decode_request = rig.decode.requests.lock()[0].clone();
+    assert_eq!(
+        decode_request.routing.unwrap().allowed_worker_ids,
+        Some(HashSet::from([PAIRED_DECODER]))
+    );
+}
+
+#[tokio::test]
+async fn decode_request_fails_when_no_permitted_decoder_is_in_the_pair() {
+    let rig = Rig::new(Cards::default()).await;
+    let task = rig.send(restricted_request(&[PAIRED_DECODER]));
+    rig.legs_are_open().await;
+    // The permitted decoder leaves the pair after the session opened. A different decoder
+    // comes into the pair: the request does not permit it.
+    rig.decoder_cards.send_modify(|cards| {
+        let block = json!({"version": 1, "order": "session", "pairing": "pair-a"});
+        cards.insert(UNPAIRED_DECODER, card_block(block));
+        cards.remove(&PAIRED_DECODER);
+    });
+    rig.prefill_worker.gate.notify_one();
+    rig.adapter.gate.notify_one();
+    let error = match within(task).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("permits no target decoder"),
+        "{error:#}"
+    );
+    assert!(rig.decode.requests.lock().is_empty());
+}
+
+#[test]
+fn session_order_needs_the_kv_router_mode() {
+    use crate::prefill_router::check_session_order_router_mode;
+    assert!(check_session_order_router_mode(RouterMode::KV).is_ok());
+    for router_mode in [
+        RouterMode::RoundRobin,
+        RouterMode::Random,
+        RouterMode::LeastLoaded,
+        RouterMode::Direct,
+    ] {
+        let error = check_session_order_router_mode(router_mode).unwrap_err();
+        assert!(error.to_string().contains("KV router mode"), "{error}");
+    }
 }
 
 fn salted_request(salt: &str) -> PreprocessedRequest {

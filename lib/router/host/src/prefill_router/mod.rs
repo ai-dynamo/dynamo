@@ -58,7 +58,9 @@ pub use provider::{
     DraftModelPools, PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo,
 };
 pub use query::PrefillReservation;
-pub use session_order::{DISAGG_SPEC_DECODE, SessionOrder, session_draft_model};
+pub use session_order::{
+    DISAGG_SPEC_DECODE, SessionOrder, check_session_order_router_mode, session_draft_model,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -947,7 +949,7 @@ impl PrefillRouter {
             self.conditional_disagg_policy.is_enabled() || session.is_some(),
         ));
         if let (Some(session), Some(descriptor)) = (&session, descriptor) {
-            session.prepare_decode(&mut decode_req, descriptor);
+            session.prepare_decode(&mut decode_req, descriptor)?;
         }
         let annotated = |name| decode_req.annotations.iter().any(|a| a == name);
         let output = match (
