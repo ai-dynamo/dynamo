@@ -55,6 +55,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+python -m dynamo.vllm._compat --model "$MODEL_NAME"
+
 trap dynamo_exit_trap EXIT
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"

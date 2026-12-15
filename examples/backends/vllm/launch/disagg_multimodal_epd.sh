@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -e
-trap 'echo Cleaning up...; kill 0' EXIT
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
@@ -99,6 +98,10 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+python -m dynamo.vllm._compat --model "$MODEL_NAME"
+
+trap 'echo Cleaning up...; kill 0' EXIT
 
 if [[ "$SINGLE_GPU" == "true" && "$TWO_GPU" == "true" ]]; then
     echo "ERROR: --single-gpu and --two-gpu are mutually exclusive" >&2

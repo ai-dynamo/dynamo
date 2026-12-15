@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import importlib
 import json
+import sys
 from pathlib import Path
 
 
@@ -30,13 +31,29 @@ def check_glm5next_image_support(
     token: bool | str | None = None,
     config_format: str = "auto",
     hf_config_path: str | None = None,
+    language_model_only: bool = False,
+    limit_mm_per_prompt: dict | None = None,
 ) -> None:
+    limits = limit_mm_per_prompt or {}
+    if language_model_only or all(
+        (value.get("count") if isinstance(value, dict) else value) == 0
+        for value in (limits.get("image"), limits.get("video"))
+    ):
+        return
     if config_format == "mistral":
         return
-    if model.startswith("ngc://"):
-        model_fetch = importlib.import_module("dynamo.common.model_fetch")
+    model_fetch = importlib.import_module("dynamo.common.model_fetch")
+    if model_fetch.needs_local_model_path(model):
         model = asyncio.run(model_fetch.fetch_model(model, ignore_weights=True))
     config_source = hf_config_path or model
+    if "://" in config_source:
+        runai = importlib.import_module("vllm.transformers_utils.runai_utils")
+        if runai.is_runai_obj_uri(config_source):
+            storage = runai.ObjectStorageModel(url=config_source)
+            storage.pull_files(
+                config_source, allow_pattern=["*.model", "*.py", "*.json"]
+            )
+            config_source = storage.dir
     if Path(config_source).is_file():
         config_path = Path(config_source)
     elif Path(config_source).is_dir():
@@ -87,18 +104,49 @@ def check_glm5next_image_support(
         )
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def parse_glm5next_preflight_args(argv: list[str]) -> argparse.Namespace:
+    """Read model and media options with vLLM's YAML and dotted JSON rules."""
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--model", required=True)
     parser.add_argument("--revision")
     parser.add_argument("--hf-token", "--hf_token", nargs="?", const=True)
     parser.add_argument("--config-format", "--config_format", default="auto")
     parser.add_argument("--hf-config-path", "--hf_config_path")
-    args, _ = parser.parse_known_args()
+    parser.add_argument(
+        "--language-model-only",
+        "--language_model_only",
+        action=argparse.BooleanOptionalAction,
+    )
+    parser.add_argument(
+        "--limit-mm-per-prompt",
+        "--limit_mm_per_prompt",
+        type=json.loads,
+    )
+    if "--config" in argv or any(
+        option.startswith(("--limit-mm-per-prompt.", "--limit_mm_per_prompt."))
+        for option in argv
+    ):
+        vllm_parser = importlib.import_module("vllm.utils.argparse_utils")
+
+        class PreflightParser(vllm_parser.FlexibleArgumentParser):
+            def parse_known_args(self, args=None, namespace=None):
+                known, _ = super().parse_known_args(args, namespace)
+                return known, []
+
+        parser = PreflightParser(parents=[parser], add_help=False, allow_abbrev=False)
+        return parser.parse_args(argv)
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_glm5next_preflight_args(sys.argv[1:])
     check_glm5next_image_support(
         args.model,
         revision=args.revision,
         token=args.hf_token,
         config_format=args.config_format,
         hf_config_path=args.hf_config_path,
+        language_model_only=args.language_model_only,
+        limit_mm_per_prompt=args.limit_mm_per_prompt,
     )

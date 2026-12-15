@@ -72,6 +72,7 @@ raise SystemExit(pytest.main(sys.argv[1:]))
         env={
             **os.environ,
             "PYTHONPATH": f"{root}:{root / 'components/src'}",
+            "PYTEST_ADDOPTS": "",
         },
         capture_output=True,
         text=True,
