@@ -39,6 +39,16 @@
 //! keeps the mirror until that limit has passed after the close request. The
 //! draft decoder then uses the mirror no more.
 //!
+//! The draft decoder has a fixed number of sessions, and it refuses a new
+//! session while all of them are open. A session stays open until the draft
+//! decoder sends "released". The frontend cannot see that time: the response
+//! stream of a request can end when the stop arrives, before the close is
+//! complete. The adapter thus counts the free sessions. A request that finds
+//! no free session waits in the adapter, in the order of arrival, and no
+//! session request goes to a full draft decoder. A session keeps its count
+//! until "released" comes, until its connection ends, or until the release
+//! limit has passed.
+//!
 //! The frontend selects the draft prefill server of each session and puts
 //! the base URL of that server in the request. The adapter gives the URL to
 //! the draft decoder and uses it for the release of the mirror. The adapter
@@ -76,7 +86,7 @@ use dynamo_backend_common::{
 use dynamo_runtime::metrics::prometheus_names::labels;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -118,7 +128,8 @@ pub struct DraftSessionOptions {
     pub draft_api_port: u16,
     /// The number of sessions that the draft decoder can have open at one
     /// time. The adapter publishes it; the frontend sends no more requests
-    /// than this.
+    /// than this. The adapter also has no more open sessions than this: a
+    /// request that finds no free session waits.
     pub sessions: u32,
     /// The pairing tag. A target decoder works only with the adapter that
     /// publishes the same tag.
@@ -251,6 +262,7 @@ impl DraftSessionEngine {
                 api_key: options.api_key,
                 timeout: options.timeout,
             }),
+            free: Semaphore::new(options.sessions as usize),
             timeout: options.timeout,
             release_timeout: options.release_timeout,
             cache_salt: options.cache_salt,
@@ -307,6 +319,10 @@ struct Sessions {
     /// `<address>:<port>` of the DraftAPI listener of the draft decoder.
     draft_api: String,
     mirrors: Arc<Mirrors>,
+    /// The free sessions of the draft decoder: one permit for each session
+    /// that it can have open. A session has its permit from before the open
+    /// step until the draft decoder holds the session no more.
+    free: Semaphore,
     timeout: Duration,
     release_timeout: Duration,
     /// The draft side keeps the prefix caches of two cache salts apart.
@@ -358,6 +374,16 @@ impl Sessions {
             ));
         }
 
+        // A full draft decoder refuses a session. Wait here until a session is
+        // free: no session request then goes to a full draft decoder.
+        let Some(permit) = self.free_session(ctx, output).await else {
+            tracing::debug!(
+                request_id = ctx.id(),
+                "The request stopped before a draft session was free"
+            );
+            return Ok(());
+        };
+
         let open = async {
             let socket = self.quasar.connect().await?;
             Session::open(socket, &prompt, draft_prefill_url, cache_salt).await
@@ -394,11 +420,37 @@ impl Sessions {
         // The request is at its end. A target decoder that waits for
         // "prefilled" gets a closed connection.
         drop(relayed);
-        let closed = self.close(session, draft_prefill_url).await;
+        let closed = self.close(session, draft_prefill_url, permit).await;
         tracing::debug!(request_id = ctx.id(), "Draft session is closed");
         match fault {
             Some(error) => Err(error),
             None => closed,
+        }
+    }
+
+    /// Waits for a free session of the draft decoder. The requests get the
+    /// free sessions in the order of arrival. Returns `None` when the request
+    /// stops before a session is free.
+    async fn free_session(
+        &self,
+        ctx: &dyn AsyncEngineContext,
+        output: &mpsc::Sender<Frame>,
+    ) -> Option<SemaphorePermit<'_>> {
+        if self.free.available_permits() == 0 {
+            tracing::debug!(
+                request_id = ctx.id(),
+                "The request waits for a free session of the draft decoder"
+            );
+        }
+        tokio::select! {
+            biased;
+            _ = ctx.stopped() => None,
+            _ = ctx.killed() => None,
+            // The frontend dropped the stream and sent no stop.
+            _ = output.closed() => None,
+            _ = self.cancel.cancelled() => None,
+            // The semaphore is never closed.
+            permit = self.free.acquire() => permit.ok(),
         }
     }
 
@@ -444,10 +496,17 @@ impl Sessions {
     /// stays reserved until the release limit has passed after the close
     /// request. At that time the draft decoder has released the session or
     /// has stopped.
+    ///
+    /// `permit` is the count of the session. It becomes free when the draft
+    /// decoder holds the session no more: "released" came, the session
+    /// connection ended, or the release limit has passed. A request that
+    /// waits for a free session then gets it. The release of the mirror does
+    /// not hold the count.
     async fn close(
         &self,
         session: Session,
         draft_prefill_url: Option<&str>,
+        permit: SemaphorePermit<'_>,
     ) -> Result<(), DynamoError> {
         let mirror = draft_prefill_url.zip(session.mirror_id);
         let final_at = Instant::now() + self.release_timeout;
@@ -457,6 +516,7 @@ impl Sessions {
                 "the draft decoder did not release the session in time",
             )),
         };
+        drop(permit);
         let Some((url, mirror_id)) = mirror else {
             return released;
         };
@@ -553,6 +613,8 @@ fn first_frame(descriptor: Value) -> LLMEngineOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use dynamo_backend_common::{ErrorType, FinishReason, SamplingOptions, StopConditions};
     use futures::StreamExt;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -974,16 +1036,282 @@ mod tests {
         assert!(no_session.is_err(), "the adapter must open no session");
     }
 
+    /// A fake draft decoder with a session limit. As the real one, it counts
+    /// a session from its connection until the release, refuses a connection
+    /// that comes while all sessions are open, and answers "released" only
+    /// some time after the half-close.
+    struct LimitedDecoder {
+        port: u16,
+        /// The seed of each session that opened, in the order of arrival.
+        opened: mpsc::UnboundedReceiver<i64>,
+        /// The number of connections that the draft decoder refused.
+        refused: Arc<AtomicUsize>,
+        /// The largest number of sessions that were open at one time.
+        most_open: Arc<AtomicUsize>,
+    }
+
+    impl LimitedDecoder {
+        async fn start(sessions: usize, release_delay: Duration) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (opens, opened) = mpsc::unbounded_channel();
+            let refused = Arc::new(AtomicUsize::new(0));
+            let most_open = Arc::new(AtomicUsize::new(0));
+            let (refusals, most) = (refused.clone(), most_open.clone());
+            tokio::spawn(async move {
+                let open = Arc::new(AtomicUsize::new(0));
+                let mut request_id = 0;
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let (reader, mut writer) = socket.into_split();
+                    let mut reader = BufReader::new(reader);
+                    let mut line = String::new();
+                    if open.load(Ordering::SeqCst) >= sessions {
+                        refusals.fetch_add(1, Ordering::SeqCst);
+                        // Read the request first: the refusal then gets to
+                        // the adapter without a connection reset.
+                        let _ = reader.read_line(&mut line).await;
+                        let refusal = b"{\"error\":\"draft session capacity is occupied\"}\n";
+                        let _ = writer.write_all(refusal).await;
+                        continue;
+                    }
+                    most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    request_id += 1;
+                    let (open, opens) = (open.clone(), opens.clone());
+                    tokio::spawn(async move {
+                        reader.read_line(&mut line).await.unwrap();
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let _ = opens.send(request["seed"].as_i64().unwrap());
+                        let ready = format!("{{\"ready\":{request_id}}}\n");
+                        writer.write_all(ready.as_bytes()).await.unwrap();
+                        // The half-close of the adapter ends the session.
+                        let mut rest = String::new();
+                        reader.read_to_string(&mut rest).await.unwrap();
+                        assert_eq!(rest, "", "the adapter must send nothing more");
+                        tokio::time::sleep(release_delay).await;
+                        // The session is free before the reply goes out.
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        let released = format!("{{\"released\":{request_id}}}\n");
+                        let _ = writer.write_all(released.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                port,
+                opened,
+                refused,
+                most_open,
+            }
+        }
+
+        /// The seeds of the sessions that opened until now, in the order of
+        /// arrival.
+        fn opened(&mut self) -> Vec<i64> {
+            std::iter::from_fn(|| self.opened.try_recv().ok()).collect()
+        }
+    }
+
+    /// A session request with this seed. It names no draft prefill server,
+    /// thus its session has no mirror.
+    fn session_request(seed: i64) -> PreprocessedRequest {
+        let mut request = request("unused");
+        request.extra_args = None;
+        request.sampling_options.seed = Some(seed);
+        request
+    }
+
+    /// An adapter of a draft decoder that has `sessions` sessions and the
+    /// session port `session_port`.
+    async fn adapter(
+        sessions: u32,
+        session_port: u16,
+        release_limit: Duration,
+    ) -> DraftSessionEngine {
+        let (status_port, _status) = http_server("ready\n").await;
+        let options = DraftSessionOptions {
+            sessions,
+            release_timeout: release_limit,
+            ..options(session_port, status_port)
+        };
+        let (engine, _worker) = DraftSessionEngine::connect(options).await.unwrap();
+        engine
+    }
+
+    /// Sends `requests` session requests at the same time to an adapter whose
+    /// draft decoder has `sessions` sessions and releases a session late. Each
+    /// request must get a session. It keeps the session for a short time,
+    /// then stops, as the frontend stops it at the end of the decode stream.
+    /// Returns the draft decoder.
+    async fn run_over_the_limit(sessions: u32, requests: i64) -> LimitedDecoder {
+        let decoder = LimitedDecoder::start(sessions as usize, Duration::from_millis(40)).await;
+        let engine = adapter(sessions, decoder.port, Duration::from_secs(5)).await;
+        let mut clients = Vec::new();
+        for seed in 0..requests {
+            let ctx = dynamo_backend_common::testing::mock_context();
+            let mut stream = engine
+                .generate(
+                    session_request(seed),
+                    GenerateContext::new(ctx.clone(), None),
+                )
+                .await
+                .unwrap();
+            clients.push(async move {
+                let first = stream.next().await.unwrap();
+                let first = first.unwrap_or_else(|error| panic!("request {seed}: {error}"));
+                assert!(first.disaggregated_params.is_some(), "request {seed}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ctx.stop_generating();
+                let last = stream.next().await.unwrap().unwrap();
+                assert_eq!(last.finish_reason, Some(FinishReason::Cancelled));
+                assert!(stream.next().await.is_none());
+            });
+        }
+        timeout(Duration::from_secs(20), futures::future::join_all(clients))
+            .await
+            .expect("each request must complete");
+        decoder
+    }
+
+    /// More requests than the draft decoder has sessions, and a draft decoder
+    /// that releases a session only some time after the stop. Each request
+    /// must wait for a session that is free: no request goes to a draft
+    /// decoder that is full, and each request completes.
+    #[tokio::test]
+    async fn requests_over_the_session_limit_wait_for_a_released_session() {
+        let mut decoder = run_over_the_limit(3, 12).await;
+        assert_eq!(
+            decoder.refused.load(Ordering::SeqCst),
+            0,
+            "no request must go to a draft decoder that is full"
+        );
+        assert_eq!(decoder.most_open.load(Ordering::SeqCst), 3);
+        let mut opened = decoder.opened();
+        // The requests get the sessions in the order of arrival. Only the
+        // requests that connect at the same time can change places: when a
+        // session opens, no more than two earlier requests are not open.
+        for (position, seed) in opened.iter().enumerate() {
+            assert!(*seed <= position as i64 + 2, "{opened:?}");
+        }
+        opened.sort_unstable();
+        assert_eq!(opened, (0..12).collect::<Vec<_>>());
+    }
+
+    /// With one session, the requests get the session in the order of their
+    /// arrival: no request waits behind a later one.
+    #[tokio::test]
+    async fn waiting_requests_get_a_session_in_the_order_of_arrival() {
+        let mut decoder = run_over_the_limit(1, 6).await;
+        assert_eq!(decoder.refused.load(Ordering::SeqCst), 0);
+        assert_eq!(decoder.most_open.load(Ordering::SeqCst), 1);
+        assert_eq!(decoder.opened(), (0..6).collect::<Vec<_>>());
+    }
+
+    /// A request that stops while it waits for a free session opens no
+    /// session, and its count is not lost: a subsequent request gets the
+    /// session when the draft decoder released it.
+    #[tokio::test]
+    async fn waiting_request_that_stops_opens_no_session() {
+        let mut decoder = LimitedDecoder::start(1, Duration::from_millis(40)).await;
+        let engine = adapter(1, decoder.port, Duration::from_secs(5)).await;
+        let send = |seed| {
+            let ctx = dynamo_backend_common::testing::mock_context();
+            let request = session_request(seed);
+            let engine = &engine;
+            async move {
+                let stream = engine.generate(request, GenerateContext::new(ctx.clone(), None));
+                (stream.await.unwrap(), ctx)
+            }
+        };
+
+        let (mut first, first_ctx) = send(0).await;
+        first.next().await.unwrap().unwrap();
+        // The second request waits: the one session is open.
+        let (mut second, second_ctx) = send(1).await;
+        let early = timeout(Duration::from_millis(100), second.next()).await;
+        assert!(early.is_err(), "the request must wait: {early:?}");
+        second_ctx.stop_generating();
+        let last = second.next().await.unwrap().unwrap();
+        assert_eq!(last.finish_reason, Some(FinishReason::Cancelled));
+        assert!(second.next().await.is_none());
+
+        // The third request waits behind the first one, then gets the session.
+        let (mut third, _third_ctx) = send(2).await;
+        first_ctx.stop_generating();
+        let last = first.next().await.unwrap().unwrap();
+        assert_eq!(last.finish_reason, Some(FinishReason::Cancelled));
+        third.next().await.unwrap().unwrap();
+        assert_eq!(decoder.opened(), [0, 2]);
+        assert_eq!(decoder.refused.load(Ordering::SeqCst), 0);
+    }
+
+    /// A session that gets no "released" keeps its count only while the draft
+    /// decoder can hold the session. When the session connection ends, the
+    /// count is free immediately. When the draft decoder sends no reply, the
+    /// count is free when the release limit has passed.
+    #[tokio::test]
+    async fn session_count_becomes_free_without_a_release_reply() {
+        let release_limit = Duration::from_millis(600);
+        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = adapter(1, quasar.local_addr().unwrap().port(), release_limit).await;
+        let send = |seed| {
+            let ctx = dynamo_backend_common::testing::mock_context();
+            let request = session_request(seed);
+            let engine = &engine;
+            async move {
+                let stream = engine.generate(request, GenerateContext::new(ctx.clone(), None));
+                (stream.await.unwrap(), ctx)
+            }
+        };
+
+        // The draft decoder closes the connection of the first session.
+        let (mut first, first_ctx) = send(0).await;
+        let (replies, mut session, _open) = accept_session(&quasar).await;
+        session.write_all(b"{\"ready\":41}\n").await.unwrap();
+        first.next().await.unwrap().unwrap();
+        let (mut second, second_ctx) = send(1).await;
+        let early = timeout(Duration::from_millis(100), quasar.accept()).await;
+        assert!(early.is_err(), "the second request must wait");
+        first_ctx.stop_generating();
+        drop((replies, session));
+        first.next().await.unwrap().unwrap_err();
+        let (replies, mut session, open) = timeout(release_limit / 2, accept_session(&quasar))
+            .await
+            .expect("the count must be free when the connection ends");
+        assert_eq!(open["seed"], json!(1));
+        session.write_all(b"{\"ready\":42}\n").await.unwrap();
+        second.next().await.unwrap().unwrap();
+
+        // The draft decoder sends no reply for the second session.
+        let (mut third, _third_ctx) = send(2).await;
+        let stopped_at = Instant::now();
+        second_ctx.stop_generating();
+        let early = timeout(release_limit / 2, quasar.accept()).await;
+        assert!(early.is_err(), "the third request must wait for the limit");
+        let (_replies, mut later, open) = accept_session(&quasar).await;
+        assert!(stopped_at.elapsed() >= release_limit);
+        assert_eq!(open["seed"], json!(2));
+        later.write_all(b"{\"ready\":43}\n").await.unwrap();
+        third.next().await.unwrap().unwrap();
+        second.next().await.unwrap().unwrap_err();
+        drop((replies, session));
+    }
+
     /// A draft decoder that is not rank 0 answers `rank`. The adapter then
     /// does not register.
     #[tokio::test]
     async fn adapter_does_not_register_with_a_draft_decoder_of_a_different_rank() {
         let (status_port, mut status) = http_server("rank\n").await;
         let connect = DraftSessionEngine::connect(options(9, status_port));
+        tokio::pin!(connect);
+        // Wait for the status request first: its time depends on the load of
+        // the test host.
+        let request = tokio::select! {
+            _ = &mut connect => panic!("the adapter must not register"),
+            request = status.recv() => request.unwrap().to_ascii_lowercase(),
+        };
+        assert!(request.starts_with("get /readyz http/1.1\r\n"), "{request}");
         let registered = timeout(Duration::from_millis(500), connect).await;
         assert!(registered.is_err(), "the adapter must not register");
-        let request = status.recv().await.unwrap().to_ascii_lowercase();
-        assert!(request.starts_with("get /readyz http/1.1\r\n"), "{request}");
         // The adapter does not ask again.
         assert!(status.try_recv().is_err());
     }

@@ -11,8 +11,11 @@
 //! For each request, [`PrefillRouter`] does these steps:
 //!
 //! 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
-//! 2. Wait for a free session of an adapter. This is the only wait. A request with a cache
-//!    salt uses only an adapter that keeps the caches of two salts apart.
+//! 2. Wait for a free session of an adapter. A request with a cache salt uses only an
+//!    adapter that keeps the caches of two salts apart. The count of this step can be ahead
+//!    of the draft decoder, which releases a session some time after the stop of a request.
+//!    The adapter has the exact count: the adapter request of step 4 waits in the adapter
+//!    until the draft decoder has a free session.
 //! 3. Select the draft prefill server and read its `url`. No request goes to it. The cache
 //!    salt is the namespace of the selection, as on the standard prefill path.
 //! 4. Run the stock prefill leg and the adapter request at the same time. If the adapter
@@ -504,10 +507,12 @@ impl Session {
                     self.metadata.clone(),
                 );
                 self.context = Some(request.context());
-                // The session count becomes free when the adapter request stops. The draft
-                // decoder releases the session a short time after that. A new session in
-                // this interval gets a refusal, as the error of the call or as the error of
-                // the first frame. Try again: the release completes in some milliseconds.
+                // The session count becomes free when the stream of the adapter request
+                // ends. The draft decoder can release the session later than that. The
+                // adapter has the exact count and keeps a new request until a session is
+                // free, thus a refusal is not usual. It can still come, as the error of the
+                // call or as the error of the first frame: for example, a new adapter
+                // process does not know the sessions of the process before it. Try again.
                 let frame = match self.adapters.router.direct(request, adapter_id).await {
                     Ok(stream) => self.stream.insert(stream).next().await,
                     Err(error) if is_full(error.as_ref()) => None,
@@ -663,8 +668,9 @@ impl Drop for Session {
             context.stop_generating();
         }
         let held = self.held.take();
-        // The adapter request is open until the adapter closes its stream. Hold the session
-        // count and the booking until then.
+        // Hold the session count and the booking until the stream of the adapter request
+        // ends. The stream can end at the stop, before the draft decoder released the
+        // session. The adapter then makes the subsequent request wait.
         if let (Some(mut stream), Ok(runtime)) =
             (self.stream.take(), tokio::runtime::Handle::try_current())
         {
