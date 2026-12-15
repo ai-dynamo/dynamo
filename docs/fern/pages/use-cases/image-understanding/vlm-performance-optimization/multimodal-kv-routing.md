@@ -159,4 +159,4 @@ request; the second request should report more overlap than the first.
 
 Nemotron 3 Nano Omni exact image and video routing currently requires the vLLM backend. Other backends fall back to text-prefix routing for this model.
 
-GLM-5.3-Flash image requests on the vLLM backend need a vLLM build that can process GLM-5-Next images in Python. In vLLM 0.35.0, only vLLM's Rust frontend processes them, so the Dynamo vLLM worker cannot serve GLM-5.3-Flash images.
+GLM-5.3-Flash image requests on the vLLM backend need a vLLM build that can process GLM-5-Next images in Python. Starting with vLLM 0.35.0, only vLLM's Rust frontend processes them, so the Dynamo vLLM worker cannot serve GLM-5.3-Flash images. On those builds, the vLLM multimodal launch scripts exit with an error before starting the worker unless images and video are disabled, for example with `--language-model-only`.
