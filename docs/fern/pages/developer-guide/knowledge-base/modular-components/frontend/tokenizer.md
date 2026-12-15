@@ -28,39 +28,9 @@ The `basetenkenizer` backend uses the Baseten Tokenizer implementation exposed b
 
 Use this backend for supported `tokenizer.json` models when you need Baseten Tokenizer behavior, including token-compatible Kimi tokenizer artifacts.
 
-The Rust frontend selects the tokenizer backend as follows. This diagram does not describe the SGLang chat processor. When both `tokenizer.json` and a TikToken artifact are present, `tokenizer.json` takes precedence.
+The Rust frontend selects the tokenizer backend as follows. This diagram does not describe the SGLang chat processor. When both `tokenizer.json` and a TikToken artifact are present, `tokenizer.json` takes precedence. A Mistral checkpoint with `params.json` and a v13 or v15 `tekken.json` uses the native Tekken tokenizer ahead of `tokenizer.json`, and the backend flag does not apply to it; other Tekken versions need a Python chat processor.
 
-```mermaid
-flowchart TD
-    A["Frontend resolves<br/>--tokenizer or DYN_TOKENIZER"] --> B{"Available tokenizer artifact?"}
-    B -->|"tiktoken.model / *.tiktoken"| C["TikToken backend<br/>backend flag has no effect"]
-    B -->|"tokenizer.json"| L{"HuggingFace<br/>loads?"}
-    B -->|"none"| K["Model load fails<br/>(dynamic discovery retries)"]
-    L -->|"no"| K
-    L -->|"yes"| D{"Requested backend?"}
-    D -->|"default"| E["HuggingFace<br/>encode + decode"]
-    D -->|"fastokens"| F{"fastokens loads?"}
-    D -->|"basetenkenizer"| G{"Baseten loads?"}
-    F -->|"yes"| H["fastokens encode<br/>HuggingFace decode"]
-    G -->|"yes"| I["Baseten encode<br/>Baseten decode"]
-    F -->|"no"| J{"Fallback allowed?"}
-    G -->|"no"| J
-    J -->|"yes, the default"| E
-    J -->|"no"| K
-
-    style A fill:#d6e9f8,stroke:#7fb3d5
-    style B fill:#fdf3d0,stroke:#e0c56e
-    style C fill:#e3e0f3,stroke:#a99fd4
-    style D fill:#fdf3d0,stroke:#e0c56e
-    style E fill:#d9f0dc,stroke:#8fc79a
-    style F fill:#fdf3d0,stroke:#e0c56e
-    style G fill:#fdf3d0,stroke:#e0c56e
-    style H fill:#d9f0dc,stroke:#8fc79a
-    style I fill:#d9f0dc,stroke:#8fc79a
-    style J fill:#fdf3d0,stroke:#e0c56e
-    style K fill:#f8d7da,stroke:#e08b93
-    style L fill:#fdf3d0,stroke:#e0c56e
-```
+![The frontend resolves --tokenizer or DYN_TOKENIZER, then checks which tokenizer artifact the model has. A tiktoken.model or *.tiktoken file uses the TikToken backend, and a Mistral tekken.json (v13 or v15, with params.json) uses the Tekken backend; the backend flag has no effect on either. With no artifact, model load fails. With tokenizer.json, HuggingFace must load, or model load fails. The requested backend then decides: default uses HuggingFace to encode and decode; fastokens encodes with fastokens and decodes with HuggingFace if fastokens loads; basetenkenizer encodes and decodes with Baseten if it loads. If fastokens or Baseten fails to load and fallback is allowed, the default, HuggingFace is used; with --no-tokenizer-fallback, model load fails. Dynamic discovery retries a failed load.](../../../../../assets/img/frontend-tokenizer-selection.svg)
 
 #### Rust frontend compatibility notes
 

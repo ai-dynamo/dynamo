@@ -1,0 +1,107 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 954" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">KV hint request flow</title>
+<desc id="dyo-desc">1: The router picks the target worker from the blocks each worker holds and its load. 2: It looks for an eligible source within the target&#x27;s topology rules. If a source holds a longer cached prefix: 3: the router sends the target worker the request with a kv.fetch hint carrying the source&#x27;s control endpoint and block hashes. 4: The target&#x27;s KVCR asks the source for the hinted blocks. 5: The source writes the KV blocks over NIXL. 6: The target uses the blocks and applies its local cache policy. If there is no eligible source: 7: the router sends the request without a hint, and 8: the target computes the missing prefix.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<rect x="36" y="30" width="240" height="86" class="dyo-gbox"/>
+<text x="156" y="65.3" text-anchor="middle" class="t-gname">ROUTER</text>
+<text x="156" y="93.3" text-anchor="middle" class="t-sub">kvcr selector</text>
+<polyline points="156,116 156,944" class="dyo-lifeline"/>
+<rect x="300" y="30" width="240" height="86" class="dyo-gbox"/>
+<text x="420" y="65.3" text-anchor="middle" class="t-gname">TARGET WORKER</text>
+<text x="420" y="93.3" text-anchor="middle" class="t-sub">KVCR</text>
+<polyline points="420,116 420,944" class="dyo-lifeline"/>
+<rect x="564" y="30" width="240" height="86" class="dyo-gbox"/>
+<text x="684" y="65.3" text-anchor="middle" class="t-gname">SOURCE WORKER</text>
+<text x="684" y="93.3" text-anchor="middle" class="t-sub">KVCR</text>
+<polyline points="684,116 684,944" class="dyo-lifeline"/>
+<polyline points="160,164 208,164 208,200 164,200" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="236" cy="182" r="15" class="dyo-step"/>
+<text x="236" y="188" text-anchor="middle" class="t-step">1</text>
+<text x="258" y="189" text-anchor="start" class="t-label-strong">Pick target</text>
+<text x="258" y="216" text-anchor="start" class="t-italic">Held blocks · load</text>
+<polyline points="160,272 208,272 208,308 164,308" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="236" cy="290" r="15" class="dyo-step"/>
+<text x="236" y="296" text-anchor="middle" class="t-step">2</text>
+<text x="258" y="297" text-anchor="start" class="t-label-strong">Find a source</text>
+<text x="258" y="324" text-anchor="start" class="t-italic">Topology rules</text>
+<text x="24" y="398" text-anchor="start" class="t-section">SOURCE HOLDS A LONGER PREFIX</text>
+<polyline points="160,460 414,460" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="168.48" cy="443" r="15" class="dyo-step"/>
+<text x="168.48" y="449" text-anchor="middle" class="t-step">3</text>
+<text x="296" y="450" text-anchor="middle" class="t-label-strong">Request + kv.fetch hint</text>
+<text x="296" y="486" text-anchor="middle" class="t-italic">Source endpoint · block hashes</text>
+<polyline points="424,546 678,546" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="449.44" cy="529" r="15" class="dyo-step"/>
+<text x="449.44" y="535" text-anchor="middle" class="t-step">4</text>
+<text x="560" y="536" text-anchor="middle" class="t-label-strong">Fetch hinted blocks</text>
+<polyline points="680,608 426,608" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="449.44" cy="591" r="15" class="dyo-step"/>
+<text x="449.44" y="597" text-anchor="middle" class="t-step">5</text>
+<text x="560" y="598" text-anchor="middle" class="t-label-strong">KV blocks over NIXL</text>
+<polyline points="424,644 472,644 472,680 428,680" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="500" cy="662" r="15" class="dyo-step"/>
+<text x="500" y="668" text-anchor="middle" class="t-step">6</text>
+<text x="522" y="669" text-anchor="start" class="t-label-strong">Use blocks</text>
+<text x="522" y="696" text-anchor="start" class="t-italic">Local cache policy</text>
+<text x="24" y="770" text-anchor="start" class="t-section">NO ELIGIBLE SOURCE</text>
+<polyline points="160,832 414,832" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="198.16" cy="815" r="15" class="dyo-step"/>
+<text x="198.16" y="821" text-anchor="middle" class="t-step">7</text>
+<text x="296" y="822" text-anchor="middle" class="t-label-strong">Request, no hint</text>
+<polyline points="424,868 472,868 472,904 428,904" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="500" cy="886" r="15" class="dyo-step"/>
+<text x="500" y="892" text-anchor="middle" class="t-step">8</text>
+<text x="522" y="893" text-anchor="start" class="t-label-strong">Compute prefix</text>
+</svg>
