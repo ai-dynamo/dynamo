@@ -3,14 +3,13 @@
 
 """Focused tests for cancellation response validation."""
 
-import threading
-import time
 from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
 import requests
 
+from tests.fault_tolerance.cancellation import utils as cancellation_utils
 from tests.fault_tolerance.cancellation.utils import (
     CancellableRequest,
     poll_for_pattern,
@@ -123,6 +122,7 @@ def test_partial_read_keeps_stream_open_until_cancel():
     assert response.stream_closed
 
 
+@pytest.mark.timeout(10)
 def test_poll_for_pattern_resumes_after_matched_line(tmp_path):
     """A later line from the same read stays visible to the next poll."""
     log_path = tmp_path / "worker.log"
@@ -144,25 +144,27 @@ def test_poll_for_pattern_resumes_after_matched_line(tmp_path):
     assert aborted_id == "y"
 
 
-def test_poll_for_pattern_waits_for_complete_line(tmp_path):
+@pytest.mark.timeout(10)
+def test_poll_for_pattern_waits_for_complete_line(monkeypatch):
     """A half-written line is not matched until its newline arrives."""
-    log_path = tmp_path / "worker.log"
-    log_path.write_text("New Request ID: abc")
-    process = SimpleNamespace(log_path=str(log_path))
+    snapshots = ["New Request ID: abc", "New Request ID: abcdef\n"]
+    reads = 0
 
-    def finish_line() -> None:
-        time.sleep(0.05)
-        with open(log_path, "a") as log:
-            log.write("def\n")
+    def read_snapshot(_log_path: str) -> str:
+        nonlocal reads
+        reads += 1
+        return snapshots[min(reads, len(snapshots)) - 1]
 
-    writer = threading.Thread(target=finish_line)
-    writer.start()
-    try:
-        request_id, offset = poll_for_pattern(
-            process, "New Request ID: ", match_type="contains", max_wait_ms=1000
-        )
-    finally:
-        writer.join()
+    monkeypatch.setattr(cancellation_utils, "read_log_content", read_snapshot)
+    monkeypatch.setattr(cancellation_utils.time, "sleep", lambda _seconds: None)
 
+    request_id, offset = poll_for_pattern(
+        SimpleNamespace(log_path="worker.log"),
+        "New Request ID: ",
+        match_type="contains",
+        max_wait_ms=50,
+    )
+
+    assert reads == 2
     assert request_id == "abcdef"
-    assert offset == len(log_path.read_text())
+    assert offset == len(snapshots[1])
