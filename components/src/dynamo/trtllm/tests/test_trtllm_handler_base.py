@@ -1986,6 +1986,14 @@ class TestGenerateLocally:
                 "Guided decoding error: [12:00:00] grammar_parser.cc:1: "
                 "Internal parser failure"
             ),
+            RequestError(
+                "Guided decoding error: [12:00:00] /project/cpp/grammar_parser.cc:106: "
+                "EBNF lexer error at line 3, column 9: Expect ] in character class"
+            ),
+            RequestError(
+                "Guided decoding error: [12:00:00] /project/cpp/json_schema_converter.cc:4950: "
+                "Cannot find field a~1b in #/$defs/a~1b"
+            ),
         ],
         ids=[
             "fatal-error",
@@ -1996,6 +2004,8 @@ class TestGenerateLocally:
             "regex-internal-error",
             "wrapped-schema-rejection",
             "grammar-internal-error",
+            "generated-ebnf-error",
+            "escaped-ref",
         ],
     )
     async def test_error_during_iteration_keeps_existing_handling(self, error):
@@ -2135,18 +2145,6 @@ class TestGenerateLocally:
                 "Guided decoding error: Regex parsing error at position 11: Unclosed '['",
             ),
             (
-                'Guided decoding error: [12:00:00] /project/xgrammar/cpp/json_schema_converter.cc:902: Unsupported type "invalid_type"\nStack trace:\n...',
-                'Guided decoding error: Unsupported type "invalid_type"',
-            ),
-            (
-                "Guided decoding error: [12:00:00] /project/xgrammar/cpp/regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['\nStack trace:\n...",
-                "Guided decoding error: Regex parsing error at position 11: Unclosed '['",
-            ),
-            (
-                "Guided decoding error: [04:03:41] json_schema_converter.cc:4950: Cannot find field $defs in #/$defs/missing",
-                "Guided decoding error: Cannot find field $defs in #/$defs/missing",
-            ),
-            (
                 "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4950: Cannot find field $defs in #/$defs/missing\nStack trace:\n...",
                 "Guided decoding error: Cannot find field $defs in #/$defs/missing",
             ),
@@ -2170,19 +2168,31 @@ class TestGenerateLocally:
                 'Guided decoding error: [04:39:57] /project/cpp/grammar_parser.cc:106: EBNF lexer error at line 1, column 14: Expect " in string literal',
                 'Guided decoding error: EBNF lexer error at line 1, column 14: Expect " in string literal',
             ),
+            (
+                "Guided decoding error: [12:00:00] /work/My Checkout/cpp/regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
+                "Guided decoding error: Regex parsing error at position 11: Unclosed '['",
+            ),
+            (
+                "Guided decoding error: [12:00:00] C:\\xgrammar src\\cpp\\json_schema_converter.cc:902: $ref must be a string",
+                "Guided decoding error: $ref must be a string",
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4944: minLength 0 is greater than maxLength -2",
+                "Guided decoding error: minLength 0 is greater than maxLength -2",
+            ),
         ],
         ids=[
             "invalid-schema",
             "malformed-regex",
-            "schema-path",
-            "regex-path",
-            "missing-ref",
             "missing-ref-path",
             "schema-length-range",
             "unclosed-group",
             "ebnf-undefined-rule",
             "non-string-ref",
             "ebnf-lexer-error",
+            "path-with-spaces",
+            "windows-path-with-spaces",
+            "negative-max-length",
         ],
     )
     async def test_guided_decoding_error_during_iteration_raises_invalid_argument(
@@ -2209,6 +2219,8 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
+        if "EBNF" in error_msg:
+            request["sampling_options"]["guided_decoding"] = {"grammar": 'root ::= "a"'}
         with pytest.raises(InvalidArgument) as exc_info:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
