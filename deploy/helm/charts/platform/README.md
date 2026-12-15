@@ -236,7 +236,7 @@ the other clusters of its ClusterSet. `ServiceExport` exports the pool with stan
 Multi-Cluster Services (MCS) implementation, and `None` exports nothing. The operator setting
 `dynamo-operator.dynamo.multiCluster.mcsImplementation` is deprecated. Set to `mcs` or `karmada`, it
 still exports each relay that leaves `spec.export` unset, and the operator logs a deprecation
-warning when it starts. Both values now behave the same:
+message when it starts. Both values now behave the same:
 
 - The operator exports no Service whose name is longer than 55 characters. With `mcs`, earlier
   operators exported names of up to 63 characters.
@@ -271,9 +271,12 @@ To keep such a Service exported, give its DGD or frontend component a shorter na
 renamed, and renaming a component replaces its Pods. To keep the pool available, create a DGD under
 the shorter name, with its relay, and move traffic to it before you delete the old DGD.
 
-With `karmada`, where the cluster serves the About API, give the member cluster the same name as the
-cluster's ID in its ClusterSet, and use that name as `clusterId`. The Global Discovery Service lists
-the pool under the member cluster name.
+With `karmada`, keep `clusterId` the member cluster's name, under which the Global Discovery Service
+lists the pool. There, `ClusterIDMismatch` stops no routing. It matters where another MCS
+implementation also imports the pool: the Global Discovery Service then lists the pool a second
+time, under the cluster's ID, and that listing gets no requests. To clear the condition, give the
+member the cluster's ID as its name and as `clusterId`. Karmada cannot rename a member, so remove the
+cluster from Karmada and join it again under that name.
 
 To keep the exports that an earlier operator left in place after the setting was cleared, set
 `mcsImplementation` again before upgrading. Earlier CRDs have no `spec.export`, so set that field
@@ -284,8 +287,9 @@ relay that is to stay exported, and then clear the setting:
 kubectl -n <namespace> patch dynamopoolrelay <name> --type merge -p '{"spec":{"export":"ServiceExport"}}'
 ```
 
-**Existing deployments:** With the setting unchanged, the upgrade keeps every other export, and no
-relay's Pods restart: `spec.export` changes no Relay Deployment. In a cluster that serves the
+**Existing deployments:** With the setting unchanged, the upgrade keeps every other export. This
+change restarts no relay's Pods, since `spec.export` changes no Relay Deployment; the notes above say
+which relays restart once for other reasons. In a cluster that serves the
 ServiceExport API, an operator without the setting now watches ServiceExports and Services too, and
 exports a pool once its relay sets `spec.export: ServiceExport`.
 

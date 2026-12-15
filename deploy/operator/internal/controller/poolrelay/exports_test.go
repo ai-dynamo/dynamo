@@ -47,6 +47,10 @@ import (
 // serve.
 const exportTestVersion = "v1alpha1"
 
+// clusterPropertyTestVersion is the about.k8s.io version at which the tests'
+// clusters serve ClusterProperties.
+const clusterPropertyTestVersion = "v1alpha1"
+
 // newExportTestScheme returns a scheme with the kinds that the controller reads
 // and writes.
 func newExportTestScheme(t *testing.T) *runtime.Scheme {
@@ -76,7 +80,7 @@ func newExportTestClient(
 		mapper.Add(gvk, meta.RESTScopeNamespace)
 	}
 	mapper.Add(multicluster.ServiceExportGroupKind.WithVersion(version), meta.RESTScopeNamespace)
-	mapper.Add(multicluster.ClusterPropertyGVK, meta.RESTScopeRoot)
+	mapper.Add(multicluster.ClusterPropertyGroupKind.WithVersion(clusterPropertyTestVersion), meta.RESTScopeRoot)
 	return fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithRESTMapper(mapper).
@@ -1338,7 +1342,7 @@ func TestPoolExportsAreWithdrawnOnlyAsTheyWereRead(t *testing.T) {
 // newClusterIDProperty returns the ClusterProperty that holds the cluster's ID in
 // its ClusterSet, with value.
 func newClusterIDProperty(value string) *unstructured.Unstructured {
-	property := multicluster.NewClusterProperty()
+	property := multicluster.NewClusterProperty(clusterPropertyTestVersion)
 	property.SetName(multicluster.ClusterIDProperty)
 	property.Object["spec"] = map[string]any{"value": value}
 	return property
@@ -1379,7 +1383,7 @@ func TestPoolExportsCheckTheClusterID(t *testing.T) {
 			funcs := interceptor.Funcs{}
 			if tc.readFails {
 				funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if obj.GetObjectKind().GroupVersionKind() == multicluster.ClusterPropertyGVK {
+					if obj.GetObjectKind().GroupVersionKind().GroupKind() == multicluster.ClusterPropertyGroupKind {
 						return apierrors.NewForbidden(schema.GroupResource{Group: "about.k8s.io", Resource: "clusterproperties"}, key.Name, errors.New("denied"))
 					}
 					return c.Get(ctx, key, obj, opts...)
@@ -1388,7 +1392,9 @@ func TestPoolExportsCheckTheClusterID(t *testing.T) {
 			fakeClient := newExportTestClient(scheme, exportTestVersion, funcs, objects...)
 			recorder := events.NewFakeRecorder(10)
 			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-			r.exports.clusterPropertyWatched = tc.watched
+			if tc.watched {
+				r.exports.clusterPropertyVersion = clusterPropertyTestVersion
+			}
 
 			t.Log("Reconcile the pool's exports, and look for the mismatch warning")
 			err := r.reconcileExports(context.Background(), relay, dgd)
@@ -1428,7 +1434,7 @@ func TestPoolsFollowTheClusterIDProperty(t *testing.T) {
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, objects...)
 	recorder := events.NewFakeRecorder(20)
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyWatched = true
+	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
 	pools := []ctrl.Request{
 		{NamespacedName: client.ObjectKeyFromObject(greenRelay)},
 		{NamespacedName: client.ObjectKeyFromObject(blueRelay)},
@@ -1526,7 +1532,7 @@ func TestPoolExportsConvergePastAFailedWrite(t *testing.T) {
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyWatched = true
+	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
 
 	t.Log("Reconcile: the refused create is returned, but the stale export is withdrawn, which frees the quota, " +
 		"and the mismatch is still reported")
@@ -1558,7 +1564,7 @@ func TestPoolExportProblemsAreReportedPastAFailedWithdrawal(t *testing.T) {
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyWatched = true
+	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
 
 	t.Log("Reconcile: the refused delete is returned, the new exports are created, and the mismatch is still reported")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.MatchError(gomega.ContainSubstring("restarting")))
@@ -1876,44 +1882,69 @@ func (failingRESTMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMap
 	return nil, errors.New("discovery is down")
 }
 
-func TestClusterPropertyServed(t *testing.T) {
-	g := gomega.NewGomegaWithT(t)
+func TestServedClusterPropertyVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// served are the about.k8s.io versions at which the cluster serves
+		// ClusterProperties.
+		served      []string
+		failing     bool
+		wantVersion string
+		wantError   string
+	}{
+		{name: "the About API serves both versions, so the watch is at v1beta1", served: []string{"v1alpha1", "v1beta1"}, wantVersion: "v1beta1"},
+		{name: "a cluster that serves only v1beta1 gets the watch at v1beta1", served: []string{"v1beta1"}, wantVersion: "v1beta1"},
+		{name: "a cluster that serves only v1alpha1 gets the watch at v1alpha1", served: []string{"v1alpha1"}, wantVersion: "v1alpha1"},
+		{name: "without the API, the controller starts without the watch, and so skips the check"},
+		{name: "a failed discovery fails the start", failing: true, wantError: "discovery is down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewGomegaWithT(t)
 
-	t.Log("A cluster that serves the About API gets the watch")
-	served := meta.NewDefaultRESTMapper(nil)
-	served.Add(multicluster.ClusterPropertyGVK, meta.RESTScopeRoot)
-	g.Expect(clusterPropertyServed(served)).To(gomega.BeTrue())
+			t.Log("Serve ClusterProperties at the case's versions, or fail discovery")
+			mapper := meta.NewDefaultRESTMapper(nil)
+			for _, version := range tc.served {
+				mapper.Add(multicluster.ClusterPropertyGroupKind.WithVersion(version), meta.RESTScopeRoot)
+			}
+			var served meta.RESTMapper = mapper
+			if tc.failing {
+				served = failingRESTMapper{RESTMapper: mapper}
+			}
 
-	t.Log("Without the API, the controller starts without the watch, and so skips the check")
-	g.Expect(clusterPropertyServed(meta.NewDefaultRESTMapper(nil))).To(gomega.BeFalse())
-
-	t.Log("A failed discovery fails the start")
-	_, err := clusterPropertyServed(failingRESTMapper{RESTMapper: meta.NewDefaultRESTMapper(nil)})
-	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("discovery is down")))
+			t.Log("Pick the version of the watch")
+			version, err := servedClusterPropertyVersion(served)
+			if tc.wantError != "" {
+				g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(tc.wantError)))
+				return
+			}
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(version).To(gomega.Equal(tc.wantVersion))
+		})
+	}
 }
 
 func TestWatchExportsChecksTheClusterIDOnlyWhereItCan(t *testing.T) {
 	aboutAPI := meta.NewDefaultRESTMapper(nil)
-	aboutAPI.Add(multicluster.ClusterPropertyGVK, meta.RESTScopeRoot)
+	aboutAPI.Add(multicluster.ClusterPropertyGroupKind.WithVersion(clusterPropertyTestVersion), meta.RESTScopeRoot)
 	for _, tc := range []struct {
 		name string
 		// implementation is the deprecated operator setting, which plays no part.
 		implementation configv1alpha1.MCSImplementation
 		mapper         meta.RESTMapper
-		wantWatched    bool
+		wantVersion    string
 		wantError      string
 	}{
 		{
 			name:   "a cluster that serves the About API checks the cluster ID without the deprecated setting",
-			mapper: aboutAPI, wantWatched: true,
+			mapper: aboutAPI, wantVersion: clusterPropertyTestVersion,
 		},
 		{
 			name:           "the deprecated mcs setting checks it the same way",
-			implementation: configv1alpha1.MCSImplementationStandard, mapper: aboutAPI, wantWatched: true,
+			implementation: configv1alpha1.MCSImplementationStandard, mapper: aboutAPI, wantVersion: clusterPropertyTestVersion,
 		},
 		{
 			name:           "the deprecated karmada setting checks it the same way",
-			implementation: configv1alpha1.MCSImplementationKarmada, mapper: aboutAPI, wantWatched: true,
+			implementation: configv1alpha1.MCSImplementationKarmada, mapper: aboutAPI, wantVersion: clusterPropertyTestVersion,
 		},
 		{
 			name:   "without the About API, the controller starts without the check",
@@ -1953,7 +1984,7 @@ func TestWatchExportsChecksTheClusterIDOnlyWhereItCan(t *testing.T) {
 				return
 			}
 			g.Expect(err).NotTo(gomega.HaveOccurred())
-			g.Expect(r.exports.clusterPropertyWatched).To(gomega.Equal(tc.wantWatched))
+			g.Expect(r.exports.clusterPropertyVersion).To(gomega.Equal(tc.wantVersion))
 		})
 	}
 }
@@ -1991,7 +2022,7 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := &relatedRecorder{}
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyWatched = true
+	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
 
 	t.Log("Reconcile: each event names the export it reports, or the DGD or property that its problem is about")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())

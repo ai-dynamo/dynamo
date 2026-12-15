@@ -57,10 +57,14 @@ no flag names one. It works with an implementation that does the following:
    cluster and in the router Service's cluster.
 2. Imports each exported Service into the cluster that this service reads, as EndpointSlices with the
    standard `multicluster.kubernetes.io/service-name` and `multicluster.kubernetes.io/source-cluster`
-   labels. The service also reads the slices that Karmada imports, which have neither label.
+   labels. The service also reads the slices that Karmada imports, which have neither label. It skips
+   a slice that has the `service-name` label but no `source-cluster` label, and logs a warning when
+   the slice is of a Pool Relay, frontend or router Service.
 3. Lists the pods' addresses in those slices, with their `ready` conditions: one address for each Pool
    Relay, frontend and router replica, not one for each Service. It must do so for ClusterIP Services
-   too, such as the Pool Relay Services that the operator creates.
+   too, such as the Pool Relay Services that the operator creates. The slices keep the Services' port
+   names, over TCP: the service skips a frontend or router slice without a TCP port of the name that
+   `--frontend-port-name` or `--router-port-name` gives.
 4. Names each source cluster with one name, which each Pool Relay's `--cluster-id` must repeat: the
    cluster's ID in its ClusterSet with an implementation that follows the About API, or the member
    cluster name with Karmada.
@@ -128,11 +132,10 @@ holds every exported Service's slices, so reading it needs none. To read the con
 kubeconfig from a Secret, point `KUBECONFIG` at that file, and grant the read access above there.
 Karmada also watches a member's `ServiceExport`s only while it has propagated at least one
 `ServiceExport` there. Create each exported Service and its `ServiceExport` in its own cluster, not
-through Karmada: Kubernetes copies a Service's labels onto its EndpointSlices, and in a test with
-Karmada v1.19, deleting the `ServiceExport` of a Service that Karmada propagated made karmada-agent
-delete the Service's EndpointSlice too, and exporting it again found no slice until the Service
-changed. With other implementations, check where they import: some import only into namespaces that
-exist in the cluster, or that they are set to watch.
+through Karmada: Kubernetes copies a Service's labels onto its EndpointSlices, so for a Service that
+Karmada propagated, deleting its `ServiceExport` can delete the Service's EndpointSlice too, and the
+Service is not imported again until it changes. With other implementations, check where they import:
+some import only into namespaces that exist in the cluster, or that they are set to watch.
 
 An MCS implementation can drop a healthy cluster's imports for a while, as when its registry restarts or
 the cluster's lease lapses, and then import them again one by one; an empty list looks like one whose
@@ -179,15 +182,15 @@ The `--dynamodb-*` flags and `--lease-skew-secs` apply only with `--registration
 > with the standard labels, and the service logs a warning at startup. Set `--pool-discovery mcs`
 > instead.
 
-The service no longer reads Karmada's `Cluster` objects, so before you upgrade, give
-`--cluster-region` for each member whose `Cluster`'s `spec.region` placed its pools, or they are
-listed under the cluster's name. You can then remove the read access to `clusters.cluster.karmada.io`
-that earlier versions needed. With `mcs`, the service now refuses a `--router-service` longer than 55
-characters, as it did with `karmada`.
+Upgrade as [the next section](#upgrade-from-a-version-whose-registrations-named-a-model) describes.
+Its step 2 gives `--cluster-region` for each member cluster, since Karmada labels no slice with a
+region. Add the flag in the same change as the new image: Dynamo 1.8.0 does not take it. With `mcs`,
+the service now refuses a `--router-service` longer than 55 characters, as it did with `karmada`.
 
-To roll back to Dynamo 1.8.0, set `--pool-discovery karmada` again before you change the image:
-1.8.0's `mcs` reads only slices with the standard labels, so it would list no pools or router replicas
-that Karmada imports. Also remove `--cluster-region`, which 1.8.0 does not take.
+To roll back to Dynamo 1.8.0, follow the reverse order at the end of the next section. For the Global
+Discovery Service, set `--pool-discovery karmada` again before you change the image: 1.8.0's `mcs`
+reads only slices with the standard labels, so it would list no pools or router replicas that Karmada
+imports. Also remove `--cluster-region`, which 1.8.0 does not take.
 
 ## Upgrade from a version whose registrations named a model
 
@@ -204,6 +207,10 @@ deployment.
    - With `mcs`, `--router-service` may have at most 55 characters, as with `karmada` before: a longer
      name now stops the service at startup. Give such a router Service a shorter name and export it
      first.
+   - With `mcs`, the service now reads both naming schemes: the slices that Karmada imports, and
+     those with the standard labels. 1.8.0 read only the standard ones with `mcs`, and only Karmada's
+     with `karmada`. Where Karmada and another implementation import the same Services into the
+     cluster it reads, see [How This Mode Lists Pools](#how-this-mode-lists-pools).
    - With `mcs`, also give `--cluster-region` for each cluster, unless the MCS implementation labels
      its slices with the region, as Karmada does not: otherwise its pools are listed under the
      cluster's name, not the region their Pool Relays registered. In

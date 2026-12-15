@@ -36,12 +36,12 @@ var ServiceExportGroupKind = schema.GroupKind{
 	Kind:  "ServiceExport",
 }
 
-// ClusterPropertyGVK is the About API's ClusterProperty (KEP-2149), which holds
-// facts about the cluster for its ClusterSet.
-var ClusterPropertyGVK = schema.GroupVersionKind{
-	Group:   "about.k8s.io",
-	Version: "v1alpha1",
-	Kind:    "ClusterProperty",
+// ClusterPropertyGroupKind is the About API's ClusterProperty (KEP-2149), which
+// holds facts about the cluster for its ClusterSet. The operator reads it at the
+// newest about.k8s.io version that the cluster serves.
+var ClusterPropertyGroupKind = schema.GroupKind{
+	Group: "about.k8s.io",
+	Kind:  "ClusterProperty",
 }
 
 const (
@@ -199,11 +199,11 @@ func ListExports(
 	return exports, nil
 }
 
-// NewClusterProperty returns an empty ClusterProperty, to watch properties or to
-// read one.
-func NewClusterProperty() *unstructured.Unstructured {
+// NewClusterProperty returns an empty ClusterProperty at the about.k8s.io version,
+// to watch properties or to read one.
+func NewClusterProperty(version string) *unstructured.Unstructured {
 	property := &unstructured.Unstructured{}
-	property.SetGroupVersionKind(ClusterPropertyGVK)
+	property.SetGroupVersionKind(ClusterPropertyGroupKind.WithVersion(version))
 	return property
 }
 
@@ -213,14 +213,13 @@ func ClusterPropertyValue(property *unstructured.Unstructured) string {
 	return value
 }
 
-// ReadClusterIDProperty returns the About API's ClusterProperty named
-// ClusterIDProperty, whose value is the cluster's ID in its ClusterSet, or nil
-// when the cluster has no such property or does not serve the About API. Any
-// other failure is an error. reader should be the manager's cache, which a watch
-// of ClusterProperties fills; without permission to list and watch them, that
-// watch never syncs, and the controller does not start.
-func ReadClusterIDProperty(ctx context.Context, reader client.Reader) (*unstructured.Unstructured, error) {
-	property := NewClusterProperty()
+// ReadClusterIDProperty reads the ClusterProperty that holds the cluster's ID in
+// its ClusterSet at the about.k8s.io version, or returns nil when there is no such
+// property or the cluster does not serve that version. Any other failure is an
+// error. reader should be the manager's cache: a watch at that version fills it,
+// and without permission to list and watch, the controller does not start.
+func ReadClusterIDProperty(ctx context.Context, reader client.Reader, version string) (*unstructured.Unstructured, error) {
+	property := NewClusterProperty(version)
 	err := reader.Get(ctx, client.ObjectKey{Name: ClusterIDProperty}, property)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return nil, nil

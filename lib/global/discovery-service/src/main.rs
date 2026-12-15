@@ -271,10 +271,11 @@ impl PoolDiscovery {
     /// The warning that a deprecated value logs at startup.
     fn deprecation(self) -> Option<&'static str> {
         (self == Self::Karmada).then_some(
-            "--pool-discovery karmada is deprecated: it works as --pool-discovery mcs, which also \
-             reads the EndpointSlices that Karmada imports; set --pool-discovery mcs instead. \
-             Regions come from the slices' topology.kubernetes.io/region label or \
-             --cluster-region, never from Karmada Cluster objects",
+            "--pool-discovery karmada is deprecated: it works as --pool-discovery mcs, which \
+             reads the EndpointSlices that Karmada imports and those with the standard MCS \
+             labels, and both imports where two implementations import the same Services; \
+             set --pool-discovery mcs instead. Regions come from the slices' \
+             topology.kubernetes.io/region label or --cluster-region",
         )
     }
 }
@@ -1199,9 +1200,11 @@ mod tests {
         let parsed = parse_args(args.clone()).unwrap();
         assert_eq!(parsed.pool_discovery, PoolDiscovery::Karmada);
         assert!(parsed.pool_discovery.is_mcs());
-        // Only the deprecated value warns, and the warning says where regions come from.
+        // Only the deprecated value warns, and the warning says that both naming
+        // schemes are read and where regions come from.
         let warning = PoolDiscovery::Karmada.deprecation().unwrap();
         assert!(warning.contains("set --pool-discovery mcs"), "{warning}");
+        assert!(warning.contains("both imports"), "{warning}");
         assert!(warning.contains("--cluster-region"), "{warning}");
         assert_eq!(PoolDiscovery::Mcs.deprecation(), None);
         assert_eq!(PoolDiscovery::Registrations.deprecation(), None);

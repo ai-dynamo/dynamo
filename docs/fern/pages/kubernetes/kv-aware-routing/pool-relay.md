@@ -527,10 +527,13 @@ listing.
 
 - With an MCS implementation that follows the About API, use the cluster's ID in its ClusterSet,
   which the `ClusterProperty` `cluster.clusterset.k8s.io` holds. Where the cluster serves that API,
-  the operator checks `clusterId` against it.
+  at `v1beta1` or `v1alpha1`, the operator checks `clusterId` against it.
 - With an implementation that names member clusters itself, such as Karmada, use the member cluster
-  name. If the cluster also serves the About API, give the member the same name as the cluster's ID
-  in its ClusterSet, or the operator reports `ClusterIDMismatch`.
+  name. Where the cluster's `ClusterProperty` holds another ID, the operator reports
+  `ClusterIDMismatch`. With Karmada alone, that stops no routing. Where another implementation also
+  imports the pool, the Global Discovery Service lists the pool a second time, under the cluster's
+  ID, and that listing gets no requests. To end the mismatch, give the member that ID as its name
+  and as `clusterId`. Renaming a Karmada member means removing it from Karmada and joining it again.
 
 The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
 `Ready` and `Conflict`; some implementations, such as Karmada, write none. While the relay asks for
@@ -557,7 +560,7 @@ exports of a relay that does not ask for export, it removes the relay's `Exporte
 > **Deprecated.** The operator setting `dynamo-operator.dynamo.multiCluster.mcsImplementation` is
 > deprecated and will be removed. Its two values, `mcs` and `karmada`, now do the same: the operator
 > exports each relay that leaves `export` unset, and refuses to start in a cluster that does not
-> serve the `ServiceExport` API. It logs a deprecation warning when it starts with the setting.
+> serve the `ServiceExport` API. It logs a deprecation message when it starts with the setting.
 
 To move off the setting:
 

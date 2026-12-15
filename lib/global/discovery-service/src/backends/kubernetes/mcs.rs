@@ -49,11 +49,18 @@ pub struct Import<'a> {
 
 impl<'a> Import<'a> {
     /// From the standard labels when the slice has a source-cluster label,
-    /// else through the [`karmada`] adapter. `None` for any other slice.
+    /// else through the [`karmada`] adapter. A slice with only the standard
+    /// service-name label names no cluster, so the directory that wants its
+    /// Service logs it rather than drop it unseen. `None` for other slices.
     pub fn from_slice(slice: &'a EndpointSlice) -> Option<Self> {
         let labels = slice.metadata.labels.as_ref()?;
         let Some(cluster) = labels.get(SOURCE_CLUSTER_LABEL) else {
-            return karmada::import(slice, labels);
+            return karmada::import(slice, labels).or_else(|| {
+                Some(Self {
+                    service: labels.get(SERVICE_NAME_LABEL)?,
+                    cluster: None,
+                })
+            });
         };
         Some(Self {
             service: labels.get(SERVICE_NAME_LABEL)?,
@@ -257,6 +264,23 @@ mod tests {
         );
         // An empty source-cluster label names no cluster.
         assert_eq!(Import::from_slice(&both("")), import("other", None));
+    }
+
+    #[test]
+    fn a_slice_with_only_the_service_name_label_names_no_cluster() {
+        // It is still an import of the Service, so the directory that wants
+        // the Service warns that it skips the slice.
+        let slice = slice("pool-relay-x7k2p", &[(SERVICE_NAME_LABEL, "pool-relay")]);
+        assert_eq!(Import::from_slice(&slice), import("pool-relay", None));
+        // Karmada's names still come first.
+        let mut karmada = karmada_slice("imported-west-svc-x1y2z", "svc");
+        karmada
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(SERVICE_NAME_LABEL.to_owned(), "other".to_owned());
+        assert_eq!(Import::from_slice(&karmada), import("svc", Some("west")));
     }
 
     #[test]

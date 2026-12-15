@@ -170,8 +170,10 @@ func TestListExports(t *testing.T) {
 }
 
 func TestReadClusterID(t *testing.T) {
+	// The version at which the cluster serves ClusterProperties and the operator reads them.
+	const version = "v1beta1"
 	property := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"value": "west"}}}
-	property.SetGroupVersionKind(ClusterPropertyGVK)
+	property.SetGroupVersionKind(ClusterPropertyGroupKind.WithVersion(version))
 	property.SetName(ClusterIDProperty)
 	otherProperty := property.DeepCopy()
 	otherProperty.SetName("clusterset.k8s.io")
@@ -190,7 +192,7 @@ func TestReadClusterID(t *testing.T) {
 		{
 			// A cache cannot match a kind that the cluster does not serve.
 			name:     "no About API",
-			getError: &meta.NoKindMatchError{GroupKind: ClusterPropertyGVK.GroupKind(), SearchedVersions: []string{ClusterPropertyGVK.Version}},
+			getError: &meta.NoKindMatchError{GroupKind: ClusterPropertyGroupKind, SearchedVersions: []string{version}},
 		},
 		{
 			name: "no permission is an error, not a missing ID", aboutAPI: true, wantError: true,
@@ -202,7 +204,7 @@ func TestReadClusterID(t *testing.T) {
 			t.Log("Serve the About API, or not, and fail reads as the case needs")
 			mapper := meta.NewDefaultRESTMapper(nil)
 			if tc.aboutAPI {
-				mapper.Add(ClusterPropertyGVK, meta.RESTScopeRoot)
+				mapper.Add(ClusterPropertyGroupKind.WithVersion(version), meta.RESTScopeRoot)
 			}
 			funcs := interceptor.Funcs{}
 			if tc.getError != nil {
@@ -218,7 +220,7 @@ func TestReadClusterID(t *testing.T) {
 				Build()
 
 			t.Log("Read the property that holds the cluster's ID in its ClusterSet")
-			property, err := ReadClusterIDProperty(context.Background(), reader)
+			property, err := ReadClusterIDProperty(context.Background(), reader, version)
 			got := ""
 			if property != nil {
 				got = ClusterPropertyValue(property)

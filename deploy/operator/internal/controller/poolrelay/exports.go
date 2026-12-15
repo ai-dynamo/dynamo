@@ -105,10 +105,10 @@ type exportSettings struct {
 	cache         client.Reader
 	config        *configv1alpha1.OperatorConfiguration
 	runtimeConfig *commoncontroller.RuntimeConfig
-	// clusterPropertyWatched is true when the cluster serves the About API's
-	// ClusterProperty, which the controller then watches. Otherwise the check of
-	// a pool's cluster ID is skipped.
-	clusterPropertyWatched bool
+	// clusterPropertyVersion is the newest about.k8s.io version at which the
+	// cluster serves ClusterProperties, which the controller then watches. Empty
+	// when it serves none, and the check of a pool's cluster ID is skipped.
+	clusterPropertyVersion string
 }
 
 // eventFilter passes the events of the namespaces that the operator manages, and
@@ -121,7 +121,7 @@ func eventFilter(
 	return predicate.Or(
 		commoncontroller.EphemeralDeploymentEventFilter(config, runtimeConfig),
 		predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return object.GetObjectKind().GroupVersionKind().GroupKind() == multicluster.ClusterPropertyGVK.GroupKind()
+			return object.GetObjectKind().GroupVersionKind().GroupKind() == multicluster.ClusterPropertyGroupKind
 		}),
 	)
 }
@@ -150,18 +150,18 @@ func (r *reconciler) watchExports(
 		handler.EnqueueRequestsFromMapFunc(r.mapServiceToRelays),
 		builder.WithPredicates(serviceControllerChanged),
 	)
-	served, err := clusterPropertyServed(mgr.GetRESTMapper())
+	version, err := servedClusterPropertyVersion(mgr.GetRESTMapper())
 	if err != nil {
 		return controllerBuilder, err
 	}
-	if !served {
+	if version == "" {
 		mgr.GetLogger().Info("The cluster does not serve the About API's ClusterProperty, " +
 			"so the clusterId of DynamoPoolRelays is not checked; to check it, install the About API and restart the operator")
 		return controllerBuilder, nil
 	}
-	r.exports.clusterPropertyWatched = true
+	r.exports.clusterPropertyVersion = version
 	return controllerBuilder.Watches(
-		multicluster.NewClusterProperty(),
+		multicluster.NewClusterProperty(version),
 		handler.EnqueueRequestsFromMapFunc(r.mapClusterPropertyToRelays),
 		builder.WithPredicates(clusterIDPropertyEvents),
 	), nil
@@ -587,10 +587,10 @@ func (r *reconciler) exportProblems(
 	// follows the About API labels the pool's imports with it, so the Global
 	// Discovery Service lists the pool under it. Global Routers match the Relay's
 	// state stream to that pool by clusterId.
-	if !r.exports.clusterPropertyWatched {
+	if r.exports.clusterPropertyVersion == "" {
 		return problems, nil
 	}
-	property, err := multicluster.ReadClusterIDProperty(ctx, r.exports.cache)
+	property, err := multicluster.ReadClusterIDProperty(ctx, r.exports.cache, r.exports.clusterPropertyVersion)
 	if err != nil || property == nil {
 		return problems, err
 	}
@@ -748,15 +748,23 @@ func clusterIDPropertyChanged(update event.UpdateEvent) bool {
 		multicluster.ClusterPropertyValue(oldProperty) != multicluster.ClusterPropertyValue(newProperty)
 }
 
-// clusterPropertyServed reports whether the cluster serves the About API's
-// ClusterProperty, which the controller then watches.
-func clusterPropertyServed(mapper meta.RESTMapper) (bool, error) {
-	_, err := mapper.RESTMapping(multicluster.ClusterPropertyGVK.GroupKind(), multicluster.ClusterPropertyGVK.Version)
-	if meta.IsNoMatchError(err) {
-		return false, nil
+// clusterPropertyVersions are the about.k8s.io versions at which the controller
+// reads ClusterProperties, newest first. The About API serves both.
+var clusterPropertyVersions = []string{"v1beta1", "v1alpha1"}
+
+// servedClusterPropertyVersion returns the first of clusterPropertyVersions at
+// which the cluster serves ClusterProperties, which the controller then watches,
+// or "" when it serves neither.
+func servedClusterPropertyVersion(mapper meta.RESTMapper) (string, error) {
+	for _, version := range clusterPropertyVersions {
+		_, err := mapper.RESTMapping(multicluster.ClusterPropertyGroupKind, version)
+		if meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("discover the ClusterProperty API for the pool's exports: %w", err)
+		}
+		return version, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("discover the ClusterProperty API for the pool's exports: %w", err)
-	}
-	return true, nil
+	return "", nil
 }
