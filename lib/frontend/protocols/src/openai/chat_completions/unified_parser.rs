@@ -3132,6 +3132,7 @@ impl ChoiceState {
             .unwrap_or_default();
         let mut run = Vec::new();
         let mut projected = Vec::new();
+        let mut after_kimi_sources = None;
         for (position, delta) in deltas.into_iter().enumerate() {
             // Muse Spark boundaries feed the Responses API through the sidecar.
             // Other families must not create empty chunks for optional metadata.
@@ -3153,15 +3154,26 @@ impl ChoiceState {
                     deferred.choice_indices.insert(projected.len());
                 }
                 projected.push(delta);
+                if self.family == KIMI_K3_UNIFIED_FAMILY {
+                    after_kimi_sources = Some(projected.len());
+                }
             } else {
                 run.push(delta);
             }
         }
         projected.extend(coalesce(run));
-        let deltas = projected;
         let envelope_position =
-            (0..deltas.len()).find(|position| !self.is_deferred_reasoning_choice(*position));
+            (0..projected.len()).find(|position| !self.is_deferred_reasoning_choice(*position));
         let mut original = original.clone();
+        // The completed call keeps the envelope, but reasoning on its closing
+        // chunk was generated after the queued sources.
+        if let Some(after) = after_kimi_sources
+            && envelope_position.is_some_and(|position| position < after)
+            && let Some(reasoning) = original.delta.reasoning_content.take()
+        {
+            projected.insert(after, UnifiedParserEvent::Reasoning(reasoning));
+        }
+        let deltas = projected;
         if let Some(original_calls) = original.delta.tool_calls.as_mut() {
             for call in original_calls {
                 let tool_index = normalize_passthrough_tool_call(
@@ -3287,8 +3299,12 @@ impl ChoiceState {
             // A chunk that fans out into several choices gives each one the scores
             // of its own tokens when the token texts tile the chunk; otherwise the
             // whole record stays on the last choice.
+            // Splitting across a Kimi source would move the closing chunk's
+            // prefix scores onto the call, ahead of the earlier source scores.
             let raw = match original.delta.content.as_ref() {
-                Some(ChatCompletionMessageContent::Text(text)) if !last_is_queued => {
+                Some(ChatCompletionMessageContent::Text(text))
+                    if !last_is_queued && after_kimi_sources.is_none() =>
+                {
                     Some(text.as_str())
                 }
                 _ => None,
@@ -7435,6 +7451,92 @@ pub(crate) mod tests {
         "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
     );
 
+    const KIMI_PARIS_TAIL: &str = "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>";
+
+    #[tokio::test]
+    async fn kimi_resolving_chunk_keeps_mixed_reasoning_after_deferred_sources() {
+        let mut tail = chunk(KIMI_PARIS_TAIL, true);
+        tail.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .reasoning_content = Some("second".into());
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                chunk(KIMI_PARIS_PREFIX, false),
+                reasoning_source("first"),
+                tail,
+            ]),
+            Some(weather_tools()),
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::Response,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let choices = collect_choices(&responses);
+        let ordered = choices
+            .iter()
+            .flat_map(|c| {
+                [
+                    c.delta.tool_calls.as_ref().map(|_| "call"),
+                    c.delta.reasoning_content.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, ["call", "first", "second"]);
+        let call = choices
+            .iter()
+            .find(|c| c.delta.tool_calls.is_some())
+            .unwrap();
+        assert_eq!(call.delta.role, Some(Role::Assistant));
+        let aggregate = super::super::aggregator::DeltaAggregator::apply(
+            stream::iter(responses),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let choice = &aggregate.inner.choices[0];
+        assert_eq!(
+            choice.message.reasoning_content.as_deref(),
+            Some("firstsecond")
+        );
+        assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
+    }
+
+    #[tokio::test]
+    async fn kimi_resolving_chunk_keeps_scores_after_deferred_sources() {
+        let prefix = concat!(
+            "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+            "<|open|>response<|sep|>",
+        );
+        let tail = scored_tokens(chunk(&format!("{prefix}answer"), true), &[prefix, "answer"]);
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                chunk(KIMI_PARIS_PREFIX, false),
+                scored_tokens(reasoning_source("first"), &["first"]),
+                tail,
+            ]),
+            Some(weather_tools()),
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::Response,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let choices = collect_choices(&responses);
+        assert!(choices.iter().any(|c| matches!(&c.delta.content, Some(ChatCompletionMessageContent::Text(t)) if t == "answer")));
+        let tokens = choices
+            .iter()
+            .flat_map(|c| choice_tokens(c))
+            .collect::<Vec<_>>();
+        assert_eq!(tokens, ["first", prefix, "answer"]);
+    }
+
     #[tokio::test]
     async fn kimi_native_buffer_keeps_reasoning_detour_after_the_earlier_call() {
         use crate::openai::responses::{ResponseParams, stream_converter::ResponseStreamConverter};
@@ -7457,7 +7559,7 @@ pub(crate) mod tests {
                 chunk(KIMI_PARIS_PREFIX, false),
                 thought,
                 reasoning_source(" again"),
-                chunk("ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>", true),
+                chunk(KIMI_PARIS_TAIL, true),
             ]),
             Some(weather_tools()),
             GuidedToolConstraint::None,
@@ -7465,7 +7567,9 @@ pub(crate) mod tests {
             KIMI_K3_UNIFIED_FAMILY,
             true,
             false,
-        ).collect::<Vec<_>>().await;
+        )
+        .collect::<Vec<_>>()
+        .await;
         assert!(responses.iter().all(|response| !response.is_error()));
         let choices = collect_choices(&responses);
         let ordered = choices
