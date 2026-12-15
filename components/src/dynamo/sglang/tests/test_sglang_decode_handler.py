@@ -523,7 +523,6 @@ async def test_error_abort_preserves_http_error_before_output(
         assert "/project/" not in str(error.value)
         assert ".cc:" not in str(error.value)
         if public_message != message:
-            # The replaced compiler diagnostic stays in the log with the request ID.
             assert "Request request-id:" in caplog.text
             assert "/project/cpp/json_schema_converter.cc:" in caplog.text
     else:
