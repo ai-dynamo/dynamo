@@ -36,16 +36,13 @@ The Rust frontend selects the tokenizer backend as follows. This diagram does no
 
 The following notes describe the Rust frontend tokenizer path, except where another processor is named.
 
-- HuggingFace and fastokens reject tokenizers that lose an added token's original spelling during normalization or use a byte-level BPE decoder other than ByteLevel. Byte fallback requires a token for every byte. An ASCII character in the vocabulary can supply its own byte.
 - The HuggingFace backend ignores saved truncation and padding settings.
 - If `fastokens` or `basetenkenizer` cannot load a particular tokenizer file, the frontend logs a warning and transparently falls back to HuggingFace by default. Use `--no-tokenizer-fallback` to reject incompatible tokenizers during model initialization.
-- Special tokens declared only in a sibling `tokenizer_config.json` are merged into the
-  HuggingFace and Baseten paths, and into Dynamo's L1 prefix-cache boundaries. The FastTokenizer
-  encoder loads `tokenizer.json` alone and cannot receive that merge, so a model that declares a
-  special token only in `tokenizer_config.json` encodes it as ordinary text under `fastokens` and
-  produces different token IDs than the other two backends.
-- Multimodal KV routing is disabled while `fastokens` is active, because image placeholders such as
-  `<|image_pad|>` are frequently declared only in `tokenizer_config.json`. Requests still complete,
+- HuggingFace, fastokens and Baseten read added tokens from a sibling `tokenizer_config.json`.
+  If both files define the same token with the same ID, fastokens keeps the flags from
+  `tokenizer.json`. HuggingFace and Baseten use the flags from `tokenizer_config.json`
+  for entries marked as special there.
+- Dynamo disables multimodal KV routing when `fastokens` is active. Requests still complete,
   and per-image token metrics remain available when the model is supported by the image-token
   counter; routing falls back to text-prefix overlap. See
   [Multimodal KV Routing](../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md).

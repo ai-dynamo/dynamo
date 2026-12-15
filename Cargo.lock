@@ -2717,7 +2717,6 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-session-affinity",
- "dynamo-tokenizers",
  "futures",
  "hyper-util",
  "k8s-openapi",
@@ -3759,7 +3758,7 @@ dependencies = [
 [[package]]
 name = "dynamo-protocols"
 version = "12.0.0"
-source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=a744b5e050671c5cef269c6ef78f840bc98764f2#a744b5e050671c5cef269c6ef78f840bc98764f2"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=f59c6594969f737e07c1c27314de613818b69eea#f59c6594969f737e07c1c27314de613818b69eea"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -3777,7 +3776,7 @@ dependencies = [
 [[package]]
 name = "dynamo-renderer"
 version = "12.0.0"
-source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=a744b5e050671c5cef269c6ef78f840bc98764f2#a744b5e050671c5cef269c6ef78f840bc98764f2"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=f59c6594969f737e07c1c27314de613818b69eea#f59c6594969f737e07c1c27314de613818b69eea"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4366,7 +4365,7 @@ dependencies = [
 [[package]]
 name = "dynamo-tokenizers"
 version = "5.0.0"
-source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=a744b5e050671c5cef269c6ef78f840bc98764f2#a744b5e050671c5cef269c6ef78f840bc98764f2"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=f59c6594969f737e07c1c27314de613818b69eea#f59c6594969f737e07c1c27314de613818b69eea"
 dependencies = [
  "aho-corasick",
  "anyhow",

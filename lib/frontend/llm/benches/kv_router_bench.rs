@@ -525,7 +525,7 @@ impl PrefixData {
             .encode(formatted_text.as_str())
             .map_err(|e| anyhow::anyhow!("Failed to tokenize prefix: {}", e))?;
 
-        let dynamo_tokenizers::Encoding::Sp(token_ids) = encoding;
+        let token_ids = encoding.into_token_ids();
         let local_hashes = compute_block_hashes(&token_ids, kv_block_size);
 
         Ok(Self {

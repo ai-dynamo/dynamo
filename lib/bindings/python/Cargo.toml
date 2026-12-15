@@ -189,6 +189,6 @@ strip = false
 
 # Use the same frontend-crates revision until the tokenizer and renderer are published.
 [patch.crates-io]
-dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "a744b5e050671c5cef269c6ef78f840bc98764f2" }
-dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "a744b5e050671c5cef269c6ef78f840bc98764f2" }
-dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "a744b5e050671c5cef269c6ef78f840bc98764f2" }
+dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "f59c6594969f737e07c1c27314de613818b69eea" }
+dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "f59c6594969f737e07c1c27314de613818b69eea" }
+dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "f59c6594969f737e07c1c27314de613818b69eea" }
