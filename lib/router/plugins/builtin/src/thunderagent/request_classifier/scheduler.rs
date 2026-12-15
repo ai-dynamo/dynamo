@@ -170,6 +170,9 @@ struct RoomCache {
     new_program: usize,
     /// Room under the resume ceiling, where a paused program resumes.
     resume: usize,
+    /// Whether a live rank with room under the resume ceiling carries no charge, where a paused
+    /// program larger than that ceiling fits.
+    idle_rank: bool,
 }
 
 impl State {
@@ -317,14 +320,22 @@ impl State {
             1.0
         };
         let pinned_worker = request_pin;
-        // Most held heads are refused here, from one cached number, without a rank walk.
-        let may_fit = pinned_worker.is_some() || required <= self.largest_room(capacities, resume);
+        // Most held heads are refused here, from the cached room, without a rank walk. A paused
+        // program larger than a rank's resume ceiling still fits a rank with nothing else on it.
+        let room = self.room(capacities);
+        let may_fit = pinned_worker.is_some()
+            || if resume {
+                required <= room.resume || room.idle_rank
+            } else {
+                required <= room.new_program
+            };
         if may_fit
             && let Some(worker) = self.fit_worker(
                 required,
                 pinned_worker,
                 capacities,
                 ceiling,
+                resume,
                 &self.normal_usage,
             )
         {
@@ -571,21 +582,36 @@ impl State {
     }
 
     /// The live rank with the most room for `required` tokens under `ceiling`, least used
-    /// first; `pinned` restricts the choice to that rank.
+    /// first; `pinned` restricts the choice to that rank. With `cap_at_limit`, the requirement
+    /// is capped at each rank's limit, so one larger than the limit fits a rank with nothing
+    /// else on it instead of never.
     fn fit_worker(
         &self,
         required: usize,
         pinned: Option<WorkerWithDpRank>,
         capacities: &WorkerCapacitySnapshot,
         ceiling: f64,
+        cap_at_limit: bool,
         usage: &HashMap<WorkerWithDpRank, usize>,
     ) -> Option<WorkerWithDpRank> {
+        // A rank with no room under the ceiling fits nothing, capped or not.
+        let fits = |limit: usize, used: usize| {
+            let need = if cap_at_limit {
+                required.min(limit.max(1))
+            } else {
+                required
+            };
+            limit
+                .checked_sub(used)
+                .is_some_and(|remaining| remaining >= need)
+        };
         if let Some(pin) = pinned {
             let fits = capacities.is_live(pin)
                 && capacities.capacity(pin).is_some_and(|capacity| {
-                    scale_tokens(capacity, ceiling)
-                        .checked_sub(usage.get(&pin).copied().unwrap_or(0))
-                        .is_some_and(|remaining| remaining >= required)
+                    fits(
+                        scale_tokens(capacity, ceiling),
+                        usage.get(&pin).copied().unwrap_or(0),
+                    )
                 });
             return fits.then_some(pin);
         }
@@ -593,12 +619,8 @@ impl State {
             .iter()
             .filter(|(worker, _)| capacities.is_live(*worker))
             .filter_map(|(worker, capacity)| {
-                let limit = scale_tokens(capacity, ceiling);
                 let used = usage.get(&worker).copied().unwrap_or(0);
-                limit
-                    .checked_sub(used)
-                    .is_some_and(|remaining| remaining >= required)
-                    .then_some((worker, used))
+                fits(scale_tokens(capacity, ceiling), used).then_some((worker, used))
             })
             .min_by_key(|(worker, used)| (*used, *worker))
             .map(|(worker, _)| worker)
@@ -666,42 +688,34 @@ impl State {
         }
     }
 
-    /// The largest free room on any live rank under `ceiling`, from the cache when the charges
-    /// and capacities have not changed since it was computed.
-    fn largest_room(&mut self, capacities: &WorkerCapacitySnapshot, resume: bool) -> usize {
-        let cached = self.room_cache.filter(|cache| {
+    /// The free room on the live ranks, from the cache when the charges and capacities have not
+    /// changed since it was computed.
+    fn room(&mut self, capacities: &WorkerCapacitySnapshot) -> RoomCache {
+        if let Some(cache) = self.room_cache.filter(|cache| {
             cache.snapshot_id == capacities.id() && cache.usage_version == self.usage_version
-        });
-        let cache = match cached {
-            Some(cache) => cache,
-            None => {
-                let resume_ceiling =
-                    (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0);
-                let mut cache = RoomCache {
-                    snapshot_id: capacities.id(),
-                    usage_version: self.usage_version,
-                    new_program: 0,
-                    resume: 0,
-                };
-                for (worker, capacity) in capacities.iter() {
-                    if !capacities.is_live(worker) {
-                        continue;
-                    }
-                    let used = self.normal_usage.get(&worker).copied().unwrap_or(0);
-                    cache.new_program = cache.new_program.max(capacity.saturating_sub(used));
-                    cache.resume = cache
-                        .resume
-                        .max(scale_tokens(capacity, resume_ceiling).saturating_sub(used));
-                }
-                self.room_cache = Some(cache);
-                cache
-            }
-        };
-        if resume {
-            cache.resume
-        } else {
-            cache.new_program
+        }) {
+            return cache;
         }
+        let resume_ceiling = (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0);
+        let mut cache = RoomCache {
+            snapshot_id: capacities.id(),
+            usage_version: self.usage_version,
+            new_program: 0,
+            resume: 0,
+            idle_rank: false,
+        };
+        for (worker, capacity) in capacities.iter() {
+            if !capacities.is_live(worker) {
+                continue;
+            }
+            let used = self.normal_usage.get(&worker).copied().unwrap_or(0);
+            let resume_limit = scale_tokens(capacity, resume_ceiling);
+            cache.new_program = cache.new_program.max(capacity.saturating_sub(used));
+            cache.resume = cache.resume.max(resume_limit.saturating_sub(used));
+            cache.idle_rank |= used == 0 && resume_limit > 0;
+        }
+        self.room_cache = Some(cache);
+        cache
     }
 
     /// The per-rank charges rebuilt from every program's booked charge: what the maintained
@@ -1630,6 +1644,54 @@ mod tests {
             state.check("a2", &caps, now),
             DispatchDecision::go(Some(worker(1)))
         );
+    }
+
+    #[test]
+    fn paused_program_larger_than_the_resume_ceiling_resumes_on_an_idle_rank() {
+        // Defaults: pause above 950, resume ceiling 850, buffer 100.
+        let mut state = state(config());
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+
+        // l grows to 760 context tokens: 860 charged, under the pause threshold.
+        register(&mut state, "l1", "l", 100, now);
+        state.dispatched("l1", Some(worker(1)), &caps, now);
+        complete(&mut state, "l1", worker(1), 760, &caps, now);
+
+        // s takes the remaining room: 990 > 950, so l, acting, is paused.
+        register(&mut state, "s1", "s", 30, now);
+        state.dispatched("s1", Some(worker(1)), &caps, now);
+        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
+        complete(&mut state, "s1", worker(1), 30, &caps, now);
+
+        // l needs 860, more than the 850 ceiling, so reconcile leaves it paused and its turn
+        // waits for the whole rank while s holds 130.
+        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
+        register(&mut state, "l2", "l", 770, now);
+        assert!(matches!(
+            state.check("l2", &caps, now),
+            DispatchDecision::Hold { until: Some(_) }
+        ));
+
+        // s ends its session: the rank is empty, and l's turn goes now rather than at the 60 s
+        // forced-dispatch timeout.
+        state
+            .register(
+                RequestRegistration::new("s2".into(), "s".into(), 1, request_progress(1), true),
+                now,
+            )
+            .unwrap();
+        state.dispatched("s2", Some(worker(1)), &caps, now);
+        complete(&mut state, "s2", worker(1), 1, &caps, now);
+        assert!(state.normal_usage.is_empty());
+        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(
+            state.check("l2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
+        state.dispatched("l2", Some(worker(1)), &caps, now);
+        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.normal_usage[&worker(1)], 870);
     }
 
     #[test]
