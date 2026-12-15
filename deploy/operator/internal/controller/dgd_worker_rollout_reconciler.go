@@ -1753,7 +1753,6 @@ func (r *dgdWorkerRolloutReconciler) buildRollingUpdateContext(
 		return dynamo.RollingUpdateContext{}, fmt.Errorf("failed to get old worker component states: %w", err)
 	}
 
-	// Return a complete context even when no old workers remain.
 	oldWorkerComponentReplicas := make(map[string]int32)
 	oldWorkerDCDReplicas := make(map[string]int32)
 	newWorkerReplicas := make(map[string]int32)

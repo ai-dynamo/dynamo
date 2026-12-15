@@ -412,7 +412,7 @@ The operator maintains observed state under `status`.
 
   To set a deadline for an operator-managed worker rollout, set
   `metadata.annotations["nvidia.com/deployment-rolling-update-progress-deadline-seconds"]` on the DGD
-  to a positive integer string from `"1"` to `"2147483647"`. The deadline is measured in seconds
+  to a positive integer string from `"1"` to `"2147483647"`. The validating webhook rejects any other value, such as `"0"`, `"+60"`, or `"60s"`. The deadline is measured in seconds
   from `startTime`. If you omit the annotation, the rollout has no deadline. Adding, changing, or
   removing this DGD metadata annotation does not change worker hashes or reset the rollout start
   time. If you submit a different worker generation during a timed rollout, the new target gets
