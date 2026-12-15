@@ -89,8 +89,6 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 	require.Empty(t, floating.Labels[cyborgFabricPodLabel])
 }
 
-// TestLPXCyborgPlacementWaitsForItsStageWrite checks that a placement pass sees the
-// stage writes of earlier passes before the Pod cache has observed them.
 func TestLPXCyborgPlacementWaitsForItsStageWrite(t *testing.T) {
 	ctx := t.Context()
 
@@ -217,7 +215,6 @@ func newTestAPIServerCyborgPod(clique *grovev1alpha1.PodClique, index int) *core
 	return pod
 }
 
-// podListSignal closes listing when its first Pod list starts.
 type podListSignal struct {
 	client.Client
 	listing chan struct{}
