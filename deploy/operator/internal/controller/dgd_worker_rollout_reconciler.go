@@ -543,7 +543,6 @@ func (r *dgdWorkerRolloutReconciler) reconcileRollingUpdate(
 		logger.Error(err, "Ignoring invalid rolling update progress deadline annotation", "annotation", consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds)
 	}
 
-	// Resolve the generated target independently of the active worker generation.
 	rollingUpdateStatus := r.getOrCreateRollingUpdateStatus(status)
 	desired, err := desiredWorkerHashes(dgd)
 	if err != nil {
@@ -619,7 +618,6 @@ func (r *dgdWorkerRolloutReconciler) reconcileRollingUpdate(
 		return r.reconcileFailedRollingUpdate(ctx, dgd, status, current, newWorkerHash, now, deadline)
 
 	case nvidiacomv1beta1.RollingUpdatePhaseCompleted:
-		// Completed rollouts carry no deadline condition.
 		meta.RemoveStatusCondition(&status.Conditions, rollingUpdateDeadlineExceededCondition)
 		logger.Info("Rolling update already completed")
 	}
@@ -667,13 +665,11 @@ func setRollingUpdateTargetTracking(
 	now, start time.Time,
 	deadline time.Duration,
 ) {
-	// Untimed rollouts do not carry this condition.
 	if deadline == 0 {
 		meta.RemoveStatusCondition(&status.Conditions, rollingUpdateDeadlineExceededCondition)
 		return
 	}
 
-	// Record the target without changing the attempt's start time.
 	message := fmt.Sprintf(rollingUpdateTrackingMessage, newWorkerHash)
 	if !start.IsZero() {
 		message += rollingUpdateStartTimeSeparator + start.UTC().Format(time.RFC3339Nano)
@@ -705,14 +701,12 @@ func (r *dgdWorkerRolloutReconciler) startRollingUpdate(
 	newWorkerHash string,
 	now time.Time,
 ) {
-	// Record the attempt and leave the active worker generation unchanged.
 	current := r.currentWorkerHashes(dgd)
 	log.FromContext(ctx).Info("Starting rolling update",
 		"currentV1Hash", current.v1,
 		"currentV2Hash", current.v2,
 		"newHash", newWorkerHash)
 
-	// A fresh attempt carries no progress or end time from the previous target.
 	rollingUpdateStatus.Phase = nvidiacomv1beta1.RollingUpdatePhasePending
 	rollingUpdateStatus.StartTime = &metav1.Time{Time: now}
 	rollingUpdateStatus.EndTime = nil
@@ -743,7 +737,6 @@ func (r *dgdWorkerRolloutReconciler) reconcileFailedRollingUpdate(
 			return 0, err
 		}
 
-		// Finalize immediately if nothing remains from the abandoned attempt.
 		if len(oldDCDs) == 0 {
 			if err := r.completeRollingUpdate(ctx, dgd, status, newWorkerHash); err != nil {
 				return 0, err
@@ -887,7 +880,6 @@ func (r *dgdWorkerRolloutReconciler) continueRollingUpdate(
 // replacementsReady reports whether all worker components with nonzero desired replicas are ready.
 // dgd and newInfo must be non-nil.
 func replacementsReady(dgd *nvidiacomv1beta1.DynamoGraphDeployment, newInfo *dynamoNamespaceWorkerInfo) bool {
-	// A worker scaled to zero does not need a replacement to serve.
 	for i := range dgd.Spec.Components {
 		spec := &dgd.Spec.Components[i]
 		desired := ptr.Deref(spec.Replicas, 1)
@@ -895,7 +887,6 @@ func replacementsReady(dgd *nvidiacomv1beta1.DynamoGraphDeployment, newInfo *dyn
 			continue
 		}
 
-		// Every other worker role must be at full desired capacity before draining resumes.
 		newComponent := newInfo.components[spec.ComponentName]
 		if newComponent == nil || newComponent.readyReplicas < desired {
 			return false
@@ -1932,7 +1923,6 @@ func freezeRollingUpdateTargets(
 	for componentName, oldDCDs := range oldDCDsByComponent {
 		rollout.OldWorkerReplicaTargetsByComponent[componentName] = oldStates[componentName].Spec
 
-		// Preserve each old DCD's own replica count without reallocating it.
 		for _, oldDCD := range oldDCDs {
 			rollout.OldWorkerReplicaTargetsByDCD[oldDCD.Name] = ptr.Deref(oldDCD.Spec.Replicas, 1)
 		}

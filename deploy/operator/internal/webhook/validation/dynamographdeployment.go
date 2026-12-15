@@ -318,7 +318,6 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMeta(
 		}
 	}
 
-	// Use the controller's parser to validate the opt-in rollout deadline.
 	if value, exists := objectMeta.Annotations[consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds]; exists {
 		if _, err := dynamo.ParseRollingUpdateProgressDeadlineSeconds(value); err != nil {
 			allErrs = append(allErrs, field.Invalid(annotationsPath.Key(consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds), value, err.Error()))

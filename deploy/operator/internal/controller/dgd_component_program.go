@@ -145,7 +145,6 @@ func (p *componentProgram) Reconcile(
 	recordRestartTransition(previousRestart, restart.Status, &programResult)
 	programResult.Status.Restart = restart.Status
 
-	// Render against the newly computed phase before the outer controller persists it.
 	result, err := p.workloads.Reconcile(
 		ctx,
 		req.DGD,
@@ -183,7 +182,6 @@ func (p *componentProgram) reconcileWorkerRollout(
 		return 0, failWorkloadProgram(reasonFailedToMigrateWorkerHash, err)
 	}
 
-	// Only the managed path schedules a progress deadline.
 	if supportsManagedRollingUpdate(dgd) {
 		return p.reconcileManagedWorkerRollout(ctx, dgd, status)
 	}
@@ -273,7 +271,6 @@ func (p *componentProgram) reconcileManagedWorkerRollout(
 ) (time.Duration, error) {
 	logger := log.FromContext(ctx)
 
-	// Make sure the old generation has an identity before attempting a rollout.
 	if err := p.rollout.initializeWorkerHashIfNeeded(ctx, dgd); err != nil {
 		logger.Error(err, "Failed to initialize worker hash")
 		return 0, failWorkloadProgram(reasonFailedToInitializeWorkerHash, err)
@@ -321,7 +318,6 @@ func (p *componentProgram) recordRollingUpdateTransition(
 			activeWorkerHashForDCDGeneration(dgd, desired),
 		)
 	case current == nvidiacomv1beta1.RollingUpdatePhaseFailed && previous != current:
-		// Queue a warning only for the durable transition into the failed phase.
 		desired, err := desiredWorkerHashes(dgd)
 		if err != nil {
 			return

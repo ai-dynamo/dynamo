@@ -42,7 +42,6 @@ func ParseRollingUpdateProgressDeadlineSeconds(value string) (time.Duration, err
 // ResolveRollingUpdateProgressDeadline reports the deadline and whether its annotation is present.
 // dgd must be non-nil.
 func ResolveRollingUpdateProgressDeadline(dgd *v1beta1.DynamoGraphDeployment) (time.Duration, bool, error) {
-	// Distinguish an omitted annotation from a present but invalid value.
 	value, present := dgd.Annotations[consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds]
 	if !present {
 		return 0, false, nil

@@ -133,7 +133,6 @@ func (r *workloadProgramResult) Fail(generation int64, reason Reason, err error)
 		reason = reasonRollingUpdateDeadlineExceeded
 	}
 
-	// Keep the reconcile error in the message even when the deadline owns the reason.
 	r.Status.State = nvidiacomv1beta1.DGDStateFailed
 	meta.SetStatusCondition(&r.Status.Conditions, metav1.Condition{
 		Type:               "Ready",
