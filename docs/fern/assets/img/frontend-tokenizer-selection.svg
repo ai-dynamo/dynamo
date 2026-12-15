@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 1130" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
 <title id="dyo-title">Tokenizer backend selection in the Rust frontend</title>
-<desc id="dyo-desc">The frontend resolves --tokenizer or DYN_TOKENIZER, then checks which tokenizer artifact the model has. A tiktoken.model or *.tiktoken file uses the TikToken backend, and a Mistral tekken.json (v13 or v15, with params.json) uses the Tekken backend; the backend flag has no effect on either. With no artifact, model load fails. With tokenizer.json, HuggingFace must load, or model load fails. The requested backend then decides: default uses HuggingFace to encode and decode; fastokens encodes with fastokens and decodes with HuggingFace if fastokens loads; basetenkenizer encodes and decodes with Baseten if it loads. If fastokens or Baseten fails to load and fallback is allowed, the default, HuggingFace is used; with --no-tokenizer-fallback, model load fails. Dynamic discovery retries a failed load.</desc>
+<desc id="dyo-desc">The frontend resolves --tokenizer or DYN_TOKENIZER, then checks which tokenizer artifact the model has. A tiktoken.model or *.tiktoken file uses the TikToken backend, and a Mistral tekken.json (v13 or v15, with params.json) uses the Tekken backend; the backend flag has no effect on either. With no artifact, model load fails. With tokenizer.json, the default backend uses HuggingFace for encode and decode. The fastokens backend uses fastokens for encode and HuggingFace for decode. Baseten handles both operations itself. If fastokens or Baseten fails to load and fallback is allowed, the default, HuggingFace is used; with --no-tokenizer-fallback, model load fails. Dynamic discovery retries a failed load.</desc>
 <style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
 .dyo{font-family:Inter,system-ui,sans-serif;}
 .dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
@@ -74,20 +74,20 @@
 <text x="700" y="315.3" text-anchor="middle" class="t-sub">Backend flag ignored</text>
 <polyline points="700,170 826,170 826,1046 684,1046" class="dyo-solid" marker-end="url(#ah-solid)"/>
 <text x="814" y="460" text-anchor="end" class="t-label-strong">None</text>
-<polyline points="420,225 420,316" class="dyo-solid" marker-end="url(#ah-solid)"/>
-<text x="432" y="292" text-anchor="start" class="t-label-strong">tokenizer.json</text>
-<polygon points="420,320 540,370 420,420 300,370" class="dyo-diamond"/>
-<text x="420" y="364" text-anchor="middle" class="t-label-strong">HuggingFace</text>
-<text x="420" y="390" text-anchor="middle" class="t-label-strong">loads?</text>
-<polyline points="540,370 826,370" class="dyo-solid"/>
-<text x="580" y="360" text-anchor="middle" class="t-label-strong">No</text>
-<polyline points="420,420 420,466" class="dyo-solid" marker-end="url(#ah-solid)"/>
-<text x="432" y="448" text-anchor="start" class="t-label-strong">Yes</text>
+<polyline points="420,225 420,466" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="432" y="360" text-anchor="start" class="t-label-strong">tokenizer.json</text>
 <polygon points="420,470 540,520 420,570 300,520" class="dyo-diamond"/>
 <text x="420" y="514" text-anchor="middle" class="t-label-strong">Requested</text>
 <text x="420" y="540" text-anchor="middle" class="t-label-strong">backend?</text>
-<polyline points="300,520 140,520 140,766" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="300,520 140,520 140,606" class="dyo-solid" marker-end="url(#ah-solid)"/>
 <text x="220" y="510" text-anchor="middle" class="t-label-strong">default</text>
+<polygon points="140,610 250,660 140,710 30,660" class="dyo-diamond"/>
+<text x="140" y="654" text-anchor="middle" class="t-label-strong">HuggingFace</text>
+<text x="140" y="680" text-anchor="middle" class="t-label-strong">loads?</text>
+<polyline points="140,710 140,766" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="152" y="744" text-anchor="start" class="t-label-strong">Yes</text>
+<polyline points="30,660 14,660 14,1046 436,1046" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="22" y="712" text-anchor="start" class="t-label-strong">No</text>
 <rect x="40" y="770" width="200" height="70" class="dyo-gbox"/>
 <text x="140" y="797.3" text-anchor="middle" class="t-name">HuggingFace</text>
 <text x="140" y="825.3" text-anchor="middle" class="t-sub">Encode + decode</text>
@@ -118,8 +118,8 @@
 <polygon points="560,880 670,930 560,980 450,930" class="dyo-diamond"/>
 <text x="560" y="924" text-anchor="middle" class="t-label-strong">Fallback</text>
 <text x="560" y="950" text-anchor="middle" class="t-label-strong">allowed?</text>
-<polyline points="450,930 140,930 140,844" class="dyo-solid" marker-end="url(#ah-solid)"/>
-<text x="295" y="920" text-anchor="middle" class="t-label-strong">Yes, the default</text>
+<polyline points="450,930 275,930 275,660 254,660" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="360" y="920" text-anchor="middle" class="t-label-strong">Yes, the default</text>
 <polyline points="560,980 560,1016" class="dyo-solid" marker-end="url(#ah-solid)"/>
 <text x="572" y="1004" text-anchor="start" class="t-label-strong">No</text>
 <rect x="440" y="1020" width="240" height="52" rx="26.0" class="dyo-terminal"/>

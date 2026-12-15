@@ -107,7 +107,7 @@ pub struct HfTokenizerWorker {
 
 impl HfTokenizerWorker {
     pub fn from_file(path: &Path) -> Result<Self> {
-        let tokenizer = Tokenizer::from_file(path).map_err(|error| {
+        let tokenizer = tokenizers::from_file(path).map_err(|error| {
             anyhow!("failed to load tokenizer from {}: {error}", path.display())
         })?;
         Ok(Self { tokenizer })
@@ -116,11 +116,11 @@ impl HfTokenizerWorker {
 
 impl TokenizerWorker for HfTokenizerWorker {
     fn encode(&mut self, text: &str) -> Result<Vec<u32>> {
-        let encoding = self
-            .tokenizer
-            .encode(text, false)
+        let mut tokens = Vec::new();
+        self.tokenizer
+            .encode_into(text, &tokenizers::EncodeOptions::no_specials(), &mut tokens)
             .map_err(|error| anyhow!("failed to tokenize input: {error}"))?;
-        Ok(encoding.get_ids().to_vec())
+        Ok(tokens.into_iter().map(tokenizers::Token::id).collect())
     }
 }
 
