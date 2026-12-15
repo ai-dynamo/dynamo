@@ -112,6 +112,9 @@ spec:
           - "30000"
           - --grpc-port
           - "30001"
+          # If requests can queue for over 300 s, add --grpc-response-timeout-secs
+          # 3600: SGLang's gRPC server ends a stream that long without output, and
+          # queue time counts. In-process dynamo.sglang has no such deadline.
           - --incremental-streaming-output
           - --disaggregation-mode
           - prefill
@@ -206,6 +209,9 @@ spec:
           - "30000"
           - --grpc-port
           - "30001"
+          # If requests can queue for over 300 s, add --grpc-response-timeout-secs
+          # 3600: SGLang's gRPC server ends a stream that long without output, and
+          # queue time counts. In-process dynamo.sglang has no such deadline.
           - --incremental-streaming-output
           - --disaggregation-mode
           - decode

@@ -121,6 +121,16 @@ The sidecar loads the tokenizer and chat template itself. With a Hugging Face mo
 
 See [Shared Files Between Engine and Sidecar](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#shared-files-between-engine-and-sidecar).
 
+## Timeouts
+
+SGLang's native gRPC server has a deadline that in-process `dynamo.sglang` workers do not. It ends a stream with `DEADLINE_EXCEEDED` when the engine sends no output for `--grpc-response-timeout-secs` seconds, 300 by default. The wait for the first output counts, so time a request spends in SGLang's scheduler queues counts too. For a disaggregated prefill request, that is the wait for decode to reserve KV (prefill `#bootstrap-req`, decode `#prealloc-req` in SGLang's logs), prefill compute (`#queue-req`), and the KV transfer (`#inflight-req`, `#transfer-req`). In-process workers call SGLang's `Engine` API, which has no such deadline.
+
+If requests can queue for longer, for example at high concurrency or while long prompts warm the prefix cache, set the flag on every SGLang engine (`main`), prefill and decode: `--grpc-response-timeout-secs 3600`. The frontend logs an expiry as `Generate: Stream chunk timed out (DeadlineExceeded)`. With request migration on, it retries the request, which runs prefill again.
+
+`DYN_TCP_REQUEST_TIMEOUT` on the frontend, 5 seconds by default, bounds the wait for a worker to accept a request on the TCP request plane. A worker accepts before its engine sees the request, in both modes, so engine queue time does not count toward it.
+
+Long queues can also hit timeouts that apply in both modes, so a load that already ran in-process has them set. SGLang's `--watchdog-timeout` and its disaggregation timeouts, `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` and `SGLANG_DISAGGREGATION_WAITING_TIMEOUT`, default to 300 s (see the [NIXL configuration reference](../../developer-guide/knowledge-base/modular-components/nixl/nixl-configuration-reference.md)). On the frontend, set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above the longest expected request (see [Frontend Configuration](../../reference/components/frontend-configuration.mdx)).
+
 ## Restart the Engine and Sidecar Together
 
 Kubernetes restarts `main` and `runtime` separately. When the engine exits, only `main` restarts, and the running sidecar reconnects to the new engine. On Kubernetes 1.36 or later, you can instead restart the whole pod in place when the engine exits, so the sidecar starts again with it. Add a `RestartAllContainers` rule to `main`:
