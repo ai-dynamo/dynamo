@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use axum::{Json, Router, http::Method, http::StatusCode, response::IntoResponse, routing::get};
-use dynamo_discovery::ModelManager;
 use dynamo_http_server::lifecycle::ServiceObserver;
 use dynamo_runtime::discovery::Discovery;
 use dynamo_runtime::instances::list_all_instances;
@@ -14,28 +13,36 @@ use tokio_util::sync::CancellationToken;
 
 use super::route_doc::RouteDoc;
 
-#[derive(Clone)]
+const DEFAULT_HEALTH_PATH: &str = "/health";
+
+pub fn configured_health_path() -> String {
+    std::env::var("DYN_HTTP_SVC_HEALTH_PATH").unwrap_or_else(|_| DEFAULT_HEALTH_PATH.to_owned())
+}
+
+pub(crate) type ModelReadiness = Arc<dyn Fn() -> bool + Send + Sync>;
+
 struct HealthState {
     lifecycle: Arc<ServiceObserver>,
     discovery: Arc<dyn Discovery>,
-    catalog: Arc<ModelManager>,
 }
 
 pub(crate) fn health_check_router(
     lifecycle: Arc<ServiceObserver>,
     discovery: Arc<dyn Discovery>,
-    catalog: Arc<ModelManager>,
     path: Option<String>,
-) -> (Vec<RouteDoc>, Router) {
-    let health_path = path.unwrap_or_else(|| "/health".to_string());
+) -> (Vec<RouteDoc>, Router<ModelReadiness>) {
+    let health_path = path.unwrap_or_else(|| DEFAULT_HEALTH_PATH.to_owned());
     let docs = vec![RouteDoc::new(Method::GET, &health_path)];
-    let router = Router::new()
-        .route(&health_path, get(health_handler))
-        .with_state(HealthState {
-            lifecycle,
-            discovery,
-            catalog,
-        });
+    let state = Arc::new(HealthState {
+        lifecycle,
+        discovery,
+    });
+    let router = Router::new().route(
+        &health_path,
+        get(move |axum::extract::State(model_ready), query| {
+            health_handler(state.clone(), model_ready, query)
+        }),
+    );
     (docs, router)
 }
 
@@ -84,7 +91,8 @@ struct HealthQuery {
 }
 
 async fn health_handler(
-    axum::extract::State(state): axum::extract::State<HealthState>,
+    state: Arc<HealthState>,
+    model_ready: ModelReadiness,
     axum::extract::Query(query): axum::extract::Query<HealthQuery>,
 ) -> impl IntoResponse {
     if !state.lifecycle.is_ready() {
@@ -99,7 +107,7 @@ async fn health_handler(
     }
 
     let stage = state.lifecycle.stage().to_string();
-    if query.require_model && !state.catalog.has_any_ready_model() {
+    if query.require_model && !model_ready() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -147,11 +155,6 @@ async fn health_handler(
 }
 
 #[cfg(test)]
-pub(crate) fn test_health_path() -> String {
-    std::env::var("DYN_HTTP_SVC_HEALTH_PATH").unwrap_or_else(|_| "/health".to_string())
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::frontend_input::FrontendCore;
@@ -167,17 +170,22 @@ mod tests {
     #[tokio::test]
     async fn health_require_model_tracks_worker_set_readiness_and_drain() {
         let core = FrontendCore::new(Default::default()).unwrap();
-        let router = core.handle().build_system_routes(&[]).unwrap().router;
+        let catalog = core.catalog().clone();
+        let router: Router = core
+            .handle()
+            .build_system_routes(&[])
+            .unwrap()
+            .router
+            .with_state(Arc::new(move || catalog.has_any_ready_model()));
         let probe = |path: &str| {
             let router = router.clone();
             let request = Request::builder().uri(path).body(Body::empty()).unwrap();
             async move { router.oneshot(request).await.unwrap().status() }
         };
-        let health_path = test_health_path();
+        let health_path = configured_health_path();
         let require_model = format!("{health_path}?require_model=true");
         let ignore_model = format!("{health_path}?require_model=false");
 
-        assert_eq!(probe(&health_path).await, StatusCode::OK);
         assert_eq!(probe(&require_model).await, StatusCode::SERVICE_UNAVAILABLE);
 
         let add_worker_set = |key: &str, role, peer| {

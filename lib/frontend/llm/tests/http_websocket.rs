@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use dynamo_discovery::engines::EchoBidirectionalEngine;
+use dynamo_llm::http::service::health::configured_health_path;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_model_card::endpoint_type::EndpointType;
 use dynamo_runtime::CancellationToken;
@@ -33,9 +34,10 @@ use ports::bind_random_port;
 const ECHO_MODEL: &str = "echo";
 
 async fn wait_for_health(port: u16) {
+    let url = format!("http://127.0.0.1:{port}{}", configured_health_path());
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if reqwest::get(format!("http://127.0.0.1:{port}/health"))
+        if reqwest::get(&url)
             .await
             .map(|r| r.status().is_success())
             .unwrap_or(false)

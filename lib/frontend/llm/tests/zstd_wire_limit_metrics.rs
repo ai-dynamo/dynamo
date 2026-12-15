@@ -6,6 +6,7 @@
 #[path = "common/ports.rs"]
 mod ports;
 
+use dynamo_llm::http::service::health::configured_health_path;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::DYNAM_FAILURES_TOTAL;
 use ports::bind_random_port;
@@ -106,7 +107,7 @@ async fn zstd_wire_overrun_renders_route_protocol_and_records_once() {
             .unwrap();
         let token = CancellationToken::new();
         let task = service.spawn_with_listener(token.clone(), listener).await;
-        let health = format!("http://127.0.0.1:{port}/health");
+        let health = format!("http://127.0.0.1:{port}{}", configured_health_path());
         while reqwest::get(&health).await.is_err() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

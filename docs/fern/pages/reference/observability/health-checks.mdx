@@ -78,8 +78,10 @@ For a frontend whose model pool can change, set the Kubernetes readiness probe's
 `httpGet.path` to `/health?require_model=true`. If you set `DYN_HTTP_SVC_HEALTH_PATH`,
 append `?require_model=true` to that path, for example `/healthz?require_model=true`.
 
-The probe requires the frontend to be ready and at least one model in its catalog
-to have a usable serving engine and all required worker roles. If the frontend
+The probe requires the frontend to be ready and at least one model to have a
+usable serving engine and all required worker roles. On the HTTP frontend, the
+model also needs an enabled HTTP inference route. The KServe companion listener
+checks model readiness for KServe. If the frontend
 is ready and no model qualifies, the probe returns `503 Service Unavailable` with
 `status` set to `not_ready`, the current lifecycle `stage`, and the `message`
 `No model is ready to serve`. The probe checks the catalog without sending an

@@ -303,7 +303,7 @@ pub struct State {
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
     anthropic_api_enabled: bool,
-    generate_api_enabled: bool,
+    generate_capabilities: Vec<&'static str>,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
@@ -367,7 +367,7 @@ struct StateConfig {
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
     anthropic_api_enabled: bool,
-    generate_api_enabled: bool,
+    generate_capabilities: Vec<&'static str>,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
@@ -642,7 +642,7 @@ impl State {
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
             anthropic_api_enabled: config.anthropic_api_enabled,
-            generate_api_enabled: config.generate_api_enabled,
+            generate_capabilities: config.generate_capabilities,
             sse_keep_alive: config.sse_keep_alive,
             streaming_backend_error_check: config.streaming_backend_error_check,
             migration_limit: config.migration_limit,
@@ -754,7 +754,7 @@ impl State {
             ),
             (
                 model.has_generate_engine()
-                    && (self.generate_api_enabled || !self.systemone_enabled()),
+                    && (!self.generate_capabilities.is_empty() || !self.systemone_enabled()),
                 EndpointType::Generate,
             ),
         ];
@@ -762,6 +762,28 @@ impl State {
             && routes
                 .iter()
                 .all(|(has_engine, endpoint)| !*has_engine || self.flags.get(endpoint))
+    }
+
+    pub(crate) fn has_any_http_ready_model(&self) -> bool {
+        self.manager().has_any_ready_worker_set(|worker_set| {
+            worker_set
+                .engine_model_types()
+                .as_endpoint_types()
+                .into_iter()
+                .any(|endpoint| {
+                    self.flags.get(&endpoint)
+                        && (endpoint != EndpointType::AnthropicMessages
+                            || self.anthropic_api_enabled)
+                })
+                || (self.flags.get(&EndpointType::SystemOne)
+                    && worker_set.has_ready_decision_engine())
+                || (self.flags.get(&EndpointType::Generate)
+                    && worker_set.has_generate_engine()
+                    && self
+                        .generate_capabilities
+                        .iter()
+                        .any(|capability| worker_set.supports_runtime_capability(capability)))
+        })
     }
 
     pub fn start_draining(&self) {
@@ -1571,7 +1593,10 @@ impl HttpServiceConfigBuilder {
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
                 anthropic_api_enabled: anthropic_endpoints_enabled,
-                generate_api_enabled: !generate_routes.is_empty(),
+                generate_capabilities: generate_routes
+                    .iter()
+                    .map(|(_, format)| format.capability())
+                    .collect(),
                 nvext_enabled,
                 sse_keep_alive: config.sse_keep_alive,
                 streaming_backend_error_check: config.streaming_backend_error_check,
@@ -1608,7 +1633,12 @@ impl HttpServiceConfigBuilder {
 
         // System routes (health, metrics, route extensions, models) — debug-level spans
         let mut system_routes = vec![
-            (embedded_system.docs, embedded_system.router),
+            (embedded_system.docs, {
+                let state = state.clone();
+                embedded_system
+                    .router
+                    .with_state(Arc::new(move || state.has_any_http_ready_model()))
+            }),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(
                     state.clone(),
@@ -1918,7 +1948,7 @@ impl HttpServiceConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontend_input::health::test_health_path;
+    use crate::frontend_input::health::configured_health_path;
     use axum::body::Body;
     use dynamo_model_card::local_model::runtime_config::{
         SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
@@ -2427,7 +2457,7 @@ mod tests {
                         frontend_api_config: FrontendApiConfig::default(),
                         anthropic_api_enabled: false,
                         responses_api_enabled: false,
-                        generate_api_enabled: false,
+                        generate_capabilities: Vec::new(),
                         nvext_enabled: true,
                         sse_keep_alive: None,
                         streaming_backend_error_check: check,
@@ -2690,7 +2720,7 @@ mod tests {
             "model HTTP inference routes are not ready"
         );
         // Model readiness must not change process-level health or liveness.
-        for path in [test_health_path().as_str(), "/live"] {
+        for path in [configured_health_path().as_str(), "/live"] {
             assert_eq!(
                 client
                     .get(format!("{base}{path}"))
@@ -2741,25 +2771,18 @@ mod tests {
     async fn model_readiness_rejects_tensor_only_without_blocking_other_models() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let service = HttpService::builder().port(port).build().unwrap();
+        let service = HttpService::builder()
+            .port(port)
+            .enable_chat_endpoints(false)
+            .enable_responses_endpoints(false)
+            .enable_anthropic_endpoints(false)
+            .build()
+            .unwrap();
         let state = service.state_clone();
         let control = service.clone();
         state
             .manager()
             .add_tensor_model("tensor-only", "worker", Arc::new(ReadinessOnlyEngine))
-            .unwrap();
-        state
-            .manager()
-            .add_chat_completions_model(
-                "http-model",
-                "worker",
-                Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
-                    dynamo_discovery::engines::make_echo_engine(),
-                )),
-            )
-            .unwrap();
-        control
-            .enable_model_endpoint(EndpointType::Chat, true)
             .unwrap();
         let handle = tokio::spawn(async move {
             service
@@ -2769,6 +2792,44 @@ mod tests {
         });
         let client = reqwest::Client::new();
         let base = format!("http://127.0.0.1:{port}");
+        let health_url = format!("{base}{}?require_model=true", configured_health_path());
+        let probe = || async { client.get(&health_url).send().await.unwrap().status() };
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        // A ready tensor set cannot make an incomplete chat set callable.
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
+        card.needs = vec![vec![
+            dynamo_router_protocol::worker_type::WorkerType::Prefill,
+        ]];
+        let mut incomplete =
+            dynamo_discovery::WorkerSet::new("disagg".into(), "decode".into(), card);
+        let chat_engine = Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+            dynamo_discovery::engines::make_echo_engine(),
+        ));
+        incomplete.set_chat_engine(chat_engine.clone());
+        state
+            .manager()
+            .add_worker_set("tensor-only", "decode", incomplete);
+        control
+            .enable_model_endpoint(EndpointType::Chat, true)
+            .unwrap();
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        state.manager().remove_worker_set("tensor-only", "decode");
+        control
+            .enable_model_endpoint(EndpointType::Chat, false)
+            .unwrap();
+
+        state
+            .manager()
+            .add_chat_completions_model("http-model", "worker", chat_engine)
+            .unwrap();
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        control
+            .enable_model_endpoint(EndpointType::Chat, true)
+            .unwrap();
+        assert_eq!(probe().await, reqwest::StatusCode::OK);
         let response = client
             .get(format!("{base}/v1/models/tensor-only/ready"))
             .send()
@@ -2787,15 +2848,6 @@ mod tests {
         assert_eq!(
             client
                 .get(format!("{base}/v1/models/http-model/ready"))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK
-        );
-        assert_eq!(
-            client
-                .get(format!("{base}{}", test_health_path()))
                 .send()
                 .await
                 .unwrap()
@@ -3138,7 +3190,10 @@ mod tests {
 
                 let client = reqwest::Client::new();
                 let health = client
-                    .get(format!("http://localhost:{port}{}", test_health_path()))
+                    .get(format!(
+                        "http://localhost:{port}{}",
+                        configured_health_path()
+                    ))
                     .send()
                     .await
                     .expect("health request failed");
@@ -3177,7 +3232,7 @@ mod tests {
             .unwrap();
         let client = reqwest::Client::new();
 
-        let health_url = format!("http://localhost:{port}{}", test_health_path());
+        let health_url = format!("http://localhost:{port}{}", configured_health_path());
         let health: serde_json::Value = client
             .get(&health_url)
             .send()
@@ -3946,10 +4001,10 @@ mod tests {
         test_status_extension(context, "/test/frontend-route/two")
     }
 
-    fn duplicate_health_extension(
+    fn duplicate_openapi_extension(
         context: FrontendExtensionContext,
     ) -> anyhow::Result<FrontendRouteSet> {
-        test_status_extension(context, &test_health_path())
+        test_status_extension(context, "/openapi.json")
     }
 
     fn duplicate_test_extension(
@@ -4088,14 +4143,11 @@ mod tests {
     #[test]
     fn test_frontend_route_extension_rejects_builtin_route_conflict() {
         let error = build_error_message(
-            HttpService::builder().add_frontend_route_extension(duplicate_health_extension),
+            HttpService::builder().add_frontend_route_extension(duplicate_openapi_extension),
         );
 
         assert!(
-            error.contains(&format!(
-                "duplicate HTTP route registered: GET {}",
-                test_health_path()
-            )),
+            error.contains("duplicate HTTP route registered: GET /openapi.json"),
             "unexpected error: {error}"
         );
     }

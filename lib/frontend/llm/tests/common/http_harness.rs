@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_frontend_protocols::{Annotated, codec::create_message_stream};
+use dynamo_llm::http::service::health::configured_health_path;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -137,7 +138,7 @@ impl Drop for HarnessService {
 }
 
 async fn wait_for_health(client: &reqwest::Client, base_url: &str) {
-    let url = format!("{base_url}/health");
+    let url = format!("{base_url}{}", configured_health_path());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if client

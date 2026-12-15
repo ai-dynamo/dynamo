@@ -222,13 +222,14 @@ class EngineProcess(ManagedProcess):
         if extra_env:
             env.update(extra_env)
 
+        health_path = env.get("DYN_HTTP_SVC_HEALTH_PATH", "/health")
         frontend_checks = [
             (
                 f"http://localhost:{config.frontend_port}/v1/models",
                 check_models_api,
             ),
             (
-                f"http://localhost:{config.frontend_port}/health?instances=true",
+                f"http://localhost:{config.frontend_port}{health_path}?instances=true",
                 check_health_generate,
             ),
         ]
