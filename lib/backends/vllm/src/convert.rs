@@ -23,6 +23,9 @@ const EC_TRANSFER_PARAMS: &str = "ec_transfer_params";
 /// Key of the session block of disaggregated speculative decoding, in `extra_args` and in
 /// `kv_transfer_params`.
 const DISAGG_SPEC_DECODE: &str = "disagg_spec_decode";
+/// Key of the `disagg_spec_decode` block of a release request: a decode request that has no
+/// draft session and only receives the blocks of a completed prefill transfer.
+const RELEASE_ONLY: &str = "release_only";
 use crate::proto as pb;
 
 const VLLM_LOGPROB_FLOOR: f64 = -9999.0;
@@ -1190,18 +1193,32 @@ fn build_kv_parameters(
             stringify_remote_port(&mut params);
             // The descriptor of the draft session goes to vLLM as a compact JSON string. The
             // gRPC contract has no other free-form field, and a string keeps the integer
-            // `request_id`.
+            // `request_id`. A release request has no draft session: the string then tells
+            // the decoder to receive the transferred blocks and to start no draft session.
             if let Some(block) = extra
                 .as_mut()
                 .and_then(|extra| extra.remove(DISAGG_SPEC_DECODE))
             {
-                let descriptor = block.get("descriptor").ok_or_else(|| {
-                    client::invalid_argument("extra_args.disagg_spec_decode has no descriptor")
-                })?;
+                let release_only =
+                    block.get(RELEASE_ONLY).and_then(serde_json::Value::as_bool) == Some(true);
+                let descriptor = match block.get("descriptor") {
+                    Some(descriptor) if !release_only => descriptor.to_string(),
+                    None if release_only => serde_json::json!({RELEASE_ONLY: true}).to_string(),
+                    Some(_) => {
+                        return Err(client::invalid_argument(
+                            "extra_args.disagg_spec_decode has a descriptor and release_only",
+                        ));
+                    }
+                    None => {
+                        return Err(client::invalid_argument(
+                            "extra_args.disagg_spec_decode has no descriptor",
+                        ));
+                    }
+                };
                 if let Some(params) = params.as_object_mut() {
                     params.insert(
                         DISAGG_SPEC_DECODE.to_string(),
-                        serde_json::Value::String(descriptor.to_string()),
+                        serde_json::Value::String(descriptor),
                     );
                 }
             }

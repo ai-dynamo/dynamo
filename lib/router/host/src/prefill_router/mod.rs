@@ -23,6 +23,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
+use tracing::Instrument;
 
 use crate::{
     RoutingHost, SelectionPolicySource,
@@ -861,20 +862,49 @@ impl PrefillRouter {
                 .await
                 .inspect_err(log_prefill_failure)
         };
-        let (remote_prefill, descriptor) = match session.as_mut() {
+        let joined = match session.as_mut() {
             // The session order runs the prefill leg and the adapter request at the same
             // time. A failure of one leg stops the other leg.
             Some(session) => {
-                let first_frame = async {
-                    session
-                        .first_frame()
-                        .await
-                        .inspect_err(|_| prefill_engine_ctx.stop_generating())
-                };
-                let (remote_prefill, descriptor) = tokio::try_join!(prefill, first_frame)?;
-                (remote_prefill, Some(descriptor))
+                let first_frame = session.first_frame();
+                tokio::pin!(prefill, first_frame);
+                let mut prefilled = None;
+                let mut descriptor = None;
+                loop {
+                    tokio::select! {
+                        // The prefill leg is first: a prefill result that is ready is not
+                        // lost when the adapter request fails at the same time.
+                        biased;
+                        result = &mut prefill, if prefilled.is_none() => {
+                            prefilled = Some(result?);
+                        }
+                        result = &mut first_frame, if descriptor.is_none() => match result {
+                            Ok(value) => descriptor = Some(value),
+                            Err(error) => {
+                                // The stop does not undo a transfer that completed. Keep
+                                // the prefill result: a completed transfer needs a release.
+                                prefill_engine_ctx.stop_generating();
+                                break Err((error, prefilled));
+                            }
+                        },
+                    }
+                    if prefilled.is_some() && descriptor.is_some() {
+                        break Ok((prefilled.take(), descriptor.take()));
+                    }
+                }
             }
-            None => (prefill.await?, None),
+            None => Ok((Some(prefill.await?), None)),
+        };
+        let (remote_prefill, descriptor) = match joined {
+            Ok((Some(remote_prefill), descriptor)) => (remote_prefill, descriptor),
+            Ok((None, _)) => unreachable!("the join ends only with a prefill result"),
+            Err((error, prefilled)) => {
+                if let (Some(prefilled), Some(session)) = (prefilled, session.as_mut()) {
+                    self.release_staged_transfer(req, prefilled, session, &context, next)
+                        .await;
+                }
+                return Err(error);
+            }
         };
         let RemotePrefill {
             outcome,
@@ -946,6 +976,69 @@ impl PrefillRouter {
             Some(session) => Ok(session.guard(response?)),
             None => response,
         }
+    }
+
+    /// Release the blocks of a completed prefill transfer when the draft session failed.
+    ///
+    /// Only a decoder frees the blocks of a completed transfer: it receives them. The client
+    /// request has no draft session, thus its decode request must not start. A release
+    /// request goes out in its place: a decode request of one token with a stopped context
+    /// and without a descriptor, only to a decoder of the pair that can do a release. The
+    /// decode backend ends such a request when the transfer completed. Without such a
+    /// decoder, the blocks stay until the time limit of the prefill worker.
+    async fn release_staged_transfer(
+        &self,
+        req: PreprocessedRequest,
+        prefilled: RemotePrefill,
+        session: &mut session_order::Session,
+        source: &Context<()>,
+        next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    ) {
+        let RemotePrefill {
+            outcome,
+            topology_constraints,
+            ..
+        } = prefilled;
+        if !matches!(outcome, PrefillOutcome::Completed { .. }) {
+            return;
+        }
+        let request_id = source.id().to_string();
+        let tracker = req.tracker.clone();
+        let mut release = into_decode_request(req, outcome);
+        if let Some(topology_constraints) = topology_constraints {
+            merge_decode_topology_constraints(&mut release, topology_constraints);
+        }
+        release.stop_conditions.max_tokens = Some(1);
+        let existing_override = release.router_config_override.take();
+        release.router_config_override =
+            Some(build_decode_router_override(existing_override, true));
+        if !session.prepare_release(&mut release) {
+            tracing::warn!(
+                request_id,
+                "The draft session failed after the prefill transfer completed, and no \
+                 permitted target decoder can do a release. The blocks of the transfer stay \
+                 until the time limit of the prefill worker."
+            );
+            return;
+        }
+        if let Some(tracker) = tracker {
+            let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
+        }
+        // The release does not depend on the client. Its context is stopped from the start:
+        // routing still delivers a decode request that has staged blocks.
+        let release = Context::with_id_and_metadata(release, request_id, source.metadata().clone());
+        release.context().stop_generating();
+        tokio::spawn(
+            async move {
+                match next.generate(release).await {
+                    Ok(mut stream) => while stream.next().await.is_some() {},
+                    Err(error) => {
+                        tracing::warn!(%error, "The release of a completed prefill transfer failed")
+                    }
+                }
+            }
+            .instrument(tracing::Span::current()),
+        );
     }
 
     async fn dispatch_prefill(

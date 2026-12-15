@@ -789,6 +789,41 @@ fn decode_passes_session_descriptor_to_vllm_as_compact_json_string() {
 }
 
 #[test]
+fn decode_passes_release_request_to_vllm_without_descriptor() {
+    let mut request = decode_request();
+    request.extra_args = Some(json!({"disagg_spec_decode": {"version": 1, "release_only": true}}));
+    let wire = build_generate_request(
+        request.clone(),
+        "release".into(),
+        DisaggregationMode::Decode,
+    )
+    .unwrap();
+    let params = struct_to_json_v14(
+        wire.kv.unwrap().kv_transfer_params.unwrap(),
+        PEER,
+        KV_TRANSFER_PARAMS,
+    )
+    .unwrap();
+    assert_eq!(
+        params[DISAGG_SPEC_DECODE].as_str(),
+        Some(r#"{"release_only":true}"#)
+    );
+
+    // A block is a session or a release, not the two.
+    for block in [
+        json!({"version": 1}),
+        json!({"version": 1, "release_only": false}),
+        json!({"version": 1, "release_only": true, "descriptor": {"request_id": 1}}),
+    ] {
+        request.extra_args = Some(json!({ "disagg_spec_decode": block }));
+        assert_invalid(
+            build_generate_request(request.clone(), "bad".into(), DisaggregationMode::Decode)
+                .unwrap_err(),
+        );
+    }
+}
+
+#[test]
 fn canonical_sampling_and_stopping_fields_are_preserved() {
     let mut request = minimal_request();
     request.sampling_options = SamplingOptions {

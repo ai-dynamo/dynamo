@@ -13,7 +13,9 @@
 //! 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
 //! 2. Wait for a free session of an adapter. This is the only wait.
 //! 3. Select the draft prefill server and read its `url`. No request goes to it.
-//! 4. Run the stock prefill leg and the adapter request at the same time.
+//! 4. Run the stock prefill leg and the adapter request at the same time. If the adapter
+//!    request fails after the prefill leg completed its transfer, send a release request to a
+//!    target decoder: the blocks of the transfer then return to the pool.
 //! 5. Send the decode request with the descriptor of the adapter, only to a target decoder
 //!    that has the pairing tag of the adapter.
 //! 6. Stop the adapter request when the decode stream ends.
@@ -53,6 +55,11 @@ pub const DISAGG_SPEC_DECODE: &str = "disagg_spec_decode";
 const VERSION: u64 = 1;
 /// Card key of a target decoder: the name of the draft model.
 const DRAFT_MODEL: &str = "draft_model";
+/// Key of a decoder card and of the block of a decode request. A decode request with this key
+/// is a release request. It has no draft session: the decoder only receives the blocks of a
+/// completed prefill transfer, which releases them. A decoder that can do this has the key in
+/// its card.
+const RELEASE_ONLY: &str = "release_only";
 /// Time limit for the first frame of the adapter.
 const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(30);
 /// Time between two tries when the adapter has no free session.
@@ -269,9 +276,20 @@ impl SessionOrder {
 
         let (reservation, draft_prefill_url) = match &pools.prefill {
             Some(prefill) => {
-                prefill
+                let (reservation, url) = prefill
                     .reserve_producer(source.id(), &request.token_ids)
-                    .await
+                    .await;
+                // The draft decoder cannot prepare a session of this configuration without
+                // the URL. Fail here, before the two legs start: no target prefill then
+                // runs for a session that cannot open.
+                if url.is_none() {
+                    return Err(draft_error(format!(
+                        "draft model {} has no draft prefill server with a URL for this request",
+                        self.draft_model
+                    ))
+                    .into());
+                }
+                (reservation, url)
             }
             None => (None, None),
         };
@@ -473,6 +491,33 @@ impl Session {
             .map(|(decoder_id, _)| *decoder_id)
             .collect();
         request.routing_mut().allowed_worker_ids = Some(paired);
+    }
+
+    /// Make the decode request a release request. Permit only the target decoders of the
+    /// pair that can do a release. Return false when the request permits no such decoder.
+    pub(super) fn prepare_release(&self, request: &mut PreprocessedRequest) -> bool {
+        set_block(request, json!({"version": VERSION, RELEASE_ONLY: true}));
+        let able: HashSet<WorkerId> = self
+            .decoders
+            .borrow()
+            .iter()
+            .filter(|(_, config)| {
+                pairing(config) == Some(self.pairing.as_str())
+                    && block(config).and_then(|block| block.get(RELEASE_ONLY)?.as_bool())
+                        == Some(true)
+            })
+            .map(|(decoder_id, _)| *decoder_id)
+            .collect();
+        let routing = request.routing_mut();
+        let permitted: HashSet<WorkerId> = match routing.allowed_worker_ids.take() {
+            Some(allowed) => able.intersection(&allowed).copied().collect(),
+            None => able,
+        };
+        if permitted.is_empty() {
+            return false;
+        }
+        routing.allowed_worker_ids = Some(permitted);
+        true
     }
 
     /// Wait until the adapter request fails. The adapter keeps the request open, thus an end

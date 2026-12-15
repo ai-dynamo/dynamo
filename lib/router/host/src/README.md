@@ -174,7 +174,8 @@ session. The prefill workers of the draft model stand for the draft prefill serv
    at most `sessions` open requests. This is the only wait.
 3. Select a prefill worker of the draft model (`reserve_prefill_worker`, no request) and read
    `url` from the `disagg_spec_decode` block of its card: the base URL of its draft prefill
-   server.
+   server. When the draft model has prefill workers and this step gives no URL, the request
+   fails here, before a leg starts.
 4. Run the stock prefill leg and the adapter request at the same time. The adapter request is
    the same request with
    `extra_args.disagg_spec_decode = {"version": 1, "draft_prefill_url": "<url>"}`.
@@ -189,6 +190,16 @@ session. The prefill workers of the draft model stand for the draft prefill serv
 The first frame of the adapter has a time limit of 30 s. A failure of the adapter request
 fails the client request and stops the other legs. There are no retries. Only KV routing
 applies `allowed_worker_ids`, thus the session order needs the KV router mode.
+
+The adapter request can fail after the prefill leg completed its transfer. Only a decoder
+releases the blocks of a completed transfer: it receives them. The decode request of the
+client must not start, because it has no draft session. A release request goes out in its
+place: a decode request with `max_tokens` 1, a stopped context and
+`extra_args.disagg_spec_decode = {"version": 1, "release_only": true}`. It goes only to a
+decoder of the pair whose card has `"release_only": true` in its `disagg_spec_decode` block.
+Such a decoder receives the blocks and starts no draft session for the request. When no
+decoder of the pair has this key, no request goes out and the blocks stay until the time limit
+of the prefill worker.
 
 ## What selection reads from a request
 

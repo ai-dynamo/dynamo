@@ -4,8 +4,10 @@
 use super::*;
 use crate::prefill_router::provider::TestEndpointProvider;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_runtime::protocols::maybe_error::MaybeError;
 use dynamo_runtime::{
     DistributedRuntime, Runtime,
+    component::{Client, Endpoint},
     distributed::DistributedConfig,
     pipeline::{AddressedRequest, ManyIn, StreamingDispatch},
 };
@@ -27,6 +29,8 @@ struct MockWorker {
     requests: Mutex<Vec<Recorded>>,
     /// The number of requests that get the refusal of a full draft decoder as their first frame.
     refusals: std::sync::atomic::AtomicUsize,
+    /// When set, the frame after the gate is this error and not `frame`.
+    failure: Mutex<Option<DynamoError>>,
 }
 
 impl MockWorker {
@@ -40,6 +44,7 @@ impl MockWorker {
             gate: Arc::new(tokio::sync::Notify::new()),
             requests: Mutex::new(Vec::new()),
             refusals: std::sync::atomic::AtomicUsize::new(0),
+            failure: Mutex::new(None),
         })
     }
 }
@@ -59,6 +64,7 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Mock
             context.clone(),
         ));
         let (frame, stays_open, gate) = (self.frame.clone(), self.stays_open, self.gate.clone());
+        let failure = self.failure.lock().clone();
         let request_context = context.clone();
         let refuse = self
             .refusals
@@ -85,6 +91,10 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Mock
                 return;
             }
             gate.notified().await;
+            if let Some(failure) = failure {
+                yield Annotated::from_err(failure);
+                return;
+            }
             yield Annotated::from_data(frame);
             if stays_open {
                 request_context.stopped().await;
@@ -107,6 +117,8 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Mock
 #[derive(Default)]
 struct RecordingDecode {
     requests: Mutex<Vec<PreprocessedRequest>>,
+    /// For each request: was its context stopped when the request came?
+    stopped: Mutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -118,6 +130,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         request: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
         let (request, context) = request.into_parts();
+        self.stopped.lock().push(context.context().is_stopped());
         self.requests.lock().push(request);
         let output = Annotated::from_data(LLMEngineOutput {
             token_ids: vec![7],
@@ -157,133 +170,198 @@ fn router(provider: Arc<TestEndpointProvider>) -> Arc<PrefillRouter> {
     )
 }
 
-#[tokio::test]
-async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame() {
-    const PAIRED_DECODER: u64 = 101;
-    const UNPAIRED_DECODER: u64 = 102;
-    let distributed = DistributedRuntime::new(
-        Runtime::from_current().unwrap(),
-        DistributedConfig::process_local(),
-    )
-    .await
-    .unwrap();
-    let provider = Arc::new(TestEndpointProvider::default());
+const PAIRED_DECODER: u64 = 101;
+const UNPAIRED_DECODER: u64 = 102;
+const DRAFT_PREFILL_URL: &str = "http://192.0.2.7:18481";
 
-    // One live worker for each endpoint: target prefill, adapter and draft prefill.
-    let mut workers = Vec::new();
-    for component in ["prefill", "adapter", "draft-prefill"] {
-        let endpoint = distributed
-            .namespace("session-order")
-            .unwrap()
-            .component(component)
-            .unwrap()
-            .endpoint("generate");
-        let client = endpoint.client().await.unwrap();
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-        workers.push((endpoint, client, worker_id));
+/// The cards of one test. Each value is the `disagg_spec_decode` block of a card.
+struct Cards {
+    adapter: serde_json::Value,
+    draft_prefill: serde_json::Value,
+    paired_decoder: serde_json::Value,
+}
+
+impl Default for Cards {
+    fn default() -> Self {
+        Self {
+            adapter: json!({"version": 1, "pairing": "pair-a", "sessions": 1}),
+            draft_prefill: json!({"version": 1, "url": DRAFT_PREFILL_URL}),
+            paired_decoder: json!({"version": 1, "order": "session", "pairing": "pair-a"}),
+        }
     }
-    let binding = |index: usize, dispatch: Option<Arc<MockWorker>>| {
-        let (endpoint, client, _) = workers[index].clone();
-        let distributed = distributed.clone();
-        async move {
-            let load_context = RoutingLoadContext::start(
-                client.clone(),
-                RouterLoadSource::Prefill,
-                LoadThresholdHandle::new(Default::default()),
-                &distributed.child_token(),
-                None,
-            )
-            .await
-            .unwrap();
-            let host = RoutingHost::builder(client, RouterMode::RoundRobin)
-                .load_context(load_context)
-                .dispatch(dispatch.map(|dispatch| dispatch as crate::LlmDispatch))
-                .build()
+}
+
+type CardSender = watch::Sender<HashMap<u64, ModelRuntimeConfig>>;
+
+/// One target model with the session order: a prefill worker, a decoder of the pair of the
+/// adapter and a decoder of a different pair. One draft model: an adapter and a draft prefill
+/// worker.
+struct Rig {
+    target_router: Arc<PrefillRouter>,
+    prefill_worker: Arc<MockWorker>,
+    adapter: Arc<MockWorker>,
+    adapter_id: u64,
+    decode: Arc<RecordingDecode>,
+    prefill_params: serde_json::Value,
+    descriptor: serde_json::Value,
+    // The cards and the live workers stay for the full test.
+    _cards: Vec<CardSender>,
+    _workers: Vec<(Endpoint, Client, u64)>,
+    _distributed: DistributedRuntime,
+}
+
+impl Rig {
+    async fn new(cards: Cards) -> Self {
+        let distributed = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let provider = Arc::new(TestEndpointProvider::default());
+
+        // One live worker for each endpoint: target prefill, adapter and draft prefill.
+        let mut workers = Vec::new();
+        for component in ["prefill", "adapter", "draft-prefill"] {
+            let endpoint = distributed
+                .namespace("session-order")
+                .unwrap()
+                .component(component)
+                .unwrap()
+                .endpoint("generate");
+            let client = endpoint.client().await.unwrap();
+            endpoint.register_endpoint_instance().await.unwrap();
+            let worker_id = client.wait_for_instances().await.unwrap()[0].id();
+            workers.push((endpoint, client, worker_id));
+        }
+        let binding = |index: usize, dispatch: Option<Arc<MockWorker>>| {
+            let (endpoint, client, _) = workers[index].clone();
+            let distributed = distributed.clone();
+            async move {
+                let load_context = RoutingLoadContext::start(
+                    client.clone(),
+                    RouterLoadSource::Prefill,
+                    LoadThresholdHandle::new(Default::default()),
+                    &distributed.child_token(),
+                    None,
+                )
                 .await
                 .unwrap();
-            Arc::new(PrefillBinding {
-                target_id: WorkerSetTargetId::Legacy(endpoint.id()),
-                endpoint_id: endpoint.id(),
-                router: Arc::new(host),
-                prefill_router_mode: RouterMode::RoundRobin,
-                encoder_result_requires_prefill: false,
-            })
+                let host = RoutingHost::builder(client, RouterMode::RoundRobin)
+                    .load_context(load_context)
+                    .dispatch(dispatch.map(|dispatch| dispatch as crate::LlmDispatch))
+                    .build()
+                    .await
+                    .unwrap();
+                Arc::new(PrefillBinding {
+                    target_id: WorkerSetTargetId::Legacy(endpoint.id()),
+                    endpoint_id: endpoint.id(),
+                    router: Arc::new(host),
+                    prefill_router_mode: RouterMode::RoundRobin,
+                    encoder_result_requires_prefill: false,
+                })
+            }
+        };
+        // The cards of the adapter, of the draft prefill worker and of the target decoders.
+        let (adapter_endpoint, _, adapter_id) = workers[1].clone();
+        let (draft_prefill_endpoint, _, draft_prefill_id) = workers[2].clone();
+        let (adapter_sender, adapter_cards) =
+            watch::channel(HashMap::from([(adapter_id, card_block(cards.adapter))]));
+        let (draft_prefill_sender, draft_prefill_cards) = watch::channel(HashMap::from([(
+            draft_prefill_id,
+            card_block(cards.draft_prefill),
+        )]));
+        provider.configs.lock().extend([
+            (adapter_endpoint.id(), adapter_cards),
+            (draft_prefill_endpoint.id(), draft_prefill_cards),
+        ]);
+        let (decoder_sender, decoder_cards) = watch::channel(HashMap::from([
+            (PAIRED_DECODER, card_block(cards.paired_decoder)),
+            (
+                UNPAIRED_DECODER,
+                card_block(json!({"version": 1, "order": "session", "pairing": "pair-b"})),
+            ),
+        ]));
+
+        let prefill_params = json!({"remote_block_ids": [1, 2]});
+        let descriptor = json!({
+            "request_id": 41,
+            "prompt_sha256": "00ff",
+            "prefilled_relay": "adapter:9000",
+            "draft_api": "adapter:49120",
+        });
+        let prefill_worker = MockWorker::new(prefill_params.clone(), false);
+        let adapter = MockWorker::new(
+            json!({"disagg_spec_decode": {"version": 1, "descriptor": descriptor}}),
+            true,
+        );
+
+        let draft_prefill_router = router(provider.clone());
+        draft_prefill_router.set_test_binding(Some(binding(2, None).await));
+        *provider.draft_pools.lock() = Some(DraftModelPools {
+            adapters: adapter_endpoint,
+            prefill: Some(draft_prefill_router),
+        });
+        let target_router = router(provider);
+        target_router.set_test_binding(Some(binding(0, Some(prefill_worker.clone())).await));
+        let mut session_order = SessionOrder::new("draft".to_string(), decoder_cards, 4096);
+        session_order.dispatch = Some(adapter.clone() as crate::LlmDispatch);
+        target_router.set_session_order(session_order);
+
+        Self {
+            target_router,
+            prefill_worker,
+            adapter,
+            adapter_id,
+            decode: Arc::new(RecordingDecode::default()),
+            prefill_params,
+            descriptor,
+            _cards: vec![adapter_sender, draft_prefill_sender, decoder_sender],
+            _workers: workers,
+            _distributed: distributed,
         }
-    };
-    // The cards of the adapter and of the draft prefill worker.
-    let (adapter_endpoint, _, adapter_id) = workers[1].clone();
-    let (draft_prefill_endpoint, _, draft_prefill_id) = workers[2].clone();
-    let (_adapter_cards, adapter_cards) = watch::channel(HashMap::from([(
-        adapter_id,
-        card_block(json!({"version": 1, "pairing": "pair-a", "sessions": 1})),
-    )]));
-    let (_draft_prefill_cards, draft_prefill_cards) = watch::channel(HashMap::from([(
-        draft_prefill_id,
-        card_block(json!({"version": 1, "url": "http://192.0.2.7:18481"})),
-    )]));
-    provider.configs.lock().extend([
-        (adapter_endpoint.id(), adapter_cards),
-        (draft_prefill_endpoint.id(), draft_prefill_cards),
-    ]);
-    let (_decoder_cards, decoder_cards) = watch::channel(HashMap::from([
-        (
-            PAIRED_DECODER,
-            card_block(json!({"version": 1, "order": "session", "pairing": "pair-a"})),
-        ),
-        (
-            UNPAIRED_DECODER,
-            card_block(json!({"version": 1, "order": "session", "pairing": "pair-b"})),
-        ),
-    ]));
+    }
 
-    let prefill_params = json!({"remote_block_ids": [1, 2]});
-    let descriptor = json!({
-        "request_id": 41,
-        "prompt_sha256": "00ff",
-        "prefilled_relay": "adapter:9000",
-        "draft_api": "adapter:49120",
-    });
-    let prefill_worker = MockWorker::new(prefill_params.clone(), false);
-    let adapter = MockWorker::new(
-        json!({"disagg_spec_decode": {"version": 1, "descriptor": descriptor}}),
-        true,
-    );
+    /// Send one client request through the target router.
+    fn send(
+        &self,
+        request: PreprocessedRequest,
+    ) -> tokio::task::JoinHandle<Result<ManyOut<Annotated<LLMEngineOutput>>, Error>> {
+        let (target_router, decode) = (self.target_router.clone(), self.decode.clone());
+        tokio::spawn(async move { target_router.generate(SingleIn::new(request), decode).await })
+    }
 
-    let draft_prefill_router = router(provider.clone());
-    draft_prefill_router.set_test_binding(Some(binding(2, None).await));
-    *provider.draft_pools.lock() = Some(DraftModelPools {
-        adapters: adapter_endpoint,
-        prefill: Some(draft_prefill_router),
-    });
-    let target_router = router(provider);
-    target_router.set_test_binding(Some(binding(0, Some(prefill_worker.clone())).await));
-    let mut session_order = SessionOrder::new("draft".to_string(), decoder_cards, 4096);
+    /// Wait until the prefill leg and the adapter request are open at the same time.
+    async fn legs_are_open(&self) {
+        within(async {
+            while self.prefill_worker.requests.lock().is_empty()
+                || self.adapter.requests.lock().is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+}
+
+/// The result of the future. The test fails when the future is not complete in 5 s.
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), future)
+        .await
+        .expect("the step is not complete in 5 s")
+}
+
+#[tokio::test]
+async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame() {
+    let rig = Rig::new(Cards::default()).await;
+    let (prefill_worker, adapter, decode) = (&rig.prefill_worker, &rig.adapter, &rig.decode);
     // The draft decoder is full for the first try: the first frame is a refusal.
     adapter
         .refusals
         .store(1, std::sync::atomic::Ordering::SeqCst);
-    session_order.dispatch = Some(adapter.clone() as crate::LlmDispatch);
-    target_router.set_session_order(session_order);
+    let mut task = rig.send(inference_request());
 
-    let decode = Arc::new(RecordingDecode::default());
-    let mut task = tokio::spawn({
-        let (target_router, decode) = (target_router.clone(), decode.clone());
-        async move {
-            target_router
-                .generate(SingleIn::new(inference_request()), decode)
-                .await
-        }
-    });
-
-    // The prefill leg and the adapter request are open at the same time.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while prefill_worker.requests.lock().is_empty() || adapter.requests.lock().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    rig.legs_are_open().await;
     // The prefill result alone does not start the decode request.
     prefill_worker.gate.notify_one();
     assert!(
@@ -293,21 +371,17 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     );
     assert!(decode.requests.lock().is_empty());
     adapter.gate.notify_one();
-    let mut response = tokio::time::timeout(std::time::Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let mut response = within(task).await.unwrap().unwrap();
 
     // The adapter refused the first try. The session order sent the request again.
     assert_eq!(adapter.requests.lock().len(), 2);
     let (adapter_request, adapter_instance, adapter_context) = adapter.requests.lock()[1].clone();
-    assert_eq!(adapter_instance, Some(adapter_id));
+    assert_eq!(adapter_instance, Some(rig.adapter_id));
     assert_eq!(
         adapter_request.extra_args,
         Some(json!({"disagg_spec_decode": {
             "version": 1,
-            "draft_prefill_url": "http://192.0.2.7:18481",
+            "draft_prefill_url": DRAFT_PREFILL_URL,
         }}))
     );
     let seed = adapter_request.sampling_options.seed.unwrap();
@@ -317,11 +391,11 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     let decode_request = decode.requests.lock()[0].clone();
     assert_eq!(
         decode_request.extra_args,
-        Some(json!({"disagg_spec_decode": {"version": 1, "descriptor": descriptor}}))
+        Some(json!({"disagg_spec_decode": {"version": 1, "descriptor": rig.descriptor}}))
     );
     assert_eq!(
         decode_request.prefill_result.unwrap().disaggregated_params,
-        prefill_params
+        rig.prefill_params
     );
     assert_eq!(
         decode_request.routing.unwrap().allowed_worker_ids,
@@ -336,6 +410,104 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     assert!(!adapter_context.is_stopped());
     assert!(response.next().await.is_none());
     assert!(adapter_context.is_stopped());
+}
+
+/// The adapter refuses the session after the prefill leg completed its transfer. Return the
+/// error of the client request.
+async fn refuse_after_prefill(rig: &Rig) -> Error {
+    *rig.adapter.failure.lock() = Some(
+        DynamoError::builder()
+            .class(ErrorClass::InvalidArgument)
+            .message("the draft decoder refused the session")
+            .build(),
+    );
+    let mut task = rig.send(inference_request());
+    rig.legs_are_open().await;
+    rig.prefill_worker.gate.notify_one();
+    // The prefill leg completes: the blocks of the transfer wait for a decoder.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
+            .await
+            .is_err()
+    );
+    rig.adapter.gate.notify_one();
+    match within(task).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    }
+}
+
+#[tokio::test]
+async fn adapter_failure_after_prefill_sends_only_a_release_request() {
+    let rig = Rig::new(Cards {
+        paired_decoder: json!({
+            "version": 1, "order": "session", "pairing": "pair-a", "release_only": true,
+        }),
+        ..Cards::default()
+    })
+    .await;
+    let error = refuse_after_prefill(&rig).await;
+    assert!(
+        format!("{error:#}").contains("refused the session"),
+        "{error:#}"
+    );
+
+    // The release request is the only request to a decoder. It has the result of the
+    // transfer and no descriptor.
+    within(async {
+        while rig.decode.requests.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(rig.decode.requests.lock().len(), 1);
+    let release = rig.decode.requests.lock()[0].clone();
+    assert_eq!(
+        release.extra_args,
+        Some(json!({"disagg_spec_decode": {"version": 1, "release_only": true}}))
+    );
+    assert_eq!(
+        release.prefill_result.unwrap().disaggregated_params,
+        rig.prefill_params
+    );
+    assert!(release.staged_kv_cleanup);
+    assert_eq!(release.stop_conditions.max_tokens, Some(1));
+    assert_eq!(
+        release.routing.unwrap().allowed_worker_ids,
+        Some(HashSet::from([PAIRED_DECODER]))
+    );
+    // The decode backend ends a stopped request when its transfer completed.
+    assert_eq!(*rig.decode.stopped.lock(), vec![true]);
+}
+
+#[tokio::test]
+async fn adapter_failure_after_prefill_sends_nothing_to_a_decoder_that_cannot_release() {
+    let rig = Rig::new(Cards::default()).await;
+    refuse_after_prefill(&rig).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(rig.decode.requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn session_order_fails_early_without_the_url_of_a_draft_prefill_server() {
+    let rig = Rig::new(Cards {
+        draft_prefill: json!({"version": 1}),
+        ..Cards::default()
+    })
+    .await;
+    let error = match within(rig.send(inference_request())).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("no draft prefill server with a URL"),
+        "{error:#}"
+    );
+    // No leg started.
+    assert!(rig.prefill_worker.requests.lock().is_empty());
+    assert!(rig.adapter.requests.lock().is_empty());
+    assert!(rig.decode.requests.lock().is_empty());
 }
 
 #[test]
