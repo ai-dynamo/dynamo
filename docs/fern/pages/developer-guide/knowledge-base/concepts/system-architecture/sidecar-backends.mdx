@@ -180,7 +180,7 @@ docker build -f lib/sidecar/Dockerfile -t dynamo-sidecar:1.6.0-dev .
 
 The sidecars also ship in the `ai-dynamo` wheel as Python modules (`python -m dynamo.vllm.sidecar`, `dynamo.sglang.sidecar`, and `dynamo.trtllm.sidecar`). The local launch scripts use them when the native executable is not on `PATH`.
 
-The native `dynamo-<engine>-sidecar` executables are only in the `dynamo-sidecar` image. The Dynamo runtime images (`vllm-runtime`, `sglang-runtime`, `tensorrtllm-runtime`) have the Python modules only, so a `runtime` container that uses one of them runs the module with the same arguments:
+The native `dynamo-<engine>-sidecar` executables are only in the `dynamo-sidecar` image. The Dynamo runtime images (`vllm-runtime`, `sglang-runtime`, `tensorrtllm-runtime`) have the Python modules only, so a `runtime` container that uses one of them runs the module with the same arguments. Prefer `dynamo-sidecar`: it holds only the sidecars, while a runtime image also carries an engine and CUDA. Use a runtime image when the node already pulls it for another component:
 
 ```yaml
 initContainers:
@@ -217,17 +217,27 @@ The operator's rules for this layout are in [Dynamo Sidecar Mode](../../../../re
 
 ### Shared Files Between Engine and Sidecar
 
-The sidecar reads the model and tokenizer files from the paths passed to the
-engine, such as `--model-path` or a custom tokenizer path. The `main` and
-`runtime` containers do not share a filesystem, so mount every local path the
-engine uses into both containers at the same `mountPath`:
+The sidecar loads the tokenizer and chat template itself. Where it finds them
+depends on the engine:
+
+- **vLLM and SGLang:** the sidecar uses the model and tokenizer paths the
+  engine reports, such as its `--model-path` or a custom tokenizer path.
+- **TensorRT-LLM:** the sidecar uses its own `--model-path`. Point it at the
+  same model the engine serves.
+
+With a Hugging Face model ID, each container downloads its own copy, so nothing
+needs to be shared. With a local path, the `main` and `runtime` containers do
+not share a filesystem: mount the volume that holds the files into both. Use the
+same `mountPath` for vLLM and SGLang, since the sidecar opens the path the
+engine reports. This example uses a PVC that already holds the model:
 
 ```yaml
 podTemplate:
   spec:
     volumes:
     - name: model-files
-      emptyDir: {}
+      persistentVolumeClaim:
+        claimName: <pvc-with-model>
     initContainers:
     - name: runtime
       volumeMounts:

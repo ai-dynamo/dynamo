@@ -48,9 +48,8 @@ data:
         enable_kv_cache_events: true
         endpoint: tcp://127.0.0.1:5558
 ---
-# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
-# engine. Mount every local path the engine uses into both `main` and `runtime`
-# at the same mountPath.
+# Mounts: the sidecar loads the tokenizer from its own --model-path. Point it at
+# the same model as the engine; if it is a local path, mount it into `runtime`.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment

@@ -36,7 +36,7 @@ The example manifests pull the Dynamo images from `nvcr.io/nvidia/ai-dynamo` and
 | Frontend image | `<engine>-runtime` | `dynamo-frontend` |
 | Worker `main` image | `nvcr.io/nvidia/ai-dynamo/<engine>-runtime` | Upstream engine image: `vllm/vllm-openai`, `lmsysorg/sglang`, or `nvcr.io/nvidia/tensorrt-llm/release` |
 | Worker `main` command | `python3 -m dynamo.<engine> ...` | The engine's native server with gRPC enabled (below) |
-| Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always`. A Dynamo runtime image has no native sidecar executable; with one, use `command: [python3, -m, dynamo.<engine>.sidecar]` |
+| Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always`. If `runtime` uses a Dynamo runtime image instead, set `command: [python3, -m, dynamo.<engine>.sidecar]`: those images have no native sidecar executable |
 | Worker health probes | Dynamo system endpoint | Probes on `main` against the engine's gRPC health: `grpc` probes for vLLM and multinode TensorRT-LLM (`liveness`/`inference`); `exec` probes that call the engine's health RPC for SGLang and single-node TensorRT-LLM (see the example manifests) |
 
 The container names `main` and `runtime` turn on the operator's sidecar handling.
@@ -70,13 +70,56 @@ Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engi
 
 ## Engine Metrics
 
-An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`, so the platform chart's `dynamo-worker` PodMonitor collects them with no extra setup. A sidecar does not, by design: the engine is a stock upstream server, so you scrape it the way you would without Dynamo. Port `9090` on `runtime` serves only Dynamo's own metrics.
+An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`, so the platform chart's `dynamo-worker` PodMonitor collects them with no extra setup. A sidecar does not, by design: the engine is a stock upstream server, so you scrape it the way you would without Dynamo. Port `9090` on `runtime` serves only Dynamo's own metrics, so the Dynamo Grafana dashboards keep working. Dashboards and alerts you built on engine metric names, such as `vllm:*` or `sglang:*`, go blank until you add the scrape below.
 
-To keep engine metrics, enable the engine's metrics endpoint with its native flags and add your own PodMonitor for that port on `main`. See [PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart) for what the chart scrapes.
+| Engine | Metrics endpoint in gRPC mode |
+|---|---|
+| vLLM | `/metrics` on the engine's HTTP port (`--port`, default `8000`) |
+| SGLang | `/metrics` on the engine's HTTP port (`--port`), with `--enable-metrics` |
+| TensorRT-LLM | None: `--grpc` mode serves no metrics endpoint |
+
+Prometheus must reach that port from outside the pod. The example SGLang manifests bind `--host 127.0.0.1`, so change it to `0.0.0.0`; this also exposes the engine's HTTP API on the pod IP. For SGLang, add to `main`:
+
+```yaml
+args:
+- --host
+- 0.0.0.0
+- --port
+- "30000"
+- --enable-metrics
+ports:
+- name: engine-metrics
+  containerPort: 30000
+```
+
+Then add a PodMonitor for that port:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: dynamo-engine
+spec:
+  podMetricsEndpoints:
+  - port: engine-metrics
+    path: /metrics
+  selector:
+    matchExpressions:
+    - key: nvidia.com/dynamo-component-type
+      operator: In
+      values: [worker, decode, prefill]
+```
+
+For vLLM, the example manifests already bind `0.0.0.0`; declare port `8000` and use the same PodMonitor. See [PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart) for what the chart scrapes.
 
 ## Model Files
 
-The sidecar reads the model and tokenizer files from the paths passed to the engine. If the engine loads from a local path, such as a PVC or a custom tokenizer path, mount the same volume into `runtime` at the same path; see [Shared Files Between Engine and Sidecar](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#shared-files-between-engine-and-sidecar).
+The sidecar loads the tokenizer and chat template itself. With a Hugging Face model ID, `runtime` downloads them with the `hf-token-secret` it already mounts. With a local path, such as a PVC or a custom tokenizer path, mount the volume into `runtime` too:
+
+- vLLM and SGLang: the sidecar opens the paths the engine reports, so mount the volume at the same path in both containers.
+- TensorRT-LLM: the sidecar reads its own `--model-path`, listed above. It must name the same model as the engine; mount any local path it uses into `runtime`.
+
+See [Shared Files Between Engine and Sidecar](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#shared-files-between-engine-and-sidecar).
 
 ## Restart the Engine and Sidecar Together
 
