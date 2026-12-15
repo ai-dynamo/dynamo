@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument
 
 if not torch.cuda.is_available():
     pytest.skip(
@@ -1772,17 +1772,13 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        chunks = [
-            chunk
-            async for chunk in handler.generate_locally(request, self._make_context())
-        ]
+        with pytest.raises(HttpError) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
+        assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1811,17 +1807,13 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        chunks = [
-            chunk
-            async for chunk in handler.generate_locally(request, self._make_context())
-        ]
+        with pytest.raises(HttpError) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
+        assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1851,9 +1843,17 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.core
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RequestError("CUDA error: unspecified launch failure"),
+            ValueError("fatal background executor error"),
+        ],
+        ids=["request-error", "value-error"],
+    )
     @pytest.mark.parametrize("shutdown_started", [False, True])
     async def test_presubmit_request_error_after_engine_death_is_migratable(
-        self, shutdown_started
+        self, error, shutdown_started
     ):
         """A submission refused because the engine already died migrates the
         request instead of returning 400, and starts the worker exit once."""
@@ -1861,7 +1861,6 @@ class TestGenerateLocally:
         fatal_error = RuntimeError("CUDA error: unspecified launch failure")
         if not shutdown_started:
             handler.engine.get_health_check_fatal_error.return_value = fatal_error
-        error = RequestError("CUDA error: unspecified launch failure")
         handler.engine.llm.generate_async = MagicMock(side_effect=error)
         handler._initiate_shutdown = mock.AsyncMock()
         if shutdown_started:
