@@ -268,7 +268,7 @@ spec:
 - `HF_HOME` is the standard Hugging Face Hub cache. It is set on the profiler, and on mocker workers if you share the cache with them. It keeps the model metadata that these processes read with Hugging Face clients, such as `config.json` and `tokenizer.json`, so later runs reuse it. The Planner does not read `HF_HOME`, so the Planner override does not set it.
 - The profiler keeps Hugging Face access and the token, so it fills the AISim cache on its first run. The Planner starts after profiling, so with `AISIM_DATA_OFFLINE=1` it reads the AISim tables from the cache and makes no AISim table download. Leave `AISIM_DATA_OFFLINE` out while the cache is still empty. With AISim `0.15.0` and `AISIM_DATA_OFFLINE=1`, AISim also reads the model's config only from `AISIM_DATA_CACHE/model-configs`. An online profiling run writes it there; to run offline from the start, pre-seed it as shown under **Pre-seed the cache**.
 - Add the variables and volumes through `env` and `volumes`, which merge with the generated lists by `name`. Do not set `envFrom` in the override: it replaces the generated list, which holds the Hugging Face secret reference.
-- To share the cache with generated mocker workers, add the same volume, the AISim variables, and `HF_HOME` to their components. A mocker worker reads the model's `config.json` and tokenizer from `HF_HOME`, and finds them there without a download when the cache holds them. Without `HF_HOME`, it looks in its default Hub cache and tries to download the files.
+- To share the cache with generated mocker workers, add the same volume, the AISim variables, and `HF_HOME` to their components. A mocker worker reads the model's `config.json` and tokenizer from `HF_HOME`, and finds them there without a download when the cache holds them. Without `HF_HOME`, it looks in its default Hub cache and tries to download the files. `HF_HUB_CACHE` takes precedence over `HF_HOME`; leave `HF_HUB_CACHE` and the Hugging Face CLI's legacy `HUGGINGFACE_HUB_CACHE` alias unset in the seed Job and workers, or set both to `/aisim-cache/huggingface/hub` on the mounted PVC.
 
 > [!WARNING]
 > The `Planner` entry in `overrides.dgd` works only when the profiler applies the
@@ -282,6 +282,10 @@ spec:
 > [Review the generated DGD](#review-the-generated-dgd)).
 
 **Pre-seed the cache.** When the Planner can't reach Hugging Face, run this Job once in the PVC's namespace on a node or under a network policy that does allow Hugging Face egress, or copy a pre-filled cache into the PVC from outside the cluster. Use the same `dynamo-planner` image as the DGDR: AISim names the composed tables after the files packaged in the image, so another image may compose them again.
+
+Run `pip show aisim` in that image before applying the Job. If it shows
+`0.15.0.dev202612010000000115`, leave out the `aisim data fetch` line; see the
+version note below for that pin's offline model requirements.
 
 ```yaml
 apiVersion: batch/v1
@@ -301,7 +305,7 @@ spec:
         - |
           set -e
           python3 -c "from aisim_core.data.default_systems import op_latency_pin, default_systems_path; print(op_latency_pin()); print(default_systems_path())"
-          hf download Qwen/Qwen3-8B config.json generation_config.json tokenizer.json tokenizer_config.json
+          hf download Qwen/Qwen3-8B --include config.json generation_config.json tokenizer.json tokenizer_config.json tiktoken.model "*.tiktoken"
           aisim data fetch --category model-config --model Qwen/Qwen3-8B
         env:
         - name: AISIM_DATA_CACHE
