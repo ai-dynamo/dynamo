@@ -36,7 +36,7 @@ The example manifests pull the Dynamo images from `nvcr.io/nvidia/ai-dynamo` and
 | Frontend image | `<engine>-runtime` | `dynamo-frontend` |
 | Worker `main` image | `nvcr.io/nvidia/ai-dynamo/<engine>-runtime` | Upstream engine image: `vllm/vllm-openai`, `lmsysorg/sglang`, or `nvcr.io/nvidia/tensorrt-llm/release` |
 | Worker `main` command | `python3 -m dynamo.<engine> ...` | The engine's native server with gRPC enabled (below) |
-| Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always` |
+| Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always`. A Dynamo runtime image has no native sidecar executable; with one, use `command: [python3, -m, dynamo.<engine>.sidecar]` |
 | Worker health probes | Dynamo system endpoint | Probes on `main` against the engine's gRPC health: `grpc` probes for vLLM and multinode TensorRT-LLM (`liveness`/`inference`); `exec` probes that call the engine's health RPC for SGLang and single-node TensorRT-LLM (see the example manifests) |
 
 The container names `main` and `runtime` turn on the operator's sidecar handling.
