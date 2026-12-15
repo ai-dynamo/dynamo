@@ -4063,7 +4063,6 @@ mod tests {
             let resolved: ModelDeploymentCard = serde_json::from_str(&card_a.to_json()?)?;
             assert_eq!(resolved.mdcsum(), checksum_a);
 
-            // Re-registration repairs a stale local copy cleanly.
             std::fs::write(local_a.join("encoding.py"), "stale")?;
             retry_a.download_config(None).await?;
             assert_eq!(
