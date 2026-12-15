@@ -12,7 +12,6 @@
 # see agg_multimodal_epd.sh
 
 set -e
-trap 'echo Cleaning up...; kill 0' EXIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../../../../common/gpu_utils.sh"
@@ -48,6 +47,10 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+python -m dynamo.vllm._compat --model "$MODEL_NAME" "${EXTRA_ARGS[@]}"
+
+trap 'echo Cleaning up...; kill 0' EXIT
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 print_launch_banner --multimodal "Launching Aggregated Multimodal Serving" "$MODEL_NAME" "$HTTP_PORT"
