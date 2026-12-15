@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::Hash;
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -19,10 +20,12 @@ use futures::{Stream, StreamExt};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointSlice};
 use kube::Api;
 use kube::api::ListParams;
+use kube::core::Selector;
 use kube::runtime::{WatchStreamExt, watcher};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use super::super::stream::{EVENT_BUFFER, wake_at, watch_stream};
 
@@ -75,6 +78,12 @@ pub(super) fn tcp_port(slice: &EndpointSlice, name: &str) -> Option<u16> {
         .and_then(|port| port.port)
         .and_then(|port| u16::try_from(port).ok())
         .filter(|port| *port != 0)
+}
+
+/// The HTTP URL of `address`, formatted through `SocketAddr`, so IPv6 gets
+/// brackets.
+pub(super) fn http_url(address: SocketAddr) -> Option<Url> {
+    Url::parse(&format!("http://{address}/")).ok()
 }
 
 /// The slice's Ready endpoints. The EndpointSlice API reads a missing `ready`
@@ -600,7 +609,7 @@ impl<I: SliceIndex> SliceCache<I> {
 /// Single consumer of the slice watch, so the cache applies events in order.
 async fn watch_slices<I: SliceIndex>(
     slices: Api<EndpointSlice>,
-    selector: String,
+    selector: Selector,
     wanted: String,
     cache: Arc<SliceCache<I>>,
     stop: CancellationToken,
@@ -612,7 +621,7 @@ async fn watch_slices<I: SliceIndex>(
     let config = watcher::Config {
         page_size: None,
         ..watcher::Config::default()
-            .labels(&selector)
+            .labels_from(&selector)
             .any_semantic()
             .timeout(WATCH_TIMEOUT_SECS)
     };
@@ -689,7 +698,7 @@ fn retried<K>(
 /// first use and stops when the directory is dropped.
 pub(super) struct SliceDirectory<I: SliceIndex> {
     slices: Api<EndpointSlice>,
-    selector: String,
+    selector: Selector,
     /// What the directory lists, for its logs: every directory may share one selector.
     wanted: String,
     cache: Arc<SliceCache<I>>,
@@ -700,7 +709,7 @@ pub(super) struct SliceDirectory<I: SliceIndex> {
 impl<I: SliceIndex> SliceDirectory<I> {
     pub(super) fn new(
         slices: Api<EndpointSlice>,
-        selector: String,
+        selector: Selector,
         wanted: String,
         rules: I::Rules,
     ) -> Self {
@@ -731,7 +740,7 @@ impl<I: SliceIndex> SliceDirectory<I> {
 impl<I: SliceIndex> fmt::Debug for SliceDirectory<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SliceDirectory")
-            .field("selector", &self.selector)
+            .field("selector", &self.selector.to_string())
             .field("wanted", &self.wanted)
             .finish_non_exhaustive()
     }
@@ -755,7 +764,11 @@ impl<I: SliceIndex> Directory<I::Item, I::Key> for SliceDirectory<I> {
         }
         let listed = self
             .slices
-            .list(&ListParams::default().labels(&self.selector).match_any())
+            .list(
+                &ListParams::default()
+                    .labels_from(&self.selector)
+                    .match_any(),
+            )
             .await
             .map_err(unavailable)?;
         let entries = listed

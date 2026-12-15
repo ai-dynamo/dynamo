@@ -7,7 +7,11 @@
 //! a product. The slices hold the endpoints, their readiness, the source
 //! cluster, and optionally that cluster's region.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
+
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use kube::core::{Expression, Selector};
 
 /// Standard MCS: About API cluster ID of the cluster a slice came from.
 pub const SOURCE_CLUSTER_LABEL: &str = "multicluster.kubernetes.io/source-cluster";
@@ -27,11 +31,23 @@ pub const KUBERNETES_SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 /// Kubernetes: the controller that manages a slice.
 pub const MANAGED_BY_LABEL: &str = "endpointslice.kubernetes.io/managed-by";
 
+/// The managers of the slices that Kubernetes' own controllers make for
+/// local Services.
+const KUBERNETES_SLICE_MANAGERS: [&str; 2] = [
+    "endpointslice-controller.k8s.io",
+    "endpointslicemirroring-controller.k8s.io",
+];
+
 /// Label selector for the slices that MCS may have imported: every one that
 /// Kubernetes' own controllers do not manage. No one selector matches both
 /// naming schemes, so [`Import::from_slice`] filters the rest.
-pub const IMPORTED_SELECTOR: &str = "endpointslice.kubernetes.io/managed-by notin \
-     (endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)";
+pub fn imported_selector() -> Selector {
+    Expression::NotIn(
+        MANAGED_BY_LABEL.to_owned(),
+        KUBERNETES_SLICE_MANAGERS.map(str::to_owned).into(),
+    )
+    .into()
+}
 
 /// The longest Service name that every MCS implementation can import. Some
 /// import a Service as `derived-<name>`, which must fit a 63-character label
@@ -69,17 +85,36 @@ impl<'a> Import<'a> {
     }
 }
 
-/// Logs a slice of a Service the directory wants, but from an unknown
-/// cluster. Such a slice is skipped, so its pool or router replica is not
-/// listed.
-pub fn warn_unknown_cluster(slice: &EndpointSlice, service: &str) {
-    tracing::warn!(
-        slice = slice.metadata.name.as_deref().unwrap_or_default(),
-        service,
-        "skipping an imported EndpointSlice that does not say which cluster it came from: it has \
-         no non-empty multicluster.kubernetes.io/source-cluster label, and its name does not name \
-         a cluster the way its MCS implementation names imports"
-    );
+/// The imported slices that name no cluster, each logged once, as a slice
+/// created again under a new name is. Such a slice is skipped, so its pool or
+/// router replica is not listed.
+#[derive(Debug, Default)]
+pub struct ClusterlessImports(Mutex<HashSet<String>>);
+
+impl ClusterlessImports {
+    /// Logs a slice of a Service the directory wants, but from an unknown
+    /// cluster, unless that slice was logged before. True when it logged.
+    pub fn warn_once(&self, slice: &EndpointSlice, service: &str) -> bool {
+        let namespace = slice.metadata.namespace.as_deref().unwrap_or_default();
+        let name = slice.metadata.name.as_deref().unwrap_or_default();
+        let first = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(format!("{namespace}/{name}"));
+        if !first {
+            return false;
+        }
+        tracing::warn!(
+            slice = name,
+            namespace,
+            service,
+            "skipping an imported EndpointSlice that does not say which cluster it came from: it \
+             has no non-empty multicluster.kubernetes.io/source-cluster label, and its name does \
+             not name a cluster the way its MCS implementation names imports"
+        );
+        true
+    }
 }
 
 /// The region of the cluster the slice came from: its [`REGION_LABEL`], read
@@ -159,11 +194,70 @@ pub mod karmada {
     }
 }
 
+/// The directories' test slices, named the way each scheme imports a
+/// Service, so removing an adapter changes the tests' slices here only.
+#[cfg(test)]
+pub(super) mod testing {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    use super::karmada::{DERIVED_PREFIX, IMPORTED_PREFIX, SLICE_MANAGER};
+    use super::{
+        KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, SERVICE_NAME_LABEL, SOURCE_CLUSTER_LABEL,
+    };
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Scheme {
+        Standard,
+        Karmada,
+    }
+
+    /// The name, namespace `dynamo` and labels of a slice of `service`, from
+    /// `cluster`, whose source slice is `<service>-<suffix>`.
+    pub(crate) fn imported(
+        scheme: Scheme,
+        cluster: &str,
+        service: &str,
+        suffix: &str,
+    ) -> ObjectMeta {
+        let (name, labels) = match scheme {
+            Scheme::Standard => (
+                format!("{service}-{suffix}"),
+                [
+                    (SOURCE_CLUSTER_LABEL, cluster.to_owned()),
+                    (SERVICE_NAME_LABEL, service.to_owned()),
+                ],
+            ),
+            Scheme::Karmada => (
+                format!("{IMPORTED_PREFIX}{cluster}-{service}-{suffix}"),
+                [
+                    (MANAGED_BY_LABEL, SLICE_MANAGER.to_owned()),
+                    (
+                        KUBERNETES_SERVICE_NAME_LABEL,
+                        format!("{DERIVED_PREFIX}{service}"),
+                    ),
+                ],
+            ),
+        };
+        ObjectMeta {
+            name: Some(name),
+            namespace: Some("dynamo".to_owned()),
+            labels: Some(
+                labels
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use kube::core::SelectorExt;
 
     use super::karmada::{DERIVED_PREFIX, SLICE_MANAGER};
     use super::*;
@@ -201,17 +295,6 @@ mod tests {
 
     fn import<'a>(service: &'a str, cluster: Option<&'a str>) -> Option<Import<'a>> {
         Some(Import { service, cluster })
-    }
-
-    #[test]
-    fn the_selector_takes_every_slice_that_kubernetes_does_not_manage() {
-        assert_eq!(
-            IMPORTED_SELECTOR,
-            format!(
-                "{MANAGED_BY_LABEL} notin \
-                 (endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)"
-            )
-        );
     }
 
     // Karmada's names as Karmada v1.19 created them in a two-cluster test.
@@ -281,6 +364,39 @@ mod tests {
             .unwrap()
             .insert(SERVICE_NAME_LABEL.to_owned(), "other".to_owned());
         assert_eq!(Import::from_slice(&karmada), import("svc", Some("west")));
+    }
+
+    #[test]
+    fn each_slice_that_names_no_cluster_is_logged_once() {
+        let clusterless = ClusterlessImports::default();
+        let mut slice = slice("pool-relay-x7k2p", &[(SERVICE_NAME_LABEL, "pool-relay")]);
+        let mut logged = Vec::new();
+        for (namespace, name) in [
+            ("dynamo", "x7k2p"),
+            ("dynamo", "x7k2p"),
+            ("dynamo", "a8b9c"),
+            ("other", "x7k2p"),
+        ] {
+            slice.metadata.namespace = Some(namespace.to_owned());
+            slice.metadata.name = Some(format!("pool-relay-{name}"));
+            logged.push(clusterless.warn_once(&slice, "pool-relay"));
+        }
+        assert_eq!(logged, [true, false, true, true]);
+    }
+
+    #[test]
+    fn the_selector_leaves_out_only_the_slices_of_kubernetes_own_controllers() {
+        let managed_by =
+            |manager: &str| BTreeMap::from([(MANAGED_BY_LABEL.to_owned(), manager.to_owned())]);
+        let selector = imported_selector();
+        for manager in [
+            "endpointslice-controller.k8s.io",
+            "endpointslicemirroring-controller.k8s.io",
+        ] {
+            assert!(!selector.matches(&managed_by(manager)), "{manager}");
+        }
+        assert!(selector.matches(&managed_by(SLICE_MANAGER)));
+        assert!(selector.matches(&BTreeMap::new()));
     }
 
     #[test]

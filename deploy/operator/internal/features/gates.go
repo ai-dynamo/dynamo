@@ -172,10 +172,12 @@ type Gates struct {
 	MultiClusterExport bool `json:"multiClusterExport"`
 	GPUDiscovery       bool `json:"gpuDiscovery"`
 
-	// ServiceExportVersion is not a gate. It is the multicluster.x-k8s.io
-	// version that the operator reads and writes ServiceExports in, set
-	// whenever MultiClusterExport is enabled.
-	ServiceExportVersion string `json:"-"`
+	// ServiceExportVersion and ClusterPropertyVersion are not gates. They are
+	// the versions at which the operator reads and writes ServiceExports, set
+	// whenever MultiClusterExport is enabled, and reads ClusterProperties, set
+	// when MultiClusterExport is enabled and the cluster serves the About API.
+	ServiceExportVersion   string `json:"-"`
+	ClusterPropertyVersion string `json:"-"`
 }
 
 // Defaults returns the default feature gates.
@@ -294,7 +296,7 @@ func New(
 
 	// Export Global Router pools wherever the cluster serves the ServiceExport API, at
 	// the version it serves: each DynamoPoolRelay says whether its pool is exported.
-	if gates.ServiceExportVersion, err = resolveMultiClusterExport(
+	if gates.ServiceExportVersion, gates.ClusterPropertyVersion, err = resolveMultiClusterExport(
 		ctx, mgr.GetConfig(), config.MultiCluster.MCSImplementation,
 	); err != nil {
 		return Gates{}, err

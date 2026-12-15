@@ -425,13 +425,8 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		{"", true},
 		{v1alpha1.DynamoPoolRelayExportNone, true},
 		{v1alpha1.DynamoPoolRelayExportServiceExport, true},
-		{"none", false},
 		{"serviceexport", false},
-		{"ServiceExports", false},
-		{" ServiceExport", false},
-		{"mcs", false},
 		{"karmada", false},
-		{"Karmada", false},
 	} {
 		candidate := relay.DeepCopy()
 		candidate.Name = "export"

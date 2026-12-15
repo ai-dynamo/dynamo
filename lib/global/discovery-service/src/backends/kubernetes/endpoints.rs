@@ -15,10 +15,11 @@ use async_trait::async_trait;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::{Api, Client};
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
-use super::cache::{Change, SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
-use super::mcs::{self, Import, MAX_SERVICE_NAME};
+use super::cache::{
+    Change, SliceDirectory, SliceIndex, SliceKey, http_url, ready_endpoints, tcp_port,
+};
+use super::mcs::{self, ClusterlessImports, Import, MAX_SERVICE_NAME};
 
 /// A Service exported through MCS, such as the Global Router's. It need not
 /// be headless: imported slices list every pod, and readers use slices, not
@@ -63,11 +64,12 @@ impl McsReplicaDirectory {
         service.check()?;
         Ok(Self(SliceDirectory::new(
             Api::namespaced(client, &service.namespace),
-            mcs::IMPORTED_SELECTOR.to_owned(),
+            mcs::imported_selector(),
             format!("router Service {}/{}", service.namespace, service.name),
             ReplicaNaming {
                 service: service.name.clone(),
                 port_name: service.port_name.clone(),
+                clusterless: ClusterlessImports::default(),
             },
         )))
     }
@@ -91,6 +93,8 @@ impl Directory<RouterReplica, RouterReplicaId> for McsReplicaDirectory {
 struct ReplicaNaming {
     service: String,
     port_name: String,
+    /// Logs the router Service once if its imported slices name no cluster.
+    clusterless: ClusterlessImports,
 }
 
 impl ReplicaNaming {
@@ -102,7 +106,7 @@ impl ReplicaNaming {
     fn replicas(&self, slice: &EndpointSlice) -> Option<Vec<RouterReplica>> {
         let import = Import::from_slice(slice).filter(|import| import.service == self.service)?;
         let Some(cluster) = import.cluster else {
-            mcs::warn_unknown_cluster(slice, &self.service);
+            self.clusterless.warn_once(slice, &self.service);
             return None;
         };
         let Some(port) = tcp_port(slice, &self.port_name) else {
@@ -119,7 +123,7 @@ impl ReplicaNaming {
                 // An endpoint's addresses are interchangeable, so the first is
                 // enough.
                 let address: IpAddr = endpoint.addresses.first()?.parse().ok()?;
-                let url = Url::parse(&format!("http://{}", SocketAddr::new(address, port))).ok()?;
+                let url = http_url(SocketAddr::new(address, port))?;
                 let name = endpoint
                     .target_ref
                     .as_ref()
@@ -270,21 +274,18 @@ impl SliceIndex for ReplicaIndex {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use futures::StreamExt;
     use k8s_openapi::api::core::v1::ObjectReference;
     use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort};
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use kube::runtime::watcher;
 
     use super::super::cache::{REMOVAL_HOLD, SliceCache};
     use super::super::fake_api;
-    use super::super::mcs::karmada::SLICE_MANAGER;
+    use super::super::mcs::testing::{Scheme, imported};
     use super::super::mcs::{
-        IMPORTED_SELECTOR, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, SERVICE_NAME_LABEL,
-        SOURCE_CLUSTER_LABEL,
+        KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, SERVICE_NAME_LABEL, imported_selector,
     };
     use super::*;
     use crate::pool_discovery::{Completeness, WatchEvent};
@@ -295,6 +296,7 @@ mod tests {
         ReplicaNaming {
             service: ROUTER.to_owned(),
             port_name: "state".to_owned(),
+            clusterless: ClusterlessImports::default(),
         }
     }
 
@@ -314,11 +316,7 @@ mod tests {
         endpoints: &[(&str, Option<bool>, Option<&str>)],
     ) -> EndpointSlice {
         let mut slice = slice(cluster, suffix, endpoints);
-        slice.metadata.name = Some(format!("{ROUTER}-{suffix}"));
-        slice.metadata.labels = Some(BTreeMap::from([
-            (SOURCE_CLUSTER_LABEL.to_owned(), cluster.to_owned()),
-            (SERVICE_NAME_LABEL.to_owned(), ROUTER.to_owned()),
-        ]));
+        slice.metadata = imported(Scheme::Standard, cluster, ROUTER, suffix);
         slice
     }
 
@@ -365,8 +363,8 @@ mod tests {
             unrelated,
             native,
         ];
-        // The fake API applies the directory's selector, so a selector for
-        // one naming scheme would leave the other's router out.
+        // The fake API answers only the imported-slice selector, with the
+        // slices that it matches, as the API server would.
         let (client, requests) = fake_api::serve(&slices).await;
         let routers = McsReplicaDirectory::new(client, &router_service(ROUTER.to_owned())).unwrap();
         let expected = [
@@ -398,7 +396,7 @@ mod tests {
                 path,
                 "/apis/discovery.k8s.io/v1/namespaces/dynamo/endpointslices"
             );
-            assert_eq!(selector, IMPORTED_SELECTOR);
+            assert_eq!(selector, imported_selector().to_string());
         }
     }
 
@@ -423,18 +421,7 @@ mod tests {
     ) -> EndpointSlice {
         EndpointSlice {
             address_type: "IPv4".to_owned(),
-            metadata: ObjectMeta {
-                name: Some(format!("imported-{cluster}-{ROUTER}-{suffix}")),
-                namespace: Some("dynamo".to_owned()),
-                labels: Some(BTreeMap::from([
-                    (MANAGED_BY_LABEL.to_owned(), SLICE_MANAGER.to_owned()),
-                    (
-                        KUBERNETES_SERVICE_NAME_LABEL.to_owned(),
-                        format!("derived-{ROUTER}"),
-                    ),
-                ])),
-                ..Default::default()
-            },
+            metadata: imported(Scheme::Karmada, cluster, ROUTER, suffix),
             ports: Some(vec![EndpointPort {
                 name: Some("state".to_owned()),
                 port: Some(50051),

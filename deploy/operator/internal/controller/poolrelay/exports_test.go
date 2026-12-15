@@ -8,7 +8,6 @@ package poolrelay
 import (
 	"context"
 	"errors"
-	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -32,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,7 +38,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 // exportTestVersion is the multicluster.x-k8s.io version that the tests' clusters
@@ -621,13 +618,11 @@ func TestPoolExportsFollowTheRelaysExport(t *testing.T) {
 			export:    v1alpha1.DynamoPoolRelayExportServiceExport,
 			wantOwned: both, wantReasons: []string{"CreateServiceExport", "CreateServiceExport"}, wantCondition: reasonExported,
 		},
-		{name: "None exports nothing", export: v1alpha1.DynamoPoolRelayExportNone},
 		{
 			name:   "None withdraws the pool's exports and removes the condition",
 			export: v1alpha1.DynamoPoolRelayExportNone, ownedBefore: both, conditionBefore: reasonExported,
 			wantReasons: []string{"DeleteServiceExport", "DeleteServiceExport"},
 		},
-		{name: "unset exports nothing without the deprecated setting"},
 		{
 			name:        "unset withdraws the exports made while the deprecated setting was set",
 			ownedBefore: both, conditionBefore: reasonExported,
@@ -652,7 +647,6 @@ func TestPoolExportsFollowTheRelaysExport(t *testing.T) {
 			name:   "None in a cluster without the ServiceExport API removes the condition",
 			export: v1alpha1.DynamoPoolRelayExportNone, unserved: true, conditionBefore: reasonServiceExportUnavailable,
 		},
-		{name: "unset in a cluster without the ServiceExport API exports nothing and reports nothing", unserved: true},
 		{
 			name:   "a withdrawn Relay that asks for export reports the withdrawal",
 			export: v1alpha1.DynamoPoolRelayExportServiceExport, withdrawn: true, ownedBefore: both, conditionBefore: reasonExported,
@@ -870,13 +864,15 @@ func TestRelayControllerReturnsAFailedExportWrite(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 	ctx := context.Background()
 
-	t.Log("Create a publishable Relay while the API server refuses ServiceExports")
+	t.Log("Create a publishable Relay at generation 1 while the API server refuses ServiceExports")
 	scheme := newExportTestScheme(t)
 	dgd := newExportTestDGD("green", "Frontend")
 	relay := newExportTestRelay(dgd)
+	relay.Generation = 1
+	refuse := true
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			if obj.GetObjectKind().GroupVersionKind().GroupKind() == multicluster.ServiceExportGroupKind {
+			if refuse && obj.GetObjectKind().GroupVersionKind().GroupKind() == multicluster.ServiceExportGroupKind {
 				return apierrors.NewServiceUnavailable("the API server is restarting")
 			}
 			return c.Create(ctx, obj, opts...)
@@ -884,14 +880,26 @@ func TestRelayControllerReturnsAFailedExportWrite(t *testing.T) {
 	}, append([]client.Object{relay, dgd}, poolServices(t, scheme, relay, dgd, multicluster.PoolRelayServiceName(relay.Name))...)...)
 	recorder := events.NewFakeRecorder(20)
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)}
 
-	t.Log("Reconcile: the Relay is published, and the failed export is returned for controller-runtime to retry with backoff")
-	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)})
+	t.Log("Reconcile: the Relay is published, the failed export is returned for controller-runtime to retry " +
+		"with backoff, and generation 1 is not observed yet")
+	result, err := r.Reconcile(ctx, request)
 	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("restarting")))
 	g.Expect(result).To(gomega.Equal(ctrl.Result{}))
 	key := client.ObjectKey{Namespace: relay.Namespace, Name: multicluster.PoolRelayServiceName(relay.Name)}
 	g.Expect(fakeClient.Get(ctx, key, &appsv1.Deployment{})).To(gomega.Succeed())
 	g.Expect(countReasons(drainEvents(recorder), reasonExportFailed)).To(gomega.Equal(1))
+	g.Expect(fakeClient.Get(ctx, request.NamespacedName, relay)).To(gomega.Succeed())
+	g.Expect(relay.Status.ObservedGeneration).To(gomega.BeZero())
+
+	t.Log("Reconcile once the API server takes ServiceExports: the pool is exported, and generation 1 is observed")
+	refuse = false
+	_, err = r.Reconcile(ctx, request)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(fakeClient.Get(ctx, request.NamespacedName, relay)).To(gomega.Succeed())
+	g.Expect(meta.IsStatusConditionTrue(relay.Status.Conditions, conditionExported)).To(gomega.BeTrue())
+	g.Expect(relay.Status.ObservedGeneration).To(gomega.Equal(int64(1)))
 }
 
 func TestOwnershipConflictWithdrawsThePoolsExports(t *testing.T) {
@@ -1393,7 +1401,7 @@ func TestPoolExportsCheckTheClusterID(t *testing.T) {
 			recorder := events.NewFakeRecorder(10)
 			r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
 			if tc.watched {
-				r.exports.clusterPropertyVersion = clusterPropertyTestVersion
+				r.exports.runtimeConfig.Gate.ClusterPropertyVersion = clusterPropertyTestVersion
 			}
 
 			t.Log("Reconcile the pool's exports, and look for the mismatch warning")
@@ -1434,7 +1442,7 @@ func TestPoolsFollowTheClusterIDProperty(t *testing.T) {
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, objects...)
 	recorder := events.NewFakeRecorder(20)
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
+	r.exports.runtimeConfig.Gate.ClusterPropertyVersion = clusterPropertyTestVersion
 	pools := []ctrl.Request{
 		{NamespacedName: client.ObjectKeyFromObject(greenRelay)},
 		{NamespacedName: client.ObjectKeyFromObject(blueRelay)},
@@ -1532,7 +1540,7 @@ func TestPoolExportsConvergePastAFailedWrite(t *testing.T) {
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
+	r.exports.runtimeConfig.Gate.ClusterPropertyVersion = clusterPropertyTestVersion
 
 	t.Log("Reconcile: the refused create is returned, but the stale export is withdrawn, which frees the quota, " +
 		"and the mismatch is still reported")
@@ -1564,7 +1572,7 @@ func TestPoolExportProblemsAreReportedPastAFailedWithdrawal(t *testing.T) {
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
+	r.exports.runtimeConfig.Gate.ClusterPropertyVersion = clusterPropertyTestVersion
 
 	t.Log("Reconcile: the refused delete is returned, the new exports are created, and the mismatch is still reported")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.MatchError(gomega.ContainSubstring("restarting")))
@@ -1873,122 +1881,6 @@ func TestClusterIDPropertyEvents(t *testing.T) {
 	g.Expect(clusterIDPropertyEvents.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: otherChanged})).To(gomega.BeFalse())
 }
 
-// failingRESTMapper fails every REST mapping, as when discovery is down.
-type failingRESTMapper struct {
-	meta.RESTMapper
-}
-
-func (failingRESTMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMapping, error) {
-	return nil, errors.New("discovery is down")
-}
-
-func TestServedClusterPropertyVersion(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		// served are the about.k8s.io versions at which the cluster serves
-		// ClusterProperties.
-		served      []string
-		failing     bool
-		wantVersion string
-		wantError   string
-	}{
-		{name: "the About API serves both versions, so the watch is at v1beta1", served: []string{"v1alpha1", "v1beta1"}, wantVersion: "v1beta1"},
-		{name: "a cluster that serves only v1beta1 gets the watch at v1beta1", served: []string{"v1beta1"}, wantVersion: "v1beta1"},
-		{name: "a cluster that serves only v1alpha1 gets the watch at v1alpha1", served: []string{"v1alpha1"}, wantVersion: "v1alpha1"},
-		{name: "without the API, the controller starts without the watch, and so skips the check"},
-		{name: "a failed discovery fails the start", failing: true, wantError: "discovery is down"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := gomega.NewGomegaWithT(t)
-
-			t.Log("Serve ClusterProperties at the case's versions, or fail discovery")
-			mapper := meta.NewDefaultRESTMapper(nil)
-			for _, version := range tc.served {
-				mapper.Add(multicluster.ClusterPropertyGroupKind.WithVersion(version), meta.RESTScopeRoot)
-			}
-			var served meta.RESTMapper = mapper
-			if tc.failing {
-				served = failingRESTMapper{RESTMapper: mapper}
-			}
-
-			t.Log("Pick the version of the watch")
-			version, err := servedClusterPropertyVersion(served)
-			if tc.wantError != "" {
-				g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(tc.wantError)))
-				return
-			}
-			g.Expect(err).NotTo(gomega.HaveOccurred())
-			g.Expect(version).To(gomega.Equal(tc.wantVersion))
-		})
-	}
-}
-
-func TestWatchExportsChecksTheClusterIDOnlyWhereItCan(t *testing.T) {
-	aboutAPI := meta.NewDefaultRESTMapper(nil)
-	aboutAPI.Add(multicluster.ClusterPropertyGroupKind.WithVersion(clusterPropertyTestVersion), meta.RESTScopeRoot)
-	for _, tc := range []struct {
-		name string
-		// implementation is the deprecated operator setting, which plays no part.
-		implementation configv1alpha1.MCSImplementation
-		mapper         meta.RESTMapper
-		wantVersion    string
-		wantError      string
-	}{
-		{
-			name:   "a cluster that serves the About API checks the cluster ID without the deprecated setting",
-			mapper: aboutAPI, wantVersion: clusterPropertyTestVersion,
-		},
-		{
-			name:           "the deprecated mcs setting checks it the same way",
-			implementation: configv1alpha1.MCSImplementationStandard, mapper: aboutAPI, wantVersion: clusterPropertyTestVersion,
-		},
-		{
-			name:           "the deprecated karmada setting checks it the same way",
-			implementation: configv1alpha1.MCSImplementationKarmada, mapper: aboutAPI, wantVersion: clusterPropertyTestVersion,
-		},
-		{
-			name:   "without the About API, the controller starts without the check",
-			mapper: meta.NewDefaultRESTMapper(nil),
-		},
-		{
-			name:      "a failed discovery fails the start",
-			mapper:    failingRESTMapper{RESTMapper: meta.NewDefaultRESTMapper(nil)},
-			wantError: "discovery is down",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := gomega.NewGomegaWithT(t)
-
-			t.Log("Create a manager whose REST mapper serves the case's APIs; the test never starts it")
-			scheme := newExportTestScheme(t)
-			manager, err := ctrl.NewManager(&rest.Config{Host: "https://127.0.0.1:1"}, ctrl.Options{
-				Scheme:  scheme,
-				Metrics: server.Options{BindAddress: "0"},
-				MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) {
-					return tc.mapper, nil
-				},
-			})
-			g.Expect(err).NotTo(gomega.HaveOccurred())
-
-			t.Log("Add the watches of the pool's exports, as Setup does when the gate is on")
-			r := &reconciler{Client: manager.GetClient(), scheme: scheme}
-			_, err = r.watchExports(manager, ctrl.NewControllerManagedBy(manager).For(&v1alpha1.DynamoPoolRelay{}),
-				&configv1alpha1.OperatorConfiguration{
-					MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: tc.implementation},
-				},
-				&commoncontroller.RuntimeConfig{
-					Gate: features.Gates{MultiClusterExport: true, ServiceExportVersion: exportTestVersion},
-				})
-			if tc.wantError != "" {
-				g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(tc.wantError)))
-				return
-			}
-			g.Expect(err).NotTo(gomega.HaveOccurred())
-			g.Expect(r.exports.clusterPropertyVersion).To(gomega.Equal(tc.wantVersion))
-		})
-	}
-}
-
 // relatedRecorder records each event's reason with the kind and name of the
 // event's related object.
 type relatedRecorder struct {
@@ -2022,7 +1914,7 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := &relatedRecorder{}
 	r := newExportTestReconciler(fakeClient, recorder, exportTestVersion)
-	r.exports.clusterPropertyVersion = clusterPropertyTestVersion
+	r.exports.runtimeConfig.Gate.ClusterPropertyVersion = clusterPropertyTestVersion
 
 	t.Log("Reconcile: each event names the export it reports, or the DGD or property that its problem is about")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())

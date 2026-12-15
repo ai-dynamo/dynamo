@@ -19,8 +19,10 @@ use kube::{Api, Client};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::cache::{Change, SliceDirectory, SliceIndex, SliceKey, ready_endpoints, tcp_port};
-use super::mcs::{self, Import};
+use super::cache::{
+    Change, SliceDirectory, SliceIndex, SliceKey, http_url, ready_endpoints, tcp_port,
+};
+use super::mcs::{self, ClusterlessImports, Import};
 use super::regions::ClusterRegions;
 
 /// One pool per (source cluster, namespace, DGD name) from imported
@@ -83,13 +85,14 @@ impl McsPoolDirectory {
         Ok(Self {
             slices: SliceDirectory::new(
                 Api::all(imports),
-                mcs::IMPORTED_SELECTOR.to_owned(),
+                mcs::imported_selector(),
                 wanted,
                 PoolNaming {
                     pool_service_suffix,
                     frontends,
                     portless: Mutex::default(),
                     frontendless: Mutex::default(),
+                    clusterless: ClusterlessImports::default(),
                 },
             ),
             regions: Arc::new(regions),
@@ -137,6 +140,8 @@ struct PoolNaming {
     /// has a frontend again or stops being live. Kept here rather than in
     /// the index, since each read before the first sync builds a new index.
     frontendless: Mutex<HashSet<PoolKey>>,
+    /// Services whose imported slices name no cluster.
+    clusterless: ClusterlessImports,
 }
 
 impl PoolNaming {
@@ -165,13 +170,13 @@ impl PoolNaming {
     /// The pool whose Service `<DGD name><suffix>` the slice imports. `None`
     /// for imports of other Services, and for a slice from an unknown
     /// cluster, which is logged.
-    fn pool_key(slice: &EndpointSlice, import: Import<'_>, suffix: &str) -> Option<PoolKey> {
+    fn pool_key(&self, slice: &EndpointSlice, import: Import<'_>, suffix: &str) -> Option<PoolKey> {
         let dgd_name = import
             .service
             .strip_suffix(suffix)
             .filter(|name| !name.is_empty())?;
         let Some(cluster) = import.cluster else {
-            mcs::warn_unknown_cluster(slice, import.service);
+            self.clusterless.warn_once(slice, import.service);
             return None;
         };
         let namespace = slice.metadata.namespace.as_deref()?;
@@ -182,7 +187,7 @@ impl PoolNaming {
     /// either naming scheme.
     fn slice(&self, slice: &EndpointSlice) -> Option<SliceEntry> {
         let import = Import::from_slice(slice)?;
-        if let Some(pool) = Self::pool_key(slice, import, &self.pool_service_suffix) {
+        if let Some(pool) = self.pool_key(slice, import, &self.pool_service_suffix) {
             return Some(SliceEntry {
                 pool,
                 ready: ready_addresses(slice),
@@ -191,7 +196,7 @@ impl PoolNaming {
                 region: mcs::source_region(slice).and_then(PoolLocation::in_region),
             });
         }
-        let pool = Self::pool_key(slice, import, &self.frontends.suffix)?;
+        let pool = self.pool_key(slice, import, &self.frontends.suffix)?;
         let Some(port) = tcp_port(slice, &self.frontends.port_name) else {
             // The port name is misconfigured, or another Service's name ends
             // with the suffix. Every slice event would repeat the warning.
@@ -233,11 +238,6 @@ fn ready_addresses(slice: &EndpointSlice) -> Vec<IpAddr> {
         .flat_map(|endpoint| &endpoint.addresses)
         .filter_map(|address| address.parse().ok())
         .collect()
-}
-
-/// Formatted through `SocketAddr`, so IPv6 gets brackets.
-fn frontend_url(address: SocketAddr) -> Option<Url> {
-    Url::parse(&format!("http://{address}/")).ok()
 }
 
 struct SliceEntry {
@@ -398,7 +398,7 @@ impl PoolIndex {
         let mut frontends: Vec<Url> = frontends
             .into_iter()
             .filter(|address| address.is_ipv4() == ipv4)
-            .filter_map(frontend_url)
+            .filter_map(http_url)
             .collect();
         frontends.sort_unstable();
 
@@ -465,7 +465,6 @@ impl PoolIndex {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use futures::{FutureExt, StreamExt};
@@ -473,17 +472,16 @@ mod tests {
 
     use k8s_openapi::api::core::v1::ObjectReference;
     use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort};
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use kube::runtime::watcher;
 
     use super::super::cache::{
         RECOVERED_AFTER, REMOVAL_HOLD, STALE_AFTER, SliceCache, follow, slice_key,
     };
     use super::super::fake_api;
-    use super::mcs::karmada::SLICE_MANAGER;
+    use super::mcs::testing::{Scheme, imported};
     use super::mcs::{
-        IMPORTED_SELECTOR, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, REGION_LABEL,
-        SERVICE_NAME_LABEL, SOURCE_CLUSTER_LABEL,
+        KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, REGION_LABEL, SERVICE_NAME_LABEL,
+        SOURCE_CLUSTER_LABEL, imported_selector,
     };
     use super::*;
     use crate::pool_discovery::Completeness;
@@ -553,7 +551,7 @@ mod tests {
         assert!(requests.len() >= 2, "{requests:?}");
         for (path, selector) in requests {
             assert_eq!(path, "/apis/discovery.k8s.io/v1/endpointslices");
-            assert_eq!(selector, IMPORTED_SELECTOR);
+            assert_eq!(selector, imported_selector().to_string());
         }
     }
 
@@ -566,19 +564,15 @@ mod tests {
             },
             portless: Mutex::default(),
             frontendless: Mutex::default(),
+            clusterless: ClusterlessImports::default(),
         }
     }
 
     /// A Karmada-imported slice of `<dgd>-frontend` from `cluster`, serving
     /// HTTP on the port named `http`.
     fn frontend_slice(cluster: &str, dgd: &str, endpoints: &[(&str, bool)]) -> EndpointSlice {
-        let service = format!("{dgd}-frontend");
         let mut slice = slice(cluster, dgd, "f1", endpoints);
-        slice.metadata.name = Some(format!("imported-{cluster}-{service}-f1"));
-        slice.metadata.labels.as_mut().unwrap().insert(
-            KUBERNETES_SERVICE_NAME_LABEL.to_owned(),
-            format!("derived-{service}"),
-        );
+        slice.metadata = imported(Scheme::Karmada, cluster, &format!("{dgd}-frontend"), "f1");
         slice.ports = Some(vec![EndpointPort {
             name: Some("http".to_owned()),
             port: Some(8000),
@@ -590,21 +584,9 @@ mod tests {
 
     /// A Karmada-imported slice of `<dgd>-pool-relay` from `cluster`.
     fn slice(cluster: &str, dgd: &str, suffix: &str, endpoints: &[(&str, bool)]) -> EndpointSlice {
-        let service = format!("{dgd}{SUFFIX}");
         EndpointSlice {
             address_type: "IPv4".to_owned(),
-            metadata: ObjectMeta {
-                name: Some(format!("imported-{cluster}-{service}-{suffix}")),
-                namespace: Some("dynamo".to_owned()),
-                labels: Some(BTreeMap::from([
-                    (MANAGED_BY_LABEL.to_owned(), SLICE_MANAGER.to_owned()),
-                    (
-                        KUBERNETES_SERVICE_NAME_LABEL.to_owned(),
-                        format!("derived-{service}"),
-                    ),
-                ])),
-                ..Default::default()
-            },
+            metadata: imported(Scheme::Karmada, cluster, &format!("{dgd}{SUFFIX}"), suffix),
             endpoints: endpoints
                 .iter()
                 .map(|(address, ready)| Endpoint {
@@ -651,7 +633,7 @@ mod tests {
         endpoints: &[(&str, &str)],
     ) -> EndpointSlice {
         let mut slice = frontend_slice("west", "mocker", &[]);
-        slice.metadata.name = Some(format!("imported-west-mocker-frontend-{suffix}"));
+        slice.metadata = imported(Scheme::Karmada, "west", "mocker-frontend", suffix);
         slice.address_type = address_type.to_owned();
         slice.endpoints = pod_slice("west", suffix, address_type, endpoints).endpoints;
         slice
@@ -666,17 +648,17 @@ mod tests {
         region: Option<&str>,
         address: &str,
     ) -> EndpointSlice {
-        let service = format!("mocker{SUFFIX}");
         let mut slice = slice(cluster, "mocker", suffix, &[(address, true)]);
-        slice.metadata.name = Some(format!("{service}-{suffix}"));
-        let mut labels = BTreeMap::from([
-            (SOURCE_CLUSTER_LABEL.to_owned(), cluster.to_owned()),
-            (SERVICE_NAME_LABEL.to_owned(), service),
-        ]);
+        slice.metadata = imported(
+            Scheme::Standard,
+            cluster,
+            &format!("mocker{SUFFIX}"),
+            suffix,
+        );
         if let Some(region) = region {
+            let labels = slice.metadata.labels.as_mut().unwrap();
             labels.insert(REGION_LABEL.to_owned(), region.to_owned());
         }
-        slice.metadata.labels = Some(labels);
         slice
     }
 
@@ -1160,6 +1142,23 @@ mod tests {
         );
         assert!(listing(&cache, &key("west", "mocker")).is_some());
         assert!(listing(&cache, &key("ohio", "mocker")).is_some());
+    }
+
+    #[test]
+    fn a_slice_that_names_another_cluster_moves_to_that_clusters_pool() {
+        // Karmada's names from `west`, then the standard labels with the
+        // same slice naming `aws-west`, which come first.
+        let karmada = slice("west", "mocker", "a1b2c", &[("10.43.0.1", true)]);
+        let mut standard = karmada.clone();
+        let labels = standard.metadata.labels.as_mut().unwrap();
+        labels.insert(SOURCE_CLUSTER_LABEL.to_owned(), "aws-west".to_owned());
+        labels.insert(SERVICE_NAME_LABEL.to_owned(), format!("mocker{SUFFIX}"));
+        let cache = cache();
+        sync(&cache, vec![karmada]);
+        assert!(listing(&cache, &key("west", "mocker")).is_some());
+        cache.apply(watcher::Event::Apply(standard));
+        assert!(listing(&cache, &key("west", "mocker")).is_none());
+        assert!(listing(&cache, &key("aws-west", "mocker")).is_some());
     }
 
     #[test]

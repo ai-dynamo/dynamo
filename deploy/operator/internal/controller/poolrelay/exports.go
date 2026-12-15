@@ -105,10 +105,6 @@ type exportSettings struct {
 	cache         client.Reader
 	config        *configv1alpha1.OperatorConfiguration
 	runtimeConfig *commoncontroller.RuntimeConfig
-	// clusterPropertyVersion is the newest about.k8s.io version at which the
-	// cluster serves ClusterProperties, which the controller then watches. Empty
-	// when it serves none, and the check of a pool's cluster ID is skipped.
-	clusterPropertyVersion string
 }
 
 // eventFilter passes the events of the namespaces that the operator manages, and
@@ -135,7 +131,7 @@ func (r *reconciler) watchExports(
 	controllerBuilder *builder.Builder,
 	config *configv1alpha1.OperatorConfiguration,
 	runtimeConfig *commoncontroller.RuntimeConfig,
-) (*builder.Builder, error) {
+) *builder.Builder {
 	r.exports = &exportSettings{
 		cache:         mgr.GetCache(),
 		config:        config,
@@ -150,21 +146,17 @@ func (r *reconciler) watchExports(
 		handler.EnqueueRequestsFromMapFunc(r.mapServiceToRelays),
 		builder.WithPredicates(serviceControllerChanged),
 	)
-	version, err := servedClusterPropertyVersion(mgr.GetRESTMapper())
-	if err != nil {
-		return controllerBuilder, err
-	}
+	version := runtimeConfig.Gate.ClusterPropertyVersion
 	if version == "" {
 		mgr.GetLogger().Info("The cluster does not serve the About API's ClusterProperty, " +
 			"so the clusterId of DynamoPoolRelays is not checked; to check it, install the About API and restart the operator")
-		return controllerBuilder, nil
+		return controllerBuilder
 	}
-	r.exports.clusterPropertyVersion = version
 	return controllerBuilder.Watches(
 		multicluster.NewClusterProperty(version),
 		handler.EnqueueRequestsFromMapFunc(r.mapClusterPropertyToRelays),
 		builder.WithPredicates(clusterIDPropertyEvents),
-	), nil
+	)
 }
 
 // exportProblem is a problem of the pool's exports that only the operator can
@@ -186,12 +178,8 @@ func (r *reconciler) reconcileExports(
 	relay *v1alpha1.DynamoPoolRelay,
 	dgd *v1beta1.DynamoGraphDeployment,
 ) error {
-	// A pool that is not to be exported loses its exports; one that cannot be is reported.
-	if !r.exportRequested(relay) {
-		return r.stopExporting(ctx, relay)
-	}
-	if r.exports == nil {
-		return r.setExported(ctx, relay, metav1.Condition{Type: conditionExported}, []exportProblem{serviceExportUnavailable}, nil)
+	if skipped, err := r.skipExports(ctx, relay); skipped {
+		return err
 	}
 
 	exported, missing, problems, err := r.convergeExports(ctx, relay, dgd)
@@ -208,12 +196,8 @@ func (r *reconciler) reconcileExports(
 // withdrawExports withdraws every export that the Relay controls, as it withdraws
 // the Relay's Service, and reports that in the Relay's Exported condition.
 func (r *reconciler) withdrawExports(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) error {
-	// A pool that is not to be exported loses its exports; one that cannot be is reported.
-	if !r.exportRequested(relay) {
-		return r.stopExporting(ctx, relay)
-	}
-	if r.exports == nil {
-		return r.setExported(ctx, relay, metav1.Condition{Type: conditionExported}, []exportProblem{serviceExportUnavailable}, nil)
+	if skipped, err := r.skipExports(ctx, relay); skipped {
+		return err
 	}
 
 	err := r.withdrawAllExports(ctx, relay)
@@ -222,6 +206,19 @@ func (r *reconciler) withdrawExports(ctx context.Context, relay *v1alpha1.Dynamo
 		Message: "The Relay withdrew its Service, and with it the pool's exports",
 	}
 	return errors.Join(err, r.setExported(ctx, relay, withdrawnCondition, nil, err))
+}
+
+// skipExports settles a pool whose exports the controller does not maintain, and
+// reports whether it did: a pool that is not to be exported loses its exports,
+// and one that cannot be, without the multiClusterExport gate, is reported.
+func (r *reconciler) skipExports(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) (bool, error) {
+	if !r.exportRequested(relay) {
+		return true, r.stopExporting(ctx, relay)
+	}
+	if r.exports == nil {
+		return true, r.setExported(ctx, relay, metav1.Condition{Type: conditionExported}, []exportProblem{serviceExportUnavailable}, nil)
+	}
+	return false, nil
 }
 
 // exportRequested reports whether the Relay asks for its pool to be exported:
@@ -587,10 +584,11 @@ func (r *reconciler) exportProblems(
 	// follows the About API labels the pool's imports with it, so the Global
 	// Discovery Service lists the pool under it. Global Routers match the Relay's
 	// state stream to that pool by clusterId.
-	if r.exports.clusterPropertyVersion == "" {
+	version := r.exports.runtimeConfig.Gate.ClusterPropertyVersion
+	if version == "" {
 		return problems, nil
 	}
-	property, err := multicluster.ReadClusterIDProperty(ctx, r.exports.cache, r.exports.clusterPropertyVersion)
+	property, err := multicluster.ReadClusterIDProperty(ctx, r.exports.cache, version)
 	if err != nil || property == nil {
 		return problems, err
 	}
@@ -746,25 +744,4 @@ func clusterIDPropertyChanged(update event.UpdateEvent) bool {
 	newProperty, newOK := update.ObjectNew.(*unstructured.Unstructured)
 	return oldOK && newOK && newProperty.GetName() == multicluster.ClusterIDProperty &&
 		multicluster.ClusterPropertyValue(oldProperty) != multicluster.ClusterPropertyValue(newProperty)
-}
-
-// clusterPropertyVersions are the about.k8s.io versions at which the controller
-// reads ClusterProperties, newest first. The About API serves both.
-var clusterPropertyVersions = []string{"v1beta1", "v1alpha1"}
-
-// servedClusterPropertyVersion returns the first of clusterPropertyVersions at
-// which the cluster serves ClusterProperties, which the controller then watches,
-// or "" when it serves neither.
-func servedClusterPropertyVersion(mapper meta.RESTMapper) (string, error) {
-	for _, version := range clusterPropertyVersions {
-		_, err := mapper.RESTMapping(multicluster.ClusterPropertyGroupKind, version)
-		if meta.IsNoMatchError(err) {
-			continue
-		}
-		if err != nil {
-			return "", fmt.Errorf("discover the ClusterProperty API for the pool's exports: %w", err)
-		}
-		return version, nil
-	}
-	return "", nil
 }

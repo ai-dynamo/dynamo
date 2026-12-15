@@ -57,9 +57,10 @@ no flag names one. It works with an implementation that does the following:
    cluster and in the router Service's cluster.
 2. Imports each exported Service into the cluster that this service reads, as EndpointSlices with the
    standard `multicluster.kubernetes.io/service-name` and `multicluster.kubernetes.io/source-cluster`
-   labels. The service also reads the slices that Karmada imports, which have neither label. It skips
-   a slice that has the `service-name` label but no `source-cluster` label, and logs a warning when
-   the slice is of a Pool Relay, frontend or router Service.
+   labels. The service also reads the slices that Karmada imports, which have neither label, by
+   Karmada's names. It skips any other slice that has the `service-name` label but no
+   `source-cluster` label, and logs a warning once for each such slice of a Pool Relay, frontend or
+   router Service.
 3. Lists the pods' addresses in those slices, with their `ready` conditions: one address for each Pool
    Relay, frontend and router replica, not one for each Service. It must do so for ClusterIP Services
    too, such as the Pool Relay Services that the operator creates. The slices keep the Services' port
@@ -115,9 +116,10 @@ The service watches the EndpointSlices that the Kubernetes EndpointSlice control
 with the label selector `endpointslice.kubernetes.io/managed-by notin
 (endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)`, and reads each slice the
 way it is named. A slice with the standard `multicluster.kubernetes.io/source-cluster` and
-`multicluster.kubernetes.io/service-name` labels is read by them. A slice without them that Karmada
-manages, named `imported-<cluster>-<source slice>` for a Service named `derived-<service>`, is read by
-those names. The service ignores every other slice, and needs read access to `endpointslices` only.
+`multicluster.kubernetes.io/service-name` labels is read by them. A slice without the `source-cluster`
+label that Karmada manages, named `imported-<cluster>-<source slice>` for a Service named
+`derived-<service>`, is read by those names. The service ignores every other slice, and needs read
+access to `endpointslices` only.
 Let one MCS implementation import Dynamo's Services into the cluster that the service reads. Where
 two do, as while moving from one implementation to another, the service reads both, so a cluster that
 they name differently has its pools and router replicas listed twice, once under each name.

@@ -30,15 +30,20 @@ const MultiClusterExport Name = "multiClusterExport"
 // that the operator can read and write, most preferred first.
 var serviceExportVersions = []string{"v1beta1", "v1alpha1"}
 
-// resolveMultiClusterExport returns the most preferred version at which the
-// cluster serves ServiceExports, or "" when it serves none. The deprecated
-// setting multiCluster.mcsImplementation, when set, requires one. A nil config
-// retains the native discovery-unavailable error.
+// clusterPropertyVersions are the about.k8s.io versions of ClusterProperty that
+// the operator can read, most preferred first.
+var clusterPropertyVersions = []string{"v1beta1", "v1alpha1"}
+
+// resolveMultiClusterExport returns the most preferred versions at which the
+// cluster serves ServiceExports and, where it does, ClusterProperties: "" for
+// one it does not serve. The deprecated setting multiCluster.mcsImplementation,
+// when set, requires ServiceExports. A nil config retains the native
+// discovery-unavailable error.
 func resolveMultiClusterExport(
 	ctx context.Context,
 	config *rest.Config,
 	implementation configv1alpha1.MCSImplementation,
-) (string, error) {
+) (serviceExport, clusterProperty string, err error) {
 	// The deprecated setting still works, and the operator says so once as it starts.
 	if implementation != configv1alpha1.MCSImplementationNone {
 		log.FromContext(ctx).Info("multiCluster.mcsImplementation is deprecated and will be removed: set spec.export "+
@@ -47,20 +52,39 @@ func resolveMultiClusterExport(
 	}
 
 	// Every MCS implementation reads the SIG Multicluster ServiceExport, at a version the cluster serves.
-	for _, version := range serviceExportVersions {
-		available, err := detectAPIAvailability(ctx, config, "multicluster.x-k8s.io", version, "serviceexports")
+	serviceExport, err = servedVersion(ctx, config, "multicluster.x-k8s.io", "serviceexports", serviceExportVersions)
+	if err != nil {
+		return "", "", err
+	}
+
+	// The deprecated setting asks for exports, which need the API.
+	if serviceExport == "" {
+		if implementation != configv1alpha1.MCSImplementationNone {
+			return "", "", errors.New("multiCluster.mcsImplementation is set but the multicluster.x-k8s.io " +
+				"ServiceExport API was not detected in the cluster at v1beta1 or v1alpha1")
+		}
+		return "", "", nil
+	}
+
+	// The About API's ClusterProperty holds the cluster's ID in its ClusterSet, where it has one.
+	clusterProperty, err = servedVersion(ctx, config, "about.k8s.io", "clusterproperties", clusterPropertyVersions)
+	if err != nil {
+		return "", "", err
+	}
+	return serviceExport, clusterProperty, nil
+}
+
+// servedVersion returns the first of versions at which the cluster serves
+// resource in group, or "" when it serves it at none.
+func servedVersion(ctx context.Context, config *rest.Config, group, resource string, versions []string) (string, error) {
+	for _, version := range versions {
+		available, err := detectAPIAvailability(ctx, config, group, version, resource)
 		if err != nil {
 			return "", err
 		}
 		if available {
 			return version, nil
 		}
-	}
-
-	// The deprecated setting asks for exports, which need the API.
-	if implementation != configv1alpha1.MCSImplementationNone {
-		return "", errors.New("multiCluster.mcsImplementation is set but the multicluster.x-k8s.io " +
-			"ServiceExport API was not detected in the cluster at v1beta1 or v1alpha1")
 	}
 	return "", nil
 }

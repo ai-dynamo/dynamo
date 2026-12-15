@@ -289,9 +289,14 @@ kubectl -n <namespace> patch dynamopoolrelay <name> --type merge -p '{"spec":{"e
 
 **Existing deployments:** With the setting unchanged, the upgrade keeps every other export. This
 change restarts no relay's Pods, since `spec.export` changes no Relay Deployment; the notes above say
-which relays restart once for other reasons. In a cluster that serves the
-ServiceExport API, an operator without the setting now watches ServiceExports and Services too, and
-exports a pool once its relay sets `spec.export: ServiceExport`.
+which relays restart once for other reasons. Each time it starts, with or without the setting, the
+operator now looks up the ServiceExport API and, where the cluster serves it, the About API's
+ClusterProperty. A lookup that fails for any reason other than the API not being served stops the
+start. In a cluster that serves the ServiceExport API, an operator without the setting now watches
+ServiceExports and Services too, and ClusterProperties where they are served, and exports a pool once
+its relay sets `spec.export: ServiceExport`. A relay's `status.observedGeneration` now advances only
+once its exports are reconciled too, so it stays at the earlier generation while an export write keeps
+failing. Earlier operators advanced it before they wrote the exports.
 
 ##### LPX units-only deployment contract
 

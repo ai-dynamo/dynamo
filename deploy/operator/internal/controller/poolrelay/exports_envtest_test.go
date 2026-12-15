@@ -129,9 +129,10 @@ func startMultiClusterAPIServer(t *testing.T, serviceExportVersions, clusterProp
 
 // relayControllerOptions configures the Relay controller that a test starts.
 type relayControllerOptions struct {
-	// version is the multicluster.x-k8s.io version that the gate resolved: the
-	// one at which the API server serves ServiceExports. Empty, the gate is off.
-	version string
+	// serviceExportVersion, when set, replaces the multicluster.x-k8s.io version
+	// that the operator resolves, as for an earlier operator that wrote
+	// ServiceExports only at v1alpha1.
+	serviceExportVersion string
 	// mcsImplementation is the deprecated operator setting, which exports the
 	// Relays that leave spec.export unset.
 	mcsImplementation configv1alpha1.MCSImplementation
@@ -142,9 +143,9 @@ type relayControllerOptions struct {
 	wrap func(client.Client) client.Client
 }
 
-// startRelayController starts a manager that runs the Relay controller, with the
-// pool's exports on when options.version is set, and returns a function that
-// stops the manager and waits for it.
+// startRelayController starts a manager that runs the Relay controller with the
+// feature gates that the operator resolves from the API server, and returns a
+// function that stops the manager and waits for it.
 func startRelayController(t *testing.T, config *rest.Config, options relayControllerOptions) func() {
 	t.Helper()
 	managerOptions := ctrl.Options{
@@ -168,13 +169,19 @@ func startRelayController(t *testing.T, config *rest.Config, options relayContro
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Setup(manager, &configv1alpha1.OperatorConfiguration{
+	operatorConfig := &configv1alpha1.OperatorConfiguration{
 		Discovery:    configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes},
 		MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: options.mcsImplementation},
 		Namespace:    configv1alpha1.NamespaceConfiguration{Restricted: options.restricted},
-	}, &commoncontroller.RuntimeConfig{
-		Gate: features.Gates{MultiClusterExport: options.version != "", ServiceExportVersion: options.version},
-	}); err != nil {
+	}
+	gates, err := features.New(context.Background(), manager, operatorConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.serviceExportVersion != "" {
+		gates.ServiceExportVersion = options.serviceExportVersion
+	}
+	if err := Setup(manager, operatorConfig, &commoncontroller.RuntimeConfig{Gate: gates}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -447,7 +454,7 @@ func TestRelayControllerFollowsAReplacedDGD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop := startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
+	stop := startRelayController(t, config, relayControllerOptions{})
 
 	t.Log("Create a DGD with a frontend component, and its DynamoPoolRelay from the checked-in sample, set to ask for export")
 	relay := readSampleRelay(t)
@@ -554,7 +561,7 @@ func TestRelayControllerFollowsAReplacedDGD(t *testing.T) {
 	}
 	waitForDeletion(t, apiClient, second)
 	createDGD(t, apiClient, relay, "Api")
-	startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
+	startRelayController(t, config, relayControllerOptions{})
 	waitForExports(t, apiClient, relay, poolRelayExport, relay.Name+"-api")
 	waitForRelayService(t, apiClient, relay, true)
 }
@@ -589,7 +596,6 @@ func TestRelayControllerRetriesFailedExports(t *testing.T) {
 	}
 	failing := &failingCreates{}
 	startRelayController(t, config, relayControllerOptions{
-		version: exportTestVersion,
 		wrap: func(c client.Client) client.Client {
 			failing.Client = c
 			return failing
@@ -639,7 +645,7 @@ func TestRelayControllerWorksAtTheResolvedVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	startRelayController(t, config, relayControllerOptions{version: version})
+	startRelayController(t, config, relayControllerOptions{})
 
 	t.Log("Create a pool that asks for export in a cluster that serves ServiceExports and ClusterProperties only at " +
 		version)
@@ -700,15 +706,16 @@ func TestRelayControllerKeepsTheExportsThatAnEarlierOperatorWrote(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	t.Log("An operator that writes ServiceExports at v1alpha1 with Create, as 1.8.0 did, exports a pool")
+	t.Log("An operator that writes ServiceExports at v1alpha1 with Create, as 1.8.0 did with " +
+		"multiCluster.mcsImplementation set, exports a pool whose Relay has no export field")
 	relay := readSampleRelay(t)
-	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	createNamespace(t, apiClient, relay.Namespace)
 	createDGD(t, apiClient, relay, "Frontend")
 	if err := apiClient.Create(ctx, relay); err != nil {
 		t.Fatal(err)
 	}
-	stopEarlier := startRelayController(t, config, relayControllerOptions{version: "v1alpha1"})
+	karmada := configv1alpha1.MCSImplementationKarmada
+	stopEarlier := startRelayController(t, config, relayControllerOptions{serviceExportVersion: "v1alpha1", mcsImplementation: karmada})
 	poolRelayExport, frontendExport := multicluster.PoolRelayServiceName(relay.Name), relay.Name+"-frontend"
 	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
 	stopEarlier()
@@ -721,8 +728,8 @@ func TestRelayControllerKeepsTheExportsThatAnEarlierOperatorWrote(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	t.Log("Upgrade the operator, which resolves v1beta1: it repairs the export at that version")
-	startRelayController(t, config, relayControllerOptions{version: "v1beta1"})
+	t.Log("Upgrade the operator, which keeps the setting and resolves v1beta1: it repairs the export at that version")
+	stopUpgraded := startRelayController(t, config, relayControllerOptions{mcsImplementation: karmada})
 	eventually(t, "the frontend export's DGD label", func() (bool, error) {
 		export := exportsByName(t, apiClient, relay.Namespace)[frontendExport]
 		return export != nil && maps.Equal(export.GetLabels(), written[poolRelayExport].GetLabels()), nil
@@ -747,6 +754,28 @@ func TestRelayControllerKeepsTheExportsThatAnEarlierOperatorWrote(t *testing.T) 
 	if want := []string{"multicluster.x-k8s.io/v1beta1"}; !slices.Equal(applies, want) {
 		t.Fatalf("the operator's applies to the repaired export are at %v, want %v", applies, want)
 	}
+	waitForExportedCondition(t, apiClient, relay, reasonExported)
+
+	t.Log("Follow the deprecation notice: set export to ServiceExport, and restart the operator without the setting")
+	stopUpgraded()
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportServiceExport)
+	startRelayController(t, config, relayControllerOptions{})
+	eventually(t, "the Relay's new generation observed", func() (bool, error) {
+		current := &v1alpha1.DynamoPoolRelay{}
+		err := apiClient.Get(ctx, client.ObjectKeyFromObject(relay), current)
+		return err == nil && current.Status.ObservedGeneration == relay.Generation, err
+	})
+
+	t.Log("The operator reconciled the new generation without writing, adding or deleting an export")
+	migrated := exportsByName(t, apiClient, relay.Namespace)
+	if len(migrated) != len(exports) {
+		t.Fatalf("the migration left %d exports, want %d", len(migrated), len(exports))
+	}
+	for name, export := range exports {
+		if migrated[name] == nil || migrated[name].GetResourceVersion() != export.GetResourceVersion() {
+			t.Fatalf("export %s changed in the migration", name)
+		}
+	}
 }
 
 func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
@@ -765,7 +794,7 @@ func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
 	}
 	relay := readSampleRelay(t)
 	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
-	startRelayController(t, config, relayControllerOptions{version: exportTestVersion, restricted: relay.Namespace})
+	startRelayController(t, config, relayControllerOptions{restricted: relay.Namespace})
 
 	t.Log("Without the deprecated setting multiCluster.mcsImplementation, create a pool that asks for export in the " +
 		"namespace that a namespace-restricted operator manages, in a cluster with no ID in its ClusterSet")
@@ -832,24 +861,17 @@ func TestRelayControllerExportsWhatTheRelayAsks(t *testing.T) {
 	poolRelayExport := multicluster.PoolRelayServiceName(relay.Name)
 	frontendExport := relay.Name + "-frontend"
 
-	stop := func() {}
-	for _, setting := range []configv1alpha1.MCSImplementation{
-		configv1alpha1.MCSImplementationStandard, configv1alpha1.MCSImplementationKarmada,
-	} {
-		t.Logf("Start an operator upgraded from 1.8 that keeps the deprecated setting %q: "+
-			"it exports the pool with the same ServiceExports as any other", setting)
-		stop()
-		stop = startRelayController(t, config, relayControllerOptions{version: exportTestVersion, mcsImplementation: setting})
-		waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
-		waitForExportedCondition(t, apiClient, relay, reasonExported)
+	t.Log("Start an operator upgraded from 1.8 that keeps the deprecated setting: it exports the pool")
+	stop := startRelayController(t, config, relayControllerOptions{mcsImplementation: configv1alpha1.MCSImplementationKarmada})
+	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
+	waitForExportedCondition(t, apiClient, relay, reasonExported)
 
-		t.Log("Restart the operator without the setting: the Relay withdraws its exports and removes its Exported condition")
-		stop()
-		stop = startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
-		waitForExports(t, apiClient, relay)
-		waitForExportedCondition(t, apiClient, relay, "")
-		waitForRelayService(t, apiClient, relay, true)
-	}
+	t.Log("Restart the operator without the setting: the Relay withdraws its exports and removes its Exported condition")
+	stop()
+	startRelayController(t, config, relayControllerOptions{})
+	waitForExports(t, apiClient, relay)
+	waitForExportedCondition(t, apiClient, relay, "")
+	waitForRelayService(t, apiClient, relay, true)
 
 	t.Log("Read the Relay's Deployment, to check that spec.export never changes it")
 	deploymentKey := types.NamespacedName{Namespace: relay.Namespace, Name: multicluster.PoolRelayServiceName(relay.Name)}

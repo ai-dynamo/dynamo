@@ -1009,7 +1009,7 @@ func TestApplyFailureWithdrawsStaleReadiness(t *testing.T) {
 	}
 }
 
-func TestWithdrawUsesVerifiedUIDAndPreservesGenerationOnFailure(t *testing.T) {
+func TestWithdrawUsesVerifiedUIDAndObservesGenerationOnlyOnSuccess(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{v1alpha1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme} {
@@ -1028,15 +1028,22 @@ func TestWithdrawUsesVerifiedUIDAndPreservesGenerationOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var deleteUID *types.UID
+	failDelete := true
 	apiClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(relay).
 		WithObjects(relay, service).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				deleteUID = (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions.UID
-				return errors.New("delete failed")
+				if failDelete {
+					return errors.New("delete failed")
+				}
+				return c.Delete(ctx, obj, opts...)
 			},
 		}).Build()
 	r := &reconciler{Client: apiClient, scheme: scheme}
+
+	t.Log("Withdraw while the API server refuses the delete: the error is returned, the delete is bound to the " +
+		"checked Service UID, and generation 3 is not observed")
 	if _, err := r.withdraw(ctx, relay, "DGDNotFound", "DGD is missing"); err == nil || !strings.Contains(err.Error(), "delete failed") {
 		t.Fatalf("expected deletion error, got %v", err)
 	}
@@ -1048,6 +1055,18 @@ func TestWithdrawUsesVerifiedUIDAndPreservesGenerationOnFailure(t *testing.T) {
 	}
 	if relay.Status.ObservedGeneration != 2 || meta.IsStatusConditionTrue(relay.Status.Conditions, "Ready") {
 		t.Fatalf("failed withdrawal acknowledged generation 3: %+v", relay.Status)
+	}
+
+	t.Log("Withdraw once the delete succeeds: generation 3 is observed")
+	failDelete = false
+	if _, err := r.withdraw(ctx, relay, "DGDNotFound", "DGD is missing"); err != nil {
+		t.Fatal(err)
+	}
+	if err := apiClient.Get(ctx, client.ObjectKeyFromObject(relay), relay); err != nil {
+		t.Fatal(err)
+	}
+	if relay.Status.ObservedGeneration != 3 {
+		t.Fatalf("successful withdrawal left observedGeneration at %d, want 3", relay.Status.ObservedGeneration)
 	}
 }
 
