@@ -9,10 +9,6 @@ you to.
 
 # vLLM sidecar
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-vllm-sidecar` connects a Dynamo worker to vLLM's native gRPC server
 (`vllm-rs`). See the [sidecar overview](../README.md) for installation.
 

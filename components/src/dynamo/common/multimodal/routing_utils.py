@@ -20,6 +20,12 @@ from typing import Any
 # (dynamo_kv_router::protocols::pad_value_for_mm_hash).
 MM_PAD_SHIFT_VALUE = 1_000_000
 MM_PAD_HASH_MASK = (1 << 30) - 1
+_CONTENT_MM_HASH_PREFIX = "content:"
+
+
+def mm_content_hash_hex(mm_hash: str) -> str:
+    """Return a vLLM content hash hex digest without its vLLM 0.35+ domain tag."""
+    return mm_hash.removeprefix(_CONTENT_MM_HASH_PREFIX)
 
 
 def pad_value_for_mm_hash(mm_hash: int) -> int:
@@ -69,7 +75,7 @@ def build_mm_routing_info_from_features(
         if f.mm_hash is None:
             continue
         # Hex hash string -> 64-bit int (matching KvRouter's u64), then pad_value.
-        mm_hash = int(f.mm_hash[:16], 16)
+        mm_hash = int(mm_content_hash_hex(f.mm_hash)[:16], 16)
         pad = pad_value_for_mm_hash(mm_hash)
         start = f.mm_position.offset
         end = min(start + f.mm_position.length, n_tokens)

@@ -305,6 +305,28 @@ def test_non_goodput_filters_predictive_throughput_policies() -> None:
     assert plan.potential_runtime_hooks[0].provider == "dynamo.planner"
 
 
+@pytest.mark.parametrize(
+    "target,expected",
+    [
+        ("time_to_first_token.p99", "latency"),
+        ("request_latency.p99", "latency"),
+        ("inter_token_latency.avg", "latency"),
+        ("output_token_throughput_per_user.p50", "throughput"),
+    ],
+)
+def test_aiperf_target_preserves_the_sweep_objective(target, expected):
+    context = _sweep_context(target=target)
+    plan = create_provider().generate_search_space({}, context)
+    assert plan.state["optimization_target"] == expected
+    assert context.goal["target"] == target
+
+
+def test_unknown_metric_reports_the_public_field():
+    target = "time_to_first_token.p101"
+    with pytest.raises(ValueError, match=rf"optimization.target.*{target}"):
+        create_provider().generate_search_space({}, _sweep_context(target=target))
+
+
 def test_pareto_goodput_uses_sla_planner_target() -> None:
     adapter = create_provider()
     context = replace(
