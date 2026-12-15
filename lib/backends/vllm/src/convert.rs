@@ -1233,7 +1233,10 @@ fn build_kv_parameters(
         // dispatches straight to a decode worker with none, expecting it to run
         // the prefill itself. Requiring one would fail every bypassed request.
         DisaggregationMode::Decode => match prefill_result {
-            None => caller_kv,
+            None => caller_kv.map(|mut params| {
+                stringify_remote_port(&mut params);
+                params
+            }),
             Some(handoff) => {
                 let mut params = handoff.disaggregated_params;
                 // The prefill handoff carries the NIXL side-channel port; normalize it
