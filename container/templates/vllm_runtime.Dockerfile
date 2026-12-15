@@ -581,6 +581,16 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
 # tool scripts referencing files not present in Dynamo's build context.
 RUN rm -rf /workspace/vllm
 
+{% if target == "runtime" %}
+# The release image ships AISim with --no-deps. Resolve the packages used by
+# Mocker and offline prediction without installing the full search stack.
+RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    uv pip install {{ pip_target }} \
+        "pandas==2.3.3" "plotly==6.9.0" "kubernetes==32.0.1" && \
+    {{ python_executable }} -c 'import aisim_core.sdk.backends.base_backend, aisim.replay.dashboard, dynamo.replay.simulation'
+{% endif %}
+
 {% if device == "cuda" %}
 # Transitional: this exists only until no upstream brings these in.
 # The permanent statement of what may ship is
