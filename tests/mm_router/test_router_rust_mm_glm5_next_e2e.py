@@ -56,6 +56,10 @@ to image content: it keeps every block from the first such value on out of
 its index, and every image prompt here holds one in its first block. The
 SGLang tests skip on those builds; the skip reason names the change that
 restores exact routing.
+
+vLLM builds whose GLM-5-Next processor is Rust-only (vLLM 0.35.0 and later)
+refuse images on the in-process worker, so the vLLM tests skip on them; the
+skip reason names the change that restores them.
 """
 
 from __future__ import annotations
@@ -402,6 +406,14 @@ def start_glm_mm_services(
         if sglang_has_wide_mm_pad_values():
             # The router drops image blocks from wide-pad sources (#17126).
             pytest.skip("exact SGLang image routing needs #17082")
+    elif backend == "vllm":
+        # Deferred so that collection never imports vLLM.
+        from vllm.models.glm5next.common import multimodal as glm5next_mm
+
+        # This processor refuses every request with media unless vLLM's Rust
+        # frontend renders it, which the in-process worker does not do.
+        if hasattr(glm5next_mm, "Glm5NextProfilingProcessor"):
+            pytest.skip("GLM-5-Next images on the in-process vLLM worker need #20338")
 
     namespace = f"router-rust-mm-glm-{backend}"
     with reserved_ports(count=4, start_port=12000) as ports:
