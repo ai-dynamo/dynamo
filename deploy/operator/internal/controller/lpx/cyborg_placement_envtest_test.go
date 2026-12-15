@@ -89,9 +89,8 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 	require.Empty(t, floating.Labels[cyborgFabricPodLabel])
 }
 
-// TestLPXCyborgPlacementWaitsForItsStageWrite checks that a placement pass reads a
-// Pod list that has the stage writes of the earlier passes, also when the Pod cache
-// has not observed them yet.
+// TestLPXCyborgPlacementWaitsForItsStageWrite checks that a placement pass sees the
+// stage writes of earlier passes before the Pod cache has observed them.
 func TestLPXCyborgPlacementWaitsForItsStageWrite(t *testing.T) {
 	ctx := t.Context()
 

@@ -78,11 +78,8 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 	return nil
 }
 
-// newGraphClient returns the client of the reconciler: it reads through reader,
-// and a read waits until reader has observed the earlier writes of this client.
-// The Pod list of a Cyborg placement pass must have the stages that earlier passes
-// wrote: a Pod whose stage the list misses holds no rank, and an other Pod of
-// that rank would get a stage while the first one runs with its own.
+// newGraphClient returns the reconciler client: it reads through reader, and a read
+// waits until reader has observed this client's earlier writes, such as Pod stages.
 func newGraphClient(config *rest.Config, options client.Options, reader cache.Cache) (client.Client, error) {
 	options.Cache = &client.CacheOptions{Reader: reader, EnableReadYourWritesConsistency: new(true)}
 	return client.New(config, options)
