@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument
 
 if not torch.cuda.is_available():
     pytest.skip(
@@ -973,6 +973,7 @@ class TestGenerateLocally:
         handler.additional_metrics = None
         handler.max_seq_len = None
         handler.default_sampling_params = MockSamplingParams()
+        handler.engine.get_health_check_fatal_error.return_value = None
         return handler
 
     def _make_mock_generation_result(self, prompt_logprobs=None):
@@ -1536,18 +1537,39 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
+        with pytest.raises(HttpError) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
+        assert exc_info.value.__cause__ is error
+        handler._initiate_shutdown.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    async def test_presubmit_value_error_after_engine_death_is_fatal(self):
+        """A pre-submit ValueError after executor death stays fatal instead of returning 400."""
+        handler = self._make_handler()
+        handler.engine.get_health_check_fatal_error.return_value = RuntimeError(
+            "CUDA error: unspecified launch failure"
+        )
+        error = ValueError("fatal background executor error")
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
         chunks = [
             chunk
             async for chunk in handler.generate_locally(request, self._make_context())
         ]
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
-        handler._initiate_shutdown.assert_not_awaited()
+        assert chunks == [{"finish_reason": {"error": str(error)}, "token_ids": []}]
+        handler._initiate_shutdown.assert_awaited_once_with(error)
 
     @pytest.mark.asyncio
     async def test_bind_compatible_presubmit_type_error_is_request_local(self):
@@ -1575,17 +1597,13 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        chunks = [
-            chunk
-            async for chunk in handler.generate_locally(request, self._make_context())
-        ]
+        with pytest.raises(HttpError) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
+        assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
