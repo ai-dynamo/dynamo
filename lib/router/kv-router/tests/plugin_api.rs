@@ -96,15 +96,20 @@ impl RequestClassifier for ContractClassifier {
         let progress: &RequestProgress = request.progress();
         let _: Option<&[u32]> = progress.prompt_tokens();
         let _: Vec<u32> = progress.output_tokens();
+        let _: Option<&[u32]> = progress.mm_routing_tokens();
+        let _: &[u64] = progress.mm_block_hashes(0);
         let _: Option<tokio::time::Instant> = request.due_at();
         Ok(request)
     }
 
     fn required_request_inputs(&self) -> RequestInputs {
-        let inputs =
-            RequestInputs::NONE | RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS;
+        let inputs = RequestInputs::NONE
+            | RequestInputs::PROMPT_TOKENS
+            | RequestInputs::OUTPUT_TOKENS
+            | RequestInputs::MM_ROUTING_INFO;
         assert!(inputs.contains(RequestInputs::PROMPT_TOKENS));
         assert!(inputs.contains(RequestInputs::OUTPUT_TOKENS));
+        assert!(inputs.contains(RequestInputs::MM_ROUTING_INFO));
         RequestInputs::NONE
     }
 

@@ -15,10 +15,16 @@ const REPLY_SINGLE_CHOICE_STOP: u8 = 1;
 const REPLY_OTHER: u8 = 2;
 const REPLY_TOOL_CALL: u8 = 3;
 
+struct MmRoutingInfo {
+    tokens: Box<[u32]>,
+    block_hashes: Vec<Vec<u64>>,
+}
+
 struct TokenHistory {
     inputs: RequestInputs,
     prompt: OnceLock<Arc<Vec<u32>>>,
     initial_prompt_len: OnceLock<usize>,
+    mm: OnceLock<Box<MmRoutingInfo>>,
     output: Mutex<Vec<u32>>,
 }
 
@@ -71,6 +77,7 @@ impl RequestProgress {
                 inputs: request_inputs,
                 prompt: OnceLock::new(),
                 initial_prompt_len: OnceLock::new(),
+                mm: OnceLock::new(),
                 output: Mutex::new(Vec::new()),
             })
         });
@@ -150,6 +157,24 @@ impl RequestProgress {
             .map(|prompt| prompt.as_slice())
     }
 
+    /// Unpadded routing tokens from the original multimodal prompt, stable across retries.
+    /// `None` for text or when [`RequestInputs::MM_ROUTING_INFO`] was not requested.
+    /// An empty slice signals media without a usable routing prompt.
+    pub fn mm_routing_tokens(&self) -> Option<&[u32]> {
+        Some(&self.observed.tokens.as_deref()?.mm.get()?.tokens)
+    }
+
+    /// Extra media identities for a routing block, in prompt order. The routing
+    /// tokens themselves can also encode media identity.
+    pub fn mm_block_hashes(&self, block: usize) -> &[u64] {
+        self.observed
+            .tokens
+            .as_deref()
+            .and_then(|tokens| tokens.mm.get())
+            .and_then(|mm| mm.block_hashes.get(block))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Full cloned snapshot of streamed primary-choice (`index == 0`) output token IDs
     /// observed so far when the classifier declared [`RequestInputs::OUTPUT_TOKENS`]. Empty
     /// when not requested.
@@ -225,6 +250,23 @@ impl RequestProgressUpdater {
             let mut output = tokens.output.lock();
             output.clear();
             output.extend_from_slice(replayed);
+        }
+    }
+
+    pub(crate) fn observe_mm_routing_info(
+        &self,
+        routing_tokens: &[u32],
+        block_hashes: impl Iterator<Item = Vec<u64>>,
+    ) {
+        if let Some(tokens) = self.observed.tokens.as_deref()
+            && tokens.inputs.contains(RequestInputs::MM_ROUTING_INFO)
+        {
+            tokens.mm.get_or_init(|| {
+                Box::new(MmRoutingInfo {
+                    tokens: routing_tokens.into(),
+                    block_hashes: block_hashes.collect(),
+                })
+            });
         }
     }
 

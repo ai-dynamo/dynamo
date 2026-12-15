@@ -207,7 +207,16 @@ impl SharedState {
         }
     }
 
-    fn block_hashes(&self, tokens: &[u32], prefix: &[u64]) -> Vec<u64> {
+    fn reusable_prompt(progress: &RequestProgress, routing_tokens: usize) -> Option<&[u32]> {
+        match progress.mm_routing_tokens() {
+            Some(ids) => (!ids.is_empty() && ids.len() <= routing_tokens).then_some(ids),
+            None => progress
+                .prompt_tokens()
+                .filter(|ids| ids.len() == routing_tokens),
+        }
+    }
+
+    fn block_hashes(&self, tokens: &[u32], prefix: &[u64], progress: &RequestProgress) -> Vec<u64> {
         let Some(limit) = self
             .config
             .max_history_tokens_per_session
@@ -219,8 +228,14 @@ impl SharedState {
         tokens
             .chunks_exact(self.block_size)
             .take(limit.saturating_sub(prefix.len()))
-            .map(|block| {
-                let hash = self.hash_builder.hash_one((parent, block));
+            .enumerate()
+            .map(|(index, block)| {
+                let media = progress.mm_block_hashes(prefix.len() + index);
+                let hash = if media.is_empty() {
+                    self.hash_builder.hash_one((parent, block))
+                } else {
+                    self.hash_builder.hash_one((parent, block, media))
+                };
                 parent = Some(hash);
                 hash
             })
@@ -228,10 +243,7 @@ impl SharedState {
     }
 
     fn output_hashes(&self, meta: &RequestMeta, progress: &RequestProgress) -> Vec<u64> {
-        let Some(prompt) = progress
-            .prompt_tokens()
-            .filter(|ids| ids.len() == meta.routing_tokens)
-        else {
+        let Some(prompt) = Self::reusable_prompt(progress, meta.routing_tokens) else {
             return Vec::new();
         };
         let covered = meta.prompt_hashes.len() * self.block_size;
@@ -243,7 +255,7 @@ impl SharedState {
         // Take one snapshot after retry reconciliation. Output may finish the prompt's last block.
         let mut output = progress.output_tokens();
         output.splice(..0, prompt[covered..].iter().copied());
-        self.block_hashes(&output, &meta.prompt_hashes)
+        self.block_hashes(&output, &meta.prompt_hashes, progress)
     }
 
     fn capacity(&self, snapshot: &WorkerCapacitySnapshot) -> f64 {
@@ -301,7 +313,7 @@ impl RequestClassifier for DuruClassifier {
     }
 
     fn required_request_inputs(&self) -> RequestInputs {
-        RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
+        RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS | RequestInputs::MM_ROUTING_INFO
     }
 
     fn classify(
@@ -321,15 +333,12 @@ impl RequestClassifier for DuruClassifier {
         let session_id = session.session_id().to_owned();
         let session_final = session.session_final() == Some(true);
         let progress = request.progress();
-        let prompt_tokens = progress
-            .prompt_tokens()
+        let prompt = SharedState::reusable_prompt(progress, info.isl_tokens());
+        let prompt_tokens = prompt
+            .or_else(|| progress.prompt_tokens())
             .map_or_else(|| progress.context_tokens(), <[u32]>::len);
-        // A length mismatch can indicate multimodal expansion or padding. Token IDs
-        // alone do not identify the media, so skip reuse credit for that prompt.
-        let prompt_hashes = progress
-            .prompt_tokens()
-            .filter(|ids| ids.len() == info.isl_tokens())
-            .map_or_else(Vec::new, |ids| self.inner.block_hashes(ids, &[]));
+        let prompt_hashes =
+            prompt.map_or_else(Vec::new, |ids| self.inner.block_hashes(ids, &[], progress));
         let registration = RequestRegistration::new(
             request_id.to_owned(),
             session_id.clone(),
@@ -901,21 +910,30 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn standalone_block_history_credits_only_uncached_work() {
-        check_streamed_turn(false, 33).await;
+        check_streamed_turn(false, 33, None).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn aborted_turn_credits_generated_output() {
-        check_streamed_turn(true, 33).await;
+        check_streamed_turn(true, 33, None).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn routing_padding_does_not_hide_short_replies_or_earn_prefix_credit() {
-        check_streamed_turn(false, 64).await;
-        check_streamed_turn(true, 64).await;
+        check_streamed_turn(false, 64, None).await;
+        check_streamed_turn(true, 64, None).await;
     }
 
-    async fn check_streamed_turn(abort: bool, routing_tokens: usize) {
+    #[tokio::test(start_paused = true)]
+    async fn multimodal_history_preserves_text_and_stops_at_changed_media() {
+        // The last block spans the original prompt and its generated output.
+        check_streamed_turn(false, 48, Some((2, 42))).await;
+        check_streamed_turn(true, 48, Some((2, 42))).await;
+        check_streamed_turn(false, 48, Some((2, 99))).await;
+        check_streamed_turn(false, 48, Some((1, 99))).await;
+    }
+
+    async fn check_streamed_turn(abort: bool, routing_tokens: usize, media: Option<(usize, u64)>) {
         use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
         use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
         use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
@@ -928,7 +946,9 @@ mod tests {
         });
         assert_eq!(
             classifier.required_request_inputs(),
-            RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
+            RequestInputs::PROMPT_TOKENS
+                | RequestInputs::OUTPUT_TOKENS
+                | RequestInputs::MM_ROUTING_INFO
         );
         let shared = Arc::clone(&classifier.inner);
         let cancel = CancellationToken::new();
@@ -954,7 +974,14 @@ mod tests {
         // Fifteen output tokens complete the block started by the 33rd prompt token.
         let mut first = scheduler.begin_request_lifecycle("r1").unwrap().unwrap();
         first.observe_context_tokens(33);
-        first.observe_prompt_tokens(&Arc::new((0..33).collect()));
+        let raw_len = if media.is_some() { 20 } else { 33 };
+        first.observe_prompt_tokens(&Arc::new((0..raw_len).collect()));
+        if let Some((block, _)) = media {
+            first.observe_mm_routing_info(
+                &(0..33).collect::<Vec<_>>(),
+                (0..3).map(|i| if i == block { vec![42] } else { vec![] }),
+            );
+        }
         scheduler
             .schedule_request_admitted(turn("r1", routing_tokens))
             .await
@@ -965,6 +992,12 @@ mod tests {
         // Classify the continuation before its predecessor has completed.
         let mut second = scheduler.begin_request_lifecycle("r2").unwrap().unwrap();
         second.observe_prompt_tokens(&Arc::new((0..64).collect()));
+        if let Some((block, image)) = media {
+            second.observe_mm_routing_info(
+                &(0..64).collect::<Vec<_>>(),
+                (0..4).map(|i| if i == block { vec![image] } else { vec![] }),
+            );
+        }
         let request = turn("r2", 64);
         let queued = tokio::spawn({
             let scheduler = Arc::clone(&scheduler);
@@ -1004,7 +1037,12 @@ mod tests {
             shared.state.lock().ta.requests["r2"]
                 .meta
                 .standalone_cached_tokens,
-            if routing_tokens == 33 { 48 } else { 0 }
+            match media {
+                Some((_, 42)) => 48,
+                Some((block, _)) => block * 16,
+                None if routing_tokens == 33 => 48,
+                None => 0,
+            }
         );
         cancel.cancel();
     }

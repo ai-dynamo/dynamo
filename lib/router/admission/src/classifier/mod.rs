@@ -301,6 +301,9 @@ impl RequestInputs {
     /// Streamed primary-choice output token IDs, readable through
     /// [`RequestProgress::output_tokens`].
     pub const OUTPUT_TOKENS: Self = Self(1 << 1);
+    /// Unpadded multimodal routing tokens and per-block media identities.
+    /// See [`RequestProgress::mm_routing_tokens`] and [`RequestProgress::mm_block_hashes`].
+    pub const MM_ROUTING_INFO: Self = Self(1 << 2);
 
     #[inline]
     pub const fn is_empty(self) -> bool {

@@ -482,6 +482,19 @@ impl RequestLifecycle {
         self.progress_updater.observe_prompt_tokens(token_ids);
     }
 
+    /// Supply the original unpadded routing prompt and media hashes before classification.
+    /// The iterator is consumed only on the first observation by an opted-in classifier.
+    pub fn observe_mm_routing_info(
+        &mut self,
+        routing_tokens: &[u32],
+        block_hashes: impl Iterator<Item = Vec<u64>>,
+    ) {
+        if self.phase != LifecyclePhase::Terminal {
+            self.progress_updater
+                .observe_mm_routing_info(routing_tokens, block_hashes);
+        }
+    }
+
     /// Append streamed primary-choice output token IDs when the installed classifier opted into
     /// [`RequestInputs::OUTPUT_TOKENS`].
     pub fn observe_output_token_ids(&mut self, token_ids: &[u32]) {
@@ -1498,6 +1511,56 @@ mod tests {
                 Some(RecordedEvent::Completed(id.to_string(), worker2, Some(4)))
             );
             assert!(event_rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mm_routing_is_opt_in_and_keeps_the_initial_prompt_on_retry() {
+        for enabled in [false, true] {
+            let inputs = if enabled {
+                RequestInputs::MM_ROUTING_INFO
+            } else {
+                RequestInputs::PROMPT_TOKENS
+            };
+            let rt = RequestClassifierRuntime::new(
+                Box::new(TokenInputClassifier {
+                    inputs,
+                    events: None,
+                }),
+                CancellationToken::new(),
+            );
+            let mut lc = rt.begin_request("mm").unwrap();
+            lc.observe_mm_routing_info(
+                &[999_001, 2],
+                std::iter::once_with(|| {
+                    assert!(enabled);
+                    vec![999_002]
+                }),
+            );
+            let classified = rt
+                .classify_with(
+                    request(4, 0).with_request_id("mm"),
+                    &WorkerInputRows::empty(),
+                )
+                .await
+                .unwrap();
+            let progress = classified.progress();
+            lc.prepare_retry();
+            lc.observe_mm_routing_info(
+                &[1, 2, 3],
+                std::iter::once_with(|| panic!("duplicated routing data")),
+            );
+            assert_eq!(
+                progress.mm_routing_tokens(),
+                enabled.then_some(&[999_001, 2][..])
+            );
+            assert_eq!(
+                progress.mm_block_hashes(0),
+                if enabled { &[999_002][..] } else { &[] }
+            );
+            assert!(progress.mm_block_hashes(1).is_empty());
+            assert_eq!(progress.context_tokens(), 4);
+            assert!(!format!("{progress:?}").contains("99900"));
         }
     }
 

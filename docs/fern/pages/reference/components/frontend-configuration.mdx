@@ -665,7 +665,9 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 
 #### Duru prefix history
 
-Duru hashes complete blocks of prompt and generated token IDs within each session. Use prefix credit for text-only sessions with a fixed LoRA adapter and cache namespace. Token IDs alone cannot distinguish different images, adapters, or cache namespaces. For other workloads, set `max_history_tokens_per_session` to `0` to disable prefix credit.
+Duru hashes complete blocks of prompt and generated tokens within each session. For multimodal prompts, Duru uses the expanded routing tokens without padding and includes any media hashes for each block. A change in media stops reuse at the first affected block. If a multimodal request lacks a usable routing prompt, Duru skips prefix credit for that turn.
+
+Keep the LoRA adapter and cache namespace fixed within a session. If either changes, start a new session or set `max_history_tokens_per_session` to `0` to disable prefix credit.
 
 Set `request_classifier.parameters.max_history_tokens_per_session` to limit the distinct prefix blocks Duru remembers for each session. The default is 100,000,000 tokens, rounded down to whole KV blocks. A value smaller than one block disables prefix credit.
 
