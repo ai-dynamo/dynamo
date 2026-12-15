@@ -3,13 +3,17 @@
 
 """Focused tests for cancellation response validation."""
 
+import threading
+import time
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 import requests
 
 from tests.fault_tolerance.cancellation.utils import (
     CancellableRequest,
+    poll_for_pattern,
     read_streaming_responses,
 )
 
@@ -28,9 +32,17 @@ class _StreamingResponse:
 
     def __init__(self, *lines: bytes):
         self._lines = lines
+        self.stream_closed = False
 
     def iter_lines(self) -> Iterator[bytes]:
-        yield from self._lines
+        try:
+            yield from self._lines
+        finally:
+            # urllib3 closes the connection at this point.
+            self.stream_closed = True
+
+    def close(self) -> None:
+        pass
 
 
 def _request_with_stream(*lines: bytes) -> CancellableRequest:
@@ -85,3 +97,72 @@ def test_drained_stream_accepts_generated_content():
         drain=True,
         require_content=True,
     )
+
+
+def _event(content: str) -> bytes:
+    return (
+        b'data: {"choices":[{"delta":{"content":"'
+        + content.encode()
+        + b'"},"finish_reason":null}]}'
+    )
+
+
+def test_partial_read_keeps_stream_open_until_cancel():
+    """Returning after expected_count must not disconnect the request."""
+    request = _request_with_stream(_event("a"), _event("b"), b"data: [DONE]")
+    response = request.response
+
+    read_streaming_responses(request, expected_count=1)
+    assert not response.stream_closed
+
+    # A second read continues the same stream instead of restarting it.
+    read_streaming_responses(request, expected_count=1)
+    assert not response.stream_closed
+
+    request.cancel()
+    assert response.stream_closed
+
+
+def test_poll_for_pattern_resumes_after_matched_line(tmp_path):
+    """A later line from the same read stays visible to the next poll."""
+    log_path = tmp_path / "worker.log"
+    log_path.write_text("New SGLang Request ID: x\nAborted Request ID: y\n")
+    process = SimpleNamespace(log_path=str(log_path))
+
+    request_id, offset = poll_for_pattern(
+        process, "New SGLang Request ID: ", match_type="contains", max_wait_ms=50
+    )
+    assert request_id == "x"
+
+    aborted_id, _ = poll_for_pattern(
+        process,
+        "Aborted Request ID: ",
+        log_offset=offset,
+        match_type="contains",
+        max_wait_ms=50,
+    )
+    assert aborted_id == "y"
+
+
+def test_poll_for_pattern_waits_for_complete_line(tmp_path):
+    """A half-written line is not matched until its newline arrives."""
+    log_path = tmp_path / "worker.log"
+    log_path.write_text("New Request ID: abc")
+    process = SimpleNamespace(log_path=str(log_path))
+
+    def finish_line() -> None:
+        time.sleep(0.05)
+        with open(log_path, "a") as log:
+            log.write("def\n")
+
+    writer = threading.Thread(target=finish_line)
+    writer.start()
+    try:
+        request_id, offset = poll_for_pattern(
+            process, "New Request ID: ", match_type="contains", max_wait_ms=1000
+        )
+    finally:
+        writer.join()
+
+    assert request_id == "abcdef"
+    assert offset == len(log_path.read_text())
