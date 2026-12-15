@@ -1221,6 +1221,18 @@ mod request_log {
     /// on the test's current-thread runtime, so a thread-local default subscriber sees
     /// every event the request path emits.
     pub fn capture() -> (Arc<Captured>, tracing::subscriber::DefaultGuard) {
+        // With at most one live dispatcher, tracing-core registers a new callsite without
+        // its dispatcher lock, so another test's thread can store a stale `never` interest
+        // after the rebuild below. Two dispatchers that live for the whole process keep
+        // every registration on the locked path.
+        static KEEP_LOCKED_REGISTRATION: std::sync::OnceLock<[tracing::Dispatch; 2]> =
+            std::sync::OnceLock::new();
+        KEEP_LOCKED_REGISTRATION.get_or_init(|| {
+            [
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            ]
+        });
         let captured = Arc::new(Captured::default());
         let guard = tracing::subscriber::set_default(
             tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
