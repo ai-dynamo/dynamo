@@ -18,7 +18,6 @@ from tests.hf_cache import (
     _enable_offline_with_mistral_patch,
     _restore_models_dir_env,
 )
-from tests.mm_router.compat import skip_incompatible_glm_items
 from tests.utils.collection_env_guard import (
     collection_env_guard_disabled,
     diff_collection_env,
@@ -727,7 +726,10 @@ def pytest_collection_modifyitems(config, items):
             config.hook.pytest_deselected(items=deselected)
             items[:] = keep
 
-    skip_incompatible_glm_items(config, items)
+    if any(item.path.name == "test_router_rust_mm_glm5_next_e2e.py" for item in items):
+        importlib.import_module("tests.mm_router.compat").skip_incompatible_glm_items(
+            config, items
+        )
 
     # Write test metadata for the GPU orchestrator to read.
     if vram_limit is not None and not config.option.collectonly:

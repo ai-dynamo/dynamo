@@ -62,6 +62,8 @@ raise SystemExit(pytest.main(sys.argv[1:]))
             "tests.conftest",
             "-c",
             str(root / "pyproject.toml"),
+            "-o",
+            f"cache_dir={tmp_path / '.pytest_cache'}",
             "-m",
             "sglang",
             "-rs",

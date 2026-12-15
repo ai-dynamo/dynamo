@@ -19,8 +19,19 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("rust_only", [True, False])
-@pytest.mark.parametrize("model_kind", ["remote_glm", "local_glm", "local_qwen"])
+@pytest.mark.parametrize(
+    "model_kind,rust_only",
+    [
+        ("remote_glm", True),
+        ("remote_glm", False),
+        ("local_glm", True),
+        ("local_glm", False),
+        ("local_qwen", True),
+        ("ngc_glm", True),
+        ("ngc_glm", False),
+        ("ngc_qwen", True),
+    ],
+)
 @pytest.mark.parametrize(
     "script",
     [
@@ -45,7 +56,7 @@ def test_glm_launcher_checks_processor_before_workers(
     if model_kind != "remote_glm":
         checkpoint = tmp_path / (
             "current"
-            if model_kind == "local_glm"
+            if model_kind.endswith("glm")
             else "glm-5.3-flash-comparison/Qwen3-VL"
         )
         checkpoint.mkdir(parents=True)
@@ -54,13 +65,23 @@ def test_glm_launcher_checks_processor_before_workers(
                 {
                     "architectures": [
                         "Glm5NextForConditionalGeneration"
-                        if model_kind == "local_glm"
+                        if model_kind.endswith("glm")
                         else "Qwen3VLForConditionalGeneration"
                     ]
                 }
             )
         )
         model = str(checkpoint)
+        if model_kind.startswith("ngc_"):
+            common = tmp_path / "dynamo/common"
+            common.mkdir(parents=True)
+            (common / "__init__.py").write_text("")
+            (common / "model_fetch.py").write_text(
+                "async def fetch_model(remote_name, ignore_weights=False):\n"
+                "    assert remote_name.startswith('ngc://') and ignore_weights\n"
+                f"    return {str(checkpoint)!r}\n"
+            )
+            model = "ngc://example/team/model:1"
     root = Path(__file__).parents[2]
     (tmp_path / "python").symlink_to(sys.executable)
     env = {
@@ -74,7 +95,7 @@ def test_glm_launcher_checks_processor_before_workers(
     }
     launcher = root / "examples/backends/vllm/launch" / script
     result = subprocess.run(
-        ["bash", str(launcher), "--model", model],
+        ["bash", str(launcher), "--model", model, "--hf-token"],
         env=env,
         capture_output=True,
         text=True,
@@ -84,7 +105,7 @@ def test_glm_launcher_checks_processor_before_workers(
     )
     assert result.returncode != 0
     assert "launching vLLM worker" not in result.stdout
-    if rust_only and model_kind != "local_qwen":
+    if rust_only and not model_kind.endswith("qwen"):
         assert "GLM-5.3-Flash images are not supported" in result.stderr
         assert "DYN_SYSTEM_PORT1" not in result.stderr
     else:

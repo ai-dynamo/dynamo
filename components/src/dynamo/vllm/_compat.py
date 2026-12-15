@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import asyncio
 import importlib
 import json
 from pathlib import Path
@@ -23,8 +24,11 @@ def glm5next_image_skip_reason() -> str | None:
 
 
 def check_glm5next_image_support(
-    model: str, *, revision: str | None = None, token: str | None = None
+    model: str, *, revision: str | None = None, token: bool | str | None = None
 ) -> None:
+    if model.startswith("ngc://"):
+        model_fetch = importlib.import_module("dynamo.common.model_fetch")
+        model = asyncio.run(model_fetch.fetch_model(model, ignore_weights=True))
     if Path(model).is_dir():
         config_path = Path(model) / "config.json"
     elif model.casefold() == "zai-org/glm-5.3-flash" and revision is None:
@@ -55,7 +59,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--revision")
-    parser.add_argument("--hf-token")
+    parser.add_argument("--hf-token", nargs="?", const=True)
     args, _ = parser.parse_known_args()
     check_glm5next_image_support(
         args.model, revision=args.revision, token=args.hf_token
