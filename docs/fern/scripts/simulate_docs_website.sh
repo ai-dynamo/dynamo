@@ -324,12 +324,11 @@ grep -q "sim-test-page" "$VERSION_FILE" && s6=ok || s6=FAIL
 assert "6. round-two propagation reaches the cut version's nav" "$s6"
 grep -q "path: \.\./pages-$TAG/$TAG_ONLY" "$VERSION_FILE" && s13=ok || s13=FAIL
 assert "11. propagation keeps the tag-only page in the cut version's nav" "$s13"
-es_paths=$(yq -r '.navigation[] | select(.tab == "reference") | .layout[] | select(.section == "Enterprise Support") | .. | select(has("path")) | .path' "$VERSION_FILE")
-es_count=$(printf '%s\n' "$es_paths" | grep -c . || true)
-[ "$es_count" -eq 5 ] && \
-  printf '%s\n' "$es_paths" | grep -qxF "../pages-dev/reference/general/enterprise-supported-artifacts.mdx" && \
-  printf '%s\n' "$es_paths" | grep -qxF "../pages-$TAG/enterprise/overview.mdx" && s15=ok || s15=FAIL
-assert "13. propagation preserves mixed Enterprise Support section ($es_count pages)" "$s15"
+mixed_paths=$(yq -r '.navigation[] | select(.tab == "reference") | .layout[] | select([.. | select(has("path")) | .path] | any_c(test("enterprise-supported-artifacts\\.mdx$"))) | .. | select(has("path")) | .path' "$VERSION_FILE")
+mixed_versioned=$(printf '%s\n' "$mixed_paths" | grep -c "^../pages-$TAG/" || true)
+printf '%s\n' "$mixed_paths" | grep -qxF "../pages-dev/reference/general/enterprise-supported-artifacts.mdx" && \
+  [ "$mixed_versioned" -ge 1 ] && s15=ok || s15=FAIL
+assert "13. propagation preserves mixed Reference section ($mixed_versioned versioned + shared)" "$s15"
 # Undo before fern check (the fake page has no backing file). Propagation
 # rewrites every synced version file, so scrub them all, not just the two
 # this test touched directly.

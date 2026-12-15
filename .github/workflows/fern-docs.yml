@@ -523,10 +523,10 @@ jobs:
             # touching them is pure churn. This stays inert until the first tag
             # is cut after the tab restructure.
             if [ "$(yq '[.navigation[]? | select(.tab? == "reference") | .layout[]? | select([.. | select(has("path")) | .path] | (length > 0 and all_c(test("/pages-dev/reference/general/"))))] | length' "$vfile")" != "0" ]; then
-              # Match the extraction predicate (all_c, not any_c) when stripping
-              # shared entries: mixed sections like Enterprise Support contain
-              # one shared reference/general/ page alongside versioned pages and
-              # must be preserved in released version navs.
+              # Strip only entries whose pages are all shared reference/general/
+              # pages, matching the extraction predicate above. Mixed sections
+              # such as Enterprise Support combine one shared page with versioned
+              # pages, so they stay in released version navs.
               ENTRIES=/tmp/reference_general_entries.yml \
                 yq -i '(.navigation[] | select(.tab == "reference") | .layout) |=
                        (load(strenv(ENTRIES))
