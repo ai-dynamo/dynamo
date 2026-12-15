@@ -16,22 +16,34 @@ except ImportError:  # Older TRT-LLM releases do not define it.
 
 # Temporary workaround until TRT-LLM preserves a typed error or code across the
 # executor boundary. The guided-decoding prefix alone also covers engine bugs.
-# Recognize only xgrammar's unsupported schema type and unclosed character class.
+# Recognize only verified xgrammar compile rejections of the request's schema,
+# regex or grammar; other text from the same files, such as internal check
+# failures, stays a server error.
 _COMPILATION_REJECTION = re.compile(
-    r"^Guided decoding error: (?:\[\d{2}:\d{2}:\d{2}\] )?(?:[^\n]*[/\\])?"
-    r'(?:json_schema_converter\.cc:\d+: Unsupported type "[^"\n]*"'
-    r"|regex_converter\.cc:\d+: Regex parsing error at position \d+: Unclosed '\[')$"
+    r"^Guided decoding error: (?:\[\d{2}:\d{2}:\d{2}\] )?(?:\S*[/\\])?"
+    r"(?:json_schema_converter\.cc:\d+: (?="
+    r'Unsupported type "[^"\n]*"$'
+    r"|Cannot find field [^\n]+ in #[^\n]*$"
+    r"|Invalid range: minimum greater than maximum$"
+    r"|minLength \d+ is greater than maxLength \d+$"
+    r"|minItems is greater than maxItems: \d+ > \d+$"
+    r"|enum array must not be empty$)"
+    r"|regex_converter\.cc:\d+: (?=Regex parsing error at position \d+: )"
+    r"|grammar_parser\.cc:\d+: (?=EBNF parser error at line \d+, column \d+: ))"
+    r"(?P<diagnostic>[^\n]+)"
 )
 
 
 def guided_decoding_error_to_invalid_argument(error_msg: str) -> InvalidArgument | None:
     """Classify known compiler diagnostics; leave ambiguous failures as server errors.
 
-    Call only before output begins. Compiler locations may include an absolute
-    path, and xgrammar may append a stack trace after the diagnostic line.
+    Call only before output begins. The returned message keeps the diagnostic
+    and drops xgrammar's timestamp, source location and any stack trace; the
+    caller logs the full message.
     """
-    if _COMPILATION_REJECTION.fullmatch(error_msg.partition("\n")[0]):
-        return InvalidArgument(error_msg)
+    match = _COMPILATION_REJECTION.fullmatch(error_msg.partition("\n")[0])
+    if match:
+        return InvalidArgument(f"Guided decoding error: {match['diagnostic']}")
     return None
 
 

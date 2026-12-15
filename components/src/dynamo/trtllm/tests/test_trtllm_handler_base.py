@@ -1977,6 +1977,19 @@ class TestGenerateLocally:
                 "Guided decoding error: [12:00:00] regex_converter.cc:1: "
                 "Internal matcher failure"
             ),
+            RequestError(
+                "Guided decoding error: [12:00:00] json_schema_converter.cc:1: "
+                "Check failed: (it != end()) is false"
+            ),
+            RequestError(
+                "Guided decoding error: Request 7 failed to accept last new token: "
+                "[12:00:00] /project/cpp/json_schema_converter.cc:4950: "
+                "Cannot find field $defs in #/$defs/missing"
+            ),
+            RequestError(
+                "Guided decoding error: [12:00:00] grammar_parser.cc:1: "
+                "Internal parser failure"
+            ),
         ],
         ids=[
             "fatal-error",
@@ -1985,6 +1998,9 @@ class TestGenerateLocally:
             "guided-token-error",
             "schema-internal-error",
             "regex-internal-error",
+            "schema-check-failed",
+            "wrapped-schema-rejection",
+            "grammar-internal-error",
         ],
     )
     async def test_error_during_iteration_keeps_existing_handling(self, error):
@@ -2113,18 +2129,61 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
-        "error_msg",
+        "error_msg,expected",
         [
-            'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
-            "Guided decoding error: [12:00:00] regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
-            'Guided decoding error: [12:00:00] /project/xgrammar/cpp/json_schema_converter.cc:902: Unsupported type "invalid_type"\nStack trace:\n...',
-            "Guided decoding error: [12:00:00] /project/xgrammar/cpp/regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['\nStack trace:\n...",
+            (
+                'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
+                'Guided decoding error: Unsupported type "invalid_type"',
+            ),
+            (
+                "Guided decoding error: [12:00:00] regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
+                "Guided decoding error: Regex parsing error at position 11: Unclosed '['",
+            ),
+            (
+                'Guided decoding error: [12:00:00] /project/xgrammar/cpp/json_schema_converter.cc:902: Unsupported type "invalid_type"\nStack trace:\n...',
+                'Guided decoding error: Unsupported type "invalid_type"',
+            ),
+            (
+                "Guided decoding error: [12:00:00] /project/xgrammar/cpp/regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['\nStack trace:\n...",
+                "Guided decoding error: Regex parsing error at position 11: Unclosed '['",
+            ),
+            (
+                "Guided decoding error: [04:03:41] json_schema_converter.cc:4950: Cannot find field $defs in #/$defs/missing",
+                "Guided decoding error: Cannot find field $defs in #/$defs/missing",
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4950: Cannot find field $defs in #/$defs/missing\nStack trace:\n...",
+                "Guided decoding error: Cannot find field $defs in #/$defs/missing",
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4944: minLength 5 is greater than maxLength 1",
+                "Guided decoding error: minLength 5 is greater than maxLength 1",
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/regex_converter.cc:83: Regex parsing error at position 5: The parenthesis is not closed.",
+                "Guided decoding error: Regex parsing error at position 5: The parenthesis is not closed.",
+            ),
+            (
+                'Guided decoding error: [04:03:41] /project/cpp/grammar_parser.cc:820: EBNF parser error at line 1, column 10: Rule "foo" is not defined',
+                'Guided decoding error: EBNF parser error at line 1, column 10: Rule "foo" is not defined',
+            ),
         ],
-        ids=["invalid-schema", "malformed-regex", "schema-path", "regex-path"],
+        ids=[
+            "invalid-schema",
+            "malformed-regex",
+            "schema-path",
+            "regex-path",
+            "missing-ref",
+            "missing-ref-path",
+            "schema-length-range",
+            "unclosed-group",
+            "ebnf-undefined-rule",
+        ],
     )
     async def test_guided_decoding_error_during_iteration_raises_invalid_argument(
         self,
         error_msg,
+        expected,
     ):
         """A grammar rejection from the engine is a client error, not a shutdown."""
         handler = self._make_handler()
@@ -2149,7 +2208,8 @@ class TestGenerateLocally:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
 
-        assert str(exc_info.value) == str(error)
+        assert str(exc_info.value) == expected
+        assert ".cc:" not in str(exc_info.value)
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
@@ -2161,8 +2221,9 @@ class TestGenerateLocally:
             "Guided decoding error: Request 7 failed to accept last new token: 42.",
             'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
             "Guided decoding error: [12:00:00] regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
+            "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4950: Cannot find field $defs in #/$defs/missing",
         ],
-        ids=["token-error", "schema-error", "regex-error"],
+        ids=["token-error", "schema-error", "regex-error", "missing-ref"],
     )
     async def test_guided_decoding_error_after_output_keeps_error_chunk(
         self, error_msg
