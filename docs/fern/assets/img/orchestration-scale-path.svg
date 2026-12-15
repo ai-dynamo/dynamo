@@ -1,0 +1,99 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 525" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">How a replica change reaches Grove</title>
+<desc id="dyo-desc">The Planner, or an HPA, KEDA or kubectl, sets replicas through the scale subresource of the component&#x27;s DynamoGraphDeploymentScalingAdapter. The adapter writes the replica count into the DynamoGraphDeployment component. The Dynamo Operator reconciles the change and scales the component&#x27;s Grove PodClique, or its PodCliqueScalingGroup for a multinode component, through that resource&#x27;s scale subresource. Grove creates or deletes pods. Without a scaling adapter, the Planner patches the DGD directly.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:22.9px;font-weight:700;}
+.dyo .t-gtitle{font-size:22.9px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:20.6px;font-weight:700;}
+.dyo .t-gname{font-size:20.6px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:19.4px;}
+.dyo .t-sub{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:18.3px;}
+.dyo .t-italic{font-size:18.3px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:18.3px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:18.3px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:18.3px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.875000)">
+<rect x="20" y="40" width="240" height="110" class="dyo-gbox"/>
+<text x="140" y="87.5" text-anchor="middle" class="t-gtitle">PLANNER</text>
+<text x="140" y="118.5" text-anchor="middle" class="t-sub">Replica targets</text>
+<rect x="20" y="200" width="240" height="110" class="dyo-nbox"/>
+<text x="140" y="247.5" text-anchor="middle" class="t-title">HPA · KEDA</text>
+<text x="140" y="278.5" text-anchor="middle" class="t-sub">or kubectl scale</text>
+<rect x="340" y="110" width="260" height="130" class="dyo-gbox"/>
+<text x="470" y="155" text-anchor="middle" class="t-gtitle">SCALING ADAPTER</text>
+<text x="470" y="186" text-anchor="middle" class="t-sub">DGDSA, one per</text>
+<text x="470" y="211" text-anchor="middle" class="t-sub">component</text>
+<polyline points="260,95 300,95 300,150 336,150" class="dyo-green" marker-end="url(#ah-green)"/>
+<polyline points="260,255 300,255 300,200 336,200" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="300" y="70" text-anchor="middle" class="t-label">Scale</text>
+<rect x="680" y="110" width="260" height="130" class="dyo-nbox"/>
+<text x="810" y="167.5" text-anchor="middle" class="t-title">YOUR DGD</text>
+<text x="810" y="198.5" text-anchor="middle" class="t-sub">components[].replicas</text>
+<polyline points="600,175 676,175" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="638" y="163" text-anchor="middle" class="t-label">Writes</text>
+<rect x="680" y="380" width="260" height="120" class="dyo-gbox"/>
+<text x="810" y="432.5" text-anchor="middle" class="t-gtitle">DYNAMO OPERATOR</text>
+<text x="810" y="463.5" text-anchor="middle" class="t-sub">Reconciles the DGD</text>
+<polyline points="810,240 810,376" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="822" y="315" text-anchor="start" class="t-label-strong">Replicas</text>
+<rect x="340" y="380" width="260" height="120" class="dyo-gbox"/>
+<text x="470" y="420" text-anchor="middle" class="t-gtitle">GROVE</text>
+<text x="470" y="451" text-anchor="middle" class="t-sub">PodClique or</text>
+<text x="470" y="476" text-anchor="middle" class="t-sub">PodCliqueScalingGroup</text>
+<polyline points="680,440 604,440" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="642" y="428" text-anchor="middle" class="t-label">Scale</text>
+<rect x="20" y="380" width="240" height="120" class="dyo-nbox"/>
+<text x="140" y="418.857" text-anchor="middle" class="t-title">PODS</text>
+<rect x="89" y="454" width="22" height="22" class="dyo-chip"/>
+<rect x="95" y="460" width="10" height="10" class="dyo-chip-core"/>
+<rect x="129" y="454" width="22" height="22" class="dyo-chip"/>
+<rect x="135" y="460" width="10" height="10" class="dyo-chip-core"/>
+<rect x="169" y="454" width="22" height="22" class="dyo-chip"/>
+<rect x="175" y="460" width="10" height="10" class="dyo-chip-core"/>
+<polyline points="340,440 264,440" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="302" y="428" text-anchor="middle" class="t-label">Create</text>
+<text x="20" y="560" text-anchor="start" class="t-small">Without a scaling adapter, the Planner patches the DGD directly.</text>
+</g>
+</svg>

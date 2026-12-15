@@ -36,6 +36,9 @@
 #      bare site URL renders Home instead of the release snapshot's first page.
 #  12. Snapshot links to the dropped shared reference files point at their
 #      pages-dev copies, so they resolve instead of rendering as raw paths.
+#  13. Mixed Reference sections (such as Enterprise Support, which combines a
+#      shared reference/general/ page with versioned pages) survive round-two
+#      propagation intact.
 #
 # Usage: ./scripts/simulate_docs_website.sh [TAG]
 #   TAG defaults to v9.9.9 (must not exist on docs-website yet).
@@ -81,7 +84,7 @@ assert() { # assert <label> <ok|FAIL>
 # lvalue position, which is how the old selector injected `variants: []` and
 # invalidated the whole navigation. Reads only; writes go through the
 # layout-scoped `|=` in propagate_shared_reference.
-GEN_SEL='.navigation[] | select(.tab == "reference") | .layout[] | select([.. | select(has("path")) | .path] | all_c(test("/reference/general/")))'
+GEN_SEL='.navigation[] | select(.tab == "reference") | .layout[] | select([.. | select(has("path")) | .path] | (length > 0 and all_c(test("/reference/general/"))))'
 
 echo "=== SYNC JOB (replayed) ==="
 # The Python/Rust API references are publish-time artifacts (gitignored in the
@@ -154,7 +157,7 @@ propagate_shared_reference() {
     if [ "$(yq "[$GEN_SEL] | length" "$vfile")" != "0" ]; then
       ENTRIES="$WT/.ref_general.yml" \
         yq -i "(.navigation[] | select(.tab == \"reference\") | .layout) |=
-               (load(strenv(ENTRIES)) + [.[] | select([.. | select(has(\"path\")) | .path] | any_c(test(\"/pages-dev/reference/general/\")) | not)])" "$vfile"
+               (load(strenv(ENTRIES)) + [.[] | select([.. | select(has(\"path\")) | .path] | (length > 0 and all_c(test(\"/pages-dev/reference/general/\"))) | not)])" "$vfile"
     fi
   done
 }
@@ -321,6 +324,11 @@ grep -q "sim-test-page" "$VERSION_FILE" && s6=ok || s6=FAIL
 assert "6. round-two propagation reaches the cut version's nav" "$s6"
 grep -q "path: \.\./pages-$TAG/$TAG_ONLY" "$VERSION_FILE" && s13=ok || s13=FAIL
 assert "11. propagation keeps the tag-only page in the cut version's nav" "$s13"
+mixed_paths=$(yq -r '.navigation[] | select(.tab == "reference") | .layout[] | select([.. | select(has("path")) | .path] | any_c(test("enterprise-supported-artifacts\\.mdx$"))) | .. | select(has("path")) | .path' "$VERSION_FILE")
+mixed_versioned=$(printf '%s\n' "$mixed_paths" | grep -c "^../pages-$TAG/" || true)
+printf '%s\n' "$mixed_paths" | grep -qxF "../pages-dev/reference/general/enterprise-supported-artifacts.mdx" && \
+  [ "$mixed_versioned" -ge 1 ] && s15=ok || s15=FAIL
+assert "13. propagation preserves mixed Reference section ($mixed_versioned versioned + shared)" "$s15"
 # Undo before fern check (the fake page has no backing file). Propagation
 # rewrites every synced version file, so scrub them all, not just the two
 # this test touched directly.

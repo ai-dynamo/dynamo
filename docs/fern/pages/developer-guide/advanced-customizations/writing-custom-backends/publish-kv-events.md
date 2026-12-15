@@ -57,28 +57,7 @@ For `BlockRemoved` events:
 
 Call `publish_stored()` and `publish_removed()` directly from your engine code. The publisher handles event IDs, serialization, and transport.
 
-```mermaid
-flowchart LR
-    subgraph Engine["Custom Engine"]
-        cache["KV Cache Manager"]
-    end
-
-    subgraph Worker["Dynamo Worker Process"]
-        pub["KvEventPublisher"]
-    end
-
-    subgraph EP["Dynamo Event Plane"]
-        topic["kv-events topic"]
-    end
-
-    subgraph Router["KV Router"]
-        indexer["KvIndexer"]
-    end
-
-    cache -->|"publish_stored()<br/>publish_removed()"| pub
-    pub -->|"event plane"| topic
-    topic --> indexer
-```
+![Inside the backend worker, your engine's KV cache manager calls publish_stored() and publish_removed() on Dynamo's KV event publisher, which assigns event IDs and sends the events on the event plane topic kv-events (ZMQ or NATS). The router's KV indexer receives the stored, removed and cleared events.](../../../../assets/img/backends-kv-events-direct.svg)
 
 **When to use:**
 - Building a custom inference engine from scratch
@@ -91,10 +70,10 @@ flowchart LR
 from dynamo.llm import KvEventPublisher
 
 class CustomEnginePublisher:
-    def __init__(self, component, block_size: int, dp_rank: int = 0):
+    def __init__(self, endpoint, block_size: int, dp_rank: int = 0):
         self.block_size = block_size
         self.kv_publisher = KvEventPublisher(
-            component=component,
+            endpoint=endpoint,
             kv_block_size=block_size,
             dp_rank=dp_rank,
         )
@@ -120,16 +99,12 @@ class CustomEnginePublisher:
 ### Integration with Your Engine
 
 ```python
-from dynamo.llm import register_model
-
-async def main():
-    component, endpoint = await register_model(
-        model="my-model",
-        generator=my_generate_fn,
-    )
+async def main(runtime):
+    # The same endpoint your worker serves and registers with register_model()
+    endpoint = runtime.endpoint("dynamo.backend.generate")
 
     publisher = CustomEnginePublisher(
-        component=component,
+        endpoint=endpoint,
         block_size=16,  # Match your engine's block size
     )
 
@@ -146,35 +121,7 @@ async def main():
 
 For engines that already publish raw KV events over a ZMQ socket (like SGLang and vLLM), use the same `KvEventPublisher` with a `zmq_endpoint`. The publisher subscribes to the ZMQ socket and relays events to the event plane automatically.
 
-```mermaid
-flowchart LR
-    subgraph Engine["Custom Engine / SGLang / vLLM"]
-        cache["KV Cache Manager"]
-        zmq_pub["ZMQ Publisher"]
-    end
-
-    subgraph ZMQ["ZMQ Socket"]
-        socket["tcp://127.0.0.1:5557"]
-    end
-
-    subgraph Worker["Dynamo Worker Process"]
-        relay["KvEventPublisher<br/>(relay mode)"]
-    end
-
-    subgraph EP["Dynamo Event Plane"]
-        topic["kv-events topic"]
-    end
-
-    subgraph Router["KV Router"]
-        indexer["KvIndexer"]
-    end
-
-    cache --> zmq_pub
-    zmq_pub -->|"PUB"| socket
-    socket -->|"SUB"| relay
-    relay -->|"event plane"| topic
-    topic --> indexer
-```
+![Inside the backend worker, the engine (a custom engine, SGLang or vLLM) publishes raw KV events on a ZMQ PUB socket such as tcp://127.0.0.1:5557. Dynamo's KV event publisher, created with zmq_endpoint, subscribes to the socket and relays the events on the event plane topic kv-events (ZMQ or NATS). The router's KV indexer receives the stored, removed and cleared events.](../../../../assets/img/backends-kv-events-zmq-relay.svg)
 
 **When to use:**
 - Your engine already publishes KV events via ZMQ (like SGLang or vLLM)
@@ -188,7 +135,7 @@ Pass `zmq_endpoint` (and optional `zmq_topic`) to the same `KvEventPublisher`:
 from dynamo.llm import KvEventPublisher
 
 kv_publisher = KvEventPublisher(
-    component=component,
+    endpoint=endpoint,
     kv_block_size=block_size,
     zmq_endpoint="tcp://127.0.0.1:5557",  # Where your engine publishes
     zmq_topic="",                          # Subscribe to all topics
@@ -240,7 +187,7 @@ For `AllBlocksCleared`:
 
 ```python
 KvEventPublisher(
-    component: Component,
+    endpoint: Endpoint,
     kv_block_size: int,
     dp_rank: int = 0,
     enable_local_indexer: bool = False,
@@ -251,7 +198,7 @@ KvEventPublisher(
 
 | Parameter | Description |
 |-----------|-------------|
-| `component` | The Dynamo component this publisher belongs to |
+| `endpoint` | The Dynamo endpoint this worker serves; events are published for its component |
 | `kv_block_size` | Number of tokens per block (must be > 0, must match your engine) |
 | `dp_rank` | Data parallel rank (defaults to 0) |
 | `enable_local_indexer` | Enable a worker-local KV indexer for direct overlap queries |

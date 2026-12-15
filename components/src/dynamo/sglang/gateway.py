@@ -30,6 +30,7 @@ ENV_CHILD_INDEX = "DYN_SGLANG_GATEWAY_CHILD_INDEX"
 ENV_SYSTEM_PORT = "DYN_SYSTEM_PORT"
 ENV_SYSTEM_PORT_BASE = "DYN_SGLANG_GATEWAY_SYSTEM_PORT"
 ENV_LOAD_TIME = "DYN_SGLANG_GATEWAY_LOAD_TIME_S"
+ENV_WARMUP_DIR = "DYN_SGLANG_GATEWAY_WARMUP_DIR"
 # Runtime-data keys on every gateway child's model card: consumers that count
 # workers or sum per-worker capacity can collapse the N instances of one engine.
 GATEWAY_ENGINE_ID_KEY = "dynamo.sglang.gateway_engine"
@@ -343,12 +344,16 @@ async def serve_via_gateway_children(
         )
     argv = sys.argv[1:]
     procs: list[subprocess.Popen] = []
+    warmup_dir = tempfile.TemporaryDirectory(prefix="dynamo-sglang-warmup-")
     try:
         for index in range(count):
             procs.append(
                 subprocess.Popen(
                     [sys.executable, "-m", "dynamo.sglang", *argv],
-                    env=child_environment(index, load_time),
+                    env={
+                        **child_environment(index, load_time),
+                        ENV_WARMUP_DIR: warmup_dir.name,
+                    },
                 )
             )
         logging.info(
@@ -369,6 +374,7 @@ async def serve_via_gateway_children(
             if p.poll() is None:
                 p.terminate()
         await asyncio.gather(*(asyncio.to_thread(_reap, p) for p in procs))
+        warmup_dir.cleanup()
         if owns_shm:
             try:
                 shm.unlink()

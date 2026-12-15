@@ -5,6 +5,10 @@ title: Load Models from MatrixHub
 subtitle: Configure Dynamo on Kubernetes to retrieve model weights from an in-cluster MatrixHub registry.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 MatrixHub is a model registry that can make model weights available inside your network.
 Pointing the Hugging Face client at an in-cluster MatrixHub endpoint lets Dynamo download
 a pre-cached model without retrieving the weights from the public Hugging Face service.
