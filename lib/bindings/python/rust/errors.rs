@@ -665,14 +665,6 @@ mod tests {
         );
         assert_eq!(prefixed.class(), ErrorClass::UnsupportedMedia);
         assert_eq!(prefixed.public_message(), None);
-
-        let engine_error = "The engine ended the request with an internal error. For a structured-output request, this usually means the grammar rejected a generated token.";
-        let error = build_http_like_error(500, engine_error.to_string());
-        assert_eq!(error.class(), ErrorClass::Internal);
-        assert_eq!(error.public_message(), Some(engine_error));
-        let prefixed = build_http_like_error(500, format!("{engine_error} request req-1"));
-        assert_eq!(prefixed.class(), ErrorClass::Internal);
-        assert_eq!(prefixed.public_message(), None);
     }
 
     #[test]

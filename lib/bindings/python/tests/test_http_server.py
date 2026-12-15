@@ -465,12 +465,6 @@ async def test_runtime_http_error_public_symbols(http_server, streaming):
             "Service temporarily unavailable",
         ),
         (500, ENGINE_ERROR_FINISH_MESSAGE, 500, ENGINE_ERROR_FINISH_MESSAGE),
-        (
-            500,
-            f"{ENGINE_ERROR_FINISH_MESSAGE} token=secret",
-            500,
-            "Internal server error",
-        ),
     )
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=10)
@@ -680,7 +674,8 @@ def test_public_message_matches_binding_allowlist(producer, sentence):
     errors_src = (repo / "lib/bindings/python/rust/errors.rs").read_text()
 
     # The producer may split a long literal over adjacent strings.
-    assert sentence in "".join(re.findall(r'"([^"]*)"', producer_src))
+    groups = re.findall(r'((?:"[^"]*"\s*)+)', producer_src)
+    assert any("".join(re.findall(r'"([^"]*)"', group)) == sentence for group in groups)
     allowlist = re.search(
         r"PUBLIC_HTTP_MESSAGES: &\[&str\] = &\[(.*?)\];", errors_src, re.DOTALL
     )

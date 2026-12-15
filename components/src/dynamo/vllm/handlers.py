@@ -3594,10 +3594,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         from .errors import ENGINE_ERROR_FINISH_MESSAGE
 
                         raise HttpError(500, ENGINE_ERROR_FINISH_MESSAGE)
-                    failed_artifact_terminal = normalized_finish_reason in (
-                        "cancelled",
-                        "error",
-                    ) or (normalized_finish_reason or "").startswith("error:")
+                    failed_artifact_terminal = (
+                        normalized_finish_reason == "cancelled"
+                        or (normalized_finish_reason or "").startswith("error:")
+                    )
                     if artifact_session is not None and not failed_artifact_terminal:
                         await artifact_session.observe_async(
                             output, res.prompt_token_ids
