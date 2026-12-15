@@ -62,7 +62,7 @@ const ACCESS_CHECK_ID: &str = "access-check";
 const NO_ITEM_ETAG: &str = "\"00000000-0000-0000-0000-000000000000\"";
 
 /// How the service authenticates to Cosmos DB, through Microsoft Entra ID.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CosmosCredential {
     /// AKS workload identity, from `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and
     /// `AZURE_FEDERATED_TOKEN_FILE`.
@@ -219,7 +219,6 @@ impl CosmosDbPoolStore {
     }
 }
 
-/// The credential `kind` names.
 fn credential(kind: CosmosCredential) -> anyhow::Result<Arc<dyn TokenCredential>> {
     use azure_identity::{
         DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
@@ -304,14 +303,6 @@ impl Container {
         }
     }
 
-    fn learn_write(&self, regions: Vec<Region>) {
-        Self::learn(&self.write_region, regions);
-    }
-
-    fn learn_read(&self, regions: Vec<Region>) {
-        Self::learn(&self.read_region, regions);
-    }
-
     pub(crate) fn unavailable(&self, doing: &str, error: CosmosError) -> DiscoveryError {
         DiscoveryError::Unavailable(
             anyhow::Error::new(error).context(format!("{doing} {}", self.name)),
@@ -343,7 +334,7 @@ impl Container {
             .into_pages();
         let mut items = Vec::new();
         while let Some(page) = pages.try_next().await? {
-            self.learn_read(page.diagnostics().regions_contacted());
+            Self::learn(&self.read_region, page.diagnostics().regions_contacted());
             items.extend(page.into_items());
         }
         Ok(items)
@@ -362,7 +353,10 @@ impl Container {
             .await
         {
             Ok(response) => {
-                self.learn_read(response.diagnostics().regions_contacted());
+                Self::learn(
+                    &self.read_region,
+                    response.diagnostics().regions_contacted(),
+                );
                 // Cosmos DB sends an ETag with every item. Without one, the
                 // replace that follows fails its precondition, as after a
                 // concurrent write.
@@ -385,7 +379,10 @@ impl Container {
             .client
             .upsert_item(partition.to_owned(), &id, item, None)
             .await?;
-        self.learn_write(response.diagnostics().regions_contacted());
+        Self::learn(
+            &self.write_region,
+            response.diagnostics().regions_contacted(),
+        );
         Ok(())
     }
 
@@ -395,7 +392,10 @@ impl Container {
             .client
             .create_item(partition.to_owned(), &id, item, None)
             .await?;
-        self.learn_write(response.diagnostics().regions_contacted());
+        Self::learn(
+            &self.write_region,
+            response.diagnostics().regions_contacted(),
+        );
         Ok(())
     }
 
@@ -412,7 +412,10 @@ impl Container {
             .client
             .replace_item(partition.to_owned(), &id, item, Some(options))
             .await?;
-        self.learn_write(response.diagnostics().regions_contacted());
+        Self::learn(
+            &self.write_region,
+            response.diagnostics().regions_contacted(),
+        );
         Ok(())
     }
 
@@ -461,9 +464,11 @@ impl Container {
                 "{} holds an item {ACCESS_CHECK_ID} that the access check replaced",
                 self.name
             )),
-            Err(error) if error.status().is_not_found() || is_precondition_failed(&error) => {
+            Err(error)
+                if error.status().is_not_found() || error.status().is_precondition_failed() =>
+            {
                 if let Some(diagnostics) = error.diagnostics() {
-                    self.learn_write(diagnostics.regions_contacted());
+                    Self::learn(&self.write_region, diagnostics.regions_contacted());
                 }
                 Ok(())
             }
@@ -476,14 +481,6 @@ impl Container {
 
 fn item_id(item: &Value) -> String {
     item["id"].as_str().unwrap_or_default().to_owned()
-}
-
-pub(crate) fn is_precondition_failed(error: &CosmosError) -> bool {
-    error.status().status_code() == 412
-}
-
-pub(crate) fn is_conflict(error: &CosmosError) -> bool {
-    error.status().status_code() == 409
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

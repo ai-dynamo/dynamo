@@ -283,8 +283,8 @@ impl RouterStore {
                 Ok(()) => return Ok(()),
                 // Another write came first; read it and decide again.
                 Err(error)
-                    if cosmosdb::is_conflict(&error)
-                        || cosmosdb::is_precondition_failed(&error)
+                    if error.status().is_conflict()
+                        || error.status().is_precondition_failed()
                         || error.status().is_not_found() => {}
                 Err(error) => {
                     return Err(self.failed(container.unavailable("write to", error)));

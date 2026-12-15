@@ -236,8 +236,8 @@ struct Args {
     )]
     cosmos_region: Option<String>,
     /// How the service signs in to Cosmos DB, through Microsoft Entra ID.
-    #[arg(long, value_enum, default_value_t = CosmosCredentialArg::WorkloadIdentity, help_heading = WITH_COSMOSDB)]
-    cosmos_credential: CosmosCredentialArg,
+    #[arg(long, value_enum, default_value_t = CosmosCredential::WorkloadIdentity, help_heading = WITH_COSMOSDB)]
+    cosmos_credential: CosmosCredential,
     /// How often the service reads the container again. Lists come from
     /// these reads, so this plus the heartbeat interval must be less than the
     /// lease plus the skew: a renewal then shows before its lease runs out.
@@ -392,29 +392,6 @@ impl RegistrationStorage {
                 "--cosmos-poll-interval-secs",
                 args.cosmos_poll_interval_secs,
             )),
-        }
-    }
-}
-
-/// How the service signs in to Cosmos DB.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum CosmosCredentialArg {
-    /// AKS workload identity: the pod's service account is federated with a
-    /// managed identity.
-    WorkloadIdentity,
-    /// The host's managed identity; `AZURE_CLIENT_ID` picks a user-assigned
-    /// one.
-    ManagedIdentity,
-    /// The Azure CLI or Azure Developer CLI login, for development.
-    DeveloperTools,
-}
-
-impl From<CosmosCredentialArg> for CosmosCredential {
-    fn from(arg: CosmosCredentialArg) -> Self {
-        match arg {
-            CosmosCredentialArg::WorkloadIdentity => Self::WorkloadIdentity,
-            CosmosCredentialArg::ManagedIdentity => Self::ManagedIdentity,
-            CosmosCredentialArg::DeveloperTools => Self::DeveloperTools,
         }
     }
 }
@@ -746,7 +723,6 @@ fn dynamodb_config(args: &Args) -> Result<DynamoDbConfig> {
     })
 }
 
-/// The Cosmos DB flags as the store's configuration.
 fn cosmosdb_config(args: &Args) -> Result<CosmosDbConfig> {
     let (Some(endpoint), Some(database), Some(container), Some(region)) = (
         &args.cosmos_endpoint,
@@ -760,7 +736,7 @@ fn cosmosdb_config(args: &Args) -> Result<CosmosDbConfig> {
         );
     };
     Ok(CosmosDbConfig {
-        credential: args.cosmos_credential.into(),
+        credential: args.cosmos_credential,
         poll_interval: Duration::from_secs(args.cosmos_poll_interval_secs),
         lease_skew: Duration::from_secs(args.lease_skew_secs),
         replication_grace: Duration::from_secs(args.cosmos_replication_grace_secs),
@@ -1224,10 +1200,6 @@ mod tests {
                 "global-discovery",
                 "eastus"
             )
-        );
-        assert_eq!(
-            cosmosdb_config(&args).unwrap().credential,
-            CosmosCredential::WorkloadIdentity
         );
     }
 

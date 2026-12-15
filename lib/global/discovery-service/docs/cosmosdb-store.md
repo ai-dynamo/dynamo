@@ -193,5 +193,9 @@ cosmosdb`, the `--dynamodb-*` flags without `dynamodb`, and
   a container. There is no emulator to run them in CI.
 - The polled store's own tests run over a fake table, and the DynamoDB tests
   run unchanged.
+- End to end: one GDS deployment, over an account with four write regions,
+  served the Global Frontends of four Azure regions through the Global
+  Router's multi-region load test, with 100 pools registering through their
+  Relays and the Global Routers registering alongside.
 
-Not tested: an account with several write regions, and a failover.
+Not tested: a failover.
