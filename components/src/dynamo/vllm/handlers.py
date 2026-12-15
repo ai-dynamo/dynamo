@@ -3572,10 +3572,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         else None
                     )
                     if normalized_finish_reason == "error":
-                        # vLLM gives no reason for this finish and records the
-                        # cause only in its engine log. Log the likely cause
-                        # with the request ID here, and raise a fixed,
-                        # content-free message the client can see.
+                        # vLLM logs the cause only in its engine log, so log the
+                        # likely cause with the request ID and raise a fixed message.
                         cause = (
                             "the request used structured output, so its grammar "
                             "most likely rejected a generated token"
