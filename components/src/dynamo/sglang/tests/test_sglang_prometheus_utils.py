@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+import dynamo.common.utils.prometheus as prometheus_utils
 from dynamo.common.utils.prometheus import (
     DEFAULT_MULTIPROC_METRICS_CACHE_TTL_S,
     ENGINE_METRICS_CACHE_TTL_ENV_VAR,
@@ -143,7 +144,7 @@ class TestEngineMetricsExpositionCache:
             nonlocal calls
             item = responses[calls]
             calls += 1
-            if isinstance(item, BaseException):
+            if isinstance(item, Exception):
                 raise item
             return str(item)
 
@@ -178,6 +179,13 @@ class TestEngineMetricsExpositionCache:
 
     def test_register_callback_caches_expfmt_when_ttl_enabled(self, monkeypatch):
         monkeypatch.delenv(ENGINE_METRICS_CACHE_TTL_ENV_VAR, raising=False)
+        now = [100.0]
+        real_cache_cls = prometheus_utils._ExpositionCache
+
+        def fixed_clock_cache(collect_fn, ttl_s):
+            return real_cache_cls(collect_fn, ttl_s, clock=lambda: now[0])
+
+        monkeypatch.setattr(prometheus_utils, "_ExpositionCache", fixed_clock_cache)
         registered: list = []
 
         class _FakeMetrics:
@@ -212,11 +220,15 @@ class TestEngineMetricsExpositionCache:
             )
             assert len(registered) == 1
             first = registered[0]()
+            now[0] = 100.5
             second = registered[0]()
+            now[0] = 101.0
+            third = registered[0]()
 
         assert first == "sglang:requests_total 1\n"
         assert second == "sglang:requests_total 1\n"
-        assert calls == 1
+        assert third == "sglang:requests_total 2\n"
+        assert calls == 2
 
     def test_register_callback_uncached_when_disabled_by_env(self, monkeypatch):
         monkeypatch.setenv(ENGINE_METRICS_CACHE_TTL_ENV_VAR, "0")
