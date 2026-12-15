@@ -207,6 +207,15 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     Key of a config. `deny` rejects failure of an explicitly selected mode. `allow` tries the other modes in
     `op_level`, `fpm_interpolation`, `fpm_regression` priority order; `regression` permits a regression fallback.
     Auto selection searches the full priority order even with `deny`.
+    The Planner downloads the pinned AISimulate op-latency data only when it builds the estimator for
+    `optimization_target: sla`; the threshold targets never read it. If the data cannot be loaded and either
+    `estimation_mode` is `auto` or `fallback_policy` is `allow` or `regression`, the Planner falls back to
+    `fpm_regression`. With an explicit mode and `fallback_policy: deny`, or when `fpm_regression` cannot serve the
+    config, the perf model stays unavailable. To provide the data, pre-seed `AISIM_DATA_CACHE`, set
+    `AISIM_OP_LATENCY_LOCAL` to a local copy of the dataset, or set `systems_paths` to existing directories.
+    An explicit `AISIM_DATASET` or `AISIM_DATA_LOCAL` pin remains authoritative for every estimator, including
+    `fpm_regression`. If that dataset is unavailable, populate it in `AISIM_DATA_CACHE` or provide its local copy
+    with `AISIM_DATA_LOCAL`; changing `fallback_policy` does not bypass the pin.
   </ParamField>
   <ParamField path="systems_paths" type="list[string]" default="[]">
     Key of a config. Ordered performance-data roots. The SDK resolves its packaged root when unset.

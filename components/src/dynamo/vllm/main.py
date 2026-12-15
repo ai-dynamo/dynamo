@@ -611,6 +611,9 @@ def setup_kv_event_publisher(
             image_token_id=image_token_id,
             kv_state_endpoint=config.kv_state_endpoint,
             video_token_id=video_token_id,
+            # Events whose lookahead differs from the registered one are
+            # dropped, because the router cannot match them.
+            hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
         kv_publishers.append(kv_publisher)
 
@@ -1065,6 +1068,8 @@ async def register_vllm_model(
             SPEC_DECODE_RUNTIME_KEY, json.dumps(spec_decode)
         )
         logging.info("Published vLLM spec decode runtime metadata: %s", spec_decode)
+
+    runtime_config.hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
     # Set topology and KV transfer policy for topology-aware routing
     apply_topology_config(runtime_config, _worker_topology_config())

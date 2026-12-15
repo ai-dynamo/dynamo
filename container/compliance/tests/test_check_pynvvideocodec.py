@@ -54,6 +54,7 @@ def _install(
         (pkg / lib).write_bytes(b"\x7fELF")
     external.mkdir(parents=True, exist_ok=True)
     for tarball in tarballs:
+        (external / tarball).parent.mkdir(parents=True, exist_ok=True)
         (external / tarball).write_bytes(b"")
     rows = declared if declared is not None else tarballs
     (dist / "RECORD").write_text(
@@ -95,13 +96,40 @@ def test_a_second_ffmpeg_source_tarball_fails(tmp_path):
         tarballs=("ffmpeg-7.1.tar.xz", "ffmpeg-6.0.tar.xz"),
         declared=("ffmpeg-7.1.tar.xz",),
     )
-    with pytest.raises(GuardError, match="exactly one bundled FFmpeg source tarball"):
+    with pytest.raises(GuardError, match="the RECORD declares"):
         _check(site)
 
 
-def test_a_record_without_a_source_tarball_fails(tmp_path):
-    with pytest.raises(GuardError, match="source tarball in the RECORD"):
-        _check(_install(tmp_path, declared=()))
+def test_a_wheel_without_a_source_tarball_passes(tmp_path, capsys):
+    # The 3.0.0 layout: no tarball in the RECORD and none on disk.
+    _check(_install(tmp_path, tarballs=()))
+    assert "-> []" in capsys.readouterr().out
+
+
+def test_a_leftover_tarball_fails_when_the_record_declares_none(tmp_path):
+    # The base image's 2.x tarball surviving under a 3.0.0 install.
+    site = _install(tmp_path, tarballs=("ffmpeg-9.0.1.tar.xz",), declared=())
+    with pytest.raises(GuardError, match="the RECORD declares"):
+        _check(site)
+
+
+def test_a_leftover_tarball_in_a_subdirectory_fails(tmp_path):
+    # 2.x wheels put the tarball under external/ffmpeg/src/, so search below it.
+    site = _install(tmp_path, tarballs=("src/ffmpeg-9.0.1.tar.xz",), declared=())
+    with pytest.raises(GuardError, match="the RECORD declares"):
+        _check(site)
+
+
+def test_a_declared_tarball_missing_from_disk_fails(tmp_path):
+    site = _install(tmp_path, tarballs=(), declared=("ffmpeg-7.1.tar.xz",))
+    with pytest.raises(GuardError, match="the RECORD declares"):
+        _check(site)
+
+
+def test_two_declared_tarballs_fail(tmp_path):
+    site = _install(tmp_path, tarballs=("ffmpeg-7.1.tar.xz", "ffmpeg-6.0.tar.xz"))
+    with pytest.raises(GuardError, match="at most one source tarball"):
+        _check(site)
 
 
 @pytest.mark.parametrize(
