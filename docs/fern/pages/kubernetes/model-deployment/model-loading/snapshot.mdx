@@ -111,7 +111,8 @@ kubectl get crd snapshotjobs.nvidia.com podsnapshots.nvidia.com
 
 For an existing platform release, use its name, namespace, and version.
 `--reset-then-reuse-values`, which needs Helm v3.14 or later, preserves the
-settings you set and takes the chart defaults from the new version. Plain
+values you supplied and applies the new defaults across the entire platform
+release. Review changes to those defaults before upgrading. Plain
 `--reuse-values` would carry over the previous chart's defaults, including
 Snapshot timeout keys that newer Snapshot charts refuse. The Snapshot chart creates an RWX
 artifact PVC; use `snapshot.storage.pvc` values to customize its size or reuse an
@@ -253,32 +254,59 @@ for reuse and retention rules.
 
 ## Upgrade from Snapshot 0.2.0
 
-Snapshot 0.3 requires security labels that Snapshot 0.2.0 did not record for
-AppArmor or SELinux. Dynamo therefore requires new captures. The upgraded
-operator can start a capture immediately, even if the worker image still
-expects the old restore context. On nodes with the restore proxy, that worker
-cannot read the destination environment.
+<Warning>
+If any worker in a DynamoGraphDeployment (DGD) uses checkpointing, plan for
+two worker rollouts. Dynamo uses a shared worker hash, so both updates can
+replace **all workers in that DGD**, including workers without checkpointing.
+DGDs that do not use checkpointing need no workload changes for this migration.
 
-1. Before upgrading, save each affected DynamoGraphDeployment (DGD) manifest.
-   Remove `experimental.checkpoint` from every affected component and apply the
-   manifests. Wait for the cold-started workers to become ready and any
-   in-progress captures to finish.
-2. For an external installation, upgrade Snapshot to 0.3.2 or later first.
-   Upgrade the Dynamo platform, including the bundled Snapshot chart if you
-   use it. Follow the [timeout migration](#migrate-custom-timeouts) below
-   before running Helm if you set custom timeouts. Wait for the operators and
-   Snapshot agents to be ready.
-3. With checkpointing still disabled, roll out worker images from the matching
-   Dynamo release. Update any capture image overrides in the saved manifests
-   as well. Verify that the new workers are ready.
-4. Restore the checkpoint settings on workers that use automatic capture and
-   wait for new captures to finish. For explicit references, recapture with the upgraded
-   worker and operator, then set `checkpointRef` to the new PodSnapshot before
-   re-enabling the consumer. The operator rejects old references with
-   `unsupported Dynamo compatibility version`.
+Reserve enough GPUs to run capture and replacement Pods alongside serving
+workers. Without spare capacity the rollout can stall. If the rollout drains
+old workers first, service can stop until replacements are ready.
+</Warning>
 
-Plan a maintenance window for `startupPolicy: WaitForCheckpoint`. The component
-has zero serving workers during recapture. With `Immediate`, workers start cold.
+Snapshot 0.3 requires AppArmor or SELinux labels that 0.2.0 captures lack.
+The upgraded operator can immediately capture an old worker image that cannot
+read the destination environment when the restore proxy skips its entrypoint.
+
+During automatic capture, `Immediate` lets new workers start cold.
+`WaitForCheckpoint` keeps new replicas at zero until capture succeeds.
+A rolling update can keep old workers serving. With `Recreate`, old workers
+stop before replacements start. Plan for downtime in that case.
+
+1. Save each affected DGD manifest. Check which components use automatic
+   capture and which use an explicit `checkpointRef`.
+2. **Before upgrading either Snapshot or Dynamo**, remove
+   `experimental.checkpoint` from all affected components in one update per
+   DGD. Choose how to handle traffic before applying this change.
+
+   - **Rolling update.** Allow replacement workers to
+     start cold. Wait for the rollout to finish and verify inference.
+   - **Use a maintenance window.** If you manage replicas manually and can
+     scale all workers to zero, drain traffic first. Set all worker replica
+     counts to zero in the same update that removes checkpointing. Wait for
+     workers to stop. This avoids starting intermediate cold workers.
+
+   Wait for outstanding captures to finish before upgrading.
+3. Upgrade an external Snapshot installation to 0.3.2 or later first. If you
+   use the bundled chart with custom timeouts, [migrate the timeout keys](#migrate-custom-timeouts)
+   before running Helm. Upgrade the Dynamo platform and wait for the operators
+   and Snapshot agents to be ready.
+4. Prepare the final manifest from the saved copy. Set worker images to the
+   matching Dynamo release. Update any target container image overrides in
+   `experimental.checkpoint.job.podTemplate`. A stale override can capture
+   the old image even after you change the serving image.
+5. For explicit references, take a new snapshot with the upgraded worker and
+   operator. Wait for the compatible PodSnapshot to be ready in the consumer's
+   namespace and set `checkpointRef` to its name in the final manifest.
+6. **Apply the final manifest once per DGD** so the image changes and restored
+   checkpoint settings roll out together. For a maintenance window, include
+   the saved replica counts in this update. Applying images separately can
+   trigger another cold rollout. Wait for captures and the rollout to finish.
+7. Verify inference and confirm that a newly created worker restores from the
+   expected PodSnapshot. With `Immediate`, check a Pod created after capture
+   completes. Workers that started cold keep running when the snapshot becomes
+   ready. If you drained traffic, resume it after verification.
 
 ### Migrate custom timeouts
 

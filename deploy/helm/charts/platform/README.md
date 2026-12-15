@@ -255,24 +255,33 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 ##### Snapshot 0.3.2
 
-**Change:** The platform chart bundles Snapshot 0.3.2. The Dynamo operator
-requires new snapshots after the upgrade.
+**Change:** The platform chart bundles Snapshot 0.3.2. Existing Snapshot 0.2.0
+captures cannot be restored after the upgrade.
 
-**Affected:** Deployments that use Snapshot for worker startup.
+**Affected:** DynamoGraphDeployments (DGDs) with checkpointing enabled on at
+least one worker. This Snapshot change does not roll workers in DGDs that do
+not use checkpointing.
 
-**Action:** Disable checkpointing on affected DGD components before upgrading
-so the operator cannot recapture old worker images. Upgrade external Snapshot
-installations to 0.3.2 or later before upgrading Dynamo. With the bundled
-chart, use `--reset-then-reuse-values` if
-you used the default Snapshot timeouts. For custom 0.2.0 timeouts, export the
-release's user values, rename the legacy keys, and upgrade with
-`--reset-values -f platform-overrides.yaml`. Roll out matching worker images
-before re-enabling checkpointing. Recreate explicitly referenced snapshots and
-update their `checkpointRef` before re-enabling consumers. See the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020).
+> [!WARNING]
+> Plan for two worker rollouts per affected DGD. Both can replace every worker
+> in that DGD, including workers without checkpointing. The first rollout
+> starts workers cold. The second can reduce serving capacity or interrupt
+> service while Dynamo takes new snapshots. Reserve GPUs for capture and
+> replacement workers or schedule a maintenance window.
 
-**Existing deployments:** Dynamo takes new automatic snapshots. During capture,
-`WaitForCheckpoint` components have zero serving workers and `Immediate`
-components start their workers cold.
+**Action:** Follow the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020)
+before upgrading either Snapshot or Dynamo. Disable checkpointing on affected
+components and wait for the rollout to finish. Upgrade external Snapshot
+installations to 0.3.2 or later before upgrading Dynamo. For the bundled chart,
+use `--reset-then-reuse-values` with default timeouts. For custom 0.2.0 timeouts,
+migrate the keys and use `--reset-values -f platform-overrides.yaml`.
+
+**Existing deployments:** After the platform upgrade, apply matching worker
+images, capture image overrides and checkpoint settings together in one update
+per DGD. Replace explicit `checkpointRef` values with ready, compatible snapshots
+in that update. During automatic capture, `Immediate` allows new workers to
+start cold. `WaitForCheckpoint` holds new replicas at zero until the snapshot
+is ready. Availability depends on whether old workers keep serving.
 
 ##### AISimulate 0.15.0.dev202612010000000115
 
