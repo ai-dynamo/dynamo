@@ -11,7 +11,6 @@ import (
 
 	"github.com/bsm/gomega"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -68,8 +67,10 @@ func TestRecorderFormatsAndCapsNotes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			g := gomega.NewGomegaWithT(t)
 			t.Log("Record a formatted diagnostic with both Event objects and metadata")
-			regarding := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "default"}}
-			related := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "default"}}
+			regarding := new(corev1.ConfigMap)
+			regarding.Name, regarding.Namespace = "parent", "default"
+			related := new(corev1.Pod)
+			related.Name, related.Namespace = "worker", "default"
 			delegate := &recordingRecorder{}
 			recorder := NewRecorder(delegate)
 			recorder.Eventf(regarding, related, corev1.EventTypeWarning, "CreateFailed", "Create", tt.format, tt.diagnostic)
