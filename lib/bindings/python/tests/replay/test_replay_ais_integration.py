@@ -367,11 +367,12 @@ def test_native_replay_verifies_pinned_dataset_once(
 
     normalize_mocker_config(raw)
     assert len(calls) == 1
+    calls.clear()
     report = run_mocker_synthetic_trace_replay(
         128, 2, 1, extra_engine_args=raw, replay_concurrency=1
     ).summary
     assert report["num_requests"] == 1
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(

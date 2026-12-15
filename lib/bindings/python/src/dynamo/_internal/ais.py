@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -363,18 +364,30 @@ def estimate_canonical_num_gpu_blocks(
         if hasattr(config, "to_dict")
         else dict(config)
     )
-    if not resolved:
+    prepared: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+    if resolved:
+        # The lowering builds its model through best_available, which verifies
+        # the environment pin again unless the config is marked as prepared.
+        from aisim_core.data.ensure import _guard
+
+        prepared = _guard()
+    else:
         payload = resolve_config_systems_paths(payload)
     payload.setdefault("estimation_mode", "auto")
     payload.setdefault("fallback_policy", "deny")
-    lowered = materialize_aic_num_gpu_blocks(
-        {
-            **{
-                name: value
-                for name, value in scheduler_options.items()
-                if value is not None
-            },
-            "timing_model": {"type": "external", "provider": "aic", "config": payload},
-        }
-    )
+    with prepared:
+        lowered = materialize_aic_num_gpu_blocks(
+            {
+                **{
+                    name: value
+                    for name, value in scheduler_options.items()
+                    if value is not None
+                },
+                "timing_model": {
+                    "type": "external",
+                    "provider": "aic",
+                    "config": payload,
+                },
+            }
+        )
     return int(lowered["num_gpu_blocks"])
