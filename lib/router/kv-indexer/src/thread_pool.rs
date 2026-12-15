@@ -215,6 +215,12 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
         self.approximate_lru_enabled
     }
 
+    /// How long a recorded routing decision stays in this index: the TTL of
+    /// approximate mode, or the fallback TTL under LRU retention.
+    pub fn approximate_ttl(&self) -> Option<std::time::Duration> {
+        self.prune_manager.as_ref().map(WorkerPruneManager::ttl)
+    }
+
     /// Create a new `ThreadPoolIndexer` wrapping the given backend.
     ///
     /// Spawns `num_workers` OS threads, each running a blocking recv loop
@@ -1335,7 +1341,7 @@ impl<T: SyncIndexer> KvIndexerInterface for ThreadPoolIndexer<T> {
         tokens: &[u32],
         lora_name: Option<&str>,
         cache_namespace: Option<&str>,
-        is_eagle: Option<bool>,
+        lookahead_tokens: Option<u32>,
     ) -> Result<OverlapScores, KvRouterError> {
         let sequence = compute_block_hash_for_seq(
             tokens,
@@ -1343,7 +1349,7 @@ impl<T: SyncIndexer> KvIndexerInterface for ThreadPoolIndexer<T> {
             BlockHashOptions {
                 lora_name,
                 cache_namespace,
-                is_eagle,
+                lookahead_tokens,
                 ..Default::default()
             },
         );

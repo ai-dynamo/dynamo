@@ -21,7 +21,7 @@ simulator release that Dynamo pins:
   ([next section](#what-the-saved-results-were-run-on)).
 - **Dynamo-Agent:** runs of 2026-12-05 and 2026-12-06 (UTC)
   ([Dynamo-Agent's row](#dynamo-agents-row)).
-- **Dynamo-MPC:** runs of 2026-12-08 (UTC), each trace with its own settings
+- **Dynamo-MPC:** runs of 2026-12-10 (UTC), each trace with its own settings
   ([Dynamo-MPC's row](#dynamo-mpcs-row)).
 
 ## What the saved results were run on
@@ -113,20 +113,26 @@ Dynamo-Agent runs one configuration on all 60 cases.
 
 ## Dynamo-MPC's row
 
-Dynamo-MPC's 60 saved results were run on 2026-12-08 (UTC) on this tree, at
-commit
-[`c422030c66`](https://github.com/yimingzhang2026/dynamo/commit/c422030c6613aeb3f1bd6e27b096843149522af1),
-with AISimulate `0.15.0.dev202611230000000114`. Each case ran with its entry of
+Dynamo-MPC's 60 saved results were run on 2026-12-10 (UTC) with the
+controller and the benchmark code of commit
+[`df57166519`](https://github.com/yimingzhang2026/dynamo/commit/df57166519b146bc8050c10ad7d249f958320746)
+and AISimulate `0.15.0.dev202611230000000114`. Each case ran with its entry of
 [dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json);
 [Dynamo-MPC's guide](mpc.md#per-trace-settings-for-the-60-traces) describes
 how the entries were selected. They were selected on the case they are scored
 on, so Dynamo-MPC's ranks are in-sample.
 
-Each of these 60 runs repeated the run of 2026-12-04 (UTC) that its settings
-were selected by, and had exactly its goodput per GPU. Each run kept its
-telemetry; the results were exported with `export_completed.py` and published
-with `publish_latest.py`, which replaced Dynamo-MPC's 60 records and kept the
-others.
+The native replay library of these runs was built from commit
+[`c422030c66`](https://github.com/yimingzhang2026/dynamo/commit/c422030c6613aeb3f1bd6e27b096843149522af1),
+before this tree merged Dynamo `main` on 2026-12-04. It carries the
+simulator release of all 360 saved results. The trees of both commits pin
+that release, so a setup from them replays on it.
+
+The entries were selected on earlier revisions of the controller; these runs
+replay every case with its entry on the controller of that commit. Each run
+kept its telemetry; the results were exported with `export_completed.py` and
+published with `publish_latest.py`, which replaced Dynamo-MPC's 60 records
+and kept the others.
 
 The policy key `dynamo_mpc_config` of `comparison.yaml` names the settings
 file, and preparation merges a case's mapping into
@@ -181,15 +187,19 @@ bundles.
 Use this tree with Dynamo's replay runtime, installed by
 `scripts/setup_simulation_env.sh`: Dynamo's checked-in Cargo locks and
 `rust-toolchain.toml` pin the native dependency graph, the simulator release
-and the toolchain. The cases pin vLLM `0.24.0`. That release still ships the
-performance data of this version but answers for it only on request, so the
+and the toolchain. The saved results were run on release
+`0.15.0-dev.202611230000000114`, and Dynamo has since moved its pin to a later
+one. To replay on the recorded release, set up from a commit that pins it:
+the one named in [Dynamo-MPC's row](#dynamo-mpcs-row) carries this benchmark
+code with that pin. The cases pin vLLM `0.24.0`. The simulator still ships
+the performance data of this version but answers for it only on request, so the
 campaign scripts set `AIC_ALLOW_UNLISTED_VERSIONS=1` for their replays; set it
 yourself to run a case's config by hand. The model, controller parameters,
 seeds, observation/decision intervals, SLOs and resource policy are defined in
 the current configs and controller code. For Dynamo-planner, KEDA, Reactive,
-Dynamo-MPC and Static such a run is expected to repeat the saved goodput per
-GPU. For Dynamo-Agent it is a new measurement, as the last paragraphs of this
-page explain.
+Dynamo-MPC and Static such a run on the recorded release is expected to
+repeat the saved goodput per GPU. For Dynamo-Agent it is a new measurement,
+as the last paragraphs of this page explain.
 
 Follow [input preparation](../data/README.md) to reconstruct the 60 traces.
 The content-addressed converters/scalers and `reproduction/cases.json` specify
