@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -56,11 +57,13 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
-    if bool(args.job_id) != (args.output_dir is not None):
+    if args.job_id is not None and not args.job_id:
+        parser.error("--job-id must not be empty")
+    if (args.job_id is not None) != (args.output_dir is not None):
         parser.error("--job-id and --output-dir must be used together")
-    if args.wait and not args.job_id:
+    if args.wait and args.job_id is None:
         parser.error("--wait requires --job-id")
-    if args.job_id and args.success_only:
+    if args.job_id is not None and args.success_only:
         parser.error("--success-only cannot be used with --job-id")
     return args
 
@@ -278,7 +281,7 @@ def recover_batch(
             if status in TERMINAL_STATUSES or not wait:
                 break
             time.sleep(min(1, max(0, deadline - time.monotonic())))
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException) as error:
         failures.append(str(error))
 
     for field, filename in (
@@ -297,7 +300,7 @@ def recover_batch(
                 output_dir / filename,
                 client.file_content(file_path, timeout_seconds=min(30, remaining)),
             )
-        except (OSError, RuntimeError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException) as error:
             failures.append(f"{field}: {error}")
     if failures:
         write_private(
@@ -490,7 +493,7 @@ def main() -> int:
     input_path = Path(__file__).with_name("batch-input.jsonl")
     client = BatchClient(args.base_url, args.tenant, args.timeout_seconds)
 
-    if args.job_id:
+    if args.job_id is not None:
         try:
             return recover_batch(client, args.job_id, args.output_dir, args.wait)
         except (OSError, RuntimeError, ValueError) as error:

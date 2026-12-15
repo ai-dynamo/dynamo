@@ -15,7 +15,9 @@
 
 """CPU checks for accepted-job collection without submission or cancellation."""
 
+import http.client
 import importlib.util
+import io
 import json
 import stat
 from pathlib import Path
@@ -230,4 +232,115 @@ def test_recovery_refuses_redirects(client, tmp_path):
             None, None, 302, "Found", {}, "https://other.invalid"
         )
         is None
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args", [[], ["--output-dir", "unused"], ["--wait"], ["--success-only"]]
+)
+def test_empty_cli_job_id_never_starts_submission(monkeypatch, extra_args):
+    factory = Mock()
+    monkeypatch.setattr(RECOVERY, "BatchClient", factory)
+    monkeypatch.setattr(
+        RECOVERY.sys, "argv", [str(EXAMPLE), "--job-id", "", *extra_args]
+    )
+
+    with pytest.raises(SystemExit) as error:
+        RECOVERY.main()
+
+    assert error.value.code == 2
+    factory.assert_not_called()
+
+
+def test_absent_job_id_preserves_normal_submission(monkeypatch):
+    factory = Mock()
+    validate = Mock()
+    monkeypatch.setattr(RECOVERY, "BatchClient", factory)
+    monkeypatch.setattr(RECOVERY, "validate_success", validate)
+    monkeypatch.setattr(RECOVERY.sys, "argv", [str(EXAMPLE), "--success-only"])
+
+    assert RECOVERY.main() == 0
+
+    factory.assert_called_once()
+    validate.assert_called_once_with(
+        factory.return_value, EXAMPLE.with_name("batch-input.jsonl"), "Qwen/Qwen3-0.6B"
+    )
+
+
+def http_response(body, *, missing_bytes=0):
+    raw = (
+        b"HTTP/1.1 200 OK\r\nContent-Length: "
+        + str(len(body) + missing_bytes).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+    connection = Mock()
+    connection.makefile.return_value = io.BytesIO(raw)
+    response = http.client.HTTPResponse(connection)
+    response.begin()
+    return response
+
+
+@pytest.mark.parametrize("truncated_file", ["output", "errors"])
+def test_truncated_download_preserves_status_and_other_file(
+    tmp_path, monkeypatch, truncated_file
+):
+    job = batch("failed", output_file_id="output", error_file_id="errors")
+    opener = Mock()
+    opener.open.side_effect = [
+        http_response(json.dumps(job).encode()),
+        http_response(
+            b"output data", missing_bytes=5 if truncated_file == "output" else 0
+        ),
+        http_response(
+            b"error data", missing_bytes=5 if truncated_file == "errors" else 0
+        ),
+    ]
+    monkeypatch.setattr(
+        RECOVERY.urllib.request, "build_opener", Mock(return_value=opener)
+    )
+    instance = RECOVERY.BatchClient("http://batch.invalid", "tenant", 10)
+    destination = tmp_path / "recovery"
+
+    assert RECOVERY.recover_batch(instance, "batch-123", destination, False) == 1
+
+    assert json.loads((destination / "status.json").read_text()) == job
+    other_file = "errors" if truncated_file == "output" else "output"
+    expected = b"error data" if other_file == "errors" else b"output data"
+    assert (destination / f"{other_file}.jsonl").read_bytes() == expected
+    assert not (destination / f"{truncated_file}.jsonl").exists()
+    assert "IncompleteRead" in (destination / "collection-errors.json").read_text()
+    assert [call.args[0].get_method() for call in opener.open.call_args_list] == [
+        "GET",
+        "GET",
+        "GET",
+    ]
+
+
+@pytest.mark.parametrize("has_saved_status", [False, True])
+def test_truncated_status_retains_collection_diagnostics(
+    tmp_path, monkeypatch, has_saved_status
+):
+    job = batch("in_progress")
+    responses = [http_response(b"{", missing_bytes=5)]
+    if has_saved_status:
+        responses.insert(0, http_response(json.dumps(job).encode()))
+    opener = Mock()
+    opener.open.side_effect = responses
+    monkeypatch.setattr(
+        RECOVERY.urllib.request, "build_opener", Mock(return_value=opener)
+    )
+    monkeypatch.setattr(RECOVERY.time, "sleep", Mock())
+    instance = RECOVERY.BatchClient("http://batch.invalid", "tenant", 10)
+    destination = tmp_path / "recovery"
+
+    assert RECOVERY.recover_batch(instance, "batch-123", destination, True) == 1
+
+    assert "IncompleteRead" in (destination / "collection-errors.json").read_text()
+    if has_saved_status:
+        assert json.loads((destination / "status.json").read_text()) == job
+    else:
+        assert not (destination / "status.json").exists()
+    assert all(
+        call.args[0].get_method() == "GET" for call in opener.open.call_args_list
     )
