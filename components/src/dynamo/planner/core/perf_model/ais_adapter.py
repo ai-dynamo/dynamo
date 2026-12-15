@@ -249,7 +249,7 @@ class PlannerEnginePerfModel:
         if values is None:
             return None
         max_num_batched_tokens, max_num_seqs, max_kv_tokens = values
-        mixed_chunk = True
+        mixed_chunk: Optional[bool] = True
         chunk_size = None
         page_size = 1
         if self._config.backend == "sglang":
