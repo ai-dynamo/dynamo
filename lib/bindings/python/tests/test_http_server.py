@@ -56,6 +56,12 @@ MSG_CONTAINS_ROUTED_ERROR = "This message contains a routed worker's error."
 MSG_CONTAINS_ENGINE_BUSY = "This message finds the engine busy."
 MSG_SETS_RESPONSE_HEADER = "This message sets a response header."
 RUNTIME_ERROR_PREFIX = "runtime-http-error:"
+# Mirrors ENGINE_ERROR_FINISH_MESSAGE in components/src/dynamo/vllm/errors.py;
+# test_public_message_matches_binding_allowlist checks both copies.
+ENGINE_ERROR_FINISH_MESSAGE = (
+    "The engine ended the request with an internal error. For a structured-output "
+    "request, this usually means the grammar rejected a generated token."
+)
 
 
 class _OpenIfCodec:
@@ -458,6 +464,13 @@ async def test_runtime_http_error_public_symbols(http_server, streaming):
             503,
             "Service temporarily unavailable",
         ),
+        (500, ENGINE_ERROR_FINISH_MESSAGE, 500, ENGINE_ERROR_FINISH_MESSAGE),
+        (
+            500,
+            f"{ENGINE_ERROR_FINISH_MESSAGE} token=secret",
+            500,
+            "Internal server error",
+        ),
     )
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=10)
@@ -647,19 +660,27 @@ async def test_non_video_data_url_is_unsupported_over_sse(http_server):
     assert "This is a mock response." not in raw
 
 
-def test_video_public_message_matches_binding_allowlist():
-    """The Python producer and the Rust allowlist must agree on the video 415 text.
+@pytest.mark.parametrize(
+    ("producer", "sentence"),
+    [
+        (
+            "components/src/dynamo/common/multimodal/video_loader.py",
+            "Unsupported video media",
+        ),
+        ("components/src/dynamo/vllm/errors.py", ENGINE_ERROR_FINISH_MESSAGE),
+    ],
+)
+def test_public_message_matches_binding_allowlist(producer, sentence):
+    """The Python producer and the Rust allowlist must agree on each public text.
 
     A reworded sentence on either side would silently fall back to the catalog
     text, so this checks the literal in both files."""
     repo = Path(__file__).resolve().parents[4]
-    sentence = "Unsupported video media"
-    loader_src = (
-        repo / "components/src/dynamo/common/multimodal/video_loader.py"
-    ).read_text()
+    producer_src = (repo / producer).read_text()
     errors_src = (repo / "lib/bindings/python/rust/errors.rs").read_text()
 
-    assert f'"{sentence}"' in loader_src
+    # The producer may split a long literal over adjacent strings.
+    assert sentence in "".join(re.findall(r'"([^"]*)"', producer_src))
     allowlist = re.search(
         r"PUBLIC_HTTP_MESSAGES: &\[&str\] = &\[(.*?)\];", errors_src, re.DOTALL
     )

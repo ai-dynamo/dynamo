@@ -10,6 +10,8 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 
+from dynamo.llm.exceptions import HttpError
+from dynamo.vllm.errors import ENGINE_ERROR_FINISH_MESSAGE
 from dynamo.vllm.handlers import BaseWorkerHandler, build_sampling_params
 
 pytestmark = [
@@ -126,9 +128,11 @@ async def test_generate_tokens_reports_repetition_finish_as_stop():
 @pytest.mark.asyncio
 @pytest.mark.core
 @pytest.mark.parametrize("structured_output", [False, True])
-async def test_generate_tokens_gives_bare_error_finish_a_message(structured_output):
+async def test_generate_tokens_raises_public_error_for_bare_error_finish(
+    structured_output, caplog
+):
     # vLLM ends a request with a bare "error" (for example when the grammar
-    # rejects a token); the frontend shows only a generic fallback for that.
+    # rejects a token) and gives no reason.
     sampling_params = SamplingParams(
         structured_outputs=(
             StructuredOutputsParams(json={"type": "object"})
@@ -138,12 +142,13 @@ async def test_generate_tokens_gives_bare_error_finish_a_message(structured_outp
     )
     responses = [_request_output([_output([], finish_reason="error")])]
 
-    chunks, _ = await _collect_handler_chunks(responses, sampling_params)
+    with pytest.raises(HttpError) as exc_info:
+        await _collect_handler_chunks(responses, sampling_params)
 
-    finish_reason = chunks[-1]["finish_reason"]
-    assert finish_reason.startswith("error: ")
-    assert "req-1" in finish_reason
-    assert ("grammar" in finish_reason) == structured_output
+    assert exc_info.value.code == 500
+    assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
+    assert "req-1" in caplog.text
+    assert ("grammar" in caplog.text) == structured_output
 
 
 def test_build_sampling_params_forces_delta_token_mode():

@@ -29,6 +29,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 )
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.llm.exceptions import HttpError, InvalidArgument
+from dynamo.vllm.errors import ENGINE_ERROR_FINISH_MESSAGE
 from dynamo.vllm.health_check import VllmPrefillHealthCheckPayload
 from dynamo.vllm.multimodal_utils.protocol import (
     PatchedTokensPrompt,
@@ -1051,7 +1052,7 @@ async def test_generate_engine_failure_status(case):
     VLLMValidationError; vLLM 0.31/0.32 dropped the reason and finished the
     request with a bare finish_reason="error". That bare "error" is now only
     vLLM's internal request failure (KV load, encoder cache, ...), which vLLM
-    itself maps to 500, so it stays the terminal error chunk."""
+    itself maps to 500, so it raises a 500 with a fixed public message."""
     from vllm.exceptions import VLLMValidationError
 
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -1103,8 +1104,10 @@ async def test_generate_engine_failure_status(case):
     handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
     generate = handler.generate(request, MagicMock())
     if case == "engine_error":
-        chunks = [chunk async for chunk in generate]
-        assert chunks[-1]["finish_reason"].startswith("error: ")
+        with pytest.raises(HttpError) as exc_info:
+            _ = [chunk async for chunk in generate]
+        assert exc_info.value.code == 500
+        assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
         return
 
     chunks = []

@@ -102,6 +102,7 @@ from dynamo.llm import (
 from dynamo.llm.exceptions import (
     Cancelled,
     EngineShutdown,
+    HttpError,
     InvalidArgument,
     WorkerOverloaded,
 )
@@ -3571,22 +3572,28 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         else None
                     )
                     if normalized_finish_reason == "error":
-                        # vLLM ends a request with a bare "error" and logs the
-                        # cause only in its engine log. Without a message the
-                        # frontend reports a generic fallback to the client.
+                        # vLLM gives no reason for this finish and records the
+                        # cause only in its engine log. Log the likely cause
+                        # with the request ID here, and raise a fixed,
+                        # content-free message the client can see.
                         cause = (
-                            "the request used structured output, and vLLM ends "
-                            "such a request this way when its grammar rejects a "
-                            "generated token"
+                            "the request used structured output, so its grammar "
+                            "most likely rejected a generated token"
                             if sampling_params.structured_outputs is not None
-                            else "causes include a failed KV cache load and an "
-                            "internal scheduler error"
+                            else "possible causes are a failed KV cache load, an "
+                            "encoder cache mismatch, or an encoder input the EC "
+                            "connector could no longer get"
                         )
-                        normalized_finish_reason = (
-                            f"error: vLLM ended request {request_id} with "
-                            f"finish_reason=error and gave no reason; {cause}. "
-                            "The vLLM engine log has the cause for this request."
+                        logger.error(
+                            "vLLM ended request %s with finish_reason=error and "
+                            "gave no reason; %s. The vLLM engine log has the cause "
+                            "for this request.",
+                            request_id,
+                            cause,
                         )
+                        from .errors import ENGINE_ERROR_FINISH_MESSAGE
+
+                        raise HttpError(500, ENGINE_ERROR_FINISH_MESSAGE)
                     failed_artifact_terminal = normalized_finish_reason in (
                         "cancelled",
                         "error",
