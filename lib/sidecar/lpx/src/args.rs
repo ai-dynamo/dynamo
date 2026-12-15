@@ -149,13 +149,27 @@ pub struct DraftSessionArgs {
     pub prefilled_relay_port: u16,
 
     /// The limit, in seconds, of each wait for the draft decoder or for a
-    /// draft prefill server.
+    /// draft prefill server. The wait for the release of a session has its
+    /// own limit, `--session-release-timeout-secs`.
     #[arg(
         long,
         default_value_t = 30,
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub session_timeout_secs: u64,
+
+    /// The limit, in seconds, of the wait for the reply of the draft decoder
+    /// to the close of a session. The draft decoder replies only when the
+    /// transfer of the session is final, thus set this limit to the release
+    /// limit of the draft decoder plus a margin. The adapter releases the
+    /// mirror of a session only after this reply, or when this limit has
+    /// passed after the close request.
+    #[arg(
+        long,
+        default_value_t = 660,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub session_release_timeout_secs: u64,
 
     /// Rank of this Pod in the draft decoder. On a rank that is not 0, the
     /// sidecar stands by as the serving mode does: it answers only the system
@@ -182,6 +196,7 @@ impl DraftSessionArgs {
             pod_address: self.pod_address,
             prefilled_relay_port: self.prefilled_relay_port,
             timeout: Duration::from_secs(self.session_timeout_secs),
+            release_timeout: Duration::from_secs(self.session_release_timeout_secs),
             worker: self.common.worker_config(),
         }
     }
