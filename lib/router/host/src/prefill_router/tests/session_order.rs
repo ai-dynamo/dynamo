@@ -122,6 +122,17 @@ struct RecordingDecode {
     requests: Mutex<Vec<PreprocessedRequest>>,
     /// For each request: was its context stopped when the request came?
     stopped: Mutex<Vec<bool>>,
+    /// When set, the decode request ends with an error.
+    failure: Mutex<Option<DecodeFailure>>,
+}
+
+/// How a decode request ends with an error.
+#[derive(Clone, Copy, Debug)]
+enum DecodeFailure {
+    /// The request fails at its start: there is no stream.
+    AtStart,
+    /// The stream of the request has an error item and then ends.
+    InStream,
 }
 
 #[async_trait]
@@ -135,11 +146,20 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let (request, context) = request.into_parts();
         self.stopped.lock().push(context.context().is_stopped());
         self.requests.lock().push(request);
-        let output = Annotated::from_data(LLMEngineOutput {
-            token_ids: vec![7],
-            finish_reason: Some(FinishReason::Stop),
-            ..Default::default()
-        });
+        let failure = *self.failure.lock();
+        let output = match failure {
+            Some(DecodeFailure::AtStart) => {
+                return Err(DynamoError::msg("the decoder refused the request").into());
+            }
+            Some(DecodeFailure::InStream) => {
+                Annotated::from_err(DynamoError::msg("the decoder ended the request"))
+            }
+            None => Annotated::from_data(LLMEngineOutput {
+                token_ids: vec![7],
+                finish_reason: Some(FinishReason::Stop),
+                ..Default::default()
+            }),
+        };
         Ok(ResponseStream::new(
             Box::pin(stream::once(async move { output })),
             context.context(),
@@ -514,6 +534,37 @@ async fn session_order_fails_early_without_the_url_of_a_draft_prefill_server() {
     assert!(rig.prefill_worker.requests.lock().is_empty());
     assert!(rig.adapter.requests.lock().is_empty());
     assert!(rig.decode.requests.lock().is_empty());
+}
+
+/// The decode request ends with an error. The session order then stops the adapter request,
+/// and the adapter closes the draft session.
+#[tokio::test]
+async fn decode_error_stops_the_adapter_request() {
+    for failure in [DecodeFailure::InStream, DecodeFailure::AtStart] {
+        let rig = Rig::new(Cards::default()).await;
+        *rig.decode.failure.lock() = Some(failure);
+        let task = rig.send(inference_request());
+        rig.legs_are_open().await;
+        let (_, _, adapter_context) = rig.adapter.requests.lock()[0].clone();
+        rig.prefill_worker.gate.notify_one();
+        rig.adapter.gate.notify_one();
+        match within(task).await.unwrap() {
+            Ok(mut response) => {
+                // The session is open while the client reads the stream.
+                assert!(!adapter_context.is_stopped(), "{failure:?}");
+                assert!(response.next().await.unwrap().err().is_some());
+                assert!(response.next().await.is_none());
+            }
+            Err(error) => {
+                assert!(
+                    format!("{error:#}").contains("refused the request"),
+                    "{error:#}"
+                );
+            }
+        }
+        assert_eq!(rig.decode.requests.lock().len(), 1, "{failure:?}");
+        assert!(adapter_context.is_stopped(), "{failure:?}");
+    }
 }
 
 fn restricted_request(decoders: &[u64]) -> PreprocessedRequest {
