@@ -21,6 +21,7 @@ except ImportError:
 from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
 from dynamo.planner.core.perf_model import ais_adapter
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
+from dynamo.planner.core.perf_model.engine_query import EngineLoadStatus
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -537,10 +538,13 @@ def test_idle_prefill_time_asks_for_one_request_on_an_idle_engine(
     assert cached[0].queued_requests.sum_prefill_tokens == 10000
 
 
-def test_idle_prefill_time_is_unknown_without_a_prefill_answer(fake_engine_factory):
+@pytest.mark.parametrize("estimate", [None, EngineLoadStatus.SATURATED])
+def test_idle_prefill_time_is_unknown_without_a_prefill_answer(
+    fake_engine_factory, estimate
+):
     fake = _RecordingEngineModel(
         diagnostics={"source": "aic", "readiness": "ready"},
-        queued_prefill_time=None,
+        queued_prefill_time=estimate,
     )
     _install_fake_engine(fake_engine_factory, fake)
     prefill = PlannerEnginePerfModel(

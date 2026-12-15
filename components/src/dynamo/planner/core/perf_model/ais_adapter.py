@@ -41,6 +41,7 @@ from dynamo.planner.core.perf_model.engine_query import (
     AggPrefillWorkload,
     AISCoreEnginePerfModel,
     EngineCapacityRequest,
+    EngineLoadStatus,
     EnginePerfLimits,
     LoadEstimate,
     WorkerType,
@@ -744,10 +745,11 @@ class PlannerEnginePerfModel:
             for rank in range(ranks)
         ]
         try:
-            return self._engine_model.get_queued_prefill_time(fpms)
+            result = self._engine_model.get_queued_prefill_time(fpms)
         except _ENGINE_MODEL_EXCEPTIONS as e:
             logger.warning("AIS idle prefill estimate failed: %s", e)
             return None
+        return None if isinstance(result, EngineLoadStatus) else result
 
     def estimate_scheduled_decode_itl(
         self,
