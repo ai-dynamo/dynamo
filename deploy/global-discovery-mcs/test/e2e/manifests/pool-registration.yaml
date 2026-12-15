@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Phase 3: registers the pool demo of cluster a with the Global Discovery
+# Service every 5 s, as its PoolRelay would. With --pool-discovery mcs the
+# service lists a pool only while MCS imports a Ready relay endpoint for it
+# and a registration of the same key is within its lease (15 s by default).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pool-registration
+  namespace: global-discovery
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pool-registration
+  template:
+    metadata:
+      labels:
+        app: pool-registration
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: register
+          image: __BUSYBOX_IMAGE__
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REGISTRATION
+              value: >-
+                {"key": {"cluster_id": "a", "namespace": "demo", "dgd_name": "demo"},
+                "location": {"region": "region-a", "availability_zone": null, "datacenter": null},
+                "model": "e2e/demo", "capabilities": ["aggregated"], "frontends": [], "capacity": []}
+          command:
+            - sh
+            - -c
+            - |
+              while true; do
+                wget -q -O /dev/null -T 3 --header 'Content-Type: application/json' \
+                  --post-data "${REGISTRATION}" \
+                  http://global-discovery-service.global-discovery.svc:8080/pools ||
+                  echo "registration failed"
+                sleep 5
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
