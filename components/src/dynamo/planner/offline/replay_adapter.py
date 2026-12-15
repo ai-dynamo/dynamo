@@ -47,7 +47,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, Optional
 
@@ -77,6 +77,7 @@ from dynamo.planner.core.types import (
 )
 from dynamo.planner.monitoring.diagnostics_recorder import DiagnosticsRecorder
 from dynamo.planner.monitoring.traffic_metrics import Metrics
+from dynamo.planner.offline.replay_signals import ReplaySignalFeeder
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
 from dynamo.planner.reconfiguration import (
@@ -290,6 +291,18 @@ class ReplayPlannerAdapter:
         # consumes it (``None`` = nothing pending).
         self._pending_traffic: Optional[dict[str, Any]] = None
 
+        # Emulated frontend series for the burst_scaling options; None
+        # unless one of them reads the series.
+        self._signal_feeder = ReplaySignalFeeder.create(planner_config)
+        if self._signal_feeder is not None:
+            attach = getattr(engine, "attach_live_signals", None)
+            if attach is None:
+                raise ValueError(
+                    "burst_scaling needs a planner engine that takes the "
+                    "frontend series (attach_live_signals)"
+                )
+            attach(self._signal_feeder.signals)
+
         # Scaling targets -- used as `expected` in WorkerCounts
         self._scaling_target_prefill: Optional[int] = None
         self._scaling_target_decode: Optional[int] = None
@@ -393,6 +406,16 @@ class ReplayPlannerAdapter:
             self.start()
         return self._pending_tick.at_s * 1000.0
 
+    def telemetry_request(
+        self,
+    ) -> Optional[tuple[Callable[[dict[str, Any]], None], float]]:
+        """The replay telemetry the burst_scaling options need: (callback,
+        sampling interval in ms), or None when they are off."""
+        feeder = self._signal_feeder
+        if feeder is None:
+            return None
+        return feeder.telemetry_callback, feeder.telemetry_interval_ms
+
     def on_tick(self, result: dict[str, Any]) -> dict[str, Any]:
         """Drive one planner tick from the runtime snapshot. Returns the scaling
         decision (absolute targets, ``None`` = unchanged), the next tick time in ms
@@ -400,8 +423,15 @@ class ReplayPlannerAdapter:
         unchanged) for the Rust loop to apply and re-arm. In advisory mode the
         targets and router parameters are always ``None``."""
         tick = self._pending_tick
+        if self._signal_feeder is not None:
+            self._signal_feeder.observe_tick(result)
         tick_input = self._build_tick_input(tick, result)
         effects: PlannerEffects = self._run_sync(self._engine.tick(tick, tick_input))
+        burst_notes = (
+            None
+            if self._signal_feeder is None
+            else self._signal_feeder.signals.take_notes()
+        )
         reconfigured = self._apply_retune_decisions(effects.retune_decisions)
         emit_diagnostics = self._should_emit_tick_diagnostics(tick, effects)
         self._total_ticks += 1
@@ -488,6 +518,9 @@ class ReplayPlannerAdapter:
                     }
                     for policy in router_policies
                 ]
+            if burst_notes:
+                # What the enabled burst_scaling options computed on this tick.
+                tick_record["burst_scaling"] = burst_notes
             self._ticks.append(tick_record)
         return decision
 

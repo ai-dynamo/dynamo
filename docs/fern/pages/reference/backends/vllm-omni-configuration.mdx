@@ -19,8 +19,27 @@ These are the vLLM-Omni orchestration flags. The omni worker also accepts the sa
 <ParamField path="--output-modalities" type="text | image | video | audio">
   Output modality the worker registers endpoints for.
 </ParamField>
+<ParamField path="--endpoint-types" type="string">
+  Set `--endpoint-types realtime` to serve `/v1/realtime` through vLLM-Omni
+  duplex sessions. The environment equivalent is `DYN_ENDPOINT_TYPES=realtime`.
+  A realtime worker cannot also serve chat; `--endpoint-types chat,realtime`
+  fails at startup.
+</ParamField>
+<ParamField path="--realtime" type="flag">
+  <Warning>
+    **Deprecated.** This flag and `DYN_OMNI_REALTIME=true` remain aliases for
+    `--endpoint-types realtime`. Use `--endpoint-types realtime` or
+    `DYN_ENDPOINT_TYPES=realtime` for new deployments.
+  </Warning>
+</ParamField>
 <ParamField path="--stage-configs-path" type="path">
   Path to stage config YAML (optional; vLLM-Omni uses model defaults if omitted).
+  With `--endpoint-types realtime`, the selected profile must set `session_mode: duplex`.
+  If this path is omitted, Dynamo selects `qwen3_omni_duplex_mrv2.yaml` for Qwen3-Omni.
+  Other models use their upstream default profile. Models whose default profile is already
+  duplex do not need this path; set it when a duplex-capable model's default uses turn mode.
+  vLLM-Omni validates the selected profile at startup.
+  Models without vLLM-Omni duplex support can't serve realtime requests.
 </ParamField>
 <ParamField path="--boundary-ratio" type="float">
   MoE expert switching boundary. If omitted, the vLLM-Omni model pipeline selects its default.
