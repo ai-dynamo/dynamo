@@ -54,12 +54,13 @@ New Run Jobs read `hf-token-secret` key `HF_TOKEN` as an optional environment va
 in the AISimulate container. If the Secret or key is missing, AISimulate can make
 anonymous requests. The publisher has its own Kubernetes credentials.
 
-When a generated Candidate's container template uses `hf-token-secret`, Dynamo
-renders that same optional `HF_TOKEN` key reference in the Candidate DGD. If a
-container needs other keys from the Secret, give those keys their own references
-in a [DGD override](#customize-the-candidate-dgd). Before creating a DGD in
-another namespace, provision its credential there as well. Existing Run Jobs
-and published Candidates keep their original configuration.
+Dynamo replaces generated, unprefixed whole-Secret imports of `hf-token-secret`
+with that same optional `HF_TOKEN` key reference after applying the
+[DGD override](#customize-the-candidate-dgd). An explicit `HF_TOKEN` binding or
+container `envFrom` override takes precedence. If a container needs other keys
+from the Secret, give those keys their own references in the override. Before
+creating a DGD in another namespace, provision its credential there as well.
+Existing Run Jobs and published Candidates keep their original configuration.
 
 ## Create a Search
 

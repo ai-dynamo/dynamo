@@ -147,7 +147,8 @@ New Run Jobs give the AISimulate container an optional `HF_TOKEN` environment
 variable from the `HF_TOKEN` key of `hf-token-secret` in the Run namespace. The
 publisher container does not receive it. Candidate preparation replaces
 conventional whole-Secret imports in generated containers with the same optional
-key binding before applying DGD overrides. Existing Runs and published Candidates
+key binding after applying DGD overrides. An explicit `HF_TOKEN` binding or
+container `envFrom` override takes precedence. Existing Runs and published Candidates
 retain their original configuration. See
 [Hugging Face credentials](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials).
 

@@ -53,19 +53,15 @@ func (w *clientWriter) PrepareCandidate(
 		LastTransitionTime: metav1.Now(),
 	}
 
-	// Resolve renderer-provided credentials before applying user overrides.
-	if err := setCandidateHuggingFaceToken(dgd); err != nil {
-		return candidate, err
-	}
-
 	// The same immutable override applies independently to every selected backend and topology.
+	var appliedOverride *unstructured.Unstructured
 	hasOverride := run.Spec.Overrides != nil && run.Spec.Overrides.DGD != nil
 	if hasOverride {
 		override := &unstructured.Unstructured{}
 		if err := utiljson.Unmarshal(run.Spec.Overrides.DGD.Raw, &override.Object); err != nil {
 			return candidate, fmt.Errorf("decode frozen DGD override: %w", err)
 		}
-		patched, err := dgdoverride.ApplyStrict(dgd, override)
+		patched, prepared, err := dgdoverride.ApplyStrict(dgd, override)
 		if err == nil {
 			err = reservedCandidateMetadata(patched)
 		}
@@ -78,7 +74,12 @@ func (w *clientWriter) PrepareCandidate(
 			candidate.Validity.Message = boundDiagnostic(err.Error())
 			return candidate, nil
 		}
-		dgd = patched
+		dgd, appliedOverride = patched, prepared
+	}
+
+	// Add the generated credential after the merge so explicit bindings keep their precedence.
+	if err := setCandidateHuggingFaceToken(dgd, appliedOverride); err != nil {
+		return candidate, err
 	}
 
 	// Serialize before the dry-run; the API client mutates the object passed to Create.

@@ -84,7 +84,7 @@ kubectl create secret generic hf-token-secret \
   -n ${NAMESPACE}
 ```
 
-Start the spec with a Frontend and one worker. The `${NAMESPACE}` and `${RUNTIME_IMAGE}` placeholders are expanded by `envsubst` when you apply (see the *Apply* step); the worker pulls the token from the Secret via `envFrom`, and the model name is passed to the engine as an argument. The worker's launch command is backend-specific — this guide defaults to **vLLM**; select your backend and the choice syncs across every code block on this page (you set the matching image in the next step):
+Start the spec with a Frontend and one worker. The `${NAMESPACE}` and `${RUNTIME_IMAGE}` placeholders are expanded by `envsubst` when you apply (see the *Apply* step). The worker reads `HF_TOKEN` through an optional `secretKeyRef` and passes the model name to the engine as an argument. The worker's launch command is backend-specific — this guide defaults to **vLLM**; select your backend and the choice syncs across every code block on this page (you set the matching image in the next step):
 
 <Tabs>
 <Tab title="vLLM" language="vllm">
@@ -113,9 +113,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -152,9 +156,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -198,9 +206,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -504,7 +516,7 @@ kubectl wait --for=condition=Ready dynamographdeployment/qwen3-32b-agg \
   -n ${NAMESPACE} --timeout=600s
 ```
 
-If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size, or a missing `envFrom` Secret.
+If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size, or a required Secret reference that cannot be resolved.
 
 </Step>
 
@@ -682,10 +694,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: vllm-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:
@@ -741,10 +756,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: sglang-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:
@@ -805,10 +823,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: tensorrtllm-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:

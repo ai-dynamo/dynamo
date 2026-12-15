@@ -30,7 +30,9 @@ import (
 	"testing"
 	"time"
 
+	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	v1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dgdcreconcile"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
 	webhooksetup "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook/setup"
@@ -50,6 +52,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/yaml"
 )
 
 var publisherEnv = operatorenv.New(operatorenv.Options{
@@ -446,6 +449,112 @@ func TestEnvtestCandidatePreparation(t *testing.T) {
 		_, err := writer.PrepareCandidate(f.ctx, f.run, envtestCandidate())
 		require.True(t, apierrors.IsServiceUnavailable(err), "unexpected error: %v", err)
 	})
+}
+
+func TestEnvtestCandidateHuggingFaceTokenOverrides(t *testing.T) {
+	f := newWriterFixture(t)
+	candidate := envtestCandidate()
+	candidate.Spec = strings.ReplaceAll(validManifest, "image: registry.example/runtime:1.6.0", `image: registry.example/runtime:1.6.0
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          - configMapRef:
+              name: worker-config`)
+	defaultToken := common.HuggingFaceTokenEnv()
+	customToken := corev1.EnvVar{
+		Name: "HF_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "private-token"}, Key: "access-token",
+		}},
+	}
+	configSource := corev1.EnvFromSource{ConfigMapRef: &corev1.ConfigMapEnvSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "worker-config"},
+	}}
+	const keyRef = `[{"name":"HF_TOKEN","valueFrom":{"secretKeyRef":{"name":"private-token","key":"access-token"}}}]`
+	const componentOverride = `{"components":[{"name":"worker","podTemplate":{"spec":{"containers":[{"name":"main",%s}]}}}]}`
+	const override = `{"apiVersion":"nvidia.com/v1beta1","kind":"DynamoGraphDeployment","spec":%s}`
+	tests := []struct {
+		name          string
+		specOverride  string
+		graphEnv      []corev1.EnvVar
+		frontendEnv   []corev1.EnvVar
+		workerEnv     []corev1.EnvVar
+		workerEnvFrom []corev1.EnvFromSource
+	}{
+		{
+			name:          "default exposes only HF_TOKEN",
+			frontendEnv:   []corev1.EnvVar{defaultToken},
+			workerEnv:     []corev1.EnvVar{defaultToken},
+			workerEnvFrom: []corev1.EnvFromSource{configSource},
+		},
+		{
+			name:          "graph binding reaches both main containers",
+			specOverride:  `{"env":` + keyRef + `}`,
+			graphEnv:      []corev1.EnvVar{customToken},
+			workerEnvFrom: []corev1.EnvFromSource{configSource},
+		},
+		{
+			name:          "literal container binding stays a literal",
+			specOverride:  fmt.Sprintf(componentOverride, `"env":[{"name":"HF_TOKEN","value":"test-token"}]`),
+			frontendEnv:   []corev1.EnvVar{defaultToken},
+			workerEnv:     []corev1.EnvVar{{Name: "HF_TOKEN", Value: "test-token"}},
+			workerEnvFrom: []corev1.EnvFromSource{configSource},
+		},
+		{
+			name:          "explicit container Secret remains selected",
+			specOverride:  fmt.Sprintf(componentOverride, `"env":`+keyRef),
+			frontendEnv:   []corev1.EnvVar{defaultToken},
+			workerEnv:     []corev1.EnvVar{customToken},
+			workerEnvFrom: []corev1.EnvFromSource{configSource},
+		},
+		{
+			name:         "explicit envFrom replaces the generated list",
+			specOverride: fmt.Sprintf(componentOverride, `"envFrom":[{"secretRef":{"name":"private-token"}}]`),
+			frontendEnv:  []corev1.EnvVar{defaultToken},
+			workerEnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "private-token"},
+			}}},
+		},
+		{
+			name:         "explicit envFrom can retain the original list",
+			specOverride: fmt.Sprintf(componentOverride, `"envFrom":[{"secretRef":{"name":"hf-token-secret"}},{"configMapRef":{"name":"worker-config"}}]`),
+			frontendEnv:  []corev1.EnvVar{defaultToken},
+			workerEnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "hf-token-secret"},
+			}}, configSource},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			run := f.run.DeepCopy()
+			if test.specOverride != "" {
+				run.Spec.Overrides = &v1beta2.OverridesSpec{
+					DGD: &runtime.RawExtension{Raw: []byte(fmt.Sprintf(override, test.specOverride))},
+				}
+			}
+			prepared, err := f.writer.PrepareCandidate(f.ctx, run, candidate)
+			require.NoError(t, err)
+			require.Equal(t, metav1.ConditionTrue, prepared.Validity.Status, prepared.Validity.Message)
+
+			var dgd v1beta1.DynamoGraphDeployment
+			require.NoError(t, yaml.Unmarshal([]byte(prepared.Spec), &dgd))
+			require.Equal(t, test.graphEnv, dgd.Spec.Env)
+			require.Len(t, dgd.Spec.Components, 2)
+			for _, component := range dgd.Spec.Components {
+				require.NotNil(t, component.PodTemplate)
+				require.Len(t, component.PodTemplate.Spec.Containers, 1)
+				container := component.PodTemplate.Spec.Containers[0]
+				if component.Name == "frontend" {
+					require.Equal(t, test.frontendEnv, container.Env)
+					require.Equal(t, []corev1.EnvFromSource{configSource}, container.EnvFrom)
+				} else {
+					require.Equal(t, "worker", component.Name)
+					require.Equal(t, test.workerEnv, container.Env)
+					require.Equal(t, test.workerEnvFrom, container.EnvFrom)
+				}
+			}
+		})
+	}
 }
 
 func TestEnvtestCandidateApplyIsAcceptedAndIdempotent(t *testing.T) {

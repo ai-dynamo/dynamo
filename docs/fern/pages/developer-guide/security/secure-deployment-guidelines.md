@@ -261,15 +261,16 @@ privileges.
 
 ### Hugging Face credentials
 
-For gated or private models, create a Kubernetes Secret named `hf-token-secret` with
-key `HF_TOKEN` in the workload namespace. Use a read-only token scoped to the
+For gated or private models, create or update the Kubernetes Secret `hf-token-secret`
+with key `HF_TOKEN` in the workload namespace. Use a read-only token scoped to the
 repositories the workload needs. Set `NAMESPACE` to the workload namespace and
 prepare a file containing the token without a trailing newline.
 
 ```bash
 kubectl create secret generic hf-token-secret \
   --namespace "$NAMESPACE" \
-  --from-file=HF_TOKEN=/path/to/token
+  --from-file=HF_TOKEN=/path/to/token \
+  --dry-run=client -o yaml | kubectl apply -f -
 ```
 
 For a hand-authored deployment, set `HF_TOKEN` on each container that downloads
@@ -289,9 +290,11 @@ env:
 
 New [DGDR v1beta2 searches](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face)
 use this optional key reference in the AISimulate container and in generated
-Candidate containers whose templates use the conventional Secret. The Run publisher
-only needs its Kubernetes identity. Older profiling Jobs and some deployment
-templates require the Secret to exist even when the model is public.
+Candidate containers whose templates use the conventional Secret by default.
+An explicit `HF_TOKEN` binding or container `envFrom` override takes precedence in
+the Candidate DGD. The Run publisher only needs its Kubernetes identity. Older
+profiling Jobs and some deployment templates require the Secret to exist even
+when the model is public.
 
 Treat permission to create or update a DynamoGraphDeployment (DGD) or
 DynamoGraphDeploymentRequest (DGDR) as workload-creation authority in its namespace.

@@ -8,7 +8,12 @@ package dgdrrunpublisher
 import (
 	"testing"
 
+	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/yaml"
 )
 
@@ -46,7 +51,7 @@ func TestCandidateHuggingFaceToken(t *testing.T) {
 	}
 
 	t.Log("Scope the conventional credential to one optional key and preserve other sources")
-	if err := setCandidateHuggingFaceToken(dgd); err != nil {
+	if err := setCandidateHuggingFaceToken(dgd, nil); err != nil {
 		t.Fatalf("prepare credential: %v", err)
 	}
 
@@ -85,6 +90,34 @@ func TestCandidateHuggingFaceToken(t *testing.T) {
 	if diff := cmp.Diff(want, dgd.Object); diff != "" {
 		t.Fatalf("Candidate credential differs (-want +got):\n%s", diff)
 	}
+}
+
+func TestCandidateHuggingFaceTokenForLegacyPlanner(t *testing.T) {
+	const manifest = `apiVersion: nvidia.com/v1alpha1
+kind: DynamoGraphDeployment
+spec:
+  services:
+    Planner:
+      componentType: planner
+      envFromSecret: hf-token-secret
+      extraPodSpec:
+        mainContainer:
+          image: registry.example/planner:1.6.0
+`
+	dgd, _, err := decodeManifest("candidate", manifest)
+	require.NoError(t, err)
+	require.NoError(t, setCandidateHuggingFaceToken(dgd, nil))
+
+	var deployment v1beta1.DynamoGraphDeployment
+	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(dgd.Object, &deployment))
+	require.Len(t, deployment.Spec.Components, 1)
+	planner := deployment.Spec.Components[0]
+	require.Equal(t, v1beta1.ComponentTypePlanner, planner.ComponentType)
+	require.NotNil(t, planner.PodTemplate)
+	require.Len(t, planner.PodTemplate.Spec.Containers, 1)
+	container := planner.PodTemplate.Spec.Containers[0]
+	require.Equal(t, []corev1.EnvVar{common.HuggingFaceTokenEnv()}, container.Env)
+	require.Empty(t, container.EnvFrom)
 }
 
 func headerAndContainers(containers string) string {
