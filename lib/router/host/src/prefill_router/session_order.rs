@@ -342,7 +342,7 @@ impl PrefillRouter {
             && chooser.indexer().records_routing_decisions()
         {
             let tokens = TokensWithHashes::new(token_ids.to_vec(), chooser.block_size())
-                .with_is_eagle(chooser.is_eagle());
+                .with_lookahead_tokens(chooser.lookahead_tokens());
             if let Err(error) = chooser
                 .record_query_only_routing_decision(tokens, reservation.worker())
                 .await
