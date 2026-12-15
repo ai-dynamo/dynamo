@@ -4,8 +4,9 @@
 //! The booking-time call into the hint stage, shared by selections and replayed reservations.
 
 use super::*;
+use crate::hint_policy::RequestChain;
 use crate::hint_policy::runtime::{BookedCopy, HintInputs, compose_kv_hint};
-use crate::kv_hints::{KvCopySource, kv_copy_locations};
+use crate::kv_hints::{KvCopySource, KvTransferCandidateSource, kv_copy_locations};
 
 /// One booking's facts the hint stage reads.
 pub(super) struct BookingHint<'a> {
@@ -19,6 +20,8 @@ pub(super) struct BookingHint<'a> {
     pub(super) kv_copy_source: Option<KvCopySource>,
     /// The request's retained block chain and cache-owner snapshot.
     pub(super) kv_transfer_candidates: Option<&'a KvTransferCandidates>,
+    /// The router's hash of every full prompt block, when the booking retained the chain.
+    pub(super) sequence_hashes: &'a [SequenceHash],
 }
 
 /// Compose a booking's KV hint from the partition's hint policies before the booking is handed
@@ -111,6 +114,11 @@ pub(super) fn booking_hint(
     } else {
         (None, booked_copy)
     };
+    let request_chain = if entry.responsibilities.build_request_chain {
+        request_chain(&booking)
+    } else {
+        RequestChain::default()
+    };
     let inputs = HintInputs {
         request_id: booking.request_id,
         worker: booking.worker,
@@ -120,8 +128,30 @@ pub(super) fn booking_hint(
         session_context: booking.session_context,
         committed_kv_copy,
         kv_copy_source,
+        request_chain,
     };
     compose_kv_hint(policies, &inputs).map_err(|error| SelectionError::Internal(error.to_string()))
+}
+
+/// The booking's request chain: the router's sequence hashes, the retained engine hashes, and the
+/// booked worker's longest prefix among them.
+fn request_chain<'a>(booking: &BookingHint<'a>) -> RequestChain<'a> {
+    let Some(candidates) = booking.kv_transfer_candidates else {
+        return RequestChain::new(booking.sequence_hashes, &[], 0);
+    };
+    let booked = KvTransferCandidateSource::Worker(booking.worker);
+    let local_prefix_blocks = candidates
+        .owner_prefix_blocks
+        .iter()
+        .filter(|(source, _)| *source == booked)
+        .map(|(_, blocks)| *blocks)
+        .max()
+        .unwrap_or(0);
+    RequestChain::new(
+        booking.sequence_hashes,
+        &candidates.block_hashes,
+        local_prefix_blocks,
+    )
 }
 
 /// Log a committed copy that a booking proceeds without.

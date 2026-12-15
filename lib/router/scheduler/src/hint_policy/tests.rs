@@ -434,6 +434,7 @@ fn inputs<'a>() -> HintInputs<'a> {
         session_context: None,
         committed_kv_copy: None,
         kv_copy_source: None,
+        request_chain: Default::default(),
     }
 }
 

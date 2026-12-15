@@ -33,7 +33,7 @@ pub const KV_FETCH_ACTION_VERSION: &str = "1.0";
 
 /// The `kv.fetch@1.0` action that carries `payload`. The router numbers it when it composes the
 /// hint.
-fn fetch_action(payload: KvSourceLocationsPayload) -> KvHintAction {
+pub(super) fn fetch_action(payload: KvSourceLocationsPayload) -> KvHintAction {
     let KvSourceLocationsPayload {
         source_control_endpoint,
         block_hashes,
@@ -98,7 +98,7 @@ impl HintPolicy for KvFetch {
 }
 
 /// Encode a copy as KVCR's `kv.fetch` action.
-fn kvcr_fetch(
+pub(super) fn kvcr_fetch(
     context: &HintContext<'_>,
     copy: &KvCopySource,
 ) -> Result<KvHintAction, HintPolicyError> {

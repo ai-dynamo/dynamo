@@ -39,8 +39,8 @@ pub use config::{
 pub use filter::{RoutingEligibility, WorkerEligibilityError};
 pub use hint_policy::{
     Commitments, DuplicateHintPolicyName, HintContext, HintPolicy, HintPolicyConstructor,
-    HintPolicyError, HintPolicyFactory, NamedHintPolicy, PluginConfigError, RoleHintPolicies,
-    check_role,
+    HintPolicyError, HintPolicyFactory, NamedHintPolicy, PluginConfigError, RequestChain,
+    RoleHintPolicies, check_role,
 };
 pub use identity::default_routing_group;
 pub use kv_hints::{KvCopyLocations, KvCopySource};

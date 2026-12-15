@@ -26,3 +26,11 @@ pub use dynamo_worker_selection::experimental::resident_blocks;
 
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;
+
+/// The DRAM Guard proof of concept: the `dram_guard` hint policy's process-wide view of the Guard,
+/// per routing partition, which a routing host feeds from the Guard registrar's events.
+pub mod dram_guard {
+    pub use crate::plugins::hint_policy::dram_guard::{
+        ENDPOINT_KEY_PREFIX, GuardInventory, POLICY_TYPE, guard_inventory,
+    };
+}

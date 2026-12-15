@@ -416,3 +416,24 @@ def test_kvcr_inventory_is_process_local(secondary_tiers, expected):
     )
 
     assert kvcr_inventory_is_process_local(engine_args) is expected
+
+
+def test_build_vllm_kv_hints_rejects_non_string_action_type():
+    from dynamo.vllm.handlers import _build_vllm_kv_hints
+
+    request = {
+        "kv_hint": {
+            "protocol_version": "1",
+            "message_id": "m",
+            "actions": [
+                {
+                    "action_id": "a",
+                    "action_type": ["kv.prefetch"],
+                    "action_version": "1",
+                    "payload": {},
+                }
+            ],
+        }
+    }
+    with pytest.raises(ValueError, match="action_type"):
+        _build_vllm_kv_hints(request, frozenset({"kv.prefetch"}))

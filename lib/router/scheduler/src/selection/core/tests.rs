@@ -5013,6 +5013,118 @@ mod hint_policies {
         core.select_and_reserve(request).await.expect("reserve")
     }
 
+    /// Reads the copy source and, when `reads_chain`, the request chain; records the chain's
+    /// sequence hashes.
+    #[derive(Clone)]
+    struct ChainRecorder {
+        reads_chain: bool,
+        seen: Arc<std::sync::Mutex<Vec<Vec<SequenceHash>>>>,
+    }
+
+    impl ChainRecorder {
+        fn new(reads_chain: bool) -> Self {
+            Self {
+                reads_chain,
+                seen: Arc::default(),
+            }
+        }
+
+        fn last(&self) -> Vec<SequenceHash> {
+            self.seen
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a booking")
+        }
+    }
+
+    impl HintPolicy for ChainRecorder {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::KV_COPY
+        }
+
+        fn reads_request_chain(&self) -> bool {
+            self.reads_chain
+        }
+
+        fn build_hints(
+            &self,
+            context: &HintContext<'_>,
+        ) -> Result<Vec<KvHintAction>, HintPolicyError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(context.request_chain().sequence_hashes().to_vec());
+            Ok(Vec::new())
+        }
+    }
+
+    /// The chain the recorder saw for a pinned lease booking of `tokens`.
+    async fn leased_chain(
+        core: &SelectionCore,
+        recorder: &ChainRecorder,
+        id: &str,
+        tokens: &[u32],
+        track_active_blocks: bool,
+    ) -> Vec<SequenceHash> {
+        let prompt = prompt_of(tokens);
+        let mut operation = lease_operation(prompt.view(), id, track_active_blocks);
+        operation.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
+        let Ok(SelectionOutcome::Selected(_)) = core.run_selection(operation).await.result else {
+            panic!("lease selection failed");
+        };
+        recorder.last()
+    }
+
+    #[tokio::test]
+    async fn a_chain_reader_gets_public_hashes_whether_or_not_active_blocks_are_tracked() {
+        use dynamo_kv_hashing::routing::{
+            BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
+        };
+
+        let recorder = ChainRecorder::new(true);
+        let (core, _entry, tokens) = hint_policy_fixture(
+            hints_with(vec![(
+                "chain",
+                HintPolicyConstructor::shared(recorder.clone()),
+            )]),
+            None,
+            hint_capable,
+        )
+        .await;
+        let expected = compute_seq_hash_for_block(&compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions::default(),
+        ));
+        assert_eq!(expected.len(), 2);
+
+        let untracked = leased_chain(&core, &recorder, "untracked", &tokens, false).await;
+        let tracked = leased_chain(&core, &recorder, "tracked", &tokens, true).await;
+        assert_eq!(untracked, expected);
+        assert_eq!(tracked, expected);
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_does_not_read_the_chain_gets_an_empty_one() {
+        let recorder = ChainRecorder::new(false);
+        let (core, _entry, tokens) = hint_policy_fixture(
+            hints_with(vec![(
+                "chain",
+                HintPolicyConstructor::shared(recorder.clone()),
+            )]),
+            None,
+            hint_capable,
+        )
+        .await;
+        assert!(
+            leased_chain(&core, &recorder, "tracked", &tokens, true)
+                .await
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn a_booking_runs_its_hint_policy_once_and_a_preview_never_does() {
         let recorder = Recorder::new();

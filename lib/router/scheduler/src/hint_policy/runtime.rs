@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use super::{Commitments, HintContext, HintPolicy};
+use super::{Commitments, HintContext, HintPolicy, RequestChain};
 use crate::kv_hints::{KvCopyLocations, KvCopySource, KvHint};
 use crate::types::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -24,6 +24,8 @@ pub(crate) struct HintPolicySlot {
     pub(crate) consumes_kv_copy: bool,
     /// Reads [`WorkerInputs::KV_COPY`]: it receives the booked worker's copy source.
     pub(crate) reads_copy_source: bool,
+    /// Reads [`HintContext::request_chain`]: it receives the request's block chain.
+    pub(crate) reads_request_chain: bool,
 }
 
 impl HintPolicySlot {
@@ -34,6 +36,7 @@ impl HintPolicySlot {
             reads_copy_source: policy
                 .required_worker_inputs()
                 .contains(WorkerInputs::KV_COPY),
+            reads_request_chain: policy.reads_request_chain(),
             name,
             policy,
         }
@@ -75,6 +78,8 @@ pub(crate) struct HintInputs<'a> {
     pub(crate) committed_kv_copy: Option<BookedCopy<'a>>,
     /// The booked worker's best copy source, when the selection committed none.
     pub(crate) kv_copy_source: Option<BookedCopy<'a>>,
+    /// The request's block chain, for policies that read the copy source.
+    pub(crate) request_chain: RequestChain<'a>,
 }
 
 impl HintInputs<'_> {
@@ -94,6 +99,11 @@ impl HintInputs<'_> {
                 .kv_copy_source
                 .as_ref()
                 .filter(|_| slot.reads_copy_source),
+            request_chain: if slot.reads_request_chain {
+                self.request_chain
+            } else {
+                RequestChain::default()
+            },
         }
     }
 }

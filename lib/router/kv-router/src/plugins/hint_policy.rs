@@ -8,6 +8,7 @@
 //! by default, and the `hints` entries of the YAML policy file.
 
 mod config;
+pub(crate) mod dram_guard;
 mod kv_fetch;
 mod registry;
 #[cfg(test)]
@@ -15,7 +16,6 @@ mod tests;
 
 pub use config::HintPolicyEntry;
 pub(crate) use config::{RawHintPolicyEntry, resolve_hints};
-pub(crate) use kv_fetch::register as register_builtin;
 pub(crate) use registry::HintPolicyRegistry;
 pub use registry::{HintPolicyProvider, HintPolicyProviderError, HintPolicyRegistryError};
 
@@ -24,6 +24,14 @@ pub use dynamo_scheduler::{
     Commitments, HintContext, HintPolicy, HintPolicyConstructor, HintPolicyError,
     HintPolicyFactory, RoleHintPolicies,
 };
+
+/// Register the hint policies Dynamo ships: `kv_fetch` and the experimental `dram_guard`.
+pub(crate) fn register_builtin(
+    registry: &mut crate::plugins::RouterPluginRegistry,
+) -> Result<(), HintPolicyRegistryError> {
+    kv_fetch::register(registry)?;
+    dram_guard::register(registry)
+}
 
 /// A plugin under which a hint runs by default, when the role's entry lists no `hints`. A hint
 /// names these hosts when it registers. Any role can still list any hint.

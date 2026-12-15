@@ -25,6 +25,8 @@ pub(crate) struct RouterResponsibilities {
     /// Some hint policy, configured or default, reads [`WorkerInputs::KV_COPY`]: compute the
     /// booked worker's copy source at booking.
     pub(crate) compute_booked_copy_source: bool,
+    /// Some hint policy reads the request chain: derive the public chain hashes at booking.
+    pub(crate) build_request_chain: bool,
     /// The role's hint policies in run order: the one that sends committed copies first, then
     /// configured order.
     pub(crate) run_hint_policies: Vec<HintPolicySlot>,
@@ -52,6 +54,7 @@ impl std::fmt::Debug for RouterResponsibilities {
                 "compute_booked_copy_source",
                 &self.compute_booked_copy_source,
             )
+            .field("build_request_chain", &self.build_request_chain)
             .field(
                 "run_hint_policies",
                 &self.hint_policy_names().collect::<Vec<_>>(),
@@ -180,10 +183,12 @@ pub(crate) fn resolve_role(
     }
     consumers.append(&mut others);
     let compute_booked_copy_source = consumers.iter().any(|slot| slot.reads_copy_source);
+    let build_request_chain = consumers.iter().any(|slot| slot.reads_request_chain);
     Ok(RouterResponsibilities {
         prepare_inputs,
         commit_kv_copy,
         compute_booked_copy_source,
+        build_request_chain,
         run_hint_policies: consumers,
     })
 }

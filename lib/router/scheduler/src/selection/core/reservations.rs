@@ -423,6 +423,8 @@ impl SelectionCore {
                         .kv_copy
                         .as_ref()
                         .map(|kv_copy| &kv_copy.candidates),
+                    // Not carried across a reservation (DRAM Guard PoC gap).
+                    sequence_hashes: &[],
                 },
             )?,
             None => None,

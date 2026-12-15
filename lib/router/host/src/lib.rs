@@ -62,6 +62,7 @@ use dynamo_worker_selection::host::SelectionConfig;
 
 pub use dynamo_scheduler::host::OverlapScoresResponse;
 
+mod dram_guard;
 pub(crate) mod embedded;
 pub mod encoder_router;
 pub mod lora_demand;
@@ -984,6 +985,18 @@ impl KvRouter {
         // All chooser tasks are children of the routing load context owner.
         let cancellation_token = parent_token.child_token();
         let cancellation_guard = cancellation_token.clone().drop_guard();
+        // DRAM Guard PoC: a role that lists `dram_guard` follows the Guard registrar.
+        if hint_policies
+            .names(worker_type)
+            .contains(&dynamo_kv_router::plugins::experimental::dram_guard::POLICY_TYPE)
+        {
+            let partition = embedded::embedded_partition_key(model_name.as_deref());
+            dram_guard::start_subscriber(
+                component,
+                partition.as_ref(),
+                cancellation_token.child_token(),
+            );
+        }
         let min_initial_workers = min_initial_workers_from_env()?;
         let session_prefix_index = kv_router_config
             .enable_session_prefix_index

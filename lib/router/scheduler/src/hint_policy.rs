@@ -26,8 +26,10 @@ use std::sync::Arc;
 use crate::identity::RoutingPartitionRef;
 use crate::kv_hints::{KvCopyLocations, KvCopySource};
 use crate::types::SessionContext;
+use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_router_protocol::worker_type::WorkerType;
+use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::{SelectionConfig, WorkerInputs};
 
 pub use crate::resolve::{PluginConfigError, check_role};
@@ -55,6 +57,16 @@ pub trait HintPolicy: Send + Sync + 'static {
         Commitments::NONE
     }
 
+    /// Whether this policy reads [`HintContext::request_chain`]. The router derives and passes
+    /// the chain only when some policy of the role says so, because deriving it costs a hash
+    /// pass per booking. A role gets the chain only when it also retains KV transfer chains: one
+    /// of its policies reads [`WorkerInputs::KV_COPY`] or the role commits copies, a worker
+    /// advertises `router_hint`, and the index retains chains. A chain-only policy gets an
+    /// empty chain.
+    fn reads_request_chain(&self) -> bool {
+        false
+    }
+
     /// Hints for the booked worker, called once per booking and never for previews.
     ///
     /// An error drops only this policy's actions, and the booking proceeds with the other
@@ -76,6 +88,55 @@ pub struct HintContext<'a> {
     pub(crate) session_context: Option<&'a SessionContext>,
     pub(crate) committed_kv_copy: Option<&'a BookedCopy<'a>>,
     pub(crate) kv_copy_source: Option<&'a BookedCopy<'a>>,
+    pub(crate) request_chain: RequestChain<'a>,
+}
+
+/// The request's block chain as the router sees it at booking, for a policy that reads
+/// [`WorkerInputs::KV_COPY`]. Experimental (DRAM Guard PoC).
+///
+/// Two hash spaces, both indexed by request block position: the router's own sequence hashes,
+/// which cover every full block of the prompt, and the engine's block hashes, which the router
+/// knows only for the prefix some worker's index still holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestChain<'a> {
+    sequence_hashes: &'a [SequenceHash],
+    kv_block_hashes: &'a [ExternalSequenceBlockHash],
+    local_prefix_blocks: usize,
+}
+
+impl<'a> RequestChain<'a> {
+    /// `local_prefix_blocks` is clamped to `kv_block_hashes`.
+    pub fn new(
+        sequence_hashes: &'a [SequenceHash],
+        kv_block_hashes: &'a [ExternalSequenceBlockHash],
+        local_prefix_blocks: usize,
+    ) -> Self {
+        Self {
+            sequence_hashes,
+            kv_block_hashes,
+            local_prefix_blocks: local_prefix_blocks.min(kv_block_hashes.len()),
+        }
+    }
+
+    /// The router's public chain hash of every full prompt block, independent of active-block
+    /// tracking: `sequence_hashes()[i]` is request block `i`. Empty when the booking path doesn't
+    /// carry them (replayed reservations), or when no policy of the role
+    /// [reads the chain](HintPolicy::reads_request_chain).
+    pub fn sequence_hashes(&self) -> &'a [SequenceHash] {
+        self.sequence_hashes
+    }
+
+    /// The engine block hashes of the root-aligned prefix that some worker's index holds:
+    /// `kv_block_hashes()[i]` is request block `i`. Empty when no worker holds any of it.
+    pub fn kv_block_hashes(&self) -> &'a [ExternalSequenceBlockHash] {
+        self.kv_block_hashes
+    }
+
+    /// The booked worker's device and host-pinned prefix, in blocks, within
+    /// [`Self::kv_block_hashes`].
+    pub fn local_prefix_blocks(&self) -> usize {
+        self.local_prefix_blocks
+    }
 }
 
 impl<'a> HintContext<'a> {
@@ -129,6 +190,33 @@ impl<'a> HintContext<'a> {
             .flatten()
             .find(|booked| booked.copy() == copy)
             .and_then(BookedCopy::locations)
+    }
+
+    /// The request's block chain. Empty unless the policy reads [`WorkerInputs::KV_COPY`] and the
+    /// router retained the chain for this booking.
+    pub fn request_chain(&self) -> RequestChain<'a> {
+        self.request_chain
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl<'a> HintContext<'a> {
+    /// A booking's context with no copy source and the given chain, for hint-policy tests.
+    pub fn for_testing(
+        request_id: &'a str,
+        worker: WorkerWithDpRank,
+        request_chain: RequestChain<'a>,
+    ) -> Self {
+        Self {
+            request_id,
+            worker,
+            isl_tokens: request_chain.sequence_hashes().len(),
+            block_size: 16,
+            session_context: None,
+            committed_kv_copy: None,
+            kv_copy_source: None,
+            request_chain,
+        }
     }
 }
 
