@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -10,7 +9,7 @@ use super::unified_client::RequestPlaneClient;
 use super::*;
 use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
-use crate::dynamo_nvtx_range;
+use crate::dynamo_nvtx_request_range;
 use crate::engine::{AsyncEngine, AsyncEngineContextProvider, Data, EngineContextGuard};
 use crate::error::{DynamoError, ErrorClass, ErrorType};
 use crate::logging::inject_trace_headers_into_map;
@@ -36,9 +35,8 @@ use crate::pipeline::network::StreamProvider;
 use crate::pipeline::network::StreamReceiver;
 use crate::pipeline::network::StreamSender;
 use crate::pipeline::network::TwoPartCodec;
-use crate::pipeline::network::codec::TwoPartMessage;
+use crate::pipeline::network::quic_response;
 use crate::pipeline::network::tcp;
-use crate::pipeline::network::{quic_response, velo_response};
 use crate::pipeline::{ManyIn, ManyOut, PipelineError, ResponseStream, SingleIn};
 use crate::protocols::maybe_error::MaybeError;
 use crate::traits::DistributedRuntimeProvider;
@@ -49,13 +47,13 @@ use parking_lot::Mutex;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_stream::{StreamExt, StreamNotifyClose, wrappers::ReceiverStream};
+use tokio_stream::{StreamExt, StreamNotifyClose};
 use tracing::Instrument;
 
 /// Error reasons that must never be attached as the cause of a pre-stream
 /// failure, because migration classification walks the whole cause chain.
 ///
-/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/llm/src/migration.rs`.
+/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/router/host/src/migration.rs`.
 pub(crate) const MIGRATION_SENSITIVE_ERROR_REASONS: &[&str] = &[
     "request.cancelled",
     "request.deadline_exceeded",
@@ -79,6 +77,8 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 }
 
 /// Build the error returned when the worker fails before any response bytes.
+/// Public for a [`StreamingDispatch`] that reaches its workers another way and
+/// must report such a failure as the request plane does.
 ///
 /// A typed [`ErrorClass::InvalidRequest`] or [`ErrorClass::NotImplemented`]
 /// refusal from the worker's prologue is returned as the worker's own error.
@@ -96,7 +96,7 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// the outer type, so causes typed one of [`MIGRATION_SENSITIVE_ERROR_REASONS`]
 /// are withheld rather than attached. The worker's text stays in the message
 /// either way; only the machine-readable type is withheld.
-pub(crate) fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
+pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
     let builder = DynamoError::builder()
         .error_type(ErrorType::CannotConnect)
         .message(format!(
@@ -128,15 +128,9 @@ fn is_worker_request_rejection(class: ErrorClass) -> bool {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing {
-    use super::{DynamoError, StreamPrologueError};
-
-    /// The semantic reason set is pinned by a cross-crate test in `lib/llm/src/migration.rs`.
+    /// The semantic reason set is pinned by a cross-crate test in `lib/router/host/src/migration.rs`.
     pub fn migration_sensitive_error_reasons() -> &'static [&'static str] {
         super::MIGRATION_SENSITIVE_ERROR_REASONS
-    }
-
-    pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
-        super::pre_stream_failure_error(error)
     }
 }
 
@@ -377,7 +371,12 @@ where
                         response_bytes_len,
                         "failed deserializing request-plane response"
                     );
-                    Some(U::from_err(DynamoError::msg(err.to_string())))
+                    Some(U::from_err(
+                        DynamoError::builder()
+                            .class(ErrorClass::BackendProtocol)
+                            .message(err.to_string())
+                            .build(),
+                    ))
                 }
             }
         } else if is_complete_final {
@@ -449,34 +448,19 @@ where
     };
 
     let ctrl = serialize_control_message(&control_message)?;
-    let data: Option<Vec<u8>> = match request {
-        Some(req) => Some(payload_codec.encode(req)?),
-        None => None,
-    };
-
-    let msg = match data {
-        Some(d) => {
-            tracing::trace!(
-                request_id,
-                "packaging two-part message; ctrl: {} bytes, data: {} bytes",
-                ctrl.len(),
-                d.len(),
-            );
-            TwoPartMessage::from_parts(ctrl.into(), d.into())
+    let frame = TwoPartCodec::encode_unbounded_with_body(&ctrl, |frame| {
+        if let Some(request) = request {
+            payload_codec.encode_into(request, frame)?;
         }
-        None => {
-            tracing::trace!(
-                request_id,
-                "packaging bidirectional header-only envelope; ctrl: {} bytes",
-                ctrl.len(),
-            );
-            TwoPartMessage::from_header(ctrl.into())
-        }
-    };
-
-    let codec = TwoPartCodec::default();
-    let buffer = codec.encode_message(msg)?;
-    Ok(buffer)
+        Ok::<_, Error>(())
+    })?;
+    tracing::trace!(
+        request_id,
+        control_bytes = ctrl.len(),
+        frame_bytes = frame.len(),
+        "packaged request envelope",
+    );
+    Ok(frame)
 }
 
 fn payload_codec_for_worker(instance: Option<&Instance>) -> RequestPlanePayloadCodec {
@@ -665,6 +649,11 @@ impl<T> AddressedRequest<T> {
     pub fn for_instance(request: T, instance: Instance) -> Self {
         let address = instance.transport.address().to_string();
         Self::with_instance(request, address, instance)
+    }
+
+    /// The worker this request was routed to, when the router knows it.
+    pub fn instance(&self) -> Option<&Instance> {
+        self.instance.as_ref()
     }
 
     /// `(request, address, instance)` — public so an external [`StreamingDispatch`]
@@ -962,7 +951,8 @@ impl AddressedPushRouter {
             .await?;
         }
 
-        let _nvtx_wait = dynamo_nvtx_range!("transport.response.wait_backend");
+        let _nvtx_wait =
+            dynamo_nvtx_request_range!("transport.response.wait_backend", context.id());
         tracing::trace!(request_id = context.id(), "awaiting transport handshake");
 
         // Dropping the pending wait on expiry removes the response registration.
@@ -1100,7 +1090,7 @@ impl AddressedPushRouter {
             .as_nanos() as u64;
         headers.insert("x-frontend-send-ts-ns".to_string(), send_ts_ns.to_string());
 
-        let _nvtx_send = dynamo_nvtx_range!("transport.tcp.send");
+        let _nvtx_send = dynamo_nvtx_request_range!("transport.tcp.send", request_id);
         let ack = self
             .req_client
             .send_request(address, buffer, headers)
@@ -1237,8 +1227,10 @@ where
 /// Transport seam beneath `PushRouter`: given an already-selected worker (typed
 /// request + resolved address), dispatch the final hop and return a typed stream.
 /// Selection, occupancy, fault detection, and migration stay in `PushRouter`
-/// above the seam; only the transport below it changes. [`AddressedPushRouter`]
-/// (the request plane) is the default impl.
+/// above the seam; only the transport below it changes. By default a router
+/// reaches `TransportType::Direct` instances through the runtime's registered
+/// direct dispatch and all others through [`AddressedPushRouter`] (the request
+/// plane).
 ///
 /// Impls MUST surface faults as top-level [`crate::error::ErrorType`] variants
 /// (`CannotConnect` / `Disconnected` / `ConnectionTimeout` / `ResponseTimeout` /
@@ -1249,7 +1241,8 @@ where
 /// The removal watcher behind `on_instance_removed` / `on_instance_added` is
 /// one-per-endpoint, so only one dispatch per endpoint receives them; an impl
 /// holding per-instance state must share it per endpoint (the default cleans up
-/// shared per-runtime state, so it is unaffected).
+/// shared per-runtime state and notifies every registered direct dispatch, so
+/// it is unaffected).
 #[async_trait::async_trait]
 pub trait StreamingDispatch<T, U>: Send + Sync
 where
@@ -1275,6 +1268,11 @@ where
     async fn on_instance_added(&self, _id: &EndpointInstanceId) {}
 }
 
+// A router built without a dispatch does not call `generate` or
+// `generate_bidirectional` here: to save a boxed future per request, its
+// default dispatch (`TransportDispatch` in push_router/transport.rs) calls what they
+// forward to. Keep them forwarding only: logic added to them would not run
+// for those routers. The lifecycle hooks are the ones it calls.
 #[async_trait::async_trait]
 impl<T, U> StreamingDispatch<T, U> for AddressedPushRouter
 where
@@ -1535,6 +1533,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_response_payload_has_backend_protocol_class() {
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let malformed = super::NetworkStreamWrapper {
+                data: Some(Annotated::from_data(
+                    serde_json::json!({"unexpected": "shape"}),
+                )),
+                complete_final: false,
+            };
+            tx.send(codec.encode(&malformed).unwrap().into())
+                .await
+                .unwrap();
+            let complete = super::NetworkStreamWrapper::<Annotated<u64>> {
+                data: None,
+                complete_final: true,
+            };
+            tx.send(codec.encode(&complete).unwrap().into())
+                .await
+                .unwrap();
+            drop(tx);
+
+            super::REQUEST_PLANE_INFLIGHT.inc();
+            let mut response = super::decode_response_stream::<Annotated<u64>>(
+                rx.into(),
+                Context::new(()).context(),
+                std::time::Instant::now(),
+                std::time::Instant::now(),
+                super::InflightGuard::new(),
+                codec,
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let error = response.next().await.unwrap().error.unwrap();
+                assert_eq!(error.class(), super::ErrorClass::BackendProtocol);
+                assert!(response.next().await.is_none());
+            })
+            .await
+            .expect("malformed response and completion must be delivered");
+        }
+    }
+
+    #[tokio::test]
     async fn velo_transport_error_is_reported_only_for_active_requests() {
         if crate::test_utils::run_isolated(
             concat!(
@@ -1639,6 +1681,51 @@ mod tests {
             serde_json::from_slice::<TestRequest>(&message.data).unwrap(),
             request
         );
+    }
+
+    #[test]
+    fn request_envelope_matches_two_part_wire_bytes() {
+        let context = Context::new(());
+        let payload = "x".repeat(1024 * 1024);
+        let conn = || ConnectionInfo {
+            transport: "tcp".to_string(),
+            info: "{}".to_string(),
+        };
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            for request in [Some(&payload), None] {
+                let many_in = request.is_none();
+                let frame =
+                    build_request_envelope(&context, conn(), many_in.then(conn), request, codec)
+                        .unwrap();
+                let mut control = base_control_message(context.metadata().clone());
+                control.id = context.id().to_string();
+                control.connection_info = conn();
+                control.payload_codec = codec;
+                if many_in {
+                    control.request_type = RequestType::ManyIn;
+                    control.request_stream_connection_info = Some(conn());
+                }
+                let header = serialize_control_message(&control).unwrap();
+                let body = request
+                    .map(|r| codec.encode(r).unwrap())
+                    .unwrap_or_default();
+                // Both encoders share the prefix writer, so check the wire layout independently.
+                assert_eq!(&frame[..8], &(header.len() as u64).to_be_bytes());
+                assert_eq!(&frame[8..16], &(body.len() as u64).to_be_bytes());
+                let (wire_header, wire_body) = frame[24..].split_at(header.len());
+                assert_eq!(wire_header, header.as_slice());
+                assert_eq!(wire_body, body.as_slice());
+                let checksum = if cfg!(debug_assertions) {
+                    xxhash_rust::xxh3::xxh3_64(&frame[24..])
+                } else {
+                    0
+                };
+                assert_eq!(&frame[16..24], &checksum.to_be_bytes());
+            }
+        }
     }
 
     #[test]

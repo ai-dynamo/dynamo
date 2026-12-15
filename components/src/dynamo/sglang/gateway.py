@@ -30,6 +30,7 @@ ENV_CHILD_INDEX = "DYN_SGLANG_GATEWAY_CHILD_INDEX"
 ENV_SYSTEM_PORT = "DYN_SYSTEM_PORT"
 ENV_SYSTEM_PORT_BASE = "DYN_SGLANG_GATEWAY_SYSTEM_PORT"
 ENV_LOAD_TIME = "DYN_SGLANG_GATEWAY_LOAD_TIME_S"
+ENV_WARMUP_DIR = "DYN_SGLANG_GATEWAY_WARMUP_DIR"
 # Runtime-data keys on every gateway child's model card: consumers that count
 # workers or sum per-worker capacity can collapse the N instances of one engine.
 GATEWAY_ENGINE_ID_KEY = "dynamo.sglang.gateway_engine"
@@ -126,10 +127,17 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
             "lives in each gateway process"
         )
     if getattr(server_args, "enable_forward_pass_metrics", False):
+        port_hint = (
+            " DYN_FORWARDPASS_METRIC_PORT is set and enables these metrics automatically."
+            if os.environ.get("DYN_FORWARDPASS_METRIC_PORT")
+            else ""
+        )
         raise ValueError(
             "gateway mode is not supported with --enable-forward-pass-metrics: the "
             "schedulers stamp forward-pass metrics with the identity of the process "
-            "that created the engine, which serves no requests in gateway mode"
+            "that created the engine, which serves no requests in gateway mode."
+            f"{port_hint} To keep these metrics, use one gateway "
+            "(--gateway-workers 1 and --tokenizer-worker-num 1)."
         )
     if os.environ.get(SNAPSHOT_CONTROL_DIR_ENV):
         raise ValueError(
@@ -285,11 +293,10 @@ def build_gateway_engine():
         )
         return engine
 
-    from sglang.srt.managers.multi_tokenizer_mixin import (
-        get_tokenizer_worker_class,
-        read_from_shared_memory,
-    )
+    from sglang.srt.managers.multi_tokenizer_mixin import read_from_shared_memory
     from sglang.srt.runtime_context import publish
+
+    from dynamo.sglang._compat import get_tokenizer_worker_class
 
     port_args, server_args, scheduler_info = read_from_shared_memory(
         f"multi_tokenizer_args_{parent_pid}"
@@ -337,12 +344,16 @@ async def serve_via_gateway_children(
         )
     argv = sys.argv[1:]
     procs: list[subprocess.Popen] = []
+    warmup_dir = tempfile.TemporaryDirectory(prefix="dynamo-sglang-warmup-")
     try:
         for index in range(count):
             procs.append(
                 subprocess.Popen(
                     [sys.executable, "-m", "dynamo.sglang", *argv],
-                    env=child_environment(index, load_time),
+                    env={
+                        **child_environment(index, load_time),
+                        ENV_WARMUP_DIR: warmup_dir.name,
+                    },
                 )
             )
         logging.info(
@@ -363,6 +374,7 @@ async def serve_via_gateway_children(
             if p.poll() is None:
                 p.terminate()
         await asyncio.gather(*(asyncio.to_thread(_reap, p) for p in procs))
+        warmup_dir.cleanup()
         if owns_shm:
             try:
                 shm.unlink()
