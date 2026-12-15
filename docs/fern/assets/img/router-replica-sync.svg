@@ -1,0 +1,124 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 798" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Router replica sync</title>
+<desc id="dyo-desc">Client 1 sends request A to router 1, which routes it to a backend worker and sends AddRequest(A) to router 2. Client 2 sends request B to router 2, which routes it and sends AddRequest(B) to router 1. When the worker returns A&#x27;s first token, router 1 sends MarkPrefillCompleted(A) to router 2 and streams the response to client 1. When A finishes, router 1 sends Free(A). Router 2 does the same for B. Sync events are best effort: each router gets a more complete view of active load, not an exact one.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="36" y="30" width="166.4" height="86" class="dyo-nbox"/>
+<text x="119.2" y="80.5" text-anchor="middle" class="t-name">CLIENT 1</text>
+<polyline points="119.2,116 119.2,940" class="dyo-lifeline"/>
+<rect x="226.4" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="309.6" y="64.5" text-anchor="middle" class="t-gname">ROUTER 1</text>
+<text x="309.6" y="96.5" text-anchor="middle" class="t-sub">Slot tracker</text>
+<polyline points="309.6,116 309.6,940" class="dyo-lifeline"/>
+<rect x="416.8" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="500" y="64.5" text-anchor="middle" class="t-gname">WORKERS</text>
+<text x="500" y="96.5" text-anchor="middle" class="t-sub">Backend</text>
+<polyline points="500,116 500,940" class="dyo-lifeline"/>
+<rect x="607.2" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="690.4" y="64.5" text-anchor="middle" class="t-gname">ROUTER 2</text>
+<text x="690.4" y="96.5" text-anchor="middle" class="t-sub">Slot tracker</text>
+<polyline points="690.4,116 690.4,940" class="dyo-lifeline"/>
+<rect x="797.6" y="30" width="166.4" height="86" class="dyo-nbox"/>
+<text x="880.8" y="80.5" text-anchor="middle" class="t-name">CLIENT 2</text>
+<polyline points="880.8,116 880.8,940" class="dyo-lifeline"/>
+<polyline points="123.2,190 303.6,190" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="146.971" cy="173" r="17.8571" class="dyo-step"/>
+<text x="146.971" y="180.143" text-anchor="middle" class="t-step">1</text>
+<text x="222.4" y="180" text-anchor="middle" class="t-label-strong">Request A</text>
+<polyline points="313.6,252 494,252" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="347.467" cy="235" r="17.8571" class="dyo-step"/>
+<text x="347.467" y="242.143" text-anchor="middle" class="t-step">2</text>
+<text x="412.8" y="242" text-anchor="middle" class="t-label-strong">Route A</text>
+<polyline points="313.6,314 684.4,314" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<circle cx="412.381" cy="297" r="17.8571" class="dyo-step"/>
+<text x="412.381" y="304.143" text-anchor="middle" class="t-step">3</text>
+<text x="508" y="304" text-anchor="middle" class="t-label">AddRequest(A)</text>
+<polyline points="876.8,376 696.4,376" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="718.171" cy="359" r="17.8571" class="dyo-step"/>
+<text x="718.171" y="366.143" text-anchor="middle" class="t-step">4</text>
+<text x="793.6" y="366" text-anchor="middle" class="t-label-strong">Request B</text>
+<polyline points="686.4,438 506,438" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="537.867" cy="421" r="17.8571" class="dyo-step"/>
+<text x="537.867" y="428.143" text-anchor="middle" class="t-step">5</text>
+<text x="603.2" y="428" text-anchor="middle" class="t-label-strong">Route B</text>
+<polyline points="686.4,500 315.6,500" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<circle cx="412.381" cy="483" r="17.8571" class="dyo-step"/>
+<text x="412.381" y="490.143" text-anchor="middle" class="t-step">6</text>
+<text x="508" y="490" text-anchor="middle" class="t-label">AddRequest(B)</text>
+<polyline points="496,562 315.6,562" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="302.038" cy="545" r="17.8571" class="dyo-step"/>
+<text x="302.038" y="552.143" text-anchor="middle" class="t-step">7</text>
+<text x="412.8" y="552" text-anchor="middle" class="t-label-strong">First token of A</text>
+<polyline points="313.6,624 684.4,624" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<circle cx="361.905" cy="607" r="17.8571" class="dyo-step"/>
+<text x="361.905" y="614.143" text-anchor="middle" class="t-step">8</text>
+<text x="508" y="614" text-anchor="middle" class="t-label">MarkPrefillCompleted(A)</text>
+<polyline points="305.6,686 125.2,686" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="152.019" cy="669" r="17.8571" class="dyo-step"/>
+<text x="152.019" y="676.143" text-anchor="middle" class="t-step">9</text>
+<text x="222.4" y="676" text-anchor="middle" class="t-label-strong">Stream A</text>
+<polyline points="496,748 315.6,748" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="332.324" cy="731" r="17.8571" class="dyo-step"/>
+<text x="332.324" y="738.143" text-anchor="middle" class="t-step">10</text>
+<text x="412.8" y="738" text-anchor="middle" class="t-label-strong">A finishes</text>
+<polyline points="313.6,810 684.4,810" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<circle cx="442.667" cy="793" r="17.8571" class="dyo-step"/>
+<text x="442.667" y="800.143" text-anchor="middle" class="t-step">11</text>
+<text x="508" y="800" text-anchor="middle" class="t-label">Free(A)</text>
+<rect x="156.952" y="838" width="686.095" height="82" rx="4" class="dyo-notebox"/>
+<text x="500" y="872" text-anchor="middle" class="t-small">Router 2 sends MarkPrefillCompleted(B) and Free(B) the same way.</text>
+<text x="500" y="898" text-anchor="middle" class="t-small">Both routers count A and B in their worker load (best effort).</text>
+</g>
+</svg>

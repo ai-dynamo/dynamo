@@ -35,10 +35,11 @@ fixed positional prefix followed by an optional metadata tail.
 `BlockStored` optional tail:
 
 ```text
-block_mm_infos
-group_idx
-kv_cache_spec_kind
-kv_cache_spec_sliding_window
+group_idx                     u32
+kv_cache_spec_kind            string
+kv_cache_spec_sliding_window  u32
+locality                      string
+ownership                     string
 ```
 
 `BlockRemoved` fixed prefix:
@@ -52,9 +53,11 @@ kv_cache_spec_sliding_window
 `BlockRemoved` optional tail:
 
 ```text
-group_idx
-kv_cache_spec_kind
-kv_cache_spec_sliding_window
+group_idx                     u32
+kv_cache_spec_kind            string
+kv_cache_spec_sliding_window  u32
+locality                      string
+ownership                     string
 ```
 
 For positional events, later fields require placeholders for all earlier
@@ -62,16 +65,25 @@ positional slots. For example, a `BlockStored` event that wants to carry
 `group_idx` must also include positions 5 through 8, even if they are `None`.
 The event may terminate early only when no later fields are present.
 
-The tail is parsed by type where possible. Because `group_idx` and
-`kv_cache_spec_sliding_window` are both `u32`, numeric tail fields are
-order-sensitive: the first numeric tail value is `group_idx`, and the second is
-`kv_cache_spec_sliding_window`.
+Both event types use the same five tail slots, in this order. Each slot is
+`None` or the type listed. A tail may stop after any slot, and elements after
+the fifth slot are ignored. A tail that does not match this layout fails to
+decode, and so does the batch that carries it. That includes `block_mm_infos`
+sent as a tail slot and the v1.2 forms that omitted unused slots; send
+`block_mm_infos` as a named map key, or as multimodal hashes in `extra_keys`.
 
 ## Producer Notes
 
 vLLM's `BlockStored` tuple includes the vLLM-compatible fixed prefix before
 the metadata tail, so `group_idx` and cache metadata are parsed from tail
 positions.
+
+With EAGLE or MTP, vLLM's `BlockStored` map carries `lookahead_token_ids`. For
+each block, it lists the tokens after the block that the block's hash also
+covers. The parser appends the last block's list to `token_ids` and hashes
+windows of `block_size` plus that width. If the lists differ in width, or do
+not match the tokens that follow each block, the parser hashes the blocks
+without lookahead. The parser reads this field only from map events.
 
 SGLang workers should always publish with `"format": "dynamo"` in
 `--kv-events-config`, with or without LoRA. `dynamo.sglang` adds it when no
@@ -81,3 +93,72 @@ parsed by name, with `lora_name` on `BlockStored`. Other SGLang shapes are
 legacy and parsed only for compatibility: the default format, and the
 positional `BlockStored` of releases before 0.5.20, which ends at `lora_id` and
 parses because the tuple terminates early.
+
+SGLang builds with routing-label support add the optional named field
+`mm_routing_spans` to `BlockStored` in the `dynamo` format. It is a list aligned
+with `block_hashes`; each block contains `[start, length, label]` spans with
+block-relative token offsets and lengths. The label echoes Dynamo's hexadecimal
+`u64` media hash. For example, `[[], [[0, 4, "0123456789abcdef"]]]` labels the
+first four tokens of the second block. The field adds no positional slot.
+The `engine_owned_mm_identity` flag enables conservative wide-pad exclusion.
+The independent, default-false `mm_request_cache_scope` flag enables span
+translation and canonical block IDs for sources that echo routing labels and
+`request_cache_salt`.
+Engine-owned sources ignore routing spans while `mm_request_cache_scope` is
+disabled. Those spans do not affect the hashes of retained text blocks.
+
+SGLang's `dynamo` format can also report `request_cache_salt`, the request
+namespace supplied to the engine, including one set by a proxy. Selection is by field
+presence: a string selects that namespace, explicit `null` selects unsalted
+routing, and only an omitted field falls back to `cache_salt` and the legacy
+namespace rules. Empty strings are unsalted. LoRA identity remains independent.
+This adds no positional slot. SGLang omits the field when it equals
+`cache_salt`.
+
+## Multimodal Span Translation
+
+SGLang caches a multimodal request under the caller's `cache_salt` and shares
+prefixes across media sets: text before the first item, and earlier items
+followed by different later ones. For `mm_request_cache_scope` sources, the
+normalizer rewrites each labeled span to Dynamo's routing pad for its label,
+hashes the block under the namespace selected above, and gives every indexed
+block, text-only requests included, a canonical ID chained from its parent's.
+A request hashed with the same caller namespace, LoRA, and routing pads at its
+media positions produces the same block hashes, so `[T][A]` and `[T][B]` share
+the `T` blocks and `[T][A][D]` extends `[T][A]`. A continuation whose parent
+mapping is unknown is excluded until its chain can be reconstructed.
+
+SGLang still uses an internal `sglang-mm-v1:<digest>` cache salt for special
+cases, such as sessions, input embeddings, non-causal positions, or
+`SGLANG_FORCE_MM_KV_NAMESPACE`. A request reproduces that namespace only when
+the caller's salt is that string. For engine-owned sources, a store whose
+`cache_salt` starts with `sglang-mm-v1:` and differs from its explicit
+`request_cache_salt` is filtered as
+`unscoped_multimodal_request`, including explicit `null`.
+This check also applies to framework disk and external stores before their
+preprocessing bypass, including text-only leading blocks in media requests.
+An omitted `request_cache_salt` retains legacy decoding behavior for hash-only
+stores as well as token-bearing stores.
+
+## Normalized Native-ID Metadata
+
+Normalized `PlacementEvent` and `RouterEvent` envelopes optionally carry
+`block_id_mapping`: `stored` contains `{native, routing}` pairs and `removed`
+contains native IDs. The event's owner and tier scope each update. Presence,
+including empty lists, identifies a translated source. Alias-only updates must
+survive batching and deduplication even when the routing mutation is an empty
+removal. Clear events retire aliases with the same owner/domain semantics as
+the index reset. Legacy envelopes omit this field.
+
+Indexes preserve native aliases separately from their canonical tree IDs and
+include them in normalized recovery dumps. Fetch hints resolve the selected
+source's live aliases; an incomplete translated chain produces no hint.
+Raw-ZMQ peer dumps also carry listener normalization state and cursor so that
+native removals and continuation parents remain interpretable after recovery.
+
+A native worker joining an existing canonical-ID partition learns its own
+native IDs from fresh stores. Its media filtering still follows its advertised
+capabilities. Its listener checkpoint uses version 3 so a reader can restore
+this translation after another restart. Standard native and scoped listeners
+continue writing version 2. A consumer omits a transfer hint when it cannot
+resolve the selected source's native chain in an index that has used routing IDs.
