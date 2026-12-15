@@ -52,11 +52,14 @@ def start_frontend():
     print(f"  Logs: {LOG_DIR}/frontend.log")
     process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
 
+    health_path = os.environ.get("DYN_HTTP_SVC_HEALTH_PATH", "/health")
+    health_url = f"{FRONTEND_URL}{health_path}"
+
     max_wait = 30
     start_time = time.time()
     while time.time() - start_time < max_wait:
         try:
-            resp = requests.get(f"{FRONTEND_URL}/health", timeout=1)
+            resp = requests.get(health_url, timeout=1)
             if resp.status_code == 200:
                 print("  Frontend is ready!")
                 return process
