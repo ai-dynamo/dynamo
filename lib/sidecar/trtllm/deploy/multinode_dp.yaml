@@ -64,6 +64,8 @@ spec:
         spec:
           initContainers:
           - name: runtime
+            # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+            # (tensorrtllm-runtime), use command: [python3, -m, dynamo.trtllm.sidecar].
             # Requires OpenEngine routing discovery and the node-local KV relay (ai-dynamo/dynamo#15087),
             # which are not in the 1.6.x releases.
             image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
@@ -160,6 +162,8 @@ spec:
         spec:
           initContainers:
           - name: runtime
+            # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+            # (tensorrtllm-runtime), use command: [python3, -m, dynamo.trtllm.sidecar].
             image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             restartPolicy: Always
             command: *sidecarCommand

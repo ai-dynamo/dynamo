@@ -29,6 +29,8 @@ spec:
       spec:
         initContainers:
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-vllm-sidecar
@@ -116,6 +118,8 @@ spec:
       spec:
         initContainers:
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-vllm-sidecar

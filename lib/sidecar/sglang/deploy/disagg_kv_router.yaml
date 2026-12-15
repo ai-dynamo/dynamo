@@ -34,6 +34,8 @@ spec:
       spec:
         initContainers:
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (sglang-runtime), use command: [python3, -m, dynamo.sglang.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-sglang-sidecar
@@ -128,6 +130,8 @@ spec:
       spec:
         initContainers:
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (sglang-runtime), use command: [python3, -m, dynamo.sglang.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-sglang-sidecar

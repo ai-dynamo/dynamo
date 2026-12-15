@@ -334,7 +334,7 @@ For multinode, see the [TP example](https://github.com/ai-dynamo/dynamo/blob/mai
 See [`lib/sidecar/trtllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/trtllm/deploy)
 for all manifests.
 
-Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](#container-packaging)) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). `agg.yaml` and `disagg.yaml` run the sidecar as `python3 -m dynamo.trtllm.sidecar` from `tensorrtllm-runtime`; the KV router and multinode manifests run the `dynamo-trtllm-sidecar` binary. Create the `hf-token-secret` Secret that the manifests read.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](#container-packaging)) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). Create the `hf-token-secret` Secret that the manifests read.
 
 ```bash
 kubectl create secret generic hf-token-secret -n <namespace> \
