@@ -127,10 +127,10 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
   `aggregated`). Available since v1.8.
 
   For offline deployments with a Hugging Face model ID, [prepare the AISim model cache](mocker-cli-reference.mdx#offline-model-preparation)
-  before starting the SLA Planner. Without the configuration, strict
-  `op_level` with `fallback_policy: deny` fails at startup. In `auto` mode the
-  Planner can start with regression but may need varied traffic before it
-  can estimate latency and capacity.
+  before starting the SLA Planner. Without the model configuration, the Planner
+  cannot initialize the performance model in `op_level` mode with
+  `fallback_policy: deny`. In `auto` mode, the Planner can fall back to regression
+  and may need varied traffic before it can estimate latency and capacity.
 
   ```yaml
   ais_perf_model:

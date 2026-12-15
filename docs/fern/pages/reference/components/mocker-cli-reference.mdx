@@ -265,24 +265,27 @@ For the timing-model design, see [Mocker Engine Architecture](../../developer-gu
 
 ### Offline Model Preparation
 
-When upgrading from Dynamo 1.8.0 RC6 to RC7 (AISim 0.15.0 RC5), prepare the model
-configuration before disconnecting. For a Hugging Face model ID, AISim now reads
-`config.json` from its own cache. A Hugging Face snapshot and cached operation
-tables alone are insufficient.
+Starting with AISim 0.15.0, offline deployments that use Hugging Face model IDs
+need the model configuration in `AISIM_DATA_CACHE/model-configs/`. A Hugging Face
+snapshot and cached operation tables alone are insufficient.
 
-On a connected host, check `aisim data fetch --help` in the target image.
-Skip this step for older builds that bundle model configurations and lack the
-`model-config` category. Otherwise, fetch each model ID in your performance
-model. For example, with the cache volume mounted at `/cache/aisim`, run
+Check `aisim data fetch --help` in the target image before disconnecting.
+If the image lacks the `model-config` category, skip the fetch below. The older
+AISim `0.15.0.dev202612010000000115` build bundles configurations only for
+`DefaultHFModels`. Other models still require Hugging Face access on that build.
+
+If the image supports `model-config`, fetch each model ID in your performance
+configuration while online. This example uses a cache volume mounted at
+`/cache/aisim`.
 
 ```bash
 export AISIM_DATA_CACHE=/cache/aisim
 aisim data fetch --category model-config --model Qwen/Qwen3-32B-FP8
 ```
 
-Use the fetch command to record the model revision and optional file metadata.
-Copying `config.json` alone can leave the cache incomplete. Keep the operation tables and the new
-`model-configs/` directory together. Mount the cache read-write and set
+Copying `config.json` alone omits the model revision and optional file metadata
+that the fetch command records. Keep the operation tables and `model-configs/`
+together. Mount the cache read-write and set
 `AISIM_DATA_CACHE` to its mount path in each offline container. Keep the Hugging
 Face snapshot for the tokenizer. This preparation also applies to
 `aisim predict --stack dynamo`.
