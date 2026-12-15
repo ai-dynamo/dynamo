@@ -15553,6 +15553,13 @@ mod tests {
                 true,
                 "muse (SGLang's registered name, tool) → required",
             ),
+            (
+                Some("solar_open2"),
+                Some("solar_open2"),
+                false,
+                "solar_open2 paired → not required \
+                 (`<|think:*|>` / `<|tool_*|>` are ordinary tokens)",
+            ),
             (None, None, false, "no parsers → not required"),
         ];
         for (tool, reasoning, expected, desc) in cases {
