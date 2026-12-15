@@ -549,17 +549,26 @@ more output tok/s/GPU and 56% more p50 user tok/s. TTFT p90 rises from
 <div data-recipe-framework="sglang" data-sku="gb300">
 
 Results for the InferenceX AgentX workload: the public multi-turn coding-agent
-trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s. The run used
-the InferenceX AgentX harness with DSpark's acceptance length fixed at 3.51, as
+trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s, with mean
+input of 140,448 tokens and mean output of 1,032 tokens. The run used the
+InferenceX AgentX harness with DSpark's acceptance length fixed at 3.51, as
 InferenceX measures it, two prefill workers per node, and the AWS variant's
 GPU placement of the Engram rows, without its RoCE NICs.
 
-Partial results, from minutes 10 to 11 of the 60-minute profile: about 1,157,000
-total tok/s/GPU and still rising, 152 to 155 tok/s per user, ITL P50 of 6.45 to
-6.57 ms, and 0.014% errors. TTFT was still draining the warm-up backlog. The
-[InferenceX run of the same configuration on Slurm](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/46147871534)
-measured 1,229,976 total tok/s/GPU, 8,827 output tok/s/GPU, 149.25 tok/s per
-user, and TTFT P50/P90 of 1,880/6,738 ms.
+| Workload | Recipe | Framework | SKU | Concurrency | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) | TTFT P90 (ms) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Agentic (AgentX coding-agent trace) | Disaggregated (7 DEP2 prefill, 1 DEP16 decode; Dynamo sidecar) | SGLang | GB300 | 6,600 | 8,247 | 153.07 | 4,796 | 11,796 |
+
+Total throughput, input included, was 1,130,861 tok/s/GPU. That is 8% below the
+[InferenceX run of the same configuration on Slurm](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/46147871534),
+which measured 1,229,976 total and 8,827 output tok/s/GPU, 149.25 tok/s per
+user, and TTFT P50/P90 of 1,880/6,738 ms. Per-user speed was 2.6% higher.
+
+The run was limited by prefill: TTFT was about 2.5 times the InferenceX value,
+while decode used about 30% of its KV cache. GPU placement of the Engram rows
+leaves about 13.5 GB less HBM per prefill GPU for KV cache than InferenceX's
+host placement. It is the only configuration difference, but it has not been
+shown to cause the gap.
 
 [Benchmark notes](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/perf/README.md#gb300-sidecar-recipes).
 

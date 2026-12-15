@@ -329,7 +329,8 @@ targets:
   deploy:
     asset: recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/kustomization.yaml
   expected_performance:
-    available: false
+    available: true
+    summary: 'Concurrency 6600, 8,247 output tok/s/GPU (1,130,861 total tok/s/GPU), output per user p50 153.07 tok/s, TTFT p50/p90 4,796/11,796 ms (InferenceX AgentX harness, synthetic DSpark acceptance 3.51, Engram rows in GPU memory).'
 related_benchmarks: []
 maintainer: null
 gaps:
