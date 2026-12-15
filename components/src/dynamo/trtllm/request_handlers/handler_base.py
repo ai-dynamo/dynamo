@@ -64,7 +64,7 @@ from dynamo.trtllm.conversation_affinity import (
     conversation_params_for,
     engine_conversation_affinity_enabled,
 )
-from dynamo.trtllm.engine import TensorRTLLMEngine
+from dynamo.trtllm.engine import PreprocessingFailed, TensorRTLLMEngine
 from dynamo.trtllm.engine_monitor import exit_worker_on_fatal_error
 from dynamo.trtllm.errors import (
     guided_decoding_error_to_invalid_argument,
@@ -1255,20 +1255,34 @@ class HandlerBase(BaseGenerativeHandler):
             and self._request_has_multimodal(request)
             else None
         )
-        # Nothing cancels a stopped request before its monitor starts below.
+        # A request stopped before it starts loads nothing.
         if decode_gate is not None and (context.is_stopped() or context.is_killed()):
             return
 
         # Prepare input for generation (handles multimodal/text flows)
-        processed_input = await self._prepare_input_for_generation(
+        preparing = self._prepare_input_for_generation(
             request,
             embeddings,
             ep_disaggregated_params,
             epd_metadata,
             decode_gate=decode_gate,
         )
-        if decode_gate is not None and (context.is_stopped() or context.is_killed()):
-            return
+        if decode_gate is None:
+            processed_input = await preparing
+        else:
+            # A stop or shutdown while the request fetches its media, waits for a
+            # slot or decodes cancels the loading.
+            loading = asyncio.create_task(preparing)
+            try:
+                async with self._cancellation_monitor(_AbortableTask(loading), context):
+                    processed_input = await loading
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if not loading.cancelled() or (
+                    current is not None and current.cancelling()
+                ):
+                    raise
+                return
 
         # Check if there is an error in the publisher error queue
         publishers_error = (
@@ -1567,6 +1581,15 @@ class HandlerBase(BaseGenerativeHandler):
                 # text private to server logs (unlike InvalidArgument, HttpError
                 # diagnostics are not echoed to clients unless allowlisted).
                 raise HttpError(400, error_msg) from e
+            except PreprocessingFailed as e:
+                # Preprocessing runs before the engine sees the request, so its
+                # failure ends this request and the worker keeps serving.
+                logging.error("Request %s: %s", request_id, e, exc_info=True)
+                yield {
+                    "finish_reason": {"error": str(e)},
+                    "token_ids": [],
+                }
+                return
 
             # Log the Dynamo-to-engine request-ID mapping exactly once per
             # request, immediately after submission. This is the only place the

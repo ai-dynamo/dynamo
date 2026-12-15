@@ -5,6 +5,8 @@
 
 import asyncio
 import gc
+import itertools
+import logging
 import threading
 import time
 import weakref
@@ -22,7 +24,7 @@ if not torch.cuda.is_available():
 import tensorrt_llm.llmapi.llm as trtllm_llm_module
 
 from dynamo.llm.exceptions import EngineShutdown
-from dynamo.trtllm.engine import TensorRTLLMEngine, get_llm_engine
+from dynamo.trtllm.engine import PreprocessingFailed, TensorRTLLMEngine, get_llm_engine
 
 pytestmark = [
     pytest.mark.unit,
@@ -342,6 +344,45 @@ class TestPreprocess:
             finish.set()
             with pytest.raises(EngineShutdown):
                 await request
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_request_keeps_its_error(self, engine):
+        engine._llm.preprocess.side_effect = ValueError("bad image")
+
+        with pytest.raises(ValueError, match="bad image"):
+            await engine.preprocess("inputs", None, None)
+
+    @pytest.mark.asyncio
+    async def test_other_preprocessing_failures_fail_only_the_request(self, engine):
+        error = RuntimeError("No space left on device")
+        engine._llm.preprocess.side_effect = error
+
+        with pytest.raises(PreprocessingFailed) as caught:
+            await engine.preprocess("inputs", None, None)
+
+        assert caught.value.__cause__ is error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("routed", [True, False])
+    async def test_warns_once_when_a_media_request_does_not_reach_the_pool(
+        self, engine, caplog, routed
+    ):
+        with mock.patch("dynamo.trtllm.engine.PreprocessPool.start") as start:
+            await engine.start_preprocess_pool(2, [])
+        lookups = start.return_value.lookups_on_this_thread
+        if routed:
+            lookups.side_effect = itertools.count()
+        else:
+            lookups.return_value = 0
+        engine._llm.preprocess.side_effect = lambda inputs, *args: inputs
+        media = {"prompt": "<image>", "multi_modal_data": {"image": [object()]}}
+
+        with caplog.at_level(logging.WARNING, logger="dynamo.trtllm.engine"):
+            for _ in range(2):
+                await engine.preprocess(dict(media), None, None)
+
+        warnings = [r for r in caplog.records if "did not look up" in r.message]
+        assert len(warnings) == (0 if routed else 1)
 
     @pytest.mark.asyncio
     async def test_has_two_slots_per_preprocessing_thread(self, engine):

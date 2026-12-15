@@ -15,6 +15,7 @@ import multiprocessing
 import operator
 import os
 import pickle
+import signal
 import threading
 import time
 from concurrent.futures.process import BrokenProcessPool
@@ -163,6 +164,25 @@ def test_a_caller_gives_up_the_in_process_lock_while_a_process_works(local):
 
 
 @pytest.mark.timeout(60)
+def test_requests_run_in_process_once_a_pool_process_dies(local, caplog):
+    pool = PreprocessPool(1, _BUILD, local)
+    try:
+        (pid,) = pool.wait_until_ready()
+        os.kill(pid, signal.SIGKILL)
+
+        with caplog.at_level(logging.ERROR, logger="dynamo.trtllm.preprocess_pool"):
+            assert pool([1], [2]) == "in-process"
+            assert pool([3], [4]) == "in-process"
+    finally:
+        pool.close()
+    assert local.call_args_list == [mock.call([1], [2]), mock.call([3], [4])]
+    assert [r.message for r in caplog.records].count(
+        "A multimodal preprocessing process exited; processing multimodal "
+        "requests in the worker process from now on"
+    ) == 1
+
+
+@pytest.mark.timeout(60)
 def test_startup_failure_is_raised(local):
     pool = PreprocessPool(1, functools.partial(int, "not a number"), local)
     try:
@@ -209,6 +229,26 @@ def test_routes_only_the_llm_input_processor(pool):
         mock.call(processor, "hasher", encoder_cache_enabled=True),
         mock.call(processor, hash_lib="hasher"),
     ]
+
+
+def test_counts_lookups_of_the_routed_processor_per_thread(pool):
+    module = _module()
+    processor, other = object(), object()
+    pool.route(module, processor, encoder_cache_enabled=False)
+    create = module.create_input_processor_with_hash
+
+    create(processor)
+    create(other)
+    create(processor, encoder_cache_enabled=True)
+    other_thread = []
+    thread = threading.Thread(
+        target=lambda: other_thread.append(pool.lookups_on_this_thread())
+    )
+    thread.start()
+    thread.join()
+
+    assert pool.lookups_on_this_thread() == 2
+    assert other_thread == [0]
 
 
 def test_warns_once_when_the_llm_input_processor_is_hashed_differently(pool, caplog):

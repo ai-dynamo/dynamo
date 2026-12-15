@@ -21,6 +21,7 @@ import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures.process import BrokenProcessPool
 from types import ModuleType, SimpleNamespace
 from typing import Any, Optional
 
@@ -196,8 +197,9 @@ class PreprocessPool:
 
     Processing errors are raised to the caller, and sampling parameters that the
     processor sets are copied to the caller's. A request or result that cannot be
-    pickled is processed in this process by ``local`` instead. A caller holding
-    ``in_process`` gives it up while a pool process works on its request.
+    pickled is processed in this process by ``local`` instead, and so is every
+    request once a pool process has died. A caller holding ``in_process`` gives
+    it up while a pool process works on its request.
     """
 
     def __init__(
@@ -212,6 +214,10 @@ class PreprocessPool:
         self._in_process = in_process if in_process is not None else InProcessLock()
         self._fallback_logged = False
         self._bypass_logged = False
+        self._broken = False
+        self._broken_lock = threading.Lock()
+        # How many times TensorRT-LLM looked up the routed processor on each thread.
+        self._lookups = threading.local()
         self._restore: Optional[Callable[[], None]] = None
         # Forking would copy the worker's CUDA, MPI and thread state. Spawned
         # processes started under ``python -m`` do not re-run the main module.
@@ -278,6 +284,7 @@ class PreprocessPool:
             # Other processors keep the in-process path.
             if processor is not input_processor:
                 return original(processor, *args, **kwargs)
+            self._lookups.count = self.lookups_on_this_thread() + 1
             if (
                 args
                 or kwargs.keys() - {"encoder_cache_enabled"}
@@ -304,11 +311,21 @@ class PreprocessPool:
             setattr, llm_module, "create_input_processor_with_hash", original
         )
 
+    def lookups_on_this_thread(self) -> int:
+        """How many times TensorRT-LLM looked up the routed processor on the
+        calling thread."""
+        return getattr(self._lookups, "count", 0)
+
     def __call__(self, inputs: Any, sampling_params: Any) -> Any:
-        future = self._executor.submit(_process, inputs, sampling_params)
+        if self._broken:
+            return self._local(inputs, sampling_params)
         try:
+            future = self._executor.submit(_process, inputs, sampling_params)
             with self._in_process.released():
                 processed, changed, error = future.result()
+        except BrokenProcessPool:
+            self._mark_broken()
+            return self._local(inputs, sampling_params)
         except (pickle.PicklingError, TypeError, AttributeError) as e:
             # The request or its result could not be pickled.
             log = logger.debug if self._fallback_logged else logger.warning
@@ -325,6 +342,17 @@ class PreprocessPool:
         for name, value in changed.items():
             setattr(sampling_params, name, value)
         return processed
+
+    def _mark_broken(self) -> None:
+        with self._broken_lock:
+            if self._broken:
+                return
+            self._broken = True
+        # The executor stops its remaining processes itself once it is broken.
+        logger.error(
+            "A multimodal preprocessing process exited; processing multimodal "
+            "requests in the worker process from now on"
+        )
 
     def close(self) -> None:
         """Restore in-process input processing and stop the processes once they

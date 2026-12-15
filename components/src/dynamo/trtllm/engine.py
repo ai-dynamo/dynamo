@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import tensorrt_llm.llmapi.llm as trtllm_llm_module
 from tensorrt_llm import LLM, MultimodalEncoder
+from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi.llm import BaseLLM
 from transformers import PretrainedConfig
 
@@ -39,6 +40,11 @@ _PREPROCESS_SLOTS_PER_THREAD = 2
 
 # How long shutdown waits for running preprocessing before it shuts the LLM down.
 _PREPROCESS_DRAIN_TIMEOUT_S = 30.0
+
+
+class PreprocessingFailed(Exception):
+    """A request's multimodal input preprocessing failed in a way that leaves the
+    worker able to serve other requests."""
 
 
 def _release_preprocessed_inputs(future: Future[Any]) -> None:
@@ -77,6 +83,7 @@ class TensorRTLLMEngine:
         self._preprocess_executor: Optional[ThreadPoolExecutor] = None
         # Held by a preprocessing thread except while a pool process works for it.
         self._in_process = InProcessLock()
+        self._unrouted_warned = False
         # Bounds the requests that hold decoded media until it is preprocessed.
         self.preprocess_slots = asyncio.Semaphore(_PREPROCESS_SLOTS_PER_THREAD)
         # Set once shutdown starts, after which no new preprocessing starts.
@@ -183,7 +190,8 @@ class TensorRTLLMEngine:
         Requests are preprocessed one at a time, or one per process when a
         preprocessing pool runs: the steps that stay in this process run one
         request at a time either way. Raises EngineShutdown once shutdown has
-        started.
+        started, and PreprocessingFailed when preprocessing fails other than on
+        an invalid request.
         """
         if self._preprocess_closed:
             raise EngineShutdown("Engine was shut down during preprocessing.")
@@ -194,6 +202,16 @@ class TensorRTLLMEngine:
             )
         preprocess = self.llm.preprocess
         in_process = self._in_process
+        # TensorRT-LLM looks up its hashing input processor for each request with
+        # media, which is how such a request reaches the pool.
+        pool = (
+            self._preprocess_pool
+            if isinstance(inputs, dict)
+            and inputs.get("multi_modal_data")
+            and getattr(disaggregated_params, "multimodal_embedding_handles", None)
+            is None
+            else None
+        )
         # A cancelled call stays queued until a thread takes it, and the
         # cancellation's traceback keeps this frame alive until then. So the
         # call reads its inputs from a list that the cancel empties, and the
@@ -203,7 +221,13 @@ class TensorRTLLMEngine:
 
         def run() -> Any:
             with in_process.held():
-                return preprocess(pending.pop(), sampling_params, disaggregated_params)
+                lookups = pool.lookups_on_this_thread() if pool is not None else 0
+                preprocessed = preprocess(
+                    pending.pop(), sampling_params, disaggregated_params
+                )
+                if pool is not None and pool.lookups_on_this_thread() == lookups:
+                    self._warn_unrouted()
+                return preprocessed
 
         # Keep the caller's context variables, as asyncio.to_thread does.
         future = self._preprocess_executor.submit(contextvars.copy_context().run, run)
@@ -217,11 +241,28 @@ class TensorRTLLMEngine:
             else:
                 future.add_done_callback(_release_preprocessed_inputs)
             raise
+        except (RequestError, ValueError, TypeError, NotImplementedError):
+            # An invalid request keeps its type, which the handler reports.
+            raise
+        except Exception as e:
+            raise PreprocessingFailed(
+                f"Multimodal input preprocessing failed: {e}"
+            ) from e
         if self._preprocess_closed:
             # The LLM is shutting down and cannot take these inputs.
             _release_preprocessed_inputs(future)
             raise EngineShutdown("Engine was shut down during preprocessing.")
         return preprocessed
+
+    def _warn_unrouted(self) -> None:
+        if self._unrouted_warned:
+            return
+        self._unrouted_warned = True
+        logger.warning(
+            "A multimodal request was preprocessed in the worker process instead of "
+            "the preprocessing processes, because TensorRT-LLM did not look up its "
+            "hashing input processor for it"
+        )
 
     async def cleanup(self) -> None:
         await self.stop_health_monitor()

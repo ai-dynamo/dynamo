@@ -34,6 +34,7 @@ from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 from dynamo.common.backend.logprobs import extract_from_completion_output
 from dynamo.llm.exceptions import EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
+from dynamo.trtllm.engine import PreprocessingFailed
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT, TrtllmHealthCheckPayload
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 from dynamo.trtllm.request_handlers.handler_base import (
@@ -1094,6 +1095,25 @@ class TestGenerateLocally:
         context.is_killed.return_value = False
         return context
 
+    def _make_stoppable_context(self):
+        """Mock Context and a function that stops it, resolving the future of
+        every async_killed_or_stopped() call."""
+        context = self._make_context()
+        waiters = []
+
+        def killed_or_stopped():
+            waiter = asyncio.get_running_loop().create_future()
+            waiters.append(waiter)
+            return waiter
+
+        def stop():
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.set_result(True)
+
+        context.async_killed_or_stopped.side_effect = killed_or_stopped
+        return context, stop
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("mode", "request_type", "multimodal", "cached_tokens", "expected"),
@@ -1554,28 +1574,80 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.multimodal
-    async def test_request_stopped_while_it_waits_for_a_slot_is_not_preprocessed(
-        self,
-    ):
-        handler, fetched, _ = self._make_gated_image_handler()
+    async def test_request_stopped_while_it_waits_for_a_slot_decodes_nothing(self):
+        handler, fetched, decoded = self._make_gated_image_handler()
         slots = asyncio.Semaphore(1)
         handler.engine.preprocess_slots = slots
         handler.engine.preprocess = mock.AsyncMock()
         handler.engine.llm.generate_async = MagicMock()
-        context = self._make_context()
+        context, stop = self._make_stoppable_context()
 
+        # Another request holds the only slot.
         await slots.acquire()
         task = asyncio.create_task(
             self._collect(handler.generate_locally(self._image_request(), context))
         )
         await asyncio.wait_for(fetched.wait(), timeout=10)
-        context.is_stopped.return_value = True
-        slots.release()
+        stop()
 
         assert await asyncio.wait_for(task, timeout=10) == []
+        assert not decoded.is_set()
         handler.engine.preprocess.assert_not_awaited()
         handler.engine.llm.generate_async.assert_not_called()
+        # The stopped request took no slot.
+        slots.release()
         assert not slots.locked()
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_request_stopped_while_it_fetches_its_media_ends_the_fetch(self):
+        handler = self._make_handler()
+        fetching, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def process_openai_request(*args, **kwargs):
+            fetching.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        handler.multimodal_processor = MagicMock()
+        handler.multimodal_processor.process_openai_request = process_openai_request
+        handler.engine.preprocess_slots = asyncio.Semaphore(1)
+        context, stop = self._make_stoppable_context()
+
+        task = asyncio.create_task(
+            self._collect(handler.generate_locally(self._image_request(), context))
+        )
+        await asyncio.wait_for(fetching.wait(), timeout=10)
+        stop()
+
+        assert await asyncio.wait_for(task, timeout=10) == []
+        assert cancelled.is_set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_failed_preprocessing_ends_only_the_request(self):
+        handler = self._make_image_handler()
+        handler.engine.preprocess = mock.AsyncMock(
+            side_effect=PreprocessingFailed("Multimodal input preprocessing failed")
+        )
+        handler.engine.llm.generate_async = MagicMock()
+        handler._initiate_shutdown = mock.AsyncMock()
+
+        chunks = await self._collect(
+            handler.generate_locally(self._image_request(), self._make_context())
+        )
+
+        assert chunks == [
+            {
+                "finish_reason": {"error": "Multimodal input preprocessing failed"},
+                "token_ids": [],
+            }
+        ]
+        handler._initiate_shutdown.assert_not_awaited()
+        handler.engine.llm.generate_async.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.multimodal
@@ -1630,15 +1702,13 @@ class TestGenerateLocally:
 
         handler.engine.preprocess = preprocess
         handler.engine.llm.generate_async = MagicMock()
-        context = self._make_context()
-        stopped = asyncio.get_running_loop().create_future()
-        context.async_killed_or_stopped.side_effect = lambda: stopped
+        context, stop = self._make_stoppable_context()
 
         task = asyncio.create_task(
             self._collect(handler.generate_locally(self._image_request(), context))
         )
         await asyncio.wait_for(preprocessing.wait(), timeout=10)
-        stopped.set_result(True)
+        stop()
 
         # The stop alone ends the request.
         done, _ = await asyncio.wait({task}, timeout=10)
