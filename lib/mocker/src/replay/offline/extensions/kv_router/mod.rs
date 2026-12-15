@@ -4280,7 +4280,6 @@ policy_classes:
         }
     }
 
-    /// A policy file that selects `kvcr` for aggregated workers with `parameters`.
     fn kvcr_policy(parameters: &str) -> tempfile::NamedTempFile {
         let policy = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
@@ -4359,9 +4358,13 @@ policy_classes:
                 ),
                 "case {case}: {error}"
             );
-            if let Err(error) = build(&no_copy_credit) {
-                panic!("case {case} without copy credit was rejected: {error}");
-            }
+            let placement = build(&no_copy_credit).unwrap_or_else(|error| {
+                panic!("case {case} without copy credit was rejected: {error}")
+            });
+            assert!(
+                !placement.router.indexer.retain_kv_transfer_chain,
+                "case {case}"
+            );
         }
     }
 

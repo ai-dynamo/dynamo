@@ -71,11 +71,15 @@ impl dynamo_worker_selection::experimental::hint::SelectionHint for TestFetch {
         &self,
         context: &dynamo_worker_selection::experimental::hint::BookedWorkerHintContext<'_>,
     ) -> Option<Self::Payload> {
-        let copy = context.kv_copy_locations()?;
-        Some(KvSourceLocationsPayload {
-            source_control_endpoint: copy.source_address().to_string(),
-            block_hashes: copy.chain()[..copy.source_prefix_blocks()].to_vec(),
-        })
+        context.kv_copy_locations().map(encode_fetch)
+    }
+}
+
+/// The `kv.fetch` payload for `copy`, as `KvFetch` encodes it.
+fn encode_fetch(copy: &crate::kv_hints::KvCopyLocations<'_>) -> KvSourceLocationsPayload {
+    KvSourceLocationsPayload {
+        source_control_endpoint: copy.source_address().to_string(),
+        block_hashes: copy.chain()[..copy.source_prefix_blocks()].to_vec(),
     }
 }
 
@@ -4250,11 +4254,7 @@ fn fetch_payload(
     copy: KvCopySource,
     candidates: &KvTransferCandidates,
 ) -> Option<KvSourceLocationsPayload> {
-    let locations = kv_copy_locations(configs, candidates, &copy)?;
-    Some(KvSourceLocationsPayload {
-        source_control_endpoint: locations.source_address().to_string(),
-        block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
-    })
+    kv_copy_locations(configs, candidates, &copy).map(|locations| encode_fetch(&locations))
 }
 
 fn hint_config(worker_type: &str, endpoints: &[(u32, &str)]) -> SelectionWorkerConfig {
