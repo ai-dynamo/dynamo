@@ -4,6 +4,7 @@
 """Temporary CI evidence for the DGDR guide's offline mocker cache settings."""
 
 import os
+import socket
 import subprocess
 
 import pytest
@@ -68,7 +69,7 @@ async def test_mocker_starts_with_seeded_hf_home(
         "HTTP_PROXY": blocked_endpoint,
         "HTTPS_PROXY": blocked_endpoint,
         "ALL_PROXY": blocked_endpoint,
-        "NO_PROXY": "127.0.0.1,localhost",
+        "NO_PROXY": f"127.0.0.1,localhost,{socket.gethostbyname(socket.gethostname())}",
     }.items():
         monkeypatch.setenv(key, value)
 
