@@ -204,6 +204,31 @@ podTemplate:
 
 The operator's rules for this layout are in [Dynamo Sidecar Mode](../../../../reference/kubernetes-api/dynamo-component-deployment.mdx#dynamo-sidecar-mode).
 
+### Shared Files Between Engine and Sidecar
+
+The sidecar reads the model and tokenizer files from the paths passed to the
+engine, such as `--model-path` or a custom tokenizer path. The `main` and
+`runtime` containers do not share a filesystem, so mount every local path the
+engine uses into both containers at the same `mountPath`:
+
+```yaml
+podTemplate:
+  spec:
+    volumes:
+    - name: model-files
+      emptyDir: {}
+    initContainers:
+    - name: runtime
+      volumeMounts:
+      - name: model-files
+        mountPath: /models
+    containers:
+    - name: main
+      volumeMounts:
+      - name: model-files
+        mountPath: /models
+```
+
 ## Launch Locally
 
 Each engine has launch scripts for aggregated and disaggregated serving, with and without KV routing; SGLang also has multinode scripts. For example, aggregated serving on one GPU:

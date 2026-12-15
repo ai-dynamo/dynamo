@@ -3,6 +3,10 @@
 #
 # Engine-primary vLLM with the Dynamo native sidecar
 
+# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
+# engine. Mount every local path the engine uses into both `main` and `runtime`
+# at the same mountPath.
+
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:

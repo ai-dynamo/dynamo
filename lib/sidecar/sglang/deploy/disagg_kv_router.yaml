@@ -4,6 +4,10 @@
 # Replace <tag> with a supported SGLang image tag before deploying.
 # Engine-primary disaggregated SGLang with KV-aware routing
 
+# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
+# engine. Mount every local path the engine uses into both `main` and `runtime`
+# at the same mountPath.
+
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
