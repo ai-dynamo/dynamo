@@ -33,7 +33,10 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
+use dynamo_model_card::{
+    decision::DecisionExecution, local_model::runtime_config::ModelRuntimeConfig,
+    model_card::ModelDeploymentCard,
+};
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
@@ -186,8 +189,8 @@ fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
         .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
 }
 
-fn published_backend_structural_tag_support(card: &ModelDeploymentCard) -> bool {
-    card.runtime_config
+fn published_backend_structural_tag_support(config: &ModelRuntimeConfig) -> bool {
+    config
         .get_engine_specific::<bool>(
             dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,
         )
@@ -288,7 +291,7 @@ impl WorkerSet {
         let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
         let backend_structural_tag_support = Arc::new(AtomicBool::new(
-            published_backend_structural_tag_support(&card),
+            published_backend_structural_tag_support(&card.runtime_config),
         ));
         let decision_profile = card.decision_profile();
         Self {
@@ -481,9 +484,9 @@ impl WorkerSet {
     /// Forced tool choices require every admitted backend to enforce structural tags.
     pub(crate) fn update_backend_structural_tag_support<'a>(
         &self,
-        cards: impl Iterator<Item = &'a ModelDeploymentCard>,
+        configs: impl Iterator<Item = &'a ModelRuntimeConfig>,
     ) {
-        if let Some(supported) = cards
+        if let Some(supported) = configs
             .map(published_backend_structural_tag_support)
             .reduce(|left, right| left && right)
         {

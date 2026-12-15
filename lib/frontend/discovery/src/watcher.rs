@@ -147,7 +147,9 @@ fn worker_set_key(
 /// Refresh committed capability records without changing controller admission.
 fn update_member_capabilities(worker_set: &WorkerSet, members: &[DesiredInstance]) {
     worker_set.update_max_logprobs(members.iter().map(|member| &member.card));
-    worker_set.update_backend_structural_tag_support(members.iter().map(|member| &member.card));
+    worker_set.update_backend_structural_tag_support(
+        members.iter().map(|member| &member.card.runtime_config),
+    );
     if let Some(admission) = &worker_set.image_edit_admission {
         admission.replace(members.iter().map(|member| {
             (
@@ -1695,6 +1697,19 @@ impl ControllerHost for ModelWatcher {
         key: &GroupKey,
         observation: Option<super::worker_inventory::WorkerGroupObservation>,
     ) {
+        if let Some(observation) = &observation
+            && let Some(worker_set) = self
+                .manager
+                .get_committed_model(&key.model_name)
+                .and_then(|model| model.get_worker_set(&key.worker_set_key))
+        {
+            worker_set.update_backend_structural_tag_support(
+                observation
+                    .committed
+                    .iter()
+                    .filter_map(|id| observation.workers.get(id)),
+            );
+        }
         self.manager
             .publish_worker_group_observation(key.id(), observation);
     }
@@ -4188,6 +4203,45 @@ request_classifier:
                 .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+        let key = &desired[0].group_key;
+        watcher
+            .manager
+            .commit_discovery_group(
+                &key.id(),
+                &key.worker_set_key,
+                worker_set,
+                desired
+                    .iter()
+                    .map(|member| (member.key.clone(), member.card.clone()))
+                    .collect(),
+                Vec::new(),
+            )
+            .unwrap();
+        for (committed, expected) in [(vec![1, 2, 3], false), (vec![1, 2], true)] {
+            watcher.publish_group_observation(
+                key,
+                Some(crate::worker_inventory::WorkerGroupObservation {
+                    model: key.model_name.clone(),
+                    endpoint: desired[0].endpoint_id.clone(),
+                    worker_type: WorkerType::Decode.as_str(),
+                    model_type: ModelType::Chat,
+                    workers: desired
+                        .iter()
+                        .map(|member| (member.mcid.instance_id, member.card.runtime_config.clone()))
+                        .collect(),
+                    committed: committed.into_iter().collect(),
+                    checksum_mismatches: HashSet::new(),
+                    state: crate::worker_inventory::WorkerGroupState::Pending,
+                }),
+            );
+            assert_eq!(support.load(std::sync::atomic::Ordering::Relaxed), expected);
+            assert_eq!(
+                adapter
+                    .backend_structural_tag_support()
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                expected,
+            );
+        }
     }
 
     #[tokio::test]
