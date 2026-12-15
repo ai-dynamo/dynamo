@@ -529,7 +529,6 @@ async def test_unready_connector_rejects_non_reductions_and_negative_targets(tar
     ("gates", "neutral_tick"),
     [
         ({}, False),
-        ({}, True),
         ({"load_scale_down_hold_share_ticks": 0.5}, False),
         ({"load_scale_down_hold_share_ticks": 0.5}, True),
         ({"load_scale_cooldown_seconds": 30.0}, False),

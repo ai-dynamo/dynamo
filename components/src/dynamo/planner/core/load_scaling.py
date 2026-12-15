@@ -103,10 +103,12 @@ class EmittedLoadChange:
 class GatedStartupCancel:
     """Raw load wishes per pool that passed the load gates and gave up
     replicas still starting, with the inventory they were measured on:
-    ``(ready prefill, ready decode, pending prefill, pending decode)``."""
+    ``(ready prefill, ready decode, pending prefill, pending decode)``.
+    ``repeated`` names the pools whose wish repeated an earlier one."""
 
     inventory: tuple[int, int, int, int]
     desired: dict[str, int]
+    repeated: frozenset[str] = frozenset()
 
 
 class LoadScalingMixin:
@@ -1582,9 +1584,10 @@ class LoadScalingMixin:
         reduction: in-flight veto, spacing, fleet-share hold (an idle pool
         skips all three); then the pool's cooldown on any change that is left.
         A cancellation of starting replicas that passed the gates and was
-        emitted is repeated without gates while the inventory and the wish
-        stay the same: the host applies it only after it sees the same
-        reduction for a load interval, and its emission restarted the gates.
+        emitted is repeated without the spacing, the hold and the cooldown
+        while the inventory and the wish stay the same: the host applies it
+        only after it sees the same reduction for a load interval, and its
+        emission restarted those gates. The in-flight veto still applies.
         """
         cfg = self._config
         self._load_gate_pools.update(wishes)
@@ -1637,11 +1640,11 @@ class LoadScalingMixin:
             if not wish.reduces:
                 self._load_down_streak[pool] = 0
                 continue
-            if pool in repeats:
-                continue
             if inflight_growing and not wish.idle:
                 self._load_down_streak[pool] = 0
                 out[pool] = (None, "scale_down_refused_inflight_growing")
+                continue
+            if pool in repeats:
                 continue
             if (
                 down_spacing_s > 0
@@ -1687,7 +1690,9 @@ class LoadScalingMixin:
             if desired is not None and wishes[pool].reduces and wishes[pool].pending
         }
         self._load_startup_cancel = (
-            GatedStartupCancel(inventory, passed) if passed else None
+            GatedStartupCancel(inventory, passed, frozenset(repeats & passed.keys()))
+            if passed
+            else None
         )
 
         for pool, (_, reason) in out.items():
@@ -1777,6 +1782,10 @@ class LoadScalingMixin:
         # Only a startup cancellation this decision emits is repeated past
         # the gates (``_gate_pool_wishes``).
         gated = self._load_startup_cancel
+        # The record is this tick's only when the gates ran on this tick.
+        repeated = (
+            gated.repeated & self._load_gate_pools if gated is not None else set()
+        )
         if gated is not None:
             kept = {
                 pool: desired
@@ -1796,7 +1805,14 @@ class LoadScalingMixin:
         )
         streak_before = dict(self._load_down_streak) if keeps_gates else None
         spacing_before = dict(self._last_scale_down_s) if keeps_gates else None
-        self._load_down_streak = {"prefill": 0, "decode": 0}
+        if repeated:
+            # A repeat changes nothing the first emission did not: start over
+            # only the streaks of the pools it moves, so that the other pool
+            # keeps counting while the host has not applied the repeat.
+            for pool in moved:
+                self._load_down_streak[pool] = 0
+        else:
+            self._load_down_streak = {"prefill": 0, "decode": 0}
         if self._clock_now_s is None:
             return
         for pool, delta in moved.items():
