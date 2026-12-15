@@ -5,10 +5,11 @@
 //! `sglang.api.v1` gRPC contract.
 
 use dynamo_backend_common::{
-    CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, KvHint,
-    LLMEngineOutput, LLMEngineOutputExt, MultimodalData, PreprocessedRequest, PromptTokensDetails,
-    StopConditions, StopReason, TopLogprob, usage,
+    BackendError, CompletionUsage, DisaggregationMode, DynamoError, ErrorType,
+    GuidedDecodingOptions, KvHint, LLMEngineOutput, LLMEngineOutputExt, MultimodalData,
+    PreprocessedRequest, PromptTokensDetails, StopConditions, StopReason, TopLogprob, usage,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use dynamo_backend_common::transport::v14::PromptField;
@@ -113,6 +114,12 @@ pub(crate) fn build_generate_request(
         }),
         ignore_eos: request.stop_conditions.ignore_eos,
         n: sampling_options.n.map(i64::from),
+        logit_bias: sampling_options
+            .logit_bias
+            .iter()
+            .flatten()
+            .map(|(token_id, bias)| (token_id.to_string(), f64::from(*bias)))
+            .collect(),
         sampling_seed: sampling_options.seed,
         ..Default::default()
     };
@@ -219,27 +226,107 @@ fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 
             data.push(media_source(item)?);
         }
     }
-    let media = [image_data, video_data, audio_data];
-    // Text requests ignore these options, but SGLang would decode media with its own defaults.
-    if request.media_io_kwargs.is_some() && media.iter().any(|data| !data.is_empty()) {
-        return Err(client::invalid_request(
-            "media_io_kwargs are not supported by SGLang's native Generate RPC",
+    // Text requests ignore media_io_kwargs.
+    if image_data.is_empty() && video_data.is_empty() && audio_data.is_empty() {
+        return Ok([None, None, None]);
+    }
+    let sampling = request
+        .media_io_kwargs
+        .as_ref()
+        .map(video_sampling)
+        .transpose()?
+        .unwrap_or_default();
+    let video = if sampling == VideoSampling::default() {
+        media_input(video_data, pb::media_item::Value::Source)
+    } else {
+        media_input(video_data, |url| sampling.media_ref(url))
+    };
+    Ok([
+        media_input(image_data, pb::media_item::Value::Source),
+        video,
+        media_input(audio_data, pb::media_item::Value::Source),
+    ])
+}
+
+fn media_input(
+    sources: Vec<String>,
+    item: impl Fn(String) -> pb::media_item::Value,
+) -> Option<pb::MediaInput> {
+    (!sources.is_empty()).then(|| pb::MediaInput {
+        value: Some(pb::media_input::Value::Many(pb::MediaItems {
+            items: sources
+                .into_iter()
+                .map(|source| pb::OptionalMediaItem {
+                    item: Some(pb::MediaItem {
+                        value: Some(item(source)),
+                    }),
+                })
+                .collect(),
+        })),
+    })
+}
+
+const MEDIA_IO_KWARGS_FORMAT: &str = "SGLang's Generate RPC takes media_io_kwargs only as {\"video\": {...}} with fps (a number) and num_frames, min_frames, max_frames and max_tokens_per_frame (integers)";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaIoKwargs {
+    // Parsed only to refuse image and audio options, which the RPC cannot carry.
+    #[allow(dead_code)]
+    image: Option<NoOptions>,
+    video: Option<VideoSampling>,
+    #[allow(dead_code)]
+    audio: Option<NoOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoOptions {}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct VideoSampling {
+    fps: Option<f64>,
+    num_frames: Option<i64>,
+    min_frames: Option<i64>,
+    max_frames: Option<i64>,
+    max_tokens_per_frame: Option<i64>,
+}
+
+impl VideoSampling {
+    fn media_ref(&self, url: String) -> pb::media_item::Value {
+        pb::media_item::Value::Ref(pb::MediaRef {
+            url,
+            fps: self.fps,
+            num_frames: self.num_frames,
+            min_frames: self.min_frames,
+            max_frames: self.max_frames,
+            max_tokens_per_frame: self.max_tokens_per_frame,
+            ..Default::default()
+        })
+    }
+}
+
+// SGLang checks the values and how they combine; only keys and types are checked here.
+fn video_sampling(kwargs: &Value) -> Result<VideoSampling, DynamoError> {
+    let invalid = |error: String| {
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+            .message(format!("invalid media_io_kwargs: {error}"))
+            .public_message(MEDIA_IO_KWARGS_FORMAT)
+            .build()
+    };
+    // Serde also reads a JSON array into a struct, by field position.
+    let shaped = matches!(kwargs, Value::Object(modalities)
+        if modalities.values().all(|options| options.is_object() || options.is_null()));
+    if !shaped {
+        return Err(invalid(
+            "expected an object of per-modality objects or nulls".to_string(),
         ));
     }
-    Ok(media.map(|sources| {
-        (!sources.is_empty()).then(|| pb::MediaInput {
-            value: Some(pb::media_input::Value::Many(pb::MediaItems {
-                items: sources
-                    .into_iter()
-                    .map(|source| pb::OptionalMediaItem {
-                        item: Some(pb::MediaItem {
-                            value: Some(pb::media_item::Value::Source(source)),
-                        }),
-                    })
-                    .collect(),
-            })),
-        })
-    }))
+    let MediaIoKwargs { video, .. } =
+        MediaIoKwargs::deserialize(kwargs).map_err(|error| invalid(error.to_string()))?;
+    Ok(video.unwrap_or_default())
 }
 
 /// SGLang would read `file://` URLs and bare paths from its own disk, so only
@@ -548,16 +635,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
             "beam search is not represented by SGLang's native gRPC proto",
         ));
     }
-    if request
-        .sampling_options
-        .logit_bias
-        .as_ref()
-        .is_some_and(|bias| !bias.is_empty())
-    {
-        return Err(client::invalid_request(
-            "logit_bias is not supported by the SGLang sidecar",
-        ));
-    }
     if let Some(penalty) = request.sampling_options.length_penalty
         && (penalty - 1.0).abs() > f32::EPSILON
     {
@@ -828,6 +905,14 @@ pub(crate) fn terminal_from_meta(
         }
         FinishKind::Unknown(raw) => (unknown_finish(raw)?, None),
     };
+    // A zero proto3 scalar may be unreported. Leave it to the frontend estimator.
+    let reasoning_tokens = meta.reasoning_tokens.min(u64::from(generated)) as u32;
+    if reasoning_tokens > 0 {
+        completion_usage
+            .completion_tokens_details
+            .get_or_insert_default()
+            .reasoning_tokens = Some(reasoning_tokens);
+    }
     let mut output = output.with_usage(completion_usage);
     output.stop_reason = stop_reason;
     Ok(output)
