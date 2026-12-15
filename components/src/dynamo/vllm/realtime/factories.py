@@ -33,9 +33,8 @@ ChatCompletionFactory = Callable[
 #: Prefill cumulative user-text updates alongside committed chat history, and
 #: return the engine request holding that prefix once updates end. Cancellation
 #: must complete engine cleanup before returning. Takes the same tool options as
-#: ``ChatCompletionFactory`` so both render one prefix. The last argument is set
-#: on commit; after it, feed nothing and return promptly: the answer sends what the
-#: held request lacks.
+#: ``ChatCompletionFactory`` so both render one prefix. The last argument is set on
+#: commit; then feed nothing and return promptly: the answer sends the rest.
 TextPrefillFactory = Callable[
     [
         list[dict[str, Any]],
@@ -517,9 +516,8 @@ def build_realtime_text_factories(
                         tool_options,
                     )
                 )
-                # A commit cancels this render, so the handoff does not wait for it.
-                # Its result is never read once committed, so it cannot feed or
-                # close ``held``; the callback only marks a late error seen.
+                # A commit cancels this render so the handoff does not wait for it;
+                # the callback only retrieves a late error, never the result.
                 render.add_done_callback(
                     lambda task: task.cancelled() or task.exception()
                 )
