@@ -33,6 +33,7 @@ from ..events import (
 from ..factories import (
     ChatCompletionFactory,
     HeldTextRequest,
+    TextPrefillCommit,
     TextPrefillFactory,
     build_realtime_text_factories,
     has_tool_parsing,
@@ -271,7 +272,7 @@ class _TextPrefill:
     ) -> None:
         self.text = ""
         self._text_bytes = 0
-        self._committed = asyncio.Event()
+        self._committed = TextPrefillCommit()
         self._updated = asyncio.Event()
         self.task: asyncio.Task[HeldTextRequest | None] = asyncio.create_task(
             factory(

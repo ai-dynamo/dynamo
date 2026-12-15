@@ -41,7 +41,7 @@ TextPrefillFactory = Callable[
         list[dict[str, Any]],
         AsyncGenerator[str, None],
         dict[str, Any],
-        asyncio.Event,
+        "TextPrefillCommit",
     ],
     Coroutine[Any, Any, "HeldTextRequest | None"],
 ]
@@ -51,6 +51,27 @@ logger = logging.getLogger(__name__)
 _HELD_REQUEST: contextvars.ContextVar[HeldTextRequest | None] = contextvars.ContextVar(
     "realtime_held_text_request", default=None
 )
+
+
+class TextPrefillCommit:
+    """Commit flag for one text prefill; setting it also cancels the prefill's render.
+
+    A commit makes the in-flight render obsolete. Cancelling it inside ``set()``
+    rather than from the prefill task stops it before its next step queues more
+    work on vLLM's renderer pool; a pool job that already started still runs.
+    """
+
+    def __init__(self) -> None:
+        self._set = False
+        self.render: asyncio.Future[Any] | None = None
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def set(self) -> None:
+        self._set = True
+        if self.render is not None:
+            self.render.cancel()
 
 
 def validate_vllm_parsers(
@@ -482,7 +503,7 @@ def build_realtime_text_factories(
         messages: list[dict[str, Any]],
         updates: AsyncGenerator[str, None],
         tool_options: dict[str, Any],
-        committed: asyncio.Event,
+        committed: TextPrefillCommit,
     ) -> HeldTextRequest | None:
         held: HeldTextRequest | None = None
         try:
@@ -496,19 +517,18 @@ def build_realtime_text_factories(
                         tool_options,
                     )
                 )
-                # A commit makes this render obsolete, so the handoff must not wait
-                # for it. Its result is never read once committed, so it cannot
-                # feed or close ``held``; the callback only marks a late error seen.
+                # A commit cancels this render, so the handoff does not wait for it.
+                # Its result is never read once committed, so it cannot feed or
+                # close ``held``; the callback only marks a late error seen.
                 render.add_done_callback(
                     lambda task: task.cancelled() or task.exception()
                 )
-                commit = asyncio.ensure_future(committed.wait())
+                committed.render = render
                 try:
-                    await asyncio.wait(
-                        (render, commit), return_when=asyncio.FIRST_COMPLETED
-                    )
+                    # Not ``await render``: a render cancelled by commit would raise
+                    # into the CancelledError branch below and close ``held``.
+                    await asyncio.wait((render,))
                 finally:
-                    commit.cancel()
                     render.cancel()
                 # Once committed, the answer sends the rest; feeding now adds an engine
                 # step it waits on. Recheck after every await before feed().

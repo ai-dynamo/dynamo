@@ -19,6 +19,7 @@ from dynamo.vllm.realtime import (
 from dynamo.vllm.realtime.factories import (
     _HELD_REQUEST,
     HeldTextRequest,
+    TextPrefillCommit,
     _HeldRequestEngine,
     build_realtime_text_factories,
 )
@@ -2281,7 +2282,7 @@ def test_text_serving_preserves_error_message(monkeypatch, caplog, operation):
                 )
             )
     else:
-        asyncio.run(prefill_text([], updates(), {}, asyncio.Event()))
+        asyncio.run(prefill_text([], updates(), {}, TextPrefillCommit()))
         assert caplog.messages == [
             f"realtime text prefill disabled for this turn: {message}"
         ]
@@ -2337,7 +2338,7 @@ def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
 
     async def prefill():
         options = {} if requested is None else {"skip_special_tokens": requested}
-        held = await prefill_text([], updates(), options, asyncio.Event())
+        held = await prefill_text([], updates(), options, TextPrefillCommit())
         assert held is not None
         await held.close()
         return held.prefill_params
@@ -2358,6 +2359,7 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(
     render_started = asyncio.Event()
     release_render = asyncio.Event()
     chunk_seen = asyncio.Event()
+    steps = []
 
     def serving_init(self, **kwargs):
         self.default_sampling_params = {}
@@ -2366,6 +2368,9 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(
         text = request.messages[-1]["content"]
         if text != prefix.rstrip():
             render_started.set()
+            # vLLM queues its next renderer pool job from a later loop pass.
+            await asyncio.sleep(0)
+            steps.append("pool job")
             await release_render.wait()
         return None, [{"prompt_token_ids": list(text.encode())}]
 
@@ -2411,12 +2416,15 @@ def test_text_prefill_render_finishing_after_commit_joins_the_answer(
         prefill.append(suffix)
         await render_started.wait()
         prefill.commit()
+        steps.append("commit")
         if render_ends_before_handoff:
             release_render.set()
             held = await prefill.held()
         else:
-            # The handoff must not wait for the obsolete suffix render.
+            # The handoff must not wait for the obsolete suffix render, and commit
+            # must stop it before it queues more renderer work.
             held = await asyncio.wait_for(prefill.held(), timeout=1)
+            assert steps == ["commit"]
         assert held is not None
         assert held.fed == prefix_ids
         token = _HELD_REQUEST.set(held)
