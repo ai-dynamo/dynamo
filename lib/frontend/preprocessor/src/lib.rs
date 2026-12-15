@@ -6990,7 +6990,7 @@ impl OpenAIPreprocessor {
                             self.image_tokens,
                         );
                         // Only this final chunk carries timing; per-token chunks would serialize it for nothing.
-                        llm_metrics.timing = tracker.map(|t| t.get_timing_info());
+                        llm_metrics.timing = tracker.map(|t| Box::new(t.get_timing_info()));
                         if self.trace_tokens_enabled {
                             dynamo_telemetry::request_trace::record_llm_metric_tokens(
                                 tracker,

@@ -76,7 +76,7 @@ pub struct LLMMetricAnnotation {
     /// Router-side phase timing from the request tracker, surfaced on the
     /// frontend's per-request completion log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timing: Option<TimingInfo>,
+    pub timing: Option<Box<TimingInfo>>,
 }
 
 impl LLMMetricAnnotation {
