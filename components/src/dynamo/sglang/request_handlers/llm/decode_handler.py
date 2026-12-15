@@ -24,6 +24,10 @@ from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
+from dynamo.common.utils.structured_output_errors import (
+    INVALID_STRUCTURED_OUTPUT_MESSAGE,
+    has_xgrammar_compiler_location,
+)
 from dynamo.llm import HttpError
 from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
 from dynamo.sglang._compat import (
@@ -111,6 +115,11 @@ def _raise_if_sglang_error(finish_reason: dict[str, Any]) -> None:
         or not 400 <= status_code < 600
     ):
         status_code = 500
+
+    if status_code == 400 and has_xgrammar_compiler_location(message):
+        # Grammar compiler diagnostics carry source paths; keep them in the log.
+        logging.warning("SGLang rejected structured-output constraint: %s", message)
+        raise InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
 
     message = message[:_MAX_ABORT_MESSAGE_LENGTH]
 

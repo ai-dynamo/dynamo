@@ -452,31 +452,49 @@ def _abort_chunk(finish_reason):
     "processor_name", ["_process_token_stream", "_process_text_stream"]
 )
 @pytest.mark.parametrize(
-    ("status_code", "message", "err_type"),
+    ("status_code", "message", "err_type", "public_message"),
     [
         pytest.param(
             400,
             "Failed to compile json grammar: [04:33:48] "
             '/project/cpp/json_schema_converter.cc:2999: Unsupported type "invalid_type"\n',
             "BadRequestError",
+            "Invalid structured-output constraint",
             id="invalid-schema-type",
+        ),
+        pytest.param(
+            400,
+            "Failed to compile json grammar: [03:53:16] "
+            "/project/cpp/json_schema_converter.cc:4181: Cannot find field $defs in #/$defs/missing\n",
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="missing-ref",
+        ),
+        pytest.param(
+            400,
+            "Token ID 999999 is out of vocabulary [0, 151936)",
+            "BadRequestError",
+            "Token ID 999999 is out of vocabulary [0, 151936)",
+            id="authored-validation-error",
         ),
         pytest.param(
             422,
             "Request validation failed",
             "UnprocessableEntityError",
+            "Request validation failed",
             id="other-client-error",
         ),
         pytest.param(
             500,
             "Grammar compiler failed internally",
             "InternalServerError",
+            "Grammar compiler failed internally",
             id="backend-server-error",
         ),
     ],
 )
 async def test_error_abort_preserves_http_error_before_output(
-    processor_name, status_code, message, err_type, abort_context
+    processor_name, status_code, message, err_type, public_message, abort_context
 ):
     """Raise the backend error before exposing placeholder output or token timing."""
     handler = _new_decode_handler()
@@ -495,10 +513,12 @@ async def test_error_abort_preserves_http_error_before_output(
         await anext(stream)
 
     if status_code == 400:
-        assert str(error.value) == message
+        assert str(error.value) == public_message
+        assert "/project/" not in str(error.value)
+        assert ".cc:" not in str(error.value)
     else:
         assert error.value.code == status_code
-        assert error.value.message == message
+        assert error.value.message == public_message
     abort_context.notify_first_token.assert_not_called()
 
 
@@ -506,15 +526,30 @@ async def test_error_abort_preserves_http_error_before_output(
 @pytest.mark.parametrize(
     "processor_name", ["_process_token_stream", "_process_text_stream"]
 )
+@pytest.mark.parametrize(
+    ("message", "public_message"),
+    [
+        pytest.param(
+            "Failed to compile json grammar: unsupported schema type",
+            "Failed to compile json grammar: unsupported schema type",
+            id="authored",
+        ),
+        pytest.param(
+            "Failed to compile json grammar: [03:53:16] "
+            '/project/cpp/json_schema_converter.cc:4175: Unsupported type "not_a_real_type"\n',
+            "Invalid structured-output constraint",
+            id="compiler-location",
+        ),
+    ],
+)
 async def test_error_abort_after_output_preserves_error_and_stops(
-    processor_name, abort_context
+    processor_name, message, public_message, abort_context
 ):
-    """Preserve an earlier delta, then terminate with the original validation error."""
+    """Preserve an earlier delta, then terminate with the public validation error."""
     handler = _new_decode_handler()
     normal_chunk = _abort_chunk(None)
     normal_chunk["output_ids"] = [42]
     normal_chunk["text"] = "hello"
-    message = "Failed to compile json grammar: unsupported schema type"
     error_chunk = _abort_chunk(
         {
             "type": "abort",
@@ -537,7 +572,7 @@ async def test_error_abort_after_output_preserves_error_and_stops(
 
     with pytest.raises(InvalidArgument) as error:
         await anext(stream)
-    assert str(error.value) == message
+    assert str(error.value) == public_message
 
     # Neither the abort's placeholder nor a successful terminal chunk can follow.
     with pytest.raises(StopAsyncIteration):
