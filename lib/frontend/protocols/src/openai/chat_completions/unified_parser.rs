@@ -384,22 +384,33 @@ impl UnifiedRequestPolicy {
                 && matches!(mode, UnifiedToolOutputMode::Native)
     }
 
+    #[cfg(test)]
     fn batch_starting_state(
         self,
         family: &str,
         content: &str,
     ) -> anyhow::Result<UnifiedParserStartingState> {
+        self.batch_starting_state_with_tools(family, content, &[], ArgumentFraming::default())
+    }
+
+    fn batch_starting_state_with_tools(
+        self,
+        family: &str,
+        content: &str,
+        tools: &[Tool],
+        framing: ArgumentFraming,
+    ) -> anyhow::Result<UnifiedParserStartingState> {
         let inferred = if self.json_answer && StructuredJsonDocument::spans(family, content) {
             // Markers in the answer's own document say nothing about the prompt.
             UnifiedParserStartingState::Response
         } else if !self.structured_response {
-            detect_prefill_with(family, content, quote_aware_parsing())?
+            detect_prefill_with_tools(family, content, quote_aware_parsing(), tools, framing)?
         } else if structured_json_response_prefill(family, content, true)?
             == Some(UnifiedParserStartingState::Response)
         {
             UnifiedParserStartingState::Response
         } else {
-            detect_prefill(family, content)?
+            detect_prefill_with_tools(family, content, true, tools, framing)?
         };
         Ok(self.starting_state(family, inferred))
     }
@@ -810,9 +821,11 @@ impl JsonPrefillProbe {
 
         // Only complete unquoted controls require raw-prefix classification;
         // rescanning growing JSON for every punctuation-bearing chunk is quadratic.
-        if has_candidate && matches!(self.state, JsonPrefixState::ContainerStart { .. }) {
+        if has_candidate && self.starts_json == Some(true) {
             self.marker_inspected_bytes += self.text.len();
-            if let Some(state) = reasoning_marker_prefill(family, &self.text)? {
+            if let Some(state) = reasoning_marker_prefill(family, &self.text)?
+                && state == UnifiedParserStartingState::Reasoning
+            {
                 self.marker_decision = Some(state);
                 return Ok(Some(state));
             }
@@ -998,6 +1011,7 @@ pub fn stream_prefill(family: &str, prompt_injected_reasoning: bool) -> UnifiedP
 /// `None` is the family default, and Nemotron 3's default is the implicit thought, so
 /// bare JSON for that family starts in `Response` explicitly; `None` would hand the
 /// payload back to reasoning.
+#[cfg(test)]
 fn bare_guided_json_prefill(
     family: &str,
     first_content: Option<&ChatCompletionMessageContent>,
@@ -1041,6 +1055,22 @@ fn detect_prefill_with(
     family: &str,
     content: &str,
     quote_aware: bool,
+) -> anyhow::Result<UnifiedParserStartingState> {
+    detect_prefill_with_tools(
+        family,
+        content,
+        quote_aware,
+        &[],
+        ArgumentFraming::default(),
+    )
+}
+
+fn detect_prefill_with_tools(
+    family: &str,
+    content: &str,
+    quote_aware: bool,
+    tools: &[Tool],
+    framing: ArgumentFraming,
 ) -> anyhow::Result<UnifiedParserStartingState> {
     let entry =
         registration(family).ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?;
@@ -1089,7 +1119,13 @@ fn detect_prefill_with(
                 .min()
                 .is_some_and(|tool_at| open.into_iter().chain(close).all(|at| tool_at < at))
         {
-            if descriptor.native_call_owns_following_markers || open.is_none() && close.is_none() {
+            if descriptor.native_call_owns_following_markers
+                || open.is_none()
+                    && close.is_none()
+                    && ![opener, closer]
+                        .iter()
+                        .any(|marker| !marker.is_empty() && content.contains(marker))
+            {
                 return Ok(UnifiedParserStartingState::None);
             }
             return first_reasoning_marker_outside_call(
@@ -1098,6 +1134,8 @@ fn detect_prefill_with(
                 opener,
                 closer,
                 quote_aware,
+                tools,
+                framing,
             )
             .map(|marker| match marker {
                 Some(at) if content[at..].starts_with(closer) => {
@@ -1132,9 +1170,12 @@ fn first_reasoning_marker_outside_call(
     opener: &str,
     closer: &str,
     quote_aware: bool,
+    tools: &[Tool],
+    framing: ArgumentFraming,
 ) -> anyhow::Result<Option<usize>> {
-    let mut parser = entry.create(&[])?;
+    let mut parser = entry.create(tools)?;
     parser.initialize_request(UnifiedParserInit::default())?;
+    apply_argument_framing(entry, parser.as_mut(), framing)?;
     let markers: Vec<_> = [opener, closer]
         .into_iter()
         .filter(|marker| !marker.is_empty())
@@ -1158,7 +1199,12 @@ fn first_reasoning_marker_outside_call(
         output.events.clear();
         (!parser.has_pending_native_tool_call()).then_some(at)
     };
-    let marker = if quote_aware {
+    let marker = if quote_aware
+        && !entry
+            .descriptor
+            .native_tool_call_marker
+            .is_some_and(|marker| first_unquoted_marker_position(content, marker).is_some())
+    {
         scan_unquoted_markers(content, &markers, &mut inspect)
     } else {
         content.char_indices().find_map(|(at, _)| inspect(at))
@@ -1552,10 +1598,20 @@ fn invalid_guided_payload_policy(guided_streaming: bool) -> InvalidGuidedPayload
 /// A remote frontend can reconstruct a forced request as guided JSON without seeing
 /// that the worker installed a structural tag. Prefer the configured family's native
 /// marker over the reconstructed request policy; quoted markers remain payload.
+#[cfg(test)]
 fn batch_tool_output_mode(
     family: &str,
     content: &str,
     constraint: &GuidedToolConstraint,
+) -> UnifiedToolOutputMode {
+    batch_tool_output_mode_with_tools(family, content, constraint, &[])
+}
+
+fn batch_tool_output_mode_with_tools(
+    family: &str,
+    content: &str,
+    constraint: &GuidedToolConstraint,
+    tools: &[Tool],
 ) -> UnifiedToolOutputMode {
     let native_call = || {
         if let Some(entry) = registration(family)
@@ -1581,15 +1637,25 @@ fn batch_tool_output_mode(
                     opener,
                     closer,
                     quote_aware_parsing(),
+                    tools,
+                    argument_framing(constraint),
                 )
                 && (content[first..].starts_with(closer) || first < tool_at)
-                && let Ok(Some(close)) = first_reasoning_marker_outside_call(
-                    entry,
-                    content,
-                    closer,
-                    closer,
-                    quote_aware_parsing(),
-                )
+                && let Some(close) = if content[first..].starts_with(closer) {
+                    Some(first)
+                } else {
+                    first_reasoning_marker_outside_call(
+                        entry,
+                        content,
+                        closer,
+                        closer,
+                        quote_aware_parsing(),
+                        tools,
+                        argument_framing(constraint),
+                    )
+                    .ok()
+                    .flatten()
+                }
             {
                 response = &content[close + closer.len()..];
             }
@@ -3549,8 +3615,11 @@ pub(crate) fn parse_complete_with_eos(
 ) -> anyhow::Result<CompleteOutput> {
     let confirmed_eos = model_eos && notify_model_eos(family, guided_tool_constraint);
     let policy = policy.under(guided_tool_constraint);
+    let tools = to_v2_tools(Some(tool_definitions));
     let requested_mode = tool_output_mode(guided_tool_constraint);
-    if matches!(requested_mode, UnifiedToolOutputMode::GuidedJson { .. })
+    let mode = batch_tool_output_mode_with_tools(family, content, guided_tool_constraint, &tools);
+    if !matches!(mode, UnifiedToolOutputMode::Native)
+        && matches!(requested_mode, UnifiedToolOutputMode::GuidedJson { .. })
         && match StructuredJsonDocument::default().scan(content) {
             JsonDocumentScan::Open => false,
             JsonDocumentScan::Closed(end) => !content[end..].trim().is_empty(),
@@ -3574,7 +3643,7 @@ pub(crate) fn parse_complete_with_eos(
             family,
             content,
             guided_tool_constraint,
-            tool_definitions,
+            &tools,
             requested_mode,
             (policy, Some(UnifiedParserStartingState::Reasoning)),
             confirmed_eos,
@@ -3586,12 +3655,11 @@ pub(crate) fn parse_complete_with_eos(
     // A remote frontend may reconstruct guided JSON even when the backend returned
     // native reasoning/content without a tool call. Keep that recovery under the
     // same grammar owner as ordinary native batch output.
-    let mode = batch_tool_output_mode(family, content, guided_tool_constraint);
     match parse_complete_in_mode(
         family,
         content,
         guided_tool_constraint,
-        tool_definitions,
+        &tools,
         mode.clone(),
         (policy, None),
         confirmed_eos,
@@ -3601,7 +3669,7 @@ pub(crate) fn parse_complete_with_eos(
                 family,
                 content,
                 guided_tool_constraint,
-                tool_definitions,
+                &tools,
                 UnifiedToolOutputMode::Native,
                 (policy, None),
                 confirmed_eos,
@@ -3632,16 +3700,15 @@ fn parse_complete_in_mode(
     family: &str,
     content: &str,
     guided_tool_constraint: &GuidedToolConstraint,
-    tool_definitions: &[ToolDefinition],
+    tools: &[Tool],
     effective_mode: UnifiedToolOutputMode,
     (policy, starting_state_override): (UnifiedRequestPolicy, Option<UnifiedParserStartingState>),
     confirmed_eos: bool,
 ) -> anyhow::Result<CompleteOutput> {
-    let tools = to_v2_tools(Some(tool_definitions));
     let entry =
         registration(family).ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?;
     let descriptor = &entry.descriptor;
-    let mut parser = entry.create(&tools)?;
+    let mut parser = entry.create(tools)?;
     parser.preserve_message_phases(descriptor.preserve_message_phases);
     // `batch_tool_output_mode` drops to `Native` on observed markup even when the
     // constraint reconstructed a `GuidedJsonNamed` pin. That native fallback recovers
@@ -3674,7 +3741,12 @@ fn parse_complete_in_mode(
         {
             policy.starting_state(family, UnifiedParserStartingState::Response)
         }
-        None => policy.batch_starting_state(family, &content[..retained])?,
+        None => policy.batch_starting_state_with_tools(
+            family,
+            &content[..retained],
+            tools,
+            argument_framing(guided_tool_constraint),
+        )?,
     };
     let structured_json_end = if policy.owns_json_document(
         family,
@@ -5061,9 +5133,7 @@ where
                     };
                     let mut probe = undecided_guided_prefix.remove(&original.index).unwrap_or_default();
                     probe.push(text);
-                    let probe_decision = if policy.bare_json_answer(family, &guided_tool_constraint) && starts_bare_json(&probe.text) {
-                        Some(UnifiedParserStartingState::Response)
-                    } else if prefill == UnifiedParserStartingState::None {
+                    let probe_decision = if prefill == UnifiedParserStartingState::None {
                         // Without a prompt-opened channel, non-JSON may contain an explicit
                         // reasoning opener. Let the native parser recognize it.
                         probe.unopened_channel_decision(family, original.finish_reason.is_some())
@@ -5081,25 +5151,34 @@ where
                             }
                         }
                     };
+                    let ambiguous_native_json = registration(family).is_some_and(|entry| {
+                        entry.descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker
+                            && entry.descriptor.native_tool_call_marker.is_some()
+                    });
                     let awaiting_reasoning_boundary = prefill == UnifiedParserStartingState::Reasoning
-                        && policy.structured_response
+                        && (policy.structured_response || ambiguous_native_json || policy.bare_json_answer(family, &guided_tool_constraint))
                         && !policy.reasoning_disabled
                         && probe_decision == Some(UnifiedParserStartingState::None)
                         && original.finish_reason.is_none();
                     if (probe.text.trim().is_empty() && original.finish_reason.is_none())
-                        || policy.structured_response
-                            && (probe_decision.is_none() || awaiting_reasoning_boundary)
+                        || probe_decision.is_none() || awaiting_reasoning_boundary
                     {
                         undecided_guided_prefix.insert(original.index, probe);
                         original.delta.content = None;
                         emitted.push(original);
                         continue;
                     }
-                    if prefill == UnifiedParserStartingState::None
-                        && probe_decision == Some(UnifiedParserStartingState::Response)
-                    {
-                        detected_prefill = UnifiedParserStartingState::Response;
-                    }
+                    detected_prefill = match probe_decision {
+                        Some(UnifiedParserStartingState::None) if prefill == UnifiedParserStartingState::Reasoning => {
+                            if policy.structured_response || policy.bare_json_answer(family, &guided_tool_constraint) {
+                                UnifiedParserStartingState::Response
+                            } else {
+                                bare_json_starting_state(family)
+                            }
+                        }
+                        Some(state) => state,
+                        None => prefill,
+                    };
                     original.delta.content = Some(ChatCompletionMessageContent::Text(probe.text));
                 }
 
@@ -5117,43 +5196,8 @@ where
                         let choice_prefill = if records
                             .get(&original.index)
                             .is_some_and(|record| record.detoured)
-                            || policy.bare_json_answer(family, &guided_tool_constraint)
-                                && original.delta.content.as_ref().is_some_and(|content| matches!(content, ChatCompletionMessageContent::Text(text) if starts_bare_json(text)))
                         {
                             UnifiedParserStartingState::Response
-                        } else if prefill == UnifiedParserStartingState::Reasoning
-                            && policy.inspects_json_prefill(family, &guided_tool_constraint)
-                            && !has_consumed_harmony_prefix
-                        {
-                            if policy.structured_response {
-                                match original.delta.content.as_ref() {
-                                    // An answer cut off inside a string still owns the markers in it.
-                                    Some(ChatCompletionMessageContent::Text(text))
-                                        if policy.json_answer
-                                            && original.finish_reason.is_some()
-                                            && starts_bare_json(text)
-                                            && StructuredJsonDocument::spans(family, text) =>
-                                    {
-                                        UnifiedParserStartingState::Response
-                                    }
-                                    Some(ChatCompletionMessageContent::Text(text)) => match structured_json_response_prefill(family, text, original.finish_reason.is_some()) {
-                                        Ok(Some(state)) => state,
-                                        Ok(None) => UnifiedParserStartingState::Reasoning,
-                                        Err(error) => {
-                                            tracing::warn!(
-                                                error = %error,
-                                                family,
-                                                choice = original.index,
-                                                "structured response prefill detection failed; treating output as reasoning"
-                                            );
-                                            UnifiedParserStartingState::Reasoning
-                                        }
-                                    },
-                                    _ => UnifiedParserStartingState::Reasoning,
-                                }
-                            } else {
-                                bare_guided_json_prefill(family, original.delta.content.as_ref())
-                            }
                         } else {
                             detected_prefill
                         };
@@ -7466,9 +7510,9 @@ pub(crate) mod tests {
                 "[plan] ping\n",
             ),
             (
-                "{plan} <|tool_call:start|>ping\n<|think:end|>{\"city\":\"Paris\"}",
+                "{\"plan\":1} <|tool_call:start|>ping\n<|think:end|>{\"city\":\"Paris\"}",
                 "Paris",
-                "{plan} ping\n",
+                "{\"plan\":1} ping\n",
             ),
             (
                 "plan <|tool_call:start|>ping\n<|think:end|>{\"city\":\"Paris\"}",
@@ -7583,6 +7627,44 @@ pub(crate) mod tests {
         descriptor.batch_markers = Some(("<|open|>", ""));
         dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, kimi_factory)
             .unwrap();
+        fn schema_factory(tools: &[Tool]) -> anyhow::Result<Box<dyn UnifiedParser>> {
+            anyhow::ensure!(!tools.is_empty(), "request tool schema required");
+            dynamo_parsers_v2::create_unified_parser_for_family("solar_open2", tools)
+        }
+        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("solar_open2")
+            .unwrap()
+            .descriptor;
+        descriptor.family = "solar_schema_factory".into();
+        descriptor.aliases.clear();
+        descriptor.deprecated_aliases.clear();
+        descriptor.legacy_configuration_selectors.clear();
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, schema_factory)
+            .unwrap();
+        let tools = [ToolDefinition {
+            name: "ping".into(),
+            parameters: Some(
+                serde_json::json!({"type":"object", "properties":{"city":{"type":"string"}}, "required":["city"]}),
+            ),
+            strict: None,
+        }];
+        let input = "Before<|tool_call:start|>ping\n<|tool_arg:start|>city<|tool_arg:value|>\"<|think:end|>\"<|tool_arg:end|><|tool_call:end|>After";
+        let parsed = parse_complete_with_policy(
+            "solar_schema_factory",
+            input,
+            &GuidedToolConstraint::None,
+            &tools,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.text, "BeforeAfter");
+        assert!(parsed.reasoning.is_empty());
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&parsed.tool_calls[0].function.arguments)
+                .unwrap(),
+            serde_json::json!({"city":"<|think:end|>"})
+        );
+
         for family in ["solar_empty_opener", "solar_empty_marker_pair"] {
             let parsed = parse_complete_with_policy(
                 family,
@@ -16784,6 +16866,49 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn muse_cut_off_json_keeps_a_literal_message_closer() {
+        for thought in ["{\"private\":1}", "[1]"] {
+            let input = format!(
+                "{thought}<|eom|><|start|>assistant to=user<|message|>{{\"ok\":true}}<|eot|>"
+            );
+            for split in 0..=input.len() {
+                let parsed = apply_stream_with_policy(
+                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::Reasoning,
+                    "muse_glimmer",
+                    true,
+                    UnifiedRequestPolicy {
+                        structured_response: true,
+                        json_answer: true,
+                        ..Default::default()
+                    },
+                );
+                let mut options = crate::openai::ParsingOptions::new(
+                    Some("muse_glimmer".into()),
+                    Some("muse_glimmer".into()),
+                );
+                options.structured_response = true;
+                options.json_answer = true;
+                let result =
+                    super::super::aggregator::DeltaAggregator::apply_for_selected_unified_parser(
+                        parsed, options,
+                    )
+                    .await
+                    .unwrap();
+                let message = &result.inner.choices[0].message;
+                assert_eq!(
+                    message.content,
+                    Some(ChatCompletionMessageContent::Text("{\"ok\":true}".into())),
+                    "split {split}"
+                );
+                assert_eq!(
+                    message.reasoning_content.as_deref(),
+                    Some(thought),
+                    "split {split}"
+                );
+            }
+        }
         for raw in [
             r#"{"note":"<|eom|>123"#,
             r#"{"note":"<|eom|><|start|>literal"#,

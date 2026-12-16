@@ -124,6 +124,8 @@ existing constraint. A configured tool parser keeps its own guidance policy.
 When the selected V2 registration requires a structural tag for a forced choice,
 reject a missing V2 builder or a reasoning-only selector that cannot supply it.
 A V1 builder with the same name must not supply a different wire format.
+V2 startup overrides must not change guidance on a V1 route. Whole-turn guidance
+requires the selected V2 generation and permission to use a reasoning-only selector.
 Optional startup overrides also skip a missing V2 builder instead of selecting
 an unrelated V1 builder. Built-in registrations keep their existing V1 tag
 compatibility when they have no V2 builder. GPT-OSS's parallel array exception applies only while its registration

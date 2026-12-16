@@ -141,7 +141,12 @@ fn validate_forced_tool_choice(
 
 /// Guidance the selected parser registration declares.
 fn registered_guidance(parser_name: Option<&str>) -> Option<dynamo_parsers_v2::Guidance> {
-    unified_parser::registration(parser_name?).map(|entry| entry.descriptor.guidance)
+    let parser_name = parser_name?;
+    unified_parser::registration(parser_name)
+        .filter(|entry| {
+            unified_parser::selected_family(Some(parser_name), None).is_some() || !entry.is_vendor()
+        })
+        .map(|entry| entry.descriptor.guidance)
 }
 
 /// How a forced `tool_choice` is constrained on the selected parser's native wire.
@@ -163,9 +168,14 @@ fn accepts_reasoning_selector(parser_name: Option<&str>) -> bool {
 }
 
 pub(crate) fn requires_native_tag(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
-    forced_choice_is_named(tool_choice).is_some_and(|named| {
-        forced_tool_guidance(parser_name).is_some_and(|guidance| guidance.requires_tag(named))
-    })
+    parser_name
+        .and_then(|parser| unified_parser::selected_family(Some(parser), None))
+        .is_some_and(|family| {
+            forced_choice_is_named(tool_choice).is_some_and(|named| {
+                forced_tool_guidance(Some(family))
+                    .is_some_and(|guidance| guidance.requires_tag(named))
+            })
+        })
 }
 
 pub(crate) fn native_tag_error(label: &str, problem: impl std::fmt::Display) -> DynamoError {
@@ -1017,7 +1027,13 @@ pub(super) fn validate_runtime_config(
             if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                 runtime_config.tool_call_parser.as_deref(),
                 runtime_config.reasoning_parser.as_deref(),
-            ) == Some("gpt_oss") =>
+            )
+            .and_then(unified_parser::registration)
+            .is_some_and(|entry| {
+                !entry.is_vendor()
+                    && entry.descriptor.token_prompt_prefix.is_some()
+                    && !entry.descriptor.guidance.owns_reasoning_boundary
+            }) =>
         {
             false
         }

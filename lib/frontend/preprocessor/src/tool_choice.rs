@@ -167,14 +167,16 @@ impl OpenAIPreprocessor {
         );
         let mandatory_tag =
             crate::structural_tag::requires_native_tag(selected_family, &parser_tool_choice);
+        let mut tool_definitions = None;
         if let Some(family) = selected_family.filter(|_| mandatory_tag) {
+            let definitions = tool_definitions.insert(convert_tools(tools));
             crate::structural_tag::structural_tag_decision(
                 (
                     self.tool_call_parser.as_deref(),
                     self.runtime_config.reasoning_parser.as_deref(),
                 ),
                 &parser_tool_choice,
-                &convert_tools(tools),
+                definitions,
                 request.inner.parallel_tool_calls,
                 self.runtime_config.structural_tag.as_ref(),
                 has_response_format_constraint,
@@ -194,12 +196,10 @@ impl OpenAIPreprocessor {
         // `N.0`) or the answer — so forced choices are enforced and the response keeps
         // its reasoning. Dynamo only decides when it applies (`beam_turn_grammar_constraint`)
         // and from which channel the rendered prompt leaves open.
-        let turn_builder = unified_parser::configured_registration(
+        let turn_builder = selected_whole_turn_builder(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
-        )
-        .filter(|entry| entry.descriptor.guidance.whole_turn)
-        .and_then(|entry| entry.descriptor.structural_tag_builder);
+        );
         let beam_constraint = if turn_builder.is_some() {
             beam_turn_grammar_constraint(request)
         } else {
@@ -303,7 +303,7 @@ impl OpenAIPreprocessor {
             }
         }
 
-        let tool_definitions = convert_tools(tools);
+        let tool_definitions = tool_definitions.unwrap_or_else(|| convert_tools(tools));
         if !self.is_beam()
             && self.apply_tool_choice_structural_tag(
                 &parser_tool_choice,
@@ -1004,14 +1004,25 @@ pub(crate) fn guided_tool_constraint_with_effective_tools(
     )
 }
 
+fn selected_whole_turn_builder(
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+) -> Option<&'static dynamo_parsers_v2::structural_tag::StructuralTagBuilder> {
+    unified_parser::selected_family(tool_call_parser, reasoning_parser)
+        .and_then(unified_parser::registration)
+        .filter(|entry| {
+            entry.descriptor.guidance.whole_turn
+                && (tool_call_parser.is_some() || entry.descriptor.guidance.from_reasoning_selector)
+        })
+        .and_then(|entry| entry.descriptor.structural_tag_builder)
+}
+
 fn registered_whole_turn_constraint(
     request: &NvCreateChatCompletionRequest,
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> Option<GuidedToolConstraint> {
-    unified_parser::configured_registration(tool_call_parser, reasoning_parser)
-        .filter(|entry| entry.descriptor.guidance.whole_turn)
-        .and_then(|entry| entry.descriptor.structural_tag_builder)
+    selected_whole_turn_builder(tool_call_parser, reasoning_parser)
         .map(|_| beam_turn_grammar_constraint(request))
 }
 
@@ -1575,6 +1586,16 @@ mod tests {
         }
         let descriptor = crate::fixture_descriptor("muse_spark", "gpt_oss");
         dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
+        let mut runtime =
+            dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig::default();
+        runtime.tool_call_parser = Some("gpt_oss".into());
+        runtime.set_engine_specific(dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY, true).unwrap();
+        assert!(
+            crate::structural_tag::validate_runtime_config(&runtime)
+                .unwrap_err()
+                .to_string()
+                .contains("grammar-owned reasoning")
+        );
         for supported in [true, false] {
             let mut preprocessor = preprocessor_for("gpt_oss");
             Arc::get_mut(&mut preprocessor)
@@ -1617,6 +1638,78 @@ mod tests {
                 assert_eq!(
                     options.guided_tool_constraint,
                     GuidedToolConstraint::StructuralTag
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v1_guidance_ignores_v2_startup_overrides() {
+        const CHILD: &str = "DYNAMO_V1_GUIDANCE_OVERRIDE";
+        let Ok(source) = std::env::var(CHILD) else {
+            for source in ["muse_spark", "beam"] {
+                let output = crate::test_utils::isolated_command(
+                    "tool_choice::tests::v1_guidance_ignores_v2_startup_overrides",
+                )
+                .env(CHILD, source)
+                .env(env_llm::DYN_PARSER_VERSION, "1")
+                .output()
+                .unwrap();
+                crate::test_utils::assert_isolated_success(&output);
+            }
+            return;
+        };
+        fn muse_factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
+        }
+        fn beam_factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("beam", tools)
+        }
+        let mut descriptor = crate::fixture_descriptor(&source, "qwen25");
+        descriptor.guidance.forced_tool_choice =
+            dynamo_parsers_v2::unified::ForcedToolGuidance::RequireTagForForced;
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(
+            descriptor,
+            if source == "beam" {
+                beam_factory
+            } else {
+                muse_factory
+            },
+        )
+        .unwrap();
+        for supported in [false, true] {
+            let mut preprocessor = preprocessor("qwen25", StructuralTagMode::Off);
+            let inner = Arc::get_mut(&mut preprocessor).unwrap();
+            inner.runtime_config.structural_tag = None;
+            inner.set_structural_tag_support(Arc::new(std::sync::atomic::AtomicBool::new(
+                supported,
+            )));
+            for (choice, expected) in [
+                (json!("required"), GuidedToolConstraint::GuidedJsonRequired),
+                (
+                    json!({"type":"function","function":{"name":"get_weather"}}),
+                    GuidedToolConstraint::GuidedJsonNamed {
+                        tool_name: "get_weather".into(),
+                    },
+                ),
+                (json!("auto"), GuidedToolConstraint::None),
+            ] {
+                let request = request(json!({"tools":tools(), "tool_choice":choice}));
+                let mut output = preprocessed_request();
+                assert_eq!(
+                    preprocessor
+                        .apply_tool_choice_guided_decoding(&request, &mut output, false)
+                        .unwrap(),
+                    expected
+                );
+                assert!(installed_structural_tag(&output).is_none());
+                assert_eq!(
+                    guided_tool_constraint(&request, Some("qwen25"), None, false).unwrap(),
+                    expected
                 );
             }
         }
@@ -1769,6 +1862,33 @@ mod tests {
                     }
                 }
             }
+        }
+        for strict in [true, false] {
+            let mut preprocessor = preprocessor_for("required_turn_no_reasoning_fixture");
+            let inner = Arc::get_mut(&mut preprocessor).unwrap();
+            inner.tool_call_parser = None;
+            inner.runtime_config.tool_call_parser = None;
+            inner.runtime_config.reasoning_parser =
+                Some("required_turn_no_reasoning_fixture".into());
+            let mut auto_tools = tools();
+            auto_tools[0]["function"]["strict"] = json!(strict);
+            auto_tools[0]["function"]["parameters"]["additionalProperties"] = json!(false);
+            let request = request(
+                json!({"tools":auto_tools, "tool_choice":"auto", "parallel_tool_calls":false}),
+            );
+            let mut output = preprocessed_request();
+            let _ = preprocessor.apply_tool_choice_guided_decoding(&request, &mut output, false);
+            assert!(installed_structural_tag(&output).is_none());
+            assert_eq!(
+                guided_tool_constraint(
+                    &request,
+                    None,
+                    Some("required_turn_no_reasoning_fixture"),
+                    false
+                )
+                .unwrap(),
+                GuidedToolConstraint::None
+            );
         }
         let preprocessor = preprocessor_for("required_turn_fixture");
         let mut unsupported_tools = tools();
