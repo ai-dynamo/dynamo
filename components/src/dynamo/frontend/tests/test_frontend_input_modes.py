@@ -3,6 +3,7 @@
 
 import importlib.metadata
 import json
+import logging
 import sys
 import types
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from dynamo.common.config_dump import dump_config
+from dynamo.frontend import gc_policy
 from dynamo.frontend.main import (
     CHAT_PROCESSOR_ENTRYPOINT_GROUP,
     parse_args,
@@ -332,6 +334,21 @@ def test_chat_processor_import_error_names_its_cause(
 
     assert exc.value.code == 2
     assert "No module named 'missing_dependency'" in capsys.readouterr().err
+
+
+def test_custom_chat_processor_is_told_to_count_requests_for_gc_freeze(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # DYN_FRONTEND_GC_FREEZE_AFTER counts requests in the built-in Python chat
+    # processors only; a custom one must call note_chat_request() itself.
+    config = types.SimpleNamespace(chat_processor="fake", chat_processor_config=None)
+    gc_policy.install_frontend_gc_policy({"DYN_FRONTEND_GC_FREEZE_AFTER": "3"})
+    try:
+        with caplog.at_level(logging.WARNING, logger=gc_policy.__name__):
+            setup_custom_chat_engine_factory(config, lambda config, options: print)
+    finally:
+        gc_policy.uninstall_frontend_gc_policy()
+    assert "'fake' freezes the heap only if it calls" in caplog.text
 
 
 def test_chat_processor_config_needs_a_custom_processor(

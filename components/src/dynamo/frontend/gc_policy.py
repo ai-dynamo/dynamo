@@ -9,20 +9,27 @@ all of it while holding the GIL, so every stream stalls for the walk. Each knob
 is off unless set:
 
 - ``DYN_FRONTEND_GC_THRESHOLD=g0[,g1[,g2]]``: ``gc.set_threshold`` at start.
-- ``DYN_FRONTEND_GC_FREEZE_AFTER=N``: after the N-th chat request through a
-  Python chat processor, collect once and move the surviving heap to the
-  permanent generation (``gc.freeze``), so later full collections walk only
-  what was allocated after the warm-up. An object cycle alive at the freeze is
-  never collected afterwards; the heap frozen after warm-up is the frontend's
-  own and lives as long as the process.
+- ``DYN_FRONTEND_GC_FREEZE_AFTER=N``: after the N-th chat request, collect
+  once and move the surviving heap to the permanent generation
+  (``gc.freeze``), so later full collections walk only what was allocated
+  after the warm-up. An object cycle alive at the freeze is never collected
+  afterwards; the heap frozen after warm-up is the frontend's own and lives as
+  long as the process. The Python chat processors built into the frontend
+  count their requests; a custom chat processor counts its own by calling
+  ``note_chat_request()`` at the start of each request, and the native
+  ``dynamo`` processor has no Python request path to count.
 - ``DYN_FRONTEND_GC_LOG_MS=X``: log every collection of X ms or more, and once
   a minute the collections per generation with their total and longest time.
 
-Preprocess worker processes never apply the policy.
+Preprocess workers do not use the policy: a forked worker restores the
+thresholds the process had before the policy, drops the pause log and counts
+no requests (a heap frozen before the fork stays frozen there), and a spawned
+one never had it.
 """
 
 import gc
 import logging
+import math
 import multiprocessing
 import os
 import time
@@ -65,8 +72,8 @@ def gc_settings(
         log_ms = float(raw) if raw else 0.0
     except ValueError:
         log_ms = -1.0
-    if log_ms < 0:
-        raise ValueError(f"{GC_LOG_MS_ENV}={raw!r}: a non-negative number of ms")
+    if not math.isfinite(log_ms) or log_ms < 0:
+        raise ValueError(f"{GC_LOG_MS_ENV}={raw!r}: a finite non-negative number of ms")
     return threshold, freeze_after, log_ms
 
 
@@ -103,6 +110,9 @@ class FrontendGcPolicy:
             self._gc.set_threshold(*self.threshold)
         if self.log_ms:
             self._gc.callbacks.append(self._callback)
+        if self not in _installed:
+            _installed.append(self)
+        _register_fork_hook()
         logger.info(
             "Frontend GC policy: threshold=%s freeze_after=%d log_ms=%g",
             ",".join(map(str, self._gc.get_threshold())),
@@ -113,6 +123,8 @@ class FrontendGcPolicy:
 
     def uninstall(self) -> None:
         """Undo ``install`` (the threshold and the callback); a freeze stays."""
+        if self in _installed:
+            _installed.remove(self)
         if self._callback in self._gc.callbacks:
             self._gc.callbacks.remove(self._callback)
         if self._previous_threshold is not None:
@@ -188,6 +200,28 @@ class FrontendGcPolicy:
 
 
 _policy: FrontendGcPolicy | None = None
+# The policies installed in this process, and whether the fork hook is in place.
+_installed: list[FrontendGcPolicy] = []
+_fork_hook_registered = False
+
+
+def _drop_policies_in_fork_child() -> None:
+    """In a forked child (a preprocess worker), which runs its own collector:
+    undo every installed policy and stop counting requests toward a freeze."""
+    global _policy
+    for policy in list(_installed):
+        policy.uninstall()
+        policy.freeze_after = 0
+    _policy = None
+
+
+def _register_fork_hook() -> None:
+    """Register ``_drop_policies_in_fork_child`` once per process: a fork hook
+    cannot be removed, so one per install would pile up."""
+    global _fork_hook_registered
+    if not _fork_hook_registered and hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_drop_policies_in_fork_child)
+        _fork_hook_registered = True
 
 
 def install_frontend_gc_policy(
@@ -213,7 +247,33 @@ def uninstall_frontend_gc_policy() -> None:
         _policy = None
 
 
+def warn_if_chat_requests_uncounted(chat_processor: str, *, native: bool) -> None:
+    """Warn that DYN_FRONTEND_GC_FREEZE_AFTER may never take effect: the native
+    chat processor has no Python request path to count, and a custom one is
+    counted only if it calls ``note_chat_request``."""
+    if _policy is None or not _policy.freeze_after:
+        return
+    if native:
+        logger.warning(
+            "%s=%d: chat processor %r handles requests without Python, so "
+            "nothing counts them and the heap is never frozen",
+            GC_FREEZE_AFTER_ENV,
+            _policy.freeze_after,
+            chat_processor,
+        )
+    else:
+        logger.warning(
+            "%s=%d: chat processor %r freezes the heap only if it calls "
+            "%s.note_chat_request() at the start of each request",
+            GC_FREEZE_AFTER_ENV,
+            _policy.freeze_after,
+            chat_processor,
+            __name__,
+        )
+
+
 def note_chat_request() -> None:
-    """Count a chat request toward DYN_FRONTEND_GC_FREEZE_AFTER."""
+    """Count a chat request toward DYN_FRONTEND_GC_FREEZE_AFTER; a chat
+    processor calls it at the start of each request."""
     if _policy is not None and _policy.freeze_after:
         _policy.note_request()
