@@ -9,9 +9,9 @@
 //! on where they differ: the Rust one marks an order `recovering` before it
 //! answers 202 and the Python one after, so a round is judged from status
 //! polls only; and their 400 bodies name the error differently, so any 4xx
-//! is a refusal, whatever its body. vLLM main also answers a `pause`
-//! (vllm#65200) 202, whatever the engine then does, so a pause, like a
-//! round, is judged from status polls only.
+//! is a refusal, whatever its body. vLLM v0.36.0rc0 and later also answer
+//! a `pause` (vllm#65200) with 202, whatever the engine then does, so a
+//! pause, like a round, is judged from status polls only.
 
 use std::time::Duration;
 

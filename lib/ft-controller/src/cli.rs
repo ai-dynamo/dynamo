@@ -121,16 +121,19 @@ pub struct Cli {
     /// incident, or a survivor answers diagnosing or unhealthy, and every
     /// survivor answers its status polls. A paused idle survivor is ready for
     /// a round within about 1 s, instead of after the collective timeout that
-    /// a wake leads to (vLLM's --cpu-distributed-timeout-seconds; 1800 s when
-    /// it is not set). Busy survivors gain nothing, and on
-    /// vLLM main neither does any incident after the first scale_down, as
-    /// survivors then keep stepping. Every rank needs a vLLM build with
-    /// vllm-project/vllm#65200 (likely v0.36.0 or later): after the first
-    /// HTTP 400 answer to a pause, no rank gets a pause for the rest of the
-    /// run, and survivors are woken instead. A rank still healthy
-    /// --wake-after after a pause gets another one, up to 3 per incident,
-    /// and is then woken. By default vLLM aborts the unfinished requests of a
-    /// paused engine. Not yet run on GPUs.
+    /// a wake leads to (vLLM's --cpu-distributed-timeout-seconds; up to
+    /// 1800 s when it is not set). Busy survivors gain nothing, and neither
+    /// does any incident after the first scale_down, as vLLM then keeps the
+    /// survivors stepping: a pause does not cut short a step stuck on the
+    /// dead peer, which still waits for that timeout, for
+    /// --all2all-timeout-seconds in a nixl_ep kernel (30 s by default), or
+    /// for both in turn. Every rank needs a vLLM build with
+    /// vllm-project/vllm#65200 (v0.36.0rc0 or later): after the first HTTP
+    /// 400 answer to a pause, no rank gets a pause for the rest of the run,
+    /// and survivors are woken instead. A rank still healthy --wake-after
+    /// after a pause gets another one, up to 3 per incident, and is then
+    /// woken. By default vLLM aborts the unfinished requests of a paused
+    /// engine. Not yet run on GPUs.
     #[arg(long)]
     pub pause_survivors: bool,
 

@@ -484,10 +484,10 @@ impl Episode {
     /// the survivors never notice a dead peer. Or the only survivors that do
     /// are `stopping`: survivors paused in this incident that still report
     /// `diagnosing`, as their current step has not ended. Before `grace` this
-    /// is the normal start of every incident (vLLM survivors notice a dead
-    /// peer only after a collective timeout, 30 s in 0.34.0), so it is not
-    /// an error. `unreachable` lists the unreachable members that did not
-    /// report `dead`. Returns whether it logged.
+    /// is the normal start of most incidents (vLLM survivors usually notice
+    /// a dead peer only when a wait on it times out), so it is not an error.
+    /// `unreachable` lists the unreachable members that did not report
+    /// `dead`. Returns whether it logged.
     fn alarm_if_stalled(
         &mut self,
         now: Instant,
@@ -1361,8 +1361,8 @@ mod tests {
             episode.incident.dead().keys().copied().collect::<Vec<_>>(),
             [1]
         );
-        // Survivors notice a dead peer only after a collective timeout (30 s
-        // in vLLM 0.34.0): an error then would fire on every recovery.
+        // Survivors usually notice a dead peer only when a wait on it times
+        // out: an error then would fire on most recoveries.
         assert!(!episode.alarm_if_stalled(t0, grace, &[], &[]));
         assert!(!episode.alarm_if_stalled(t0 + 60 * S, grace, &[], &[]));
         // A stall that outlasts the grace is an error, repeated every 30 s.

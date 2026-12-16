@@ -44,18 +44,21 @@ controller polls once per `--call-timeout`.
    from the first survivor that reports anything but `healthy`. vLLM's own
    recovery clock (`engine_recovery_timeout_sec`, 120 s by default) starts
    a little later, when that survivor reports `unhealthy`. A survivor that
-   `--pause-survivors` paused is the exception: its `diagnosing` comes from
-   the pause and can last a whole stuck step, so it counts only from its
-   `unhealthy` (see Pause).
-   An unreachable rank never starts it, and neither does a rank that
-   reports `dead`, even if it reported `diagnosing` or `unhealthy` on its
-   way: it is no survivor. While no survivor reports a fault,
+   `--pause-survivors` paused starts the deadline only when it reports
+   `unhealthy`, not when it reports `diagnosing`: that `diagnosing` comes
+   from the pause and can last a whole stuck step (see Pause).
+   An unreachable rank never starts the deadline, and neither does a rank
+   that reports `dead`, even if it reported `diagnosing` or `unhealthy` on
+   its way: it is no survivor. While no survivor reports a fault,
    for example because the controller lost contact with some ranks or with
    all of them, nothing escalates: the controller keeps waking healthy
    survivors and, once the incident has lasted `--recovery-deadline`
    (counted from its first evidence), logs an error every 30 s. (Survivors
-   normally notice a dead peer only after a collective timeout, 30 s in
-   vLLM 0.34.0, so the first 30 s or so of every incident look like this.)
+   usually notice a dead peer only when a wait on it times out: in a CPU
+   collective, vLLM's `--cpu-distributed-timeout-seconds`, or PyTorch's
+   1800 s when it is not set; in a `nixl_ep` all2all GPU kernel, 30 s by
+   default. So most incidents start like this. A CPU collective can also
+   fail at once, when the dead peer's process has exited.)
    Two exceptions: once a rank has reported `dead`, a deadline that an
    earlier survivor fault started keeps running, and escalates, even after
    that fault clears; and a rank that reported `dead` while every other rank
@@ -199,7 +202,7 @@ What the controller sees from each:
 | Routes and bodies | FT status and apply, `/v1/models`, `/v1/completions` | The same |
 | After `202 Accepted` | Marks the order `recovering` a moment later, in a background task | Has already marked it |
 | A malformed order | 400, `{"error": {"message": ..., "type": "Bad Request", ...}}` | 400, the same with `"type": "BadRequestError"`; also refuses a non-boolean `abort` |
-| `pause` (vllm#65200) | 400 `Invalid instruction: 'pause'.` (vLLM 0.35.0 too); vLLM main with #65200 answers 202 | 400, the same message |
+| `pause` (vllm#65200) | 400 `Invalid instruction: 'pause'.` (vLLM 0.35.0 too); vLLM v0.36.0rc0 and later answer 202 | 400, the same message |
 | Fault tolerance off | 404 on the FT routes | 404 |
 | Elastic-EP gate | 503 `{"error": ...}` on every route but `/health` and `/is_scaling_elastic_ep` while a resize runs or once the rank is retired | None: the resize routes answer 501 |
 | `/health` while faulted | 200 | 200 |
@@ -264,15 +267,19 @@ reads `/health`.
 - vLLM never kills another rank's process. A survivor that is not healthy
   again `engine_recovery_timeout_sec` (120 s by default) after its own fault
   exits. Keep `--recovery-deadline` below that.
-- A successful round takes at least the NIXL EP GPU kernel timeout (30 s by
-  default in 0.34.0), because each worker first waits for its hung kernels; a
-  `scale_down` then redistributes experts, possibly reloading them from
-  disk. Measure a real round before setting `--round-timeout`.
+- A round can include what is left of the `nixl_ep` all2all GPU kernel
+  timeout (30 s by default; `--all2all-timeout-seconds` sets it from vLLM
+  v0.36.0rc0 on). vLLM's `retry` and `scale_down` first wait for the GPU,
+  and a survivor can report `unhealthy` while its kernel is still stuck,
+  for example when its connection to the dead peer closes, or when a
+  shorter `--cpu-distributed-timeout-seconds` ends its step first. A
+  `scale_down` round also redistributes experts, possibly reloading them
+  from disk. Measure a real round before setting `--round-timeout`.
 
 ## Pause (`--pause-survivors`)
 
-vLLM main has a third order, `pause` (vllm#65200). vLLM 0.34.0 and 0.35.0 do
-not have it; a release with it is likely v0.36.0 or later. The controller
+vLLM v0.36.0rc0 and later, like vLLM main since vllm#65200, have a third
+order, `pause`. vLLM 0.34.0 and 0.35.0 do not have it. The controller
 sends it only with `--pause-survivors`, which is off by default. Turn it on
 only when every rank runs a vLLM build with #65200. This option has not run
 on GPUs: only the fake front end of the tests drives it.
@@ -283,13 +290,16 @@ on GPUs: only the fake front end of the tests drives it.
   round. An idle engine should get there within about 1 s (inferred from
   vLLM's code, not measured), instead of after the collective timeout that
   a wake leads to (vLLM's `--cpu-distributed-timeout-seconds`, for example
-  30 s; PyTorch's 1800 s when it is not set). A pause does not interrupt a
-  step that is already running: a busy engine stuck on a dead peer still
-  waits for that timeout, then reports its real fault. By default
-  (`request_failure_policy` `fail`) the engine aborts all its unfinished
-  requests, queued ones too.
+  30 s; up to PyTorch's 1800 s when it is not set). A pause does not
+  interrupt a step that is already running: a busy engine stuck on a dead
+  peer still waits for its timeouts, then reports its real fault. In a CPU
+  collective that is `--cpu-distributed-timeout-seconds`; in a `nixl_ep`
+  all2all GPU kernel it is `--all2all-timeout-seconds` (30 s by default,
+  also in vLLM builds without the flag). An engine can wait for both, one
+  after the other. By default (`request_failure_policy` `fail`) the engine
+  aborts all its unfinished requests, queued ones too.
 - **Who gains.** Idle survivors, as long as no `scale_down` has removed a
-  rank since the world started. After a `scale_down`, vLLM main keeps the
+  rank since the world started. After a `scale_down`, vLLM keeps the
   survivors stepping all the time, so in later incidents they meet the dead
   peer in a running step, as busy survivors do, and a pause gains nothing.
 - **When: the pause trigger.** A rank answered `dead` in this incident, or a
@@ -378,7 +388,7 @@ and so on.
 | `--round-timeout` | none | Escalate if a round has not ended after this; by default it may run until the recovery deadline |
 | `--recovery-deadline` | `110s` | Escalate if not recovered this long after the first survivor fault |
 | `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it) |
-| `--pause-survivors` | off | Send vLLM's `pause` order instead of a wake to healthy survivors while the pause trigger holds; every rank needs vllm#65200 (likely vLLM v0.36.0 or later); not yet run on GPUs (see Pause) |
+| `--pause-survivors` | off | Send vLLM's `pause` order instead of a wake to healthy survivors while the pause trigger holds; every rank needs vllm#65200 (vLLM v0.36.0rc0 or later); not yet run on GPUs (see Pause) |
 | `--state-dir DIR` | required unless `--dry-run` | Epoch and last round record |
 | `--escalate-cmd TEMPLATE` | none | Run through `sh -c` when escalating |
 | `--escalate-timeout` | `30s` | Kill the escalation command and its process group after this |
@@ -548,7 +558,7 @@ engine meets the dead peer can be made to hang (`wake_hang` for a woken
 idle engine, `stuck_step` for a busy one), as a stand-in for the collective
 timeout. So a test shows that a paused idle world recovers without that
 wait, and another that a paused survivor stuck in such a step starts the
-deadline only at its real fault. vLLM main handles a pause after its 202
+deadline only at its real fault. vLLM handles a pause after its 202
 answer, so a status poll can still show the rank `healthy`: a test lets
 every pause reach its engine only after one more poll, and the controller
 sends no second pause. Another test has a gateway answer a pause with 429:

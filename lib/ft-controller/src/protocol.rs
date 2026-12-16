@@ -3,8 +3,8 @@
 
 //! Wire types of vLLM's fault-tolerance HTTP API (`/v1/fault_tolerance/*`,
 //! vLLM 0.34.0; vLLM's Rust front end serves the same with vllm#69913),
-//! plus the two OpenAI routes used to wake an idle engine. vLLM main also
-//! takes a `pause` order (vllm#65200), which is no round.
+//! plus the two OpenAI routes used to wake an idle engine. vLLM v0.36.0rc0
+//! and later also take a `pause` order (vllm#65200), which is no round.
 //!
 //! The readers are tolerant: unknown fields are ignored, and a status string
 //! this crate does not know is kept as [`EngineStatus::Unknown`], which the
@@ -200,8 +200,9 @@ pub enum ApplyInstruction {
     Retry,
     ScaleDown,
     /// Stop a healthy engine, so that it reports `unhealthy`, ready for a
-    /// round. Only vLLM main knows it (vllm#65200); vLLM 0.34.0, 0.35.0 and
-    /// the Rust front end of vllm#69913 refuse it with HTTP 400.
+    /// round. vLLM v0.36.0rc0 and later, and vLLM main, know it
+    /// (vllm#65200); vLLM 0.34.0, 0.35.0 and the Rust front end of
+    /// vllm#69913 refuse it with HTTP 400.
     Pause,
 }
 

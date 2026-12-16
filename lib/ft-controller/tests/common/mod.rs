@@ -182,15 +182,16 @@ pub async fn wait_until(mut done: impl FnMut() -> bool) {
 pub struct Timing {
     /// vLLM's `_ROUND_CHECKIN_TIMEOUT_SEC` (10 s).
     pub checkin_timeout: Duration,
-    /// Wait before survivors are healthy again (vLLM: at least the NIXL EP
-    /// GPU kernel timeout, 30 s).
+    /// Wait before survivors are healthy again (vLLM: the round's own work,
+    /// such as reloading experts from disk, plus what is left of a stuck
+    /// all2all kernel's timeout).
     pub recovery_delay: Duration,
     /// How long `diagnosing` lasts once an engine notices a fault.
     pub detect_delay: Duration,
     /// How long a woken idle engine's step hangs on the dead peer before
     /// the engine notices the fault (vLLM: the collective timeout,
-    /// `--cpu-distributed-timeout-seconds`, 1800 s when it is not set). Zero
-    /// by default.
+    /// `--cpu-distributed-timeout-seconds`, up to 1800 s when it is not
+    /// set). Zero by default.
     pub wake_hang: Duration,
     /// The same for a busy engine's step, which a pause cannot cut short.
     /// Zero by default.
