@@ -45,7 +45,11 @@ from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
 )
-from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
+from dynamo.common.multimodal.media_source import (
+    decode_data_uri,
+    describe_media_source,
+    drain_on_cancel,
+)
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils.token_ids import token_ids_to_list
@@ -797,8 +801,12 @@ class MultimodalRequestProcessor:
                         codec = probe_video_codec(content)
                         if should_use_nvdec(codec):
                             try:
-                                nvdec_video = await asyncio.to_thread(
-                                    _nvdec_video_data, content, self.num_video_frames
+                                nvdec_video = await drain_on_cancel(
+                                    asyncio.to_thread(
+                                        _nvdec_video_data,
+                                        content,
+                                        self.num_video_frames,
+                                    )
                                 )
                             except Exception as exc:  # noqa: BLE001 - fall back
                                 logging.warning(
@@ -812,12 +820,18 @@ class MultimodalRequestProcessor:
                             with tempfile.NamedTemporaryFile(
                                 suffix=".mp4"
                             ) as video_file:
-                                await asyncio.to_thread(video_file.write, content)
-                                await asyncio.to_thread(video_file.flush)
+                                await drain_on_cancel(
+                                    asyncio.to_thread(video_file.write, content)
+                                )
+                                await drain_on_cancel(
+                                    asyncio.to_thread(video_file.flush)
+                                )
                                 try:
                                     videos.append(
-                                        await async_load_video(
-                                            video_file.name, self.num_video_frames
+                                        await drain_on_cancel(
+                                            async_load_video(
+                                                video_file.name, self.num_video_frames
+                                            )
                                         )
                                     )
                                 except ImportError as exc:
@@ -839,8 +853,10 @@ class MultimodalRequestProcessor:
                             await decode_gate()
                         try:
                             videos.append(
-                                await async_load_video(
-                                    normalized_url, self.num_video_frames
+                                await drain_on_cancel(
+                                    async_load_video(
+                                        normalized_url, self.num_video_frames
+                                    )
                                 )
                             )
                         except ImportError as exc:
@@ -879,7 +895,11 @@ class MultimodalRequestProcessor:
                     # CPU work that grows with the frame count: run it off the
                     # event loop, as the decode is.
                     videos = [
-                        (await asyncio.to_thread(_video_frames_to_uint8, v))
+                        (
+                            await drain_on_cancel(
+                                asyncio.to_thread(_video_frames_to_uint8, v)
+                            )
+                        )
                         if isinstance(v.frames[0], torch.Tensor)
                         else v
                         for v in videos

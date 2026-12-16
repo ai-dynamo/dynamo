@@ -170,6 +170,56 @@ def _ready(timeout_s: float) -> int:
     return os.getpid()
 
 
+def check_shm_space(storage: Any) -> None:
+    # On Linux a failed PyTorch allocation can itself leave an open file.
+    # Catch an exhausted mount before opening it. This is a preflight only:
+    # other processes can still allocate between the check and the export.
+    if sys.platform == "linux" and not storage.is_shared():
+        stats = os.statvfs("/dev/shm")
+        # Named storage includes a 64-byte reference count header.
+        if storage.nbytes() + 64 > stats.f_bavail * stats.f_frsize:
+            raise RuntimeError("No space left on device for preprocessing (/dev/shm)")
+
+
+def _open_input_storage(manager: bytes, handle: bytes, size: int) -> Any:
+    import torch
+
+    return torch.UntypedStorage._new_shared_filename_cpu(manager, handle, size)
+
+
+def _serialize_request(inputs: Any, sampling_params: Any) -> tuple[Any, Any] | bytes:
+    """Borrow the caller's video storage until the pool call completes.
+
+    The default queue reducer hands each fd to a resource sharer. If a later
+    storage fails, no receiver will ever claim those fds. Here each side owns
+    just its own mapping, with no reference in transit to roll back.
+    """
+    request = (inputs, sampling_params)
+    torch = sys.modules.get("torch")
+    # Only tensor-backed video needs the custom reducer. Leave PIL images
+    # and NumPy audio/video on the queue's single serialization path.
+    media = inputs.get("multi_modal_data") if isinstance(inputs, dict) else None
+    if (
+        torch is None
+        or not media
+        or not any(
+            isinstance(video.frames[0], torch.Tensor)
+            for video in media.get("video", ())
+        )
+    ):
+        return request
+
+    def borrow(storage):
+        check_shm_space(storage)
+        return _open_input_storage, storage._share_filename_cpu_()
+
+    buffer = io.BytesIO()
+    pickler = ForkingPickler(buffer)
+    pickler.dispatch_table[torch.UntypedStorage] = borrow
+    pickler.dump(request)
+    return buffer.getvalue()
+
+
 def _serialize_result(result: Any) -> bytes:
     """Undo PyTorch's named-storage exports if a later reducer fails."""
     buffer = io.BytesIO()
@@ -185,6 +235,7 @@ def _serialize_result(result: Any) -> bytes:
             reduce_storage = pickler.dispatch_table[torch.UntypedStorage]
 
             def export(storage):
+                check_shm_space(storage)
                 reduced = reduce_storage(storage)
                 cleanup.callback(storage._shared_decref)
                 return reduced
@@ -196,7 +247,10 @@ def _serialize_result(result: Any) -> bytes:
         return serialized
 
 
-def _process(inputs: Any, sampling_params: Any) -> bytes:
+def _process(request: tuple[Any, Any] | bytes) -> bytes:
+    inputs, sampling_params = (
+        pickle.loads(request) if isinstance(request, bytes) else request
+    )
     # The processor may set sampling parameters, as Whisper's caps max_tokens. It
     # runs on a copy, so the fields it sets are returned with the result.
     fields = (
@@ -347,8 +401,10 @@ class PreprocessPool:
         if self._broken:
             return self._local(inputs, sampling_params)
         try:
-            future = self._executor.submit(_process, inputs, sampling_params)
             with self._in_process.released():
+                # Keep inputs (and their mappings) alive until the child is done.
+                request = _serialize_request(inputs, sampling_params)
+                future = self._executor.submit(_process, request)
                 processed, changed, error = pickle.loads(future.result())
         except BrokenProcessPool:
             self._mark_broken()

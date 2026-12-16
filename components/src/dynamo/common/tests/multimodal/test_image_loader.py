@@ -1880,3 +1880,45 @@ async def test_cancelled_waiter_cannot_grant_another_waiter_permission_to_decode
         opened.set()
         assert isinstance(await asyncio.wait_for(second, timeout=10), Image.Image)
         fetch.assert_awaited_once()
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_cancelled_decode_owner_waits_for_pillow(
+    loader: ImageLoader, shared: bool
+):
+    url = "https://example.com/img.png"
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = ImageLoader._open_image_sync
+
+    def decode(*args):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        return original(*args)
+
+    with (
+        patch(_FETCH_BYTES_PATH, _mock_fetch_bytes()) as fetch,
+        patch.object(ImageLoader, "_open_image_sync", side_effect=decode) as opened,
+    ):
+        owner = asyncio.create_task(
+            loader.load_image(
+                url, decode_gate=AsyncMock(), max_pixels=None if shared else 1_000_000
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            if shared:
+                subscriber = asyncio.create_task(loader.load_image(url))
+            owner.cancel()
+            await asyncio.sleep(0)
+            assert not owner.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(owner, timeout=5)
+        if shared:
+            assert isinstance(
+                await asyncio.wait_for(subscriber, timeout=5), Image.Image
+            )
+        opened.assert_called_once()
+        fetch.assert_awaited_once()

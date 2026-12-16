@@ -25,6 +25,7 @@ from dynamo.trtllm.preprocess_pool import (
     InProcessLock,
     PreprocessPool,
     ProcessorCall,
+    check_shm_space,
     record_input_processor_calls,
 )
 
@@ -57,7 +58,10 @@ _export_cleanup: dict[int, ExitStack] = {}
 @contextmanager
 def _rollback_partial_exports() -> Iterator[None]:
     """Own each exported tensor until preprocessing returns the complete tree."""
-    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm._torch.shared_tensor import (
+        SharedTensorContainer,
+        _SharedTensorRebuildMethodRegistry,
+    )
 
     thread = threading.get_ident()
     with ExitStack() as cleanup:
@@ -69,8 +73,17 @@ def _rollback_partial_exports() -> Iterator[None]:
 
                 @functools.wraps(original)
                 def dump(container):
-                    handle = original(container)
                     owner = _export_cleanup.get(threading.get_ident())
+                    if (
+                        owner is not None
+                        and container.method_key
+                        == _SharedTensorRebuildMethodRegistry.REBUILD_CPU
+                    ):
+                        # PyTorch's CPU reducer puts storage at index 1.
+                        # Avoid calling deprecated TypedStorage methods.
+                        storage = container.tensor_handle[1]
+                        check_shm_space(getattr(storage, "_untyped_storage", storage))
+                    handle = original(container)
                     if owner is not None:
                         owner.callback(SharedTensorContainer.release_dict, handle)
                     return handle

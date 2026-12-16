@@ -1667,6 +1667,82 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.multimodal
+    @pytest.mark.parametrize("action", ["stop", "kill", "shutdown"])
+    async def test_cancelled_at_end_of_load_skips_preprocessing(self, action):
+        handler = self._make_image_handler()
+        handler.engine.preprocess = mock.AsyncMock()
+        handler.shutdown_event = asyncio.Event()
+        context = self._make_context()
+
+        async def load(*args, **kwargs):
+            if action == "shutdown":
+                handler.shutdown_event.set()
+            elif action == "kill":
+                context.is_killed.return_value = True
+            else:
+                context.is_stopped.return_value = True
+            return {"prompt": "image", "multi_modal_data": {"image": [object()]}}
+
+        handler.multimodal_processor.process_openai_request = load
+        result = self._collect(handler.generate_locally(self._image_request(), context))
+        if action == "shutdown":
+            with pytest.raises(EngineShutdown):
+                await result
+        else:
+            assert await result == []
+        handler.engine.preprocess.assert_not_called()
+        handler.engine.llm.generate_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    @pytest.mark.parametrize("action", ["stop", "reject", "submit"])
+    async def test_remote_encoder_handles_released_only_before_handoff(self, action):
+        handler = self._make_image_handler()
+        handler.multimodal_processor.process_openai_request.return_value = {
+            "prompt": "image",
+            "prompt_token_ids": [1],
+        }
+        context = self._make_context()
+        handles = [{"handle": i} for i in range(4)]
+        params = DisaggregatedParams(
+            disagg_request_id=7,
+            multimodal_embedding_handles=handles[:2],
+            mrope_position_ids_handle=handles[2],
+            mrope_position_deltas_handle=handles[3],
+        )
+        submit = handler.engine.llm.generate_async
+        if action == "stop":
+            context.is_stopped.return_value = True
+        elif action == "reject":
+            submit.side_effect = RequestError("over the token budget")
+        else:
+            submit.return_value = self._make_mock_generation_result()
+
+        with mock.patch(
+            "tensorrt_llm._torch.shared_tensor.SharedTensorContainer"
+        ) as shared:
+            result = self._collect(
+                handler.generate_locally(
+                    self._image_request(), context, ep_disaggregated_params=params
+                )
+            )
+            if action == "reject":
+                with pytest.raises(InvalidArgument):
+                    await result
+            else:
+                await result
+            if action == "submit":
+                submit.assert_called_once()
+                shared.release_dict.assert_not_called()
+            else:
+                assert submit.call_count == int(action == "reject")
+                assert shared.release_dict.call_count == len(handles)
+                shared.release_dict.assert_has_calls(
+                    [mock.call(h) for h in handles], any_order=True
+                )
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
     @pytest.mark.parametrize(
         "error",
         [RequestError("over the token budget"), ValueError("invalid request")],

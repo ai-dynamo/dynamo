@@ -16,9 +16,11 @@ import operator
 import os
 import pickle
 import signal
+import sys
 import threading
 import time
 from concurrent.futures.process import BrokenProcessPool
+from multiprocessing import resource_sharer
 from types import SimpleNamespace
 from unittest import mock
 
@@ -118,6 +120,44 @@ def test_unpicklable_request_is_processed_locally(pool, local):
 
     assert pool(request, None) == "in-process"
     local.assert_called_once_with(request, None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /dev/shm")
+@pytest.mark.timeout(60)
+def test_failed_video_transfer_leaves_no_unclaimed_storage(local):
+    import torch
+
+    # A second storage that cannot fit must not leave the first one in
+    # multiprocessing's resource sharer. Fail before allocating the second.
+    first = torch.arange(8).view(2, 4)
+    second = torch.zeros(32)
+    videos = [SimpleNamespace(frames=list(first)), SimpleNamespace(frames=[second])]
+    request = {"multi_modal_data": {"video": videos}}
+    build = functools.partial(operator.itemgetter(0), [_read_video])
+    pool = PreprocessPool(1, build, local)
+    try:
+        pool.wait_until_ready()
+        with (
+            mock.patch.object(
+                os, "statvfs", return_value=SimpleNamespace(f_bavail=1, f_frsize=128)
+            ),
+            mock.patch.object(resource_sharer, "DupFd") as duplicate,
+        ):
+            with pytest.raises(RuntimeError, match="No space"):
+                pool(request, None)
+            assert first.is_shared() and not second.is_shared()
+            duplicate.assert_not_called()
+
+        # The next transfer works and preserves the views into the first clip.
+        assert pool(request, None) == (list(range(4, 8)), True)
+        local.assert_not_called()
+    finally:
+        pool.close()
+
+
+def _read_video(inputs, sampling_params):
+    left, right = inputs["multi_modal_data"]["video"][0].frames
+    return right.tolist(), left.untyped_storage() is right.untyped_storage()
 
 
 def test_failed_pool_result_serialization_releases_earlier_storage(monkeypatch):

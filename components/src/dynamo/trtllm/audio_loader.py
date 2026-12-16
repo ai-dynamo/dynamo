@@ -3,7 +3,6 @@
 
 import asyncio
 import io
-from contextlib import suppress
 from typing import Any, Optional, Sequence
 from urllib.parse import urlparse
 
@@ -22,7 +21,15 @@ from dynamo.common.http.url_validator import (
 )
 from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
 from dynamo.common.multimodal.image_loader import DecodeGate
-from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
+from dynamo.common.multimodal.media_source import (
+    decode_data_uri,
+    describe_media_source,
+    drain_on_cancel,
+)
+
+
+def _audio_url(item: Any) -> Any:
+    return item.get("Url") if isinstance(item, dict) else item
 
 
 class AudioLoader:
@@ -43,28 +50,50 @@ class AudioLoader:
     ) -> list[tuple[Any, int]]:
         """Load clips in input order, with up to four fetches and four readers.
 
-        A single clip can prefetch before acquiring the request's decode slot.
-        A batch must never hold that slot while waiting for more prefetch
-        capacity, which may all be held by requests waiting for a slot.
+        The first ready clip admits the request. Other clips can prefetch
+        concurrently while there is room, but once admitted a request must
+        never wait for prefetchers that need its decode slot.
         """
-        if decode_gate is not None and len(items) == 1:
-            async with self._prefetch:
-                async with self._fetch_slots:
-                    content, source = await self._fetch_audio(items[0])
-                await decode_gate()
-                async with self._readers:
-                    return [await self._decode_audio(content, source)]
-
-        if decode_gate is not None and items:
+        # Inline batches already have all their bytes. Avoid expanding
+        # multiple base64 payloads while waiting for a slot.
+        if (
+            decode_gate is not None
+            and len(items) > 1
+            and all(
+                isinstance(url, str) and url.startswith("data:")
+                for url in map(_audio_url, items)
+            )
+        ):
             await decode_gate()
+            decode_gate = None
 
-        async def load_one(item: Any) -> tuple[Any, int]:
+        admitted = asyncio.Event()
+        admitting = asyncio.Lock()
+
+        async def load_one(index: int, item: Any) -> tuple[Any, int]:
+            if decode_gate is not None and not admitted.is_set():
+                # Only the first clip can queue for a prefetch permit. Its
+                # siblings either claim one immediately or wait for admission.
+                if index == 0 or not self._prefetch.locked():
+                    async with self._prefetch:
+                        async with self._fetch_slots:
+                            content, source = await self._fetch_audio(item)
+                        async with admitting:
+                            if not admitted.is_set():
+                                await decode_gate()
+                                admitted.set()
+                        async with self._readers:
+                            return await self._decode_audio(content, source)
+                await admitted.wait()
+
             async with self._fetch_slots:
                 content, source = await self._fetch_audio(item)
                 async with self._readers:
                     return await self._decode_audio(content, source)
 
-        tasks = [asyncio.create_task(load_one(item)) for item in items]
+        if len(items) == 1:
+            return [await load_one(0, items[0])]
+        tasks = [asyncio.create_task(load_one(i, item)) for i, item in enumerate(items)]
         try:
             return await asyncio.gather(*tasks)
         except (Exception, asyncio.CancelledError):
@@ -75,7 +104,7 @@ class AudioLoader:
             raise
 
     async def _fetch_audio(self, item: Any) -> tuple[bytes, str]:
-        url = item.get("Url") if isinstance(item, dict) else item
+        url = _audio_url(item)
         source = describe_media_source(url) if isinstance(url, str) else "audio item"
         if not isinstance(url, str):
             raise HttpStatusError(400, "Malformed audio_url item", source)
@@ -103,20 +132,9 @@ class AudioLoader:
 
     async def _decode_audio(self, content: bytes, source: str) -> tuple[Any, int]:
         try:
-            # Cancelling to_thread cannot interrupt libsndfile. Keep both
-            # the reader permit and the request slot until it actually stops.
-            read = asyncio.create_task(
+            waveform, sample_rate = await drain_on_cancel(
                 asyncio.to_thread(self._read_bounded, content, source)
             )
-            try:
-                waveform, sample_rate = await asyncio.shield(read)
-            except asyncio.CancelledError:
-                # A stop and a client disconnect can both cancel the load.
-                drained = asyncio.gather(read, return_exceptions=True)
-                while not drained.done():
-                    with suppress(asyncio.CancelledError):
-                        await asyncio.shield(drained)
-                raise
             if waveform.size == 0 or sample_rate <= 0 or waveform.ndim not in (1, 2):
                 raise ValueError("Audio has no decodable samples")
             return waveform, sample_rate

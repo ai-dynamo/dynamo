@@ -36,7 +36,7 @@ from ..http.url_validator import (
     fast_url_scheme,
     validate_media_url,
 )
-from .media_source import decode_data_uri, off_loop_if_large
+from .media_source import decode_data_uri, drain_on_cancel, off_loop_if_large
 from .shared_image_cache import SharedImageCache, SharedImageCacheStats
 
 logger = logging.getLogger(__name__)
@@ -328,12 +328,15 @@ class ImageLoader:
         image_data: BytesIO,
         max_pixels: int | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] = _pillow_rgb,
+        *,
+        gated: bool = False,
     ) -> Image.Image:
         """Open and validate an image from raw bytes, converting to RGB."""
         with _nvtx.annotate("mm:img:pil_open_convert", color="lime"):
-            return await asyncio.to_thread(
+            decode = asyncio.to_thread(
                 ImageLoader._open_image_sync, image_data, max_pixels, to_rgb
             )
+            return await drain_on_cancel(decode) if gated else await decode
 
     def _cached_image(self, key: str, max_pixels: int | None) -> Image.Image | None:
         """Return a cached image under the caller's pixel limit, marking it recently used."""
@@ -386,6 +389,7 @@ class ImageLoader:
                             BytesIO(cached_content),
                             max_pixels if max_pixels is not None else self._max_pixels,
                             to_rgb or self._to_rgb,
+                            gated=before_decode is not None,
                         )
                     except (OSError, ValueError) as exc:
                         logger.warning(
@@ -415,6 +419,7 @@ class ImageLoader:
                     image_data,
                     max_pixels if max_pixels is not None else self._max_pixels,
                     to_rgb or self._to_rgb,
+                    gated=before_decode is not None,
                 )
             except Image.UnidentifiedImageError:
                 raise
@@ -623,6 +628,10 @@ class ImageLoader:
                     await shared.fetched.wait()
                     if not task.done():
                         await decode_gate()
+                        # The caller that admits the shared decode owns its
+                        # permit, even if the other subscribers all leave.
+                        shared.may_decode.set()
+                        return await drain_on_cancel(task)
                 shared.may_decode.set()
                 return await asyncio.shield(task)
             finally:
@@ -670,7 +679,10 @@ class ImageLoader:
                 if decode_gate is not None:
                     await decode_gate()
                 image = await self._open_image(
-                    image_data, max_pixels, to_rgb or self._to_rgb
+                    image_data,
+                    max_pixels,
+                    to_rgb or self._to_rgb,
+                    gated=decode_gate is not None,
                 )
             except Image.UnidentifiedImageError as e:
                 logger.error(
