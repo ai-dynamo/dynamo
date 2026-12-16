@@ -277,8 +277,8 @@ jobs:
       needs.changed-files.outputs.snapshot_sglang == 'true' ||
       needs.changed-files.outputs.snapshot_trtllm == 'true'
     name: Operator
-    # TEST ONLY: runs on the staging trusted runners, to check that a trusted run starts.
-    runs-on: 'stg-dynamo-cpu-4gi-amd64-trusted'
+    # TEST ONLY: a trusted run on the untrusted runners, to check that it is rejected.
+    runs-on: 'stg-builder-untrusted-v1'
     env:
       BUILDKIT_NAMESPACE: ${{ needs.changed-files.outputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
       ECR_REPOSITORY: ${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}
@@ -353,8 +353,8 @@ jobs:
     needs: changed-files
     if: needs.changed-files.outputs.power_agent == 'true'
     name: Power Agent
-    # TEST ONLY: runs on the staging trusted runners, to check that a trusted run starts.
-    runs-on: 'stg-dynamo-cpu-4gi-amd64-trusted'
+    # TEST ONLY: a trusted run on the untrusted runners, to check that it is rejected.
+    runs-on: 'stg-builder-untrusted-v1'
     env:
       BUILDKIT_NAMESPACE: ${{ needs.changed-files.outputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
       ECR_REPOSITORY: ${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}

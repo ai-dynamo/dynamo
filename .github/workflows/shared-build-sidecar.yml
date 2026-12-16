@@ -77,8 +77,8 @@ env:
 jobs:
   build:
     name: Build multi-arch cpu
-    # TEST ONLY: runs on the staging trusted runners, to check that a trusted run starts.
-    runs-on: 'stg-builder-trusted-v3'
+    # TEST ONLY: a trusted run on the untrusted runners, to check that it is rejected.
+    runs-on: 'stg-builder-untrusted-v1'
     timeout-minutes: ${{ inputs.build_timeout_minutes }}
     env:
       BUILDKIT_NAMESPACE: ${{ inputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
