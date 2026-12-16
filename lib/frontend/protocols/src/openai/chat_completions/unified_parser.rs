@@ -421,8 +421,38 @@ impl StructuredJsonDocument {
     /// admits `{"draft":"plan</think>{}`.
     fn spans(family: &str, text: &str) -> bool {
         match Self::default().scan(text) {
-            JsonDocumentScan::Open => !reasoning_closer_end(family, text)
-                .is_some_and(|end| opens_json_value(&text[end..])),
+            JsonDocumentScan::Open => {
+                if let Some(entry) = registration(family)
+                    && entry.descriptor.prompt_style
+                        == dynamo_parsers_v2::unified::prefill::PromptStyle::RecipientChannels
+                {
+                    return !entry
+                        .descriptor
+                        .batch_markers
+                        .or(entry.descriptor.reasoning_markers)
+                        .is_some_and(|(opener, closer)| {
+                            !opener.is_empty()
+                                && !closer.is_empty()
+                                && text.match_indices(closer).any(|(at, _)| {
+                                    text[at + closer.len()..]
+                                        .trim_start()
+                                        .strip_prefix(opener)
+                                        .and_then(|tail| tail.strip_prefix("assistant"))
+                                        .and_then(|tail| {
+                                            let end = tail.find(['<', '>', '\n', '\r'])?;
+                                            tail[end..]
+                                                .starts_with("<|message|>")
+                                                .then_some(&tail[..end])
+                                        })
+                                        .is_some_and(|header| {
+                                            header.is_empty() || header.starts_with([' ', '\t'])
+                                        })
+                                })
+                        });
+                }
+                !reasoning_closer_end(family, text)
+                    .is_some_and(|end| opens_json_value(&text[end..]))
+            }
             JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
             _ => false,
         }
@@ -1084,6 +1114,8 @@ fn detect_prefill_with(
             });
         }
         if marker_prompt
+            || opener.is_empty()
+            || closer.is_empty()
             || !quote_aware
                 && descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::MarkerPair
                 && descriptor.marker_free_batch_response
@@ -1537,7 +1569,38 @@ fn batch_tool_output_mode(
             && (entry.descriptor.native_tool_call_marker.is_some()
                 || entry.descriptor.native_bare_invoke_marker.is_some())
         {
-            entry.descriptor.has_native_call(content)
+            let descriptor = &entry.descriptor;
+            let mut response = content;
+            if descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker
+                && !descriptor.native_call_owns_following_markers
+                && let Some((opener, closer)) =
+                    descriptor.batch_markers.or(descriptor.reasoning_markers)
+                && !closer.is_empty()
+                && let Some(tool_at) = descriptor
+                    .native_tool_call_marker
+                    .into_iter()
+                    .chain(descriptor.native_bare_invoke_marker)
+                    .filter_map(|marker| first_unquoted_marker_position(content, marker))
+                    .min()
+                && let Ok(Some(first)) = first_reasoning_marker_outside_call(
+                    entry,
+                    content,
+                    opener,
+                    closer,
+                    quote_aware_parsing(),
+                )
+                && (content[first..].starts_with(closer) || first < tool_at)
+                && let Ok(Some(close)) = first_reasoning_marker_outside_call(
+                    entry,
+                    content,
+                    closer,
+                    closer,
+                    quote_aware_parsing(),
+                )
+            {
+                response = &content[close + closer.len()..];
+            }
+            descriptor.has_native_call(response)
         } else {
             first_unquoted_native_tool_call_marker(content, family).is_some()
         }
@@ -7241,6 +7304,111 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn solar_guided_batch_ignores_native_calls_inside_reasoning() {
+        let tools = vec![ToolDefinition {
+            name: "ping".into(),
+            parameters: Some(serde_json::json!({
+                "type":"object", "properties":{"city":{"type":"string"}}
+            })),
+            strict: None,
+        }];
+        let constraint = GuidedToolConstraint::GuidedJsonNamed {
+            tool_name: "ping".into(),
+        };
+        for header in ["ping", "ping ", " ping\t"] {
+            for opener in ["", "<|think:start|>"] {
+                let input = format!(
+                    "{opener}think <|tool_call:start|>{header}\n<|tool_arg:start|>city<|tool_arg:value|><|think:end|>{{\"city\":\"Seoul\"}}\n<|tool_arg:end|>\n<|tool_call:end|> STILL_REASONING<|think:end|>{{\"city\":\"Paris\"}}"
+                );
+                let parsed = parse_complete("solar_open2", &input, &constraint, &tools).unwrap();
+                assert_eq!(parsed.reasoning, "think  STILL_REASONING", "{input}");
+                assert!(parsed.text.is_empty(), "{input}: {:?}", parsed.text);
+                assert_eq!(parsed.tool_calls.len(), 1, "{input}");
+                assert_eq!(parsed.tool_calls[0].function.name, "ping");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        &parsed.tool_calls[0].function.arguments
+                    )
+                    .unwrap(),
+                    serde_json::json!({"city":"Paris"}),
+                );
+                for split in [0, input.find("<|tool_arg:start|>").unwrap(), input.len()] {
+                    let output: Vec<_> = apply_stream_with_policy(
+                        stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                        Some(tools.clone()),
+                        constraint.clone(),
+                        UnifiedParserStartingState::Reasoning,
+                        "solar_open2",
+                        true,
+                        UnifiedRequestPolicy::default(),
+                    )
+                    .collect()
+                    .await;
+                    assert!(
+                        !output.iter().any(|item| item.is_error()),
+                        "{input} split {split}"
+                    );
+                    let choices = collect_choices(&output);
+                    let reasoning: String = choices
+                        .iter()
+                        .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                        .collect();
+                    assert_eq!(reasoning, parsed.reasoning, "{input} split {split}");
+                    assert!(choices.iter().all(|choice| choice.delta.content.as_ref().is_none_or(|content|
+                        matches!(content, ChatCompletionMessageContent::Text(text) if text.is_empty())
+                    )), "{input} split {split}");
+                    let calls: Vec<_> = choices
+                        .iter()
+                        .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                        .flatten()
+                        .collect();
+                    let names: Vec<_> = calls
+                        .iter()
+                        .filter_map(|call| call.function.as_ref()?.name.as_deref())
+                        .collect();
+                    assert_eq!(names, vec!["ping"], "{input} split {split}");
+                    let arguments: String = calls
+                        .iter()
+                        .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+                        .collect();
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+                        serde_json::json!({"city":"Paris"}),
+                        "{input} split {split}"
+                    );
+                }
+            }
+        }
+        let literal_call_closer = concat!(
+            "think <|tool_call:start|>ping\n<|tool_arg:start|>city<|tool_arg:value|>",
+            "<|tool_call:end|>{\"city\":\"Seoul\"}<|think:end|>{\"city\":\"Rome\"}\n",
+            "<|tool_arg:end|>\n<|tool_call:end|> STILL_REASONING<|think:end|>{\"city\":\"Paris\"}"
+        );
+        let parsed =
+            parse_complete("solar_open2", literal_call_closer, &constraint, &tools).unwrap();
+        assert_eq!(parsed.reasoning, "think  STILL_REASONING");
+        assert!(parsed.text.is_empty());
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&parsed.tool_calls[0].function.arguments)
+                .unwrap(),
+            serde_json::json!({"city":"Paris"})
+        );
+        let native = concat!(
+            "think<|think:end|><|tool_call:start|>ping\n",
+            "<|tool_arg:start|>city<|tool_arg:value|>Paris<|tool_arg:end|><|tool_call:end|>"
+        );
+        let parsed = parse_complete("solar_open2", native, &constraint, &tools).unwrap();
+        assert_eq!(parsed.reasoning, "think");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&parsed.tool_calls[0].function.arguments)
+                .unwrap(),
+            serde_json::json!({"city":"Paris"}),
+        );
+    }
+
     #[test]
     fn linked_parser_empty_batch_opener_keeps_reasoning_private() {
         if crate::test_utils::run_isolated(
@@ -7257,24 +7425,33 @@ pub(crate) mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing Solar parser"))?
                 .create(tools)
         }
-        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("solar_open2")
-            .unwrap()
-            .descriptor;
-        descriptor.family = "solar_empty_opener".into();
-        descriptor.aliases.clear();
-        descriptor.legacy_configuration_selectors.clear();
-        descriptor.batch_markers = Some(("", "<|think:end|>"));
-        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
-        let parsed = parse_complete_with_policy(
-            "solar_empty_opener",
-            "private<|think:end|>answer",
-            &GuidedToolConstraint::None,
-            &[],
-            UnifiedRequestPolicy::default(),
-        )
-        .unwrap();
-        assert_eq!(parsed.text, "answer");
-        assert_eq!(parsed.reasoning, "private");
+        for family in ["solar_empty_opener", "solar_empty_marker_pair"] {
+            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("solar_open2")
+                .unwrap()
+                .descriptor;
+            descriptor.family = family.into();
+            descriptor.aliases.clear();
+            descriptor.legacy_configuration_selectors.clear();
+            descriptor.batch_markers = Some(("", "<|think:end|>"));
+            if family == "solar_empty_marker_pair" {
+                descriptor.batch_prefill = dynamo_parsers_v2::unified::BatchPrefill::MarkerPair;
+                descriptor.prompt_style = dynamo_parsers_v2::unified::prefill::PromptStyle::Think;
+            }
+            dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
+                .unwrap();
+        }
+        for family in ["solar_empty_opener", "solar_empty_marker_pair"] {
+            let parsed = parse_complete_with_policy(
+                family,
+                "private<|think:end|>answer",
+                &GuidedToolConstraint::None,
+                &[],
+                UnifiedRequestPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(parsed.text, "answer", "{family}");
+            assert_eq!(parsed.reasoning, "private", "{family}");
+        }
     }
 
     #[test]
@@ -16421,6 +16598,82 @@ pub(crate) mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn muse_cut_off_json_keeps_a_literal_message_closer() {
+        for raw in [
+            r#"{"note":"<|eom|>123"#,
+            r#"{"note":"<|eom|><|start|>literal"#,
+            r#"{"note":"<|eom|><|start|>assistant to=us"#,
+        ] {
+            for structured_response in [false, true] {
+                let policy = UnifiedRequestPolicy {
+                    structured_response,
+                    json_answer: true,
+                    ..Default::default()
+                };
+                let parsed = parse_complete_with_policy(
+                    "muse_glimmer",
+                    raw,
+                    &GuidedToolConstraint::None,
+                    &[],
+                    policy,
+                )
+                .unwrap();
+                assert_eq!(parsed.text, raw);
+                assert!(parsed.reasoning.is_empty());
+                assert!(parsed.tool_calls.is_empty());
+                for split in 0..=raw.len() {
+                    let mut tail = chunk(&raw[split..], true);
+                    tail.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                        Some(FinishReason::Length);
+                    let output: Vec<_> = apply_stream_with_policy(
+                        stream::iter([chunk(&raw[..split], false), tail]),
+                        None,
+                        GuidedToolConstraint::None,
+                        UnifiedParserStartingState::None,
+                        "muse_glimmer",
+                        true,
+                        policy,
+                    )
+                    .collect()
+                    .await;
+                    assert!(!output.iter().any(|item| item.is_error()), "split {split}");
+                    let choices = collect_choices(&output);
+                    assert!(
+                        choices.iter().all(|choice| choice
+                            .delta
+                            .tool_calls
+                            .as_ref()
+                            .is_none_or(Vec::is_empty)),
+                        "split {split}"
+                    );
+                    assert!(
+                        choices
+                            .iter()
+                            .any(|choice| choice.finish_reason == Some(FinishReason::Length)),
+                        "split {split}"
+                    );
+                    let text: String = choices
+                        .iter()
+                        .filter_map(|choice| match choice.delta.content.as_ref() {
+                            Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(text, raw, "split {split}");
+                    assert!(
+                        choices.iter().all(|choice| choice
+                            .delta
+                            .reasoning_content
+                            .as_deref()
+                            .is_none_or(str::is_empty)),
+                        "split {split}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

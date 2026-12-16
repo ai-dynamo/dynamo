@@ -652,7 +652,8 @@ pub(crate) fn structural_tag_decision(
 
     let Some(builder) = selected_builder.or_else(|| {
         selected_family
-            .is_none()
+            .and_then(unified_parser::registration)
+            .is_none_or(|entry| !entry.is_vendor())
             .then(|| v1::StructuralTagBuilder::for_parser(parser_name))
             .flatten()
             .map(SelectedStructuralTagBuilder::V1)

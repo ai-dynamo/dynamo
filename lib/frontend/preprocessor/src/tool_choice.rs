@@ -1653,6 +1653,45 @@ mod tests {
     }
 
     #[test]
+    fn builtin_hermes_keeps_structural_tags_for_strict_auto_tools() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::builtin_hermes_keeps_structural_tags_for_strict_auto_tools"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        let preprocessor = preprocessor("hermes", StructuralTagMode::On);
+        let mut strict_tools = tools();
+        strict_tools[0]["function"]["strict"] = json!(true);
+        strict_tools[0]["function"]["parameters"]["additionalProperties"] = json!(false);
+        let request = request(json!({"tools":strict_tools, "tool_choice":"auto"}));
+        let mut output = preprocessed_request();
+        let constraint = preprocessor
+            .apply_tool_choice_guided_decoding(&request, &mut output, false)
+            .unwrap();
+        assert_eq!(constraint, GuidedToolConstraint::StructuralTag);
+        let tag = installed_structural_tag(&output).unwrap().to_string();
+        assert!(tag.contains("<tool_call>"), "{tag}");
+        assert!(tag.contains("location"), "{tag}");
+        let parsed = unified_parser::parse_complete(
+            "hermes",
+            r#"<tool_call>{"name":"get_weather","arguments":{"location":"Paris"}}</tool_call>"#,
+            &constraint,
+            &convert_tools(request.inner.tools.as_deref().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].function.name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<Value>(&parsed.tool_calls[0].function.arguments).unwrap(),
+            json!({"location":"Paris"}),
+        );
+    }
+
+    #[test]
     fn mandatory_whole_turn_tags_validate_selectors_backends_and_builder_results() {
         if crate::test_utils::run_isolated(
             concat!(
@@ -1766,8 +1805,13 @@ mod tests {
         let preprocessor = preprocessor_for("required_turn_fixture");
         let mut unsupported_tools = tools();
         unsupported_tools[0]["function"]["strict"] = json!(true);
-        unsupported_tools[0]["function"]["parameters"]["allOf"] = json!([{"type":"object"}]);
+        unsupported_tools[0]["function"]["parameters"]["additionalProperties"] = json!(false);
+        unsupported_tools[0]["function"]["parameters"]["properties"]["location"]["maxLength"] =
+            json!(10);
         let request = request(json!({"tools":unsupported_tools, "tool_choice":"required"}));
+        request
+            .validated_effective_tools()
+            .expect("strict schema must pass request validation");
         let mut output = preprocessed_request();
         let error = preprocessor
             .apply_tool_choice_guided_decoding(&request, &mut output, false)
