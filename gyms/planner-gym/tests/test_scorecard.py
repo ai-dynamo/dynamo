@@ -513,3 +513,32 @@ def test_zero_output_e2e_only_capture_matches_native_summary():
 def test_canonical_request_never_admitted_is_not_good():
     rec = dict(_rec(100.0, 120.0, 3), first_admit_ms=None)
     assert not request_is_good(rec, INTERACTIVE)
+
+
+def test_dynamic_hold_final_tail_is_explicit_in_scorecard():
+    result = scorecard(
+        _window_report(),
+        profiles=(INTERACTIVE,),
+        measurement_window=MeasurementWindow(0, 10, idle_tail_policy="hold_final"),
+        allocation=AllocationConfig({"agg": 1}, {"agg": 2}),
+        request_records=iter(_window_records()),
+    )
+    assert result["duration_s"] == 10
+    assert result["replay_duration_s"] == 8
+    assert result["gpu_hours"] == pytest.approx(20 / 3600)
+    assert result["measurement"]["idle_tail_policy"] == "hold_final"
+    assert result["measurement"]["idle_tail_s"] == 2
+
+
+def test_idle_tail_counts_only_the_part_inside_the_window():
+    result = scorecard(
+        _window_report(),
+        profiles=(INTERACTIVE,),
+        measurement_window=MeasurementWindow(9, 10, idle_tail_policy="hold_final"),
+        allocation=AllocationConfig({"agg": 1}, {"agg": 2}),
+        request_records=iter(_window_records()),
+    )
+    # Replay ends at 8 s; the window charges the held fleet for one second.
+    assert result["duration_s"] == 1
+    assert result["gpu_hours"] == pytest.approx(2 / 3600)
+    assert result["measurement"]["idle_tail_s"] == 1

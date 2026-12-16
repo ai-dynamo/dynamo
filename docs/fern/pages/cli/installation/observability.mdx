@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Install Observability
+title: Set Up a Local Observability Stack
 subtitle: Install the local Prometheus, Grafana, Tempo, and Loki stack with Docker Compose
 ---
 
