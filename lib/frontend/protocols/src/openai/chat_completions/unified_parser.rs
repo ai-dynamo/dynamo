@@ -366,7 +366,7 @@ impl UnifiedRequestPolicy {
         family: &str,
         content: &str,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if self.json_answer && StructuredJsonDocument::spans(content) {
+        let inferred = if self.json_answer && StructuredJsonDocument::spans(family, content) {
             // Markers in the answer's own document say nothing about the prompt.
             UnifiedParserStartingState::Response
         } else if !self.structured_response {
@@ -415,9 +415,20 @@ enum JsonDocumentScan {
 
 impl StructuredJsonDocument {
     /// Whether `text` is one JSON document, complete or cut off, and nothing else.
-    fn spans(text: &str) -> bool {
+    ///
+    /// A cut-off document is a thought instead when the text after its first
+    /// reasoning closer can open a JSON answer: a grammar that waits for the closer
+    /// admits `{"draft":"plan</think>{}`.
+    fn spans(family: &str, text: &str) -> bool {
         match Self::default().scan(text) {
-            JsonDocumentScan::Open => true,
+            JsonDocumentScan::Open => !reasoning_marker_pair(family)
+                .and_then(|(_, closer)| text.find(closer).map(|at| &text[at + closer.len()..]))
+                .is_some_and(|answer| {
+                    matches!(
+                        answer.trim_start().as_bytes().first(),
+                        Some(b'{' | b'[' | b'"')
+                    )
+                }),
             JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
             _ => false,
         }
@@ -3743,10 +3754,11 @@ fn parse_complete_in_mode(
         family == GLM47_UNIFIED_FAMILY && matches!(&effective_mode, UnifiedToolOutputMode::Native);
     let kimi_native = family == KIMI_K3_UNIFIED_FAMILY
         && matches!(&effective_mode, UnifiedToolOutputMode::Native);
-    let retained = (glm_native && !(policy.json_answer && StructuredJsonDocument::spans(content)))
-        .then(|| glm_trailing_open_call(content))
-        .flatten()
-        .unwrap_or(content.len());
+    let retained = (glm_native
+        && !(policy.json_answer && StructuredJsonDocument::spans(family, content)))
+    .then(|| glm_trailing_open_call(content))
+    .flatten()
+    .unwrap_or(content.len());
     let starting_state = policy.batch_starting_state(family, &content[..retained])?;
     let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
         match StructuredJsonDocument::default().scan(&content[..retained]) {
@@ -5194,7 +5206,7 @@ where
                                         if policy.json_answer
                                             && original.finish_reason.is_some()
                                             && starts_bare_json(text)
-                                            && StructuredJsonDocument::spans(text) =>
+                                            && StructuredJsonDocument::spans(family, text) =>
                                     {
                                         UnifiedParserStartingState::Response
                                     }
@@ -16389,6 +16401,55 @@ pub(crate) mod tests {
                     .unwrap();
             assert_eq!((batch.text.as_str(), batch.reasoning.as_str()), (raw, ""));
             assert!(batch.tool_calls.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn json_answer_leaves_a_json_shaped_thought_with_an_open_string_to_reasoning() {
+        let policy = UnifiedRequestPolicy {
+            structured_response: true,
+            json_answer: true,
+            ..Default::default()
+        };
+        // The prompt opened the thought; the deferred grammar starts after `</think>`.
+        let raw = r#"{"draft":"plan</think>{}"#;
+        for family in [GLM47_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY] {
+            let batch =
+                parse_complete_with_policy(family, raw, &GuidedToolConstraint::None, &[], policy)
+                    .unwrap();
+            assert_eq!(
+                (batch.reasoning.as_str(), batch.text.as_str()),
+                (r#"{"draft":"plan"#, "{}"),
+                "{family}"
+            );
+            let responses = apply_stream_with_policy(
+                stream::iter([chunk(raw, true)]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::Reasoning,
+                family,
+                false,
+                policy,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let reasoning = choices
+                .iter()
+                .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                .collect::<String>();
+            let text = choices
+                .iter()
+                .filter_map(|choice| match choice.delta.content.as_ref() {
+                    Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(
+                (reasoning.as_str(), text.as_str()),
+                (r#"{"draft":"plan"#, "{}"),
+                "{family}"
+            );
         }
     }
 
