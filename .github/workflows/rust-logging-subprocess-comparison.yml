@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: Rust logging subprocess comparison
+
+on:
+  push:
+    branches:
+    - codex/rust-logging-subprocess-comparison-v2
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Compare logging subprocesses on Fastchecker
+    runs-on:
+      group: Fastchecker
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      with:
+        fetch-depth: 3
+    - name: Set up Rust CI
+      uses: ./.github/actions/setup-rust-ci
+    - name: Measure nested Cargo and direct launches
+      shell: bash
+      run: |
+        set -euo pipefail
+        logging_source=lib/runtime/src/logging.rs
+        common_tests=(
+          logging::tests::otlp_signal_exporters_select_traces_and_logs_independently
+          logging::tests::otlp_sync_init_connects_without_ambient_runtime
+          logging::tests::test_readable_console_with_otel_export
+          logging::tests::test_span_events
+          logging::tests::test_readable_console_preserves_legacy_trace_context
+          logging::tests::test_otlp_export_works_without_json_logging
+        )
+        console_test=logging::tests::test_tokio_console_respects_console_format
+        timing_file="$RUNNER_TEMP/logging-test-timing.txt"
+        record() {
+          local label="$1"
+          shift
+          /usr/bin/time -a -o "$timing_file" -f "$label: %e s" "$@"
+          tail -n 1 "$timing_file"
+        }
+
+        git restore --source=HEAD~2 -- "$logging_source"
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/logging-before"
+        record baseline_compile cargo test --locked -p dynamo-runtime --lib --no-run
+        record baseline_run_seven cargo test --locked -p dynamo-runtime --lib -- --exact "${common_tests[@]}" "$console_test"
+        cargo clean
+
+        git restore --source=HEAD -- "$logging_source"
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/logging-after"
+        record candidate_compile cargo test --locked -p dynamo-runtime --lib --no-run
+        record candidate_run_six cargo test --locked -p dynamo-runtime --lib -- --exact "${common_tests[@]}"
+        record candidate_console_compile cargo test --locked -p dynamo-runtime --features tokio-console --lib --no-run
+        record candidate_console_run cargo test --locked -p dynamo-runtime --features tokio-console --lib -- --exact "$console_test"
+
+        {
+          echo '### Rust logging comparison'
+          echo
+          echo 'Baseline and candidate ran on the same runner, with separate Cargo target directories.'
+          echo
+          echo '```text'
+          cat "$timing_file"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
