@@ -28,6 +28,7 @@ from _tool_guidance_parity import (
 from huggingface_hub import constants as hf_constants
 from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
+from vllm.config import DeviceConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.reasoning import ReasoningParserManager
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
@@ -7643,6 +7644,7 @@ async def test_kimi_k3_sparse_result_native_renderer(
     input_processor = module.InputProcessor(
         module.VllmConfig(
             model_config=model_config,
+            device_config=DeviceConfig(device="cpu"),
             load_config=module.LoadConfig(load_format="dummy"),
             cache_config=module.CacheConfig(),
         )
