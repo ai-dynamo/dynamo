@@ -22,7 +22,9 @@ ignored = ["prost-types-v14"]
 # Enables the conformance test kit (testing.rs) and test-only handles used by
 # cross-crate tests (`first_token::FirstTokenSource::from_publisher`,
 # `direct::DirectDispatch::stopped`, `direct::serve_direct_engines_with_shutdown_drain`,
-# `kv_publisher::KvStateAgentStatusCell::snapshot`).
+# `kv_publisher::KvStateAgentStatusCell::snapshot`, the fake engine of
+# `experimental::connection::testing`, and the demo plugin of
+# `experimental::connection::demo`).
 # Intended for `[dev-dependencies]` — adds no weight to production binaries.
 testing = []
 # Enables NATS-backed integration tests (e.g. the on_endpoint_ready handoff).
