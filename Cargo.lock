@@ -3025,6 +3025,7 @@ dependencies = [
  "blake3",
  "dynamo-global-common",
  "dynamo-global-router",
+ "futures",
  "redis",
  "rustls",
  "serde",

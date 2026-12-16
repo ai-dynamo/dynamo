@@ -543,9 +543,18 @@ mod tests {
         ];
         let url = ["--affinity-redis-url=redis://localhost"];
         let scope = ["--affinity-scope=production"];
-        assert!(Args::try_parse_from([&base[..], &url].concat()).is_err());
-        assert!(Args::try_parse_from([&base[..], &scope].concat()).is_err());
-        let args = Args::try_parse_from([&base[..], &url, &scope].concat()).unwrap();
+        // A URL or scope in the runner's environment must not supply the missing flag.
+        let parse = |args: Vec<&str>| {
+            use clap::{CommandFactory, FromArgMatches};
+            let matches = Args::command()
+                .mut_arg("redis_url", |arg| arg.env(None))
+                .mut_arg("scope", |arg| arg.env(None))
+                .try_get_matches_from(args)?;
+            Args::from_arg_matches(&matches)
+        };
+        assert!(parse([&base[..], &url].concat()).is_err());
+        assert!(parse([&base[..], &scope].concat()).is_err());
+        let args = parse([&base[..], &url, &scope].concat()).unwrap();
         assert!(args.affinity.validate(true).is_ok());
         assert!(args.affinity.validate(false).is_err());
     }
