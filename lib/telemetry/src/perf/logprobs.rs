@@ -924,6 +924,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -963,6 +964,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, token_logprobs)| ChatChoiceStream {
+                token_ids: None,
                 index: i as u32,
                 delta: ChatCompletionStreamResponseDelta {
                     content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -1293,6 +1295,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -1409,11 +1412,12 @@ mod tests {
 
         // Verify we have data
         assert!(recorded.response_count() > 0, "No responses recorded");
-        println!("Recorded {} responses", recorded.response_count());
 
         // Perform logprob analysis
         let arc_recorded = Arc::new(recorded);
         let analysis = analyze_logprob_sensitivity(arc_recorded);
+        // The fixture has 33 JSON responses followed by [DONE].
+        assert_eq!(analysis.total_responses, 33);
 
         // Print analysis summary
         analysis.print_summary();

@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 title: Development and Documentation Skills
 subtitle: "Skills for working inside the Dynamo repository: investigation, proposals, review, and docs."
+slug: agent-skills/development
 ---
+
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 These skills operate on the repository itself: bug investigation, Dynamo Enhancement Proposals
 (DEPs), code review, continuous integration (CI) triage, and documentation authoring.

@@ -5,11 +5,17 @@ title: Deploy with DGD
 subtitle: Author a DynamoGraphDeployment spec step by step — choose a model and backend, size parallelism for your hardware, then apply it and send requests.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 A **DynamoGraphDeployment (DGD)** is the Kubernetes Custom Resource (CRD) that describes how to deploy a model with Dynamo. You write the spec, `kubectl apply` it, and the Dynamo operator reconciles it into the running pods, services, and scheduling resources that serve your model. One DGD describes one inference graph: a Frontend plus one or more workers.
 
 This guide walks through authoring that spec end to end: choose a model, pick a backend, choose aggregated or disaggregated serving, size the topology and parallelism for your hardware, then apply the deployment and send it a request. Each step fills in more of a single DGD spec. Environment-specific values — namespace, runtime image, HuggingFace token — stay in shell variables and are filled into the spec at apply time with `envsubst`, so the same YAML file moves between clusters unchanged.
 
 The examples use the `nvidia.com/v1beta1` API: `spec.components` is a list, and each component carries a standard Kubernetes `podTemplate`. (The older `nvidia.com/v1alpha1` API used a `spec.services` map with `extraPodSpec`; the operator still serves it and converts between the two.)
+
+The examples run in-process workers. For workers that run as a sidecar beside a stock engine image, see [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx).
 
 ## Prerequisites
 
@@ -70,7 +76,7 @@ export NAMESPACE=your-namespace
 export HF_TOKEN=hf_xxxxxxxx                 # your HuggingFace token
 ```
 
-Gated or rate-limited models need the token as a Secret in your namespace. Create it once from `$HF_TOKEN`:
+For gated or rate-limited models, create the [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials) in your namespace. If you have the token in `$HF_TOKEN`, use the following command.
 
 ```bash
 kubectl create secret generic hf-token-secret \
@@ -78,7 +84,7 @@ kubectl create secret generic hf-token-secret \
   -n ${NAMESPACE}
 ```
 
-Start the spec with a Frontend and one worker. The `${NAMESPACE}` and `${RUNTIME_IMAGE}` placeholders are expanded by `envsubst` when you apply (see the *Apply* step); the worker pulls the token from the Secret via `envFrom`, and the model name is passed to the engine as an argument. The worker's launch command is backend-specific — this guide defaults to **vLLM**; select your backend and the choice syncs across every code block on this page (you set the matching image in the next step):
+Start the spec with a Frontend and one worker. The `${NAMESPACE}` and `${RUNTIME_IMAGE}` placeholders are expanded by `envsubst` when you apply (see the *Apply* step). The worker reads `HF_TOKEN` through an optional `secretKeyRef` and passes the model name to the engine as an argument. The worker's launch command is backend-specific — this guide defaults to **vLLM**; select your backend and the choice syncs across every code block on this page (you set the matching image in the next step):
 
 <Tabs>
 <Tab title="vLLM" language="vllm">
@@ -107,9 +113,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -146,9 +156,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -192,9 +206,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -261,6 +279,8 @@ vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in t
 > **Check the model works on your hardware and backend before you deploy.** Not every model, GPU, and backend combination is valid — a quantization can be unsupported on your GPU architecture (for example, FP8 needs Hopper/Ada or newer; some FP4/NVFP4 paths need Blackwell), or an engine may not yet implement a model's architecture. Confirm against the backend's supported-models list ([vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md)) and, for sizing, the [AIConfigurator support matrix](../../developer-guide/additional-resources/aiconfigurator-reference.md).
 
 You normally do not need to set the top-level `spec.backendFramework` field — the operator infers the backend from the worker command. Set it explicitly (`vllm`, `sglang`, or `trtllm`) only when a feature needs the framework known up front, such as GMS failover, or when the operator cannot infer it from the worker command, which includes every native sidecar engine launch.
+
+To run the engine's own server image with a Dynamo sidecar instead of `python3 -m dynamo.<backend>`, see [Deploy with a Sidecar Engine](deploy-with-a-sidecar-engine.mdx).
 
 For per-backend setup and tuning, see [vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), and [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md).
 
@@ -496,7 +516,7 @@ kubectl wait --for=condition=Ready dynamographdeployment/qwen3-32b-agg \
   -n ${NAMESPACE} --timeout=600s
 ```
 
-If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size, or a missing `envFrom` Secret.
+If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size, or a required Secret reference that cannot be resolved.
 
 </Step>
 
@@ -674,10 +694,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: vllm-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:
@@ -733,10 +756,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: sglang-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:
@@ -797,10 +823,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: tensorrtllm-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:
