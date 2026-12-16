@@ -159,16 +159,7 @@ def assemble_sse(
             if delta["role"] != "assistant":
                 raise ReplayError("unexpected streamed role")
             role = "assistant"
-        # Object key order cannot establish a transition within one delta.
-        if (
-            order is not None
-            and sum(
-                bool(delta.get(k))
-                for k in ("content", "reasoning_content", "tool_calls")
-            )
-            > 1
-        ):
-            raise ReplayError("ambiguous cross-channel order in one delta")
+        text_channels = 0
         for key, parts in (("content", content), ("reasoning_content", reasoning)):
             value = delta.get(key)
             if value is not None:
@@ -176,6 +167,7 @@ def assemble_sse(
                     raise ReplayError(f"{key} delta is not text")
                 parts.append(value)
                 if value:
+                    text_channels += 1
                     observe(key)
                 if key == "content":
                     saw_content = True
@@ -186,6 +178,7 @@ def assemble_sse(
             call_deltas = []
         if not isinstance(call_deltas, list):
             raise ReplayError("streamed tool_calls must be an array")
+        has_tool_data = False
         for call in call_deltas:
             if not isinstance(call, dict):
                 raise ReplayError("streamed tool call must be an object")
@@ -216,7 +209,11 @@ def assemble_sse(
                         raise ReplayError("streamed function fields must be text")
                     target["function"][key] += value
             if call.get("id") or function.get("name") or function.get("arguments"):
+                has_tool_data = True
                 observe(f"tool_calls[{index}]")
+        # Only arrays establish order within one delta. Empty fragments don't count.
+        if order is not None and text_channels + int(has_tool_data) > 1:
+            raise ReplayError("ambiguous cross-channel order in one delta")
         if choice.get("finish_reason") is not None:
             finish = choice["finish_reason"]
     if finish not in ("stop", "tool_calls", "length") or role != "assistant":

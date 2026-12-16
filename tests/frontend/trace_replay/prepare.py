@@ -485,6 +485,9 @@ class ReferenceEncoder:
         if request.get("continue_final_message"):
             mode = "chat"
         try:
+            # decode() silently drops unknown IDs, which can fake a round trip.
+            if any(self.tokenizer.id_to_token(token) is None for token in output):
+                return None
             decoded = self.tokenizer.decode(output, skip_special_tokens=False)
             parsed = parse(decoded, mode)
             rendered = self.namespace["render_message"](

@@ -46,9 +46,14 @@ def render_message(index, messages, thinking_mode, reasoning_effort=None):
 
 
 class TinyTokenizer:
+    def id_to_token(self, token: int) -> str | None:
+        return {1: "<eos>", 8: "other", 9: "completion"}.get(token)
+
     def decode(self, ids: list[int], *, skip_special_tokens: bool) -> str:
         assert not skip_special_tokens
-        return "completion:chat" if ids == [9, 1] else "different"
+        # The pinned tokenizer silently skips unknown IDs during decoding.
+        known = [token for token in ids if self.id_to_token(token) is not None]
+        return "completion:chat" if known == [9, 1] else "different"
 
     def token_to_id(self, token: str) -> int | None:
         return 1 if token == "<eos>" else None
@@ -266,9 +271,12 @@ def test_case_publication_is_exclusive_and_private(
         assert stat.S_IMODE((private / "cases.jsonl").stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("token,qualified", [(9, False), (8, False), (9, True)])
+@pytest.mark.parametrize(
+    "output,qualified",
+    [([9, 1], False), ([8, 1], False), ([9, 1], True), ([9, 0xFFFFFFFF, 1], False)],
+)
 def test_only_lossless_vendor_candidates_are_retained_without_approval(
-    setup: dict[str, Any], tmp_path: Path, token: int, qualified: bool
+    setup: dict[str, Any], tmp_path: Path, output: list[int], qualified: bool
 ) -> None:
     vendor = (
         VENDOR
@@ -293,12 +301,12 @@ def parse_message_from_completion_text(text, mode):
             "reference": setup["reference"],
         },
     )
-    root = capture(setup, tmp_path / "capture", output=[token, 1])
+    root = capture(setup, tmp_path / "capture", output=output)
     run(setup, tmp_path / "out", captures=root)
     case = load_corpus(tmp_path / "out").cases[0]
     assert case.expected_response is None
     candidate = case.reference["preparation"].get("candidate_response")
-    if token == 9 and not qualified:
+    if output == [9, 1] and not qualified:
         assert candidate["message"]["content"] == "OK"
         assert candidate["message"]["reasoning_content"] is None
         assert candidate["finish_reason"] == "stop"

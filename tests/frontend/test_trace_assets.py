@@ -103,8 +103,11 @@ def test_harmony_verifies_template_before_and_after_freezing_and_pins_vocabulary
     remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HF_TOKEN", "hf-test")
+    manifest = Path(__file__).parent / "trace_replay/fixtures/gpt_oss/manifest.json"
+    review = loads(manifest.read_bytes())["provenance"]["golden_review"]
+    assert assets.HARMONY_TEMPLATE_SHA256 == review["upstream_template_sha256"]
     template = b'{{ strftime_now("%Y-%m-%d") }}'
-    frozen = b'{{ "2026-01-01" }}'
+    frozen = ('{{ "' + review["conversation_start_date"] + '" }}').encode("ascii")
     monkeypatch.setattr(
         assets, "HARMONY_TEMPLATE_SHA256", hashlib.sha256(template).hexdigest()
     )

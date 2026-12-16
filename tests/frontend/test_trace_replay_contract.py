@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import gzip
+import hashlib
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -19,7 +20,7 @@ import pytest
 import requests
 
 from tests.frontend.trace_replay import __main__ as cli
-from tests.frontend.trace_replay import runner
+from tests.frontend.trace_replay import prepare, runner
 from tests.frontend.trace_replay.__main__ import main
 from tests.frontend.trace_replay.contract import (
     MISSING,
@@ -117,6 +118,18 @@ def test_v41_native_bundle_can_omit_nonexistent_generation_config(
     manifest["profile"]["model"]["assets"]["generation_config.json"] = "0" * 64
     (tmp_path / "manifest.json").write_text(dumps(manifest))
     assert len(load_corpus(tmp_path).profile["model"]["assets"]) == 4
+
+
+def test_public_v41_capture_bindings_preserve_original_shard() -> None:
+    reviewed, _ = prepare._reviewed(
+        FIXTURES, *prepare.load_profile(FIXTURES / "manifest.json")
+    )
+    assert set(reviewed) == {case.identifier for case in load_corpus(FIXTURES).cases}
+    lines = (FIXTURES / "cases.jsonl").read_bytes().splitlines(keepends=True)
+    # Digest of the five records published together in the original shard.
+    assert hashlib.sha256(b"".join(lines[:5])).hexdigest() == (
+        "f8b82d961ed3a9672ab24e1883639a0d1d965d093e34ce7320bfb4cde7bf3486"
+    )
 
 
 def test_public_v41_captures_have_reviewed_responses_and_native_assets() -> None:
@@ -547,7 +560,12 @@ def test_sse_order_merges_only_adjacent_nonempty_fragments() -> None:
         _chunk({"role": "assistant", "content": ""}),
         _chunk({"reasoning_content": "A"}),
         _chunk({"reasoning_content": "B"}),
-        _chunk({"content": " "}),
+        _chunk(
+            {
+                "content": " ",
+                "tool_calls": [{"index": 0, "function": {"arguments": ""}}],
+            }
+        ),
         _chunk({"reasoning_content": "C"}),
         _chunk({"tool_calls": [{"index": 0, "id": "id", "function": {"name": "f"}}]}),
         _chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}),
@@ -562,6 +580,9 @@ def test_sse_order_merges_only_adjacent_nonempty_fragments() -> None:
         "tool_calls[0]",
     ]
     chunks[1] = _chunk({"content": "x", "reasoning_content": "A"})
+    with pytest.raises(ReplayError, match="ambiguous"):
+        assemble_sse(_stream(chunks), order=[])
+    chunks[1] = _chunk({"content": "x", "tool_calls": [{"index": 0, "id": "id"}]})
     with pytest.raises(ReplayError, match="ambiguous"):
         assemble_sse(_stream(chunks), order=[])
 
@@ -1048,27 +1069,36 @@ def test_replay_environment_drops_inherited_routes_and_does_not_report_secrets(
 
 
 @pytest.mark.timeout(20)
+@pytest.mark.parametrize("corpus", [FIXTURES, GPT_OSS])
 def test_startup_report_pins_migration_and_preserves_parent_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corpus: Path
 ) -> None:
-    monkeypatch.setattr(runner, "verify_assets", lambda *_: {})
+    monkeypatch.setattr(
+        runner, "verify_assets", lambda selected, _: selected.profile["model"]["assets"]
+    )
     monkeypatch.setattr(runner, "allocate_port", lambda *_: 12345)
     monkeypatch.setattr(runner, "deallocate_port", lambda *_: None)
     monkeypatch.setenv("DYN_REPLAY_HARNESS_REVISION", "harness-metadata")
+    monkeypatch.setenv("TIKTOKEN_ENCODINGS_BASE", "/unverified")
+    child_env: dict[str, str] = {}
 
     def unavailable_process(**kwargs: Any) -> None:
+        child_env.update(kwargs["env"])
         raise RuntimeError("test startup failure")
 
     monkeypatch.setattr(runner, "ManagedProcess", unavailable_process)
-    code, summary = runner.run(RunOptions(FIXTURES, tmp_path, tmp_path / "results"))
+    code, summary = runner.run(RunOptions(corpus, tmp_path, tmp_path / "results"))
     assert code == 2
     command = summary["build"]["execution"]["frontend_command"]
     assert command[command.index("--migration-limit") + 1] == "0"
     assert summary["harness_revision"] == "harness-metadata"
-    assert (
-        "DYN_REPLAY_HARNESS_REVISION"
-        not in summary["build"]["execution"]["environment"]
-    )
+    reported = summary["build"]["execution"]["environment"]
+    assert "DYN_REPLAY_HARNESS_REVISION" not in reported
+    for env in (child_env, reported):
+        if corpus == GPT_OSS:
+            assert env["TIKTOKEN_ENCODINGS_BASE"] == str(tmp_path.resolve())
+        else:
+            assert "TIKTOKEN_ENCODINGS_BASE" not in env
     foreign = tmp_path / "foreign-cwd"
     package = foreign
     for name in ("tests", "frontend", "trace_replay"):
