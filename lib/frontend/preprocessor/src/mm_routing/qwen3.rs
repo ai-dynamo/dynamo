@@ -6,13 +6,13 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Context, Result};
 use dynamo_multimodal::models::qwen_vl::VideoPreResize;
 use dynamo_multimodal::video::sample::{
-    CountRule, FrameRule, Rounding, UniformFrames, plan_frames,
+    CountRule, FrameRule, LinspaceFrames, Rounding, UniformFrames, plan_frames,
 };
 
 use super::{
     KvEventMmIdentity, QwenVideoPlaceholderTarget, QwenVideoProcessorContract, QwenVideoResizeMode,
-    QwenVideoRunlessBoundaryHash, SglangQwenVideoPreprocessContract, VideoRoutingInput,
-    VideoRoutingReplacement, dmm::DmmQwenVideo,
+    QwenVideoRunlessBoundaryHash, SglangQwenVideoPreprocessContract, VideoPassthroughInput,
+    VideoRoutingInput, VideoRoutingReplacement, dmm::DmmQwenVideo,
 };
 use dynamo_tokenizers::traits::Tokenizer;
 
@@ -124,6 +124,63 @@ impl Qwen3VideoRoutingSpec {
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
         self.replacement(self.prepare_input(input)?)
+    }
+
+    /// [`Self::build_replacement`] for a video that the worker fetches and
+    /// samples itself.
+    ///
+    /// SGLang picks frames from the whole video by the rule of its contract,
+    /// as it does from the frames the frontend sampled. vLLM's loader picks
+    /// them first; see [`Self::vllm_loaded_frames`].
+    pub(super) fn build_passthrough_replacement(
+        &self,
+        input: &VideoPassthroughInput,
+    ) -> Result<VideoRoutingReplacement> {
+        let prepared = match &self.sglang_preprocess {
+            Some(preprocess) => preprocess.clip(
+                input.frame_count,
+                input.source_fps,
+                input.width,
+                input.height,
+            )?,
+            None => PreparedVideoInput {
+                width: input.width,
+                height: input.height,
+                source_fps: input.source_fps,
+                frame_indices: self.vllm_loaded_frames(input)?,
+            },
+        };
+        self.replacement(prepared)
+    }
+
+    /// The source frames that reach the Qwen processor of a vLLM worker that
+    /// loads the video itself.
+    ///
+    /// The worker's loader keeps at most `loader_num_frames` frames, spread
+    /// evenly (`np.linspace(0, total - 1, n)`, truncated): vLLM's video
+    /// loader, and Dynamo's NVDEC loader for H.264 and H.265, which samples
+    /// the same way. When that is every frame, the loader says so
+    /// (`do_sample_frames`), and the processor samples them by the
+    /// checkpoint's own rule. Otherwise the processor takes the loader's
+    /// frames as they are.
+    fn vllm_loaded_frames(&self, input: &VideoPassthroughInput) -> Result<Vec<u64>> {
+        let loader = FrameRule::Linspace(LinspaceFrames {
+            num_frames: Some(input.loader_num_frames),
+            fps: None,
+        });
+        let loaded = plan_frames(&loader, input.frame_count, input.source_fps, None)?;
+        if loaded.len() as u64 != input.frame_count {
+            return Ok(loaded);
+        }
+        let rule = self.video.frame_rule.context(
+            "mm-routing: the checkpoint's video processor does not sample frames, so the frames of a short video are not known",
+        )?;
+        Ok(plan_frames(
+            &rule,
+            input.frame_count,
+            input.source_fps,
+            None,
+        )?)
     }
 
     /// The placeholder of one video and the tokens that replace it, for the
@@ -520,6 +577,231 @@ mod tests {
 
         assert_eq!(prepared.frame_indices.len(), 400);
         assert_eq!((prepared.height, prepared.width), (504, 896));
+    }
+
+    /// A 320x240 video that the worker loads itself.
+    fn undecoded(
+        frame_count: u64,
+        source_fps: f64,
+        loader_num_frames: u64,
+    ) -> VideoPassthroughInput {
+        VideoPassthroughInput {
+            frame_count,
+            width: 320,
+            height: 240,
+            source_fps,
+            loader_num_frames,
+        }
+    }
+
+    /// The temporal groups and the pads in each group of a replacement.
+    fn groups_and_pads(replacement: &VideoRoutingReplacement) -> (usize, usize) {
+        let tokens = &replacement.replacement_tokens;
+        let groups = tokens.iter().filter(|&&token| token == 151652).count();
+        let pads = tokens.iter().filter(|&&token| token == 151656).count();
+        (groups, pads / groups)
+    }
+
+    /// Expected values from numpy 2.4.2: `np.linspace(0, total - 1, n,
+    /// dtype=int)` with `n = min(budget, total)`, the rule of vLLM's video
+    /// loader and of Dynamo's NVDEC loader.
+    #[test]
+    fn vllm_loader_keeps_evenly_spread_frames_up_to_its_budget() {
+        let spec = production_geometry_spec();
+        let frames = |total, budget| spec.vllm_loaded_frames(&undecoded(total, 30.0, budget));
+
+        assert_eq!(
+            frames(100, 32).unwrap(),
+            [
+                0, 3, 6, 9, 12, 15, 19, 22, 25, 28, 31, 35, 38, 41, 44, 47, 51, 54, 57, 60, 63, 67,
+                70, 73, 76, 79, 83, 86, 89, 92, 95, 99
+            ]
+        );
+        assert_eq!(
+            frames(40, 32).unwrap(),
+            [
+                0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18, 20, 21, 22, 23, 25, 26, 27,
+                28, 30, 31, 32, 33, 35, 36, 37, 39
+            ]
+        );
+        let mut all_but_31: Vec<u64> = (0..33).collect();
+        all_but_31.remove(31);
+        assert_eq!(frames(33, 32).unwrap(), all_but_31);
+        assert_eq!(frames(10, 4).unwrap(), [0, 3, 6, 9]);
+        assert_eq!(frames(8, 4).unwrap(), [0, 2, 4, 7]);
+        assert_eq!(frames(8, 2).unwrap(), [0, 7]);
+        assert_eq!(frames(8, 1).unwrap(), [0]);
+        assert!(frames(8, 0).is_err());
+        assert!(frames(0, 32).is_err());
+    }
+
+    /// A loader that keeps every frame tells the processor to sample them.
+    /// Expected values from numpy 2.4.2, for transformers'
+    /// `Qwen3VLVideoProcessor.sample_frames` at its defaults: `n =
+    /// min(max(int(total / fps * 2), 4), 768, total)`, then
+    /// `np.linspace(0, total - 1, n).round()`.
+    #[test]
+    fn vllm_processor_samples_a_video_that_the_loader_kept_whole() {
+        let spec = production_geometry_spec();
+        let frames = |total, fps| spec.vllm_loaded_frames(&undecoded(total, fps, 32)).unwrap();
+
+        assert_eq!(frames(10, 10.0), [0, 3, 6, 9]);
+        assert_eq!(frames(30, 30.0), [0, 10, 19, 29]);
+        assert_eq!(frames(32, 30.0), [0, 10, 21, 31]);
+        // Two frames a second is every frame of a slow video.
+        assert_eq!(frames(10, 1.0), (0..10).collect::<Vec<u64>>());
+        assert_eq!(frames(8, 2.0), (0..8).collect::<Vec<u64>>());
+        assert_eq!(frames(26, 2.0), (0..26).collect::<Vec<u64>>());
+        // Fewer frames than the processor's minimum of 4.
+        assert_eq!(frames(3, 30.0), [0, 1, 2]);
+        // One frame more than the budget: the loader's frames, not sampled again.
+        assert_eq!(
+            spec.vllm_loaded_frames(&undecoded(33, 30.0, 32))
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    /// vLLM 0.26.0's Qwen3-VL processor gives a 10-frame 320x240 clip at
+    /// 10 fps `video_grid_thw` `[[2, 16, 20]]` when its loader kept every
+    /// frame, and `[[5, 16, 20]]` when the frames count as sampled already
+    /// (recorded in `dynamo.common.multimodal.nvdec_decoder`, for
+    /// `triangle_240p_10_h264.mp4`). A group of 16 x 20 patches is 80 pads.
+    #[test]
+    fn undecoded_video_grid_matches_the_recorded_vllm_grid() {
+        let spec = production_geometry_spec();
+        let whole = spec
+            .build_passthrough_replacement(&undecoded(10, 10.0, 32))
+            .unwrap();
+        assert_eq!(groups_and_pads(&whole), (2, 80));
+        assert_eq!(whole.target_tokens, [151652, 151656, 151653]);
+
+        let timestamps: Vec<f64> = (0..10).map(|frame| f64::from(frame) / 10.0).collect();
+        let sampled_already = spec
+            .build_replacement(&VideoRoutingInput {
+                frame_count: 10,
+                width: 320,
+                height: 240,
+                source_fps: 10.0,
+                sampled_timestamps: &timestamps,
+            })
+            .unwrap();
+        assert_eq!(groups_and_pads(&sampled_already), (5, 80));
+    }
+
+    /// The tokens of an undecoded video are those of decoded frames at the
+    /// same source indices.
+    #[test]
+    fn vllm_undecoded_video_matches_decoded_frames_at_the_same_indices() {
+        let spec = spec();
+        // A budget of 4 keeps frames 0, 3, 6 and 9 of 10.
+        let undecoded_video = spec
+            .build_passthrough_replacement(&VideoPassthroughInput {
+                frame_count: 10,
+                width: 32,
+                height: 32,
+                source_fps: 2.0,
+                loader_num_frames: 4,
+            })
+            .unwrap();
+        let decoded = spec
+            .build_replacement(&VideoRoutingInput {
+                frame_count: 4,
+                width: 32,
+                height: 32,
+                source_fps: 2.0,
+                sampled_timestamps: &[0.0, 1.5, 3.0, 4.5],
+            })
+            .unwrap();
+        assert_eq!(
+            undecoded_video.replacement_tokens,
+            decoded.replacement_tokens
+        );
+        assert_eq!(undecoded_video.target_tokens, decoded.target_tokens);
+        // Frames at other indices give other timestamp labels.
+        assert_ne!(
+            undecoded_video.replacement_tokens,
+            spec.build_replacement(&VideoRoutingInput {
+                frame_count: 4,
+                width: 32,
+                height: 32,
+                source_fps: 2.0,
+                sampled_timestamps: &[0.0, 1.0, 3.0, 4.5],
+            })
+            .unwrap()
+            .replacement_tokens
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_that_does_not_sample_frames_routes_only_videos_over_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        write_model_dir(
+            dir.path(),
+            "qwen3_vl",
+            QWEN3_VL_IDS,
+            PRODUCTION,
+            serde_json::json!({"do_sample_frames": false}),
+        );
+        let spec = Qwen3VideoRoutingSpec::from_model_dir(
+            dir.path(),
+            timestamp_tokenizer(),
+            contract(QwenVideoPlaceholderTarget::BareVideoToken),
+        )
+        .unwrap();
+
+        let error = spec
+            .build_passthrough_replacement(&undecoded(10, 10.0, 32))
+            .err()
+            .expect("the frames of a video the loader keeps whole are not known");
+        assert!(error.to_string().contains("does not sample frames"));
+        assert!(
+            spec.build_passthrough_replacement(&undecoded(100, 10.0, 32))
+                .is_ok()
+        );
+    }
+
+    /// SGLang picks frames from the video it is given. An undecoded video
+    /// and the same video with every frame decoded give the same tokens.
+    #[test]
+    fn sglang_samples_an_undecoded_video_as_it_samples_all_its_decoded_frames() {
+        let mut spec = production_geometry_spec();
+        spec.sglang_preprocess = Some(sglang_preprocess(sglang_preprocess_contract()).unwrap());
+
+        for (frame_count, source_fps) in [(46_u32, 30.0), (10, 10.0), (400, 2.0), (8, 2.0)] {
+            let timestamps: Vec<f64> = (0..frame_count)
+                .map(|frame| f64::from(frame) / source_fps)
+                .collect();
+            let decoded = spec
+                .build_replacement(&VideoRoutingInput {
+                    frame_count: frame_count as usize,
+                    width: 320,
+                    height: 240,
+                    source_fps,
+                    sampled_timestamps: &timestamps,
+                })
+                .unwrap();
+            // The frame budget of a vLLM loader does not apply to SGLang.
+            for loader_num_frames in [1, 32] {
+                let undecoded_video = spec
+                    .build_passthrough_replacement(&undecoded(
+                        u64::from(frame_count),
+                        source_fps,
+                        loader_num_frames,
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    undecoded_video.replacement_tokens, decoded.replacement_tokens,
+                    "{frame_count} frames at {source_fps} fps"
+                );
+            }
+        }
+        // SGLang keeps frames in pairs, so one frame is not a video.
+        assert!(
+            spec.build_passthrough_replacement(&undecoded(1, 30.0, 32))
+                .is_err()
+        );
     }
 
     #[test]

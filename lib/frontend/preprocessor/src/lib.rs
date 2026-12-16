@@ -1800,6 +1800,65 @@ fn log_video_routing_capability(model_id: &str, model_type: &str, frontend_video
     }
 }
 
+/// Header-only video routing: the frontend routes a video URL that it does
+/// not decode by the frame facts in the file's MP4 index. Experimental, and
+/// off unless `DYN_MM_ROUTING_PROBE_VIDEO_HEADERS` is set.
+#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+struct VideoHeaderRouting {
+    probe: mm_routing::video_header::VideoHeaderProbe,
+    /// The most frames a vLLM worker's video loader keeps:
+    /// `DYN_MM_VIDEO_NUM_FRAMES`, which must be the workers' value.
+    loader_num_frames: u64,
+}
+
+/// The frame budget for header-only video routing, from the values of
+/// `DYN_MM_ROUTING_PROBE_VIDEO_HEADERS` and `DYN_MM_VIDEO_NUM_FRAMES`.
+/// `Ok(None)` when the switch is off.
+///
+/// # Errors
+///
+/// The switch is on and the frame budget is not a positive integer. The
+/// workers then load another number of frames than the frontend can plan
+/// (vLLM's loader reads -1 as "every frame"), so routing stays off.
+#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+fn video_header_routing_frames(
+    switch: Option<&str>,
+    loader_num_frames: Option<&str>,
+) -> std::result::Result<Option<u64>, String> {
+    /// The workers' default (`dynamo.common.multimodal.video_loader`).
+    const DEFAULT_LOADER_NUM_FRAMES: u64 = 32;
+
+    if !switch.and_then(parse_bool_opt).unwrap_or(false) {
+        return Ok(None);
+    }
+    match loader_num_frames.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(Some(DEFAULT_LOADER_NUM_FRAMES)),
+        Some(value) => match value.parse::<u64>() {
+            Ok(frames) if frames > 0 => Ok(Some(frames)),
+            _ => Err(format!(
+                "{} must be a positive integer, got {value:?}",
+                env_llm::DYN_MM_VIDEO_NUM_FRAMES
+            )),
+        },
+    }
+}
+
+/// Whether the request sets video loading options (`media_io_kwargs.video`).
+/// A worker's loader reads them, and header-only video routing plans frames
+/// without them. Any shape but an object counts as set.
+#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+fn has_video_media_io_kwargs(media_io_kwargs: Option<&serde_json::Value>) -> bool {
+    match media_io_kwargs {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Object(map)) => map.get("video").is_some_and(|video| match video {
+            serde_json::Value::Null => false,
+            serde_json::Value::Object(options) => !options.is_empty(),
+            _ => true,
+        }),
+        Some(_) => true,
+    }
+}
+
 #[cfg(feature = "mm-routing")]
 fn aggregate_image_tokens(
     image_tokens: Option<usize>,
@@ -2231,6 +2290,10 @@ pub struct OpenAIPreprocessor {
     /// this does not resize or normalize pixels in the frontend.
     #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
     video_routing_processor: Option<mm_routing::VideoRoutingProcessor>,
+    /// Set when undecoded video URLs are routed by their MP4 index. `None`
+    /// keeps them on text-prefix routing, which is the default.
+    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    video_header_routing: Option<VideoHeaderRouting>,
     /// Image-placeholder token id the routing-side sequence fills per image.
     /// Resolved from the image counter's planner. This is the id the backend's
     /// HF processor emits in the expanded sequence (the per-patch token for
@@ -3298,6 +3361,47 @@ impl OpenAIPreprocessor {
             log_video_routing_capability(model_id, model_type, frontend_video_decoding);
         }
 
+        // Header-only video routing is for a worker that decodes video
+        // itself, and for a model whose frame rule the frontend can apply.
+        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        let video_header_routing = match video_header_routing_frames(
+            std::env::var(env_llm::DYN_MM_ROUTING_PROBE_VIDEO_HEADERS)
+                .ok()
+                .as_deref(),
+            std::env::var(env_llm::DYN_MM_VIDEO_NUM_FRAMES)
+                .ok()
+                .as_deref(),
+        ) {
+            Ok(Some(loader_num_frames))
+                if media_loader.is_none()
+                    && video_routing_processor
+                        .as_ref()
+                        .is_some_and(mm_routing::VideoRoutingProcessor::routes_undecoded_video) =>
+            {
+                tracing::info!(
+                    target: "mm_routing",
+                    loader_num_frames,
+                    "header-only video routing enabled (experimental): undecoded MP4 video URLs \
+                     are routed by the frame facts in their index"
+                );
+                Some(VideoHeaderRouting {
+                    probe: mm_routing::video_header::VideoHeaderProbe::new(
+                        DIM_FETCH_CLIENT.clone(),
+                    ),
+                    loader_num_frames,
+                })
+            }
+            Ok(_) => None,
+            Err(reason) => {
+                tracing::warn!(
+                    target: "mm_routing",
+                    %reason,
+                    "header-only video routing disabled; video requests use text-prefix routing"
+                );
+                None
+            }
+        };
+
         #[cfg(feature = "mm-routing")]
         let routing_image_dimension_policy =
             routing_image_dimension_policy(&runtime_config, media_loader.is_some());
@@ -3381,6 +3485,8 @@ impl OpenAIPreprocessor {
             image_token_counter,
             #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
             video_routing_processor,
+            #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+            video_header_routing,
             #[cfg(feature = "mm-routing")]
             routing_image_token_id,
             #[cfg(feature = "mm-routing")]
@@ -4346,11 +4452,27 @@ impl OpenAIPreprocessor {
         // can issue all fetches in parallel.
         #[cfg(feature = "mm-routing")]
         let mut url_passthrough_images: Vec<(u64, String)> = Vec::new();
+        // Undecoded video URLs to route by their MP4 index, each with the
+        // number of undecoded images before it in the request. Stays empty
+        // unless header-only video routing is on.
+        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        let mut url_passthrough_videos: Vec<(usize, String)> = Vec::new();
 
         let Some(messages) = request.typed_messages() else {
             return Ok((Vec::new(), None));
         };
         let has_media_loader = self.media_loader.is_some();
+        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        let video_header_routing = self
+            .video_header_routing
+            .as_ref()
+            .filter(|_| !has_media_loader);
+        // Whether the frontend can lay out a video's routing tokens: it
+        // decodes the video, or it reads the video's index.
+        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        let routes_video = has_media_loader || video_header_routing.is_some();
+        #[cfg(all(feature = "mm-routing", not(feature = "media-ffmpeg")))]
+        let routes_video = has_media_loader;
 
         let message_order = self.formatter.media_message_order(request);
         for index in 0..messages.len() {
@@ -4385,7 +4507,7 @@ impl OpenAIPreprocessor {
                     total_image_count += 1;
                 }
                 #[cfg(feature = "mm-routing")]
-                if !exact_mm_routing_supports_modality(type_str, has_media_loader)
+                if !exact_mm_routing_supports_modality(type_str, routes_video)
                     || !exact_mm_routing_layout_accepts_next_entry(
                         &mut previous_routing_entry_was_video,
                         type_str == "video_url",
@@ -4445,6 +4567,11 @@ impl OpenAIPreprocessor {
                             if type_str == "image_url" {
                                 let mm_hash = Self::hash_image_url(url.as_str());
                                 url_passthrough_images.push((mm_hash, url.as_str().to_string()));
+                            }
+                            #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+                            if type_str == "video_url" && video_header_routing.is_some() {
+                                url_passthrough_videos
+                                    .push((url_passthrough_images.len(), url.as_str().to_string()));
                             }
                         }
                         slots.push(MultimodalData::Url(url));
@@ -4711,6 +4838,38 @@ impl OpenAIPreprocessor {
             }
         }
 
+        // Header-only video routing (`media_loader` is None and the switch is
+        // on): read each video's frame facts from its MP4 index and lay out
+        // the tokens the worker's own loader and processor will produce.
+        // Every video needs an entry; otherwise the request keeps
+        // text-prefix routing.
+        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        if !url_passthrough_videos.is_empty() {
+            let resolved = match (video_header_routing, &self.video_routing_processor) {
+                // Request options that change the loader's frames or the
+                // processor's layout are not reproduced. A client UUID is
+                // the identity, so the frontend has none to forward.
+                (Some(header_routing), Some(processor))
+                    if exact_mm_routing_eligible
+                        && !has_user_uuid
+                        && !has_processor_override
+                        && !has_video_media_io_kwargs(request.media_io_kwargs()) =>
+                {
+                    self.undecoded_video_routing_entries(
+                        header_routing,
+                        processor,
+                        &url_passthrough_videos,
+                        &mut mm_routing_entries,
+                    )
+                    .await?
+                }
+                _ => 0,
+            };
+            if resolved != url_passthrough_videos.len() {
+                exact_mm_routing_eligible = false;
+            }
+        }
+
         if !media_map.is_empty() {
             builder.multi_modal_data(Some(media_map));
             builder.multi_modal_order(Some(media_order));
@@ -4877,6 +5036,103 @@ impl OpenAIPreprocessor {
         return Ok((mm_routing_entries, image_tokens));
         #[cfg(not(feature = "mm-routing"))]
         Ok((Vec::new(), None))
+    }
+
+    /// Add a routing entry for each undecoded video in `videos` to `entries`,
+    /// at its place in the request, and return how many were added.
+    ///
+    /// `videos` holds each video URL with the number of undecoded images
+    /// before it; `entries` holds the entries of those images, in order. A
+    /// video with no entry (a failed fetch, a file with no usable index, a
+    /// video the processor refuses) is logged and skipped.
+    ///
+    /// # Errors
+    ///
+    /// The URL policy refused a video URL or a redirect target. As for an
+    /// image URL, that fails the request.
+    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    async fn undecoded_video_routing_entries(
+        &self,
+        header_routing: &VideoHeaderRouting,
+        processor: &mm_routing::VideoRoutingProcessor,
+        videos: &[(usize, String)],
+        entries: &mut Vec<MmRoutingEntry>,
+    ) -> Result<usize> {
+        let headers = futures::future::join_all(
+            videos
+                .iter()
+                .map(|(_, url)| header_routing.probe.header(url)),
+        )
+        .await;
+        let mut added = 0;
+        for ((images_before, url), header) in videos.iter().zip(headers) {
+            let header = match header {
+                Ok(Ok(header)) => header,
+                Ok(Err(reason)) => {
+                    tracing::debug!(
+                        target: "mm_routing",
+                        %reason,
+                        "mm-routing: video has no usable index; falling back to text-prefix routing"
+                    );
+                    continue;
+                }
+                Err(error) if crate::media::is_policy_rejection(&error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "mm_routing",
+                        %error,
+                        "mm-routing: failed to fetch the video index; falling back to text-prefix routing"
+                    );
+                    continue;
+                }
+            };
+            let routing = match processor.build_passthrough_replacement(
+                &mm_routing::VideoPassthroughInput {
+                    frame_count: header.frame_count,
+                    width: header.width,
+                    height: header.height,
+                    source_fps: header.source_fps,
+                    loader_num_frames: header_routing.loader_num_frames,
+                },
+            ) {
+                Ok(routing) => routing,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "mm_routing",
+                        %error,
+                        "mm-routing: undecoded video is not eligible for exact routing; falling back to text-prefix routing"
+                    );
+                    continue;
+                }
+            };
+            let mm_hash = header.identity(url, header_routing.loader_num_frames);
+            tracing::debug!(
+                target: "mm_routing",
+                n_frames = header.frame_count,
+                width = header.width,
+                height = header.height,
+                source_fps = header.source_fps,
+                replacement_tokens = routing.replacement_tokens.len(),
+                mm_hash,
+                "video routing metadata resolved from the MP4 index"
+            );
+            // After the images before it and the videos before it. An image
+            // without an entry leaves the request on text-prefix routing, so
+            // the order then does not matter.
+            let position = (images_before + added).min(entries.len());
+            entries.insert(
+                position,
+                MmRoutingEntry::Video {
+                    mm_hash,
+                    placeholder_token_id: routing.placeholder_token_id,
+                    event_video_token_id: routing.event_video_token_id,
+                    target_tokens: routing.target_tokens,
+                    replacement_tokens: routing.replacement_tokens,
+                },
+            );
+            added += 1;
+        }
+        Ok(added)
     }
 
     #[cfg(feature = "mm-routing")]

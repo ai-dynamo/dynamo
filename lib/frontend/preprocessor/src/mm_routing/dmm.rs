@@ -21,6 +21,7 @@ use dynamo_multimodal::processor::{
 };
 use dynamo_multimodal::registry::{MediaTokenIds, ProcessorSpec, spec_from_model_dir};
 use dynamo_multimodal::token_layout::{ExpandedPrompt, apply_layout};
+use dynamo_multimodal::video::sample::FrameRule;
 
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::{EncodeSegment, Encoding, traits::Tokenizer};
@@ -366,6 +367,9 @@ impl TextEncoder for ControlText<'_> {
 /// and one wrapped pad run per temporal patch group.
 pub(super) struct DmmQwenVideo {
     processor: Box<QwenVlProcessor>,
+    /// The rule by which the checkpoint's processor samples frames when it
+    /// is given a whole video. `None` when its configuration turns that off.
+    pub(super) frame_rule: Option<FrameRule>,
     pub(super) video_token_id: TokenIdType,
     pub(super) vision_start_token_id: TokenIdType,
     pub(super) vision_end_token_id: TokenIdType,
@@ -376,6 +380,8 @@ impl DmmQwenVideo {
         let spec = spec_from_model_dir(model_dir)
             .context("mm-routing: failed to resolve the Qwen video processor configuration")?;
         let token_ids = spec.model_facts().map(|facts| facts.token_ids);
+        // An error means the spec takes no video, which is reported below.
+        let frame_rule = spec.frame_rule().ok().flatten();
         let ProcessorSpec::QwenVl(spec) = spec else {
             bail!("mm-routing: config.json does not resolve to a Qwen-VL processor");
         };
@@ -393,6 +399,7 @@ impl DmmQwenVideo {
             TokenIdType::try_from(id).context("mm-routing: Qwen video token id is negative")
         };
         Ok(Self {
+            frame_rule,
             video_token_id: token_id(video_token_id)?,
             vision_start_token_id: token_id(wrapper(token_ids.image_start)?)?,
             vision_end_token_id: token_id(wrapper(token_ids.image_end)?)?,
@@ -1628,6 +1635,45 @@ pub(crate) mod tests {
             .build_replacement(&input)
             .unwrap()
             .replacement_tokens
+    }
+
+    /// vLLM's video loader for Nemotron and its frame pick are not
+    /// reproduced, so a Nemotron video that the frontend does not decode
+    /// gets no routing tokens.
+    #[test]
+    fn nemotron_has_no_frame_rule_for_undecoded_video() {
+        use crate::mm_routing::{
+            NemotronVideoProcessorContract, VideoPassthroughInput, VideoProcessorContracts,
+            VideoRoutingProcessor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(dir.path());
+        let processor = VideoRoutingProcessor::try_new(
+            dir.path(),
+            Arc::new(NemotronVideoTokenizer),
+            VideoProcessorContracts {
+                qwen: None,
+                nemotron: Some(NemotronVideoProcessorContract {
+                    video_pruning_rate: 0.0,
+                }),
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(!processor.routes_undecoded_video());
+        let error = processor
+            .build_passthrough_replacement(&VideoPassthroughInput {
+                frame_count: 40,
+                width: 512,
+                height: 512,
+                source_fps: 30.0,
+                loader_num_frames: 32,
+            })
+            .err()
+            .expect("a Nemotron video that the frontend does not decode is not routed");
+        assert!(error.to_string().contains("Nemotron"), "{error}");
     }
 
     #[test]

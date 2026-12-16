@@ -494,6 +494,19 @@ pub mod llm {
     /// not parse or are above 1000000 use the default.
     pub const DYN_MM_NIXL_PROGRESS_DELAY_US: &str = "DYN_MM_NIXL_PROGRESS_DELAY_US";
 
+    /// Experimental. Route a video URL that the frontend does not decode by
+    /// the frame count, frame rate and frame size in its MP4 index, which the
+    /// frontend reads with ranged requests. Off unless truthy. Needs a
+    /// frontend built with `mm-routing` and `media-ffmpeg`, a worker without
+    /// frontend decoding, and a model with a Qwen video routing contract.
+    pub const DYN_MM_ROUTING_PROBE_VIDEO_HEADERS: &str = "DYN_MM_ROUTING_PROBE_VIDEO_HEADERS";
+
+    /// The most frames a worker's video loader samples (default 32). The
+    /// workers read it. The frontend reads it only with
+    /// [`DYN_MM_ROUTING_PROBE_VIDEO_HEADERS`], to plan the frames a vLLM
+    /// worker samples, so it must be the same on the frontend and the workers.
+    pub const DYN_MM_VIDEO_NUM_FRAMES: &str = "DYN_MM_VIDEO_NUM_FRAMES";
+
     /// Publish the serving-load streams the Pool Relay aggregates: frontend
     /// request load and router scheduler load. Off unless truthy.
     pub const DYN_SERVING_LOAD_PUBLISH: &str = "DYN_SERVING_LOAD_PUBLISH";
@@ -1181,6 +1194,8 @@ mod tests {
             llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
             llm::DYN_KV_STATE_AGENT_HOST_DISCOVERY_TIMEOUT_SECS,
             llm::DYN_MM_NIXL_PROGRESS_DELAY_US,
+            llm::DYN_MM_ROUTING_PROBE_VIDEO_HEADERS,
+            llm::DYN_MM_VIDEO_NUM_FRAMES,
             llm::DYN_TOKEN_ECHO_DELAY_MS,
             llm::DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS,
             llm::metrics::DYN_METRICS_PREFIX,

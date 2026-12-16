@@ -11,6 +11,8 @@
 pub(super) mod dmm;
 pub mod image;
 mod qwen3;
+#[cfg(feature = "media-ffmpeg")]
+pub(crate) mod video_header;
 
 use std::{path::Path, sync::Arc};
 
@@ -181,6 +183,20 @@ impl VideoRoutingInput<'_> {
     }
 }
 
+/// A video that the worker fetches and samples itself, as its loader reports
+/// it: what a [`video_header::VideoHeader`] holds, and the worker's frame
+/// budget.
+pub(crate) struct VideoPassthroughInput {
+    /// Frames in the video.
+    pub frame_count: u64,
+    pub width: u32,
+    pub height: u32,
+    pub source_fps: f64,
+    /// The most frames a vLLM worker's video loader keeps: its
+    /// `DYN_MM_VIDEO_NUM_FRAMES`. An SGLang worker does not read it.
+    pub loader_num_frames: u64,
+}
+
 pub(crate) struct VideoRoutingReplacement {
     pub placeholder_token_id: TokenIdType,
     /// Token ID passed to the worker KV-event normalizer for video runs.
@@ -246,6 +262,35 @@ impl VideoRoutingProcessor {
             #[cfg(all(test, feature = "testing-nixl"))]
             SupportedVideoModel::TestStub => anyhow::bail!("test video routing processor stub"),
         }
+    }
+
+    /// [`Self::build_replacement`] for a video that the frontend does not
+    /// decode: the worker's own loader samples the frames, by the rule of its
+    /// engine.
+    ///
+    /// # Errors
+    ///
+    /// The model has no such rule here (Nemotron), the checkpoint's processor
+    /// does not sample frames, or the video is one the processor refuses.
+    pub(crate) fn build_passthrough_replacement(
+        &self,
+        input: &VideoPassthroughInput,
+    ) -> Result<VideoRoutingReplacement> {
+        match &self.model {
+            SupportedVideoModel::Qwen3(spec) => spec.build_passthrough_replacement(input),
+            // vLLM's Nemotron loader and its frame pick are not reproduced.
+            SupportedVideoModel::Nemotron(_) => anyhow::bail!(
+                "mm-routing: Nemotron has no frame rule for a video the frontend does not decode"
+            ),
+            #[cfg(all(test, feature = "testing-nixl"))]
+            SupportedVideoModel::TestStub => anyhow::bail!("test video routing processor stub"),
+        }
+    }
+
+    /// Whether [`Self::build_passthrough_replacement`] can succeed for this
+    /// model.
+    pub(crate) fn routes_undecoded_video(&self) -> bool {
+        matches!(&self.model, SupportedVideoModel::Qwen3(_))
     }
 
     pub(crate) fn kv_event_mm_identity(&self) -> KvEventMmIdentity {
