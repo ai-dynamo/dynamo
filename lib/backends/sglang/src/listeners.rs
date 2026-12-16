@@ -57,7 +57,7 @@ fn lock(
 }
 
 /// A dispatch's rid: its public ID plus `suffix` in hex.
-fn dispatch_rid(id: &str, suffix: u32) -> String {
+pub(crate) fn dispatch_rid(id: &str, suffix: u32) -> String {
     format!("{id}-{suffix:08x}")
 }
 
@@ -183,7 +183,18 @@ impl NodeListeners {
     /// aborts every generation that shares a rid. The record lasts until the
     /// returned guard drops.
     pub(crate) fn dispatch(&self, ctx: Arc<dyn AsyncEngineContext>, index: usize) -> Dispatched {
-        let suffix = rand::random::<u32>();
+        self.dispatch_as(ctx, index, rand::random::<u32>())
+    }
+
+    /// Like [`Self::dispatch`], with the suffix an encode worker drew. The
+    /// encoder addresses its embeddings to that rid, so SGLang must know the
+    /// request by it.
+    pub(crate) fn dispatch_as(
+        &self,
+        ctx: Arc<dyn AsyncEngineContext>,
+        index: usize,
+        suffix: u32,
+    ) -> Dispatched {
         let rid = dispatch_rid(ctx.id(), suffix);
         lock(&self.dispatches).insert(context_key(&ctx), (index, suffix));
         Dispatched {
@@ -393,6 +404,14 @@ mod tests {
         assert_eq!(listeners.running(&ctx), Some((1, later.rid().into())));
         drop(later);
         assert!(lock(&listeners.dispatches).is_empty());
+
+        // An encoder handoff runs and aborts under the rid its encode worker drew.
+        let handoff = listeners.dispatch_as(failed.clone(), 1, 0xab);
+        assert_eq!(handoff.rid(), "same-id-000000ab");
+        assert_eq!(
+            listeners.running(&failed),
+            Some((1, "same-id-000000ab".into()))
+        );
     }
 
     #[tokio::test]

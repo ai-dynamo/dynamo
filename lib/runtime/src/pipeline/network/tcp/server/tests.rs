@@ -1587,7 +1587,7 @@ async fn test_response_stream_cancellation_before_prologue() {
                         );
                     }
                     worker_context.stopped().await;
-                    sender.tx.closed().await;
+                    sender.closed().await;
                     assert_eq!(
                         worker_context.is_killed(),
                         action != Some(ControlMessage::Stop)

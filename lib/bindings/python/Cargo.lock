@@ -2801,7 +2801,6 @@ dependencies = [
  "dynamo-kv-router",
  "dynamo-lora",
  "dynamo-model-card-types",
- "dynamo-parsers",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2846,9 +2845,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.36"
+version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f72cf9b6be6fa286d3f58d5129fa86b88975d56275fe7bd608aea6374643787"
+checksum = "8ef1ca1dc4c6fef48d9c7b81d23fa878882970e1ad633cf73817db4b2b4d7e38"
 dependencies = [
  "blake3",
  "gif",
@@ -2888,9 +2887,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.20"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "861dcd33305a30bdeec67aa91bc9017be7fbb90defe8d1353944f65cdf6cfde5"
+checksum = "29230c058fa96d63f5d01e63e5aff604e800e23f8175fbe528bb401bce7079cd"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -2903,6 +2902,63 @@ dependencies = [
  "sha2 0.10.9",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "dynamo-pipeline"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "async-trait",
+ "dynamo-transports",
+ "either",
+ "futures",
+ "local-ip-address",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "dynamo-planes"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-nats",
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "crossbeam-queue",
+ "dashmap",
+ "dynamo-env-names",
+ "dynamo-error",
+ "dynamo-metrics",
+ "dynamo-router-protocol",
+ "dynamo-transports",
+ "futures",
+ "libc",
+ "lru",
+ "once_cell",
+ "parking_lot",
+ "prometheus",
+ "rmp-serde",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "thiserror 2.0.18",
+ "tmq",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "velo",
 ]
 
 [[package]]
@@ -3115,9 +3171,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "11.4.0"
+version = "11.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c26b8629f5b49464b5e403f1cc29dd77ba9edbafa600fbd2ffae3fd2b140a4ca"
+checksum = "3287282549d7c717a2c5dc5af48ba69094f818e09806274ae54071fede935c9f"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3255,8 +3311,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "bincode",
- "blake3",
  "bytes",
  "chrono",
  "crossbeam-queue",
@@ -3266,10 +3320,12 @@ dependencies = [
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-metrics",
+ "dynamo-pipeline",
+ "dynamo-planes",
  "dynamo-router-protocol",
+ "dynamo-transports",
  "dynamo-truthy",
  "educe",
- "either",
  "etcd-client",
  "fastrand",
  "figment",
@@ -3279,13 +3335,9 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "libc",
- "local-ip-address",
  "log",
- "lru",
  "mio 1.2.2",
- "nix 0.30.1",
  "notify",
- "nuid",
  "nvtx-sys",
  "once_cell",
  "opentelemetry",
@@ -3302,16 +3354,13 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.12.28",
- "rmp-serde",
  "rustc-hash 2.1.2",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "socket2 0.5.10",
  "thiserror 2.0.18",
- "tmq",
  "tokio",
  "tokio-rayon",
  "tokio-rustls",
@@ -3322,12 +3371,10 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "url",
  "uuid",
  "validator",
  "velo",
  "xxhash-rust",
- "zmq",
 ]
 
 [[package]]
@@ -3594,6 +3641,43 @@ dependencies = [
  "thiserror 2.0.18",
  "uuid",
  "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-transports"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-nats",
+ "bincode",
+ "blake3",
+ "bytes",
+ "derive_builder",
+ "dynamo-env-names",
+ "dynamo-truthy",
+ "futures",
+ "local-ip-address",
+ "nix 0.30.1",
+ "nuid",
+ "quinn",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2 0.5.10",
+ "thiserror 2.0.18",
+ "tmq",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "validator",
+ "velo",
+ "xxhash-rust",
+ "zmq",
 ]
 
 [[package]]
@@ -8961,9 +9045,9 @@ dependencies = [
 
 [[package]]
 name = "sglang-api-types"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "445ae1031a16227c066c3e9dfb338407bed4d62994d0637c8b2fae05fa993344"
+checksum = "b462f263e6dba95ec71800833d934c474a77003b54c8c50461adfc8632bf6c68"
 dependencies = [
  "bytes",
  "prost 0.14.4",
