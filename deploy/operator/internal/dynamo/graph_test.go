@@ -1359,7 +1359,7 @@ func TestGenerateGrovePodCliqueSet_BoundsLongSelectorLabel(t *testing.T) {
 	}
 	require.Contains(t, cliques, "frontend")
 	require.Contains(t, cliques, "verylongprefillworkercomponentname")
-	assert.LessOrEqual(t, len(cliques["verylongprefillworkercomponentname"].Labels[commonconsts.KubeLabelDynamoSelector]), validation.LabelValueMaxLength)
+	assert.Equal(t, "repro-grove-selector-overflow-longname-1-veryl-2d8277441f2b5510", cliques["verylongprefillworkercomponentname"].Labels[commonconsts.KubeLabelDynamoSelector])
 	assert.Equal(t, "repro-grove-selector-overflow-longname-1-frontend", cliques["frontend"].Labels[commonconsts.KubeLabelDynamoSelector])
 }
 

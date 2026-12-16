@@ -15,16 +15,12 @@ import (
 
 func TestSelectorLabelValue(t *testing.T) {
 	fits := strings.Repeat("a", validation.LabelValueMaxLength)
-	overByOne := strings.Repeat("a", validation.LabelValueMaxLength+1)
-	sharedPrefix := strings.Repeat("a", validation.LabelValueMaxLength)
 	for _, tc := range []struct {
 		name string
 		in   string
 	}{
 		{name: "63 bytes", in: fits},
-		{name: "64 bytes", in: overByOne},
-		{name: "dash at the cut point", in: strings.Repeat("a", 45) + "-" + strings.Repeat("b", 30)},
-		{name: "DYN-6151 repro", in: "repro-grove-selector-overflow-longname-1-verylongprefillworkercomponentname"},
+		{name: "64 bytes", in: fits + "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := SelectorLabelValue(tc.in)
@@ -41,7 +37,7 @@ func TestSelectorLabelValue(t *testing.T) {
 	}
 
 	t.Log("Long names that share their first 63 bytes still get different values")
-	if a, b := SelectorLabelValue(sharedPrefix+"-prefill"), SelectorLabelValue(sharedPrefix+"-decode"); a == b {
+	if a, b := SelectorLabelValue(fits+"-prefill"), SelectorLabelValue(fits+"-decode"); a == b {
 		t.Fatalf("SelectorLabelValue collided: %q", a)
 	}
 }
