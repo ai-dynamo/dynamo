@@ -3709,7 +3709,6 @@ dependencies = [
  "ndarray",
  "parking_lot",
  "rayon",
- "reqwest 0.12.28",
  "rmp-serde",
  "rstest 0.18.2",
  "serde",

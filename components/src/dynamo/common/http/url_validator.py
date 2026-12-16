@@ -82,6 +82,10 @@ def max_data_url_bytes() -> int:
 # Source: RFC1918 (private), RFC6598 (CGNAT), RFC5735 (loopback, link-local,
 # 0.0.0.0/8), RFC4193 (ULA), RFC4291 (IPv6 loopback / link-local), RFC6890
 # (reserved). Link-local 169.254/16 covers the AWS / OpenStack metadata IP.
+#
+# The Rust frontend must refuse every network and hostname listed here. Its
+# test test_python_worker_blocklists_are_refused reads this file
+# (lib/frontend/preprocessor/src/media/loader.rs).
 _BLOCKED_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),

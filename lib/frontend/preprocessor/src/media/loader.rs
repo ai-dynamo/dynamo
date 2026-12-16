@@ -1,14 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use anyhow::Result;
-use ipnet::IpNet;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::redirect::Policy;
 
 use dynamo_memory::nixl::NixlAgent;
 use dynamo_multimodal::MmError;
@@ -27,8 +22,6 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-
-const MAX_REDIRECTS: usize = 3;
 
 const IMAGE_FETCH_FAILED: &str = "Failed to fetch the image_url media";
 const IMAGE_DECODE_FAILED: &str =
@@ -72,70 +65,6 @@ pub fn max_data_url_bytes() -> usize {
             default
         }
     }
-}
-
-// IP ranges that must never be reachable from a user-controlled URL.
-// Source: RFC1918 (private), RFC6598 (CGNAT), RFC5735 (loopback, link-local,
-// 0.0.0.0/8), RFC4193 (ULA), RFC4291 (IPv6 loopback / link-local), RFC6890
-// (reserved). Link-local 169.254/16 covers the AWS / OpenStack metadata IP.
-//
-// Keep this list in sync with the Python counterpart
-// (components/src/dynamo/common/http/url_validator.py::_BLOCKED_IP_NETWORKS).
-static BLOCKED_IP_NETWORKS: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
-    [
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.0.0.0/24",
-        "192.0.2.0/24",
-        "192.168.0.0/16",
-        "198.18.0.0/15",
-        "198.51.100.0/24",
-        "203.0.113.0/24",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-        "255.255.255.255/32",
-        "::/128",
-        "::1/128",
-        "::ffff:0:0/96",
-        "fc00::/7",
-        "fe80::/10",
-        "ff00::/8",
-    ]
-    .iter()
-    .map(|s| s.parse().expect("invalid CIDR in BLOCKED_IP_NETWORKS"))
-    .collect()
-});
-
-// Hostnames we reject by literal match without any DNS lookup. Defends
-// against /etc/hosts tricks or malicious resolvers that alias metadata /
-// internal-service names to attacker IPs. Match is case-insensitive.
-//
-// Keep this list in sync with the Python counterpart
-// (components/src/dynamo/common/http/url_validator.py::_BLOCKED_HOSTS).
-static BLOCKED_HOSTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    [
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "metadata.google.internal",
-        "metadata.goog",
-        "kubernetes.default",
-        "kubernetes.default.svc",
-    ]
-    .iter()
-    .copied()
-    .collect()
-});
-
-/// Return `true` if `ip` falls inside any of the blocked ranges.
-pub(super) fn is_blocked_ip(ip: &IpAddr) -> bool {
-    BLOCKED_IP_NETWORKS.iter().any(|net| net.contains(ip))
 }
 
 /// Build a policy refusal that the HTTP service maps to 400.
@@ -381,185 +310,6 @@ impl MediaFetchClient {
             .fetch_prefix(url.as_str(), len, timeout)
             .await
             .map_err(fetch_error)
-    }
-}
-
-/// URL policy and HTTP client construction for a [`MediaFetcher`] configuration.
-pub trait MediaFetcherPolicy {
-    fn check_if_url_allowed(&self, url: &url::Url) -> Result<()>;
-
-    /// Full policy check: runs `check_if_url_allowed` and, for hostname
-    /// URLs, resolves DNS and checks each resulting IP against the blocked ranges.
-    fn check_if_url_allowed_with_dns(
-        &self,
-        url: &url::Url,
-    ) -> impl Future<Output = Result<()>> + Send;
-
-    /// Build a `reqwest::Client` that enforces this fetcher's policy on every
-    /// request *and* every redirect hop: blocklist DNS resolution, redirect
-    /// revalidation against `check_if_url_allowed`, and the configured
-    /// user-agent / timeout. Callers that want a single security contract
-    /// across every outbound HTTP request in the frontend should reuse this
-    /// — the connection pool stays warm and SSRF policy can't be bypassed.
-    fn build_http_client(&self) -> Result<reqwest::Client>;
-}
-
-impl MediaFetcherPolicy for MediaFetcher {
-    fn check_if_url_allowed(&self, url: &url::Url) -> Result<()> {
-        if !matches!(url.scheme(), "http" | "https" | "data") {
-            return Err(policy_rejection("Only HTTP(S) and data URLs are allowed").into());
-        }
-
-        if url.scheme() == "data" {
-            return Ok(());
-        }
-
-        if !self.allow_remote_urls {
-            return Err(policy_rejection(
-                "Remote media URLs are disabled (DYN_MM_ALLOW_REMOTE_URLS=0); \
-                 send the media inline as a data: URL instead",
-            )
-            .into());
-        }
-
-        let host = url
-            .host()
-            .ok_or_else(|| policy_rejection("URL has no host component"))?;
-
-        if !self.allow_direct_ip && !matches!(host, url::Host::Domain(_)) {
-            return Err(policy_rejection("Direct IP access is not allowed").into());
-        }
-        if !self.allow_direct_port && url.port().is_some() {
-            return Err(policy_rejection("Direct port access is not allowed").into());
-        }
-
-        // Host-level checks: blocked hostnames and IP literals in blocked
-        // ranges. DNS-resolved IPs are checked in `check_if_url_allowed_with_dns`.
-        if !self.allow_private_ips {
-            let ip_literal = match host {
-                url::Host::Domain(domain) => {
-                    let lowered = domain.trim_end_matches('.').to_ascii_lowercase();
-                    if BLOCKED_HOSTS.contains(lowered.as_str()) {
-                        return Err(policy_rejection(format!(
-                            "Host '{domain}' is blocked (resolves to internal service)"
-                        ))
-                        .into());
-                    }
-                    None
-                }
-                url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
-                url::Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
-            };
-            if let Some(ip) = ip_literal
-                && is_blocked_ip(&ip)
-            {
-                return Err(
-                    policy_rejection(format!("IP literal '{ip}' is in a blocked range")).into(),
-                );
-            }
-        }
-
-        if let Some(allowed_domains) = &self.allowed_media_domains
-            && let Some(host_str) = url.host_str()
-            && !allowed_domains.contains(host_str)
-        {
-            return Err(policy_rejection(format!(
-                "Host '{host_str}' is not in the allowed_media_domains list"
-            ))
-            .into());
-        }
-
-        Ok(())
-    }
-
-    async fn check_if_url_allowed_with_dns(&self, url: &url::Url) -> Result<()> {
-        self.check_if_url_allowed(url)?;
-
-        // Only hostnames need DNS resolution; IP-literal hosts were already
-        // checked against the blocklist above.
-        if self.allow_private_ips || url.scheme() == "data" {
-            return Ok(());
-        }
-        let Some(url::Host::Domain(host)) = url.host() else {
-            return Ok(());
-        };
-
-        let port = url.port_or_known_default().unwrap_or(0);
-        // A DNS lookup failure does not establish an SSRF policy violation.
-        // Fail closed and preserve the resolver error.
-        let iter = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| anyhow::anyhow!("Could not resolve host '{host}': {e}"))?;
-        for sock_addr in iter {
-            let ip = sock_addr.ip();
-            if is_blocked_ip(&ip) {
-                return Err(policy_rejection(format!(
-                    "Host '{host}' resolves to blocked IP '{ip}'"
-                ))
-                .into());
-            }
-        }
-        Ok(())
-    }
-
-    fn build_http_client(&self) -> Result<reqwest::Client> {
-        let fetcher_for_redirects = self.clone();
-        let redirect_policy = Policy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error(policy_rejection(format!(
-                    "too many redirects (max={MAX_REDIRECTS})"
-                )));
-            }
-            match fetcher_for_redirects.check_if_url_allowed(attempt.url()) {
-                Ok(()) => attempt.follow(),
-                Err(e) => attempt.error(e),
-            }
-        });
-
-        let mut builder = reqwest::Client::builder()
-            .user_agent(&self.user_agent)
-            .redirect(redirect_policy)
-            .dns_resolver(Arc::new(BlocklistResolver {
-                allow_private_ips: self.allow_private_ips,
-            }));
-
-        if let Some(timeout) = self.timeout {
-            builder = builder.timeout(timeout);
-        }
-
-        Ok(builder.build()?)
-    }
-}
-
-/// DNS resolver that filters out blocked IP ranges before reqwest sees them.
-///
-/// Attached to the shared `reqwest::Client` via `ClientBuilder::dns_resolver`.
-/// reqwest calls this for every hostname it needs to resolve — including
-/// redirect targets — so DNS rebinding can't slip a blocked IP past us:
-/// reqwest literally never learns about the blocked addresses.
-struct BlocklistResolver {
-    allow_private_ips: bool,
-}
-
-impl Resolve for BlocklistResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        let allow_private = self.allow_private_ips;
-        Box::pin(async move {
-            let iter = tokio::net::lookup_host((host.as_str(), 0_u16)).await?;
-            let addrs: Vec<SocketAddr> = if allow_private {
-                iter.collect()
-            } else {
-                iter.filter(|sa| !is_blocked_ip(&sa.ip())).collect()
-            };
-            if addrs.is_empty() {
-                return Err(Box::new(policy_rejection(format!(
-                    "no non-blocked addresses for host '{host}'"
-                )))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
     }
 }
 
@@ -1294,6 +1044,8 @@ mod tests {
 #[cfg(test)]
 mod tests_non_nixl {
     use super::*;
+    use std::collections::HashSet;
+    use std::net::IpAddr;
     use std::time::Duration;
 
     fn assert_invalid_argument_in_chain(error: &(dyn std::error::Error + 'static)) {
@@ -2021,6 +1773,49 @@ mod tests_non_nixl {
 
         let data_url = parse("data:image/png;base64,dGVzdA==");
         assert_eq!(fetcher.fetch(&data_url).await.unwrap(), b"test");
+    }
+
+    /// The Python workers fetch the media that the frontend passes through, so
+    /// the frontend must refuse everything they refuse: every network and
+    /// name in the blocklists of `url_validator.py`.
+    #[test]
+    fn test_python_worker_blocklists_are_refused() {
+        use dynamo_multimodal::fetch::is_blocked_ip;
+
+        /// The string literals of the Python assignment to `name`.
+        fn python_strings<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
+            let start = source
+                .find(&format!("\n{name}:"))
+                .unwrap_or_else(|| panic!("{name} is not assigned in url_validator.py"));
+            let block = &source[start..];
+            let block = &block[..block.find("\n)\n").expect("the assignment ends")];
+            let strings: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
+            assert!(!strings.is_empty(), "{name} holds no string literal");
+            strings
+        }
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../components/src/dynamo/common/http/url_validator.py"
+        );
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+
+        for network in python_strings(&source, "_BLOCKED_IP_NETWORKS") {
+            let network: ipnet::IpNet = network.parse().expect(network);
+            // The crate's ranges are whole networks too, so the two ends
+            // stand for the addresses between them.
+            for ip in [network.network(), network.broadcast()] {
+                assert!(is_blocked_ip(&ip), "{ip} of {network} is not blocked");
+            }
+        }
+
+        let fetcher = client(MediaFetcher::default());
+        for host in python_strings(&source, "_BLOCKED_HOSTS") {
+            let error = fetcher
+                .check_url(&parse(&format!("https://{host}/image.png")))
+                .expect_err(host);
+            assert!(is_policy_rejection(&error), "{host}: {error:#}");
+        }
     }
 
     /// The address ranges that `dynamo-multimodal` blocks and the former
