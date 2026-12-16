@@ -31,10 +31,13 @@ pub const KUBERNETES_SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 /// Kubernetes: the controller that manages a slice.
 pub const MANAGED_BY_LABEL: &str = "endpointslice.kubernetes.io/managed-by";
 
+/// The manager of the slices that Kubernetes makes for a Service's pods.
+const ENDPOINTSLICE_CONTROLLER: &str = "endpointslice-controller.k8s.io";
+
 /// The managers of the slices that Kubernetes' own controllers make for
-/// local Services.
+/// local Services: from their pods, and mirrored from their Endpoints.
 const KUBERNETES_SLICE_MANAGERS: [&str; 2] = [
-    "endpointslice-controller.k8s.io",
+    ENDPOINTSLICE_CONTROLLER,
     "endpointslicemirroring-controller.k8s.io",
 ];
 
@@ -49,14 +52,15 @@ pub fn imported_selector() -> Selector {
     .into()
 }
 
-/// Label selector for the slices that Kubernetes' own controllers make for
-/// `service` in this cluster: the slices [`imported_selector`] leaves out.
+/// Label selector for the slices that Kubernetes makes for the pods of
+/// `service` in this cluster, which [`imported_selector`] leaves out. Slices
+/// mirrored from hand-made Endpoints are left out: they can list any address.
 pub fn local_selector(service: &str) -> Selector {
     Selector::from_iter([
         Expression::Equal(KUBERNETES_SERVICE_NAME_LABEL.to_owned(), service.to_owned()),
-        Expression::In(
+        Expression::Equal(
             MANAGED_BY_LABEL.to_owned(),
-            KUBERNETES_SLICE_MANAGERS.map(str::to_owned).into(),
+            ENDPOINTSLICE_CONTROLLER.to_owned(),
         ),
     ])
 }
@@ -420,14 +424,12 @@ mod tests {
             ])
         };
         let selector = local_selector("global-router");
-        for manager in KUBERNETES_SLICE_MANAGERS {
-            assert!(
-                selector.matches(&labels("global-router", manager)),
-                "{manager}"
-            );
-            assert!(!selector.matches(&labels("echo", manager)), "{manager}");
-        }
-        // An import never matches, however it names its Service.
+        assert!(selector.matches(&labels("global-router", ENDPOINTSLICE_CONTROLLER)));
+        assert!(!selector.matches(&labels("echo", ENDPOINTSLICE_CONTROLLER)));
+        // Nor do slices mirrored from Endpoints, or imports, however they name
+        // the Service.
+        let mirrored = "endpointslicemirroring-controller.k8s.io";
+        assert!(!selector.matches(&labels("global-router", mirrored)));
         assert!(!selector.matches(&labels("global-router", SLICE_MANAGER)));
         assert!(!selector.matches(&labels("derived-global-router", SLICE_MANAGER)));
     }

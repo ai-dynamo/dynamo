@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Router replicas for `GET /routers`, which the Global Discovery Service
-//! serves to PoolRelays: those in this cluster from the router Service's own
-//! EndpointSlices, and those in other clusters from the EndpointSlices that
-//! MCS imports. Router replicas find each other through the Dynamo runtime,
-//! not through this.
+//! serves to PoolRelays, from the EndpointSlices that MCS imports, and, once
+//! an import names this cluster, those here from the router Service's own.
+//! Router replicas find each other through the Dynamo runtime, not through
+//! this.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -136,16 +136,25 @@ fn exact_if_both(first: Completeness, second: Completeness) -> Completeness {
 /// imports from here stay out while MCS cannot update them.
 #[derive(Debug, Default)]
 struct LocalCluster {
-    names: Mutex<BTreeSet<String>>,
+    names: Mutex<Names>,
     /// Set once the wait for a first name is logged.
     waiting: AtomicBool,
 }
 
+#[derive(Debug, Default)]
+struct Names {
+    /// Every name learned, kept until the service restarts.
+    learned: BTreeSet<String>,
+    /// The name the replicas here were last listed under.
+    listed_as: Option<String>,
+}
+
 impl LocalCluster {
-    /// Once this cluster has a name, the replicas here under its first name,
-    /// as their imports from it are named, and the imports from other
-    /// clusters. Until then, the imports alone, so that learning a name does
-    /// not rename a replica that PoolRelays already stream to.
+    /// Once this cluster has a name, the replicas here, named as their imports
+    /// are now (the first name, sorted, when two implementations import them),
+    /// and the imports from other clusters. While no import matches a replica
+    /// here, the last name used stays; before any did, the imports alone, so
+    /// learning a name renames no replica that PoolRelays already stream to.
     fn merge<'a>(
         &self,
         imported: impl IntoIterator<Item = &'a RouterReplica>,
@@ -157,9 +166,14 @@ impl LocalCluster {
             .into_iter()
             .filter_map(|replica| Some((source_cluster(replica)?, replica)))
             .collect();
+        let matching: BTreeSet<&str> = imported
+            .iter()
+            .filter(|(_, replica)| urls.contains(&replica.url))
+            .map(|(cluster, _)| *cluster)
+            .collect();
         let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-        for (cluster, replica) in &imported {
-            if urls.contains(&replica.url) && names.insert((*cluster).to_owned()) {
+        for &cluster in &matching {
+            if names.learned.insert(cluster.to_owned()) {
                 tracing::info!(
                     cluster,
                     "MCS names this cluster {cluster}: its router replicas are listed from the \
@@ -167,7 +181,18 @@ impl LocalCluster {
                 );
             }
         }
-        let Some(name) = names.first() else {
+        if let Some(&first) = matching.first()
+            && names.listed_as.as_deref() != Some(first)
+            && let Some(before) = names.listed_as.replace(first.to_owned())
+        {
+            tracing::info!(
+                before,
+                now = first,
+                "the router replicas here are now listed as {first}/<pod>, not {before}/<pod>, \
+                 as MCS names their imports"
+            );
+        }
+        let Some(name) = names.listed_as.as_deref() else {
             if !local.is_empty() && !self.waiting.swap(true, Ordering::Relaxed) {
                 tracing::info!(
                     "no import names this cluster yet: its router replicas are listed from their \
@@ -188,7 +213,7 @@ impl LocalCluster {
             .chain(
                 imported
                     .into_iter()
-                    .filter(|(cluster, _)| !names.contains(*cluster))
+                    .filter(|(cluster, _)| !names.learned.contains(*cluster))
                     .map(|(_, replica)| replica.clone()),
             )
             .collect()
@@ -206,8 +231,9 @@ fn source_cluster(replica: &RouterReplica) -> Option<&str> {
 }
 
 /// The merged lists as one watch stream. It starts once both streams have,
-/// and turns each of their events into the changes it makes to the merged
-/// list. Router replicas number in the tens, so each event merges again.
+/// ends when either does, and turns each of their events into the changes it
+/// makes to the merged list. Router replicas number in the tens, so each
+/// event merges again.
 fn merged_watch(
     imported: WatchStream<RouterReplica, RouterReplicaId>,
     local: WatchStream<RouterReplica, RouterReplicaId>,
@@ -215,12 +241,16 @@ fn merged_watch(
 ) -> WatchStream<RouterReplica, RouterReplicaId> {
     Box::pin(async_stream::stream! {
         let mut events = futures::stream::select(
-            imported.map(|event| (IMPORTED, event)),
-            local.map(|event| (LOCAL, event)),
+            imported
+                .map(|event| Some((IMPORTED, event)))
+                .chain(futures::stream::iter([None])),
+            local
+                .map(|event| Some((LOCAL, event)))
+                .chain(futures::stream::iter([None])),
         );
         let mut lists = [Listed::default(), Listed::default()];
         let mut shown: Option<HashMap<RouterReplicaId, RouterReplica>> = None;
-        while let Some((side, event)) = events.next().await {
+        while let Some(Some((side, event))) = events.next().await {
             let event = match event {
                 Ok(event) => event,
                 Err(error) => {
@@ -764,16 +794,26 @@ mod tests {
     }
 
     #[test]
-    fn both_names_of_a_cluster_that_two_implementations_import_stay_out() {
+    fn the_routers_here_take_the_first_name_their_imports_have_now() {
         let cluster = LocalCluster::default();
-        let imported = [
+        let here = [replica("global-router-0", "10.42.0.5")];
+        // Two implementations import this cluster, under two names.
+        let both = [
             replica("ohio/global-router-0", "10.42.0.5"),
             replica("aws-ohio/global-router-0", "10.42.0.5"),
         ];
-        let here = [replica("global-router-0", "10.42.0.5")];
         assert_eq!(
-            merged(cluster.merge(&imported, &here)),
+            merged(cluster.merge(&both, &here)),
             pairs([("aws-ohio/global-router-0", "http://10.42.0.5:50051/")])
+        );
+        // The one that names it aws-ohio is removed: the router takes the
+        // other name, as in a service that starts now.
+        let after = [replica("ohio/global-router-0", "10.42.0.5")];
+        let expected = pairs([("ohio/global-router-0", "http://10.42.0.5:50051/")]);
+        assert_eq!(merged(cluster.merge(&after, &here)), expected);
+        assert_eq!(
+            merged(LocalCluster::default().merge(&after, &here)),
+            expected
         );
     }
 
@@ -787,7 +827,7 @@ mod tests {
             Arc::default(),
         );
         // A change shows at once, so a missing event fails rather than waits.
-        let mut next = move || watch.next().now_or_never().flatten();
+        let mut next = || watch.next().now_or_never().flatten();
         let resync = |items, completeness| {
             WatchEvent::Resync(Snapshot {
                 items,
@@ -845,6 +885,37 @@ mod tests {
             Some(Ok(WatchEvent::Removed(removed))) if removed == id("ohio/global-router-0")
         ));
         assert!(next().is_none());
+
+        // A list turns complete, then the other turns partial: each shows,
+        // with no change to the routers.
+        local_events
+            .unbounded_send(resync(
+                vec![replica("global-router-1", "10.42.0.6")],
+                Completeness::Exact,
+            ))
+            .unwrap();
+        assert!(matches!(
+            next(),
+            Some(Ok(WatchEvent::Resync(snapshot))) if snapshot.completeness == Completeness::Exact
+        ));
+        imported_events
+            .unbounded_send(resync(
+                vec![
+                    replica("ohio/global-router-0", "10.42.0.5"),
+                    replica("west/global-router-0", "10.43.0.5"),
+                ],
+                Completeness::Estimated,
+            ))
+            .unwrap();
+        assert!(matches!(
+            next(),
+            Some(Ok(WatchEvent::Resync(snapshot)))
+                if snapshot.completeness == Completeness::Estimated
+        ));
+        assert!(next().is_none());
+        // Either list ending ends the merged one.
+        drop(local_events);
+        assert!(matches!(watch.next().now_or_never(), Some(None)));
     }
 
     #[tokio::test]
