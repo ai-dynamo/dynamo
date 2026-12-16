@@ -217,6 +217,54 @@ import { SlimeRoutingChart } from "@/components/SlimeRoutingChart";
 <SlimeRoutingChart />
 ```
 
+### NemoRLLoop
+
+On the NeMo RL Integration overview only. It takes no props and renders its own
+styles from `NemoRLLoopStyles.tsx`. It lists the integration's parts, then steps
+from the two-box RL loop to NeMo RL with `policy.generation.dynamo: true`. The
+last step switches between NeMo RL alone and NeMo RL with Dynamo and lists what
+changes. It names no platform. Its numbers follow the NeMo RL tutorial pages.
+
+```mdx
+import { NemoRLLoop } from "@/components/NemoRLLoop";
+
+<NemoRLLoop />
+```
+
+### NemoRLPlatformMap
+
+On the NeMo RL Integration overview only. It takes no props and renders its own
+styles from `NemoRLPlatformMapStyles.tsx`. It draws the Ray cluster that the
+tutorial's training job runs, in `NemoRLRound`'s arrangement, and a platform
+toggle redraws what surrounds it on Kubernetes, on Slurm, and on one machine:
+what you run, what starts the cluster, where the files live, and where the log
+goes. Play walks through that platform's launch steps. Its facts follow the
+NeMo RL tutorial pages, so update the component when they change.
+
+```mdx
+import { NemoRLPlatformMap } from "@/components/NemoRLPlatformMap";
+
+<NemoRLPlatformMap />
+```
+
+### NemoRLRound
+
+On the NeMo RL Integration overview only. It takes no props and renders its own
+styles from `NemoRLRoundStyles.tsx`. Owner cards for Dynamo, NeMo RL, and Ray sit
+above a diagram of the Ray cluster, and Play animates one GRPO step of the
+tutorial's run: rollouts through the Dynamo frontend's KV router to two vLLM
+engines, scoring, training while the engines generate the next batch, and the
+NCCL weight sync that empties the engines' KV caches. A counter steps through the
+run's 25 steps with each step's real mean reward. It names no platform. Its
+numbers follow the NeMo RL tutorial pages, so update the component when the
+tutorial's run changes.
+
+```mdx
+import { NemoRLRound } from "@/components/NemoRLRound";
+
+<NemoRLRound />
+```
+
 ## Generated Modules
 
 `nightly-selector-data.generated.ts` is gitignored and rebuilt by the docs

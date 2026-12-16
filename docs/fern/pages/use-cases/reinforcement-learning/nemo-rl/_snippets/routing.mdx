@@ -1,0 +1,25 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+subtitle: How the NeMo RL run routes rollouts; shared by the NeMo RL Kubernetes, Slurm, and single-machine pages
+---
+
+The frontend routes with Dynamo's KV router (`router_mode: kv`). The engines publish their KV-cache events through NATS, so the router knows which prompt blocks each engine has cached, and it weighs a request's cached blocks on each engine against each engine's load.
+
+In the validated runs, the cached blocks that the router found were almost always the start of the prompt. Each finished request's log line records them as `overlap_blocks`. In the Kubernetes run:
+
+```bash
+grep 'route request completed' nemo-rl-grpo.log | grep -o 'overlap_blocks=[0-9]*' | sort | uniq -c
+```
+
+```text
+    246 overlap_blocks=0
+  12996 overlap_blocks=2
+     20 overlap_blocks=3
+     21 overlap_blocks=4
+     19 overlap_blocks=5
+      1 overlap_blocks=6
+      9 overlap_blocks=7
+```
+
+Every prompt starts with the same chat template and instructions, 2 blocks that both engines hold. A prompt's 16 answers are requested at the same time, before either engine has cached the rest of that prompt, and NeMo RL resets the engines' prefix caches after each weight update. So the router could rarely match more than those 2 blocks, and it mostly balanced the load. These pages don't compare KV-aware routing with other modes. To try one, add an override such as `policy.generation.dynamo_cfg.frontend_args.router_mode=round-robin` to the training command. To decide whether KV-aware routing suits your rollouts, see [KV-Aware Load Balancing for RL Rollouts](../../routing.md).

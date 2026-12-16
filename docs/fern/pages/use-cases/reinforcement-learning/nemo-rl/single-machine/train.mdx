@@ -1,0 +1,142 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Train with NeMo RL and Dynamo on One Machine
+subtitle: Run a NeMo RL GRPO job in one Docker container that starts its own Ray cluster and Dynamo frontend
+---
+
+On one machine, nothing starts a Ray cluster for NeMo RL. The NeMo RL driver finds none, so it starts one inside its container, with the container's GPUs, and runs training on it. When the driver exits, Ray and the container stop.
+
+The training command runs NeMo RL's GRPO training with `policy.generation.dynamo: true`. The NeMo RL driver starts etcd, NATS, and a Dynamo frontend with the KV router, and NeMo RL's two vLLM engines register with the frontend, so starting the container starts both Dynamo and training. The Megatron Core trainer has the third GPU to itself: NeMo RL doesn't let the engines share the trainer's GPUs with `dynamo: true`. Each training step trains the policy on a batch of rollouts that came through the Dynamo frontend, then sends the new weights to both engines over NCCL. Meanwhile, the engines generate the next step's batch.
+
+## Prerequisites
+
+- Complete [Installation and Setup](installation.mdx). The commands use its `IMAGE` and `DATA_DIR` variables. In a new shell, set them again.
+- Have 3 free GPUs on the machine.
+
+## Start Training
+
+<Steps toc={true}>
+  <Step title="Start the container" id="start-the-container">
+
+Start the training run in a container in the background:
+
+```bash
+docker run -d --name nemo-rl-grpo \
+  --gpus 3 --shm-size=64g --ulimit memlock=-1 \
+  -v "$DATA_DIR:/data" \
+  -e HF_HOME=/data/hf-home \
+  -e VLLM_CACHE_ROOT=/data/vllm-cache \
+  -e PYTHONUNBUFFERED=1 \
+  -e RAY_DEDUP_LOGS=0 \
+  -w /opt/nemo-rl \
+  "$IMAGE" \
+  /opt/nemo_rl_venv/bin/python examples/run_grpo_single_controller.py \
+    --config examples/configs/grpo_math_1B_dynamo_single_controller.yaml \
+    cluster.gpus_per_node=3 \
+    policy.generation.colocated.resources.gpus_per_node=2 \
+    grpo.max_num_steps=25 \
+    logger.monitor_gpus=false
+```
+
+- `--gpus 3` gives the container the machine's first 3 GPUs: 1 for the Megatron Core trainer and 1 for each vLLM engine. To pick others, use `--gpus '"device=4,5,6"'`.
+- `--shm-size=64g` sets the size of `/dev/shm`, the shared memory that NCCL, vLLM, and Ray's object store use, as NeMo RL's own Docker instructions do. `--ulimit memlock=-1` lets NCCL lock memory.
+- `-v "$DATA_DIR:/data"` mounts the data directory at `/data`.
+- `HF_HOME` reads the model and dataset from the data directory, and `VLLM_CACHE_ROOT` keeps vLLM's compile cache there.
+- `PYTHONUNBUFFERED=1` prints each log line when it's written, and `RAY_DEDUP_LOGS=0` prints the identical lines of both engines instead of one.
+- `-w /opt/nemo-rl` starts the command in NeMo RL's source directory, because NeMo RL's configs use paths relative to it.
+- The arguments after the image are the training command.
+
+<Markdown src="../_snippets/run-config.mdx" />
+
+  </Step>
+  <Step title="Follow the training log" id="follow-the-training-log">
+
+Stream the container's log:
+
+```bash
+docker logs -f nemo-rl-grpo 2>&1 | grep -v 'request_id='
+```
+
+The frontend and both engines log several lines for every rollout request, about 92,000 of the run's 95,000 lines. Each of those lines has a `request_id`, so `grep -v` hides them. `docker logs -f` returns when the container stops.
+
+First, NeMo RL finds no Ray cluster, so it starts one in the container with the container's 3 GPUs:
+
+```text
+INFO:nemo_rl.distributed.virtual_cluster:virtual_cluster.py:544: Started local cluster with tag 'nrl_tag_ALL': {... 'GPU': 3.0, ...}
+```
+
+<Markdown src="../_snippets/log-walkthrough.mdx" />
+
+When the training command exits, Ray and the container stop. The run takes about 16 minutes on H100 GPUs, from `docker run` to the container's exit.
+
+  </Step>
+  <Step title="Check the exit code and save the log" id="check-the-exit-code-and-save-the-log">
+
+`docker wait` prints the container's exit code once it stops, `0` when training succeeded:
+
+```bash
+docker wait nemo-rl-grpo
+```
+
+```text
+0
+```
+
+The checks in [Verify the Run](#verify-the-run) read the driver log as `nemo-rl-grpo.log`. Save it from the container's log:
+
+```bash
+docker logs nemo-rl-grpo > nemo-rl-grpo.log 2>&1
+```
+
+  </Step>
+</Steps>
+
+## Verify the Run
+
+<Markdown src="../_snippets/check-run.mdx" />
+
+## Routing
+
+<Markdown src="../_snippets/routing.mdx" />
+
+## Clean Up
+
+Remove the stopped container:
+
+```bash
+docker rm nemo-rl-grpo
+```
+
+To free the disk, delete the data directory. Its files belong to `root`, so delete them from a container:
+
+```bash
+docker run --rm -v "$DATA_DIR:/data" "$IMAGE" bash -c 'rm -rf /data/*'
+rmdir "$DATA_DIR"
+```
+
+To train again instead, remove the container and start it again. The next run reuses the converted model and vLLM's compile cache in the data directory.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `docker run` fails with `could not select device driver "" with capabilities: [[gpu]]` | Docker can't give containers GPUs. Install the NVIDIA Container Toolkit and configure Docker to use it. |
+| `docker run` fails with `Conflict. The container name "/nemo-rl-grpo" is already in use` | A container from an earlier run still exists. Remove it with `docker rm nemo-rl-grpo`. |
+| The run fails with `FileNotFoundError: Prompt file examples/prompts/cot.txt not found` | The training command didn't start in NeMo RL's source directory. Keep `-w /opt/nemo-rl` in the `docker run` command. |
+| The run fails with `Dynamo frontend did not see every vLLM engine within 600s` | An engine didn't register with the frontend in time. Look for the engine's error earlier in the log. If the engines were still loading, raise `policy.generation.dynamo_cfg.startup_timeout_s`. |
+| The run fails with `policy.generation.dynamo=true requires non-colocated generation` | The engines can't share the trainer's GPUs with `dynamo: true`. Keep `policy.generation.colocated.enabled` at `false`, its value in the config. |
+| The run fails with `policy.generation.dynamo=true does not serve NeMo-Gym rollouts yet` | The config uses NeMo Gym environments, which the frontend doesn't serve. Use a config without NeMo Gym, or set `policy.generation.dynamo=false`. |
+
+## Current Limitations
+
+<Markdown src="../_snippets/limitations.mdx" access="On one machine, `docker run` publishes none of their ports, so only processes on the machine can reach them." />
+
+## Next Steps
+
+- **Compare routing.** Run again with `policy.generation.dynamo_cfg.frontend_args.router_mode=round-robin` added to the training command, and compare the step times. See [Routing](#routing).
+- **Add engines.** Raise `policy.generation.colocated.resources.gpus_per_node` and `cluster.gpus_per_node` by the same number, and give the container that many more GPUs with `--gpus`.
+- **Allow longer answers.** Raise `policy.max_total_sequence_length` so that fewer answers stop at the token limit.
+- **Keep the trained model.** Set `checkpointing.enabled=true` and `checkpointing.checkpoint_dir` to a directory on `/data`. The SingleController config saves after every step, so raise `checkpointing.save_period` to save less often.
+- **Train on more machines.** Run the same training command on [Slurm](../slurm/installation.mdx) or [Kubernetes](../kubernetes/installation.mdx), which start a Ray cluster across nodes for NeMo RL.
+- **Read NeMo RL's guide.** NeMo RL's [Dynamo generation guide](https://github.com/NVIDIA-NeMo/RL/blob/d51b2842e87403b4d1fbd008d28cd52694ced487/docs/guides/dynamo-generation.md) lists every `dynamo_cfg` key and the settings that `dynamo: true` doesn't support.

@@ -1,0 +1,94 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Install and Set Up NeMo RL with Dynamo on One Machine
+subtitle: Get the NeMo RL image and stage the model and dataset in a directory on a machine with 3 GPUs
+---
+
+## Prerequisites
+
+- A Linux machine with at least 3 free NVIDIA H100 or H200 GPUs, NVIDIA driver 580 or later, 64 GiB of free memory or more, and about 100 GB of free disk for the model, the dataset, and caches, plus room for the image. The validated run peaked at 51 GB of memory.
+- [Docker](https://docs.docker.com/engine/install/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), so that containers can use the GPUs
+- A container registry, and [Docker Buildx](https://docs.docker.com/build/install-buildx/) if you build the NeMo RL image yourself
+
+You don't need Kubernetes, Slurm, or a separate Dynamo or Ray installation. NeMo RL starts a Ray cluster and Dynamo inside its container.
+
+## Build the NeMo RL Image
+
+The training run uses a NeMo RL image that supports the `dynamo: true` setting. Set `IMAGE` to the image's name in a registry that the machine can pull from:
+
+```bash
+export IMAGE=<registry>/nemo-rl:d51b2842-dynamo
+```
+
+If that image exists already, for example because you built it for the [Kubernetes](../kubernetes/installation.mdx) or [Slurm](../slurm/installation.mdx) tutorial, skip to [Pull the Image](#pull-the-image). Otherwise, build and push it. If you build on the GPU machine itself, you can replace `--push` with `--load` to keep the image in the machine's Docker instead, and skip the pull.
+
+<Markdown src="../_snippets/build-image.mdx" />
+
+## Pull the Image
+
+Pull the image on the GPU machine:
+
+```bash
+docker pull "$IMAGE"
+```
+
+The image is 17 GB compressed. Pulling it took about 20 minutes in the validation run.
+
+## Choose a Data Directory
+
+The containers mount one directory at `/data` for the model, the dataset, NeMo RL's converted copy of the model, and vLLM's compile cache. Pick a directory on a fast local disk:
+
+```bash
+export DATA_DIR="$HOME/nemo-rl-data"
+mkdir -p "$DATA_DIR"
+```
+
+The image runs as `root`, so the files that the containers write to `DATA_DIR` belong to `root`.
+
+## Download the Model and Dataset
+
+The training run reads Qwen2.5-1.5B and the prepared OpenMathInstruct-2 dataset from the Hugging Face cache in the data directory, `$DATA_DIR/hf-home`. If the directory has them already, for example from an earlier run, skip to [Next Steps](#next-steps). Otherwise, download them in a container:
+
+<Accordion title="Download the model and dataset" defaultOpen={true}>
+
+Run NeMo RL's Python in the image. It fills the Hugging Face cache on the data directory:
+
+1. Downloads `Qwen/Qwen2.5-1.5B`.
+2. Loads the `train_1M` split of `nvidia/OpenMathInstruct-2` with NeMo RL's own dataset class, which also splits off 5% of the problems, as the training run does. The training run then finds the prepared dataset in the cache instead of preparing it while it holds its GPUs.
+
+```bash
+docker run --rm -v "$DATA_DIR:/data" -e HF_HOME=/data/hf-home "$IMAGE" \
+  /opt/nemo_rl_venv/bin/python -c '
+from huggingface_hub import snapshot_download
+from nemo_rl.data.datasets.response_datasets.openmathinstruct2 import OpenMathInstruct2Dataset
+
+snapshot_download("Qwen/Qwen2.5-1.5B")
+data = OpenMathInstruct2Dataset(split="train_1M", split_validation_size=0.05, seed=42)
+print(f"OpenMathInstruct-2: {len(data.dataset):,} training and {len(data.val_dataset):,} held-out problems")
+'
+```
+
+The download needs no GPU. The model downloads in about a minute. The dataset takes about 10 minutes, because `datasets` downloads and prepares all four splits of OpenMathInstruct-2, about 38 GB, to load one. The command ends by printing the number of problems in the training split and in the 5% split off from it:
+
+```text
+OpenMathInstruct-2: 950,000 training and 50,000 held-out problems
+```
+
+</Accordion>
+
+## Included in the Image
+
+<Markdown src="../_snippets/image-contents.mdx" />
+
+NeMo RL starts its Ray cluster from the image's own Ray installation, so you don't need Ray on the machine.
+
+The single-machine tutorial was validated with this image on H100 80 GB GPUs by running its two container commands as Kubernetes Pods on AKS: the same image, environment variables, working directory, and command, with a 64 GiB `/dev/shm` in place of `--shm-size` and no CPU or memory limit. The `docker run` commands themselves weren't run.
+
+## Hugging Face Access
+
+The download fetches the public `Qwen/Qwen2.5-1.5B` model and `nvidia/OpenMathInstruct-2` dataset, so it needs no token. For a gated model, `export HF_TOKEN=<token>` and add `-e HF_TOKEN` to the download and training containers' `docker run` commands.
+
+## Next Steps
+
+[Train with NeMo RL on one machine](train.mdx) to run GRPO with rollouts served by Dynamo.

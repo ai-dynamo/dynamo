@@ -1,0 +1,91 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+subtitle: Checks on a finished NeMo RL run; shared by the NeMo RL Kubernetes, Slurm, and single-machine pages
+---
+
+These checks read the driver log that you saved as `nemo-rl-grpo.log`.
+
+<Steps toc={true}>
+  <Step title="Check the training reward" id="check-the-training-reward">
+
+Print the mean reward and the `gen_kl_error` of each step:
+
+```bash
+sed -n -E "s/.*step_metrics=.*'gen_kl_error': ([0-9.e-]+),.*'reward': ([0-9.]+),.*/\2 \1/p" nemo-rl-grpo.log \
+  | awk '{ printf "step %2d: reward %.3f, gen_kl_error %.5f\n", NR, $1, $2 }'
+```
+
+```text
+step  1: reward 0.072, gen_kl_error 0.00062
+step  2: reward 0.088, gen_kl_error 0.00060
+step  3: reward 0.080, gen_kl_error 0.00064
+step  4: reward 0.081, gen_kl_error 0.00068
+step  5: reward 0.066, gen_kl_error 0.00070
+step  6: reward 0.049, gen_kl_error 0.00075
+step  7: reward 0.083, gen_kl_error 0.00073
+step  8: reward 0.051, gen_kl_error 0.00134
+step  9: reward 0.119, gen_kl_error 0.00102
+step 10: reward 0.145, gen_kl_error 0.00102
+step 11: reward 0.260, gen_kl_error 0.00209
+step 12: reward 0.157, gen_kl_error 0.00142
+step 13: reward 0.146, gen_kl_error 0.00093
+step 14: reward 0.176, gen_kl_error 0.00078
+step 15: reward 0.152, gen_kl_error 0.00090
+step 16: reward 0.242, gen_kl_error 0.00086
+step 17: reward 0.328, gen_kl_error 0.00081
+step 18: reward 0.285, gen_kl_error 0.00083
+step 19: reward 0.343, gen_kl_error 0.00097
+step 20: reward 0.182, gen_kl_error 0.00093
+step 21: reward 0.164, gen_kl_error 0.00096
+step 22: reward 0.238, gen_kl_error 0.00071
+step 23: reward 0.338, gen_kl_error 0.00076
+step 24: reward 0.191, gen_kl_error 0.00074
+step 25: reward 0.305, gen_kl_error 0.00098
+```
+
+An answer scores 1 when the answer in its `\boxed{}` matches the reference answer, and 0 otherwise. Sampling is random, so your values will differ from these, which come from the validated Kubernetes run. There, the mean reward rose from about 0.08 in the first 3 steps to about 0.28 in the last 3, with large swings between steps. The validated single-machine run went from about 0.08 to about 0.25. Qwen2.5-1.5B is a base model, and many of its answers run out of tokens: the config allows 512 tokens for a prompt and its answer together, and in the Kubernetes run 60% to 68% of the answers reached that limit in steps 1 to 8, against 44% to 54% in steps 23 to 25.
+
+In both validated runs, `gen_kl_error` stayed between 0.0006 and 0.0015 on 24 of the 25 steps. NeMo RL's CI requires its Dynamo test, a 2-step run of a smaller model, to stay below 0.002. Step 11 went over that in both runs, at 0.0021 and 0.0027. Engines that kept generating with old weights would make the value grow from step to step.
+
+  </Step>
+  <Step title="Check that the engines received every update" id="check-that-the-engines-received-every-update">
+
+Count the weight updates from the trainer to the engines:
+
+```bash
+grep -c '_sync_weights: sync done' nemo-rl-grpo.log
+```
+
+```text
+26
+```
+
+The trainer sends its weights to both engines once before the first rollout and once after each of the 25 steps, in about 0.11 seconds each.
+
+  </Step>
+  <Step title="Check that Dynamo routed the rollouts" id="check-that-dynamo-routed-the-rollouts">
+
+The frontend logs one `Selected worker` line for each request that it routes. Count them for each engine:
+
+```bash
+grep 'Selected worker' nemo-rl-grpo.log | grep -o 'worker_id=[0-9]*' | sort | uniq -c
+```
+
+```text
+   6549 worker_id=7220855501956877835
+   6763 worker_id=7220855501956877837
+```
+
+The router sent 13,312 requests, or 26 batches of 512, to the two engines. The engines generate one batch ahead of training, so the batch for a 26th step was done when training stopped. Then check that the router applied the engines' KV-cache events without errors:
+
+```bash
+grep 'router applied KV events' nemo-rl-grpo.log
+```
+
+```text
+  [Dynamo] router applied KV events: {"allocation_failed": 0.0, "block_not_found": 0.0, "capacity_exhausted": 0.0, "indexer_invariant_violation": 0.0, "invalid_block": 0.0, "ok": 270223.0, "ownership_degree_overflow": 0.0, "parent_block_not_found": 0.0, "unsupported_residency_domain": 0.0}
+```
+
+  </Step>
+</Steps>

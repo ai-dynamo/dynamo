@@ -136,7 +136,7 @@ Verify that every data-parallel shard receives the same trainer step, old cache 
 
 NeMo RL records a fixed vLLM fleet, creates one trainer-plus-inference NCCL world, drains generation, applies the checkpoint to every engine, clears cache state in a separate pause phase, and resumes only after the framework collects all results.
 
-This path prevents a dead or replaced worker from silently joining with initial weights, but it is not elastic and has no fleet-wide rollback. Keep the rollout phase gated after any worker, refit, cache, or resume failure. See [Train with NeMo RL on KubeRay](nemo-rl/train.mdx#check-that-the-engines-received-every-update).
+This path prevents a dead or replaced worker from silently joining with initial weights, but it is not elastic and has no fleet-wide rollback. Keep the rollout phase gated after any worker, refit, cache, or resume failure. See [Train with NeMo RL on KubeRay](nemo-rl/kubernetes/train.mdx#check-that-the-engines-received-every-update).
 
 ## Keep Cache and Version State Correct
 
