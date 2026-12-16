@@ -280,6 +280,14 @@ class KimiK3PromptRenderer:
         template_messages = _normalize_kimi_k3_messages(
             _normalize_messages_for_template(messages, self._tokenizer)
         )
+        result_indices = request.get("positional_tool_result_indices")
+        has_result_indices = (
+            bool(result_indices) and request.get("positional_tool_history") is not None
+        )
+        truncation = template_kwargs.get("truncation")
+        if has_result_indices:
+            # Validate the complete history before shortening the rendered prompt.
+            template_kwargs["truncation"] = False
         try:
             rendered = self._tokenizer.apply_chat_template(
                 template_messages, **template_kwargs
@@ -287,10 +295,7 @@ class KimiK3PromptRenderer:
         except (TemplateError, TypeError) as exc:
             raise PreprocessError(str(exc)) from exc
         token_ids = _normalize_prompt_token_ids(rendered)
-        # Rust sends the corrections with the positional history it computed them
-        # from, and preprocessing renders that history.
-        result_indices = request.get("positional_tool_result_indices")
-        if result_indices and request.get("positional_tool_history") is not None:
+        if has_result_indices:
             token_ids = _apply_kimi_k3_tool_result_indices(
                 self._tokenizer,
                 token_ids,
@@ -298,6 +303,10 @@ class KimiK3PromptRenderer:
                 result_count=sum(
                     message.get("role") == "tool" for message in template_messages
                 ),
+            )
+            template_kwargs["truncation"] = truncation
+            token_ids = _truncate_prompt_token_ids(
+                self._tokenizer, token_ids, template_kwargs
             )
         return RenderedPrompt(token_ids)
 

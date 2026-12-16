@@ -5463,6 +5463,8 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             # Rust sorts reversed results into call order, so nothing is corrected.
             ("reversed", ["a", "b"], None, ["1", "2"]),
             ("missing_index", ["b"], [[0, 2]], None),
+            ("truncated_prefix", ["b"], [[1, 2]], []),
+            ("truncated_suffix", ["b"], [[1, 2]], ["2"]),
         ],
     )
     def test_kimi_k3_tool_result_keeps_call_index(
@@ -5474,6 +5476,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             """Encodes like K3: one id per character, tag delimiters special."""
 
             chat_template = None
+            truncation_side = "left" if profile == "truncated_suffix" else "right"
 
             def convert_tokens_to_ids(self, tokens):
                 return [{"<|open|>": open_id, "<|sep|>": sep_id}[t] for t in tokens]
@@ -5507,6 +5510,11 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                         if message["role"] == "assistant":
                             tool_index = 0
                         ids += self.tag(f'message role="{message["role"]}"')
+                if kwargs.get("truncation") and len(ids) > kwargs["max_length"]:
+                    limit = kwargs["max_length"]
+                    return (
+                        ids[-limit:] if self.truncation_side == "left" else ids[:limit]
+                    )
                 return ids
 
         calls = [
@@ -5536,6 +5544,24 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             request["positional_tool_result_indices"] = result_indices
 
         tokenizer = SegmentTokenizer()
+        if profile.startswith("truncated_"):
+            first_turn = [
+                {"role": "user", "content": "Read one file"},
+                {"role": "assistant", "content": None, "tool_calls": calls[:1]},
+                {"role": "tool", "tool_call_id": "a", "content": "first result"},
+            ]
+            request["messages"] = first_turn + request["messages"]
+            request["positional_tool_history"] = (
+                first_turn + request["positional_tool_history"]
+            )
+            prefix = tokenizer.apply_chat_template(first_turn)
+            suffix = tokenizer.tag(
+                'message role="tool" tool="read_b" index="2"'
+            ) + tokenizer.encode("result b")
+            request["chat_template_kwargs"].update(
+                truncation=True,
+                max_length=len(prefix if profile == "truncated_prefix" else suffix),
+            )
         if expected_index is None:
             with pytest.raises(PreprocessError, match="missing its index"):
                 preprocess_chat_request(
@@ -5553,6 +5579,11 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         )
 
         prompt = tokenizer.decode(result.prompt_token_ids)
+        if profile == "truncated_prefix":
+            assert result.prompt_token_ids == prefix
+            return
+        if profile == "truncated_suffix":
+            assert result.prompt_token_ids == suffix
         tool_results = [
             tag
             for tag in prompt.split("<|open|>")
