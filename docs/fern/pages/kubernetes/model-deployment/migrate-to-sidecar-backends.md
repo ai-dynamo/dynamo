@@ -58,7 +58,7 @@ In-process workers take engine and Dynamo flags on one command line. With a side
 | Setting | Goes on | Examples |
 |---|---|---|
 | Model, parallelism, memory, quantization, speculative decoding, cache offloading | Engine (`main`), in its native CLI | `--tensor-parallel-size`, `--tp-size`, `--max_seq_len`, `--extra_llm_api_options` |
-| Model metadata for TensorRT-LLM | Sidecar (`runtime`), required for TensorRT-LLM | `--model-path` (required), `--context-length` (when engine omits `--max_seq_len`) |
+| Model metadata for TensorRT-LLM | Discovered from engines that advertise metadata sources; override on sidecar (`runtime`) | `--model-path` (required for older engines), `--context-length` (when engine omits `--max_seq_len`) |
 | KV transfer for disaggregated serving | Engine | vLLM `--kv-transfer-config`; SGLang `--disaggregation-mode` and `--disaggregation-transfer-backend`; TensorRT-LLM `cache_transceiver_config` in `--extra_llm_api_options` |
 | KV event publishing for KV-aware routing | Engine | vLLM and SGLang `--kv-events-config`; TensorRT-LLM `kv_events_config` in `--extra_llm_api_options` |
 | Engine endpoint and gRPC transport | Sidecar (`runtime`) | `--grpc-endpoint`, `--grpc-connections` |
@@ -117,7 +117,7 @@ For vLLM, the example manifests already bind `0.0.0.0`; declare port `8000` and 
 The sidecar loads the tokenizer and chat template itself. With a Hugging Face model ID, `runtime` downloads them with the `hf-token-secret` it already mounts. With a local path, such as a PVC or a custom tokenizer path, mount the volume into `runtime` too:
 
 - vLLM and SGLang: the sidecar opens the paths the engine reports, so mount the volume at the same path in both containers.
-- TensorRT-LLM: the sidecar reads its own `--model-path`, listed above. It must name the same model as the engine; mount any local path it uses into `runtime`.
+- TensorRT-LLM: when the engine advertises model metadata sources, the sidecar discovers its resolved model and tokenizer directories and default chat template. Mount both reported directories into `runtime` at the same paths; pinned revisions can resolve to Hugging Face snapshot directories. With an older engine, or when the containers use different paths, set the sidecar's `--model-path` to matching model and tokenizer artifacts and mount any local path it uses into `runtime`. The deployment examples keep this explicit argument for compatibility with older engine images.
 
 See [Shared Files Between Engine and Sidecar](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#shared-files-between-engine-and-sidecar).
 

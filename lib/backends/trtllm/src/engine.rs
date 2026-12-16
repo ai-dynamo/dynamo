@@ -109,7 +109,8 @@ pub struct TrtllmEngineOptions {
     /// TensorRT-LLM's OpenEngine gRPC server.
     pub endpoint: GrpcEndpoint,
     pub transport: GrpcTransportConfig,
-    /// Hugging Face model ID or local path used for tokenization and templates.
+    /// Hugging Face model ID or local path override for tokenization and templates.
+    /// Empty discovers effective metadata directories from the engine.
     pub model_path: String,
     /// Model maximum sequence length (input + output). Used to register the
     /// context length and to derive a default `max_tokens` when a request
@@ -154,8 +155,10 @@ impl TrtllmEngineOptions {
     /// TensorRT-LLM.
     pub fn validate(&self) -> Result<(), DynamoError> {
         self.transport.validate()?;
-        if self.model_path.trim().is_empty() {
-            return Err(client::invalid_argument("model-path must not be empty"));
+        if !self.model_path.is_empty() && self.model_path.trim().is_empty() {
+            return Err(client::invalid_argument(
+                "model-path must not be whitespace",
+            ));
         }
         if self.subagent_affinity_auth_key.as_deref() == Some("") {
             return Err(client::invalid_argument(
@@ -261,6 +264,7 @@ impl TrtllmEngine {
         let mode = base.disaggregation_mode;
         let model = ConfiguredModel {
             source: model_path,
+            metadata_directory: None,
             // Absent unless `--context-length` supplied one; `start` falls back
             // to the server's `Control.GetModelInfo` report.
             context_length,
@@ -304,7 +308,7 @@ impl TrtllmEngine {
     }
 
     pub(crate) async fn bootstrap(
-        (engine, config): (Self, WorkerConfig),
+        (mut engine, mut config): (Self, WorkerConfig),
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         // Worker deliberately lets engine.start() finish before cleanup. Discover
         // here so signals can cancel a stalled remote connection without waiting
@@ -314,6 +318,9 @@ impl TrtllmEngine {
             .connection
             .get_or_try_init(|| engine.discover())
             .await?;
+        let info = &engine.connection.get().expect("discovery completed").1;
+        engine.model.resolve_source(info.model_source.as_ref())?;
+        config.model_name = engine.model.source.clone();
         Ok((engine, config))
     }
 
@@ -383,6 +390,23 @@ impl LLMEngine for TrtllmEngine {
         // `connect` has already discovered the engine. Only this crate's tests,
         // which build with `new` or `from_options`, discover here.
         let (client, info) = self.connection.get_or_try_init(|| self.discover()).await?;
+        if self.model.metadata_directory.is_some() {
+            let current = client
+                .wait_for_model_info(
+                    &info.served_model_name,
+                    self.model.context_length,
+                    startup_deadline(self.transport.startup_deadline)?,
+                    self.transport.retry_interval,
+                )
+                .await?;
+            if current.model_source != info.model_source
+                || current.served_model_name != info.served_model_name
+            {
+                return Err(client::protocol_error(
+                    "TensorRT-LLM model metadata changed between discovery and registration; restart the sidecar",
+                ));
+            }
+        }
         let limits = &info.limits;
         self.started
             .set(())
