@@ -141,6 +141,11 @@ supported yet, and the worker fails at startup. Keep `--gateway-workers` and
 workers: the Dynamo Kubernetes operator sets `DYN_FORWARDPASS_METRIC_PORT`, which enables
 these metrics even when the recipe omits `--enable-forward-pass-metrics`.
 
+With Kubernetes discovery in pod mode (the default), all gateway children of a pod share one
+instance id and one discovery record, so one child serves every request and forward-pass
+metrics can be missing. The worker logs a warning at startup. See
+[#21006](https://github.com/ai-dynamo/dynamo/issues/21006).
+
 For metric details, see the SGLang tab of [Engine Observability](../observability.mdx). For a visualization
 walkthrough, see [Metrics and Dashboards](../../../../../cli/operations/observability.mdx#view-metrics-and-dashboards).
 

@@ -91,6 +91,9 @@ with its own (`forward_pass_metrics_worker_id`, `FpmEventRelay.for_ranks(worker_
 sibling whose own id differs from the stamped one sets `dynamo.fpm.publisher = false` on its
 model card, so `FpmEventSubscriber` does not count it as missing FPM; with Kubernetes discovery
 every process of the pod shares one id and the flag stays off.
+Kubernetes pod-mode discovery: every child writes the pod's one `DynamoWorkerMetadata` CR under
+the pod's instance id, so the last writer's endpoint and model card win and one child serves all
+requests (#21006). `validate_gateway_mode` logs a warning on the leader for this setup.
 
 Lifecycle: the leader owns the engine subprocesses and the shared memory, runs the deferred
 shutdown handlers, and terminates and reaps the children with the worker's own shutdown budget

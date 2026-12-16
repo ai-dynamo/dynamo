@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -180,6 +181,33 @@ def test_forward_pass_metrics_gateway_needs_a_single_node_engine(
     gateway.validate_gateway_mode(
         _server_args(1, enable_forward_pass_metrics=True, nnodes=2), _dyn(), 1
     )
+
+
+@pytest.mark.parametrize(
+    "backend,mode,child,warns",
+    [
+        ("kubernetes", None, False, True),
+        ("kubernetes", "pod", False, True),
+        ("kubernetes", "container", False, False),
+        ("etcd", None, False, False),
+        ("kubernetes", None, True, False),
+    ],
+)
+def test_warns_on_kubernetes_pod_discovery(
+    not_a_child, monkeypatch, caplog, backend, mode, child, warns
+):
+    monkeypatch.delenv("DYN_SNAPSHOT_CONTROL_DIR", raising=False)
+    if mode is None:
+        monkeypatch.delenv("DYN_KUBE_DISCOVERY_MODE", raising=False)
+    else:
+        monkeypatch.setenv("DYN_KUBE_DISCOVERY_MODE", mode)
+    if child:
+        monkeypatch.setenv(gateway.ENV_PARENT_PID, "4242")
+    with caplog.at_level(logging.WARNING):
+        gateway.validate_gateway_mode(
+            _server_args(4), _dyn(discovery_backend=backend), 4
+        )
+    assert ("pod-mode discovery" in caplog.text) == warns
 
 
 def test_forward_pass_metrics_worker_id_only_in_gateway_children(

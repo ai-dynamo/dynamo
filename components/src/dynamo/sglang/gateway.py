@@ -180,6 +180,18 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
                 "Engine.attach_tokenizer_worker; on this SGLang the gateway children "
                 "only expose the tokenizer manager"
             )
+    if (
+        not is_gateway_child()
+        and getattr(dynamo_args, "discovery_backend", None) == "kubernetes"
+        and os.environ.get("DYN_KUBE_DISCOVERY_MODE", "pod") == "pod"
+    ):
+        logging.warning(
+            "gateway mode with Kubernetes pod-mode discovery: all %d gateway "
+            "children share the pod's instance id and discovery record, so one "
+            "child serves every request and forward-pass metrics may be missing "
+            "(https://github.com/ai-dynamo/dynamo/issues/21006)",
+            count,
+        )
 
 
 def reserve_system_port_for_children() -> None:
