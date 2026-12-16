@@ -1547,6 +1547,9 @@ async fn handler_completions(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateCompletionRequest = parse_json_request("completions", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -2309,6 +2312,8 @@ async fn embeddings(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateEmbeddingRequest = parse_json_request("embeddings", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.inner.model)?;
@@ -2463,6 +2468,8 @@ async fn classify(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateClassifyRequest = parse_json_request("classify", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -2819,6 +2826,8 @@ async fn pooling(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreatePoolingRequest = parse_json_request("pooling", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -3015,6 +3024,9 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -4151,6 +4163,7 @@ fn is_empty_completion_stream_response(resp: &NvCreateCompletionResponse) -> boo
                 index: _,
                 logprobs,
                 finish_reason,
+                ..
             } = c;
             text.is_empty() && finish_reason.is_none() && logprobs.is_none()
         })
@@ -5448,6 +5461,9 @@ async fn handler_responses(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let (body_value, tool_indices) = normalize_responses_input("responses", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
             .map(str::to_owned);
@@ -5607,12 +5623,23 @@ async fn responses(
         return Err(err_response);
     }
 
-    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+    let auto_truncation_requested = matches!(
+        request.inner.truncation,
+        Some(dynamo_protocols::types::responses::Truncation::Auto)
+    );
+    let media_content_type = if auto_truncation_requested || state.media_rejection().enabled() {
         responses_media_content_type(&request)
+    } else {
+        None
+    };
+    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+        media_content_type
     })) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
+    // Image omission and conversion can turn multimodal input into text.
+    let auto_truncate = auto_truncation_requested && media_content_type.is_none();
     let engine_selection = state.manager().get_chat_completions_selection(&model);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
@@ -5754,6 +5781,12 @@ async fn responses(
         parsing_options.responses_preserve_bare_tool_spelling();
 
     let mut request = context.map(|mut _req| chat_request);
+    if auto_truncate {
+        request.insert(
+            dynamo_preprocessor::responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+            true,
+        );
+    }
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
@@ -6637,6 +6670,8 @@ async fn images(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateImageRequest = parse_json_request("images", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     super::image_edits::prepare(&mut request)?;
     images_with_request(state, headers, request).await
 }
@@ -6823,6 +6858,8 @@ async fn videos(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("videos", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -6961,6 +6998,8 @@ async fn video_stream(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("video stream", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
 
@@ -7108,24 +7147,28 @@ async fn video_stream(
 /// Create an Axum [`Router`] for the OpenAI API Videos endpoint
 /// If no path is provided, the default path is `/v1/videos`
 ///
-/// Two routes are registered:
-/// - `POST /v1/videos`        — non-streaming, returns a single JSON response
+/// - `POST /v1/videos`        — Identical to `/v1/videos/sync` currently, may move to async behavior in the future.
+/// - `POST /v1/videos/sync`   — Generates video in the same request. Returns a single JSON
+///   response by default, or streams Server-Sent Events (SSE) with `"stream": true`.
 /// - `POST /v1/videos/stream` — MJPEG streaming via `multipart/x-mixed-replace`
 pub fn videos_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let path = path.unwrap_or("/v1/videos".to_string());
+    let sync_path = format!("{path}/sync");
     let stream_path = format!("{}/stream", path);
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
+    let sync_doc = RouteDoc::new(axum::http::Method::POST, &sync_path);
     let stream_doc = RouteDoc::new(axum::http::Method::POST, &stream_path);
     let router = Router::new()
         .route(&path, post(videos))
+        .route(&sync_path, post(videos))
         .route(&stream_path, post(video_stream))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
-    (vec![doc, stream_doc], router)
+    (vec![doc, sync_doc, stream_doc], router)
 }
 
 fn audio_content_type(format: &str) -> &'static str {
@@ -7163,6 +7206,8 @@ async fn handler_audio_speech(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateAudioSpeechRequest = parse_json_request("audio speech", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service is not ready
     // (per-model readiness check is deferred until after we resolve the
     // Option<String> model field; see below)
@@ -7178,15 +7223,6 @@ async fn handler_audio_speech(
         )
         && request.speed == 1.0;
     let request_id = get_or_create_request_id(&headers);
-    if streams_audio_chunks {
-        // Advertise that this frontend can concatenate incremental worker
-        // responses. Older frontends omit the signal, so new workers aggregate.
-        // TODO(v1.7): Remove when v1.4 falls outside the N-2 window.
-        request
-            .nvext
-            .get_or_insert_default()
-            .frontend_accepts_audio_chunks = Some(true);
-    }
     request.nest_passthrough();
     let mut request = context_from_headers(request, request_id, &headers)?;
 
@@ -13307,6 +13343,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13360,6 +13397,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13483,6 +13521,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13556,6 +13595,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13593,6 +13633,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -14384,6 +14425,7 @@ mod tests {
         use dynamo_protocols::types::ChatCompletionMessageContent;
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: content.map(|s| ChatCompletionMessageContent::Text(s.to_string())),
@@ -14841,6 +14883,8 @@ mod tests {
         usage: Option<dynamo_protocols::types::CompletionUsage>,
     ) -> NvCreateCompletionResponse {
         let choice = Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text: text.to_string(),
             index: 0,
             logprobs: None,

@@ -120,12 +120,6 @@ impl
         let ctx = context.context();
         let response_ctx = ctx.clone();
         let request_id = ctx.id().to_string();
-        assert_eq!(
-            request
-                .nvext
-                .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
-            Some(true)
-        );
         let model = request.model.unwrap_or_default();
         let release = self.release.clone();
         let stream = stream! {
@@ -160,13 +154,6 @@ impl
         let ctx = context.context();
         let response_ctx = ctx.clone();
         let request_id = ctx.id().to_string();
-        assert_ne!(
-            request
-                .nvext
-                .as_ref()
-                .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
-            Some(true)
-        );
         let output_format = request.response_format.unwrap_or_else(|| "wav".to_string());
         let model = request.model.unwrap_or_default();
         let waiting = self.waiting.clone();
@@ -3975,23 +3962,25 @@ async fn test_videos_non_positive_counts_return_400() {
             "num_inference_steps must be at least 1",
         ),
     ] {
-        let response = reqwest::Client::new()
-            .post(format!("http://localhost:{}/v1/videos", port))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "{body} must return HTTP 400; got {status}, body: {text}"
-        );
-        assert!(
-            text.contains(rule),
-            "expected the validation message to state the rule; got: {text}"
-        );
+        for path in ["/v1/videos", "/v1/videos/sync"] {
+            let response = reqwest::Client::new()
+                .post(format!("http://localhost:{port}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{path} with {body} must return HTTP 400; got {status}, body: {text}"
+            );
+            assert!(
+                text.contains(rule),
+                "expected the validation message for {path} to state the rule; got: {text}"
+            );
+        }
     }
 
     token.cancel();
