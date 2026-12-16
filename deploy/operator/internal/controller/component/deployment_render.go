@@ -11,9 +11,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Render constructs the desired Deployment from a resolved Pod template, update
-// strategy and selector label value. The caller bounds selector to a valid label
-// value. dcd and template must be non-nil. Inputs are not modified.
+// Render constructs the desired Deployment from a resolved Pod template, update strategy
+// and caller-bounded selector label value. dcd and template must be non-nil; inputs are not modified.
 func Render(dcd *v1beta1.DynamoComponentDeployment, metadata metav1.ObjectMeta, template *corev1.PodTemplateSpec, strategy appsv1.DeploymentStrategy, selector string) *appsv1.Deployment {
 	metadata = *metadata.DeepCopy()
 	metadata.Name = dcd.Name

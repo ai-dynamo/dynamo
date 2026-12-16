@@ -22,9 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
-// SelectorLabelValue returns the nvidia.com/selector value for name. Names that
-// fit a label value stay unchanged so existing workloads do not roll; longer
-// names keep a prefix and gain a SHA-256 suffix to stay unique.
+// SelectorLabelValue returns the nvidia.com/selector value for name. Short names stay
+// unchanged so workloads do not roll; longer names keep a prefix plus a SHA-256 suffix.
 func SelectorLabelValue(name string) string {
 	if len(name) <= validation.LabelValueMaxLength {
 		return name

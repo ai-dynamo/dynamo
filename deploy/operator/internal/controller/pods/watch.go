@@ -27,10 +27,8 @@ import (
 type OwnerName func(client.Object) (string, bool)
 
 // DCDName returns the DCD whose Deployment selects obj. A DCD's Deployment
-// shares its name. The selector label holds a hash for names longer than a
-// label value, so the name comes from the controlling ReplicaSet, named
-// <deployment>-<pod-template-hash>, when there is one. Grove Pods carry the same
-// label but belong to no DCD.
+// shares its name. Long names get a hashed selector label, so the name comes from the
+// controlling ReplicaSet, <deployment>-<pod-template-hash>. Grove Pods carry the label but belong to no DCD.
 func DCDName(obj client.Object) (string, bool) {
 	labels := obj.GetLabels()
 	name := labels[commonconsts.KubeLabelDynamoSelector]
