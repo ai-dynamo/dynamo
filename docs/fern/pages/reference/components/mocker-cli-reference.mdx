@@ -263,6 +263,33 @@ For the timing-model design, see [Mocker Engine Architecture](../../developer-gu
   `--extra-engine-args` the profile data is not used for timing, so the combination is accepted.
 </ParamField>
 
+### Offline Model Preparation
+
+Starting with AISim 0.15.0, offline deployments that use Hugging Face model IDs
+need the model configuration in `AISIM_DATA_CACHE/model-configs/`. A Hugging Face
+snapshot and cached operation tables alone are insufficient.
+
+Check `aisim data fetch --help` in the target image before disconnecting.
+If the image lacks the `model-config` category, skip the fetch below. The older
+AISim `0.15.0.dev202612010000000115` build bundles configurations only for
+`DefaultHFModels`. Other models still require Hugging Face access on that build.
+
+If the image supports `model-config`, fetch each model ID in your performance
+configuration while online. This example uses a cache volume mounted at
+`/cache/aisim`.
+
+```bash
+export AISIM_DATA_CACHE=/cache/aisim
+aisim data fetch --category model-config --model Qwen/Qwen3-32B-FP8
+```
+
+Copying `config.json` alone omits the model revision and optional file metadata
+that the fetch command records. Keep the operation tables and `model-configs/`
+together. Mount the cache read-write and set
+`AISIM_DATA_CACHE` to its mount path in each offline container. Keep the Hugging
+Face snapshot for the tokenizer. This preparation also applies to
+`aisim predict --stack dynamo`.
+
 ### Profiler results directory
 
 A profiler results directory holds the prefill and decode points that the profiler's thorough mode

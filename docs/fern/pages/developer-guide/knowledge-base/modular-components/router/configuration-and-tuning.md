@@ -587,6 +587,8 @@ ID is available to tracing and other explicitly configured consumers.
 
 ### AIS Prefill Load Model
 
+For offline deployments with a Hugging Face model ID, [prefetch the model configuration into the AISim cache](../../../../reference/components/mocker-cli-reference.mdx#offline-model-preparation) before starting the Frontend. The Router needs a ready estimator at startup and cannot train one from traffic.
+
 Use `--router-prefill-load-model ais` when you want prompt-side load tracking to decay the oldest active prefill request using an AIS-predicted duration instead of keeping prompt load static until first token. For the cost-model behavior, see [Prefill Load Modeling](routing-concepts.md#prefill-load-modeling).
 
 Enable it on the frontend like this:
