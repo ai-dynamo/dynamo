@@ -232,13 +232,17 @@ def publish_vllm_structural_tag_support(
 
     Only xgrammar compiles it; vLLM's `guidance` backend reads only the legacy
     `structures`/`triggers` form, and `outlines` and `lm-format-enforcer` reject
-    structural tags. The frontend refuses a forced tool choice whose parser
-    requires its tag when this is false.
+    structural tags. Skipping tokenizer initialization disables enforcement.
+    The frontend refuses a forced tool choice whose parser requires its tag
+    when this is false.
     """
     backend = vllm_config.structured_outputs_config.backend
     runtime_config.set_engine_specific(
         TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,
-        json.dumps(backend in ("auto", "xgrammar")),
+        json.dumps(
+            backend in ("auto", "xgrammar")
+            and not vllm_config.model_config.skip_tokenizer_init
+        ),
     )
 
 

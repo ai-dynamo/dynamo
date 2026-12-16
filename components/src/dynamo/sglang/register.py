@@ -86,7 +86,10 @@ TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY = "tool_call_structural_tag_suppo
 
 
 def publish_sglang_structural_tag_support(
-    runtime_config: ModelRuntimeConfig, server_args: ServerArgs
+    runtime_config: ModelRuntimeConfig,
+    server_args: ServerArgs,
+    *,
+    forwards_structural_tag: bool,
 ) -> None:
     """Tell the frontend whether SGLang enforces Dynamo's `structural_tag` format.
 
@@ -98,7 +101,8 @@ def publish_sglang_structural_tag_support(
     runtime_config.set_engine_specific(
         TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,
         json.dumps(
-            server_args.grammar_backend == "xgrammar"
+            forwards_structural_tag
+            and server_args.grammar_backend == "xgrammar"
             and not server_args.skip_tokenizer_init
         ),
     )
@@ -747,7 +751,14 @@ async def get_runtime_config(
         dynamo_args.exclude_tools_when_tool_choice_none
     )
     runtime_config.set_structural_tag(dynamo_args.structural_tag)
-    publish_sglang_structural_tag_support(runtime_config, server_args)
+    publish_sglang_structural_tag_support(
+        runtime_config,
+        server_args,
+        forwards_structural_tag=(
+            not dynamo_args.multimodal_worker
+            and not dynamo_args.multimodal_encode_worker
+        ),
+    )
     # Decode workers don't create the WorkerKvQuery endpoint, so don't advertise local indexer
     is_decode_worker = server_args.disaggregation_mode == "decode"
     runtime_config.enable_local_indexer = (

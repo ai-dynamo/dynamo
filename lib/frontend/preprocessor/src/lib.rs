@@ -4044,10 +4044,12 @@ impl OpenAIPreprocessor {
                 "Cannot continue the final message because the prompt formatter moves it before other messages",
             ));
         }
-        let named_tool = if tool_choice::uses_muse_spark_parser(
-            self.tool_call_parser.as_deref(),
-            self.runtime_config.reasoning_parser.as_deref(),
-        ) {
+        let named_tool = if (dynamo_model_card::parser_family::ConfiguredParsers {
+            tool_call_parser: self.tool_call_parser.as_deref(),
+            reasoning_parser: self.runtime_config.reasoning_parser.as_deref(),
+        })
+        .renders_named_tool_eagerly()
+        {
             request.tool_choice().and_then(|choice| {
                 choice
                     .get_attr("function")
@@ -4060,10 +4062,14 @@ impl OpenAIPreprocessor {
         };
         let continuation = emulate_continuation.then(|| {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
-            if dynamo_model_card::parser_family::configured_family(
+            if dynamo_frontend_protocols::openai::chat_completions::unified_parser::configured_registration(
                 self.tool_call_parser.as_deref(),
                 self.runtime_config.reasoning_parser.as_deref(),
-            ) == Some("gpt_oss")
+            )
+            .is_some_and(|entry| {
+                entry.descriptor.prompt_style
+                    == dynamo_parsers_v2::unified::prefill::PromptStyle::Harmony
+            })
             {
                 Continuation::track_header("<|start|>", &nonce)
             } else {
@@ -7837,14 +7843,14 @@ impl OpenAIPreprocessor {
                     _ => None,
                 }
             });
-            let thinking = if descriptor.thinking.keys == DEEPSEEK_SWITCH_KEYS {
+            let thinking = if let Some(thinking) = declared {
+                thinking
+            } else if descriptor.thinking.keys == DEEPSEEK_SWITCH_KEYS {
                 if Self::deepseek_renderer_reasoning_enabled(chat_template_args.as_ref(), true) {
                     Thinking::On
                 } else {
                     Thinking::Off
                 }
-            } else if let Some(thinking) = declared {
-                thinking
             } else {
                 match enabled {
                     Some(true) => Thinking::On,
@@ -11208,7 +11214,8 @@ mod tests {
                     "continue_final_message":true, "add_generation_prompt":false,
                     "tool_choice":"required", "parallel_tool_calls":true,
                     "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}],
-                })).unwrap();
+                }))
+                .unwrap();
                 let (_, prefill) = preprocessor.apply_template_and_prefill(&request).unwrap();
                 for split in 0..=input.len() {
                     let mut common = preprocessor
@@ -11376,6 +11383,28 @@ mod tests {
 
     #[test]
     fn gpt_oss_rendered_boundary_excludes_repeated_body_markers() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::gpt_oss_rendered_boundary_excludes_repeated_body_markers"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("gpt_oss", tools)
+        }
+        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("gpt_oss")
+            .unwrap()
+            .descriptor;
+        descriptor.family = "framed_continuation_fixture".into();
+        descriptor.aliases = vec!["framed_continuation_alias".into()];
+        descriptor.deprecated_aliases.clear();
+        descriptor.legacy_configuration_selectors.clear();
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
         let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
         preprocessor.tool_call_parser = Some("harmony".into());
         preprocessor.runtime_config.reasoning_parser = Some("gpt_oss".into());
@@ -11385,24 +11414,31 @@ mod tests {
             "continue_final_message":true, "add_generation_prompt":false,
         }))
         .unwrap();
-        for template in [
-            "{% for message in messages %}preamble {{ message.content }}<|start|>assistant<|channel|>analysis<|message|>{{ message.content }}<|return|>{% endfor %}",
-            "{% for message in messages %}<|start|>assistant<|channel|>final<|message|>{{ message.content }}<|end|><|start|>assistant<|channel|>analysis<|message|>{{ message.content }}<|return|>{% endfor %}",
-            "{% for message in messages %}<|start|>assistant<|channel|>analysis<|message|>{{ message.content }}{{ message.content }}<|return|>{% endfor %}",
+        for (tool, reasoning) in [
+            ("harmony", "gpt_oss"),
+            ("framed_continuation_alias", "framed_continuation_fixture"),
         ] {
-            preprocessor.formatter = test_prompt_formatter(template);
-            let (prompt, prefill) = preprocessor.apply_template_and_prefill(&request).unwrap();
-            let prompt = prompt.unwrap();
-            assert_eq!(prompt.as_str().matches(body).count(), 2);
-            assert!(!prompt.as_str().contains("DYNAMO_FINAL_MESSAGE_"));
-            assert!(prefill.unified);
-            assert!(
-                prefill
-                    .prefix
-                    .as_deref()
-                    .unwrap()
-                    .starts_with("<|start|>assistant<|channel|>analysis<|message|>")
-            );
+            preprocessor.tool_call_parser = Some(tool.into());
+            preprocessor.runtime_config.reasoning_parser = Some(reasoning.into());
+            for template in [
+                "{% for message in messages %}preamble {{ message.content }}<|start|>assistant<|channel|>analysis<|message|>{{ message.content }}<|return|>{% endfor %}",
+                "{% for message in messages %}<|start|>assistant<|channel|>final<|message|>{{ message.content }}<|end|><|start|>assistant<|channel|>analysis<|message|>{{ message.content }}<|return|>{% endfor %}",
+                "{% for message in messages %}<|start|>assistant<|channel|>analysis<|message|>{{ message.content }}{{ message.content }}<|return|>{% endfor %}",
+            ] {
+                preprocessor.formatter = test_prompt_formatter(template);
+                let (prompt, prefill) = preprocessor.apply_template_and_prefill(&request).unwrap();
+                let prompt = prompt.unwrap();
+                assert_eq!(prompt.as_str().matches(body).count(), 2);
+                assert!(!prompt.as_str().contains("DYNAMO_FINAL_MESSAGE_"));
+                assert!(prefill.unified);
+                assert!(
+                    prefill
+                        .prefix
+                        .as_deref()
+                        .unwrap()
+                        .starts_with("<|start|>assistant<|channel|>analysis<|message|>")
+                );
+            }
         }
     }
 
@@ -22292,6 +22328,31 @@ mod tests {
 
     #[test]
     fn named_tool_rendering_policy_matches_the_production_preprocessor() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::named_tool_rendering_policy_matches_the_production_preprocessor"
+            ),
+            &[(
+                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                "2",
+            )],
+        ) {
+            return;
+        }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
+        }
+        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
+            .unwrap()
+            .descriptor;
+        descriptor.family = "phase_rendering_fixture".into();
+        descriptor.aliases = vec!["phase_rendering_alias".into()];
+        descriptor.deprecated_aliases.clear();
+        descriptor.legacy_configuration_selectors.clear();
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
         use crate::OpenAIPreprocessor;
         use dynamo_frontend_protocols::openai::responses::test_fixtures::{
             TEMPLATE, formatter, namespace, request,
@@ -22303,7 +22364,12 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"type":"function","name":"other","parameters":{"type":"object"}}));
-        for parser in [None, Some("muse_spark_open")] {
+        for parser in [
+            None,
+            Some("muse_spark_open"),
+            Some("phase_rendering_fixture"),
+            Some("phase_rendering_alias"),
+        ] {
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
             let mut mdc = ModelDeploymentCard::load_from_disk(path, None).unwrap();
@@ -22316,7 +22382,7 @@ mod tests {
             let python = chat
                 .python_chat_processor_request_json(mdc.runtime_config.configured_parsers())
                 .unwrap();
-            let spark = parser.is_some();
+            let spark = parser == Some("muse_spark_open");
             assert_eq!(
                 python["responses_native_tools"]["render_named_tool_eagerly"],
                 spark

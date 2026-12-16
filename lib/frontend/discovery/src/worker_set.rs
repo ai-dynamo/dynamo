@@ -189,7 +189,7 @@ fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
         .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
 }
 
-fn published_backend_structural_tag_support(config: &ModelRuntimeConfig) -> bool {
+pub(super) fn published_backend_structural_tag_support(config: &ModelRuntimeConfig) -> bool {
     config
         .get_engine_specific::<bool>(
             dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,

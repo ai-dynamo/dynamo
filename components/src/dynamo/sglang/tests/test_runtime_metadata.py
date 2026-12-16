@@ -349,7 +349,10 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     if reasoning_gate in runtime_config.runtime_data:
         assert json.loads(runtime_config.runtime_data[reasoning_gate]) is True
     structural_tag = register.TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY
-    assert json.loads(runtime_config.runtime_data[structural_tag]) is True
+    assert json.loads(runtime_config.runtime_data[structural_tag]) is (
+        not worker_flags.get("multimodal_worker", False)
+        and not worker_flags.get("multimodal_encode_worker", False)
+    )
     full_assistant = register.SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY
     assert (full_assistant in runtime_config.runtime_data) is (
         not worker_flags.get("enable_multimodal", False)
@@ -375,7 +378,9 @@ def test_structural_tag_support_follows_the_grammar_backend(
         grammar_backend=grammar_backend, skip_tokenizer_init=skip_tokenizer_init
     )
 
-    register.publish_sglang_structural_tag_support(runtime_config, server_args)
+    register.publish_sglang_structural_tag_support(
+        runtime_config, server_args, forwards_structural_tag=True
+    )
 
     runtime_config.set_engine_specific.assert_called_once_with(
         register.TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, json.dumps(expected)

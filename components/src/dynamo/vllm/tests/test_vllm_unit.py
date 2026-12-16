@@ -784,20 +784,25 @@ def test_vllm_publishes_llguidance_lark_grammar(backend: str, expected: bool) ->
 
 
 @pytest.mark.parametrize(
-    ("backend", "expected"),
+    ("backend", "skip_tokenizer_init", "expected"),
     [
-        ("auto", True),
-        ("xgrammar", True),
-        ("guidance", False),
-        ("outlines", False),
-        ("lm-format-enforcer", False),
+        ("auto", False, True),
+        ("auto", True, False),
+        ("xgrammar", False, True),
+        ("xgrammar", True, False),
+        ("guidance", False, False),
+        ("outlines", False, False),
+        ("lm-format-enforcer", False, False),
     ],
 )
-def test_vllm_publishes_structural_tag_support(backend: str, expected: bool) -> None:
+def test_vllm_publishes_structural_tag_support(
+    backend: str, skip_tokenizer_init: bool, expected: bool
+) -> None:
     vllm_main = _load_vllm_main()
     runtime_config = SimpleNamespace(set_engine_specific=Mock())
     vllm_config = SimpleNamespace(
-        structured_outputs_config=SimpleNamespace(backend=backend)
+        structured_outputs_config=SimpleNamespace(backend=backend),
+        model_config=SimpleNamespace(skip_tokenizer_init=skip_tokenizer_init),
     )
 
     vllm_main.publish_vllm_structural_tag_support(runtime_config, vllm_config)

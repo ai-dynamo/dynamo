@@ -629,6 +629,17 @@ pub(crate) fn structural_tag_decision(
     let Some(builder) = selected_builder.or_else(|| {
         v1::StructuralTagBuilder::for_parser(parser_name).map(SelectedStructuralTagBuilder::V1)
     }) else {
+        if forced_choice_is_named(tool_choice).is_some_and(|named| {
+            forced_tool_guidance(Some(parser_name))
+                .is_some_and(|guidance| guidance.requires_tag(named))
+        }) {
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::InvalidArgument)
+                .message(format!(
+                    "cannot constrain native '{parser_name}' tools: the parser has no structural-tag builder"
+                ))
+                .build());
+        }
         return Ok(StructuralTagDecision::NotApplicable);
     };
 
@@ -1122,6 +1133,32 @@ mod tests {
 
     #[test]
     fn grammar_capability_inventory_is_sorted_and_selectable() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::grammar_capability_inventory_is_sorted_and_selectable"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("solar_open2", tools)
+        }
+        for family in ["harmony_text", "plain_tag_inventory_fixture"] {
+            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("solar_open2")
+                .unwrap()
+                .descriptor;
+            descriptor.family = family.into();
+            descriptor.aliases.clear();
+            descriptor.deprecated_aliases.clear();
+            descriptor.legacy_configuration_selectors.clear();
+            assert!(descriptor.structural_tag_builder.is_none());
+            dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
+                .unwrap();
+        }
         let names = structural_tag_parser_names();
         for family in ["hermes", "deepseek_v4", "deepseek_v41", "glm45", "kimi_k25"] {
             assert!(names.contains(&family), "missing grammar: {family}");
@@ -1133,6 +1170,8 @@ mod tests {
         assert!(selectable.contains(&"gemma4"));
         assert!(!names.contains(&"gemma4"));
         assert!(!names.contains(&"no_such_parser"));
+        assert!(!names.contains(&"harmony_text"));
+        assert!(!names.contains(&"plain_tag_inventory_fixture"));
     }
 
     fn structural_tag_preprocessor(exclude_tools_when_none: bool) -> Arc<OpenAIPreprocessor> {
@@ -1335,7 +1374,8 @@ mod tests {
             ] {
                 let chat:dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest=serde_json::from_value(serde_json::json!({
                     "model":"m","messages":[{"role":"user","content":"Weather"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}}],"tool_choice":choice,"parallel_tool_calls":false
-                })).unwrap();
+                }))
+                .unwrap();
                 let mut request = preprocessed_request();
                 let constraint = preprocessor
                     .apply_tool_choice_guided_decoding(&chat, &mut request, false)
@@ -1490,6 +1530,29 @@ mod tests {
 
     #[test]
     fn muse_spark_forced_choices_are_rejected_when_the_backend_ignores_structural_tags() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::muse_spark_forced_choices_are_rejected_when_the_backend_ignores_structural_tags"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
+        }
+        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
+            .unwrap()
+            .descriptor;
+        descriptor.family = "missing_tag_builder_fixture".into();
+        descriptor.aliases.clear();
+        descriptor.deprecated_aliases.clear();
+        descriptor.legacy_configuration_selectors.clear();
+        descriptor.structural_tag_builder = None;
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
@@ -1517,6 +1580,39 @@ mod tests {
                 "{error}"
             );
             assert!(request.sampling_options.guided_decoding.is_none());
+        }
+        for supported in [true, false] {
+            let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+            let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+            card.runtime_config.tool_call_parser = Some("missing_tag_builder_fixture".into());
+            card.runtime_config
+                .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, supported)
+                .unwrap();
+            let missing_builder = OpenAIPreprocessor::new(card).unwrap();
+            for choice in [
+                serde_json::json!("required"),
+                serde_json::json!({"type":"function","function":{"name":"lookup"}}),
+            ] {
+                let request = serde_json::from_value(serde_json::json!({
+                    "model":"test", "messages":[{"role":"user","content":"hi"}],
+                    "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+                    "tool_choice":choice,
+                }))
+                .unwrap();
+                let mut output = preprocessed_request();
+                let error = missing_builder
+                    .apply_tool_choice_guided_decoding(&request, &mut output, false)
+                    .unwrap_err();
+                assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("the parser has no structural-tag builder"),
+                    "{error}"
+                );
+                assert!(output.sampling_options.guided_decoding.is_none());
+            }
         }
         // `auto` keeps prompting; the backend flag gates only tag-required choices.
         assert!(

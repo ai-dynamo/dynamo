@@ -592,7 +592,7 @@ impl DeltaAggregator {
                                     role: choice_role,
                                     finish_reason: None,
                                     model_eos: false,
-                                    unified_parser_processed: false,
+                                    unified_parser_processed: true,
                                     logprobs: None,
                                     tool_call_chunks: BTreeMap::new(),
                                     parser_call_completion: HashMap::new(),
@@ -603,7 +603,7 @@ impl DeltaAggregator {
                                     content_parts: Vec::new(),
                                 });
 
-                        state_choice.unified_parser_processed |= delta.unified_parser_processed;
+                        state_choice.unified_parser_processed &= delta.unified_parser_processed;
 
                         if state_choice.role.is_none() {
                             state_choice.role = choice_role;
@@ -2852,6 +2852,54 @@ mod tests {
             message.reasoning_content.as_deref(),
             Some("Prompt-derived reasoning.")
         );
+    }
+
+    #[tokio::test]
+    async fn aggregation_recovers_unparsed_beam_prefix_at_eof() {
+        use super::super::unified_parser::{UnifiedRequestPolicy, apply_stream_with_policy};
+        use dynamo_parsers_v2::UnifiedParserStartingState;
+
+        let text = concat!(
+            "{\"draft<|end|><|start|>assistant<|channel|>final<|message|>",
+            "{\"ok\":true}<|return|>"
+        );
+        let constraint = crate::openai::GuidedToolConstraint::BeamTurnGrammar {
+            frames_answer: true,
+        };
+        for split in 0..=text.len() {
+            let parsed = apply_stream_with_policy(
+                stream::iter([
+                    create_test_delta(0, &text[..split], None, None, None, None),
+                    create_test_delta(0, &text[split..], None, None, None, None),
+                ]),
+                None,
+                constraint.clone(),
+                UnifiedParserStartingState::Reasoning,
+                "beam",
+                true,
+                UnifiedRequestPolicy {
+                    structured_response: true,
+                    ..Default::default()
+                },
+            );
+            let mut options = ParsingOptions::new(Some("beam".into()), Some("beam".into()))
+                .with_guided_tool_constraint(constraint.clone());
+            options.structured_response = true;
+            let result = DeltaAggregator::apply_for_selected_unified_parser(parsed, options)
+                .await
+                .unwrap();
+            let message = &result.inner.choices[0].message;
+            assert_eq!(
+                message.reasoning_content.as_deref(),
+                Some("{\"draft"),
+                "split {split}"
+            );
+            assert_eq!(
+                message.content,
+                Some(ChatCompletionMessageContent::Text("{\"ok\":true}".into())),
+                "split {split}"
+            );
+        }
     }
 
     #[tokio::test]

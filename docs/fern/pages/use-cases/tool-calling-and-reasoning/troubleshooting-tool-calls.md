@@ -233,7 +233,7 @@ Run `python -m dynamo.frontend --list-parsers` to see the families linked into y
 A parser can declare through its guidance that `required` or named choices need its structural tag. Built-in Muse Spark is one example. For such a choice the request fails with HTTP 400 before generation when:
 
 - The parser cannot build the tag: its builder fails, or returns no tag.
-- The worker reports that its backend does not enforce `structural_tag`. vLLM reports enforcement for the `auto` and `xgrammar` structured-output backends only. SGLang reports it for the default or `xgrammar` grammar backend, without `--skip-tokenizer-init`, only. TensorRT-LLM and the Rust sidecar workers report nothing, and a worker that reports nothing is treated as enforcing the tag.
+- The worker reports that its backend does not enforce `structural_tag`. vLLM reports enforcement for the `auto` and `xgrammar` structured-output backends only, without `--skip-tokenizer-init`. SGLang reports it for the default or `xgrammar` grammar backend only, without `--skip-tokenizer-init` and outside the dedicated multimodal encoder path. TensorRT-LLM and the Rust sidecar workers report nothing, and a worker that reports nothing is treated as enforcing the tag.
 
 Workers at the same endpoint stay in one routing group. The group enforces structural tags only while every admitted worker reports support or omits the field. If any worker reports no support, the group rejects tag-required forced choices. This preserves prefill routing during a rolling upgrade; capable workers in a mixed group cannot serve those choices until the unsupported workers leave.
 

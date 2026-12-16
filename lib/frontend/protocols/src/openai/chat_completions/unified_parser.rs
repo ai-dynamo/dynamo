@@ -1003,8 +1003,14 @@ fn detect_prefill_with(
             _ => UnifiedParserStartingState::Response,
         });
     }
+    let marker_prompt = matches!(
+        descriptor.batch_prefill,
+        dynamo_parsers_v2::unified::BatchPrefill::ModelOpensChannels
+            | dynamo_parsers_v2::unified::BatchPrefill::MarkerPair
+    ) && descriptor.prompt_style
+        == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker;
     let marker_position = |marker: &str| {
-        if quote_aware {
+        if quote_aware || marker_prompt {
             first_unquoted_marker_position(content, marker)
         } else {
             content.find(marker)
@@ -1024,9 +1030,6 @@ fn detect_prefill_with(
         {
             return Ok(UnifiedParserStartingState::None);
         }
-        let marker_prompt = descriptor.batch_prefill
-            == dynamo_parsers_v2::unified::BatchPrefill::ModelOpensChannels
-            && descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker;
         if marker_prompt
             || !quote_aware
                 && descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::MarkerPair
@@ -1615,15 +1618,12 @@ fn finish_glm_batch(
     output: &mut UnifiedParserOutput,
 ) -> anyhow::Result<bool> {
     let open = parser.has_pending_native_tool_call();
-    let pending = parser.reset();
     let held_call = open || (quote_aware_parsing() && input.contains(GLM_CALL_START));
     if !held_call {
-        parser.initialize_request(init.clone())?;
-        *output = UnifiedParserOutput::default();
-        parser.parse_into(input, output)?;
         output.append(&mut parser.finish()?);
         return Ok(false);
     }
+    let pending = parser.reset();
     if open && pending.starts_with(GLM_CALL_START) {
         return Ok(true);
     }
@@ -2628,16 +2628,20 @@ impl ChoiceState {
             return None;
         };
         let mut glm = std::mem::take(glm);
-        let open = match glm.has_pending_native_call(&self.descriptor.family) {
-            Ok(open) => open,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    family = %self.descriptor.family,
-                    "GLM open-call check failed; using the parser's finish"
-                );
-                return None;
+        let open = if self.parser.has_pending_native_tool_call() {
+            match glm.has_pending_native_call(&self.descriptor.family) {
+                Ok(open) => open,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        family = %self.descriptor.family,
+                        "GLM open-call check failed; using the parser's finish"
+                    );
+                    return None;
+                }
             }
+        } else {
+            false
         };
         if open {
             let pending = self.parser.reset();
@@ -4365,6 +4369,7 @@ where
                 continue;
             };
 
+            chat.unified_parser_processed = true;
             {
                 let mut next = Annotated::from_data(chat.clone());
                 super::scrub_synthetic_chunk_metadata(&mut next);
@@ -4393,7 +4398,11 @@ where
                 if chat.inner.usage.is_some()
                     && let Some(template) = &template {
                     for choice in flush_undecided_guided_prefixes(&mut undecided_guided_prefix, policy, prefill) {
-                        yield response_with_choice(template, choice, &states, &records);
+                        let mut response = response_with_choice(template, choice, &states, &records);
+                        if let Some(data) = response.data.as_mut() {
+                            data.unified_parser_processed = false;
+                        }
+                        yield response;
                     }
                     for output in finish_unterminated_choices(&mut states, &mut records, family) {
                         match output {
@@ -4430,7 +4439,10 @@ where
             for mut original in originals {
                 if already_parsed(&original) {
                     if let Some(prefix) = undecided_guided_prefix.remove(&original.index)
-                        && let Some(choice) = resolve_guided_prefix(original.index, prefix, policy, prefill) { emitted.push(choice); }
+                        && let Some(choice) = resolve_guided_prefix(original.index, prefix, policy, prefill) {
+                        chat.unified_parser_processed = false;
+                        emitted.push(choice);
+                    }
                     // Record this index exists even if no `ChoiceState` is ever
                     // built for it (e.g. its first-ever chunk is already-parsed),
                     // so it is not invisible to `finish_unterminated_choices`.
@@ -5101,9 +5113,13 @@ where
         // Backstop: the stream ended without a terminating chunk for some choice.
         if let Some(template) = &template {
             for choice in flush_undecided_guided_prefixes(&mut undecided_guided_prefix, policy, prefill) {
-                        yield response_with_choice(template, choice, &states, &records);
-                    }
-                    for output in finish_unterminated_choices(&mut states, &mut records, family) {
+                let mut response = response_with_choice(template, choice, &states, &records);
+                if let Some(data) = response.data.as_mut() {
+                    data.unified_parser_processed = false;
+                }
+                yield response;
+            }
+            for output in finish_unterminated_choices(&mut states, &mut records, family) {
                 match output {
                             FinishedStreamChunk::Error(error) => { yield Annotated::from_error(error.to_string()); return; }
                     FinishedStreamChunk::Choice(choice) => {
@@ -5123,12 +5139,7 @@ where
                 }
             }
         }
-    }.map(|mut response: Annotated<NvCreateChatCompletionStreamResponse>| {
-        if let Some(data) = response.data.as_mut() {
-            data.unified_parser_processed = true;
-        }
-        response
-    })
+    }
 }
 
 /// Fixtures the tests below share with the preprocessor's tests.
@@ -6956,6 +6967,34 @@ pub(crate) mod tests {
             assert_eq!(parsed.text, text, "{input}");
             assert!(parsed.tool_calls.is_empty());
         }
+        let input = concat!(
+            "Before<|tool_call:start|>lookup\n",
+            "<|tool_arg:start|>city<|tool_arg:value|>{\"text\":\"<|think:end|>\"}",
+            "<|tool_arg:end|><|tool_call:end|>After"
+        );
+        for quote_aware in [false, true] {
+            assert_eq!(
+                detect_prefill_with(SOLAR_OPEN2_UNIFIED_FAMILY, input, quote_aware).unwrap(),
+                UnifiedParserStartingState::None,
+            );
+        }
+        let parsed = parse_complete(
+            SOLAR_OPEN2_UNIFIED_FAMILY,
+            input,
+            &GuidedToolConstraint::None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(parsed.text, "BeforeAfter");
+        assert!(parsed.reasoning.is_empty());
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].function.name, "lookup");
+        assert!(
+            parsed.tool_calls[0]
+                .function
+                .arguments
+                .contains("<|think:end|>")
+        );
     }
 
     #[test]
@@ -17465,6 +17504,12 @@ pub(crate) mod tests {
             r#"The syntax is "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston""#;
         // Without quote-aware parsing the quoted opener starts an unfinished call.
         for (input, quote_aware, plain, call_count) in [
+            (
+                "ordinary visible prose.".to_string(),
+                ("ordinary visible prose.", FinishReason::Stop),
+                ("ordinary visible prose.", FinishReason::Stop),
+                0,
+            ),
             (
                 format!("<think>plan</think>{call}Done in Paris"),
                 ("Done in Paris", FinishReason::ToolCalls),

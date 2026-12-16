@@ -21,13 +21,7 @@ pub(crate) struct StructuralTagBuilder(&'static InnerBuilder);
 impl StructuralTagBuilder {
     pub(super) fn for_parser(parser_name: &str) -> Option<Self> {
         use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
-        let family = unified_parser::canonical_family(parser_name)?;
-        let selector = if family == "harmony_text" {
-            "gpt_oss"
-        } else {
-            family
-        };
-        unified_parser::registration(selector)?
+        unified_parser::registration(parser_name)?
             .descriptor
             .structural_tag_builder
             .map(Self)

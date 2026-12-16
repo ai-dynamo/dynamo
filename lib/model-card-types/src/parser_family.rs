@@ -100,6 +100,11 @@ impl ConfiguredParsers<'_> {
         configured_family(self.tool_call_parser, self.reasoning_parser)
     }
 
+    /// Whether a named tool is rendered eagerly instead of keeping the full catalog.
+    pub fn renders_named_tool_eagerly(&self) -> bool {
+        self.family() == Some(MUSE_SPARK_UNIFIED_FAMILY)
+    }
+
     /// Whether the configured grammar can replay distinct Responses phases.
     pub fn preserves_response_message_phases(&self) -> bool {
         configured_registration(self.tool_call_parser, self.reasoning_parser)
