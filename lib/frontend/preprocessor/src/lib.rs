@@ -7774,6 +7774,8 @@ impl OpenAIPreprocessor {
                 prompt.ends_with("<|channel>thought") || prompt.ends_with("<|channel>")
             }
             Some("muse" | "muse_glimmer") => prompt.ends_with("assistant to=self<|message|>"),
+            // Low effort renders `<|think:start|><|think:end|>`, which ends closed.
+            Some("solar_open2") => prompt.ends_with("<|think:start|>"),
             Some("gpt_oss") => {
                 gpt_oss_assistant_prefill(prompt, None).is_some_and(gpt_oss_prefill_has_reasoning)
             }
@@ -15248,6 +15250,13 @@ mod tests {
                 true,
                 "muse (SGLang's registered name, tool) → required",
             ),
+            (
+                Some("solar_open2"),
+                Some("solar_open2"),
+                false,
+                "solar_open2 paired → not required \
+                 (`<|think:*|>` / `<|tool_*|>` are ordinary tokens)",
+            ),
             (None, None, false, "no parsers → not required"),
         ];
         for (tool, reasoning, expected, desc) in cases {
@@ -15423,6 +15432,18 @@ mod tests {
                 "legacy no-parser detection",
             ),
             (Some("minimax_m3"), None, false, "no prompt"),
+            (
+                Some("solar_open2"),
+                Some("<|im:start|>assistant<|im:content|><|think:start|>"),
+                true,
+                "Solar Open2 high effort leaves reasoning open",
+            ),
+            (
+                Some("solar_open2"),
+                Some("<|im:start|>assistant<|im:content|><|think:start|><|think:end|>"),
+                false,
+                "Solar Open2 low effort closes reasoning in the prompt",
+            ),
         ];
 
         for (parser, prompt, expected, desc) in cases {

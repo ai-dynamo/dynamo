@@ -1748,6 +1748,15 @@ mod tests {
     }
 
     #[test]
+    fn validates_release_support_for_token_native_parsers() {
+        for version in [ParserVersion::Auto, ParserVersion::V2] {
+            let error = validate_parser_version_for_mode(version, None, Some("ergo"))
+                .expect_err("Ergo requires a model-bound token parser unavailable in this release");
+            assert!(error.to_string().contains("ergo"));
+        }
+    }
+
+    #[test]
     fn auto_rejects_unavailable_split_parser_combinations() {
         for (tool, reasoning, missing_flag, missing_name) in [
             (

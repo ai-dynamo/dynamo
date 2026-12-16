@@ -34,6 +34,9 @@ pub const NEMOTRON_V3_UNIFIED_FAMILY: &str = "nemotron_v3";
 /// The `mistral` parser name maps to it through [`DYNAMO_FAMILY_ALIASES`], and the unified
 /// parser rejects pre-v11 tokenizers at model setup.
 pub const MISTRAL_UNIFIED_FAMILY: &str = "mistral_4";
+/// Solar Open2: `<|think:start|>` reasoning, usually opened by the prompt, plus
+/// `<|tool_call:start|>` key/value tool calls.
+pub const SOLAR_OPEN2_UNIFIED_FAMILY: &str = "solar_open2";
 
 /// A family that borrows another family's tool grammar names the owner through its
 /// reasoning half: `qwen3_coder` + `nemotron_v3` is Nemotron, not Qwen3, because the
@@ -61,7 +64,9 @@ pub fn canonical_family(parser: &str) -> Option<&'static str> {
         .iter()
         .find_map(|(alias, family)| (*alias == parser).then_some(*family))
         .unwrap_or(parser);
+    // This release constructs Unified parsers from text and tools alone.
     dynamo_parsers_v2::canonical_unified_family(parser)
+        .filter(|family| !dynamo_parsers_v2::is_token_native_unified_family(family))
 }
 
 pub static FAMILY_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
