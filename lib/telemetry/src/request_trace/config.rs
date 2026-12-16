@@ -134,6 +134,13 @@ impl RequestTracePolicy {
             .contains(&RequestTraceRecordKind::RequestPayload)
     }
 
+    /// Whether this request's `request_payload` record is captured: payload
+    /// records are enabled and the request is in the configured sample.
+    pub fn should_capture_payload(&self, request_id: &str) -> bool {
+        self.emit_request_payload_records()
+            && payload_sampled(request_id, self.payload_sample_ratio)
+    }
+
     pub fn emit_tool_records(&self) -> bool {
         self.records.contains(&RequestTraceRecordKind::Tool)
     }
@@ -456,6 +463,12 @@ fn parse_file_format(value: &str) -> RequestTraceFileFormat {
 #[inline]
 pub fn policy() -> &'static RequestTracePolicy {
     POLICY.get_or_init(load_from_env)
+}
+
+/// Fresh policy from the current environment, bypassing the process-wide cache.
+#[cfg(test)]
+pub(crate) fn load_policy_from_env_for_test() -> RequestTracePolicy {
+    load_from_env()
 }
 
 #[inline]
