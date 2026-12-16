@@ -8,9 +8,10 @@ import logging
 import os
 import re
 import weakref
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
@@ -40,6 +41,8 @@ from vllm.tool_parsers.structural_tag_registry import (
 )
 from vllm.tool_parsers.utils import get_json_schema_from_tools
 from vllm.utils.async_utils import make_async
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.structured_output.backend_xgrammar import (
     has_xgrammar_unsupported_json_features,
 )
@@ -1334,6 +1337,82 @@ def _compile_marker_strip_re(strippable: tuple[str, ...]) -> "re.Pattern[str] | 
     return re.compile("|".join(re.escape(m) for m in ordered))
 
 
+class _TokenTextAligner:
+    """Pair each output token with the text it decodes to.
+
+    With a stop string, vLLM holds back the last characters of the text but not
+    the token ids. Parsers split on ids, so an id that comes before its text
+    makes them split at the wrong place. This holds ids back until their text
+    arrives, and text back until its token is complete.
+    """
+
+    def __init__(
+        self,
+        tokenizer: TokenizerLike,
+        sampling_params: SamplingParams,
+        prompt_token_ids: Sequence[int],
+    ) -> None:
+        # vLLM's own detokenizer without the stop strings, so each token gets
+        # exactly the text it has in the output.
+        self._detokenizer = IncrementalDetokenizer.from_new_request(
+            tokenizer,
+            EngineCoreRequest(
+                request_id="",
+                prompt_token_ids=list(prompt_token_ids),
+                mm_features=None,
+                sampling_params=SamplingParams(
+                    skip_special_tokens=sampling_params.skip_special_tokens,
+                    spaces_between_special_tokens=(
+                        sampling_params.spaces_between_special_tokens
+                    ),
+                ),
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            ),
+        )
+        self._held: deque[tuple[int, int]] = deque()  # (token id, text length)
+        self._text = ""
+
+    def align(self, output: Any) -> tuple[Any, list[str]]:
+        """Return a copy of output with only complete tokens, and their texts."""
+        for token_id in output.token_ids or ():
+            self._detokenizer.update([token_id], False)
+            text = self._detokenizer.get_next_output_text(finished=True, delta=True)
+            self._held.append((token_id, len(text)))
+        self._text += output.text or ""
+
+        stop_string_matched = isinstance(getattr(output, "stop_reason", None), str)
+        token_ids: list[int] = []
+        texts: list[str] = []
+        position = 0
+        while self._held:
+            token_id, length = self._held[0]
+            # The last output carries all the text there is.
+            if not output.finish_reason and position + length > len(self._text):
+                break
+            self._held.popleft()
+            # A token of a trimmed stop string has no text in the output.
+            if stop_string_matched and length and position >= len(self._text):
+                continue
+            token_ids.append(token_id)
+            texts.append(self._text[position : position + length])
+            position += length
+        if output.finish_reason:
+            # Never drop text, even if a token decoded differently here.
+            if texts:
+                texts[-1] += self._text[position:]
+            position = len(self._text)
+
+        aligned = copy(output)
+        aligned.token_ids = token_ids
+        aligned.text = self._text[:position]
+        self._text = self._text[position:]
+        return aligned, texts
+
+
 class StreamingPostProcessor:
     def __init__(
         self,
@@ -1400,6 +1479,15 @@ class StreamingPostProcessor:
             self.tool_parser is None
             and self.reasoning_parser is None
             and not self._uses_dynamo_json_tool_call_fallback
+        )
+        # A parser that is not engine-based reads one token per streaming call,
+        # so it needs the text of each token.
+        self._token_text_aligner = (
+            _TokenTextAligner(tokenizer, sampling_params, prompt_token_ids)
+            if self.reasoning_parser is not None
+            and not self.reasoning_is_done
+            and not self.reasoning_parser.engine_based_streaming
+            else None
         )
         self._reasoning_parser_streaming_started = False
         self._tool_parser_streaming_started = False
@@ -2001,85 +2089,8 @@ class StreamingPostProcessor:
             delta = {}
         return self._build_choice(output, delta)
 
-    def _token_texts(
-        self, delta_text: str, delta_token_ids: list[int]
-    ) -> tuple[str, list[str]]:
-        """Split delta_text into one piece per token of the chunk.
-
-        Returns the text the worker held back from earlier tokens (it leads
-        delta_text and belongs to none of this chunk's tokens) and the pieces.
-        """
-        skip_special_tokens = self.sampling_params.skip_special_tokens
-        # A few previous tokens keep the decoding of the first token in context.
-        # A character they leave incomplete is text of this chunk. A trailing
-        # U+FFFD the worker already sent is a literal character: keep it.
-        context = self.previous_token_ids[-5:]
-        decoded = self.tokenizer.decode(
-            context, skip_special_tokens=skip_special_tokens
-        )
-        trailing = len(decoded) - len(decoded.rstrip("�"))
-        sent = len(self.previous_text) - len(self.previous_text.rstrip("�"))
-        decoded = decoded[: len(decoded) - max(0, trailing - sent)]
-        fulls = [
-            self.tokenizer.decode(
-                context + delta_token_ids[: i + 1],
-                skip_special_tokens=skip_special_tokens,
-            )
-            for i in range(len(delta_token_ids))
-        ]
-        texts = []
-        for i, full in enumerate(fulls):
-            # A trailing U+FFFD is an incomplete UTF-8 sequence unless the
-            # chunk's full decoding keeps it: then it is a literal character.
-            # One still incomplete at the end of the chunk is trimmed below,
-            # as the worker holds it back.
-            incomplete = (
-                full.endswith("�")
-                and i + 1 < len(fulls)
-                and not fulls[-1].startswith(full)
-            )
-            if incomplete or not full.startswith(decoded):
-                # The next token carries the text.
-                texts.append("")
-                continue
-            texts.append(full[len(decoded) :])
-            decoded = full
-
-        joined = "".join(texts)
-        # The worker can hold back text of earlier tokens (a partial stop
-        # string) and trim text of this chunk (a matched stop string), so its
-        # text is the held-back text and then a prefix of the pieces.
-        for held_len in range(len(delta_text)):
-            if joined.startswith(delta_text[held_len:]):
-                break
-        else:
-            # A large stop buffer can release text of earlier tokens a part at
-            # a time, so the chunk may carry none of its own tokens' text. The
-            # held-back text is what the earlier tokens decode to beyond the
-            # text already sent.
-            history = self.tokenizer.decode(
-                self.previous_token_ids, skip_special_tokens=skip_special_tokens
-            )
-            pending = (
-                history[len(self.previous_text) :]
-                if history.startswith(self.previous_text)
-                else ""
-            )
-            held_len = 0
-            limit = min(len(pending), len(delta_text))
-            while held_len < limit and pending[held_len] == delta_text[held_len]:
-                held_len += 1
-            if not held_len or not joined.startswith(delta_text[held_len:]):
-                # The pieces do not match the worker's text: keep it whole.
-                return "", [""] * (len(delta_token_ids) - 1) + [delta_text]
-        budget = len(delta_text) - held_len
-        for i, text in enumerate(texts):
-            texts[i] = text[:budget]
-            budget -= len(texts[i])
-        return delta_text[:held_len], texts
-
     def _extract_reasoning_token_by_token(
-        self, parser: Any, delta_text: str, delta_token_ids: list[int]
+        self, parser: Any, token_texts: list[str], delta_token_ids: list[int]
     ) -> DeltaMessage | None:
         """Feed a multi-token chunk to the reasoning parser one token at a time.
 
@@ -2088,14 +2099,10 @@ class StreamingPostProcessor:
         several tokens (e.g. MTP). Once reasoning ends, the rest of the chunk
         is content.
         """
-        held, texts = self._token_texts(delta_text, delta_token_ids)
-        # Held-back text comes from tokens the parser saw before this chunk,
-        # while reasoning was not done: it is reasoning. Fed with the first
-        # token, a parser that drops a lone end token would drop it too.
-        previous_text = self.previous_text + held
+        previous_text = self.previous_text
         previous_token_ids = list(self.previous_token_ids)
-        message: DeltaMessage | None = DeltaMessage(reasoning=held) if held else None
-        for i, (token_id, text) in enumerate(zip(delta_token_ids, texts)):
+        message: DeltaMessage | None = None
+        for i, (token_id, text) in enumerate(zip(delta_token_ids, token_texts)):
             current_text = previous_text + text
             current_token_ids = previous_token_ids + [token_id]
             message = self._merge_delta_messages(
@@ -2111,7 +2118,7 @@ class StreamingPostProcessor:
             )
             previous_text, previous_token_ids = current_text, current_token_ids
             if parser.is_reasoning_end_streaming(current_token_ids, [token_id]):
-                rest = "".join(texts[i + 1 :])
+                rest = "".join(token_texts[i + 1 :])
                 if rest:
                     message = self._merge_delta_messages(
                         message, DeltaMessage(content=rest)
@@ -2125,6 +2132,11 @@ class StreamingPostProcessor:
         """Parse one engine chunk into a response choice, or wait for buffered output."""
         if self.reasoning_parser is not None:
             self._reasoning_token_ids.extend(output.token_ids or [])
+        token_texts: list[str] = []
+        if self._token_text_aligner is not None:
+            output, token_texts = self._token_text_aligner.align(output)
+            if not output.token_ids and not output.finish_reason:
+                return None
         # Fallback JSON skips the reasoning parser unless output may still open
         # with reasoning (GLM prompt state, or a worker that defers the grammar).
         if self._uses_dynamo_json_tool_call_fallback and (
@@ -2220,7 +2232,7 @@ class StreamingPostProcessor:
                 and len(delta_token_ids) > 1
             ):
                 delta_message = self._extract_reasoning_token_by_token(
-                    self.reasoning_parser, delta_text, delta_token_ids
+                    self.reasoning_parser, token_texts, delta_token_ids
                 )
             else:
                 delta_message = self.reasoning_parser.extract_reasoning_streaming(
