@@ -848,6 +848,15 @@ impl PreprocessedRequest {
         (tokens, Some(mm.block_mm_infos.as_slice()))
     }
 
+    /// Length of the routing token stream before optional multimodal block padding.
+    pub fn logical_routing_len(&self) -> usize {
+        let (tokens, _) = self.block_mm_routing_info();
+        self.mm_routing_info
+            .as_ref()
+            .filter(|mm| !mm.routing_token_ids.is_empty() && mm.expanded_prompt_len > 0)
+            .map_or(tokens.len(), |mm| mm.expanded_prompt_len.min(tokens.len()))
+    }
+
     pub fn expanded_prompt_token_count(&self) -> usize {
         self.mm_routing_info
             .as_ref()

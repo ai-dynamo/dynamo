@@ -298,6 +298,147 @@ enum EngineRouteLifecycle {
     ShuttingDown,
 }
 
+/// The serving endpoint's discovery state while the worker runs: whether a
+/// control holds it out, what discovery holds, and the engine's live
+/// readiness. Guarded by the lock that serializes discovery changes while
+/// engine routes run; each register or unregister call then goes through
+/// [`reconcile_discovery`] under that lock.
+#[derive(Debug)]
+struct Withdrawal {
+    /// A pause or sleep control withdrew the endpoint; only a resume or wake
+    /// control returns it. Set only once the endpoint is out of discovery.
+    by_control: bool,
+    /// Whether the endpoint is in discovery after the last successful
+    /// change. `None` while unknown: a change that failed or was cancelled
+    /// may still have taken effect, so the next reconcile makes its call
+    /// again. Some discovery stores refuse to remove an absent instance.
+    is_registered: Option<bool>,
+    /// The engine's readiness, if it reports one. Installed once, when the
+    /// engine routes open. Every decision reads its live value; nothing
+    /// caches it.
+    readiness: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Asks the readiness follower for a pass. A control notifies it right
+    /// before each discovery call it makes, so a call the control does not
+    /// finish is made again.
+    retry: Arc<tokio::sync::Notify>,
+    /// Test seam: decides how each discovery call goes.
+    #[cfg(test)]
+    discovery_gate: Option<Arc<DiscoveryGate>>,
+}
+
+impl Default for Withdrawal {
+    fn default() -> Self {
+        Self {
+            by_control: false,
+            // Serving starts by registering the endpoint.
+            is_registered: Some(true),
+            readiness: None,
+            retry: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            discovery_gate: None,
+        }
+    }
+}
+
+impl Withdrawal {
+    /// The engine's latest readiness, read now: `true` while it takes new
+    /// requests, and for an engine that reports no readiness.
+    fn is_engine_ready(&self) -> bool {
+        self.readiness
+            .as_ref()
+            .is_none_or(|readiness| *readiness.borrow())
+    }
+
+    /// Whether the serving endpoint belongs in discovery now.
+    fn should_be_registered(&self) -> bool {
+        !self.by_control && self.is_engine_ready()
+    }
+}
+
+/// Test seam for discovery calls. [`reconcile_discovery`] runs it inside its
+/// shutdown-cancellable select, around the real register or unregister call,
+/// so a test can make that call fail, fail after it took effect, or wait,
+/// exactly where a slow or broken discovery store would.
+#[cfg(test)]
+#[derive(Debug)]
+struct DiscoveryGate {
+    /// What the next calls do, in order; once it is empty, calls go through.
+    script: std::sync::Mutex<std::collections::VecDeque<GateStep>>,
+    /// The direction of every call that reached the gate (`true` = register).
+    attempts: std::sync::Mutex<Vec<bool>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+enum GateStep {
+    /// The call fails without reaching discovery.
+    Fail,
+    /// The call reaches discovery and takes effect, then reports a failure.
+    FailAfterCall,
+    /// The call notifies `entered`, then waits for `release` before it
+    /// reaches discovery.
+    Hold {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    },
+    /// The call takes effect, then notifies `entered` and waits for
+    /// `release` before it returns.
+    HoldAfterCall {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    },
+}
+
+#[cfg(test)]
+impl DiscoveryGate {
+    fn new(steps: impl IntoIterator<Item = GateStep>) -> Arc<Self> {
+        Arc::new(Self {
+            script: std::sync::Mutex::new(steps.into_iter().collect()),
+            attempts: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Runs right before the real call: records it, then runs the next step
+    /// if it acts before the call. Returns the step to run after the call.
+    async fn before_call(&self, register: bool) -> anyhow::Result<Option<GateStep>> {
+        self.attempts.lock().unwrap().push(register);
+        // The guard is dropped at the end of this statement, before any await.
+        let step = self.script.lock().unwrap().pop_front();
+        match step {
+            Some(GateStep::Fail) => anyhow::bail!("scripted discovery failure"),
+            Some(GateStep::Hold { entered, release }) => {
+                entered.notify_one();
+                release.notified().await;
+                Ok(None)
+            }
+            after_call => Ok(after_call),
+        }
+    }
+
+    /// Runs right after the real call succeeded.
+    async fn after_call(step: Option<GateStep>) -> anyhow::Result<()> {
+        match step {
+            Some(GateStep::FailAfterCall) => {
+                anyhow::bail!("scripted discovery failure after the call took effect")
+            }
+            Some(GateStep::HoldAfterCall { entered, release }) => {
+                entered.notify_one();
+                release.notified().await;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn attempts(&self) -> Vec<bool> {
+        self.attempts.lock().unwrap().clone()
+    }
+}
+
+/// Delay before retrying a discovery change that following engine readiness
+/// could not make.
+const READINESS_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// An engine a host drives, tagged by request modality: the sidecar [`Worker`]
 /// or the direct-mode host in [`crate::direct`]. The variants share the
 /// lifecycle (driven via the forwarders below); they differ in the adapter
@@ -355,6 +496,15 @@ impl EngineKind {
             EngineKind::Llm(e) => e.engine_lost().await,
             EngineKind::Raw(e) => e.engine_lost().await,
             EngineKind::Action(e) => e.engine_lost().await,
+        }
+    }
+
+    /// See [`LLMEngine::readiness`].
+    fn readiness(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        match self {
+            EngineKind::Llm(e) => e.readiness(),
+            // Raw media and action engines report no readiness of their own.
+            EngineKind::Raw(_) | EngineKind::Action(_) => None,
         }
     }
 
@@ -469,9 +619,11 @@ pub struct Worker {
     /// let independent routes run in parallel while shutdown waits for accepted
     /// Rust route futures to exit.
     engine_route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
-    /// Serializes controls that mutate discovery registration and shutdown's
-    /// final transition, preventing a resume from re-registering a stale worker.
-    engine_route_mutation: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes discovery changes while engine routes run (pause and resume
+    /// controls, following engine readiness) and shutdown's final lifecycle
+    /// transition, and holds what each decision reads, so a resume cannot
+    /// re-register a stale worker.
+    engine_route_mutation: Arc<tokio::sync::Mutex<Withdrawal>>,
     /// Signals in-flight Rust administrative route futures to stop. Engine
     /// adapters that detach work (such as a separately scheduled language
     /// runtime task) remain responsible for cancelling that work themselves.
@@ -518,7 +670,7 @@ impl Worker {
             engine_route_lifecycle: Arc::new(tokio::sync::RwLock::new(
                 EngineRouteLifecycle::Starting,
             )),
-            engine_route_mutation: Arc::new(tokio::sync::Mutex::new(())),
+            engine_route_mutation: Arc::new(tokio::sync::Mutex::new(Withdrawal::default())),
             engine_route_shutdown: CancellationToken::new(),
             engine_cleanup: CancellationToken::new(),
             publishers: None,
@@ -966,6 +1118,11 @@ impl Worker {
     }
 
     async fn activate_engine_routes(&self) {
+        // Every control that passes the lifecycle gate, and the follower,
+        // decide on the engine's live readiness: install it before the routes
+        // open. The engine is asked once.
+        let readiness = self.engine.readiness();
+        self.engine_route_mutation.lock().await.readiness = readiness;
         let mut lifecycle = self.engine_route_lifecycle.write().await;
         debug_assert_eq!(*lifecycle, EngineRouteLifecycle::Starting);
         *lifecycle = EngineRouteLifecycle::Running;
@@ -1368,6 +1525,21 @@ impl Worker {
         drop(readiness_hold);
         set_worker_health(&endpoint, HealthStatus::Ready);
 
+        // An engine that reports readiness leaves discovery while it takes no
+        // new requests and returns when it does; for an engine that reports
+        // none, following returns at once. The future is dropped when the
+        // select below ends, before shutdown takes the mutation lock.
+        let following = {
+            let endpoint = endpoint.clone();
+            let lifecycle = self.engine_route_lifecycle.clone();
+            let mutation = self.engine_route_mutation.clone();
+            let route_shutdown = self.engine_route_shutdown.clone();
+            async move {
+                follow_engine_readiness(&endpoint, &lifecycle, &mutation, &route_shutdown).await;
+                std::future::pending::<()>().await
+            }
+        };
+
         let serve_fut = primary_endpoint.wait();
         tokio::pin!(serve_fut);
 
@@ -1397,6 +1569,7 @@ impl Worker {
                 tracing::info!("Received shutdown signal; running graceful orchestration");
                 Ok(())
             }
+            () = following => unreachable!("following engine readiness never completes"),
         };
 
         // Cancel accepted Rust route futures, wait for their shared lifecycle
@@ -1917,7 +2090,7 @@ fn wrap_engine_control_callback(
     engine: EngineKind,
     endpoint: dynamo_runtime::component::Endpoint,
     route_lifecycle: Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
-    route_mutation: Arc<tokio::sync::Mutex<()>>,
+    route_mutation: Arc<tokio::sync::Mutex<Withdrawal>>,
     route_shutdown: CancellationToken,
 ) -> EngineRouteCallback {
     let policy = engine_control_policy(&control_name);
@@ -1953,7 +2126,7 @@ fn wrap_engine_control_callback(
                     }
                 }
                 EngineControlPolicy::UnregisterBefore => {
-                    let _mutation = tokio::select! {
+                    let mut withdrawal = tokio::select! {
                         biased;
                         _ = route_shutdown.cancelled() => {
                             return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
@@ -1965,22 +2138,35 @@ fn wrap_engine_control_callback(
                             Ok(lifecycle) => lifecycle,
                             Err(response) => return Ok(response),
                         };
-                    let unregister_result = tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
+                    // Withdraw before the engine call. An endpoint already out
+                    // of discovery (an earlier pause, or the engine's
+                    // readiness) needs no call. The hold is recorded only once
+                    // discovery matches, so a pause that fails, or is dropped
+                    // because its client went away, leaves no hold behind.
+                    match reconcile_discovery(
+                        &mut withdrawal,
+                        ReconcileFor::Pause,
+                        &endpoint,
+                        &route_shutdown,
+                    )
+                    .await
+                    {
+                        Reconciled::Unchanged | Reconciled::Changed { .. } => {}
+                        Reconciled::Failed { error, .. } => {
+                            return Ok(control_error_response(format!(
+                                "failed to unregister endpoint before /engine/control/{control_name}: {error}"
+                            )));
                         }
-                        result = endpoint.unregister_endpoint_instance() => result,
-                    };
-                    if let Err(e) = unregister_result {
-                        return Ok(control_error_response(format!(
-                            "failed to unregister endpoint before /engine/control/{control_name}: {e}"
-                        )));
+                        Reconciled::ShuttingDown => {
+                            return Ok(engine_route_lifecycle_error(
+                                EngineRouteLifecycle::ShuttingDown,
+                            ));
+                        }
                     }
+                    withdrawal.by_control = true;
                     // Out of discovery, so no longer routable. Whether the
                     // control itself then succeeds or fails, the endpoint is
-                    // left unregistered, so readiness stays withdrawn until a
-                    // resume control re-registers it.
+                    // left unregistered until a resume control returns it.
                     set_worker_health(&endpoint, HealthStatus::NotReady);
 
                     let callback_result = tokio::select! {
@@ -2011,7 +2197,7 @@ fn wrap_engine_control_callback(
                     }
                 }
                 EngineControlPolicy::RegisterAfter => {
-                    let _mutation = tokio::select! {
+                    let mut withdrawal = tokio::select! {
                         biased;
                         _ = route_shutdown.cancelled() => {
                             return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
@@ -2039,29 +2225,316 @@ fn wrap_engine_control_callback(
                         }
                         return Ok(response);
                     }
-                    let register_result = tokio::select! {
-                        biased;
-                        _ = route_shutdown.cancelled() => {
-                            return Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown));
+                    // The engine call succeeded and allows registration, so
+                    // this control's hold is over, whatever discovery does
+                    // next. Clearing it before the discovery call lets the
+                    // follower register the endpoint if that call fails or
+                    // this control is dropped.
+                    withdrawal.by_control = false;
+                    // Registers only if the engine's live readiness says it
+                    // takes new requests. vLLM answers a resume before its
+                    // readiness turns SERVING again; following readiness
+                    // registers the endpoint then.
+                    match reconcile_discovery(
+                        &mut withdrawal,
+                        ReconcileFor::Resume,
+                        &endpoint,
+                        &route_shutdown,
+                    )
+                    .await
+                    {
+                        Reconciled::Changed { registered: true } => Ok(response),
+                        Reconciled::Unchanged | Reconciled::Changed { registered: false } => {
+                            tracing::debug!(
+                                control = %control_name,
+                                "registration deferred until the engine reports readiness"
+                            );
+                            Ok(response)
                         }
-                        result = endpoint.register_endpoint_instance() => result,
-                    };
-                    if let Err(e) = register_result {
-                        // The engine is serving-safe but absent from discovery. The
-                        // operation is idempotent: retrying /engine/control/{control_name}
-                        // re-registers without repeating the wake/resume work (the
-                        // controller short-circuits "already awake/resumed"), so surface
-                        // that it is safe to retry.
-                        return Ok(control_error_response(format!(
-                            "engine resumed but re-registration failed after /engine/control/{control_name}: {e}; retry /engine/control/{control_name} to rejoin discovery"
-                        )));
+                        Reconciled::Failed {
+                            register: true,
+                            error,
+                        } => {
+                            // The engine is serving-safe but absent from
+                            // discovery. An engine that reports readiness has
+                            // its follower retry at once. Retrying the control
+                            // also re-registers without repeating the wake or
+                            // resume work (the controller short-circuits
+                            // "already awake/resumed").
+                            Ok(control_error_response(format!(
+                                "engine resumed but re-registration failed after /engine/control/{control_name}: {error}; retry /engine/control/{control_name} to rejoin discovery"
+                            )))
+                        }
+                        Reconciled::Failed {
+                            register: false,
+                            error,
+                        } => {
+                            // Readiness turned false before the follower
+                            // withdrew the endpoint, and withdrawing it here
+                            // failed. The control itself succeeded; the
+                            // follower retries at once.
+                            tracing::warn!(
+                                control = %control_name,
+                                %error,
+                                "could not withdraw an endpoint whose engine takes no new requests; following readiness retries"
+                            );
+                            Ok(response)
+                        }
+                        Reconciled::ShuttingDown => Ok(engine_route_lifecycle_error(
+                            EngineRouteLifecycle::ShuttingDown,
+                        )),
                     }
-                    set_worker_health(&endpoint, HealthStatus::Ready);
-                    Ok(response)
                 }
             }
         })
     })
+}
+
+/// Who asks [`reconcile_discovery`] for a change, which sets what discovery
+/// should hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcileFor {
+    /// Following readiness: [`Withdrawal::should_be_registered`].
+    Readiness,
+    /// A pause or sleep control, before its engine call: out of discovery.
+    /// The control records its hold only once discovery matches.
+    Pause,
+    /// A resume or wake control whose engine call cleared its hold:
+    /// [`Withdrawal::should_be_registered`]. An endpoint that belongs in
+    /// discovery is registered again even when it should already be there,
+    /// which repairs an entry that discovery lost; registering is
+    /// create-if-absent on every store.
+    Resume,
+}
+
+/// What one [`reconcile_discovery`] did.
+#[must_use]
+enum Reconciled {
+    /// Discovery was known to match; nothing was called.
+    Unchanged,
+    /// One register (`registered: true`) or unregister call succeeded;
+    /// `is_registered` and worker health now match it.
+    Changed { registered: bool },
+    /// The call failed. `is_registered` is unknown, so the next reconcile
+    /// makes the call again; worker health is as before.
+    Failed {
+        register: bool,
+        error: anyhow::Error,
+    },
+    /// Engine routes are shutting down; nothing more is called. A call cut
+    /// short leaves `is_registered` unknown.
+    ShuttingDown,
+}
+
+/// Make discovery hold what `why` asks for, with at most one register or
+/// unregister call, which shutdown cancels. The caller holds the discovery
+/// lock, so the decision reads the engine's live readiness and no other
+/// change runs meanwhile. Until the call succeeds, `is_registered` is
+/// unknown: a call can fail after it took effect, and a control's future is
+/// dropped mid-call when its HTTP client disconnects. So a control asks the
+/// readiness follower for a pass before it calls; that pass makes the call
+/// again if the control did not finish it.
+async fn reconcile_discovery(
+    withdrawal: &mut Withdrawal,
+    why: ReconcileFor,
+    endpoint: &dynamo_runtime::component::Endpoint,
+    route_shutdown: &CancellationToken,
+) -> Reconciled {
+    let register = why != ReconcileFor::Pause && withdrawal.should_be_registered();
+    let register_again = why == ReconcileFor::Resume && register;
+    if withdrawal.is_registered == Some(register) && !register_again {
+        return Reconciled::Unchanged;
+    }
+    withdrawal.is_registered = None;
+    if why != ReconcileFor::Readiness {
+        // Wakes the follower, or leaves it one permit; its pass waits for
+        // this lock.
+        withdrawal.retry.notify_one();
+    }
+    #[cfg(test)]
+    let gate = withdrawal.discovery_gate.clone();
+    let change = async {
+        #[cfg(test)]
+        let after_call = match &gate {
+            Some(gate) => gate.before_call(register).await?,
+            None => None,
+        };
+        if register {
+            endpoint.register_endpoint_instance().await?;
+        } else {
+            endpoint.unregister_endpoint_instance().await?;
+        }
+        #[cfg(test)]
+        DiscoveryGate::after_call(after_call).await?;
+        anyhow::Ok(())
+    };
+    let result = tokio::select! {
+        biased;
+        _ = route_shutdown.cancelled() => return Reconciled::ShuttingDown,
+        result = change => result,
+    };
+    match result {
+        Ok(()) => {
+            withdrawal.is_registered = Some(register);
+            let health = if register {
+                HealthStatus::Ready
+            } else {
+                HealthStatus::NotReady
+            };
+            set_worker_health(endpoint, health);
+            Reconciled::Changed {
+                registered: register,
+            }
+        }
+        Err(error) => Reconciled::Failed { register, error },
+    }
+}
+
+/// Keep discovery true to the engine's readiness while engine routes run:
+/// withdraw the serving endpoint while the engine takes no new requests and
+/// register it again when it does, unless a pause or sleep control holds it
+/// out. Requests already accepted keep running. Every decision is made by
+/// [`reconcile_discovery`] under the discovery lock, on the live value. A
+/// call that failed, or whose outcome is unknown, is made again every
+/// [`READINESS_RETRY_INTERVAL`], or at once when a control asks. The first
+/// pass also sets worker health from what discovery holds, because a control
+/// may have changed discovery before the start-up health write. Returns once
+/// engine routes shut down, at once for an engine that reports no readiness,
+/// or when the engine drops its sender and the last call succeeded; a call
+/// that failed is retried first, with the last value in force. Discovery
+/// then stays as it is.
+async fn follow_engine_readiness(
+    endpoint: &dynamo_runtime::component::Endpoint,
+    route_lifecycle: &Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
+    route_mutation: &tokio::sync::Mutex<Withdrawal>,
+    route_shutdown: &CancellationToken,
+) {
+    let (mut readiness, retry) = {
+        let withdrawal = tokio::select! {
+            biased;
+            _ = route_shutdown.cancelled() => return,
+            withdrawal = route_mutation.lock() => withdrawal,
+        };
+        let Some(readiness) = withdrawal.readiness.clone() else {
+            return;
+        };
+        (readiness, withdrawal.retry.clone())
+    };
+    tracing::info!("Following engine readiness");
+    let mut first_pass = true;
+    // The engine dropped its sender: the last value stays in force.
+    let mut sender_gone = false;
+    loop {
+        if !sender_gone {
+            // Every value sent so far is seen by the pass below, which reads
+            // the live value under the lock; a value sent after this line
+            // wakes `changed()` for another pass.
+            readiness.mark_unchanged();
+        }
+        let failed = match reconcile_engine_readiness(
+            endpoint,
+            route_lifecycle,
+            route_mutation,
+            route_shutdown,
+            first_pass,
+        )
+        .await
+        {
+            Reconciled::ShuttingDown => return,
+            Reconciled::Failed { .. } => true,
+            Reconciled::Unchanged | Reconciled::Changed { .. } => false,
+        };
+        first_pass = false;
+        if sender_gone && !failed {
+            // No value can change any more, and discovery matches the last
+            // one: stop, and leave discovery as it is.
+            return;
+        }
+        loop {
+            let pass = tokio::select! {
+                biased;
+                _ = route_shutdown.cancelled() => return,
+                changed = readiness.changed(), if !sender_gone => match changed {
+                    Ok(()) => true,
+                    // Every value was seen and the last call succeeded.
+                    Err(_) if !failed => return,
+                    // Keep retrying the failed call on its schedule.
+                    Err(_) => {
+                        sender_gone = true;
+                        false
+                    }
+                },
+                () = retry.notified() => true,
+                () = tokio::time::sleep(READINESS_RETRY_INTERVAL), if failed => true,
+            };
+            if pass {
+                break;
+            }
+        }
+    }
+}
+
+/// One pass of following engine readiness: reconcile discovery under the
+/// discovery lock, and log what changed. On the first pass, when nothing
+/// changes, it also sets worker health from what discovery holds.
+async fn reconcile_engine_readiness(
+    endpoint: &dynamo_runtime::component::Endpoint,
+    route_lifecycle: &Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
+    route_mutation: &tokio::sync::Mutex<Withdrawal>,
+    route_shutdown: &CancellationToken,
+    first_pass: bool,
+) -> Reconciled {
+    let mut withdrawal = tokio::select! {
+        biased;
+        _ = route_shutdown.cancelled() => return Reconciled::ShuttingDown,
+        withdrawal = route_mutation.lock() => withdrawal,
+    };
+    // Following starts only once the routes are open, so closed routes mean
+    // shutdown began.
+    let Ok(_lifecycle) = acquire_engine_route_guard(route_lifecycle.clone(), route_shutdown).await
+    else {
+        return Reconciled::ShuttingDown;
+    };
+    let reconciled = reconcile_discovery(
+        &mut withdrawal,
+        ReconcileFor::Readiness,
+        endpoint,
+        route_shutdown,
+    )
+    .await;
+    match &reconciled {
+        Reconciled::Changed { registered: true } => {
+            tracing::info!("Engine takes new requests again; endpoint registered");
+        }
+        Reconciled::Changed { registered: false } => {
+            tracing::info!(
+                "Engine takes no new requests; endpoint withdrawn, finishing accepted requests"
+            );
+        }
+        Reconciled::Failed { register, error } => {
+            tracing::warn!(
+                %error,
+                ready = *register,
+                "Could not follow engine readiness in discovery; retrying"
+            );
+        }
+        Reconciled::Unchanged => {
+            // A control that ran between the routes opening and the start-up
+            // health write may have withdrawn the endpoint; that write then
+            // said Ready. Following starts after that write, so this one
+            // comes last.
+            if first_pass && let Some(registered) = withdrawal.is_registered {
+                let health = if registered {
+                    HealthStatus::Ready
+                } else {
+                    HealthStatus::NotReady
+                };
+                set_worker_health(endpoint, health);
+            }
+        }
+        Reconciled::ShuttingDown => {}
+    }
+    reconciled
 }
 
 /// Convenience shorthand for `DynamoError::builder().error_type(..).message(..).build()`.
@@ -4076,6 +4549,7 @@ mod handoff_and_lifecycle_tests {
         endpoint_ready_should_fail: bool,
         controls: Vec<String>,
         updates: Vec<String>,
+        readiness: Option<tokio::sync::watch::Receiver<bool>>,
     }
 
     impl HandoffMockEngine {
@@ -4090,6 +4564,23 @@ mod handoff_and_lifecycle_tests {
                 endpoint_ready_should_fail,
                 controls,
                 updates,
+                readiness: None,
+            });
+            (eng, log)
+        }
+
+        /// A mock that reports `readiness` and advertises `controls`.
+        fn with_readiness(
+            controls: Vec<String>,
+            readiness: tokio::sync::watch::Receiver<bool>,
+        ) -> (Arc<Self>, Arc<StdMutex<Vec<&'static str>>>) {
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            let eng = Arc::new(Self {
+                log: log.clone(),
+                endpoint_ready_should_fail: false,
+                controls,
+                updates: Vec::new(),
+                readiness: Some(readiness),
             });
             (eng, log)
         }
@@ -4192,6 +4683,10 @@ mod handoff_and_lifecycle_tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn readiness(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            self.readiness.clone()
         }
     }
 
@@ -4542,6 +5037,1170 @@ mod handoff_and_lifecycle_tests {
         assert!(control_response_is_error(&resume_request.await.unwrap()));
     }
 
+    async fn serving_instances(endpoint: &dynamo_runtime::component::Endpoint) -> usize {
+        let endpoint_id = endpoint.id();
+        endpoint
+            .drt()
+            .discovery()
+            .list(DiscoveryQuery::Endpoint {
+                namespace: endpoint_id.namespace,
+                component: endpoint_id.component,
+                endpoint: endpoint_id.name,
+            })
+            .await
+            .unwrap()
+            .len()
+    }
+
+    async fn wait_for_serving_instances(
+        endpoint: &dynamo_runtime::component::Endpoint,
+        expected: usize,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while serving_instances(endpoint).await != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("discovery never reached {expected} serving instances"));
+    }
+
+    /// A serving worker with pause and resume controls, registered in discovery.
+    async fn pausable_worker() -> (dynamo_runtime::component::Endpoint, Worker) {
+        let endpoint = test_local_endpoint().await;
+        endpoint.register_endpoint_instance().await.unwrap();
+        let (engine, _) = HandoffMockEngine::new(
+            false,
+            vec![
+                "pause_generation".to_string(),
+                "resume_generation".to_string(),
+            ],
+            Vec::new(),
+        );
+        let worker = Worker::new(engine, WorkerConfig::default());
+        worker.register_engine_controls(&endpoint).await.unwrap();
+        worker.activate_engine_routes().await;
+        (endpoint, worker)
+    }
+
+    async fn control_answer(
+        endpoint: &dynamo_runtime::component::Endpoint,
+        name: &str,
+    ) -> serde_json::Value {
+        let callback = endpoint
+            .drt()
+            .engine_routes()
+            .get(&format!("control/{name}"))
+            .unwrap();
+        callback(serde_json::json!({})).await.unwrap()
+    }
+
+    async fn control(endpoint: &dynamo_runtime::component::Endpoint, name: &str) {
+        let response = control_answer(endpoint, name).await;
+        assert!(!control_response_is_error(&response), "{response}");
+    }
+
+    /// A serving worker whose engine reports readiness (`true` at first), with
+    /// pause and resume controls, registered in discovery.
+    struct ReadinessWorker {
+        endpoint: dynamo_runtime::component::Endpoint,
+        worker: Worker,
+        ready: tokio::sync::watch::Sender<bool>,
+        log: Arc<StdMutex<Vec<&'static str>>>,
+    }
+
+    async fn readiness_worker() -> ReadinessWorker {
+        let endpoint = test_local_endpoint().await;
+        endpoint.register_endpoint_instance().await.unwrap();
+        let (ready, readiness) = tokio::sync::watch::channel(true);
+        let (engine, log) = HandoffMockEngine::with_readiness(
+            vec![
+                "pause_generation".to_string(),
+                "resume_generation".to_string(),
+            ],
+            readiness,
+        );
+        let worker = Worker::new(engine, WorkerConfig::default());
+        worker.register_engine_controls(&endpoint).await.unwrap();
+        worker.activate_engine_routes().await;
+        ReadinessWorker {
+            endpoint,
+            worker,
+            ready,
+            log,
+        }
+    }
+
+    /// Follow the engine's readiness as a serving worker does, and let the
+    /// follower take the receiver and make its first pass before returning.
+    async fn start_following(w: &ReadinessWorker) -> tokio::task::JoinHandle<()> {
+        let endpoint = w.endpoint.clone();
+        let lifecycle = w.worker.engine_route_lifecycle.clone();
+        let mutation = w.worker.engine_route_mutation.clone();
+        let shutdown = w.worker.engine_route_shutdown.clone();
+        let following = tokio::spawn(async move {
+            follow_engine_readiness(&endpoint, &lifecycle, &mutation, &shutdown).await
+        });
+        settle(&w.worker).await;
+        following
+    }
+
+    /// Let the follower act on what was sent or asked, then wait behind it for
+    /// the discovery lock (granted in order), so a check after this sees its
+    /// pass.
+    async fn settle(worker: &Worker) {
+        yield_to_others().await;
+        drop(worker.engine_route_mutation.lock().await);
+    }
+
+    /// Wait, with a time limit, until a gate step or a held callback is
+    /// reached, so a regression fails the test instead of hanging it.
+    async fn wait_entered(entered: &Notify) {
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the call never reached its hold");
+    }
+
+    /// Join a task, with a time limit, so a regression fails the test
+    /// instead of hanging it.
+    async fn join<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap_or_else(|_| panic!("{what} never finished"))
+            .unwrap()
+    }
+
+    /// Begin shutting down engine routes, with a time limit.
+    async fn shut_down(worker: &Worker) {
+        tokio::time::timeout(Duration::from_secs(5), worker.begin_engine_route_shutdown())
+            .await
+            .expect("shutdown never finished");
+    }
+
+    async fn install_gate(worker: &Worker, steps: Vec<GateStep>) -> Arc<DiscoveryGate> {
+        let gate = DiscoveryGate::new(steps);
+        worker.engine_route_mutation.lock().await.discovery_gate = Some(gate.clone());
+        gate
+    }
+
+    /// A `Hold` step (before the call) and its two notifies.
+    fn hold() -> (GateStep, Arc<Notify>, Arc<Notify>) {
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let step = GateStep::Hold {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        (step, entered, release)
+    }
+
+    /// A `HoldAfterCall` step (after the call took effect) and its two
+    /// notifies.
+    fn hold_after_call() -> (GateStep, Arc<Notify>, Arc<Notify>) {
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let step = GateStep::HoldAfterCall {
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        (step, entered, release)
+    }
+
+    /// A resume control whose engine call notifies `entered`, then waits for
+    /// `release`, while it holds the discovery lock.
+    fn held_resume(
+        w: &ReadinessWorker,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    ) -> EngineRouteCallback {
+        let callback: EngineRouteCallback = Arc::new(move |_| {
+            let (entered, release) = (entered.clone(), release.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(serde_json::json!({"status": "resumed"}))
+            })
+        });
+        wrap_engine_control_callback(
+            "resume_generation".to_string(),
+            callback,
+            EngineKind::Llm(Arc::new(DefaultsEngine)),
+            w.endpoint.clone(),
+            w.worker.engine_route_lifecycle.clone(),
+            w.worker.engine_route_mutation.clone(),
+            w.worker.engine_route_shutdown.clone(),
+        )
+    }
+
+    /// An endpoint whose discovery is the file store, which refuses to remove
+    /// an instance that is not there.
+    async fn file_store_endpoint(store: &std::path::Path) -> dynamo_runtime::component::Endpoint {
+        let config = dynamo_runtime::distributed::DistributedConfig {
+            discovery_backend: dynamo_runtime::distributed::DiscoveryBackend::KvStore(
+                dynamo_runtime::storage::kv::Selector::File(store.to_path_buf()),
+            ),
+            ..dynamo_runtime::distributed::DistributedConfig::process_local()
+        };
+        let drt = dynamo_runtime::DistributedRuntime::new(
+            dynamo_runtime::Runtime::from_current().unwrap(),
+            config,
+        )
+        .await
+        .unwrap();
+        drt.namespace("lifecycle_ns")
+            .unwrap()
+            .component("lifecycle_comp")
+            .unwrap()
+            .endpoint("generate")
+    }
+
+    /// A worker paused through a control stays out of discovery when the engine
+    /// reports ready again; only the resume control returns it.
+    #[tokio::test]
+    async fn engine_readiness_never_registers_a_control_paused_worker() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+
+        control(&w.endpoint, "pause_generation").await;
+        settle(&w.worker).await;
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        // The engine withdraws readiness while paused, then reports it again
+        // before the operator resumes.
+        w.ready.send_replace(false);
+        settle(&w.worker).await;
+        w.ready.send_replace(true);
+        settle(&w.worker).await;
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            0,
+            "engine readiness must not undo a control pause"
+        );
+
+        control(&w.endpoint, "resume_generation").await;
+        assert_eq!(serving_instances(&w.endpoint).await, 1);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// While the engine takes no new requests, a resume control leaves the
+    /// worker out of discovery; the engine's return registers it.
+    #[tokio::test]
+    async fn resume_waits_for_engine_readiness() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        control(&w.endpoint, "pause_generation").await;
+        control(&w.endpoint, "resume_generation").await;
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            0,
+            "a resume must not register an engine that takes no new requests"
+        );
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A follower already waiting for the discovery-mutation lock when shutdown
+    /// begins never registers the worker, although readiness is back. (A
+    /// serving `Worker` drops its follower before shutdown; this covers the
+    /// lock and the shutdown token on their own.)
+    #[tokio::test]
+    async fn engine_readiness_registers_nothing_after_shutdown_begins() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        let held = w.worker.engine_route_mutation.lock().await;
+        w.ready.send_replace(true);
+        // The test runtime has one thread, so yielding runs the follower until
+        // it waits for the held lock.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!following.is_finished());
+        let shutdown = w.worker.begin_engine_route_shutdown();
+        tokio::pin!(shutdown);
+        // Shutdown cancels engine routes, then waits for the held lock.
+        tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+            .await
+            .expect_err("shutdown waits for the held lock");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .expect("shutdown must not wait for following");
+        tokio::time::timeout(Duration::from_secs(1), following)
+            .await
+            .expect("following must stop once shutdown begins")
+            .unwrap();
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+    }
+
+    /// The test runtime has one thread, so yielding runs the other tasks until
+    /// each waits, for example for a held lock.
+    async fn yield_to_others() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait for the discovery lock behind the tasks already waiting for it
+    /// (the lock is granted in order), then count the serving instances.
+    fn probe_discovery(
+        worker: &Worker,
+        endpoint: &dynamo_runtime::component::Endpoint,
+    ) -> tokio::task::JoinHandle<usize> {
+        let mutation = worker.engine_route_mutation.clone();
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move {
+            let _held = mutation.lock().await;
+            serving_instances(&endpoint).await
+        })
+    }
+
+    /// While the follower waits for the lock behind a control, readiness turns
+    /// `true` and then `false`, and a resume waits behind the follower. The
+    /// resume reads the latest value under the lock, so it leaves the endpoint
+    /// out of discovery.
+    #[tokio::test]
+    async fn resume_waits_for_readiness_that_changed_while_following_waited() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        control(&w.endpoint, "pause_generation").await;
+        settle(&w.worker).await;
+
+        // The held lock stands for a control that is still running.
+        let held = w.worker.engine_route_mutation.lock().await;
+        w.ready.send_replace(true);
+        yield_to_others().await;
+        w.ready.send_replace(false);
+        let resume = tokio::spawn({
+            let endpoint = w.endpoint.clone();
+            async move { control(&endpoint, "resume_generation").await }
+        });
+        yield_to_others().await;
+        let probe = probe_discovery(&w.worker, &w.endpoint);
+        yield_to_others().await;
+        drop(held);
+        join(resume, "the resume").await;
+        assert_eq!(
+            join(probe, "the probe").await,
+            0,
+            "a resume must not register an engine whose latest readiness is false"
+        );
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// The follower applies the readiness it reads under the lock, not a value
+    /// that changed while it waited for the lock.
+    #[tokio::test]
+    async fn engine_readiness_never_applies_a_value_that_changed_while_it_waited() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+
+        let held = w.worker.engine_route_mutation.lock().await;
+        w.ready.send_replace(false);
+        yield_to_others().await;
+        w.ready.send_replace(true);
+        let probe = probe_discovery(&w.worker, &w.endpoint);
+        yield_to_others().await;
+        drop(held);
+        assert_eq!(
+            join(probe, "the probe").await,
+            1,
+            "following must not withdraw an engine whose latest readiness is true"
+        );
+
+        // Following still follows.
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Readiness that turns "not ready" and back before the follower runs
+    /// wakes it once, and it applies the latest value: the endpoint stays.
+    #[tokio::test]
+    async fn readiness_that_returns_before_the_follower_runs_keeps_the_endpoint() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+
+        let held = w.worker.engine_route_mutation.lock().await;
+        w.ready.send_replace(false);
+        w.ready.send_replace(true);
+        yield_to_others().await; // the follower waits first
+        let probe = probe_discovery(&w.worker, &w.endpoint);
+        yield_to_others().await; // the probe waits second
+        drop(held);
+        assert_eq!(
+            join(probe, "the probe").await,
+            1,
+            "following must apply the latest readiness, not one it replaced"
+        );
+
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Several readiness changes before the follower runs end at the latest
+    /// value, here "not ready", which withdraws the endpoint.
+    #[tokio::test]
+    async fn readiness_that_ends_not_ready_after_several_changes_withdraws() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+
+        let held = w.worker.engine_route_mutation.lock().await;
+        w.ready.send_replace(false);
+        w.ready.send_replace(true);
+        w.ready.send_replace(false);
+        yield_to_others().await; // the follower waits first
+        let probe = probe_discovery(&w.worker, &w.endpoint);
+        yield_to_others().await; // the probe waits second
+        drop(held);
+        assert_eq!(
+            join(probe, "the probe").await,
+            0,
+            "following must apply the latest readiness"
+        );
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// After a resume left registering to the follower, several readiness
+    /// changes in a row end at the latest value each time.
+    #[tokio::test]
+    async fn several_changes_after_a_deferred_resume_end_at_the_latest_value() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        // Neither control makes a discovery call: the endpoint is already
+        // out, and the resume reads "not ready".
+        control(&w.endpoint, "pause_generation").await;
+        control(&w.endpoint, "resume_generation").await;
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+
+        for (values, expected) in [([true, false, true], 1), ([false, true, false], 0)] {
+            let held = w.worker.engine_route_mutation.lock().await;
+            for value in values {
+                w.ready.send_replace(value);
+            }
+            yield_to_others().await; // the follower waits first
+            let probe = probe_discovery(&w.worker, &w.endpoint);
+            yield_to_others().await; // the probe waits second
+            drop(held);
+            assert_eq!(
+                join(probe, "the probe").await,
+                expected,
+                "following must apply the latest of {values:?}"
+            );
+        }
+
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A resume that takes the discovery lock before the follower has seen
+    /// "not ready" leaves the endpoint out; readiness returning registers it.
+    #[tokio::test]
+    async fn resume_before_the_follower_sees_not_ready_stays_out() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        control(&w.endpoint, "pause_generation").await;
+        settle(&w.worker).await;
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+
+        // The held lock stands for a control that is still running.
+        let held = w.worker.engine_route_mutation.lock().await;
+        let resume = tokio::spawn({
+            let endpoint = w.endpoint.clone();
+            async move { control_answer(&endpoint, "resume_generation").await }
+        });
+        yield_to_others().await; // the resume waits first
+        let probe = probe_discovery(&w.worker, &w.endpoint);
+        yield_to_others().await; // the probe waits second
+        w.ready.send_replace(false);
+        yield_to_others().await; // the follower waits third
+        drop(held);
+
+        let answer = join(resume, "the resume").await;
+        assert!(!control_response_is_error(&answer), "{answer}");
+        assert_eq!(
+            join(probe, "the probe").await,
+            0,
+            "a resume must not register an engine whose latest readiness is not SERVING"
+        );
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A resume while the endpoint is in discovery, before the follower has
+    /// seen "not ready", leaves the endpoint out: it withdraws it itself.
+    #[tokio::test]
+    async fn a_resume_before_the_follower_sees_not_ready_withdraws_a_registered_endpoint() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+
+        // The held lock stands for a control that is still running.
+        let held = w.worker.engine_route_mutation.lock().await;
+        let resume = tokio::spawn({
+            let endpoint = w.endpoint.clone();
+            async move { control_answer(&endpoint, "resume_generation").await }
+        });
+        yield_to_others().await; // the resume waits first
+        let probe = probe_discovery(&w.worker, &w.endpoint);
+        yield_to_others().await; // the probe waits second
+        w.ready.send_replace(false);
+        yield_to_others().await; // the follower waits third
+        drop(held);
+
+        let answer = join(resume, "the resume").await;
+        assert!(!control_response_is_error(&answer), "{answer}");
+        assert_eq!(
+            join(probe, "the probe").await,
+            0,
+            "a resume must not keep an engine whose latest readiness is not SERVING in discovery"
+        );
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Readiness that turns "not ready" while a resume's engine call runs
+    /// keeps the endpoint out: the resume reads it after the call.
+    #[tokio::test]
+    async fn readiness_lost_during_a_resume_keeps_the_endpoint_out() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        control(&w.endpoint, "pause_generation").await;
+        settle(&w.worker).await;
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let resume = held_resume(&w, entered.clone(), release.clone());
+        let resume = tokio::spawn(async move { resume(serde_json::json!({})).await.unwrap() });
+        wait_entered(&entered).await; // the resume holds the lock, inside the engine call
+        let probe = probe_discovery(&w.worker, &w.endpoint);
+        yield_to_others().await; // the probe waits first
+        w.ready.send_replace(false);
+        yield_to_others().await; // the follower waits second
+        release.notify_one();
+
+        let answer = join(resume, "the resume").await;
+        assert!(!control_response_is_error(&answer), "{answer}");
+        assert_eq!(
+            join(probe, "the probe").await,
+            0,
+            "a resume must not register an engine whose readiness turned NOT_SERVING during the resume call"
+        );
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Readiness that returns while the follower's unregister is in flight
+    /// gets another pass, which registers the endpoint again.
+    #[tokio::test]
+    async fn readiness_back_during_an_unregister_ends_registered() {
+        let w = readiness_worker().await;
+        let (first, first_entered, first_release) = hold();
+        let (second, second_entered, second_release) = hold();
+        let gate = install_gate(&w.worker, vec![first, second]).await;
+        let following = start_following(&w).await;
+
+        w.ready.send_replace(false);
+        wait_entered(&first_entered).await; // the unregister is in flight
+        w.ready.send_replace(true);
+        first_release.notify_one();
+        wait_entered(&second_entered).await; // another pass started a register
+        second_release.notify_one();
+        settle(&w.worker).await;
+
+        assert_eq!(gate.attempts(), [false, true]);
+        assert_eq!(serving_instances(&w.endpoint).await, 1);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Readiness lost while the follower's register is in flight gets another
+    /// pass, which withdraws the endpoint again.
+    #[tokio::test]
+    async fn readiness_lost_during_a_register_ends_withdrawn() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        let (first, first_entered, first_release) = hold();
+        let (second, second_entered, second_release) = hold();
+        let gate = install_gate(&w.worker, vec![first, second]).await;
+
+        w.ready.send_replace(true);
+        wait_entered(&first_entered).await; // the register is in flight
+        w.ready.send_replace(false);
+        // The register lands: for a moment the endpoint is in while readiness
+        // is "not ready".
+        first_release.notify_one();
+        wait_entered(&second_entered).await; // another pass started an unregister
+        second_release.notify_one();
+        settle(&w.worker).await;
+
+        assert_eq!(gate.attempts(), [true, false]);
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Readiness lost while a resume's register is in flight: the resume
+    /// answers OK, and the follower's next pass withdraws the endpoint.
+    #[tokio::test]
+    async fn readiness_lost_during_a_resume_register_ends_withdrawn() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        control(&w.endpoint, "pause_generation").await;
+        settle(&w.worker).await;
+        let (step, entered, release) = hold();
+        let gate = install_gate(&w.worker, vec![step]).await;
+
+        let resume = tokio::spawn({
+            let endpoint = w.endpoint.clone();
+            async move { control_answer(&endpoint, "resume_generation").await }
+        });
+        wait_entered(&entered).await; // the resume read "ready"; its register is in flight
+        w.ready.send_replace(false);
+        release.notify_one();
+
+        let answer = join(resume, "the resume").await;
+        assert!(!control_response_is_error(&answer), "{answer}");
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        assert_eq!(gate.attempts(), [true, false]);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A follower change that fails leaves discovery as it was, and the
+    /// follower makes it again after the retry interval.
+    #[tokio::test]
+    async fn a_failed_follower_change_is_retried_until_discovery_matches() {
+        let w = readiness_worker().await;
+        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
+        let following = start_following(&w).await;
+        tokio::time::pause();
+
+        w.ready.send_replace(false);
+        settle(&w.worker).await;
+        // Nothing went idle since the pause, so the retry timer has not fired.
+        assert_eq!(gate.attempts(), [false]);
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            1,
+            "a failed unregister leaves the endpoint where it was"
+        );
+
+        // Virtual time: the runtime goes idle and the clock jumps to the
+        // follower's retry timer.
+        tokio::time::sleep(READINESS_RETRY_INTERVAL).await;
+        settle(&w.worker).await;
+        assert_eq!(gate.attempts(), [false, false]);
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A follower unregister that failed leaves discovery unknown, so a pause
+    /// right after still makes its own unregister call.
+    #[tokio::test]
+    async fn a_pause_after_a_failed_follower_change_still_unregisters() {
+        let w = readiness_worker().await;
+        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
+        let following = start_following(&w).await;
+        tokio::time::pause();
+
+        w.ready.send_replace(false);
+        settle(&w.worker).await;
+        assert_eq!(serving_instances(&w.endpoint).await, 1);
+
+        // Nothing goes idle, so the retry timer cannot fire first.
+        control(&w.endpoint, "pause_generation").await;
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        settle(&w.worker).await;
+        assert_eq!(
+            gate.attempts(),
+            [false, false],
+            "the pause must make its own unregister call"
+        );
+
+        control(&w.endpoint, "resume_generation").await;
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            0,
+            "the live readiness is still not SERVING"
+        );
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        assert_eq!(gate.attempts(), [false, false, true]);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A pause whose unregister fails answers the error and never reaches the
+    /// engine. It holds nothing: the follower makes the call for the wanted
+    /// state again, and readiness alone still moves the endpoint.
+    #[tokio::test]
+    async fn a_pause_whose_unregister_fails_does_not_run_and_changes_nothing() {
+        let w = readiness_worker().await;
+        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
+        let following = start_following(&w).await;
+
+        let answer = control_answer(&w.endpoint, "pause_generation").await;
+        assert!(control_response_is_error(&answer), "{answer}");
+        assert!(
+            answer["message"].as_str().is_some_and(|message| message
+                .contains("failed to unregister endpoint before /engine/control/pause_generation")),
+            "{answer}"
+        );
+        // The follower's pass that the pause asked for registers again,
+        // because the failed call's outcome is unknown.
+        settle(&w.worker).await;
+        assert!(!w.log.lock().unwrap().contains(&"engine_control"));
+        assert_eq!(serving_instances(&w.endpoint).await, 1);
+        assert_eq!(gate.attempts(), [false, true]);
+
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        // No hold was left behind: readiness alone returns the endpoint.
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        assert_eq!(gate.attempts(), [false, true, false, true]);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A resume whose register fails answers with the error, and the
+    /// follower, asked before the call, registers the endpoint at once.
+    #[tokio::test]
+    async fn a_resume_whose_register_fails_answers_the_error_and_following_retries() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        control(&w.endpoint, "pause_generation").await;
+        settle(&w.worker).await;
+        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
+
+        let answer = control_answer(&w.endpoint, "resume_generation").await;
+        assert!(control_response_is_error(&answer), "{answer}");
+        let message = answer["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(
+                "engine resumed but re-registration failed after /engine/control/resume_generation"
+            ) && message.contains("retry /engine/control/resume_generation to rejoin discovery"),
+            "{answer}"
+        );
+        // No readiness change and no retry timer: only the resume's request
+        // for a pass registers the endpoint.
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        assert_eq!(gate.attempts(), [true, true]);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Without readiness there is no follower: a resume whose register fails
+    /// answers with the error, and retrying the resume registers, as before.
+    #[tokio::test]
+    async fn without_readiness_a_failed_resume_register_waits_for_a_retried_resume() {
+        let (endpoint, worker) = pausable_worker().await;
+        control(&endpoint, "pause_generation").await;
+        let gate = install_gate(&worker, vec![GateStep::Fail]).await;
+
+        let answer = control_answer(&endpoint, "resume_generation").await;
+        assert!(control_response_is_error(&answer), "{answer}");
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        control(&endpoint, "resume_generation").await;
+        assert_eq!(serving_instances(&endpoint).await, 1);
+        assert_eq!(gate.attempts(), [true, true]);
+        worker.begin_engine_route_shutdown().await;
+    }
+
+    /// A follower change that took effect and then failed leaves discovery
+    /// unknown, so the next pass makes its call even when readiness has
+    /// already turned back.
+    #[tokio::test]
+    async fn a_change_that_took_effect_but_failed_is_made_again() {
+        let w = readiness_worker().await;
+        let gate = install_gate(&w.worker, vec![GateStep::FailAfterCall]).await;
+        let following = start_following(&w).await;
+        tokio::time::pause();
+
+        w.ready.send_replace(false);
+        settle(&w.worker).await; // the unregister took effect, then failed
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+
+        // Readiness returns before the retry timer, as when vLLM's readiness
+        // watch reconnects. Nothing goes idle, so only the change wakes the
+        // follower.
+        w.ready.send_replace(true);
+        settle(&w.worker).await;
+        assert_eq!(gate.attempts(), [false, true]);
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            1,
+            "a call whose outcome is unknown must be made again"
+        );
+
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A resume that reads "not ready" while the endpoint is still in (the
+    /// follower's unregister failed), and fails to withdraw it, answers OK;
+    /// the follower, asked before the call, withdraws it at once.
+    #[tokio::test]
+    async fn a_resume_that_cannot_withdraw_a_lagging_endpoint_answers_ok_and_following_retries() {
+        let w = readiness_worker().await;
+        let gate = install_gate(&w.worker, vec![GateStep::Fail, GateStep::Fail]).await;
+        let following = start_following(&w).await;
+        tokio::time::pause();
+
+        w.ready.send_replace(false);
+        settle(&w.worker).await; // the follower's unregister failed; its timer is armed
+        assert_eq!(serving_instances(&w.endpoint).await, 1);
+
+        let answer = control_answer(&w.endpoint, "resume_generation").await;
+        assert!(!control_response_is_error(&answer), "{answer}");
+        assert_eq!(serving_instances(&w.endpoint).await, 1);
+        // Nothing went idle, so the retry timer has not fired: only the
+        // resume's request for a pass withdraws the endpoint.
+        settle(&w.worker).await;
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        assert_eq!(gate.attempts(), [false, false, false]);
+
+        w.ready.send_replace(true);
+        wait_for_serving_instances(&w.endpoint, 1).await;
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// Without readiness, a resume whose register took effect but failed
+    /// leaves discovery unknown, so the next pause still unregisters.
+    #[tokio::test]
+    async fn without_readiness_a_pause_after_a_register_that_took_effect_but_failed_unregisters() {
+        let (endpoint, worker) = pausable_worker().await;
+        control(&endpoint, "pause_generation").await;
+        let gate = install_gate(&worker, vec![GateStep::FailAfterCall]).await;
+
+        let answer = control_answer(&endpoint, "resume_generation").await;
+        assert!(control_response_is_error(&answer), "{answer}");
+        assert_eq!(
+            serving_instances(&endpoint).await,
+            1,
+            "the register took effect"
+        );
+        control(&endpoint, "pause_generation").await;
+        assert_eq!(
+            serving_instances(&endpoint).await,
+            0,
+            "a paused engine must not stay in discovery"
+        );
+        assert_eq!(gate.attempts(), [true, false]);
+        worker.begin_engine_route_shutdown().await;
+    }
+
+    /// A second pause-type control while the endpoint is already out of
+    /// discovery does not remove it again, so it also succeeds on a store that
+    /// refuses to remove a missing instance.
+    #[tokio::test]
+    async fn two_pause_controls_in_a_row_on_a_file_store_both_succeed() {
+        let store = tempfile::tempdir().unwrap();
+        let endpoint = file_store_endpoint(store.path()).await;
+        endpoint.register_endpoint_instance().await.unwrap();
+        let (engine, log) = HandoffMockEngine::new(
+            false,
+            vec![
+                "pause_generation".to_string(),
+                "sleep".to_string(),
+                "resume_generation".to_string(),
+            ],
+            Vec::new(),
+        );
+        let worker = Worker::new(engine, WorkerConfig::default());
+        worker.register_engine_controls(&endpoint).await.unwrap();
+        worker.activate_engine_routes().await;
+
+        control(&endpoint, "pause_generation").await;
+        wait_for_serving_instances(&endpoint, 0).await;
+        control(&endpoint, "sleep").await;
+        let engine_calls = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| **call == "engine_control")
+            .count();
+        assert_eq!(engine_calls, 2, "both controls reach the engine");
+        control(&endpoint, "resume_generation").await;
+        wait_for_serving_instances(&endpoint, 1).await;
+        worker.begin_engine_route_shutdown().await;
+        endpoint.drt().shutdown();
+    }
+
+    /// An engine that drops its readiness sender while ready stops the
+    /// following and leaves the endpoint in; the controls still work, on the
+    /// last value.
+    #[tokio::test]
+    async fn a_dropped_readiness_sender_while_ready_keeps_the_endpoint() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        let ReadinessWorker {
+            endpoint,
+            worker,
+            ready,
+            ..
+        } = w;
+        drop(ready);
+
+        tokio::time::timeout(Duration::from_secs(1), following)
+            .await
+            .expect("following must stop once the sender drops")
+            .unwrap();
+        assert_eq!(serving_instances(&endpoint).await, 1);
+        control(&endpoint, "pause_generation").await;
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        control(&endpoint, "resume_generation").await;
+        assert_eq!(serving_instances(&endpoint).await, 1);
+        worker.begin_engine_route_shutdown().await;
+    }
+
+    /// A sender dropped while the endpoint is withdrawn leaves it out: the
+    /// last value, "not ready", stays in force, so a resume does not register.
+    #[tokio::test]
+    async fn a_dropped_readiness_sender_while_withdrawn_keeps_the_endpoint_out() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        let ReadinessWorker {
+            endpoint,
+            worker,
+            ready,
+            ..
+        } = w;
+        drop(ready);
+
+        tokio::time::timeout(Duration::from_secs(1), following)
+            .await
+            .expect("following must stop once the sender drops")
+            .unwrap();
+        control(&endpoint, "resume_generation").await;
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        worker.begin_engine_route_shutdown().await;
+    }
+
+    /// A value sent right before the sender drops is still applied before the
+    /// following stops.
+    #[tokio::test]
+    async fn a_value_sent_just_before_the_sender_drops_is_applied() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        let ReadinessWorker {
+            endpoint,
+            worker,
+            ready,
+            ..
+        } = w;
+        ready.send_replace(false);
+        drop(ready);
+
+        tokio::time::timeout(Duration::from_secs(1), following)
+            .await
+            .expect("following must stop once the sender drops")
+            .unwrap();
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        worker.begin_engine_route_shutdown().await;
+    }
+
+    /// A sender dropped right after a failed call does not end the following
+    /// at once: the follower retries the call on its schedule, with the last
+    /// value in force, and stops only once it succeeds.
+    #[tokio::test]
+    async fn a_dropped_readiness_sender_after_a_failed_call_retries_it_first() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        let gate = install_gate(&w.worker, vec![GateStep::Fail]).await;
+        let ReadinessWorker {
+            endpoint,
+            worker,
+            ready,
+            ..
+        } = w;
+        ready.send_replace(false);
+        settle(&worker).await; // the follower's unregister fails
+        assert_eq!(gate.attempts(), [false]);
+        assert_eq!(serving_instances(&endpoint).await, 1);
+        drop(ready);
+
+        join(following, "the follower").await;
+        assert_eq!(
+            gate.attempts(),
+            [false, false],
+            "the failed unregister must be retried before following stops"
+        );
+        assert_eq!(serving_instances(&endpoint).await, 0);
+        shut_down(&worker).await;
+    }
+
+    /// Shutdown during the follower's register cancels it: nothing registers.
+    #[tokio::test]
+    async fn shutdown_during_a_follower_register_registers_nothing() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        w.ready.send_replace(false);
+        wait_for_serving_instances(&w.endpoint, 0).await;
+        let (step, entered, release) = hold();
+        let gate = install_gate(&w.worker, vec![step]).await;
+
+        w.ready.send_replace(true);
+        wait_entered(&entered).await; // the register waits before discovery
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            w.worker.begin_engine_route_shutdown(),
+        )
+        .await
+        .expect("shutdown must cancel the register in flight");
+        tokio::time::timeout(Duration::from_secs(1), following)
+            .await
+            .expect("following must stop once shutdown begins")
+            .unwrap();
+        release.notify_one();
+        yield_to_others().await;
+
+        assert_eq!(gate.attempts(), [true]);
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+    }
+
+    /// Shutdown during a resume's register cancels it: the resume answers
+    /// that the worker is shutting down, and nothing registers.
+    #[tokio::test]
+    async fn shutdown_during_a_resume_register_registers_nothing() {
+        let (endpoint, worker) = pausable_worker().await;
+        control(&endpoint, "pause_generation").await;
+        let (step, entered, release) = hold();
+        let gate = install_gate(&worker, vec![step]).await;
+
+        let resume = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move { control_answer(&endpoint, "resume_generation").await }
+        });
+        wait_entered(&entered).await; // the register waits before discovery
+        tokio::time::timeout(Duration::from_secs(1), worker.begin_engine_route_shutdown())
+            .await
+            .expect("shutdown must cancel the register in flight");
+        let answer = join(resume, "the resume").await;
+        assert!(control_response_is_error(&answer), "{answer}");
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("shutting down")),
+            "{answer}"
+        );
+        release.notify_one();
+        yield_to_others().await;
+
+        assert_eq!(gate.attempts(), [true]);
+        assert_eq!(serving_instances(&endpoint).await, 0);
+    }
+
+    /// A pause whose client goes away after its unregister took effect holds
+    /// nothing: the follower registers the endpoint again, and the engine
+    /// call never ran.
+    #[tokio::test]
+    async fn a_pause_dropped_after_its_unregister_took_effect_returns_the_endpoint() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        let (step, entered, _release) = hold_after_call();
+        let gate = install_gate(&w.worker, vec![step]).await;
+
+        let pause = tokio::spawn({
+            let endpoint = w.endpoint.clone();
+            async move { control_answer(&endpoint, "pause_generation").await }
+        });
+        wait_entered(&entered).await; // the unregister took effect
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        pause.abort(); // as the HTTP server does when the client disconnects
+        settle(&w.worker).await;
+
+        assert!(pause.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            1,
+            "a dropped pause must not leave the endpoint out while the engine serves"
+        );
+        assert_eq!(gate.attempts(), [false, true]);
+        assert!(!w.log.lock().unwrap().contains(&"engine_control"));
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// A resume whose client goes away while its register waits has already
+    /// cleared its hold: the follower, asked before the call, registers the
+    /// endpoint.
+    #[tokio::test]
+    async fn a_resume_dropped_before_its_register_leaves_following_to_register() {
+        let w = readiness_worker().await;
+        let following = start_following(&w).await;
+        control(&w.endpoint, "pause_generation").await;
+        settle(&w.worker).await;
+        let (step, entered, _release) = hold();
+        let gate = install_gate(&w.worker, vec![step]).await;
+
+        let resume = tokio::spawn({
+            let endpoint = w.endpoint.clone();
+            async move { control_answer(&endpoint, "resume_generation").await }
+        });
+        wait_entered(&entered).await; // the register waits before discovery
+        resume.abort(); // as the HTTP server does when the client disconnects
+        settle(&w.worker).await;
+
+        assert!(resume.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            serving_instances(&w.endpoint).await,
+            1,
+            "a dropped resume must leave registering to the follower"
+        );
+        assert_eq!(gate.attempts(), [true, true]);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
+    }
+
+    /// The trait default reports no readiness, so the `Worker` follows nothing
+    /// for an engine that does not opt in.
+    #[test]
+    fn llm_engine_reports_no_readiness_by_default() {
+        assert!(
+            EngineKind::Llm(Arc::new(DefaultsEngine))
+                .readiness()
+                .is_none()
+        );
+    }
+
     /// Assemble a worker whose engine supplies no health-check payload — the
     /// `LLMEngine` trait default — over the in-memory discovery runtime, and
     /// hand back the health handle the runtime's health route reads. With no
@@ -4671,6 +6330,35 @@ mod handoff_and_lifecycle_tests {
         );
 
         worker.begin_engine_route_shutdown().await;
+    }
+
+    /// A resume that withdraws the endpoint before following starts can be
+    /// followed by the start-up Ready write. The follower's first pass then
+    /// sets health from what discovery holds.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_first_following_pass_sets_health_from_discovery() {
+        with_each_health_route_shape(first_following_pass_health_case).await;
+    }
+
+    async fn first_following_pass_health_case() {
+        let w = readiness_worker().await;
+        let system_health = w.endpoint.drt().system_health();
+        w.ready.send_replace(false);
+        control(&w.endpoint, "resume_generation").await;
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        // Stands for the start-up health write, which comes after the resume.
+        set_worker_health(&w.endpoint, HealthStatus::Ready);
+        assert!(system_health.lock().get_health_status().0);
+
+        let following = start_following(&w).await;
+        assert!(
+            health_reaches(&system_health, false).await,
+            "a withdrawn worker must not keep reporting ready"
+        );
+        assert_eq!(serving_instances(&w.endpoint).await, 0);
+        shut_down(&w.worker).await;
+        join(following, "the follower").await;
     }
 
     /// The canary-backed row: with verification enabled and a target registered,
