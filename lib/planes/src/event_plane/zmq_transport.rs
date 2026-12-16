@@ -76,11 +76,11 @@ const ZMQ_RCVTIMEOUT_MS: i32 = 100; // Receive timeout: 100ms (avoids blocking f
 const ZMQ_SOCKET_LIMIT_GUIDANCE: &str = "ZMQ could not create another socket. The process may have reached libzmq's ZMQ_MAX_SOCKETS limit or its file-descriptor limit. Reduce direct-ZMQ peers or raise the limit with `ulimit -n`. For routers with many direct-ZMQ KV publishers, increase `DYN_ROUTER_ZMQ_ENDPOINTS_PER_SUB` (default: 1) to group more publisher endpoints per subscriber socket";
 const PROCESS_FD_LIMIT_GUIDANCE: &str = "The process reached its file-descriptor limit. Reduce open file descriptors or raise the limit with `ulimit -n`";
 
+use super::EventTransportKind;
 use super::codec::{Codec, MsgpackCodec};
 use super::frame::Frame;
 use super::transport::{EventTransportRx, EventTransportTx, WireStream};
-use crate::discovery::EventTransportKind;
-use crate::transports::zmq::{ipv6_option_for, sockets::connect_zmq_socket};
+use dynamo_transports::zmq::{ipv6_option_for, sockets::connect_zmq_socket};
 
 fn socket_limit_guidance(raw_errno: Option<i32>, guidance: &'static str) -> Option<&'static str> {
     (raw_errno == Some(libc::EMFILE)).then_some(guidance)
@@ -765,7 +765,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::transports::event_plane::{EventEnvelope, MsgpackCodec};
+    use crate::event_plane::{EventEnvelope, MsgpackCodec};
     use std::collections::HashSet;
     use tokio::time::{Duration, timeout};
 

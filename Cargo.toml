@@ -16,6 +16,9 @@ members = [
     "lib/global/pool-relay",
     "lib/lora",
     "lib/rl",
+    "lib/pipeline",
+    "lib/transports",
+    "lib/planes",
     "lib/runtime",
     "lib/tokens",
     "lib/truthy",
@@ -107,6 +110,9 @@ dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog"
 aisim-core = { version = "=0.15.0-dev.202612010000000115" }
 
 # Local crates
+dynamo-pipeline = { path = "lib/pipeline", version = "1.9.0" }
+dynamo-transports = { path = "lib/transports", version = "1.9.0" }
+dynamo-planes = { path = "lib/planes", version = "1.9.0" }
 dynamo-runtime = { path = "lib/runtime", version = "1.9.0" }
 dynamo-global-discovery-client = { path = "lib/global/discovery-client", version = "1.9.0" }
 dynamo-llm = { path = "lib/frontend/llm", version = "1.9.0", default-features = false }

@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures::Stream;
 use std::pin::Pin;
 
-use crate::discovery::EventTransportKind;
+use super::EventTransportKind;
 
 /// Stream of raw wire bytes from a subscription.
 pub type WireStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;

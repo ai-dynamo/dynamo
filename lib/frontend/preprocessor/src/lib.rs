@@ -29,7 +29,7 @@ pub use structural_tag::structural_tag_parser_names;
 pub mod tool_choice;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 use anyhow::Context;

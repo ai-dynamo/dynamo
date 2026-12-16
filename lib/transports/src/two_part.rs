@@ -6,7 +6,20 @@ use tokio_util::codec::{Decoder, Encoder};
 #[cfg(debug_assertions)]
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::pipeline::error::TwoPartCodecError;
+#[derive(Debug, thiserror::Error)]
+pub enum TwoPartCodecError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Message size {0} exceeds the maximum allowed size of {1} bytes")]
+    MessageTooLarge(usize, usize),
+
+    #[error("Invalid message: {0}")]
+    InvalidMessage(String),
+
+    #[error("Checksum mismatch")]
+    ChecksumMismatch,
+}
 
 const PREFIX_LEN: usize = 3 * size_of::<u64>(); // Header length, body length, checksum.
 
@@ -29,7 +42,7 @@ impl TwoPartCodec {
     }
 
     /// Builds an unlimited frame by appending its serialized body directly after the header.
-    pub(crate) fn encode_unbounded_with_body<E>(
+    pub fn encode_unbounded_with_body<E>(
         header: &[u8],
         append_body: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
     ) -> Result<Bytes, E> {

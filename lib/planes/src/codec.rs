@@ -14,7 +14,7 @@ use tokio_util::{
     codec::{Decoder, Encoder, LengthDelimitedCodec},
 };
 
-mod two_part;
+use dynamo_transports::two_part;
 pub mod zero_copy_decoder;
 
 pub use two_part::{TwoPartCodec, TwoPartMessage, TwoPartMessageType};
@@ -190,7 +190,7 @@ fn parse_tcp_request_frame(bytes: &[u8]) -> Result<TcpRequestWireHeader, std::io
     Ok(parsed)
 }
 
-pub(super) fn check_tcp_request_max_message_size(
+pub fn check_tcp_request_max_message_size(
     total_len: usize,
     max_message_size: usize,
 ) -> Result<(), std::io::Error> {
@@ -282,7 +282,7 @@ impl TcpRequestMessage {
     }
 
     /// Return the exact wire length without retaining an encoded header.
-    pub(super) fn encoded_len(&self) -> Result<usize, std::io::Error> {
+    pub fn encoded_len(&self) -> Result<usize, std::io::Error> {
         let mut headers_len = EncodedLenCounter::default();
         serde_json::to_writer(&mut headers_len, &self.headers).map_err(|e| {
             std::io::Error::new(
