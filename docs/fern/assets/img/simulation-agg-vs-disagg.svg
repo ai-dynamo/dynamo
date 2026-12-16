@@ -1,0 +1,130 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 664" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Aggregated and disaggregated layouts on 8 GPUs</title>
+<desc id="dyo-desc">Aggregated, from the walkthrough&#x27;s aggregated rank 1 on 8 GPUs: the frontend, with its router, sends each request to one of two TP4 workers, each running prefill and decode, and streams the tokens back. Disaggregated, from the disaggregated rank 1: the frontend sends the prompt to one of two TP2 prefill workers; the prefill worker hands the KV cache to one TP4 decode worker over NIXL; the decode worker generates the tokens, which stream back through the frontend.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="10" y="10" width="980" height="300" rx="6" class="dyo-group"/>
+<text x="26" y="38" text-anchor="start" class="t-section">AGGREGATED: 2 WORKERS × TP4</text>
+<rect x="30" y="110" width="230" height="120" class="dyo-gbox-strong"/>
+<text x="145" y="161.5" text-anchor="middle" class="t-gname">FRONTEND</text>
+<text x="145" y="193.5" text-anchor="middle" class="t-sub">HTTP API · router</text>
+<rect x="620" y="60" width="340" height="110" class="dyo-gbox"/>
+<text x="790" y="97.4286" text-anchor="middle" class="t-gname">WORKER 1</text>
+<text x="790" y="129.429" text-anchor="middle" class="t-sub">TP4 · prefill + decode</text>
+<rect x="719" y="135" width="22" height="22" class="dyo-chip"/>
+<rect x="725" y="141" width="10" height="10" class="dyo-chip-core"/>
+<rect x="759" y="135" width="22" height="22" class="dyo-chip"/>
+<rect x="765" y="141" width="10" height="10" class="dyo-chip-core"/>
+<rect x="799" y="135" width="22" height="22" class="dyo-chip"/>
+<rect x="805" y="141" width="10" height="10" class="dyo-chip-core"/>
+<rect x="839" y="135" width="22" height="22" class="dyo-chip"/>
+<rect x="845" y="141" width="10" height="10" class="dyo-chip-core"/>
+<rect x="620" y="180" width="340" height="110" class="dyo-gbox"/>
+<text x="790" y="217.429" text-anchor="middle" class="t-gname">WORKER 2</text>
+<text x="790" y="249.429" text-anchor="middle" class="t-sub">TP4 · prefill + decode</text>
+<rect x="719" y="255" width="22" height="22" class="dyo-chip"/>
+<rect x="725" y="261" width="10" height="10" class="dyo-chip-core"/>
+<rect x="759" y="255" width="22" height="22" class="dyo-chip"/>
+<rect x="765" y="261" width="10" height="10" class="dyo-chip-core"/>
+<rect x="799" y="255" width="22" height="22" class="dyo-chip"/>
+<rect x="805" y="261" width="10" height="10" class="dyo-chip-core"/>
+<rect x="839" y="255" width="22" height="22" class="dyo-chip"/>
+<rect x="845" y="261" width="10" height="10" class="dyo-chip-core"/>
+<polyline points="260,150 440,150 440,115 616,115" class="dyo-solid" marker-end="url(#ah-solid)" marker-start="url(#ah-solid)"/>
+<polyline points="260,190 440,190 440,235 616,235" class="dyo-solid" marker-end="url(#ah-solid)" marker-start="url(#ah-solid)"/>
+<text x="528" y="103" text-anchor="middle" class="t-label-strong">Request · tokens</text>
+<rect x="10" y="340" width="980" height="440" rx="6" class="dyo-group"/>
+<text x="26" y="368" text-anchor="start" class="t-section">DISAGGREGATED: 2 PREFILL × TP2, 1 DECODE × TP4</text>
+<rect x="30" y="480" width="230" height="120" class="dyo-gbox-strong"/>
+<text x="145" y="531.5" text-anchor="middle" class="t-gname">FRONTEND</text>
+<text x="145" y="563.5" text-anchor="middle" class="t-sub">HTTP API · router</text>
+<rect x="430" y="390" width="210" height="110" class="dyo-gbox"/>
+<text x="535" y="427.429" text-anchor="middle" class="t-gname">PREFILL 1</text>
+<text x="535" y="459.429" text-anchor="middle" class="t-sub">TP2</text>
+<rect x="504" y="465" width="22" height="22" class="dyo-chip"/>
+<rect x="510" y="471" width="10" height="10" class="dyo-chip-core"/>
+<rect x="544" y="465" width="22" height="22" class="dyo-chip"/>
+<rect x="550" y="471" width="10" height="10" class="dyo-chip-core"/>
+<rect x="430" y="560" width="210" height="110" class="dyo-gbox"/>
+<text x="535" y="597.429" text-anchor="middle" class="t-gname">PREFILL 2</text>
+<text x="535" y="629.429" text-anchor="middle" class="t-sub">TP2</text>
+<rect x="504" y="635" width="22" height="22" class="dyo-chip"/>
+<rect x="510" y="641" width="10" height="10" class="dyo-chip-core"/>
+<rect x="544" y="635" width="22" height="22" class="dyo-chip"/>
+<rect x="550" y="641" width="10" height="10" class="dyo-chip-core"/>
+<rect x="760" y="390" width="210" height="280" class="dyo-gbox"/>
+<text x="865" y="427.429" text-anchor="middle" class="t-gname">DECODE</text>
+<text x="865" y="459.429" text-anchor="middle" class="t-sub">TP4</text>
+<rect x="794" y="549" width="22" height="22" class="dyo-chip"/>
+<rect x="800" y="555" width="10" height="10" class="dyo-chip-core"/>
+<rect x="834" y="549" width="22" height="22" class="dyo-chip"/>
+<rect x="840" y="555" width="10" height="10" class="dyo-chip-core"/>
+<rect x="874" y="549" width="22" height="22" class="dyo-chip"/>
+<rect x="880" y="555" width="10" height="10" class="dyo-chip-core"/>
+<rect x="914" y="549" width="22" height="22" class="dyo-chip"/>
+<rect x="920" y="555" width="10" height="10" class="dyo-chip-core"/>
+<polyline points="260,520 330,520 330,445 426,445" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="260,560 330,560 330,615 426,615" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="338" y="488" text-anchor="start" class="t-label-strong">Prompt</text>
+<polyline points="640,445 756,445" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="698" y="433" text-anchor="middle" class="t-label-strong">KV cache</text>
+<text x="698" y="470" text-anchor="middle" class="t-italic">NIXL</text>
+<polyline points="640,615 756,615" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="698" y="603" text-anchor="middle" class="t-label-strong">KV cache</text>
+<text x="698" y="640" text-anchor="middle" class="t-italic">NIXL</text>
+<polyline points="145,600 145,730 865,730 865,674" class="dyo-solid" marker-end="url(#ah-solid)" marker-start="url(#ah-solid)"/>
+<text x="505" y="718" text-anchor="middle" class="t-label-strong">Request · tokens</text>
+</g>
+</svg>

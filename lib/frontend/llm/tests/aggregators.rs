@@ -167,6 +167,7 @@ fn make_stream_delta(
             id: "test-id".to_string(),
             choices: if let Some(text) = content {
                 vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(ChatCompletionMessageContent::Text(text.to_string())),
@@ -895,6 +896,7 @@ fn make_stream_delta_with_reasoning(
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
             choices: vec![ChatChoiceStream {
+                token_ids: None,
                 index: 0,
                 delta: ChatCompletionStreamResponseDelta {
                     content: None,
