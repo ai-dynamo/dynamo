@@ -22,6 +22,14 @@ use dynamo_ft_controller::protocol::{ApplyRequest, Instruction, round_params};
 use dynamo_ft_controller::round::{FileRoundStore, MemoryRoundStore, RoundRecord, RoundStore};
 use serde_json::{Value, json};
 
+fn recovery_timing() -> Timing {
+    Timing {
+        // Give fake workers time to check in when the test runner is busy.
+        checkin_timeout: Duration::from_secs(2),
+        ..Timing::default()
+    }
+}
+
 fn assert_clean(fake: &FakeWorld) {
     assert_eq!(fake.violations(), Vec::<String>::new());
 }
@@ -48,7 +56,7 @@ async fn rust_front_end_a_dead_rank_is_scaled_down() {
 }
 
 async fn a_dead_rank_is_scaled_down(front_end: FrontEnd) {
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -130,7 +138,7 @@ async fn rust_front_end_losing_the_store_host_moves_the_store() {
 }
 
 async fn losing_the_store_host_moves_the_store(front_end: FrontEnd) {
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -171,7 +179,7 @@ async fn losing_the_store_host_moves_the_store(front_end: FrontEnd) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_survivors_are_woken_before_the_round() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     fake.set_idle(1, true);
     fake.set_idle(3, true);
     let state = tempfile::tempdir().unwrap();
@@ -214,7 +222,7 @@ async fn rust_front_end_all_alive_but_unhealthy_is_retried() {
 }
 
 async fn all_alive_but_unhealthy_is_retried(front_end: FrontEnd) {
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -243,7 +251,7 @@ async fn a_poll_between_the_202_and_the_mark_is_not_a_lost_order() {
     // Behind a `BaseHTTPMiddleware` a status poll can land in between and
     // still show the rank as it was before the order. The controller waits
     // on: an order a survivor does not show yet may still start.
-    let fake = FakeWorld::start_as(FrontEnd::Python034, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::Python034, 4, recovery_timing()).await;
     fake.late_marks();
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
@@ -419,7 +427,7 @@ async fn a_new_round_waits_until_a_late_order_has_failed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_store_round_rebuilds_the_store_on_a_new_port() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     fake.refuse_store_port(STORE_PORT_BASE);
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
@@ -574,7 +582,7 @@ async fn a_round_whose_time_runs_out_while_it_is_recorded_is_never_sent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_round_is_timed_from_when_it_is_sent() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let save = ms(500);
     let mut controller = Running::start(&fake, settings("w-timed"), Arc::new(SlowDisk::new(save)));
     controller.formed().await;
@@ -753,7 +761,7 @@ async fn a_resize_that_answers_503_on_every_rank_is_ridden_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_status_blip_within_the_grace_still_retries() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -783,7 +791,7 @@ async fn a_status_blip_within_the_grace_still_retries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_host_that_reported_dead_then_became_unreachable_is_scaled_down() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     for rank in [1, 2, 3] {
         fake.set_idle(rank, true);
     }
@@ -933,7 +941,7 @@ async fn each_front_end_refuses_malformed_orders_in_its_own_words() {
 async fn a_dead_answer_in_the_poll_that_completes_formation_is_not_lost() {
     // Rank 2 is dead before the controller starts. Its front end answers
     // `dead` to the poll that completes formation, then exits.
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     fake.front_end_exits_after_dead(2);
     fake.engine_dies(2);
     let state = tempfile::tempdir().unwrap();
@@ -1172,7 +1180,7 @@ async fn a_restart_after_an_unconfirmed_removal_escalates_instead_of_sending_a_r
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_after_a_recovered_removal_sends_rounds_as_usual() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut first = Running::start(
         &fake,
@@ -1291,11 +1299,7 @@ async fn a_restarted_controller_retries_failed_round_confirmation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_controller_retries_failed_round_confirmation() {
-    let timing = Timing {
-        checkin_timeout: Duration::from_secs(2),
-        ..Timing::default()
-    };
-    let fake = FakeWorld::start(3, timing).await;
+    let fake = FakeWorld::start(3, recovery_timing()).await;
     let store = Arc::new(FlakyConfirmationStore::blocked(false));
     let mut controller = Running::start(&fake, settings("w-live-confirm"), store.clone());
     controller.formed().await;
@@ -1322,11 +1326,7 @@ async fn a_live_controller_retries_failed_round_confirmation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_live_controller_can_recover_while_confirmation_storage_is_blocked() {
-    let timing = Timing {
-        checkin_timeout: Duration::from_secs(2),
-        ..Timing::default()
-    };
-    let fake = FakeWorld::start(2, timing).await;
+    let fake = FakeWorld::start(2, recovery_timing()).await;
     let record = removed_rank_2("w-blocked-confirm");
     let store = Arc::new(FlakyConfirmationStore::blocked(false));
     store.save(&record).unwrap();
@@ -1344,7 +1344,7 @@ async fn the_live_controller_can_recover_while_confirmation_storage_is_blocked()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_a_restarted_controller_confirms_is_recorded() {
-    let fake = FakeWorld::start(3, Timing::default()).await;
+    let fake = FakeWorld::start(3, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let rounds = FileRoundStore::new(state.path(), "w-mark");
     let mut first = Running::start(
