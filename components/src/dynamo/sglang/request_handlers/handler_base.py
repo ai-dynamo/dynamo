@@ -9,7 +9,6 @@ import random
 import re
 import threading
 from abc import ABC, abstractmethod
-from functools import partial
 from typing import Any, AsyncIterator, Dict, Generic, Optional, Tuple, TypeVar
 
 import sglang as sgl
@@ -49,8 +48,8 @@ from dynamo.sglang.drain import DrainConflict, WorkerDrain
 from dynamo.sglang.engine_generate import native_generate_payload
 from dynamo.sglang.engine_routes import (
     WEIGHTS_CHECKER_ROUTE,
+    register_weights_checker_route,
     resolve_configured_engine_routes,
-    weights_checker,
 )
 from dynamo.sglang.gateway import follow_pause_broadcasts
 from dynamo.sglang.publisher import DynamoSglangPublisher
@@ -1006,13 +1005,9 @@ class BaseWorkerHandler(
         )
 
         register_model_taint_route(runtime, self.generate_endpoint)
-        if runtime.system_status_server_url() is not None:
-            runtime.register_engine_http_handler(
-                WEIGHTS_CHECKER_ROUTE,
-                partial(
-                    weights_checker, self.engine.tokenizer_manager, CheckWeightsReqInput
-                ),
-            )
+        register_weights_checker_route(
+            runtime, self.engine.tokenizer_manager, CheckWeightsReqInput
+        )
         for path, handler in built_in_routes.items():
             runtime.register_engine_route(path, handler)
         for path, route_handler in [*default_native_routes, *configured_routes]:

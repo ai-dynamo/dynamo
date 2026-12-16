@@ -18,6 +18,7 @@ from dynamo.sglang.engine_routes import (
     EngineRouteDescriptor,
     normalize_engine_route_result,
     parse_engine_route_descriptors,
+    register_weights_checker_route,
     resolve_configured_engine_routes,
     weights_checker,
 )
@@ -53,9 +54,11 @@ async def test_weights_checker_preserves_rank_reports():
     ]
     manager = AsyncMock()
     manager.check_weights.return_value = (True, "OK", ranks, "engine")
-    response = await weights_checker(
-        manager, CheckRequest, {"method": "POST", "path": "", "body": {}}
-    )
+    runtime = Mock()
+    register_weights_checker_route(runtime, manager, CheckRequest)
+    path, handler = runtime.register_engine_http_handler.call_args.args
+    assert path == "control/weights_checker"
+    response = await handler({"method": "POST", "path": "", "body": {}})
     manager.check_weights.assert_awaited_once_with(CheckRequest(), None)
     assert response == {
         "status": 200,
@@ -72,7 +75,7 @@ async def test_weights_checker_preserves_rank_reports():
 async def test_weights_checker_forwards_raw_selection_and_reports_failure():
     manager = SimpleNamespace(
         server_args=SimpleNamespace(tp_size=1, pp_size=1),
-        check_weights=AsyncMock(return_value=(False, "missing tensor", None, None)),
+        check_weights=AsyncMock(return_value=(False, "allocation failed", None, None)),
     )
     body = {"action": "raw_checksum", "selector": "target", "names": ["proj.weight"]}
     response = await weights_checker(
@@ -80,9 +83,32 @@ async def test_weights_checker_forwards_raw_selection_and_reports_failure():
     )
     manager.check_weights.assert_awaited_once_with(CheckRequest(**body), None)
     assert response == {
-        "status": 400,
-        "body": {"success": False, "message": "missing tensor"},
+        "status": 500,
+        "body": {"success": False, "message": "allocation failed"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ranks, checksum", [([], "digest"), ([{}], None)])
+async def test_weights_checker_rejects_incomplete_reports(ranks, checksum):
+    manager = AsyncMock()
+    manager.check_weights.return_value = (True, "OK", ranks, checksum)
+    response = await weights_checker(
+        manager, CheckRequest, {"method": "POST", "path": "", "body": {}}
+    )
+    assert response["status"] == 500
+    assert response["body"]["success"] is False
+
+
+@pytest.mark.parametrize(
+    "listener, manager",
+    [(None, Mock()), ("system-listener", None), ("system-listener", SimpleNamespace())],
+)
+def test_weights_checker_skips_unavailable_workers(listener, manager):
+    runtime = Mock()
+    runtime.system_status_server_url.return_value = listener
+    register_weights_checker_route(runtime, manager, CheckRequest)
+    runtime.register_engine_http_handler.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -161,7 +161,9 @@ SGLang workers expose operational endpoints via Dynamo's system server:
 
 ### Weight Checksums
 
-Send a POST request to each Python SGLang worker's system port after loading weights and before serving traffic. Keep weights resident and avoid concurrent updates. For example, compare a local checkpoint load with a ModelExpress load:
+The route is available on Python SGLang text and multimodal workers (aggregated, prefill, and decode), embedding workers, and rerank workers when their tokenizer manager supports weight checks. Standalone multimodal encoders do not expose it.
+
+Send a POST request to each worker's system port after loading weights and before serving traffic. Keep weights resident and avoid concurrent updates. For example, compare a local checkpoint load with a ModelExpress load:
 
 ```bash
 curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
@@ -171,7 +173,7 @@ curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
 - `checksum` (default) uses SGLang's comparison rules, which can dequantize weights before hashing.
 - `raw_checksum` copies tensor data to the CPU and computes SHA-256 over the contiguous bytes. Scanning a large model can stall inference. SGLang 1.0.0 supports this action. Use `checksum` on 0.5.19.
 
-On SGLang 1.0.0, set `selector` to `target`, `draft`, or `all` (default). For `raw_checksum` with tensor and pipeline parallel sizes of one, optionally pass `names` as a nonempty list of tensor names present on every selected runner. The route returns HTTP 400 for invalid options or failed checks and HTTP 405 for other methods.
+On SGLang 1.0.0, set `selector` to `target`, `draft`, or `all` (default). For `raw_checksum` with tensor and pipeline parallel sizes of one, optionally pass `names` as a nonempty list of tensor names present on every selected runner. The route returns HTTP 400 for invalid request options, HTTP 405 for other methods, and HTTP 500 if SGLang reports a failure or returns an incomplete checksum report.
 
 Use the same model revision, engine version, quantization, parallel layout, and request on both workers. HTTP 200 means the check ran successfully. Compare `per_engine_checksum` first. If it differs, match entries in `ranks` by `parallelism_info` and compare `per_gpu_checksum` and the `checksums` map by tensor name. A mismatch identifies different loaded weights but does not establish where they changed.
 

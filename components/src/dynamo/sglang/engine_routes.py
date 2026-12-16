@@ -14,6 +14,7 @@ import threading
 import types
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import (
     Annotated,
     Any,
@@ -30,6 +31,19 @@ _ROUTE_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 EngineRouteTarget: TypeAlias = Literal["engine", "tm"]
 _TARGETS: frozenset[EngineRouteTarget] = frozenset({"engine", "tm"})
 WEIGHTS_CHECKER_ROUTE = "control/weights_checker"
+
+
+def register_weights_checker_route(
+    runtime: Any, manager: Any, request_type: type
+) -> None:
+    if runtime.system_status_server_url() is None:
+        return
+    # Non-leader nodes and tokenizer routers may not own a checker.
+    if not callable(getattr(manager, "check_weights", None)):
+        return
+    runtime.register_engine_http_handler(
+        WEIGHTS_CHECKER_ROUTE, partial(weights_checker, manager, request_type)
+    )
 
 
 async def weights_checker(manager: Any, request_type: type, request: dict) -> dict:
@@ -64,10 +78,10 @@ async def weights_checker(manager: Any, request_type: type, request: dict) -> di
     except TypeError as error:
         return invalid(str(error))
     success, message, ranks, checksum = await manager.check_weights(obj, None)
-    if not success:
-        return invalid(message)
-    if not ranks or not checksum:
-        return invalid("No weight checksums returned for the selected runners")
+    if not success or not ranks or not checksum:
+        if success:
+            message = "No weight checksums returned for the selected runners"
+        return {"status": 500, "body": {"success": False, "message": message}}
     result = {"success": True, "message": message, "ranks": ranks}
     result["per_engine_checksum"] = checksum
     return {"status": 200, "body": result}
