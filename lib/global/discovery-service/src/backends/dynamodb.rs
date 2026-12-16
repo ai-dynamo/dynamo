@@ -289,8 +289,9 @@ impl PoolTable for DynamoDbTable {
     /// this region's replica of the table took before the poll began. An
     /// eventually consistent read could return an item older than one this
     /// replica already has, and make watchers see the pool change back and
-    /// forth. Other regions' writes still arrive by replication.
-    async fn read(&self) -> Result<Vec<Stored>, DiscoveryError> {
+    /// forth. Other regions' writes still arrive by replication. Reads and
+    /// writes both go to the client's region's replica.
+    async fn read(&self) -> Result<(Vec<Stored>, Option<String>), DiscoveryError> {
         let mut stored = Vec::new();
         let mut start = None;
         loop {
@@ -318,14 +319,9 @@ impl PoolTable for DynamoDbTable {
             }
             match page.last_evaluated_key {
                 Some(last) if !last.is_empty() => start = Some(last),
-                _ => return Ok(stored),
+                _ => return Ok((stored, self.region.clone())),
             }
         }
-    }
-
-    /// The client's region: reads and writes both go to its replica.
-    fn read_region(&self) -> Option<String> {
-        self.region.clone()
     }
 }
 

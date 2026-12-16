@@ -163,9 +163,10 @@ the view and subscribes under one lock). The first `Resync` is `Estimated`
 until a lease has passed since the store was made; the first poll after that
 sends a `Resync(Exact)`, once. Local
 `register` calls update the view and emit `Upserted` at once, so the next
-poll does not emit the same change again. A poll whose `Query` began before a
-local registration may not see it, so for that poll the pool keeps its
-registered state; the next poll decides. A failed poll leaves the stream
+poll does not emit the same change again. A local registration keeps its
+registered state, while its lease lasts, until a poll shows that renewal or a
+later one: a poll whose `Query` began before it may not see it, and neither may
+one that reads a table replica it has not reached yet. A failed poll leaves the stream
 open, sends `Removed` for each pool whose lease has lapsed on this replica's
 clock (nobody can renew while the table cannot be reached), and a
 `Resync(Estimated)` if watchers had an `Exact` view; the poller logs it

@@ -34,7 +34,9 @@ use azure_core::credentials::{AccessToken, TokenCredential, TokenRequestOptions}
 use azure_core::time::OffsetDateTime;
 use azure_data_cosmos::clients::ContainerClient;
 use azure_data_cosmos::feed::FeedScope;
-use azure_data_cosmos::options::{EndToEndOperationLatencyPolicy, OperationOptions, Region};
+use azure_data_cosmos::options::{
+    EndToEndOperationLatencyPolicy, OperationOptions, QueryOptions, ReadConsistencyStrategy, Region,
+};
 use azure_data_cosmos::{AccountReference, CosmosClient, Query, RoutingStrategy};
 use azure_identity::DeveloperToolsCredential;
 use common::{conformance, find, lease, mocker, next_change};
@@ -192,13 +194,18 @@ impl Fixture {
         format!("{}{kind}", self.config.partition_prefix)
     }
 
-    /// Every item in this fixture's `kind` partition, as stored.
+    /// Every item in this fixture's `kind` partition, as stored. The fixture
+    /// has its own client, which has no session token for the stores' writes,
+    /// so it asks for the latest committed items, as the stores do.
     async fn raw_items(&self, kind: &str) -> Vec<Value> {
+        let mut options = QueryOptions::default();
+        options.operation.read_consistency_strategy =
+            Some(ReadConsistencyStrategy::LatestCommitted);
         self.container
             .query_items::<Value>(
                 Query::from("SELECT * FROM c"),
                 FeedScope::partition(self.partition(kind)),
-                None,
+                Some(options),
             )
             .await
             .unwrap()
@@ -346,8 +353,8 @@ async fn an_item_that_does_not_decode_is_skipped() {
 }
 
 /// `connect` checks the container's partition key, and that the store may
-/// read and write, and fails with a retryable error on a container that is
-/// missing.
+/// query, read, upsert, create and replace items, and fails with a
+/// retryable error on a container that is missing.
 #[tokio::test]
 async fn connect_checks_the_container() {
     let account = skip_without_cosmos!();
@@ -357,8 +364,10 @@ async fn connect_checks_the_container() {
             .await
             .unwrap();
     let _ = store.register(mocker("checked", "m1")).await.unwrap();
-    // The check wrote nothing.
+    // The check wrote only its own item, in a partition no list reads.
     assert_eq!(fixture.raw_items("pool").await.len(), 1);
+    assert!(fixture.raw_items("router").await.is_empty());
+    assert_eq!(fixture.raw_items("access-check").await.len(), 1);
 
     let mut missing = fixture.config.clone();
     missing.container = format!("missing-{}", fresh_prefix());
@@ -373,7 +382,10 @@ async fn connect_checks_the_container() {
 #[tokio::test]
 async fn routers_register_in_their_own_partition() {
     let account = skip_without_cosmos!();
-    let fixture = Fixture::new(&account).await;
+    let mut fixture = Fixture::new(&account).await;
+    // The lease alone decides, even when the account's write region is not
+    // the one this test reads.
+    fixture.config.replication_grace = Duration::ZERO;
     let (a, b) = (fixture.store(), fixture.store());
     let routers_a = a.router_store();
     let routers_b = b.router_store();

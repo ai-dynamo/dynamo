@@ -297,9 +297,10 @@ spec:
             - --router=azure-eastus/global-router-0=http://10.42.0.5:50051
 ```
 
-At startup, the service checks that the container's partition key is `/pk`, that it can read the
-container, and that it can write it (a conditional replace of an item that does not exist, so nothing
-is written). While a check fails, it logs why and tries again after a backoff of up to 30 seconds, and
+At startup, the service checks that the container's partition key is `/pk`, and that it may query,
+read, upsert, create, and replace items, which a custom role can grant separately. It does so on an
+item of its own, `access-check`, in a partition that no list reads, which the container's TTL deletes
+after 60 seconds. While a check fails, it logs why and tries again after a backoff of up to 30 seconds, and
 the Pod stays unready. It warns if the container's TTL is off. Without the workload identity's
 environment, it stops at once. With `--router-discovery registrations`, router replicas share the
 container in a partition of their own.

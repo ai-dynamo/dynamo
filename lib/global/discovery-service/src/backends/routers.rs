@@ -126,16 +126,6 @@ impl RouterStore {
         )
     }
 
-    /// The region reads come from, which rows written elsewhere get the
-    /// replication grace against.
-    fn read_region(&self) -> String {
-        match &self.storage {
-            Storage::Memory(_) => String::new(),
-            Storage::DynamoDb { region, .. } => region.clone(),
-            Storage::CosmosDb(container) => container.read_region().unwrap_or_default(),
-        }
-    }
-
     fn new(
         storage: Storage,
         lease: Lease,
@@ -181,15 +171,21 @@ impl RouterStore {
         read_started >= state.complete_at
     }
 
-    async fn read(&self) -> Result<Vec<Stored>, DiscoveryError> {
-        let (client, table) = match &self.storage {
-            Storage::DynamoDb { client, table, .. } => (client, table),
+    /// The rows, and the region that served the read, which rows written
+    /// elsewhere get the replication grace against; empty if not known.
+    async fn read(&self) -> Result<(Vec<Stored>, String), DiscoveryError> {
+        let (client, table, region) = match &self.storage {
+            Storage::DynamoDb {
+                client,
+                table,
+                region,
+            } => (client, table, region),
             Storage::CosmosDb(container) => {
-                let items = container
+                let (items, region) = container
                     .query(container.routers())
                     .await
                     .map_err(|error| container.unavailable("query", error))?;
-                return items
+                let rows = items
                     .iter()
                     .map(|item| {
                         let item = cosmosdb::item::decode_router(item)
@@ -201,13 +197,14 @@ impl RouterStore {
                             region: item.writer_region,
                         })
                     })
-                    .collect();
+                    .collect::<Result<_, DiscoveryError>>()?;
+                return Ok((rows, region.unwrap_or_default()));
             }
             Storage::Memory(rows) => {
                 let now = self.clock.now_ms();
                 let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
                 rows.retain(|_, row| row.renewed_ms.saturating_add(millis(RETENTION)) >= now);
-                return Ok(rows.values().cloned().collect());
+                return Ok((rows.values().cloned().collect(), String::new()));
             }
         };
         let mut rows = Vec::new();
@@ -231,7 +228,7 @@ impl RouterStore {
                 break;
             }
         }
-        Ok(rows)
+        Ok((rows, region.clone()))
     }
 }
 
@@ -244,7 +241,9 @@ impl RouterStore {
     /// renewal time does not go backwards. A replace is conditional on the
     /// ETag read, so a concurrent write is read again, once. Unlike DynamoDB,
     /// the row does not have to keep its writer's region: a Cosmos DB
-    /// account's write region can move on failover.
+    /// account's write region can move on failover. The row records the
+    /// region that took the store's last write; if another region takes this
+    /// one, the row is written again with that region.
     async fn register_in_cosmosdb(
         &self,
         container: &Container,
@@ -254,14 +253,15 @@ impl RouterStore {
     ) -> Result<(), DiscoveryError> {
         let partition = container.routers();
         let id = cosmosdb::item::router_id(&registration.replica);
-        let row = RouterItem {
+        let mut row = RouterItem {
             registration,
             renewed_at_ms: now,
             lease_ms,
             writer_region: container.write_region().unwrap_or_default(),
         };
-        let item = cosmosdb::item::encode_router(&row, partition);
-        for _ in 0..2 {
+        // Two tries for concurrent writes, and one to record a moved region.
+        for _ in 0..3 {
+            let item = cosmosdb::item::encode_router(&row, partition);
             let current = container
                 .read_item(partition, &id)
                 .await
@@ -280,7 +280,8 @@ impl RouterStore {
                 }
             };
             match written {
-                Ok(()) => return Ok(()),
+                Ok(Some(took)) if took != row.writer_region => row.writer_region = took,
+                Ok(_) => return Ok(()),
                 // Another write came first; read it and decide again.
                 Err(error)
                     if error.status().is_conflict()
@@ -292,7 +293,7 @@ impl RouterStore {
             }
         }
         Err(self.failed(DiscoveryError::Unavailable(anyhow::anyhow!(
-            "router {} was written concurrently twice in {}",
+            "router {} was written concurrently, or to a moving write region, too often in {}",
             row.registration.replica,
             container.name()
         ))))
@@ -380,7 +381,7 @@ impl RouterRegistrar for RouterStore {
 impl Directory<RouterReplica, RouterReplicaId> for RouterStore {
     async fn list(&self) -> Result<Snapshot<RouterReplica>, DiscoveryError> {
         let read_started = self.clock.now_ms();
-        let rows = match self.read().await {
+        let (rows, region) = match self.read().await {
             Ok(rows) => rows,
             Err(error) => {
                 self.uncertain();
@@ -389,7 +390,6 @@ impl Directory<RouterReplica, RouterReplicaId> for RouterStore {
         };
         let now = read_started;
         let mut complete = self.is_complete(read_started);
-        let region = self.read_region();
         let mut items = Vec::new();
         for row in rows {
             let expires = row

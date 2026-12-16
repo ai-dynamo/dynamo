@@ -49,8 +49,9 @@ at its default is never refused.
 
 These modes join EndpointSlices that MCS imports with registrations from `POST /pools`. A pool is
 listed while MCS imports a Ready Pool Relay endpoint for it and its registration lease lasts. While a
-DynamoDB table or Cosmos DB container cannot be read, leases lapse on the service's clock, since no
-Pool Relay can renew.
+replica cannot read the DynamoDB table or Cosmos DB container, it sees no renewals, so pools drop out
+of its lists as their leases lapse on its clock. A pool that a Pool Relay registers through that
+replica stays listed there, since the registration writes without reading.
 The registration's `cluster_id` must match the MCS cluster ID or Karmada member cluster name.
 MCS supplies relay identities and frontend addresses; the registration supplies the model,
 capabilities, capacity, and location. Export each pool's frontend Service to supply its addresses.
@@ -252,30 +253,46 @@ single-partition query:
 | --- | --- |
 | `id` | `pool-` and the BLAKE3 digest of the pool key. A key's parts may hold characters Cosmos DB refuses in an ID, at any length. |
 | `pk` | `pool`. |
-| `registration` | The registration as JSON, with `capabilities`, `frontends`, and `capacity` sorted and deduplicated. |
+| `registration` | The registration, serialized to a JSON string rather than stored as a nested object, with `capabilities`, `frontends`, and `capacity` sorted and deduplicated. Parse the string to read its fields; a query cannot reach them. |
 | `hash` | blake3 hex digest of `registration`, used to detect changes. |
 | `renewed_at` | Unix milliseconds, on the accepting replica's clock, of the last stored registration. |
 | `lease_s` | The lease duration the accepting replica granted, in seconds. |
-| `written_in` | The region the last registration was written to, as Cosmos DB names it, such as `eastus2`. |
+| `written_in` | The region that took the last registration, as Cosmos DB names it, such as `eastus2`. |
 | `ttl` | `604800`: Cosmos DB deletes the item seven days after its last write. Garbage collection only. |
 
 Liveness and the replication grace are as for DynamoDB. A replica compares `written_in` with the region
-its own reads come from, as Cosmos DB reports both: with one write region, a replica that reads from
-another region keeps every pool for the grace; with several write regions, only pools written
-elsewhere. A registration is one upsert without a condition. Each replica reads the partition with one
+that served each read, both taken from the reply that ended the request: with one write region, a
+replica that reads from another region keeps every pool for the grace; with several write regions,
+only pools written elsewhere. When the region that served a read is not known, every pool with a
+`written_in` gets the grace. A registration is one upsert without a condition; when another region
+takes it than the store last recorded, as after the account's write region moved, the item is written
+again with that region. Each replica reads the partition with one
 paginated query, at the latest committed version in the region it reads, every
 `--cosmos-poll-interval-secs`.
 
 Router registrations use the partition `router`, with `id` set to `router-` and the BLAKE3 digest of the
 replica ID, and fields `replica`, `url`, `writer_region` (strings), `renewed_at_ms`, `lease_ms`, and `ttl`
-(numbers). A registration reads the row and replaces it if its ETag is unchanged.
+(numbers). A registration reads the row and replaces it if its ETag is unchanged, and writes it again
+if another region took it than the row records.
 
 ## Cosmos DB roles
 
-The service's identity needs a Cosmos DB data-plane role on the account, which allows reading the
-container and creating, replacing, and upserting items. The built-in Data Contributor role
-(`00000000-0000-0000-0000-000000000002`) is the one tested. Data-plane roles cannot create containers,
-and the service never needs to.
+The service's identity needs a Cosmos DB data-plane role on the account. The built-in Data Contributor
+role (`00000000-0000-0000-0000-000000000002`) is the one tested. Data-plane roles cannot create
+containers, and the service never needs to. A custom role needs these data actions, which the startup
+check tries one by one:
+
+| Data action | Needed for |
+| --- | --- |
+| `Microsoft.DocumentDB/databaseAccounts/readMetadata` | Opening the container and the startup check. |
+| `Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/executeQuery` | Pool polls, `GET /routers`, and the startup check. |
+| `Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/items/upsert` | `POST /pools` and the startup check. |
+| `Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/items/read` | `POST /routers` and the startup check. |
+| `Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/items/create` | `POST /routers` and the startup check. |
+| `Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/items/replace` | `POST /routers` and the startup check. |
+
+The startup check writes one item, `access-check`, in a partition of its own that no list reads, with a
+`ttl` of 60 seconds. It never touches a pool or router item.
 
 ## IAM actions
 
@@ -307,6 +324,6 @@ Grant them on the table ARN, in each region where the service runs a replica of 
 | Table whose key schema is not `pk` (HASH, S) and `sk` (RANGE, S) | Logged and retried, as for an absent table. |
 | Cosmos DB error, throttling, or transport failure while serving | As for DynamoDB: `POST /pools` returns 503, and `GET /pools` answers from the last read with `complete: false`. |
 | Cosmos DB container missing, or its partition key not `/pk`, at startup | Logged and retried with a backoff of up to 30 seconds. The service does not serve until the check passes. |
-| Cosmos DB unreachable at startup, or the identity cannot read or write the container | Logged and retried, as above. |
+| Cosmos DB unreachable at startup, or the identity cannot query, read, upsert, create, or replace items | Logged and retried, as above. The log names the action. |
 | The workload identity's environment missing with `--cosmos-credential workload-identity` | Startup error. |
 | Cosmos DB container with TTL off | A warning at startup. Items that nobody renews are never deleted. |

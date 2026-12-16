@@ -157,15 +157,14 @@ pub(crate) trait PoolTable: Send + Sync + 'static {
     /// condition: the whole item is last writer wins.
     async fn write(&self, record: &Record) -> Result<(), DiscoveryError>;
 
-    /// Every pool's item, live or not. An item that does not decode is
+    /// Every pool's item, live or not, and the region of the table replica
+    /// that served this read, if known. An item that does not decode is
     /// skipped with a warning, so one bad write cannot hide every pool.
     /// The read sees every write that the replica it reads took before the
-    /// read began.
-    async fn read(&self) -> Result<Vec<Stored>, DiscoveryError>;
-
-    /// The region of the table replica that reads come from, if known. An
-    /// item written through another region gets the replication grace.
-    fn read_region(&self) -> Option<String>;
+    /// read began. An item written through another region than the one that
+    /// served the read, or read from a region that is not known, gets the
+    /// replication grace.
+    async fn read(&self) -> Result<(Vec<Stored>, Option<String>), DiscoveryError>;
 }
 
 /// How a [`PolledPoolStore`] reads its table.
@@ -236,8 +235,7 @@ struct Shared {
 struct Watched {
     /// `None` until the first poll.
     pools: Option<HashMap<PoolKey, Seen>>,
-    /// Counts this replica's registrations, so a poll can tell the ones it
-    /// may have read too early to see.
+    /// Counts this replica's registrations.
     writes: u64,
     /// Watchers have been told that the view is complete.
     exact: bool,
@@ -308,8 +306,11 @@ impl Flaps {
 struct Seen {
     listing: PoolListing,
     hash: String,
-    /// `writes` when this replica last registered the pool, or 0 if a poll
-    /// set it.
+    /// When the registration was renewed, in Unix milliseconds on its
+    /// writer's clock.
+    renewed_at_ms: u64,
+    /// `writes` when this replica last registered the pool, until a read
+    /// shows that registration or a later one; 0 if a poll set it.
     written: u64,
     /// The last Unix millisecond at which the view lists the pool unless it
     /// is renewed: its renewal plus its lease and the skew, and for a pool
@@ -416,14 +417,18 @@ impl Watched {
         removed
     }
 
-    /// Replaces the pools with the live ones a poll read, and returns the
-    /// events that turn one view into the other. `began` is `writes` when
-    /// the poll began: this replica's registrations since may be missing from
-    /// what it read, so they stay until the next poll.
-    fn apply_poll(&mut self, mut live: HashMap<PoolKey, Seen>, began: u64) -> Vec<PoolEvent> {
+    /// Replaces the pools with the live ones a poll read at `now_ms`, and
+    /// returns the events that turn one view into the other. A registration
+    /// this replica wrote stays, while its lease lasts, until a read shows it
+    /// or a later renewal: the read may have begun before the write, or come
+    /// from a table replica that the write has not reached yet.
+    fn apply_poll(&mut self, mut live: HashMap<PoolKey, Seen>, now_ms: u64) -> Vec<PoolEvent> {
         let before = self.pools.take().unwrap_or_default();
         for (key, seen) in &before {
-            if seen.written > began {
+            let shown = live
+                .get(key)
+                .is_some_and(|read| read.renewed_at_ms >= seen.renewed_at_ms);
+            if seen.written > 0 && !shown && seen.live_until_ms >= now_ms {
                 live.insert(key.clone(), seen.clone());
             }
         }
@@ -460,13 +465,14 @@ impl Watched {
         }
     }
 
-    /// Records a registration this replica stored, live until
-    /// `live_until_ms`. Returns the `Upserted` that watchers need, unless they
-    /// already have the pool as it is.
+    /// Records a registration this replica stored, renewed at
+    /// `renewed_at_ms` and live until `live_until_ms`. Returns the `Upserted`
+    /// that watchers need, unless they already have the pool as it is.
     fn apply_write(
         &mut self,
         listing: PoolListing,
         hash: String,
+        renewed_at_ms: u64,
         live_until_ms: u64,
     ) -> Option<PoolEvent> {
         self.writes += 1;
@@ -488,6 +494,7 @@ impl Watched {
             Seen {
                 listing,
                 hash,
+                renewed_at_ms,
                 written: self.writes,
                 live_until_ms,
                 lease_until_ms: live_until_ms,
@@ -561,26 +568,25 @@ impl Shared {
     /// The pools to list, on this replica's clock. A failed read is recorded,
     /// so that lists stay `Estimated` until a lease after reads recover.
     async fn live(&self) -> Result<Read, DiscoveryError> {
-        let stored = match self.table.read().await {
-            Ok(stored) => stored,
+        let (stored, read_region) = match self.table.read().await {
+            Ok(read) => read,
             Err(error) => {
                 self.lock().failed();
                 return Err(error);
             }
         };
-        Ok(self.select(stored, self.clock.now_ms()))
+        Ok(self.select(stored, read_region.as_deref(), self.clock.now_ms()))
     }
 
     /// The pools that items list at `now_ms`: those whose lease and skew
     /// have not run out, and, on trust, those written through another
     /// region's replica that are still within the replication grace.
-    fn select(&self, stored: Vec<Stored>, now_ms: u64) -> Read {
+    fn select(&self, stored: Vec<Stored>, read_region: Option<&str>, now_ms: u64) -> Read {
         let mut on_trust = false;
-        let read_region = self.table.read_region();
         let pools = stored
             .into_iter()
             .filter_map(|item| {
-                let listed_until_ms = self.listed_until_ms(&item, read_region.as_deref());
+                let listed_until_ms = self.listed_until_ms(&item, read_region);
                 if listed_until_ms < now_ms {
                     return None;
                 }
@@ -593,15 +599,18 @@ impl Shared {
 
     /// The last Unix millisecond at which `item`'s pool is listed unless it
     /// is renewed: when its lease and the skew run out, or, if it was
-    /// written through another region than `read_region`, the one this
-    /// replica reads, the replication grace later, since that region's
-    /// renewals may be late.
+    /// written through another region than `read_region`, the one that
+    /// served the read, the replication grace later, since that region's
+    /// renewals may be late. A read from a region that is not known gets the
+    /// grace too; an item written before the store recorded its region does
+    /// not.
     fn listed_until_ms(&self, item: &Stored, read_region: Option<&str>) -> u64 {
         let live_until_ms = item.live_until_ms(self.lease_skew);
-        let from_another_region = matches!(
-            (item.written_in.as_deref(), read_region),
-            (Some(writer), Some(reader)) if writer != reader
-        );
+        let from_another_region = match (item.written_in.as_deref(), read_region) {
+            (Some(writer), Some(reader)) => writer != reader,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
         if from_another_region {
             live_until_ms.saturating_add(millis(self.replication_grace))
         } else {
@@ -613,7 +622,6 @@ impl Shared {
     /// and when the view becomes complete or stops being complete.
     async fn refresh(&self) -> Result<(), DiscoveryError> {
         let _one_at_a_time = self.refreshing.lock().await;
-        let began = self.lock().writes;
         // Before the read: a read that began before the lists became complete
         // may miss a PoolRelay that wrote meanwhile.
         let read_at_ms = self.clock.now_ms();
@@ -628,6 +636,7 @@ impl Shared {
                     live_until_ms: listed_until_ms,
                     lease_until_ms: item.live_until_ms(self.lease_skew),
                     hash: item.hash,
+                    renewed_at_ms: item.renewed_at_ms,
                     written: 0,
                 };
                 (item.registration.key, seen)
@@ -638,7 +647,7 @@ impl Shared {
             _ if on_trust => Completeness::Estimated,
             completeness => completeness,
         };
-        let mut events = watched.apply_poll(live, began);
+        let mut events = watched.apply_poll(live, self.clock.now_ms());
         // After the poll's changes, so a `Resync` holds the new view.
         events.extend(watched.set_completeness(completeness));
         for event in events {
@@ -749,9 +758,12 @@ impl PoolRegistrar for PolledPoolStore {
         }
         let live_until_ms = live_until_ms(now_ms, record.lease_s, self.shared.lease_skew);
         let mut watched = self.shared.lock();
-        if let Some(event) =
-            watched.apply_write(listing(&record.registration), record.hash, live_until_ms)
-        {
+        if let Some(event) = watched.apply_write(
+            listing(&record.registration),
+            record.hash,
+            now_ms,
+            live_until_ms,
+        ) {
             // No subscribers is not an error.
             let _ = self.shared.events.send(event);
         }
@@ -842,12 +854,18 @@ mod tests {
 
     /// A poll's view of `pools`, as `(dgd, model)`, with the model as hash.
     fn polled(pools: &[(&str, &str)]) -> HashMap<PoolKey, Seen> {
+        polled_renewed_at(pools, 0)
+    }
+
+    /// As [`polled`], each renewed at `renewed_at_ms`.
+    fn polled_renewed_at(pools: &[(&str, &str)], renewed_at_ms: u64) -> HashMap<PoolKey, Seen> {
         pools
             .iter()
             .map(|(dgd, model)| {
                 let seen = Seen {
                     listing: pool(dgd, model),
                     hash: (*model).to_owned(),
+                    renewed_at_ms,
                     written: 0,
                     live_until_ms: u64::MAX,
                     lease_until_ms: u64::MAX,
@@ -952,38 +970,56 @@ mod tests {
         // Before the first poll nobody watches, so nothing is published.
         assert!(
             watched
-                .apply_write(pool("a", "m1"), "m1".to_owned(), u64::MAX)
+                .apply_write(pool("a", "m1"), "m1".to_owned(), 0, u64::MAX)
                 .is_none()
         );
-        let _ = watched.apply_poll(polled(&[("a", "m1")]), watched.writes);
+        let _ = watched.apply_poll(polled(&[("a", "m1")]), 0);
 
         assert!(
             watched
-                .apply_write(pool("a", "m1"), "m1".to_owned(), u64::MAX)
+                .apply_write(pool("a", "m1"), "m1".to_owned(), 0, u64::MAX)
                 .is_none()
         );
-        let changed = watched.apply_write(pool("a", "m2"), "m2".to_owned(), u64::MAX);
+        let changed = watched.apply_write(pool("a", "m2"), "m2".to_owned(), 0, u64::MAX);
         assert_eq!(described(&Vec::from_iter(changed)), set(&["+a/m2"]));
-        let added = watched.apply_write(pool("b", "m1"), "m1".to_owned(), u64::MAX);
+        let added = watched.apply_write(pool("b", "m1"), "m1".to_owned(), 0, u64::MAX);
         assert_eq!(described(&Vec::from_iter(added)), set(&["+b/m1"]));
     }
 
     #[test]
-    fn a_poll_does_not_undo_a_registration_it_may_have_missed() {
+    fn a_poll_does_not_undo_a_registration_it_has_not_seen() {
         let mut watched = Watched::default();
-        let _ = watched.apply_poll(polled(&[("a", "m1")]), 0);
-        // A poll begins, then this replica registers a change and a new pool,
-        // which the poll's read may predate.
-        let began = watched.writes;
-        let _ = watched.apply_write(pool("a", "m2"), "m2".to_owned(), u64::MAX);
-        let _ = watched.apply_write(pool("b", "m1"), "m1".to_owned(), u64::MAX);
-        let stale = watched.apply_poll(polled(&[("a", "m1")]), began);
-        assert!(stale.is_empty(), "{:?}", described(&stale));
+        let _ = watched.apply_poll(polled_renewed_at(&[("a", "m1")], 1_000), 1_000);
+        // At 2 s this replica registers a change and a new pool, live until
+        // 19 s.
+        let _ = watched.apply_write(pool("a", "m2"), "m2".to_owned(), 2_000, 19_000);
+        let _ = watched.apply_write(pool("b", "m1"), "m1".to_owned(), 2_000, 19_000);
+        // A read that began before them, or that came from a table replica
+        // they have not reached yet, undoes neither.
+        for now_ms in [3_000, 10_000] {
+            let stale = watched.apply_poll(polled_renewed_at(&[("a", "m1")], 1_000), now_ms);
+            assert!(stale.is_empty(), "{:?}", described(&stale));
+        }
 
-        // The next poll began after them, so it decides, whatever it reads:
-        // here another replica changed `a` again, and `b` expired.
-        let next = watched.apply_poll(polled(&[("a", "m3")]), watched.writes);
-        assert_eq!(described(&next), set(&["+a/m3", "-b"]));
+        // A read that shows a later renewal decides: here another replica
+        // changed `a` again.
+        let next = watched.apply_poll(polled_renewed_at(&[("a", "m3")], 2_500), 11_000);
+        assert_eq!(described(&next), set(&["+a/m3"]));
+        // `b`, which no read has shown, goes when its lease lapses.
+        let lapsed = watched.apply_poll(polled_renewed_at(&[("a", "m3")], 2_500), 19_001);
+        assert_eq!(described(&lapsed), set(&["-b"]));
+    }
+
+    #[test]
+    fn a_read_that_shows_a_registration_takes_over_from_it() {
+        let mut watched = Watched::default();
+        let _ = watched.apply_poll(polled(&[]), 0);
+        let _ = watched.apply_write(pool("a", "m1"), "m1".to_owned(), 2_000, 19_000);
+        let shown = watched.apply_poll(polled_renewed_at(&[("a", "m1")], 2_000), 3_000);
+        assert!(shown.is_empty(), "{:?}", described(&shown));
+        // Once a read has shown it, a later read without it removes it.
+        let gone = watched.apply_poll(polled(&[]), 4_000);
+        assert_eq!(described(&gone), set(&["-a"]));
     }
 
     #[test]
@@ -1023,12 +1059,9 @@ mod tests {
             self.result()
         }
 
-        async fn read(&self) -> Result<Vec<Stored>, DiscoveryError> {
-            self.result().map(|()| Vec::new())
-        }
-
-        fn read_region(&self) -> Option<String> {
-            Some("us-west-2".to_owned())
+        async fn read(&self) -> Result<(Vec<Stored>, Option<String>), DiscoveryError> {
+            self.result()
+                .map(|()| (Vec::new(), Some("us-west-2".to_owned())))
         }
     }
 
@@ -1243,20 +1276,27 @@ mod tests {
             names
         };
 
-        let read = store.shared.select(items(), 17_000);
+        let here = Some("us-west-2");
+        let read = store.shared.select(items(), here, 17_000);
         assert_eq!(listed(&read), ["here", "there", "unknown"]);
         assert!(!read.on_trust);
 
         // Past the lease, only the other region's pool stays, on trust.
-        let read = store.shared.select(items(), 17_001);
+        let read = store.shared.select(items(), here, 17_001);
         assert_eq!(listed(&read), ["there"]);
         assert!(read.on_trust);
         assert_eq!(read.pools[0].1, 77_000);
 
         // Past the grace, it goes too.
-        let read = store.shared.select(items(), 77_001);
+        let read = store.shared.select(items(), here, 77_001);
         assert!(read.pools.is_empty());
         assert!(!read.on_trust);
+
+        // When the region that served the read is not known, every pool
+        // whose writer's region is known gets the grace.
+        let read = store.shared.select(items(), None, 17_001);
+        assert_eq!(listed(&read), ["here", "there"]);
+        assert!(read.on_trust);
     }
 
     /// A failed read or write is recorded, so lists stay `Estimated` for a

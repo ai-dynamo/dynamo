@@ -27,8 +27,8 @@ trait PoolTable {
     fn name(&self) -> &str;                       // for errors and logs
     fn check(&self, key: &PoolKey) -> Result<(), DiscoveryError>; // refuse before writing
     async fn write(&self, record: &Record) -> Result<(), DiscoveryError>;
-    async fn read(&self) -> Result<Vec<Stored>, DiscoveryError>;  // every pool item
-    fn read_region(&self) -> Option<String>;      // where reads come from
+    // every pool item, and the region that served the read
+    async fn read(&self) -> Result<(Vec<Stored>, Option<String>), DiscoveryError>;
 }
 ```
 
@@ -98,12 +98,15 @@ names only the region it runs in (`--cosmos-region`), and the account decides:
   nearest region that has a replica.
 - With several write regions, writes and reads both go to the nearest one.
 
-So the store learns both from Cosmos DB. Each response's diagnostics list the
-regions the request reached; the last one served it. The store keeps the
-region its last write went to and records it in each item as `written_in`,
-and keeps the region its last read came from. A pool whose `written_in` is
-not the region a replica reads gets the replication grace, as with a Global
-Table:
+So the store learns both from Cosmos DB. Each response's diagnostics record
+every attempt the request made, with its region; the attempt whose reply came
+last served it. (`regions_contacted()` does not say: it lists each region once,
+in the order first contacted, so after a retry from A to B and back to A, its
+last entry is B.) The store keeps the region that took its last write and
+records it in each item as `written_in`, and each read returns the region that
+served it. A pool whose `written_in` is not the region that served a read gets
+the replication grace, as with a Global Table, and so does every pool with a
+`written_in` when the read's region is not known:
 
 | Account | Replica reads | Pools that get the grace |
 |---|---|---|
@@ -111,9 +114,10 @@ Table:
 | One write region W | from another region R | all: R's replica lags W's |
 | Several write regions | from its own region | those written in other regions |
 
-The startup check learns both regions before the service listens. After a
-failover, the first write records the old region, and its response teaches
-the store the new one for the next.
+The startup check learns the write region before the service listens. After
+a failover, the first write records the old region; when its response shows
+that another region took it, the store writes the item again with that region,
+so readers never judge the grace by a region that did not take the write.
 
 ## Startup check
 
@@ -123,11 +127,14 @@ the store the new one for the next.
    would fail.
 2. TTL is on. If it is off, it logs a warning and goes on: leases do not
    depend on it, but nothing is ever deleted.
-3. The store may read: a query of the pool partition.
-4. The store may write: a replace of the item `access-check`, which does not
-   exist, with an ETag no item has. Cosmos DB checks the caller's role
-   before the item, so 404 (or 412) means writes are allowed, and nothing is
-   written.
+3. The store may do everything it does, since a custom role can grant each
+   action separately: query the pool partition, then upsert, read, create and
+   replace an item `access-check` in a partition of its own, which no list
+   reads and the container's TTL deletes after 60 seconds. The create finds
+   the item and answers 409, and the replace, with an ETag the item does not
+   have, answers 412; Cosmos DB checks the caller's role first, so either
+   means the action is allowed, and neither changes anything. No pool or
+   router item is touched.
 
 A failure is `ConnectError::Table`, which `main.rs` retries with backoff as
 for DynamoDB; a credential that cannot be built, as without the workload
@@ -139,7 +146,10 @@ Microsoft Entra ID only; the service never uses account keys.
 `--cosmos-credential` picks `workload-identity` (the default),
 `managed-identity`, or `developer-tools`. The identity needs a Cosmos DB
 data-plane role on the account; the built-in Data Contributor
-(`00000000-0000-0000-0000-000000000002`) is what was tested. Data-plane roles
+(`00000000-0000-0000-0000-000000000002`) is what was tested. A custom role
+needs `Microsoft.DocumentDB/databaseAccounts/readMetadata`,
+`.../sqlDatabases/containers/executeQuery`, and `.../containers/items/read`,
+`create`, `replace` and `upsert`; the startup check tries each. Data-plane roles
 cannot create containers, so the service never does: there is no
 `--cosmos-ensure-container`.
 

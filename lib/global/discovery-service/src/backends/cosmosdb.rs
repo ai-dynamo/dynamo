@@ -12,12 +12,12 @@
 //! items, and keeps router replicas in a second partition of the same
 //! container.
 //!
-//! Each item records the region its write went to, and each replica knows
-//! the region its reads come from, both as Cosmos DB reports them for the
-//! last request. A pool written to another region than the one a replica
-//! reads stays listed for the replication grace past its lease: with one
-//! write region, that is every pool for a replica reading another region's
-//! replica; with several write regions, it is the pools written elsewhere.
+//! Each item records the region that took its write, and each read knows
+//! the region that served it, both from the reply that ended the request. A
+//! pool written to another region than the one a read came from stays listed
+//! for the replication grace past its lease: with one write region, that is
+//! every pool for a replica reading another region's replica; with several
+//! write regions, it is the pools written elsewhere.
 
 pub(crate) mod item;
 
@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use azure_core::credentials::TokenCredential;
 use azure_core::http::Etag;
 use azure_data_cosmos::clients::ContainerClient;
+use azure_data_cosmos::diagnostics::DiagnosticsContext;
 use azure_data_cosmos::feed::FeedScope;
 use azure_data_cosmos::models::TimeToLive;
 use azure_data_cosmos::options::{
@@ -55,9 +56,11 @@ use crate::pool_discovery::{
 /// stops answering shows up as errors, not as requests that never end.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// An item that no pool can have, which the startup check replaces to learn
-/// whether the store may write, without writing anything.
-const ACCESS_CHECK_ID: &str = "access-check";
+/// The item the startup check writes, in a partition of its own after the
+/// configured prefix, which no list reads.
+const ACCESS_CHECK: &str = "access-check";
+/// How long the container keeps the startup check's item.
+const ACCESS_CHECK_TTL_SECS: u64 = 60;
 /// An ETag that no item has.
 const NO_ITEM_ETAG: &str = "\"00000000-0000-0000-0000-000000000000\"";
 
@@ -135,8 +138,8 @@ pub struct CosmosDbPoolStore {
     config: CosmosDbConfig,
 }
 
-/// The container, as the pool and router stores share it, with the regions
-/// Cosmos DB last served this store's writes and reads from.
+/// The container, as the pool and router stores share it, with the region
+/// that took this store's last write.
 pub(crate) struct Container {
     client: ContainerClient,
     /// `Cosmos DB container <database>/<container>`.
@@ -145,8 +148,9 @@ pub(crate) struct Container {
     pools: String,
     /// The partition key value of router items.
     routers: String,
+    /// The partition key value of the startup check's item.
+    checks: String,
     write_region: Mutex<Option<String>>,
-    read_region: Mutex<Option<String>>,
 }
 
 impl CosmosDbPoolStore {
@@ -190,8 +194,8 @@ impl CosmosDbPoolStore {
             ),
             pools: format!("{}{}", config.partition_prefix, item::POOLS),
             routers: format!("{}{}", config.partition_prefix, item::ROUTERS),
+            checks: format!("{}{ACCESS_CHECK}", config.partition_prefix),
             write_region: Mutex::new(None),
-            read_region: Mutex::new(None),
         });
         let polled = PolledConfig {
             poll_interval: config.poll_interval,
@@ -277,15 +281,10 @@ async fn container_client(
 }
 
 impl Container {
-    /// The region Cosmos DB served this store's last write from, which it
-    /// records in the items it writes.
+    /// The region that took this store's last write, which it records in
+    /// the items it writes.
     pub(crate) fn write_region(&self) -> Option<String> {
         lock(&self.write_region).clone()
-    }
-
-    /// The region Cosmos DB served this store's last read from.
-    pub(crate) fn read_region(&self) -> Option<String> {
-        lock(&self.read_region).clone()
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -296,11 +295,13 @@ impl Container {
         &self.routers
     }
 
-    /// The last region a request reached is the one that served it.
-    fn learn(slot: &Mutex<Option<String>>, regions: Vec<Region>) {
-        if let Some(region) = regions.last() {
-            *lock(slot) = Some(region.as_str().to_owned());
+    /// Records the region that took a write, and returns it.
+    fn took_write(&self, diagnostics: &DiagnosticsContext) -> Option<String> {
+        let region = serving_region(diagnostics);
+        if let Some(region) = &region {
+            *lock(&self.write_region) = Some(region.clone());
         }
+        region
     }
 
     pub(crate) fn unavailable(&self, doing: &str, error: CosmosError) -> DiscoveryError {
@@ -319,8 +320,13 @@ impl Container {
         operation
     }
 
-    /// Every item in `partition`, page by page.
-    pub(crate) async fn query(&self, partition: &str) -> Result<Vec<Value>, CosmosError> {
+    /// Every item in `partition`, page by page, and the region that served
+    /// them: `None` if it is not known for a page, or pages came from
+    /// different regions.
+    pub(crate) async fn query(
+        &self,
+        partition: &str,
+    ) -> Result<(Vec<Value>, Option<String>), CosmosError> {
         let mut options = QueryOptions::default();
         options.operation = Self::consistent();
         let mut pages = self
@@ -333,11 +339,16 @@ impl Container {
             .await?
             .into_pages();
         let mut items = Vec::new();
+        let mut regions = Vec::new();
         while let Some(page) = pages.try_next().await? {
-            Self::learn(&self.read_region, page.diagnostics().regions_contacted());
+            regions.push(serving_region(&page.diagnostics()));
             items.extend(page.into_items());
         }
-        Ok(items)
+        let region = match regions.split_first() {
+            Some((first, rest)) if rest.iter().all(|region| region == first) => first.clone(),
+            _ => None,
+        };
+        Ok((items, region))
     }
 
     /// The item and its ETag, or `None` if there is none.
@@ -353,10 +364,6 @@ impl Container {
             .await
         {
             Ok(response) => {
-                Self::learn(
-                    &self.read_region,
-                    response.diagnostics().regions_contacted(),
-                );
                 // Cosmos DB sends an ETag with every item. Without one, the
                 // replace that follows fails its precondition, as after a
                 // concurrent write.
@@ -373,57 +380,59 @@ impl Container {
         }
     }
 
-    pub(crate) async fn upsert(&self, partition: &str, item: &Value) -> Result<(), CosmosError> {
+    /// Writes `item` whatever is there, and returns the region that took it.
+    pub(crate) async fn upsert(
+        &self,
+        partition: &str,
+        item: &Value,
+    ) -> Result<Option<String>, CosmosError> {
         let id = item_id(item);
         let response = self
             .client
             .upsert_item(partition.to_owned(), &id, item, None)
             .await?;
-        Self::learn(
-            &self.write_region,
-            response.diagnostics().regions_contacted(),
-        );
-        Ok(())
+        Ok(self.took_write(&response.diagnostics()))
     }
 
-    pub(crate) async fn create(&self, partition: &str, item: &Value) -> Result<(), CosmosError> {
+    /// Creates `item`, and returns the region that took it.
+    pub(crate) async fn create(
+        &self,
+        partition: &str,
+        item: &Value,
+    ) -> Result<Option<String>, CosmosError> {
         let id = item_id(item);
         let response = self
             .client
             .create_item(partition.to_owned(), &id, item, None)
             .await?;
-        Self::learn(
-            &self.write_region,
-            response.diagnostics().regions_contacted(),
-        );
-        Ok(())
+        Ok(self.took_write(&response.diagnostics()))
     }
 
-    /// Replaces the item if it still has the ETag in `precondition`.
+    /// Replaces the item if it still has the ETag in `precondition`, and
+    /// returns the region that took the write.
     pub(crate) async fn replace(
         &self,
         partition: &str,
         item: &Value,
         precondition: Precondition,
-    ) -> Result<(), CosmosError> {
+    ) -> Result<Option<String>, CosmosError> {
         let id = item_id(item);
         let options = ItemWriteOptions::default().with_precondition(precondition);
         let response = self
             .client
             .replace_item(partition.to_owned(), &id, item, Some(options))
             .await?;
-        Self::learn(
-            &self.write_region,
-            response.diagnostics().regions_contacted(),
-        );
-        Ok(())
+        Ok(self.took_write(&response.diagnostics()))
     }
 
-    /// Checks the container's partition key and TTL, that the store may read
-    /// it, and that it may write it: a replace of an item that does not
-    /// exist answers 404 only to a caller allowed to write, and 403
-    /// otherwise, and writes nothing. Both calls also teach the store the
-    /// regions it reads and writes.
+    /// Checks the container's partition key and TTL, and that the store may
+    /// do everything it does: query, point-read, upsert, create and replace
+    /// items. A custom role can grant each separately. The writes go to an
+    /// item of their own, in a partition that no list reads, which TTL then
+    /// deletes; a create of it while it exists and a replace with an ETag it
+    /// does not have answer 409 and 412 only to a caller allowed to make
+    /// them, and 403 otherwise, and change nothing. The upsert also teaches
+    /// the store the region it writes to.
     async fn check(&self) -> anyhow::Result<()> {
         let properties = self
             .client
@@ -448,35 +457,57 @@ impl Container {
                  container update`)"
             );
         }
+        let check =
+            |doing: &str| format!("check that the store may {doing} items in {}", self.name);
         self.query(&self.pools)
             .await
-            .with_context(|| format!("read {}", self.name))?;
-        let probe = serde_json::json!({ "id": ACCESS_CHECK_ID, "pk": self.pools });
-        match self
-            .replace(
-                &self.pools,
-                &probe,
-                Precondition::IfMatch(Etag::from(NO_ITEM_ETAG)),
-            )
+            .with_context(|| check("query"))?;
+        let probe = serde_json::json!({
+            "id": ACCESS_CHECK,
+            "pk": self.checks,
+            "ttl": ACCESS_CHECK_TTL_SECS,
+        });
+        self.upsert(&self.checks, &probe)
             .await
-        {
-            Ok(()) => Err(anyhow!(
-                "{} holds an item {ACCESS_CHECK_ID} that the access check replaced",
+            .with_context(|| check("upsert"))?;
+        self.read_item(&self.checks, ACCESS_CHECK)
+            .await
+            .with_context(|| check("read"))?;
+        match self.create(&self.checks, &probe).await {
+            Err(error) if error.status().is_conflict() => {}
+            Ok(_) => {}
+            Err(error) => return Err(anyhow::Error::new(error).context(check("create"))),
+        }
+        let unmatched = Precondition::IfMatch(Etag::from(NO_ITEM_ETAG));
+        match self.replace(&self.checks, &probe, unmatched).await {
+            Err(error) if error.status().is_precondition_failed() => Ok(()),
+            Ok(_) => Err(anyhow!(
+                "{} replaced the startup check's item although its ETag did not match",
                 self.name
             )),
-            Err(error)
-                if error.status().is_not_found() || error.status().is_precondition_failed() =>
-            {
-                if let Some(diagnostics) = error.diagnostics() {
-                    Self::learn(&self.write_region, diagnostics.regions_contacted());
-                }
-                Ok(())
-            }
-            Err(error) => {
-                Err(anyhow::Error::new(error).context(format!("check writes to {}", self.name)))
-            }
+            Err(error) => Err(anyhow::Error::new(error).context(check("replace"))),
         }
     }
+}
+
+/// The region whose reply ended a request: of its attempts that got a reply,
+/// the last to complete. `regions_contacted()` would not do: it lists each
+/// region once, in the order first contacted, so after a retry from A to B
+/// and back to A, its last entry is B. `None` when no attempt recorded a
+/// reply from a known region.
+fn serving_region(diagnostics: &DiagnosticsContext) -> Option<String> {
+    diagnostics
+        .requests()
+        .iter()
+        .filter(|request| !request.timed_out() && request.error().is_none())
+        .filter_map(|request| {
+            Some((
+                request.completed_at()?,
+                request.region()?.as_str().to_owned(),
+            ))
+        })
+        .max_by_key(|(completed_at, _)| *completed_at)
+        .map(|(_, region)| region)
 }
 
 fn item_id(item: &Value) -> String {
@@ -496,27 +527,37 @@ impl PoolTable for Pools {
         self.0.name()
     }
 
-    /// One upsert: the whole item is last writer wins.
+    /// One upsert: the whole item is last writer wins. The item records the
+    /// region that took the store's last write. If another region takes this
+    /// one, as after the account's write region moved, the item is written
+    /// again with that region, so readers judge the replication grace by
+    /// where the write went.
     async fn write(&self, record: &Record) -> Result<(), DiscoveryError> {
         let container = &self.0;
-        let item = item::encode_pool(
-            record,
-            &container.pools,
-            container.write_region().as_deref(),
-        );
-        container
-            .upsert(&container.pools, &item)
-            .await
-            .map_err(|error| container.unavailable("write to", error))
+        let upsert = |written_in: Option<&str>| {
+            let item = item::encode_pool(record, &container.pools, written_in);
+            async move {
+                container
+                    .upsert(&container.pools, &item)
+                    .await
+                    .map_err(|error| container.unavailable("write to", error))
+            }
+        };
+        let recorded = container.write_region();
+        let took = upsert(recorded.as_deref()).await?;
+        if took.is_some() && took != recorded {
+            upsert(took.as_deref()).await?;
+        }
+        Ok(())
     }
 
-    async fn read(&self) -> Result<Vec<Stored>, DiscoveryError> {
+    async fn read(&self) -> Result<(Vec<Stored>, Option<String>), DiscoveryError> {
         let container = &self.0;
-        let items = container
+        let (items, read_region) = container
             .query(&container.pools)
             .await
             .map_err(|error| container.unavailable("query", error))?;
-        Ok(items
+        let stored = items
             .iter()
             .filter_map(|item| match item::decode_pool(item) {
                 Ok(stored) => Some(stored),
@@ -529,11 +570,8 @@ impl PoolTable for Pools {
                     None
                 }
             })
-            .collect())
-    }
-
-    fn read_region(&self) -> Option<String> {
-        self.0.read_region()
+            .collect();
+        Ok((stored, read_region))
     }
 }
 
