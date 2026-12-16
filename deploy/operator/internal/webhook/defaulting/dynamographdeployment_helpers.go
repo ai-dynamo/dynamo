@@ -19,9 +19,12 @@ import (
 // counts by component name on UPDATE. It returns nil on any other operation or
 // when the request carries no stored object.
 func storedComponentReplicas(operation admissionv1.Operation, oldObject []byte) (map[string]int32, error) {
+	// Only an UPDATE carries a stored object whose counts can be kept.
 	if operation != admissionv1.Update || len(oldObject) == 0 {
 		return nil, nil
 	}
+
+	// Decode the stored object from the admission request.
 	var old nvidiacomv1beta1.DynamoGraphDeployment
 	if err := json.Unmarshal(oldObject, &old); err != nil {
 		return nil, fmt.Errorf("decode old object: %w", err)
@@ -34,6 +37,7 @@ func storedComponentReplicas(operation admissionv1.Operation, oldObject []byte) 
 			replicas[old.Spec.Components[i].ComponentName] = *count
 		}
 	}
+
 	return replicas, nil
 }
 

@@ -9,6 +9,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
+	"k8s.io/utils/ptr"
 )
 
 type dynamoComponentDeploymentSharedSpecDefaultOptions struct {
@@ -38,8 +39,8 @@ func defaultDynamoComponentDeploymentSharedSpec(
 	// The scaling adapter owns an adapter-managed count, so an UPDATE that omits it
 	// keeps the stored count; every other omitted count defaults to 1.
 	if opts.defaultReplicas && !component.IsLPX() && component.Replicas == nil {
-		if component.ScalingAdapter != nil && opts.storedReplicas != nil {
-			component.Replicas = new(*opts.storedReplicas)
+		if component.ScalingAdapter != nil {
+			component.Replicas = new(ptr.Deref(opts.storedReplicas, int32(1)))
 		} else {
 			component.Replicas = new(int32(1))
 		}
