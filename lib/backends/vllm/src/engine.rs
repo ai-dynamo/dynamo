@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{self, CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
 use crate::convert::{
     ResponseState, build_generate_request, consume_reasoning_parser_args, data_parallel_rank,
-    kv_hint_to_proto_for_mode, request_has_multimodal_input, require_proto_0_6_controls,
+    request_has_multimodal_input, require_proto_0_6_controls,
 };
 use crate::lora::{self, build_downloader, parse_load_lora, parse_lora_name, resolve_source_path};
 use crate::model::DiscoveredModel;
@@ -882,18 +882,12 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
-        // TODO: At the vLLM 0.36 bump, pass `reads_kv_hint_json()` into
-        // `build_generate_request` instead of taking the hint out here and
-        // encoding it again, or remove this Struct fallback once the sidecar
-        // drops vLLM < 0.36. Until then, `build_generate_request` sees no hint
-        // on a server older than 0.36.
-        let legacy_kv_hint = (!self.model.reads_kv_hint_json())
-            .then(|| request.kv_hint.take())
-            .flatten();
-        let mut proto_request = build_generate_request(request, request_id, self.mode)?;
-        if let Some(hint) = legacy_kv_hint {
-            proto_request.kv_hints = kv_hint_to_proto_for_mode(hint, self.mode, false);
-        }
+        let mut proto_request = build_generate_request(
+            request,
+            request_id,
+            self.mode,
+            self.model.reads_kv_hint_json(),
+        )?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
         }

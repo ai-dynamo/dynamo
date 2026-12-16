@@ -79,6 +79,7 @@ pub(crate) fn build_generate_request(
     mut request: PreprocessedRequest,
     request_id: String,
     mode: DisaggregationMode,
+    use_json_hints: bool,
 ) -> Result<pb::GenerateRequest, DynamoError> {
     validate_request(&request, mode)?;
     validate_multimodal_cache_uuids(&request)?;
@@ -122,10 +123,13 @@ pub(crate) fn build_generate_request(
     }
 
     // As in the Python worker, the decode leg of a prefill handoff gets no hint.
-    let kv_hints = request
-        .kv_hint
-        .take()
-        .and_then(|hint| kv_hint_to_proto_for_mode(hint, mode, true));
+    let kv_hints = match mode {
+        DisaggregationMode::Aggregated | DisaggregationMode::Prefill => request
+            .kv_hint
+            .take()
+            .map(|hint| kv_hint_to_proto(hint, use_json_hints)),
+        DisaggregationMode::Decode | DisaggregationMode::Encode => None,
+    };
 
     let has_raw_media = request_has_raw_media(&request);
     let has_preprocessed_media = request_has_preprocessed_media(&request);
@@ -318,19 +322,6 @@ pub(crate) fn build_generate_request(
 /// such as block hashes losslessly. Older servers only read
 /// `google.protobuf.Struct`, whose numbers are doubles, so an integer above
 /// 2^53 cannot pass exactly and that advisory action is dropped.
-pub(crate) fn kv_hint_to_proto_for_mode(
-    hint: KvHint,
-    mode: DisaggregationMode,
-    use_json_payload: bool,
-) -> Option<pb::KvHintsEnvelope> {
-    match mode {
-        DisaggregationMode::Aggregated | DisaggregationMode::Prefill => {
-            Some(kv_hint_to_proto(hint, use_json_payload))
-        }
-        DisaggregationMode::Decode | DisaggregationMode::Encode => None,
-    }
-}
-
 fn kv_hint_to_proto(hint: KvHint, use_json_payload: bool) -> pb::KvHintsEnvelope {
     let KvHint {
         protocol_version,

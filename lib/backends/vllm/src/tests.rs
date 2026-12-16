@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
-    BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
-    MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl, RlWorkerMetadata,
+    BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, KvHint,
+    KvHintAction, LLMEngine, MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl,
+    RlWorkerMetadata,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
@@ -1031,6 +1032,77 @@ async fn started_engine(model: pb::ModelInfo, server: pb::ServerInfo) -> (FakeSe
     );
     engine.start(0).await.expect("start");
     (fake, engine)
+}
+
+fn kv_fetch(action_id: &str, block_hashes: Vec<u64>) -> KvHintAction {
+    KvHintAction {
+        action_id: action_id.to_string(),
+        action_type: "kv.fetch".to_string(),
+        action_version: "1.0".to_string(),
+        payload: BTreeMap::from([
+            (
+                "source_control_endpoint".to_string(),
+                json!("tcp://127.0.0.1:23280"),
+            ),
+            ("block_hashes".to_string(), json!(block_hashes)),
+        ]),
+    }
+}
+
+const LARGE_HASH: u64 = (1u64 << 63) + 1;
+
+async fn sent_kv_hints(version: &str) -> pb::KvHintsEnvelope {
+    let mut server = server_info();
+    server.engine_version = version.into();
+    let (fake, engine) = started_engine(model_info(), server).await;
+    let mut request = request();
+    request.kv_hint = Some(KvHint::new(
+        "msg-123",
+        vec![
+            kv_fetch("a1", vec![11, 22]),
+            kv_fetch("a2", vec![11, LARGE_HASH]),
+        ],
+    ));
+    collect_result(&engine, request).await.unwrap();
+    engine.cleanup().await.unwrap();
+    fake.service.requests.lock().await[0]
+        .kv_hints
+        .take()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn kv_hint_encoding_follows_engine_version() {
+    let hints = sent_kv_hints("0.36.0rc0").await;
+    assert_eq!(hints.protocol_version, "0.1");
+    assert_eq!(hints.message_id, "msg-123");
+    let [a1, a2] = hints.actions.as_slice() else {
+        panic!("expected a1 and a2, got {:?}", hints.actions);
+    };
+    assert_eq!((a1.action_id.as_str(), a2.action_id.as_str()), ("a1", "a2"));
+    let Some(pb::kv_hint_action::PayloadEncoding::PayloadJson(raw)) = a2.payload_encoding.as_ref()
+    else {
+        panic!("expected payload_json");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(raw).unwrap(),
+        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, LARGE_HASH]})
+    );
+
+    let legacy = sent_kv_hints("0.35.0").await;
+    let [action] = legacy.actions.as_slice() else {
+        panic!("expected only a1, got {:?}", legacy.actions);
+    };
+    assert_eq!(action.action_id, "a1");
+    let Some(pb::kv_hint_action::PayloadEncoding::Payload(payload)) =
+        action.payload_encoding.clone()
+    else {
+        panic!("expected Struct payload");
+    };
+    assert_eq!(
+        struct_to_json_v14(payload, "vLLM", "kv_hints action payload").unwrap(),
+        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, 22]})
+    );
 }
 
 // Regression: servers before vllm-proto 0.6.0 can't confirm they read the

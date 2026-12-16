@@ -39,6 +39,7 @@ pub(crate) struct DiscoveredModel {
     pub served_name: String,
     pub supports_multimodal: bool,
     identity: ModelIdentity,
+    reads_kv_hint_json: bool,
     server: pb::ServerInfo,
     data_parallel_range: Range<u32>,
 }
@@ -89,6 +90,11 @@ impl DiscoveredModel {
             served_name,
             supports_multimodal: model.supports_multimodal,
             identity,
+            // vLLM 0.34 and 0.35 also report proto 0.7.0 but lack payload_json.
+            reads_kv_hint_json: server
+                .engine_version
+                .parse::<Version>()
+                .is_ok_and(|version| version.only_release() >= Version::new([0, 36])),
             server,
             data_parallel_range,
         })
@@ -146,15 +152,8 @@ impl DiscoveredModel {
             .is_ok_and(|version| version.only_release() >= Version::new([0, 33]))
     }
 
-    /// Whether vLLM reports version 0.36 or later, including its pre-releases and
-    /// nightlies, whose gRPC server reads KV hint payloads sent as JSON text
-    /// (vllm-project/vllm#71018). The proto version cannot tell: vLLM 0.34 and
-    /// 0.35 already report vllm-proto 0.7.0 without that field.
     pub(crate) fn reads_kv_hint_json(&self) -> bool {
-        self.server
-            .engine_version
-            .parse::<Version>()
-            .is_ok_and(|version| version.only_release() >= Version::new([0, 36]))
+        self.reads_kv_hint_json
     }
 
     pub(crate) fn rl_capabilities(&self) -> Option<&pb::RlCapabilities> {

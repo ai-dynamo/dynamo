@@ -9,6 +9,14 @@ use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs;
 use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 use serde_json::json;
 
+fn build_generate_request(
+    request: PreprocessedRequest,
+    request_id: String,
+    mode: DisaggregationMode,
+) -> Result<pb::GenerateRequest, DynamoError> {
+    super::build_generate_request(request, request_id, mode, true)
+}
+
 fn assert_invalid(error: DynamoError) {
     assert_eq!(
         error.error_type(),
@@ -1425,65 +1433,5 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
     assert_eq!(
         encode_prompt_request::<TokenIdsPrompt>(text.clone()),
         text.encode_to_vec()
-    );
-}
-
-fn kv_fetch(action_id: &str, block_hashes: Vec<u64>) -> KvHintAction {
-    KvHintAction {
-        action_id: action_id.to_string(),
-        action_type: "kv.fetch".to_string(),
-        action_version: "1.0".to_string(),
-        payload: BTreeMap::from([
-            (
-                "source_control_endpoint".to_string(),
-                json!("tcp://127.0.0.1:23280"),
-            ),
-            ("block_hashes".to_string(), json!(block_hashes)),
-        ]),
-    }
-}
-
-#[test]
-fn kv_hints_preserve_u64_hashes_in_json_and_drop_inexact_in_struct() {
-    let huge = (1u64 << 63) + 1;
-    let hint = KvHint::new(
-        "msg-123",
-        vec![kv_fetch("a1", vec![11, 22]), kv_fetch("a2", vec![11, huge])],
-    );
-    let mut request = request();
-    request.kv_hint = Some(hint.clone());
-    let wire =
-        build_generate_request(request, "hints".into(), DisaggregationMode::Aggregated).unwrap();
-    let hints = wire.kv_hints.expect("kv_hints");
-    assert_eq!(hints.protocol_version, "0.1");
-    assert_eq!(hints.message_id, "msg-123");
-    let [a1, a2] = hints.actions.as_slice() else {
-        panic!("expected a1 and a2, got {:?}", hints.actions);
-    };
-    assert_eq!((a1.action_id.as_str(), a2.action_id.as_str()), ("a1", "a2"));
-    let Some(pb::kv_hint_action::PayloadEncoding::PayloadJson(raw)) = a2.payload_encoding.as_ref()
-    else {
-        panic!("expected payload_json");
-    };
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(raw).unwrap(),
-        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, huge]})
-    );
-
-    // The pre-0.36 fallback encodes via Struct and drops actions with integers above 2^53.
-    let legacy = kv_hint_to_proto_for_mode(hint, DisaggregationMode::Aggregated, false)
-        .expect("legacy kv_hints");
-    let [action] = legacy.actions.as_slice() else {
-        panic!("expected only a1, got {:?}", legacy.actions);
-    };
-    assert_eq!(action.action_id, "a1");
-    let Some(pb::kv_hint_action::PayloadEncoding::Payload(payload)) =
-        action.payload_encoding.clone()
-    else {
-        panic!("expected Struct payload");
-    };
-    assert_eq!(
-        struct_to_json_v14(payload, PEER, KV_HINT_PAYLOAD).unwrap(),
-        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, 22]})
     );
 }
