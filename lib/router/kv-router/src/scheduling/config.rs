@@ -184,33 +184,59 @@ fn kv_router_config_from_lookup(
     // migration release; wire compatibility fields have a separate N-2 lifetime.
     let get_env = |key: &str| {
         let value = get_env(key)?;
+        // `true` marks a linear cost-function weight, which the default policy does not apply.
         let replacement = match key {
             "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT" => {
-                Some("linear policy parameters.overlap_score_credit")
+                Some(("linear policy parameters.overlap_score_credit", true))
             }
             "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT_DECAY" => {
-                Some("linear policy parameters.overlap_score_credit_decay")
+                Some(("linear policy parameters.overlap_score_credit_decay", true))
             }
             "DYN_ROUTER_PREFILL_LOAD_SCALE"
             | "DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT"
-            | "DYN_OVERLAP_SCORE_WEIGHT" => Some("linear policy parameters.prefill_load_scale"),
-            "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT" => {
-                Some("linear policy parameters.decode_active_request_weight")
+            | "DYN_OVERLAP_SCORE_WEIGHT" => {
+                Some(("linear policy parameters.prefill_load_scale", true))
             }
-            "DYN_ROUTER_TEMPERATURE" => Some("linear policy parameters.router_temperature"),
+            "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT" => Some((
+                "linear policy parameters.decode_active_request_weight",
+                true,
+            )),
+            "DYN_ROUTER_TEMPERATURE" => Some(("linear policy parameters.router_temperature", true)),
             "DYN_SHARED_CACHE_MULTIPLIER" => {
-                Some("linear policy parameters.shared_cache_multiplier")
+                Some(("linear policy parameters.shared_cache_multiplier", true))
             }
-            DYN_ROUTER_PREFILL_POLICY => Some("worker_selection.prefill"),
-            DYN_ROUTER_DECODE_POLICY => Some("worker_selection.decode"),
-            "DYN_ROUTER_QUEUE_THRESHOLD" => Some("policy_classes[].prefill_busy_threshold_frac"),
-            "DYN_ROUTER_QUEUE_POLICY" => Some("policy_classes[].queue_policy"),
+            DYN_ROUTER_PREFILL_POLICY => Some(("worker_selection.prefill", false)),
+            DYN_ROUTER_DECODE_POLICY => Some(("worker_selection.decode", false)),
+            "DYN_ROUTER_QUEUE_THRESHOLD" => {
+                Some(("policy_classes[].prefill_busy_threshold_frac", false))
+            }
+            "DYN_ROUTER_QUEUE_POLICY" => Some(("policy_classes[].queue_policy", false)),
             _ => None,
         };
-        if let Some(replacement) = replacement {
-            tracing::warn!(
-                "{key} is deprecated and will be removed in v1.7; use {replacement} in DYN_ROUTER_POLICY_CONFIG."
-            );
+        match replacement {
+            Some((replacement, true)) => {
+                // A zero overlap credit is the one additive value the default still reads,
+                // and a zero weight alias sets it.
+                let exception = if matches!(
+                    key,
+                    "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"
+                        | "DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT"
+                        | "DYN_OVERLAP_SCORE_WEIGHT"
+                ) {
+                    ", except that 0 turns its cache inputs off"
+                } else {
+                    ""
+                };
+                tracing::warn!(
+                    "{key} is deprecated and will be removed in a future release. The default two-tier policy does not apply it{exception}; select dynamo-linear-cost-fn or kvcr and set {replacement} in DYN_ROUTER_POLICY_CONFIG."
+                );
+            }
+            Some((replacement, false)) => {
+                tracing::warn!(
+                    "{key} is deprecated and will be removed in a future release; use {replacement} in DYN_ROUTER_POLICY_CONFIG."
+                );
+            }
+            None => {}
         }
         Some(value)
     };
