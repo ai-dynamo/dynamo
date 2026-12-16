@@ -72,7 +72,7 @@ async fn backend_overload_preserves_retry_status_and_releases_admission() {
 async fn deterministic_worker_rejections_match_for_first_and_pinned_branches() {
     use dynamo_runtime::error::ErrorClass;
     for (class, status) in [
-        (ErrorClass::InvalidRequest, StatusCode::BAD_REQUEST),
+        (ErrorClass::InvalidRequest, StatusCode::UNPROCESSABLE_ENTITY),
         (ErrorClass::NotFound, StatusCode::NOT_FOUND),
     ] {
         for branch in [0, 1] {
@@ -153,6 +153,45 @@ async fn admitted_worker_removal_during_fanout_does_not_reroute_siblings() {
     let observations = engine.observations.lock().unwrap();
     assert_eq!(observations.len(), 2);
     assert_eq!(observations[1].routing.backend_instance_id, Some(41));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pinned_worker_removal_cancels_an_already_stalled_branch() {
+    let (admissions, receiver) = tokio::sync::watch::channel(vec![41, 99]);
+    let engine = TestEngine::new(EngineBehavior::PendingSiblings);
+    let selection = SystemOneExecutionSelection {
+        admitted_ids: Some(receiver),
+        ..selection(engine.clone())
+    };
+    let parent = Context::new(()).context();
+    let admission = Arc::new(Semaphore::new(2));
+    let permit = admission.clone().acquire_many_owned(2).await.unwrap();
+    let task = tokio::spawn(dispatch(
+        selection,
+        PreparedDecision::DynamoFrontend((0..2).map(prepared_noul_branch).collect()),
+        "stalled-worker-removal".into(),
+        parent.clone(),
+        permit,
+        Arc::new(dynamo_metrics::request::Metrics::new()),
+        canonical_request(2),
+    ));
+    tokio::time::timeout(Duration::from_secs(1), engine.sibling_started.notified())
+        .await
+        .expect("the sibling must begin before removing its pinned worker");
+    admissions.send_replace(vec![99]);
+    let response = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("worker removal must end dispatch before the request deadline")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response_body(response).await.get("answers").is_none());
+    assert!(parent.is_killed());
+    assert_eq!(admission.available_permits(), 2);
+    let observations = engine.observations.lock().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[1].routing.backend_instance_id, Some(41));
+    assert!(observations[1].request_context.is_killed());
+    assert!(observations[1].stream_context.is_killed());
 }
 
 #[test]

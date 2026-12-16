@@ -12,13 +12,13 @@ subtitle: Run a dedicated text-scoring worker for both Dynamo decision APIs
 
 Use a Dynamo environment built with SGLang and the services described in [Local Installation](../../cli/installation/install-dynamo.mdx). Use a supported GPU and ensure the checkpoint fits available memory. The example uses `Qwen/Qwen3-0.6B` as a small integration-test target, not a claim of decision-task quality or qualification of larger Qwen models.
 
-The worker capability gate accepts SGLang 0.5.19, 0.5.22, and 0.5.23, including their recognized CUDA package suffixes. The current CUDA container pins 0.5.23.
+The worker capability gate accepts SGLang 0.5.19, 0.5.22, 0.5.23, and 1.0.0, including their recognized CUDA package suffixes. Dynamo’s primary CUDA runtime image uses the upstream `lmsysorg/sglang:v1.0.0-cu130-runtime` image. Qualification applies to individual checkpoints and runtime profiles.
 
 > [!WARNING]
 > Decision scoring requires `--max-running-requests 1 --disable-overlap-schedule`. The worker processes one inference request at a time, including any chat or completion requests sent to it. Dynamo does not advertise decision scoring if either scheduling requirement is violated. Use a separate worker for throughput-oriented chat traffic to avoid this serialization; separation is a serving recommendation, while the scheduling settings are requirements.
 
 > [!IMPORTANT]
-> Decision capability publication also requires an aggregated token-input worker, one data-parallel rank, and pipeline parallelism of one, with attention data parallelism, speculative decoding, diffusion execution, and priority preemption disabled. These are enforced eligibility checks, not tuning suggestions. CUDA is the qualified device for this guide; other devices and LoRA decision execution are not qualified here.
+> Decision capability requires an aggregated token-input worker on one NVIDIA CUDA GPU with one gateway worker and no downstream workers. Set tensor, pipeline, data, expert, and context parallelism to one. Disable attention data parallelism, LoRA, speculative decoding, diffusion execution, and priority preemption.
 
 ## Start the Frontend
 

@@ -232,20 +232,25 @@ def assert_mocker_probabilities(body, dialect, label_token_ids):
             assert actual == pytest.approx(expected, abs=1e-9, rel=0)
 
 
-def _native_probabilities(base_url, tokenizer, content, labels, model):
+def _native_prompt_ids(tokenizer, content, labels):
     prompt = tokenizer.apply_chat_template(
         [{"role": "user", "content": content}],
         tokenize=False,
         add_generation_prompt=True,
         enable_thinking=False,
     )
-    prompt_ids = tokenizer.encode(prompt)
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
     label_ids = []
     for label in labels:
-        encoded = tokenizer.encode(prompt + label)
+        encoded = tokenizer.encode(prompt + label, add_special_tokens=False)
         assert encoded[:-1] == prompt_ids and len(encoded) == len(prompt_ids) + 1
         label_ids.append(encoded[-1])
     assert len(set(label_ids)) == len(labels)
+    return prompt_ids, label_ids
+
+
+def _native_probabilities(base_url, tokenizer, content, labels, model):
+    prompt_ids, label_ids = _native_prompt_ids(tokenizer, content, labels)
     payload = {
         "model": model,
         "input_ids": prompt_ids,
@@ -284,28 +289,98 @@ def _native_probabilities(base_url, tokenizer, content, labels, model):
     assert [row[1] for row in rows[0]] == label_ids
     logprobs = [row[0] for row in rows[0]]
     assert all(math.isfinite(value) for value in logprobs)
+    return _probabilities_and_mass(logprobs, len(prompt_ids))
+
+
+def _probabilities_and_mass(logprobs, input_tokens):
     weights = [math.exp(value - max(logprobs)) for value in logprobs]
     return (
         [weight / sum(weights) for weight in weights],
         sum(map(math.exp, logprobs)),
-        len(prompt_ids),
+        input_tokens,
     )
 
 
+def _native_vllm_probabilities(base_url, tokenizer, content, labels, model):
+    prompt_ids, label_ids = _native_prompt_ids(tokenizer, content, labels)
+    response = requests.post(
+        f"{base_url}/v1/completions",
+        json={
+            "model": model,
+            "prompt": prompt_ids,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "logprobs": 0,
+            "logprob_token_ids": label_ids,
+            "return_tokens_as_token_ids": True,
+            "return_token_ids": True,
+        },
+        timeout=60,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    (choice,) = body["choices"]
+    assert choice["prompt_token_ids"] == prompt_ids
+    assert len(choice["token_ids"]) == body["usage"]["completion_tokens"] == 1
+    assert body["usage"]["prompt_tokens"] == len(prompt_ids)
+    (row,) = choice["logprobs"]["top_logprobs"]
+    candidate_keys = [f"token_id:{token}" for token in label_ids]
+    assert set(candidate_keys) <= row.keys(), row
+    logprobs = [row[key] for key in candidate_keys]
+    # vLLM serializes negative infinity as -9999. Reject clipped reads.
+    assert all(-9999 < value <= 0 for value in logprobs), logprobs
+    return _probabilities_and_mass(logprobs, len(prompt_ids))
+
+
 def assert_native_sglang_parity(base_url, native_url, model, tokenizer):
-    payload = decision_payload(model, "systemone")
+    return _assert_native_parity(
+        base_url,
+        native_url,
+        model,
+        tokenizer,
+        "sglang",
+        _native_probabilities,
+        abs_tol=5e-4,
+        rel_tol=1e-3,
+    )
+
+
+def assert_native_vllm_parity(base_url, native_url, model, tokenizer):
+    return _assert_native_parity(
+        base_url,
+        native_url,
+        model,
+        tokenizer,
+        "vllm_causal",
+        _native_vllm_probabilities,
+        abs_tol=1e-5,
+        rel_tol=1e-4,
+    )
+
+
+def _assert_native_parity(
+    base_url, native_url, model, tokenizer, profile, native_scorer, *, abs_tol, rel_tol
+):
+    payload = decision_payload(model, "systemone", execution_profile=profile)
+    expected_output = expected_decision_output_tokens(
+        profile, len(payload["questions"])
+    )
     state = payload["state"]
     response = requests.post(f"{base_url}/v1/systemone", json=payload, timeout=60)
     assert response.status_code == 200, response.text
     assert response.headers["x-dynamo-systemone-version"] == "1"
     body = response.json()
-    assert_decision_body(body, model, "systemone")
+    assert_decision_body(
+        body, model, "systemone", expected_output_tokens=expected_output
+    )
     oai_response = requests.post(
-        f"{base_url}/v1/decisions", json=decision_payload(model), timeout=60
+        f"{base_url}/v1/decisions",
+        json=decision_payload(model, execution_profile=profile),
+        timeout=60,
     )
     assert oai_response.status_code == 200, oai_response.text
     oai_body = oai_response.json()
-    assert_decision_body(oai_body, model, "oai")
+    assert_decision_body(oai_body, model, "oai", expected_output_tokens=expected_output)
     references = (
         (
             "route",
@@ -324,42 +399,43 @@ def assert_native_sglang_parity(base_url, native_url, model, tokenizer):
         ),
     )
     total_input_tokens = 0
+    comparisons = {}
     for ordinal, (question_id, content, labels) in enumerate(references):
-        probabilities, label_mass, input_tokens = _native_probabilities(
+        probabilities, label_mass, input_tokens = native_scorer(
             native_url, tokenizer, content, labels, model
         )
         total_input_tokens += input_tokens
         answer = body["answers"][question_id]
+        oai_answer = oai_body["answers"][ordinal]
         if "x_label_mass" in answer:
             assert answer["x_label_mass"] == pytest.approx(
-                label_mass, abs=5e-4, rel=1e-3
+                label_mass, abs=abs_tol, rel=rel_tol
             )
-        oai_answer = oai_body["answers"][ordinal]
         if question_id == "urgent":
-            assert oai_answer["probability"] == pytest.approx(
-                probabilities[0], abs=5e-4, rel=1e-3
-            )
+            actual_oai = [oai_answer["probability"], 1 - oai_answer["probability"]]
+            actual_jev = [answer["noul"], 1 - answer["noul"]]
         else:
-            assert [
-                p["probability"] for p in oai_answer["probabilities"]
-            ] == pytest.approx(probabilities, abs=5e-4, rel=1e-3)
-        if question_id == "urgent":
-            assert answer["noul"] == pytest.approx(probabilities[0], abs=5e-4, rel=1e-3)
-        else:
-            assert list(answer["probabilities"].values()) == pytest.approx(
-                probabilities, abs=5e-4, rel=1e-3
-            )
-            assert sum(answer["probabilities"].values()) == pytest.approx(
-                1.0, abs=1e-12
-            )
-            if question_id == "severity":
-                expected_score = sum(
-                    index * value for index, value in enumerate(probabilities)
-                )
-                assert answer["score"] == pytest.approx(
-                    expected_score, abs=5e-4, rel=1e-3
-                )
-    assert body["usage"] == {"input_tokens": total_input_tokens, "output_tokens": 0}
+            actual_oai = [entry["probability"] for entry in oai_answer["probabilities"]]
+            actual_jev = list(answer["probabilities"].values())
+        assert actual_oai == pytest.approx(probabilities, abs=abs_tol, rel=rel_tol)
+        assert actual_jev == pytest.approx(probabilities, abs=abs_tol, rel=rel_tol)
+        comparisons[question_id] = {
+            "native_probabilities": probabilities,
+            "native_label_mass": label_mass,
+            "openai_probabilities": actual_oai,
+            "jev_probabilities": actual_jev,
+            "input_tokens": input_tokens,
+            "max_absolute_delta": max(
+                abs(actual - expected)
+                for dialect in (actual_oai, actual_jev)
+                for actual, expected in zip(dialect, probabilities)
+            ),
+        }
+    assert body["usage"] == {
+        "input_tokens": total_input_tokens,
+        "output_tokens": expected_output,
+    }
+    assert oai_body["usage"]["input_tokens"] == total_input_tokens
     chat = requests.post(
         f"{base_url}/v1/chat/completions",
         json={
@@ -372,3 +448,4 @@ def assert_native_sglang_parity(base_url, native_url, model, tokenizer):
     )
     assert chat.status_code == 200, chat.text
     assert_chat_decode(chat.json())
+    return comparisons

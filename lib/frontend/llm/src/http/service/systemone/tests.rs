@@ -572,6 +572,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         if matches!(self.behavior, EngineBehavior::PendingStream)
             || (matches!(self.behavior, EngineBehavior::PendingSiblings) && index > 0)
         {
+            if index > 0 {
+                self.sibling_started.notify_one();
+            }
             return Ok(ResponseStream::new(
                 Box::pin(stream::pending()),
                 stream_context,
