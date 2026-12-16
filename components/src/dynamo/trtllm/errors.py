@@ -7,6 +7,9 @@ import re
 
 from tensorrt_llm.executor.utils import RequestError
 
+from dynamo.common.utils.structured_output_errors import (
+    INVALID_STRUCTURED_OUTPUT_MESSAGE,
+)
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -27,11 +30,12 @@ _COMPILATION_REJECTION = re.compile(
 def guided_decoding_error_to_invalid_argument(error_msg: str) -> InvalidArgument | None:
     """Classify known compiler diagnostics; leave ambiguous failures as server errors.
 
-    Call only before output begins. Compiler locations may include an absolute
-    path, and xgrammar may append a stack trace after the diagnostic line.
+    Call only before output begins. The public message is fixed because the
+    diagnostic carries a compiler path and may end in a stack trace; the caller
+    logs the full text.
     """
     if _COMPILATION_REJECTION.fullmatch(error_msg.partition("\n")[0]):
-        return InvalidArgument(error_msg)
+        return InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
     return None
 
 
