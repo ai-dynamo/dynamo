@@ -207,7 +207,7 @@ pub mod karmada {
 }
 
 /// The directories' test slices, named the way each scheme imports a
-/// Service, so removing an adapter changes the tests' slices here only.
+/// Service, so a change to a scheme's names changes the tests here only.
 #[cfg(test)]
 pub(super) mod testing {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
