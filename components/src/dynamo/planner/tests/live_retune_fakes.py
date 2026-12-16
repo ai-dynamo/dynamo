@@ -397,22 +397,25 @@ def candidate_parameters(
 def default_metrics(point_public: Mapping[str, float]) -> dict[str, float]:
     """Deterministic replay summary metrics of a router point (for tests)."""
 
-    credit = point_public.get("cache_threshold", 1.0)
-    scale = point_public.get("balance_rel_threshold", 1.0)
+    cache_threshold = point_public.get("cache_threshold", 1.0)
+    balance_rel_threshold = point_public.get("balance_rel_threshold", 1.0)
     balance_abs_threshold = point_public.get("balance_abs_threshold", 0.0)
     goodput = (
-        1000.0 + 100.0 * credit - 3.0 * abs(scale - 2.0) - 10.0 * balance_abs_threshold
+        1000.0
+        + 100.0 * cache_threshold
+        - 3.0 * abs(balance_rel_threshold - 2.0)
+        - 10.0 * balance_abs_threshold
     )
     return {
         "goodput_output_throughput_tok_s": goodput,
         "output_throughput_tok_s": goodput * 1.1,
         "gpu_hours": 2.0,
         "duration_ms": 3_600_000.0,
-        "mean_ttft_ms": 100.0 + scale,
+        "mean_ttft_ms": 100.0 + balance_rel_threshold,
         "num_ttft_samples": 1000.0,
-        "mean_e2e_latency_ms": 1000.0 + scale,
+        "mean_e2e_latency_ms": 1000.0 + balance_rel_threshold,
         "num_e2e_latency_samples": 1000.0,
-        "mean_output_token_throughput_per_user": 50.0 + credit,
+        "mean_output_token_throughput_per_user": 50.0 + cache_threshold,
     }
 
 

@@ -93,7 +93,7 @@ ABS = "balance_abs_threshold"
 LIVE_TO_PUBLIC = {CACHE: CACHE, REL: REL, ABS: "balance_abs_threshold"}
 LARGE_DOMAIN = {
     CACHE: (0.0, 0.5, 1.0),
-    REL: (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0),
+    REL: (1.0, 1.05, 1.1, 1.25, 2.0, 4.0, 8.0, 16.0, 32.0),
     ABS: (0.0, 2.0, 5.0, 10.0),
 }
 SMALL_DOMAIN = {CACHE: (0.5, 1.0), REL: (1.0, 2.0), ABS: (0.0, 5.0)}
@@ -549,14 +549,14 @@ def test_plan_shards_adds_off_grid_baseline_and_startup_points():
 
 
 def test_plan_shards_splits_uneven_dimension_and_rejects_impossible_grids():
-    domain = {CACHE: tuple(float(v) for v in range(250))}
-    zero = {CACHE: 0.0}
+    domain = {ABS: tuple(float(v) for v in range(250))}
+    zero = {ABS: 0.0}
     shards = plan_shards(
         domain, baseline=zero, startup=zero, max_shards=3, parallelism=8, probe=False
     )
     assert [shard.size for shard in shards] == [84, 83, 83]
-    assert shards[0].choices[CACHE][0] == 0.0
-    assert shards[-1].choices[CACHE][-1] == 249.0
+    assert shards[0].choices[ABS][0] == 0.0
+    assert shards[-1].choices[ABS][-1] == 249.0
     with pytest.raises(ValueError, match="cannot be split"):
         plan_shards(domain, baseline=zero, startup=zero, max_shards=2, parallelism=8)
     with pytest.raises(ValueError, match="cannot be split"):
@@ -1612,16 +1612,16 @@ def test_launch_too_late_for_an_ordinary_shard_leaves_its_points_missing(tmp_pat
     )
     h = Harness(tmp_path, cfg=cfg)
     domain = {
-        CACHE: tuple(float(v) for v in range(10)),
+        CACHE: (0.0, 0.5),
         REL: (1.0,),
-        ABS: (0.0, 5.0),
+        ABS: tuple(float(v) for v in range(10)),
     }
-    baseline = {CACHE: 2.5, REL: 1.0, ABS: 0.0}  # off the grid
+    baseline = {CACHE: 0.25, REL: 1.0, ABS: 0.0}  # off the grid
     shards = plan_shards(
         domain, baseline=baseline, startup=baseline, max_shards=3, parallelism=1
     )
     sizes = {shard.id: shard.size for shard in shards}
-    # Ten cache values in chunks of 4, 3 and 3; the probe (index 5) is in grid-1.
+    # Ten spread values in chunks of 4, 3 and 3; the probe (index 5) is in grid-1.
     assert sizes == {
         "grid-0": 8,
         "grid-1": 6,
@@ -1629,7 +1629,7 @@ def test_launch_too_late_for_an_ordinary_shard_leaves_its_points_missing(tmp_pat
         "point-baseline": 1,
         "probe": 1,
     }
-    assert shards[-1].points[0][CACHE] == 5.0
+    assert shards[-1].points[0][ABS] == 5.0
     need6 = dgdr_need_seconds(shards[1].size, cfg, needs_cut=True)
     need8 = dgdr_need_seconds(shards[0].size, cfg, needs_cut=True)
     assert need6 < need8
@@ -2054,7 +2054,7 @@ def test_unexpected_exception_never_escapes(tmp_path):
         ({"router_domain": None}, "invalid_request"),
         ({"planner": {"load_scaling_down_sensitivity": 50}}, "invalid_request"),
         (
-            {"router_domain": {CACHE: tuple(float(v) for v in range(500))}},
+            {"router_domain": {ABS: tuple(float(v) for v in range(500))}},
             "invalid_domain",
         ),
     ],

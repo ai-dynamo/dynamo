@@ -1471,7 +1471,7 @@ async def test_fingerprint_change_resets_with_a_two_phase_rollback() -> None:
     await first.sup.stop()
     world.spec.variant = "b"
     world.frontend.restart(VARIANTS["b"])
-    world.frontend.manual_patch(ABS, 0.9)
+    world.frontend.manual_patch(ABS, 9.0)
     world.kube.add_pod(FRONTEND_POD, dgd=DGD_NAME)
     second = await leading(world, "p2")
     state = world.shared_state()
@@ -1652,7 +1652,7 @@ async def test_advisory_switch_rolls_back_only_what_was_deployed() -> None:
     planner_writes = [w for w in world.frontend.writes if w[0] == "p2"]
     assert planner_writes and all(w[2] == "reset" for w in planner_writes)
     # Now advisory only observes: a manual change is left alone.
-    world.frontend.manual_patch(ABS, 0.9)
+    world.frontend.manual_patch(ABS, 9.0)
     before = len(world.frontend.writes)
     await settle([second], world, rounds=3)
     assert len(world.frontend.writes) == before
@@ -1942,7 +1942,7 @@ async def test_an_actuator_round_overtaken_by_a_local_loss_is_discarded() -> Non
             sup._epoch += 1  # a local loss ran while this round awaited I/O
             return ActuationReport(
                 converged=False,
-                new_initials={"stale-router": {CACHE: 9.0}},
+                new_initials={"stale-router": {CACHE: 0.9}},
                 seen_router_ids=frozenset({"stale-router"}),
                 parity_ok=False,
             )

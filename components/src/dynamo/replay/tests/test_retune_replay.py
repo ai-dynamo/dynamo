@@ -350,9 +350,11 @@ def test_candidate_replays_share_common_random_numbers(tmp_path):
 
     baseline = evaluate({})
     assert evaluate({}) == baseline
-    # These workers take no KV fetch hints and replay has no shared cache, so
-    # this candidate changes no routing decision: it ties the baseline and is kept.
-    assert evaluate({"shared_cache_multiplier": 0.5}) == baseline
+    # At cache_threshold 1.0 the cache tier never applies, and the load tier and
+    # the fallback both take the least-loaded worker. Dropping the spread gate
+    # moves requests into the load tier and changes no routing decision, so this
+    # candidate ties the baseline and is kept.
+    assert evaluate({"balance_abs_threshold": 0.0}) == baseline
     assert evaluate({"cache_threshold": 0.0})[0] != baseline[0]
 
 

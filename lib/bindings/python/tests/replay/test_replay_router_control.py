@@ -177,7 +177,10 @@ def test_router_parameters_are_level_triggered(tmp_path, disagg):
 
 
 def test_mid_run_threshold_change_routes_away_from_a_loaded_worker(tmp_path):
-    # Request 2 shares one of eight blocks with the busy worker.
+    # Request 1 is still decoding when request 2 arrives, and request 2 shares one of its eight
+    # blocks with request 1's worker. That overlap of 1/8 clears the startup threshold of 0.0, so
+    # request 2 follows its prefix to the busy worker. Raised to 0.5 mid-run, the threshold is
+    # above the overlap and the idle worker wins.
     trace = _write_trace(
         tmp_path,
         [
@@ -195,7 +198,7 @@ def test_mid_run_threshold_change_routes_away_from_a_loaded_worker(tmp_path):
             },
         ],
     )
-    config = KvRouterConfig()
+    config = KvRouterConfig(cache_threshold=0.0)
 
     def routes(threshold):
         policy = _RouterPolicy(
