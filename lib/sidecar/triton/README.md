@@ -103,7 +103,9 @@ A named model that does not meet these requirements fails during sidecar startup
 - Each request's text prompts are sent to Triton as one `BYTES` tensor, shaped `[N, 1]` for a batching model and `[N]` otherwise, and Triton returns one `FP32` row per prompt.
 - Ensemble steps (tokenizer, encoder, and so on) that are not named are not registered; pass `--export <model>` to also serve one as a tensor model.
 - Token-ID input is rejected, and so is chat-style `messages` input for embeddings.
-- Every other request field (for example `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens`, `use_activation`, `dimensions`, `cache_salt`, `mm_processor_kwargs`, or a non-zero `priority`) reaches the model only when the model declares an optional input of the same name with `dims: [ 1 ]`; otherwise the request is rejected.
+- The sidecar reads `model`, `input`, `user`, `request_id` and `nvext` itself (and `encoding_format` for embeddings).
+  Every other request field the client sets (for example `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens`, `use_activation`, `dimensions`, `cache_salt`, `mm_processor_kwargs`, or a non-zero `priority`) reaches the model only when the model declares an optional input of the same name with `dims: [ 1 ]`; otherwise the request is rejected.
+  A field left at its default, such as `priority: 0`, is unset.
   The sidecar sends the field's value as a tensor in the text input's shape, one value per prompt, and checks that its JSON type fits the declared type:
 
   | JSON value       | Declared input type                                   |
@@ -115,7 +117,7 @@ A named model that does not meet these requirements fails during sidecar startup
   | object or array  | `TYPE_STRING`, as its JSON text                       |
 
   A value that does not fit is rejected. When a model has several `TYPE_STRING` inputs, the text input is its one required `TYPE_STRING` input.
-  In an ensemble, map each control input to the step that applies it through `ensemble_scheduling`, for example the tokenizer:
+  In an ensemble, map each control input to the step that applies it through `ensemble_scheduling`, and declare it `optional: true` in that step too, for example the tokenizer:
 
   ```protobuf
   input [

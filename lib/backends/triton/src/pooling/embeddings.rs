@@ -26,14 +26,7 @@ impl TextTask for Embeddings {
     const FLAG: &'static str = "--embeddings";
 
     type Request = NvCreateEmbeddingRequest;
-    const FIELDS: &'static [&'static str] = &[
-        "model",
-        "input",
-        "user",
-        "nvext",
-        "encoding_format",
-        "messages",
-    ];
+    const FIELDS: &'static [&'static str] = &["model", "input", "user", "nvext", "encoding_format"];
 
     fn parse(
         &self,

@@ -87,14 +87,7 @@ impl TextTask for Classify {
     const FLAG: &'static str = "--classify";
 
     type Request = NvCreateClassifyRequest;
-    const FIELDS: &'static [&'static str] = &[
-        "model",
-        "input",
-        "user",
-        "request_id",
-        "nvext",
-        "encoding_format",
-    ];
+    const FIELDS: &'static [&'static str] = &["model", "input", "user", "request_id", "nvext"];
 
     fn parse(
         &self,
