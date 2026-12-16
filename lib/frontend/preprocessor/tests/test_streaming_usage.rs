@@ -1054,8 +1054,6 @@ async fn test_chat_streaming_with_cached_tokens_propagation() {
 
 #[tokio::test]
 async fn test_early_cached_tokens_reach_the_tracker_before_the_terminal() {
-    // A backend reports a cached count before its terminal and corrects it on a
-    // later chunk; the stream is dropped before the terminal arrives.
     let request = create_chat_request(Some(true), Some(true));
     let response_generator = Box::new(request.response_generator("early-cached-1".to_string()));
     let tracker = response_generator.tracker();
