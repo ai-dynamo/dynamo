@@ -2,6 +2,7 @@ package dynamo
 
 import (
 	"maps"
+	"strings"
 	"testing"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -9,7 +10,41 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
+
+func TestSelectorLabelValue(t *testing.T) {
+	fits := strings.Repeat("a", validation.LabelValueMaxLength)
+	overByOne := strings.Repeat("a", validation.LabelValueMaxLength+1)
+	sharedPrefix := strings.Repeat("a", validation.LabelValueMaxLength)
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{name: "63 bytes", in: fits},
+		{name: "64 bytes", in: overByOne},
+		{name: "dash at the cut point", in: strings.Repeat("a", 45) + "-" + strings.Repeat("b", 30)},
+		{name: "DYN-6151 repro", in: "repro-grove-selector-overflow-longname-1-verylongprefillworkercomponentname"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SelectorLabelValue(tc.in)
+			if errs := validation.IsValidLabelValue(got); len(errs) != 0 {
+				t.Fatalf("SelectorLabelValue(%q) = %q, invalid label value: %v", tc.in, got, errs)
+			}
+			if got != SelectorLabelValue(tc.in) {
+				t.Fatalf("SelectorLabelValue(%q) is not deterministic", tc.in)
+			}
+			if len(tc.in) <= validation.LabelValueMaxLength && got != tc.in {
+				t.Fatalf("SelectorLabelValue(%q) = %q, want unchanged", tc.in, got)
+			}
+		})
+	}
+
+	t.Log("Long names that share their first 63 bytes still get different values")
+	if a, b := SelectorLabelValue(sharedPrefix+"-prefill"), SelectorLabelValue(sharedPrefix+"-decode"); a == b {
+		t.Fatalf("SelectorLabelValue collided: %q", a)
+	}
+}
 
 func TestComponentsByNameNil(t *testing.T) {
 	if got := ComponentsByName(nil); len(got) != 0 {
