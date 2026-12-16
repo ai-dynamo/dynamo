@@ -534,7 +534,7 @@ WORKDIR /workspace
 
 {% if target not in ("dev", "local-dev") %}
 {% set aisim_python = "python3" %}
-{% set aisim_installer = "uv pip install" %}
+{% set aisim_installer = "python3 -m pip install --no-cache-dir" %}
 {% include "templates/aisim_install.Dockerfile" %}
 {% endif %}
 
