@@ -38,6 +38,7 @@ from tests.frontend.trace_replay.contract import (
     read_request_seeds,
     same_json,
     scheduled_events,
+    validate_profile,
     validate_source,
     write_json,
 )
@@ -118,6 +119,24 @@ def test_v41_native_bundle_can_omit_nonexistent_generation_config(
     manifest["profile"]["model"]["assets"]["generation_config.json"] = "0" * 64
     (tmp_path / "manifest.json").write_text(dumps(manifest))
     assert len(load_corpus(tmp_path).profile["model"]["assets"]) == 4
+
+
+@pytest.mark.parametrize(
+    "missing", ["o200k_base.tiktoken", "chat_template.jinja", "generation_config.json"]
+)
+def test_harmony_requires_pinned_assets(missing: str) -> None:
+    profile = load_corpus(GPT_OSS).profile
+    del profile["model"]["assets"][missing]
+    with pytest.raises(ReplayError, match="hashed native"):
+        validate_profile(profile)
+
+
+@pytest.mark.parametrize("parser", ["reasoning_parser", "tool_call_parser"])
+def test_harmony_rejects_mixed_parser_pairs(parser: str) -> None:
+    profile = load_corpus(GPT_OSS).profile
+    profile["runtime_config"][parser] = "deepseek_v41"
+    with pytest.raises(ReplayError, match="matching .* parser pair"):
+        validate_profile(profile)
 
 
 def test_public_v41_capture_bindings_preserve_original_shard() -> None:

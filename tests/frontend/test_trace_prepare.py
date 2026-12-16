@@ -603,6 +603,12 @@ def test_assets_encoder_and_eos_are_verified_before_use(
         run(setup, tmp_path / "bad", requests=setup["seeds"])
 
 
+def test_deepseek_preparation_rejects_harmony_profile() -> None:
+    manifest = Path(__file__).parent / "trace_replay/fixtures/gpt_oss/manifest.json"
+    with pytest.raises(ReplayError, match="requires a DeepSeek profile"):
+        prepare.load_profile(manifest)
+
+
 def test_reference_pins_cannot_belong_to_another_model(setup: dict[str, Any]) -> None:
     document = loads(setup["path"].read_bytes())
     document["reference"]["revision"] = "b" * 40
