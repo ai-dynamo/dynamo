@@ -116,6 +116,7 @@ def test_fetch_mirror_removes_partial_download(
     assert not list((tmp_path / "cache").glob("**/*"))
 
 
+@pytest.mark.timeout(1)
 def test_run_case_executes_generic_command_and_compares_goldens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -130,20 +131,22 @@ def test_run_case_executes_generic_command_and_compares_goldens(
                 "-c",
                 (
                     "from pathlib import Path; "
-                    "Path(__import__('sys').argv[1]).write_text('value: 1\\n')"
+                    "Path(__import__('sys').argv[1]).write_text("
+                    "'{\"value\": 1}\\n')"
                 ),
-                "{output}/result.yaml",
+                "{output}/result.json",
             ],
-            "goldens": ["result.yaml"],
+            "goldens": ["result.json"],
         },
     )
     expected = case.path / "expected"
     expected.mkdir()
-    (expected / "result.yaml").write_text("value: 1\n")
+    (expected / "result.json").write_text('{"value": 1}\n')
 
     case_runner.run_case(case, tmp_path / "run")
 
 
+@pytest.mark.timeout(1)
 def test_run_case_accepts_declared_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -166,6 +169,7 @@ def test_run_case_accepts_declared_error(
     case_runner.run_case(case, tmp_path / "run")
 
 
+@pytest.mark.timeout(1)
 def test_run_case_rejects_unexpected_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

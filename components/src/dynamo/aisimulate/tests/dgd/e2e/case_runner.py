@@ -28,7 +28,7 @@ _FIXTURES_ROOT = _ROOT / "fixtures"
 _CACHE_ROOT = repository_root() / ".cache" / "aisimulate-golden-tests"
 _FIELDS = {"command", "diagnostic", "exit_code", "goldens", "mirrors"}
 _SUBSTITUTIONS = {"python", "output"}
-_PLACEHOLDER = re.compile(r"{([^{}]+)}")
+_PLACEHOLDER = re.compile(r"{([A-Za-z_][A-Za-z0-9_]*)}")
 
 
 @dataclass(frozen=True)
@@ -228,8 +228,10 @@ def run_case(case: GoldenCase, tmp_path: Path) -> None:
     staged_case = stage_case(case, tmp_path / "workspace")
     output = tmp_path / "output"
     output.mkdir()
-    substitutions = {"python": sys.executable, "output": str(output)}
-    command = [argument.format(**substitutions) for argument in case.command]
+    command = [
+        argument.replace("{python}", sys.executable).replace("{output}", str(output))
+        for argument in case.command
+    ]
     environment = {
         **os.environ,
         "MPLCONFIGDIR": str(tmp_path / "matplotlib"),
