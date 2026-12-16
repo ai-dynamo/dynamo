@@ -1552,6 +1552,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-vllm.outputs.namespace }}
 
   deploy-test-checkpoint-vllm:
     name: vLLM Snapshot Deploy Test
@@ -1606,6 +1607,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-vllm.outputs.namespace }}
       - name: Run Snapshot Deploy Test
         uses: $/.github/actions/dynamo-deploy-test
         with:
