@@ -12,7 +12,8 @@ use dynamo_multimodal::models::inkling2::Inkling2Processor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::nemotron_vl::{
-    NemotronVlProcessor, NemotronVlSpec, NemotronVlVideo, VLLM_VIDEO_MARKER,
+    NemotronVlBudget, NemotronVlProcessor, NemotronVlSpec, NemotronVlTileRule, NemotronVlVideo,
+    VIDEO_SLOT_MARKER,
 };
 use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
@@ -75,7 +76,9 @@ impl ImageRoutingProcessor {
         let image_token_id = TokenIdType::try_from(spec.model_facts()?.token_ids.image)
             .context("mm-routing: image token id is negative")?;
         let markers = match &spec {
-            ProcessorSpec::NemotronVlVllm(spec) => nemotron_markers(spec).to_vec(),
+            ProcessorSpec::NemotronVl(spec) if is_nano_omni_vllm(spec) => {
+                nemotron_markers(spec).to_vec()
+            }
             _ => Vec::new(),
         };
         let planner = match spec {
@@ -87,8 +90,8 @@ impl ImageRoutingProcessor {
             | ProcessorSpec::Glm5NextImage(Glm5NextImageSpec { planner: spec, .. }) => {
                 Planner::Family(Box::new(Glm5NextProcessor::new(spec)?))
             }
-            ProcessorSpec::NemotronVlVllm(spec) => {
-                Planner::NemotronVl(Box::new(NemotronVlProcessor::vllm(spec)?))
+            ProcessorSpec::NemotronVl(spec) if is_nano_omni_vllm(&spec) => {
+                Planner::NemotronVl(Box::new(NemotronVlProcessor::new(spec)?))
             }
             ProcessorSpec::Inkling2(spec) => {
                 Planner::Family(Box::new(Inkling2Processor::new(spec)?))
@@ -246,6 +249,15 @@ fn nemotron_context(max_model_len: usize) -> Result<u32> {
     u32::try_from(max_model_len).context("Nemotron context length exceeds u32")
 }
 
+/// Whether `spec` is Nemotron 3 Nano Omni as vLLM serves it, the only Nemotron
+/// profile that routing plans. `dynamo-multimodal` resolves that checkpoint to
+/// the strict request budget. Nemotron 3.5 Super VL resolves to the same spec
+/// type with a per-image budget, and routing refuses it.
+fn is_nano_omni_vllm(spec: &NemotronVlSpec) -> bool {
+    spec.tile_rule == NemotronVlTileRule::ClosestPatch
+        && spec.request_budget == NemotronVlBudget::Strict
+}
+
 /// dynamo-multimodal reads these ids from tokenizer.json's added_tokens, but the
 /// tokenizers library keeps the vocab id when the two disagree.
 fn nemotron_markers(spec: &NemotronVlSpec) -> [(&'static str, i32); 3] {
@@ -363,11 +375,15 @@ impl DmmNemotronVideo {
         tokenizer: Arc<dyn Tokenizer>,
         pruning_rate: f64,
     ) -> Result<Self> {
-        let ProcessorSpec::NemotronVlVllm(mut spec) = spec_from_model_dir(model_dir)
+        let ProcessorSpec::NemotronVl(mut spec) = spec_from_model_dir(model_dir)
             .context("mm-routing: failed to resolve the Nemotron video processor configuration")?
         else {
             bail!("mm-routing: config.json does not resolve to a Nemotron Nano Omni processor");
         };
+        anyhow::ensure!(
+            is_nano_omni_vllm(&spec),
+            "mm-routing: config.json does not resolve to a Nemotron Nano Omni processor"
+        );
         check_markers(&nemotron_markers(&spec), tokenizer.as_ref())?;
         let video = spec.video.as_mut().context(
             "mm-routing: dynamo-multimodal resolves no Nemotron video processor for this checkpoint",
@@ -389,7 +405,7 @@ impl DmmNemotronVideo {
         Ok(Self {
             image_token_id: TokenIdType::try_from(spec.image_token_id)
                 .context("mm-routing: Nemotron image token id is negative")?,
-            processor: Box::new(NemotronVlProcessor::vllm(spec)?),
+            processor: Box::new(NemotronVlProcessor::new(spec)?),
             target_tokens,
             trailing_tokens,
             tokenizer,
@@ -401,7 +417,7 @@ impl DmmNemotronVideo {
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
         let layout = self.processor.video_layout(
-            &[VLLM_VIDEO_MARKER],
+            &[VIDEO_SLOT_MARKER],
             &[NemotronVlVideo {
                 width: input.width,
                 height: input.height,
@@ -633,6 +649,64 @@ pub(crate) mod tests {
                 {"id": 19, "content": "<img>"},
                 {"id": 20, "content": "</img>"}
             ]}),
+        );
+    }
+
+    /// Trimmed from nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16: the
+    /// checkpoint's `preprocessor_config.json`, and the parts of `config.json`
+    /// and `tokenizer.json` that `dynamo-multimodal` reads.
+    fn write_nemotron_super_vl_configs(dir: &Path) {
+        write_json(
+            dir,
+            "config.json",
+            &serde_json::json!({
+                "architectures": ["NemotronH_Omni_Reasoning_V3"],
+                "model_type": "nemotron_h_omni",
+                "downsample_ratio": 0.5,
+                "force_image_size": 512,
+                "img_context_token": "<image>",
+                "img_context_token_id": 18,
+                "norm_mean": [0.48145466, 0.4578275, 0.40821073],
+                "norm_std": [0.26862954, 0.26130258, 0.27577711],
+                "patch_size": 16,
+                "video_context_token": "<video>",
+                "vision_config": {
+                    "image_size": 224,
+                    "max_num_patches": 13312,
+                    "min_num_patches": 1024,
+                    "patch_size": 16,
+                    "video_temporal_patch_size": 2
+                }
+            }),
+        );
+        write_json(
+            dir,
+            "preprocessor_config.json",
+            &serde_json::json!({
+                "downsample_ratio": 0.5,
+                "image_processor_type": "NemotronH_Omni_Reasoning_V3ImageProcessor",
+                "max_model_len": 16384,
+                "max_num_patches": 13312,
+                "min_num_patches": 1024,
+                "norm_mean": [0.48145466, 0.4578275, 0.40821073],
+                "norm_std": [0.26862954, 0.26130258, 0.27577711],
+                "patch_size": 16,
+                "rescale_factor": 0.00392156862745098_f64,
+                "video_maintain_aspect_ratio": true,
+                "video_target_num_patches": 1024
+            }),
+        );
+        write_json(
+            dir,
+            "tokenizer.json",
+            &serde_json::json!({
+                "added_tokens": [
+                    {"id": 18, "content": "<image>"},
+                    {"id": 19, "content": "<img>"},
+                    {"id": 20, "content": "</img>"}
+                ],
+                "model": {"type": "BPE"}
+            }),
         );
     }
 
@@ -1144,6 +1218,48 @@ pub(crate) mod tests {
                 .unwrap()
                 .to_string(),
             expected
+        );
+    }
+
+    #[test]
+    fn nemotron_super_vl_stays_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_super_vl_configs(dir.path());
+        // dynamo-multimodal resolves the checkpoint, with a video processor,
+        // so the refusals below are routing's own.
+        let ProcessorSpec::NemotronVl(spec) = spec_from_model_dir(dir.path()).unwrap() else {
+            panic!("Super VL must resolve to a Nemotron VL spec");
+        };
+        assert!(spec.video.is_some());
+
+        let model_id = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16";
+        assert_eq!(
+            ImageRoutingProcessor::try_new(model_id, dir.path())
+                .err()
+                .unwrap()
+                .to_string(),
+            format!(
+                "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
+            )
+        );
+        for runtime in [
+            ImageRoutingRuntime::BackendNeutral,
+            ImageRoutingRuntime::VllmNativeGenerate,
+        ] {
+            assert!(
+                ImageRoutingProcessor::try_new_for_runtime(model_id, dir.path(), runtime).is_err()
+            );
+        }
+        assert_eq!(
+            resolve_exact_routing_image_token_id(model_id, dir.path()),
+            None
+        );
+        assert_eq!(
+            DmmNemotronVideo::try_new(dir.path(), Arc::new(NemotronVideoTokenizer), 0.0)
+                .err()
+                .unwrap()
+                .to_string(),
+            "mm-routing: config.json does not resolve to a Nemotron Nano Omni processor"
         );
     }
 
