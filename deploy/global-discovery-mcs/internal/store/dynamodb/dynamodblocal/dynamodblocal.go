@@ -15,6 +15,7 @@ package dynamodblocal
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -83,9 +84,80 @@ func Endpoint(t *testing.T) string {
 		_ = testcontainers.TerminateContainer(c)
 		t.Fatalf("container port: %v", err)
 	}
-	container = c
-	endpoint = "http://" + net.JoinHostPort(host, port.Port())
+	ep := "http://" + net.JoinHostPort(host, port.Port())
+	if err := waitForDynamoDB(ctx, ep); err != nil {
+		diagnostics := containerDiagnostics(c)
+		_ = testcontainers.TerminateContainer(c)
+		t.Fatalf("start %s: %v; %s", Image, err, diagnostics)
+	}
+	container, endpoint = c, ep
 	return endpoint
+}
+
+func waitForDynamoDB(ctx context.Context, endpoint string) error {
+	client := NewClient(endpoint)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastErr error
+	for ctx.Err() == nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := client.ListTables(probeCtx, &ddb.ListTablesInput{Limit: aws.Int32(1)}, func(o *ddb.Options) {
+			o.Retryer = aws.NopRetryer{}
+		})
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() == nil || lastErr == nil {
+			lastErr = err
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+		}
+	}
+	return fmt.Errorf("wait for DynamoDB at %s: %w (last ListTables error: %v)", endpoint, ctx.Err(), lastErr)
+}
+
+func containerDiagnostics(c testcontainers.Container) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	state, err := c.State(ctx)
+	stateText := fmt.Sprintf("%+v", state)
+	if err != nil {
+		stateText = fmt.Sprintf("unavailable: %v", err)
+	}
+	logs, err := c.Logs(ctx)
+	if err != nil {
+		return fmt.Sprintf("container state: %s; log tail unavailable: %v", stateText, err)
+	}
+	defer logs.Close()
+
+	tail, err := readLogTail(logs)
+	if err != nil {
+		return fmt.Sprintf("container state: %s; partial log tail: %q (read error: %v)", stateText, tail, err)
+	}
+	return fmt.Sprintf("container state: %s; log tail: %q", stateText, tail)
+}
+
+func readLogTail(r io.Reader) (string, error) {
+	const limit = 4 * 1024
+	var buf [2 * limit]byte
+	n := 0
+	for {
+		read, err := io.ReadFull(r, buf[n:])
+		n += read
+		if err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				err = nil
+			}
+			return string(buf[max(0, n-limit):n]), err
+		}
+		copy(buf[:limit], buf[limit:])
+		n = limit
+	}
 }
 
 // Client returns a client for the shared dynamodb-local.

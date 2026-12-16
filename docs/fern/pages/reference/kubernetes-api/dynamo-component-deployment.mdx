@@ -401,7 +401,7 @@ Multinode sidecar deployments require complete `leader` and `worker` `roles[].po
 
 For DGDs created with operator version 1.6.0 or later, `main` and each declared `runtime` receive `DYNAMO_RANK` and `DYNAMO_LEADER_ADDRESS`. The operator preserves the authored engine configuration in `main` and merges Dynamo defaults into each declared runtime init container. In sidecar mode, main container images are not used to infer Dynamo versions, including for workers without a runtime init container. Deployments that run the engine and Dynamo together in `main` retain shared-template support and generated multinode arguments.
 
-Shared memory, compilation cache, provider startup ordering, and group management retain their existing behavior. See the [SGLang sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md), the [vLLM sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/vllm/sidecar.md), and the [TensorRT-LLM sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md) for topology requirements and examples.
+Shared memory, compilation cache, provider startup ordering, and group management retain their existing behavior. See [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx) for each engine's topology requirements and examples.
 
 Set the engine launch configuration and sidecar command for your backend. See the [vLLM](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy) and [TensorRT-LLM](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/trtllm/deploy) sidecar manifests for complete examples, including `multinode_tp.yaml` and `multinode_dp.yaml`.
 
@@ -444,6 +444,12 @@ The operator maintains observed state under `status`.
   Standard Kubernetes conditions. `Available` reports whether the component is serving traffic; `DynamoComponentReady` reports whether the underlying Dynamo component is ready.
 
   For a Deployment-backed component, `Available` is `False` with reason `ContainerCrashLooping` while a not-Ready Pod that the Deployment selects, other than one being deleted, has a container that restarted at least twice and is down after a non-zero exit. During a rollout this includes Pods of the previous template. LeaderWorkerSet-backed components do not report it.
+
+  When the workload cannot render, for example because its `checkpointRef` PodSnapshot was deleted, the operator can lower an owned Deployment or LeaderWorkerSet to an explicit `replicas` target, including an intermediate rolling-update target. The fallback never raises replicas or changes the Pod template. Scale-up requires successful rendering and normal sync. API writes and dependency read failures remain retryable.
+
+  Before changing a workload, the operator reads the live DCD and checks its UID, generation, explicit replica target, and deletion state. A mismatch skips the patches. The DCD can still change between that read and a child patch; each child's `resourceVersion` protects only that child's write.
+
+  If both legacy and bounded LeaderWorkerSet names are owned, a zero target drains both independently. A foreign LeaderWorkerSet at the unused name is left untouched and does not block the drain. With a positive target and both names owned, neither set changes while rendering fails; this overlap can still stall a rolling update. After the zero target is applied or confirmed, `Available` is `False` with reason `ScaledDownWithoutRender`, and its message includes the render error. The existing top-level `status.observedGeneration` advances on success. Replica status copies the native child's observed counts; Deployment `status.replicas` excludes terminating Pods. The DGD checks old workload Pod termination separately before completing the drain. Positive targets keep returning the render error.
 
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>

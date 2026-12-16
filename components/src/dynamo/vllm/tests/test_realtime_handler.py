@@ -19,6 +19,7 @@ from dynamo.vllm.realtime import (
 from dynamo.vllm.realtime.factories import (
     _HELD_REQUEST,
     HeldTextRequest,
+    TextPrefillCommit,
     _HeldRequestEngine,
     build_realtime_text_factories,
 )
@@ -358,12 +359,14 @@ def test_text_commit_hands_prefill_to_final_generation(monkeypatch, overflow):
     prefill_seen = asyncio.Event()
     held = _FakeHeldRequest()
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         prefill_messages.extend(messages)
         async for update in updates:
+            assert committed() is False
             updates_seen.append(update)
             if update == "Hello world":
                 prefill_seen.set()
+        assert committed() is True
         prefill_done.set()
         return held
 
@@ -421,7 +424,7 @@ def test_cancelled_response_closes_its_held_prefill():
     held = _FakeHeldRequest()
     prefill_seen = asyncio.Event()
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         async for _ in updates:
             prefill_seen.set()
         return held
@@ -672,7 +675,7 @@ def test_turn_closes_its_held_prefill_when_cancelled_during_generation_setup():
     generation_started = asyncio.Event()
     borrowed = []
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         async for _ in updates:
             prefill_seen.set()
         return held
@@ -714,7 +717,7 @@ def test_response_cancel_waits_for_committed_prefill_cleanup():
         release_cleanup = asyncio.Event()
         prefill_done = asyncio.Event()
 
-        async def prefill(messages, updates, tool_options):
+        async def prefill(messages, updates, tool_options, committed):
             try:
                 async for _ in updates:
                     prefill_seen.set()
@@ -764,7 +767,7 @@ def test_text_buffer_clear_discards_input_and_allows_replay():
     prefill_texts = []
     prefill_seen = asyncio.Event()
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         del messages
         async for text in updates:
             prefill_texts.append(text)
@@ -814,7 +817,7 @@ def test_text_buffer_clear_discards_input_and_allows_replay():
 def test_text_prefill_failure_does_not_fail_final_generation():
     prefill_failed = asyncio.Event()
 
-    async def failed_prefill(messages, updates, tool_options):
+    async def failed_prefill(messages, updates, tool_options, committed):
         del messages
         async for _ in updates:
             prefill_failed.set()
@@ -857,7 +860,7 @@ def test_text_buffer_coalesces_updates_and_limits_bytes(monkeypatch, prefill_fai
         seen = asyncio.Event()
         updates_seen = []
 
-        async def factory(messages, updates, tool_options):
+        async def factory(messages, updates, tool_options, committed):
             async for text in updates:
                 updates_seen.append(text)
                 seen.set()
@@ -888,7 +891,7 @@ def test_text_buffer_must_be_committed_before_response():
     ):
         raise AssertionError((messages, max_output_tokens))
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         del messages
         async for _ in updates:
             pass
@@ -935,7 +938,7 @@ def test_invalid_text_buffer_events_are_recoverable(monkeypatch, event, message)
 
         return frames()
 
-    async def unused_prefill(messages, updates, tool_options):
+    async def unused_prefill(messages, updates, tool_options, committed):
         raise AssertionError((messages, updates))
 
     result = asyncio.run(
@@ -1112,7 +1115,7 @@ def test_text_prefill_renders_with_session_tools():
     prefill_options = []
     prefill_seen = asyncio.Event()
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         prefill_options.append(tool_options)
         async for _ in updates:
             prefill_seen.set()
@@ -2281,7 +2284,7 @@ def test_text_serving_preserves_error_message(monkeypatch, caplog, operation):
                 )
             )
     else:
-        asyncio.run(prefill_text([], updates(), {}))
+        asyncio.run(prefill_text([], updates(), {}, TextPrefillCommit()))
         assert caplog.messages == [
             f"realtime text prefill disabled for this turn: {message}"
         ]
@@ -2337,7 +2340,7 @@ def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
 
     async def prefill():
         options = {} if requested is None else {"skip_special_tokens": requested}
-        held = await prefill_text([], updates(), options)
+        held = await prefill_text([], updates(), options, TextPrefillCommit())
         assert held is not None
         await held.close()
         return held.prefill_params
@@ -2348,6 +2351,164 @@ def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
     assert params.skip_special_tokens is expected
     assert decoded.skip_special_tokens is expected
     assert decoded.spaces_between_special_tokens is params.spaces_between_special_tokens
+
+
+def test_text_prefill_render_finishing_after_commit_joins_the_answer(monkeypatch):
+    prefix, suffix = "The passcode ", "is ready now "
+    render_started = asyncio.Event()
+    release_render = asyncio.Event()
+    chunk_seen = asyncio.Event()
+    steps = []
+
+    def serving_init(self, **kwargs):
+        self.default_sampling_params = {}
+
+    async def render_chat_request(self, request):
+        text = request.messages[-1]["content"]
+        if text != prefix.rstrip():
+            render_started.set()
+            # vLLM queues its next renderer pool job from a later loop pass.
+            await asyncio.sleep(0)
+            steps.append("pool job")
+            await release_render.wait()
+        return None, [{"prompt_token_ids": list(text.encode())}]
+
+    monkeypatch.setattr(OpenAIServingChat, "__init__", serving_init)
+    monkeypatch.setattr(OpenAIServingChat, "render_chat_request", render_chat_request)
+    monkeypatch.setattr(
+        "vllm.renderers.online_renderer.OnlineRenderer", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.realtime.factories._build_models", lambda **kwargs: None
+    )
+
+    chunks = []
+    aborts = []
+
+    async def generate(prompt, sampling_params, request_id, **kwargs):
+        async for chunk in prompt:
+            chunks.append(chunk)
+            chunk_seen.set()
+            answering = chunk.sampling_params is final
+            yield SimpleNamespace(text="a", finished=answering)
+
+    async def abort(request_id):
+        aborts.append(request_id)
+
+    engine = SimpleNamespace(
+        model_config=None, renderer=None, generate=generate, abort=abort
+    )
+    _, prefill_text = build_realtime_text_factories(
+        engine_client=engine,
+        model_name=TEXT_MODEL,
+        model_path=TEXT_MODEL,
+        chat_template_path=None,
+    )
+    full = list(f"{prefix}{suffix}?".encode())
+    prefix_ids = list(prefix.rstrip().encode())
+    final = _sampling_params()
+
+    async def run():
+        prefill = _TextPrefill(messages=[], factory=prefill_text)
+        prefill.append(prefix)
+        await chunk_seen.wait()
+        prefill.append(suffix)
+        await render_started.wait()
+        prefill.commit()
+        steps.append("commit")
+        # The handoff must not wait for the obsolete suffix render, and commit
+        # must stop it before it queues more renderer work.
+        held = await asyncio.wait_for(prefill.held(), timeout=1)
+        assert steps == ["commit"]
+        assert held is not None
+        assert held.fed == prefix_ids
+        token = _HELD_REQUEST.set(held)
+        try:
+            outputs = [
+                output.text
+                async for output in _HeldRequestEngine(engine).generate(
+                    {"prompt_token_ids": full}, final, "chat-1"
+                )
+            ]
+        finally:
+            _HELD_REQUEST.reset(token)
+        # Nothing may close the request the answer owns before the test does.
+        assert not aborts
+        await held.close()
+        return outputs
+
+    assert asyncio.run(asyncio.wait_for(run(), timeout=5)) == ["a"]
+    assert [chunk.prompt["prompt_token_ids"] for chunk in chunks] == [
+        prefix_ids,
+        full[len(prefix_ids) :],
+    ]
+    assert chunks[-1].sampling_params is final
+
+
+def test_text_prefill_commit_during_prefix_cleanup_stops_prefill(monkeypatch):
+    prefix, suffix = "The passcode ", "is ready now "
+    chunk_seen = asyncio.Event()
+    abort_started = asyncio.Event()
+    release_abort = asyncio.Event()
+
+    def serving_init(self, **kwargs):
+        self.default_sampling_params = {}
+
+    async def render_chat_request(self, request):
+        text = request.messages[-1]["content"]
+        token_ids = list(text.encode()) if text == prefix.rstrip() else [0]
+        return None, [{"prompt_token_ids": token_ids}]
+
+    monkeypatch.setattr(OpenAIServingChat, "__init__", serving_init)
+    monkeypatch.setattr(OpenAIServingChat, "render_chat_request", render_chat_request)
+    monkeypatch.setattr(
+        "vllm.renderers.online_renderer.OnlineRenderer", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.realtime.factories._build_models", lambda **kwargs: None
+    )
+
+    chunks = []
+
+    async def generate(prompt, sampling_params, request_id, **kwargs):
+        async for chunk in prompt:
+            chunks.append(chunk)
+            chunk_seen.set()
+            yield SimpleNamespace(text="a", finished=False)
+
+    async def abort(request_id):
+        abort_started.set()
+        await release_abort.wait()
+
+    engine = SimpleNamespace(
+        model_config=None, renderer=None, generate=generate, abort=abort
+    )
+    _, prefill_text = build_realtime_text_factories(
+        engine_client=engine,
+        model_name=TEXT_MODEL,
+        model_path=TEXT_MODEL,
+        chat_template_path=None,
+    )
+
+    async def run():
+        prefill = _TextPrefill(messages=[], factory=prefill_text)
+        prefill.append(prefix)
+        await chunk_seen.wait()
+        prefill.append(suffix)
+        await abort_started.wait()
+        prefill.commit()
+        release_abort.set()
+        held = await prefill.held()
+        try:
+            assert held is None
+        finally:
+            if held is not None:
+                await held.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+    assert [chunk.prompt["prompt_token_ids"] for chunk in chunks] == [
+        list(prefix.rstrip().encode())
+    ]
 
 
 def test_text_factories_configure_tool_and_reasoning_parsers(monkeypatch):
@@ -2575,7 +2736,7 @@ def test_chat_completion_options_event_reaches_prefill_and_generation():
     generation_options = []
     prefill_seen = asyncio.Event()
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         prefill_options.append(tool_options)
         async for _ in updates:
             prefill_seen.set()
@@ -2718,7 +2879,7 @@ def test_text_reasoning_effort_switches_chat_template_thinking(
     generation_options = []
     prefill_seen = asyncio.Event()
 
-    async def prefill(messages, updates, tool_options):
+    async def prefill(messages, updates, tool_options, committed):
         prefill_options.append(tool_options)
         async for _ in updates:
             prefill_seen.set()
