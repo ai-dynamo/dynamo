@@ -12,16 +12,19 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import functools
+import io
 import logging
 import multiprocessing
 import multiprocessing.synchronize
 import os
 import pickle
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures.process import BrokenProcessPool
+from multiprocessing.reduction import ForkingPickler
 from types import ModuleType, SimpleNamespace
 from typing import Any, Optional
 
@@ -167,9 +170,33 @@ def _ready(timeout_s: float) -> int:
     return os.getpid()
 
 
-def _process(
-    inputs: Any, sampling_params: Any
-) -> tuple[Any, dict[str, Any], Optional[Exception]]:
+def _serialize_result(result: Any) -> bytes:
+    """Undo PyTorch's named-storage exports if a later reducer fails."""
+    buffer = io.BytesIO()
+    pickler = ForkingPickler(buffer)
+    # The processor imports torch after setting TRT_LLM_NO_LIB_INIT. Keep
+    # simple processors that do not use tensors independent of torch.
+    torch = sys.modules.get("torch")
+    with contextlib.ExitStack() as cleanup:
+        if (
+            torch is not None
+            and torch.multiprocessing.get_sharing_strategy() == "file_system"
+        ):
+            reduce_storage = pickler.dispatch_table[torch.UntypedStorage]
+
+            def export(storage):
+                reduced = reduce_storage(storage)
+                cleanup.callback(storage._shared_decref)
+                return reduced
+
+            pickler.dispatch_table[torch.UntypedStorage] = export
+        pickler.dump(result)
+        serialized = buffer.getvalue()
+        cleanup.pop_all()
+        return serialized
+
+
+def _process(inputs: Any, sampling_params: Any) -> bytes:
     # The processor may set sampling parameters, as Whisper's caps max_tokens. It
     # runs on a copy, so the fields it sets are returned with the result.
     fields = (
@@ -183,13 +210,13 @@ def _process(
     try:
         processed = _state.processor(inputs, sampling_params)
     except Exception as e:
-        return None, {}, e
+        return _serialize_result((None, {}, e))
     changed = {
         name: value
         for name in fields
         if (value := getattr(sampling_params, name)) is not before[name]
     }
-    return processed, changed, None
+    return _serialize_result((processed, changed, None))
 
 
 class PreprocessPool:
@@ -322,7 +349,7 @@ class PreprocessPool:
         try:
             future = self._executor.submit(_process, inputs, sampling_params)
             with self._in_process.released():
-                processed, changed, error = future.result()
+                processed, changed, error = pickle.loads(future.result())
         except BrokenProcessPool:
             self._mark_broken()
             return self._local(inputs, sampling_params)

@@ -7,6 +7,7 @@ import logging
 import os
 import re as re_mod
 import threading
+import weakref
 from copy import deepcopy
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1685,6 +1686,74 @@ class TestGenerateLocally:
             )
 
         preprocessed.multimodal_params.release_handles.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_raw_media_is_free_before_submission(self):
+        handler = self._make_image_handler()
+        handler.engine.preprocess_slots = asyncio.Semaphore(1)
+        frames = []
+
+        async def load(*args, decode_gate, **kwargs):
+            await decode_gate()
+            frame = torch.zeros(1)
+            frames.append(weakref.ref(frame))
+            return {"prompt": "video", "multi_modal_data": {"video": [frame]}}
+
+        async def preprocess(inputs, *_):
+            assert inputs["multi_modal_data"]["video"][0] is frames[0]()
+            return SimpleNamespace(multimodal_params=None)
+
+        live_at_submission = []
+
+        def submit(**kwargs):
+            live_at_submission.append(frames[0]() is not None)
+            return self._make_mock_generation_result()
+
+        handler.multimodal_processor.process_openai_request = load
+        handler.engine.preprocess = preprocess
+        handler.engine.llm.generate_async = submit
+        request = self._image_request()
+        request["multi_modal_data"] = {
+            "video_url": [{"Url": "https://example.com/a.mp4"}]
+        }
+        await self._collect(handler.generate_locally(request, self._make_context()))
+        assert live_at_submission == [False]
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    @pytest.mark.parametrize("action", ["stop", "kill", "shutdown", "cancel"])
+    async def test_completed_preprocessing_released_if_submission_is_cancelled(
+        self, action
+    ):
+        handler = self._make_image_handler()
+        context = self._make_context()
+        handler.shutdown_event = asyncio.Event()
+        result = MagicMock()
+
+        async def preprocess(*args):
+            if action == "shutdown":
+                handler.shutdown_event.set()
+            elif action == "cancel":
+                # Run after this task returns but before its awaiter resumes.
+                asyncio.get_running_loop().call_soon(request.cancel)
+            elif action == "kill":
+                context.is_killed.return_value = True
+            else:
+                context.is_stopped.return_value = True
+            return result
+
+        handler.engine.preprocess = preprocess
+        request = asyncio.create_task(
+            self._collect(handler.generate_locally(self._image_request(), context))
+        )
+        if action == "shutdown":
+            with pytest.raises(EngineShutdown):
+                await asyncio.wait_for(request, timeout=10)
+        else:
+            assert await asyncio.wait_for(request, timeout=10) == []
+        handler.engine.llm.generate_async.assert_not_called()
+        result.multimodal_params.release_handles.assert_called_once_with()
 
     @pytest.mark.asyncio
     @pytest.mark.multimodal

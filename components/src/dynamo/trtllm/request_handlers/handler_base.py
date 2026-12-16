@@ -64,7 +64,11 @@ from dynamo.trtllm.conversation_affinity import (
     conversation_params_for,
     engine_conversation_affinity_enabled,
 )
-from dynamo.trtllm.engine import PreprocessingFailed, TensorRTLLMEngine
+from dynamo.trtllm.engine import (
+    PreprocessingFailed,
+    TensorRTLLMEngine,
+    release_preprocessed_inputs,
+)
 from dynamo.trtllm.engine_monitor import exit_worker_on_fatal_error
 from dynamo.trtllm.errors import (
     guided_decoding_error_to_invalid_argument,
@@ -330,13 +334,6 @@ class _PreprocessSlot:
         if self._held:
             self._held = False
             self._slots.release()
-
-
-def _release_unsubmitted_inputs(inputs: Any) -> None:
-    """Release the shared tensors of preprocessed inputs that generate_async rejected."""
-    multimodal_params = getattr(inputs, "multimodal_params", None)
-    if multimodal_params is not None:
-        multimodal_params.release_handles()
 
 
 @dataclass
@@ -1246,8 +1243,8 @@ class HandlerBase(BaseGenerativeHandler):
         ) = self._setup_disaggregated_params_for_mode(request, ep_disaggregated_params)
 
         # Decoded media is held until it is preprocessed, so a request that
-        # loads media takes its preprocessing slot after fetching the media and
-        # before decoding it.
+        # loads media takes its preprocessing slot before decoding it. Single
+        # clips and images can fetch before occupying a slot.
         decode_gate = (
             preprocess_slot.take
             if preprocess_slot is not None
@@ -1283,6 +1280,8 @@ class HandlerBase(BaseGenerativeHandler):
                 ):
                     raise
                 return
+            # The completed task also holds the raw media dictionary.
+            del loading
 
         # Check if there is an error in the publisher error queue
         publishers_error = (
@@ -1523,6 +1522,7 @@ class HandlerBase(BaseGenerativeHandler):
             }
             generate_async = self.engine.llm.generate_async
             nvtx_stages.end_prepare()
+            preprocessing = None
             try:
                 if self._request_has_images(processed_input):
                     # Preprocessing images, video or audio in generate_async blocks
@@ -1537,12 +1537,27 @@ class HandlerBase(BaseGenerativeHandler):
                         _AbortableTask(preprocessing), context
                     ):
                         generate_kwargs["inputs"] = await preprocessing
+                    # Only the prompt and the fact this was a multimodal request
+                    # are needed for prefill metadata and usage during streaming.
+                    processed_input = {"prompt": processed_input.get("prompt")}
+                    # The monitor may have been cancelled just as a stop arrived.
+                    if self.shutdown_event is not None and self.shutdown_event.is_set():
+                        raise EngineShutdown(
+                            "Engine was shut down during preprocessing."
+                        )
+                    current = asyncio.current_task()
+                    if (
+                        (current is not None and current.cancelling())
+                        or context.is_stopped()
+                        or context.is_killed()
+                    ):
+                        raise asyncio.CancelledError
                 # The slot is given back once the inputs are preprocessed.
                 if preprocess_slot is not None:
                     preprocess_slot.release()
                 generation_result = generate_async(**generate_kwargs)
+                preprocessing = None  # The engine now owns the exported handles.
             except RequestError as e:
-                _release_unsubmitted_inputs(generate_kwargs["inputs"])
                 if (
                     self._engine_death_shutdown is not None
                     or reports_engine_death(e)
@@ -1553,7 +1568,6 @@ class HandlerBase(BaseGenerativeHandler):
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e
             except (ValueError, TypeError, NotImplementedError) as e:
-                _release_unsubmitted_inputs(generate_kwargs["inputs"])
                 if (
                     self._engine_death_shutdown is not None
                     or reports_engine_death(e)
@@ -1590,6 +1604,11 @@ class HandlerBase(BaseGenerativeHandler):
                     "token_ids": [],
                 }
                 return
+            finally:
+                # Cancellation can land after the task returned but before its
+                # result reached this coroutine, including during monitor exit.
+                if preprocessing is not None:
+                    release_preprocessed_inputs(preprocessing)
 
             # Log the Dynamo-to-engine request-ID mapping exactly once per
             # request, immediately after submission. This is the only place the

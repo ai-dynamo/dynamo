@@ -888,6 +888,11 @@ class MultimodalRequestProcessor:
                 logging.info("Loaded %d video(s)", len(videos))
 
             if audio_items:
+                # A mixed request can already own a slot. It must bypass
+                # prefetchers waiting for that same slot.
+                if processed_mm_data and decode_gate is not None:
+                    await decode_gate()
+                    decode_gate = None
                 processed_mm_data["audio"] = await self.audio_loader.load_audio_batch(
                     audio_items, decode_gate=decode_gate
                 )

@@ -3,6 +3,7 @@
 
 import asyncio
 import io
+from contextlib import suppress
 from typing import Any, Optional, Sequence
 from urllib.parse import urlparse
 
@@ -33,24 +34,35 @@ class AudioLoader:
     def __init__(self, max_bytes: int, url_policy: UrlValidationPolicy) -> None:
         self._max_bytes = max_bytes
         self._url_policy = url_policy
-        self._semaphore = asyncio.Semaphore(4)
+        self._prefetch = asyncio.Semaphore(4)
+        self._fetch_slots = asyncio.Semaphore(4)
+        self._readers = asyncio.Semaphore(4)
 
     async def load_audio_batch(
         self, items: Sequence[Any], decode_gate: Optional[DecodeGate] = None
     ) -> list[tuple[Any, int]]:
-        """Load clips in input order, with at most four active loads per loader.
+        """Load clips in input order, with up to four fetches and four readers.
 
-        ``decode_gate`` is awaited after a clip is fetched and before it is
-        decoded, outside the load limit.
+        A single clip can prefetch before acquiring the request's decode slot.
+        A batch must never hold that slot while waiting for more prefetch
+        capacity, which may all be held by requests waiting for a slot.
         """
+        if decode_gate is not None and len(items) == 1:
+            async with self._prefetch:
+                async with self._fetch_slots:
+                    content, source = await self._fetch_audio(items[0])
+                await decode_gate()
+                async with self._readers:
+                    return [await self._decode_audio(content, source)]
+
+        if decode_gate is not None and items:
+            await decode_gate()
 
         async def load_one(item: Any) -> tuple[Any, int]:
-            async with self._semaphore:
+            async with self._fetch_slots:
                 content, source = await self._fetch_audio(item)
-            if decode_gate is not None:
-                await decode_gate()
-            async with self._semaphore:
-                return await self._decode_audio(content, source)
+                async with self._readers:
+                    return await self._decode_audio(content, source)
 
         tasks = [asyncio.create_task(load_one(item)) for item in items]
         try:
@@ -91,9 +103,20 @@ class AudioLoader:
 
     async def _decode_audio(self, content: bytes, source: str) -> tuple[Any, int]:
         try:
-            waveform, sample_rate = await asyncio.to_thread(
-                self._read_bounded, content, source
+            # Cancelling to_thread cannot interrupt libsndfile. Keep both
+            # the reader permit and the request slot until it actually stops.
+            read = asyncio.create_task(
+                asyncio.to_thread(self._read_bounded, content, source)
             )
+            try:
+                waveform, sample_rate = await asyncio.shield(read)
+            except asyncio.CancelledError:
+                # A stop and a client disconnect can both cancel the load.
+                drained = asyncio.gather(read, return_exceptions=True)
+                while not drained.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(drained)
+                raise
             if waveform.size == 0 or sample_rate <= 0 or waveform.ndim not in (1, 2):
                 raise ValueError("Audio has no decodable samples")
             return waveform, sample_rate

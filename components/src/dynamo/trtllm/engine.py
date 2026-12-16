@@ -4,11 +4,13 @@
 import asyncio
 import contextvars
 import enum
+import functools
 import logging
+import threading
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from typing import Any, Optional
 
 import tensorrt_llm.llmapi.llm as trtllm_llm_module
@@ -46,11 +48,54 @@ class PreprocessingFailed(Exception):
     worker able to serve other requests."""
 
 
-def _release_preprocessed_inputs(future: Future[Any]) -> None:
+# TensorRT-LLM 1.4.0rc5 installs the handle tree only after exporting its
+# last tensor. Until then release_handles() cannot see the earlier exports.
+_export_lock = threading.Lock()
+_export_cleanup: dict[int, ExitStack] = {}
+
+
+@contextmanager
+def _rollback_partial_exports() -> Iterator[None]:
+    """Own each exported tensor until preprocessing returns the complete tree."""
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    thread = threading.get_ident()
+    with ExitStack() as cleanup:
+        # Pool calls can overlap while the in-process lock is released. Share
+        # the hook, but only record exports from the preprocessing thread.
+        with _export_lock:
+            if not _export_cleanup:
+                original = SharedTensorContainer.dump_to_dict
+
+                @functools.wraps(original)
+                def dump(container):
+                    handle = original(container)
+                    owner = _export_cleanup.get(threading.get_ident())
+                    if owner is not None:
+                        owner.callback(SharedTensorContainer.release_dict, handle)
+                    return handle
+
+                setattr(SharedTensorContainer, "dump_to_dict", dump)
+            _export_cleanup[thread] = cleanup
+        try:
+            yield
+            cleanup.pop_all()
+        finally:
+            with _export_lock:
+                del _export_cleanup[thread]
+                if not _export_cleanup:
+                    setattr(
+                        SharedTensorContainer,
+                        "dump_to_dict",
+                        SharedTensorContainer.dump_to_dict.__wrapped__,
+                    )
+
+
+def release_preprocessed_inputs(future: Future[Any] | asyncio.Future[Any]) -> None:
     """Release the shared tensors of preprocessed inputs that will not be submitted."""
     if future.cancelled() or future.exception() is not None:
         return
-    multimodal_params = future.result().multimodal_params
+    multimodal_params = getattr(future.result(), "multimodal_params", None)
     if multimodal_params is not None:
         multimodal_params.release_handles()
 
@@ -219,7 +264,7 @@ class TensorRTLLMEngine:
         del inputs
 
         def run() -> Any:
-            with in_process.held():
+            with in_process.held(), _rollback_partial_exports():
                 lookups = pool.lookups_on_this_thread() if pool is not None else 0
                 preprocessed = preprocess(
                     pending.pop(), sampling_params, disaggregated_params
@@ -238,7 +283,7 @@ class TensorRTLLMEngine:
             if future.cancel():
                 pending.clear()
             else:
-                future.add_done_callback(_release_preprocessed_inputs)
+                future.add_done_callback(release_preprocessed_inputs)
             raise
         except (ValueError, TypeError, NotImplementedError):
             # An invalid request keeps its type, which the handler reports.
@@ -249,7 +294,7 @@ class TensorRTLLMEngine:
             ) from e
         if self._preprocess_closed:
             # The LLM is shutting down and cannot take these inputs.
-            _release_preprocessed_inputs(future)
+            release_preprocessed_inputs(future)
             raise EngineShutdown("Engine was shut down during preprocessing.")
         return preprocessed
 

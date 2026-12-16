@@ -162,6 +162,31 @@ def engine():
 @pytest.mark.multimodal
 class TestPreprocess:
     @pytest.mark.asyncio
+    async def test_releases_partial_tensor_exports_when_preprocessing_fails(
+        self, engine
+    ):
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        original = SharedTensorContainer.dump_to_dict
+        handles = []
+
+        def preprocess(*args):
+            tensor = SharedTensorContainer.from_tensor(torch.zeros(1))
+            handles.append(tensor.dump_to_dict())
+            raise RuntimeError("next export failed")
+
+        engine._llm.preprocess.side_effect = preprocess
+        with mock.patch.object(
+            SharedTensorContainer,
+            "release_dict",
+            wraps=SharedTensorContainer.release_dict,
+        ) as release:
+            with pytest.raises(PreprocessingFailed, match="next export failed"):
+                await engine.preprocess("inputs", None, None)
+            release.assert_called_once_with(handles[0])
+        assert SharedTensorContainer.dump_to_dict is original
+
+    @pytest.mark.asyncio
     async def test_preprocesses_one_request_per_pool_process(self, engine):
         with mock.patch("dynamo.trtllm.engine.PreprocessPool.start"):
             await engine.start_preprocess_pool(3, [])

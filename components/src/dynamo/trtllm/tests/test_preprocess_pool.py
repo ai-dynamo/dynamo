@@ -28,6 +28,7 @@ from dynamo.trtllm.preprocess_pool import (
     InProcessLock,
     InputProcessorSpec,
     PreprocessPool,
+    _serialize_result,
     record_input_processor_calls,
 )
 
@@ -117,6 +118,26 @@ def test_unpicklable_request_is_processed_locally(pool, local):
 
     assert pool(request, None) == "in-process"
     local.assert_called_once_with(request, None)
+
+
+def test_failed_pool_result_serialization_releases_earlier_storage(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(
+        torch.multiprocessing, "get_sharing_strategy", lambda: "file_system"
+    )
+    released = []
+    decref = torch.UntypedStorage._shared_decref
+
+    def release(storage):
+        released.append(storage)
+        return decref(storage)
+
+    monkeypatch.setattr(torch.UntypedStorage, "_shared_decref", release)
+    pixels = torch.zeros(1)
+    with pytest.raises(TypeError, match="pickle"):
+        _serialize_result((pixels, threading.Lock()))
+    assert released == [pixels.untyped_storage()]
 
 
 @pytest.mark.timeout(60)

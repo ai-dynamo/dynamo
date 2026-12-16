@@ -187,6 +187,7 @@ class _SharedLoad:
     """
 
     def __init__(self) -> None:
+        self.waiters = 0
         self.fetched = asyncio.Event()
         self.may_decode = asyncio.Event()
 
@@ -519,33 +520,12 @@ class ImageLoader:
             self._cache_put(key, image)
             return image
         finally:
-            self._inflight.pop(key, None)
-
-    @staticmethod
-    async def _allow_shared_decode(
-        task: asyncio.Task[Image.Image],
-        shared: _SharedLoad,
-        decode_gate: DecodeGate | None,
-    ) -> None:
-        """Let a shared load decode once this caller may hold the decoded image.
-
-        A gated caller waits for the fetch and then for its gate. It allows the
-        decode however it stops waiting, so the load never waits for a caller
-        that has gone.
-        """
-        try:
-            if decode_gate is not None and not shared.may_decode.is_set():
-                fetched = asyncio.ensure_future(shared.fetched.wait())
-                try:
-                    await asyncio.wait(
-                        {fetched, task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    fetched.cancel()
-                if not task.done():
-                    await decode_gate()
-        finally:
-            shared.may_decode.set()
+            # A failed fetch must also wake waiters. A cancelled load may
+            # already have been replaced by a new fetch of the same URL.
+            shared.fetched.set()
+            entry = self._inflight.get(key)
+            if entry is not None and entry[1] is shared:
+                del self._inflight[key]
 
     async def _read_and_convert_nixl_image(
         self, metadata: Dict[str, Any], decode_gate: DecodeGate | None = None
@@ -637,8 +617,25 @@ class ImageLoader:
                 self._inflight[key] = (task, shared)
 
             task, shared = self._inflight[key]
-            await self._allow_shared_decode(task, shared, decode_gate)
-            return await asyncio.shield(task)
+            shared.waiters += 1
+            try:
+                if decode_gate is not None and not shared.may_decode.is_set():
+                    await shared.fetched.wait()
+                    if not task.done():
+                        await decode_gate()
+                shared.may_decode.set()
+                return await asyncio.shield(task)
+            finally:
+                shared.waiters -= 1
+                if (
+                    not shared.waiters
+                    and not shared.may_decode.is_set()
+                    and not task.done()
+                ):
+                    # Nobody acquired permission to decode. Detach immediately
+                    # so the next caller cannot join a cancelled fetch.
+                    del self._inflight[key]
+                    task.cancel()
 
         if scheme == "data":
             # Inline images repeat across the turns of a conversation, so key

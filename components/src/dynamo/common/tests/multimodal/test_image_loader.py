@@ -1827,9 +1827,7 @@ async def test_shared_decode_runs_once_any_waiting_caller_passes_its_gate(
         assert (await asyncio.wait_for(first, timeout=10)).size == second.size
 
 
-async def test_shared_decode_runs_when_its_gated_caller_is_cancelled(
-    loader: ImageLoader,
-) -> None:
+async def test_last_gated_waiter_cancels_shared_load(loader: ImageLoader) -> None:
     url = "https://example.com/img.png"
     entered = asyncio.Event()
 
@@ -1838,16 +1836,47 @@ async def test_shared_decode_runs_when_its_gated_caller_is_cancelled(
         await asyncio.Event().wait()
 
     fetch = _mock_fetch_bytes()
-    with patch(_FETCH_BYTES_PATH, fetch):
+    with patch(_FETCH_BYTES_PATH, fetch), patch.object(
+        loader, "_open_image", wraps=loader._open_image
+    ) as decode:
         task = asyncio.create_task(loader.load_image(url, decode_gate=closed_gate))
         await asyncio.wait_for(entered.wait(), timeout=10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        # The shared load still decodes the image, so a later caller gets it.
+        assert not loader._inflight
         image = await asyncio.wait_for(loader.load_image(url), timeout=10)
 
     assert image.size == Image.open(BytesIO(PNG_BYTES)).size
-    assert fetch.call_count == 1
+    assert fetch.call_count == 2
+    decode.assert_awaited_once()
     assert not loader._inflight
+
+
+async def test_cancelled_waiter_cannot_grant_another_waiter_permission_to_decode(
+    loader: ImageLoader,
+) -> None:
+    url = "https://example.com/img.png"
+    entered, opened = asyncio.Event(), asyncio.Event()
+
+    async def gate():
+        entered.set()
+        await opened.wait()
+
+    fetch = _mock_fetch_bytes()
+    with patch(_FETCH_BYTES_PATH, fetch):
+        first = asyncio.create_task(loader.load_image(url, decode_gate=gate))
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        entered.clear()
+        second = asyncio.create_task(loader.load_image(url, decode_gate=gate))
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        ((_, shared),) = loader._inflight.values()
+        assert not shared.may_decode.is_set()
+        opened.set()
+        assert isinstance(await asyncio.wait_for(second, timeout=10), Image.Image)
+        fetch.assert_awaited_once()

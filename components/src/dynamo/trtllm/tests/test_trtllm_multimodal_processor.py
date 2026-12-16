@@ -255,41 +255,65 @@ async def test_load_audio_batch_limits_concurrency_and_preserves_order(
 
 
 @pytest.mark.asyncio
-async def test_load_audio_batch_waits_for_the_decode_gate_outside_the_load_limit(
+async def test_load_audio_batch_bounds_prefetch_and_prioritizes_ready_clips(
     monkeypatch,
-) -> None:
+):
     loader = trt_audio.AudioLoader(1024, UrlValidationPolicy.from_env())
     fetched = []
-    opened = asyncio.Event()
+    full, admitted, slow = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def fetch(item):
         fetched.append(item)
+        if len(fetched) == 4:
+            full.set()
+        if item:
+            await slow.wait()
         return item, "audio item"
 
     async def decode(content, source):
         return content, 16000
 
-    async def gate():
-        await opened.wait()
-
     monkeypatch.setattr(loader, "_fetch_audio", fetch)
     monkeypatch.setattr(loader, "_decode_audio", decode)
-    batch = asyncio.create_task(
-        loader.load_audio_batch(list(range(6)), decode_gate=gate)
-    )
+    requests = [
+        asyncio.create_task(loader.load_audio_batch([i], decode_gate=admitted.wait))
+        for i in range(8)
+    ]
     try:
-        for _ in range(20):
-            await asyncio.sleep(0)
-        # Clips waiting at the gate do not hold the four load places.
-        assert sorted(fetched) == list(range(6))
-        assert not batch.done()
-
-        opened.set()
-        result = await asyncio.wait_for(batch, timeout=5)
-        assert result == [(index, 16000) for index in range(6)]
+        await asyncio.wait_for(full.wait(), timeout=5)
+        assert len(fetched) == 4
+        admitted.set()
+        assert await asyncio.wait_for(requests[0], timeout=5) == [(0, 16000)]
     finally:
-        batch.cancel()
-        await asyncio.gather(batch, return_exceptions=True)
+        slow.set()
+        admitted.set()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_load_audio_batch_cancellation_drains_running_reader(monkeypatch):
+    loader = trt_audio.AudioLoader(1024, UrlValidationPolicy.from_env())
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def read(content, source):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        return np.zeros(1), 16000
+
+    monkeypatch.setattr(loader, "_fetch_audio", AsyncMock(return_value=(b"", "audio")))
+    monkeypatch.setattr(loader, "_read_bounded", read)
+    task = asyncio.create_task(loader.load_audio_batch([1], decode_gate=AsyncMock()))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
 
 
 @pytest.mark.asyncio
