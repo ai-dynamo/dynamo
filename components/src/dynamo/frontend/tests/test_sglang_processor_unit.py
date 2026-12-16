@@ -33,6 +33,8 @@ from _tool_guidance_parity import (
     parity_tool,
     tool_choice_value,
 )
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import snapshot_download
 from jinja2.exceptions import TemplateError, UndefinedError
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.constrained.xgrammar_backend import (
@@ -42,6 +44,7 @@ from sglang.srt.constrained.xgrammar_backend import (
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
+from transformers import AutoTokenizer
 
 import dynamo.frontend.sglang_prepost as sglang_prepost_module
 import dynamo.frontend.sglang_processor as sglang_processor_module
@@ -5528,6 +5531,81 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         )
 
         assert request["response_format"] == original_response_format
+
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("truncation_side", ["left", "right"])
+    def test_kimi_k3_sparse_result_real_tokenizer(self, truncation_side, monkeypatch):
+        # A model marker would make the shared predownload fixture fetch weights.
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+        monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
+        local_dir = snapshot_download(
+            "moonshotai/Kimi-K3",
+            allow_patterns=[
+                "*.json",
+                "*.py",
+                "*.tiktoken",
+                "*.model",
+                "*.jinja",
+                "*.txt",
+            ],
+        )
+        tokenizer = AutoTokenizer.from_pretrained(
+            local_dir, trust_remote_code=True, local_files_only=True
+        )
+        tokenizer.truncation_side = truncation_side
+        history = [
+            {"role": "user", "content": "Read both files"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": f"read_{call_id}", "arguments": "{}"},
+                    }
+                    for call_id in ("a", "b")
+                ],
+            },
+            {"role": "tool", "tool_call_id": "b", "content": "result b"},
+        ]
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": history,
+            "positional_tool_history": history,
+            "positional_tool_result_indices": [[0, 2]],
+            "chat_template_kwargs": {"thinking": False},
+        }
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+        prompt = tokenizer.decode(result.prompt_token_ids, skip_special_tokens=False)
+        expected = (
+            '<|open|>message role="tool" tool="read_b" index="2"' "<|sep|>result b"
+        )
+        assert expected in prompt, prompt
+        assert 'tool="read_b" index="1"' not in prompt, prompt
+
+        limit = len(result.prompt_token_ids) - 1
+        request["chat_template_kwargs"].update(truncation=True, max_length=limit)
+        truncated = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+        assert truncated.prompt_token_ids == (
+            result.prompt_token_ids[-limit:]
+            if truncation_side == "left"
+            else result.prompt_token_ids[:limit]
+        )
+        truncated_prompt = tokenizer.decode(
+            truncated.prompt_token_ids, skip_special_tokens=False
+        )
+        assert expected in truncated_prompt, truncated_prompt
 
     @pytest.mark.parametrize(
         ("profile", "results", "result_indices", "expected_index"),

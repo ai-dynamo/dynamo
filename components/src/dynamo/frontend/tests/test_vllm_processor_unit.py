@@ -25,6 +25,8 @@ from _tool_guidance_parity import (
     parity_tool,
     tool_choice_value,
 )
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.reasoning import ReasoningParserManager
@@ -7620,3 +7622,63 @@ async def test_backend_checks_surviving_caller_and_parser_tags(
             request, **(kwargs | {"structural_tag_backend": "auto"})
         )
         assert result.guided_decoding == known.guided_decoding
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.asyncio
+async def test_kimi_k3_sparse_result_native_renderer(
+    real_vllm_processor_module, monkeypatch
+):
+    # A model marker would make the shared predownload fixture fetch weights.
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
+    local_dir = snapshot_download(
+        "moonshotai/Kimi-K3",
+        allow_patterns=["*.json", "*.py", "*.tiktoken", "*.model", "*.jinja", "*.txt"],
+    )
+    module = real_vllm_processor_module
+    model_config = module.ModelConfig(
+        model=local_dir, trust_remote_code=True, max_model_len=4096
+    )
+    input_processor = module.InputProcessor(
+        module.VllmConfig(
+            model_config=model_config,
+            load_config=module.LoadConfig(load_format="dummy"),
+            cache_config=module.CacheConfig(),
+        )
+    )
+    tokenizer = input_processor.get_tokenizer()
+    request = {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [
+            {"role": "user", "content": "Read both files"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": f"read_{call_id}", "arguments": "{}"},
+                    }
+                    for call_id in ("a", "b")
+                ],
+            },
+            {"role": "tool", "tool_call_id": "b", "content": "result b"},
+        ],
+        "chat_template_kwargs": {"thinking": False},
+    }
+    request["positional_tool_history"] = deepcopy(request["messages"])
+    request["positional_tool_result_indices"] = [[0, 2]]
+    result = await prepost_module.preprocess_chat_request(
+        request,
+        tokenizer=tokenizer,
+        renderer=input_processor.renderer,
+        tool_parser_class=None,
+        model_config=model_config,
+    )
+    prompt = tokenizer.decode(result.prompt_token_ids, skip_special_tokens=False)
+    assert (
+        '<|open|>message role="tool" tool="read_b" index="2"<|sep|>result b' in prompt
+    ), prompt
+    assert 'tool="read_b" index="1"' not in prompt, prompt
