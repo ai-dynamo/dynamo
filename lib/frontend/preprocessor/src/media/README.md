@@ -55,10 +55,10 @@ register_model(
 > **NIXL progress thread**: `DYN_MM_NIXL_PROGRESS_DELAY_US` sets how long the progress thread of the frontend's NIXL agent sleeps between polls (default 1000 µs). `0` trades one CPU core per agent for lower read latency over TCP. See [NIXL Progress Thread](../../../../../docs/fern/pages/use-cases/image-understanding/vlm-performance-optimization/frontend-media-decoding.md#nixl-progress-thread) for the trade-off.
 
 > [!WARNING]
-> **Video decoding**: Video decoding needs to be enabled via the `dynamo-preprocessor/media-ffmpeg` rust feature. The following ffmpeg dynamic libraries must be available on the system: `libavcodec`, `libavdevice`, `libavfilter`, `libavformat`, `libswresample`, `libswscale`. These are available in dynamo dockerfiles rendered with `enable_media_ffmpeg` set to true in `container/context.yaml`.
+> **Video decoding**: Video decoding needs to be enabled via the `dynamo-preprocessor/media-ffmpeg` rust feature. The feature keeps its name, but nothing links FFmpeg: videos are decoded by `dynamo-multimodal`'s `video_decode` with libvpx, which is loaded at run time. `libvpx.so.9` (or `.8`, `.7`) must be available on the system; without it Dynamo logs a one-time warning when a model with a video decoder is loaded, and video requests fail with HTTP 500. Decoding works on 64-bit Linux only.
 
 > [!WARNING]
-> **Supported input codecs**: The in-tree ffmpeg is built with a narrow decoder allowlist (VP8/VP9 video in mp4/webm/mkv) — it carries only the media formats we build and use, not ffmpeg's full default set (see `container/templates/wheel_builder.Dockerfile`). Other codecs, including H.264 and H.265, are intentionally **not** decodable in software; decoding them would require enabling the NVDEC hardware decoders (`h264_cuvid`/`hevc_cuvid`), which is not wired up today.
+> **Supported input codecs**: The frontend decodes VP8 and VP9 video in mp4/webm/mkv, 8-bit 4:2:0, on the CPU. Other codecs, including H.264 and H.265, are intentionally **not** decodable in software and are refused with HTTP 400; send them to the backend, which decodes them in hardware. Decoding them in the frontend would require NVDEC, which is not wired up today.
 
 ## Image decoding options
 
@@ -79,10 +79,11 @@ There are two ways to configure video sampling: either with a fixed number of fr
 - **fps** (float32, > 0) and optionally **max_frames** (uint32, > 0): Attempt to decode at a given framerate, with a potential cap on the number of decoded frames.
 
 ### Others
-- **strict** (bool): if strict mode is enabled, any failure to decode a requested frame will abort the whole video decoding and error out. When strict mode is disabled, it is possible that the decoding of some requested frame fails, and the resulting set of decoded frames might container fewer frames than expected.
+- **strict** (bool): if strict mode is enabled, any failure to decode a requested frame will abort the whole video decoding and error out. When strict mode is disabled, it is possible that the decoding of some requested frame fails, and the resulting set of decoded frames might container fewer frames than expected: a frame that fails to decode is dropped together with the requested frames after it, up to the next key frame, where decoding goes on. An MP4 whose media data is cut short is also accepted when its index (`moov`) comes first, and yields the frames before the cut.
 
 ### Limits (not overridable at runtime via `media_io_kwargs`)
 - **limits.max_alloc** (usize, > 0): If the total number of bytes in the decoded frames would exceed this value, abort the decoding.
+- Fixed limits of the decoder: frames of at most 8192x8192, a WebM / Matroska file of at most 512 MiB, at most 2^23 frames, and an MP4 sample of at most 64 MiB.
 
 
 ## Runtime media decoding options (`media_io_kwargs`)

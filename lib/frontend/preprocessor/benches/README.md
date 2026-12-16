@@ -76,25 +76,26 @@ in CI.
 
 ## video_decode
 
-Measures the `video-rs` decoder. The default benchmark uses the checked-in
-320x240 H.264 fixture and samples 30 of its 100 frames:
+Measures the frontend video decoder (`dynamo-multimodal`'s `video_decode` on
+libvpx, which must be installed). The default benchmark uses the checked-in
+320x240 VP9 fixture and samples 30 of its 100 frames:
 
 ```bash
 cargo bench -p dynamo-preprocessor --features media-ffmpeg --bench video_decode -- \
-  video_decode_h264_320x240_100_to_30
+  video_decode_vp9_320x240_100_to_30
 ```
 
 The C1, C8, and C32 sweep is opt-in so `cargo test --all-targets` executes only
-the small benchmark. Generate or provide a larger input, then run:
+the small benchmark. Generate or provide a larger VP8 or VP9 input, then run:
 
 ```bash
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i testsrc2=size=1280x720:rate=24:duration=10 \
-  -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -g 48 -an \
-  /tmp/dynamo-video-720p24-10s.mp4
+  -c:v libvpx-vp9 -crf 32 -b:v 0 -pix_fmt yuv420p -g 48 -an \
+  /tmp/dynamo-video-720p24-10s.webm
 
 RUN_VIDEO_DECODE_SWEEP=1 \
-VIDEO_DECODE_BENCH_INPUT=/tmp/dynamo-video-720p24-10s.mp4 \
+VIDEO_DECODE_BENCH_INPUT=/tmp/dynamo-video-720p24-10s.webm \
 VIDEO_DECODE_BENCH_NUM_FRAMES=30 \
   cargo bench -p dynamo-preprocessor --features media-ffmpeg --bench video_decode -- \
     video_decode_concurrent

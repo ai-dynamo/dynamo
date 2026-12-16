@@ -1,16 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::sync::{Once, OnceLock};
 
 use anyhow::Result;
+use dynamo_multimodal::MmError;
+use dynamo_multimodal::video_decode::{
+    RgbConversion, Video, VideoBackend, VideoCodec, VideoCodecs, VideoDecodeLimits,
+};
 use dynamo_runtime::error::{DynamoError, ErrorType};
-use ffmpeg_next::Rational;
-use memfile::{CreateOptions, MemFile, Seal};
 use ndarray::Array4;
 use serde::{Deserialize, Serialize};
-use video_rs::Time;
 
 use super::Decoder;
 use crate::media::{DecodedMediaData, EncodedMediaData, decoders::DecodedMediaMetadata};
@@ -19,6 +19,19 @@ use dynamo_model_card::media_config::VideoDecoder;
 /// Small time buffer (seconds) to avoid edge cases when seeking near frame boundaries
 const FRAME_TIME_BUFFER_SECS: f64 = 0.001;
 
+/// The codecs the frontend decodes: the royalty-free ones, on the CPU. H.264
+/// and H.265 are refused; the backends decode them in hardware.
+const ACCEPTED_CODECS: VideoCodecs = VideoCodecs::only(&[VideoCodec::Vp8, VideoCodec::Vp9]);
+
+/// How decoded YUV becomes RGB: the crate's default, the BT.601 or BT.709
+/// equations (by the bitstream's tags) in `f32`. The FFmpeg decoder this
+/// replaced converted with swscale, whose bytes differ from these by up to 3
+/// levels per channel (measured against FFmpeg 6.1 on x86-64).
+const RGB_CONVERSION: RgbConversion = RgbConversion::Float;
+
+/// The names `dynamo_multimodal::video_decode` loads libvpx by.
+const LIBVPX_NAMES: [&str; 4] = ["libvpx.so.9", "libvpx.so.8", "libvpx.so.7", "libvpx.so"];
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct VideoMetadata {
     pub(crate) source_fps: f64,
@@ -26,101 +39,36 @@ pub(crate) struct VideoMetadata {
     pub(crate) sampled_timestamps: Vec<f64>,
 }
 
-struct SourceVideoTiming {
-    start_time_secs: f64,
-    duration_secs: f64,
-}
+/// A time in microseconds, as `video-rs` held the sampling targets
+/// (`Time::from_secs` and `Time::as_secs` over FFmpeg's `AV_TIME_BASE`).
+/// Kept so the targets, and with them the frames picked, stay those of the
+/// FFmpeg decoder this replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Time(i64);
 
-fn get_source_timing_from_video_packets(
-    input_path: &str,
-    stream_index: usize,
-    stream_time_base: Rational,
-    frame_rate: f64,
-    total_frames: u64,
-) -> Result<SourceVideoTiming> {
-    // Packet timing requires reading to EOF. Keep that scan on a separate
-    // demuxer so decoding starts from a fresh context instead of seeking a
-    // Matroska stream after its longer audio track has been consumed.
-    let mut input = ffmpeg_next::format::input(input_path).map_err(video_open_error)?;
-    let mut first_pts = None;
-    let mut max_pts = None;
-    let mut max_packet_end = None;
+impl Time {
+    const UNITS_PER_SEC: f32 = 1_000_000.0;
 
-    for (stream, packet) in input.packets() {
-        if stream.index() != stream_index {
-            continue;
-        }
-
-        let Some(pts) = packet.pts() else {
-            continue;
-        };
-        first_pts = Some(first_pts.map_or(pts, |first_pts: i64| first_pts.min(pts)));
-        max_pts = Some(max_pts.map_or(pts, |max_pts: i64| max_pts.max(pts)));
-
-        if packet.duration() > 0 {
-            let packet_end = pts.saturating_add(packet.duration());
-            max_packet_end = Some(max_packet_end.map_or(packet_end, |max_packet_end: i64| {
-                max_packet_end.max(packet_end)
-            }));
-        }
+    fn from_secs(secs: f32) -> Self {
+        Self((secs * Self::UNITS_PER_SEC).round() as i64)
     }
 
-    let frame_count_duration = if frame_rate > 0.0 {
-        total_frames as f64 / frame_rate
-    } else {
-        0.0
-    };
-    let (Some(first_pts), Some(max_pts)) = (first_pts, max_pts) else {
-        return Ok(SourceVideoTiming {
-            start_time_secs: 0.0,
-            duration_secs: frame_count_duration,
-        });
-    };
-
-    let start_time_secs = Time::new(Some(first_pts), stream_time_base).as_secs() as f64;
-    let pts_duration =
-        Time::new(Some(max_pts.saturating_sub(first_pts)), stream_time_base).as_secs() as f64;
-    let packet_duration = max_packet_end
-        .map(|end| {
-            Time::new(Some(end.saturating_sub(first_pts)), stream_time_base).as_secs() as f64
-        })
-        .filter(|duration| *duration > 0.0);
-
-    Ok(SourceVideoTiming {
-        start_time_secs,
-        duration_secs: select_video_duration_secs(
-            pts_duration,
-            packet_duration,
-            frame_rate,
-            frame_count_duration,
-        ),
-    })
+    fn as_secs(&self) -> f32 {
+        self.0 as f32 * (1.0 / Self::UNITS_PER_SEC)
+    }
 }
 
-/// Selects packet or frame-count duration without overriding a valid PTS span.
-fn select_video_duration_secs(
-    pts_duration: f64,
-    packet_duration: Option<f64>,
-    frame_rate: f64,
-    frame_count_duration: f64,
-) -> f64 {
-    if pts_duration <= 0.0 {
-        // Collapsed/missing PTS do not describe the video's extent. Use the
-        // stronger available endpoint or frame-count estimate in that case.
-        return packet_duration
-            .unwrap_or_default()
-            .max(frame_count_duration);
-    }
+/// Seconds rounded to `f32`, as the FFmpeg decoder reported every time and
+/// the frame rate. It rounded the container's integer ticks; this rounds the
+/// crate's `f64` seconds, so the last bit of the `f32` can differ.
+fn f32_secs(secs: f64) -> f64 {
+    f64::from(secs as f32)
+}
 
-    packet_duration
-        .filter(|duration| *duration > pts_duration)
-        .unwrap_or_else(|| {
-            if frame_rate > 0.0 {
-                pts_duration + 1.0 / frame_rate
-            } else {
-                pts_duration
-            }
-        })
+/// A frame's time from the first frame of the video, given the player times
+/// of both. Each is rounded to `f32` before the subtraction, as before.
+fn sample_timestamp(time: f64, start_time: f64) -> f64 {
+    f32_secs(time) - f32_secs(start_time)
 }
 
 fn get_num_requested_frames(
@@ -202,92 +150,82 @@ fn get_target_times(
         .collect())
 }
 
-fn get_frame_timestamp(frame: &ffmpeg_next::frame::Video, time_base: Rational) -> Result<f64> {
-    anyhow::ensure!(!frame.is_corrupt(), "Frame is corrupt");
-
-    // get timestamp from frame metadata: best_effort_timestamp or pts from ffmpeg
-    let best_effort_pts = frame.timestamp();
-    let pts = frame.pts();
-
-    match best_effort_pts.or(pts) {
-        Some(ts) => Ok(Time::new(Some(ts), time_base).as_secs() as f64),
-        None => anyhow::bail!("No timestamp found (both best_effort_pts and pts are None)"),
-    }
-}
-
-fn get_sample_timestamp(
-    config: &VideoDecoder,
-    frame: &ffmpeg_next::frame::Video,
-    time_base: Rational,
-) -> Result<Option<f64>> {
-    match get_frame_timestamp(frame, time_base) {
-        Ok(timestamp) => Ok(Some(timestamp)),
-        Err(error) if config.strict => Err(error.context("FFmpeg frame timestamp error")),
-        Err(error) => {
-            tracing::debug!(%error, "Skipping video frame without a usable timestamp");
-            Ok(None)
+/// The frames to decode, as indices into `frame_times` (the player time of
+/// every frame, in display order): for each target time in turn, the first
+/// frame at or after it. A frame serves one target only, so fewer frames than
+/// targets come back when the targets run past the last frame.
+fn select_frames(frame_times: &[f64], start_time: f64, target_times: &[Time]) -> Vec<u64> {
+    let mut indices = Vec::with_capacity(target_times.len());
+    for (index, &time) in frame_times.iter().enumerate() {
+        let Some(target) = target_times.get(indices.len()) else {
+            break;
+        };
+        if sample_timestamp(time, start_time) >= target.as_secs() as f64 {
+            indices.push(index as u64);
         }
     }
+    indices
 }
 
-fn handle_sample_error(
-    config: &VideoDecoder,
-    target_index: &mut usize,
-    target_count: usize,
-    error: anyhow::Error,
-) -> Result<bool> {
-    if config.strict {
-        return Err(error);
+/// What the frontend lets the crate decode: VP8 and VP9, on the CPU, with at
+/// most `max_alloc` bytes of RGB output. The crate's other limits keep their
+/// defaults (8192 x 8192 frames, a 512 MiB WebM / Matroska file).
+fn decode_limits(max_alloc: u64) -> VideoDecodeLimits {
+    let mut limits = VideoDecodeLimits::default();
+    limits.codecs = ACCEPTED_CODECS;
+    limits.backend = VideoBackend::Cpu;
+    limits.max_output_bytes = usize::try_from(max_alloc).unwrap_or(usize::MAX);
+    limits
+}
+
+/// Whether libvpx can be loaded. The crate loads it at run time and reports
+/// its absence as an unsupported video, which is the host's fault, not the
+/// client's; this tells the two apart. Checked once per process.
+fn libvpx_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        LIBVPX_NAMES.iter().any(|name| {
+            // SAFETY: libvpx runs no code that depends on this process when
+            // it is loaded, and the crate loads the same library to decode.
+            unsafe { libloading::Library::new(name) }.is_ok()
+        })
+    })
+}
+
+/// Warn once, when a model that takes video is loaded, if no video can be
+/// decoded on this host.
+pub(crate) fn warn_if_libvpx_unavailable() {
+    static WARNING: Once = Once::new();
+    if !libvpx_available() {
+        WARNING.call_once(|| {
+            tracing::warn!(
+                "frontend video decoding is enabled, but libvpx could not be loaded \
+                 (tried {LIBVPX_NAMES:?}); video requests will fail"
+            );
+        });
     }
-
-    tracing::debug!(%error, target_index = *target_index, "Skipping failed video sample");
-    *target_index += 1;
-    Ok(*target_index == target_count)
 }
 
-fn copy_rgb_frame(frame: &ffmpeg_next::frame::Video, output_buffer: &mut [u8]) -> Result<()> {
-    let width = frame.width();
-    let height = frame.height();
-    let row_bytes = width as usize * 3;
-    anyhow::ensure!(
-        output_buffer.len() == row_bytes * height as usize,
-        "Invalid RGB output buffer size"
-    );
-
-    let stride = frame.stride(0);
-    anyhow::ensure!(stride >= row_bytes, "FFmpeg RGB frame stride is too small");
-    let rgb_data = frame.data(0);
-    anyhow::ensure!(
-        rgb_data.len() >= stride * height as usize,
-        "FFmpeg RGB frame data is truncated"
-    );
-    for row in 0..height as usize {
-        let source_offset = row * stride;
-        let output_offset = row * row_bytes;
-        output_buffer[output_offset..output_offset + row_bytes]
-            .copy_from_slice(&rgb_data[source_offset..source_offset + row_bytes]);
-    }
-    Ok(())
+/// A failure that is the host's and not the client's video: it stays a 500.
+fn host_fault(message: String) -> anyhow::Error {
+    DynamoError::builder()
+        .error_type(ErrorType::Internal)
+        .message(message)
+        .build()
+        .into()
 }
 
-fn convert_ffmpeg_frame_to_rgb(
-    scaler: &mut ffmpeg_next::software::scaling::Context,
-    decoded_frame: &ffmpeg_next::frame::Video,
-    rgb_frame: &mut ffmpeg_next::frame::Video,
-    output_buffer: &mut [u8],
-) -> Result<()> {
-    scaler.run(decoded_frame, rgb_frame)?;
-    copy_rgb_frame(rgb_frame, output_buffer)
-}
-
-fn video_open_error(error: ffmpeg_next::Error) -> anyhow::Error {
-    if let Some(error) = ffmpeg_host_fault("open the video for decoding", &error) {
-        return error;
+/// The error for a video that could not be opened. The crate's `Internal` is
+/// a host fault. Anything else is the client's video, which the media loader
+/// turns into a 400 with its fixed public message.
+fn video_open_error(error: MmError) -> anyhow::Error {
+    if matches!(error, MmError::Internal { .. }) {
+        return host_fault(format!("failed to open the video for decoding: {error}"));
     }
     anyhow::anyhow!(
         "failed to open the video for decoding: {error}. If the input uses a \
          codec other than VP8/VP9 (e.g. H.264 or H.265), note this \
-         frontend decoder's in-tree FFmpeg decodes only VP8/VP9 -- \
+         frontend decoder decodes only VP8/VP9 -- \
          re-encode to VP9, e.g. `ffmpeg -i input.mp4 -c:v libvpx-vp9 -an \
          output.webm`, or send it to the backend, where H.264/H.265 \
          decode in hardware via NVDEC. Otherwise the input may be \
@@ -295,252 +233,109 @@ fn video_open_error(error: ffmpeg_next::Error) -> anyhow::Error {
     )
 }
 
-/// Preserve explicit resource, access, and FFmpeg internal failures as host faults.
-/// EIO is ambiguous: the Matroska demuxer also uses it for truncated client input.
-fn ffmpeg_host_fault(action: &str, error: &ffmpeg_next::Error) -> Option<anyhow::Error> {
-    let host_fault = match error {
-        ffmpeg_next::Error::Bug | ffmpeg_next::Error::Bug2 => true,
-        ffmpeg_next::Error::Other { errno } => matches!(
-            *errno,
-            libc::ENOMEM | libc::EMFILE | libc::ENFILE | libc::EACCES | libc::EPERM
-        ),
-        _ => false,
-    };
-    host_fault.then(|| {
-        DynamoError::builder()
-            .error_type(ErrorType::Internal)
-            .message(format!("FFmpeg failed to {action}: {error}"))
-            .build()
-            .into()
-    })
-}
-
-/// Staging the bytes in a memfd fails only on host faults (for example, file
-/// descriptor exhaustion), never because of the client's media, so keep it a 500.
-fn memfile_error(error: std::io::Error) -> anyhow::Error {
-    DynamoError::builder()
-        .error_type(ErrorType::Internal)
-        .message(format!(
-            "failed to stage the video in an in-memory file: {error}"
-        ))
-        .build()
-        .into()
+/// The error for a video that opened and did not decode; see
+/// [`video_open_error`]. A missing libvpx is also a host fault.
+fn video_decode_error(error: MmError, libvpx_available: bool) -> anyhow::Error {
+    match error {
+        MmError::Internal { .. } => host_fault(format!("failed to decode the video: {error}")),
+        MmError::Unsupported { .. } if !libvpx_available => host_fault(format!(
+            "failed to decode the video: libvpx could not be loaded \
+             (tried {LIBVPX_NAMES:?}): {error}"
+        )),
+        error => anyhow::Error::new(error).context("failed to decode the video"),
+    }
 }
 
 fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaData> {
-    use ffmpeg_next::codec::context::Context;
-    use ffmpeg_next::software::scaling::{Context as ScalingContext, Flags};
-    use ffmpeg_next::util::format::pixel::Pixel;
-
-    let mut mem_file = MemFile::create("video", CreateOptions::new().allow_sealing(true))
-        .map_err(memfile_error)?;
-    mem_file.write_all(&bytes).map_err(memfile_error)?;
-    drop(bytes);
-    mem_file
-        .add_seals(Seal::Write | Seal::Shrink | Seal::Grow)
-        .map_err(memfile_error)?;
-    let fd_path = format!("/proc/self/fd/{}", mem_file.as_raw_fd());
-    let mut input = ffmpeg_next::format::input(&fd_path).map_err(video_open_error)?;
-    let (stream_index, stream_time_base, stream_duration, source_fps, total_frames, parameters) = {
-        let input_stream = input
-            .streams()
-            .best(ffmpeg_next::media::Type::Video)
-            .ok_or_else(|| anyhow::anyhow!("FFmpeg could not find a video stream"))?;
-        let stream_time_base = input_stream.time_base();
-        let frame_rate = input_stream.rate();
-        anyhow::ensure!(
-            frame_rate.denominator() > 0,
-            "Cannot determine the video frame rate"
-        );
-        (
-            input_stream.index(),
-            stream_time_base,
-            input_stream.duration(),
-            (frame_rate.numerator() as f32 / frame_rate.denominator() as f32) as f64,
-            input_stream.frames().max(0) as u64,
-            input_stream.parameters(),
-        )
-    };
-    let source_timing = if stream_duration > 0 {
-        SourceVideoTiming {
-            start_time_secs: 0.0,
-            duration_secs: Time::new(Some(stream_duration), stream_time_base).as_secs() as f64,
-        }
+    let max_alloc = config.limits.max_alloc.unwrap_or(u64::MAX);
+    let limits = decode_limits(max_alloc);
+    // Not strict: also open an MP4 whose media data is cut short, and decode
+    // the frames that are there.
+    let video = if config.strict {
+        Video::open(&bytes, &limits)
     } else {
-        get_source_timing_from_video_packets(
-            &fd_path,
-            stream_index,
-            stream_time_base,
-            source_fps,
-            total_frames,
-        )?
-    };
+        Video::open_lenient(&bytes, &limits)
+    }
+    .map_err(video_open_error)?;
+    let info = video.info();
+
+    // The rate the container declares, else frames over duration.
+    let source_fps = f32_secs(info.declared_fps.unwrap_or(info.fps));
+    anyhow::ensure!(
+        source_fps.is_finite(),
+        "Cannot determine the video frame rate"
+    );
+    // The video track's own duration: an audio track that outlasts the video
+    // does not stretch the sampling.
+    let source_duration = f32_secs(info.video_duration);
 
     // Duration and frame count come from file metadata and might be inaccurate.
-    let requested_frames = get_num_requested_frames(
-        config,
-        source_timing.duration_secs,
-        source_fps,
-        total_frames,
-    )?;
-    let mut decoder_context = Context::new();
-    decoder_context.set_time_base(stream_time_base);
-    decoder_context
-        .set_parameters(parameters)
-        .map_err(|error| {
-            ffmpeg_host_fault("set the decoder parameters", &error)
-                .unwrap_or_else(|| anyhow::Error::from(error))
-        })?;
-    let mut decoder = decoder_context
-        .decoder()
-        .video()
-        .map_err(video_open_error)?;
-    let decoder_time_base = decoder.time_base();
-    let (width, height) = (decoder.width(), decoder.height());
+    let requested_frames =
+        get_num_requested_frames(config, source_duration, source_fps, info.frame_count)?;
+    let (width, height) = (info.width, info.height);
     anyhow::ensure!(
         width > 0 && height > 0,
         "Invalid video dimensions {width}x{height}"
     );
-
-    let max_alloc = config.limits.max_alloc.unwrap_or(u64::MAX);
     check_max_alloc(width, height, requested_frames, max_alloc)?;
-    let target_times = get_target_times(requested_frames, source_timing.duration_secs, source_fps)?;
+    let target_times = get_target_times(requested_frames, source_duration, source_fps)?;
 
-    let frame_size = width as usize * height as usize * 3;
-    let mut all_frames = vec![0u8; requested_frames as usize * frame_size];
-    let mut sampled_timestamps = Vec::with_capacity(requested_frames as usize);
-    let mut target_index = 0usize;
-    let mut decoded_frame = ffmpeg_next::frame::Video::empty();
-    let mut rgb_frame = ffmpeg_next::frame::Video::empty();
-    let mut scaler = ScalingContext::get(
-        decoder.format(),
-        width,
-        height,
-        Pixel::RGB24,
-        width,
-        height,
-        Flags::AREA,
-    )?;
-
-    let mut receive_frames = |decoder: &mut ffmpeg_next::decoder::Video,
-                              target_index: &mut usize,
-                              sampled_timestamps: &mut Vec<f64>|
-     -> Result<bool> {
-        loop {
-            match decoder.receive_frame(&mut decoded_frame) {
-                Ok(()) => {
-                    let timestamp =
-                        match get_sample_timestamp(config, &decoded_frame, decoder_time_base)? {
-                            Some(timestamp) => timestamp - source_timing.start_time_secs,
-                            None => continue,
-                        };
-                    if timestamp < target_times[*target_index].as_secs() as f64 {
-                        continue;
-                    }
-
-                    let offset = sampled_timestamps.len() * frame_size;
-                    if let Err(error) = convert_ffmpeg_frame_to_rgb(
-                        &mut scaler,
-                        &decoded_frame,
-                        &mut rgb_frame,
-                        &mut all_frames[offset..offset + frame_size],
-                    ) {
-                        if let Some(ffmpeg_error) = error.downcast_ref::<ffmpeg_next::Error>()
-                            && let Some(error) =
-                                ffmpeg_host_fault("convert a frame to RGB", ffmpeg_error)
-                        {
-                            return Err(error);
-                        }
-                        let error = anyhow::anyhow!(
-                            "FFmpeg RGB conversion error at timestamp {timestamp:.3}s: {error:?}"
-                        );
-                        if handle_sample_error(config, target_index, target_times.len(), error)? {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                    sampled_timestamps.push(timestamp);
-                    *target_index += 1;
-                    if *target_index == target_times.len() {
-                        return Ok(true);
-                    }
-                }
-                Err(ffmpeg_next::Error::Other {
-                    errno: ffmpeg_next::error::EAGAIN,
-                })
-                | Err(ffmpeg_next::Error::Eof) => return Ok(false),
-                Err(error) => {
-                    if let Some(error) = ffmpeg_host_fault("decode a frame", &error) {
-                        return Err(error);
-                    }
-                    let error = anyhow::anyhow!("FFmpeg frame decode error: {error:?}");
-                    if handle_sample_error(config, target_index, target_times.len(), error)? {
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-            }
-        }
-    };
-
-    let mut finished = false;
-    for (stream, mut packet) in input.packets() {
-        if stream.index() != stream_index {
-            continue;
-        }
-        packet.rescale_ts(stream.time_base(), decoder_time_base);
-        if let Err(error) = decoder.send_packet(&packet) {
-            if let Some(error) = ffmpeg_host_fault("send a packet to the decoder", &error) {
-                return Err(error);
-            }
-            let error = anyhow::anyhow!("FFmpeg packet decode error: {error:?}");
-            if handle_sample_error(config, &mut target_index, target_times.len(), error)? {
-                finished = true;
-                break;
-            }
-            continue;
-        }
-        if receive_frames(&mut decoder, &mut target_index, &mut sampled_timestamps)? {
-            finished = true;
-            break;
-        }
-    }
-
-    if !finished {
-        match decoder.send_eof() {
-            Ok(()) => {
-                finished =
-                    receive_frames(&mut decoder, &mut target_index, &mut sampled_timestamps)?;
-            }
-            Err(error) => {
-                if let Some(error) = ffmpeg_host_fault("flush the decoder", &error) {
-                    return Err(error);
-                }
-                let error = anyhow::anyhow!("FFmpeg decoder flush error: {error:?}");
-                finished =
-                    handle_sample_error(config, &mut target_index, target_times.len(), error)?;
-            }
-        }
-    }
+    // Times are counted from the first frame of the video, not from the
+    // start of the container's timeline.
+    let frame_times = video.frame_times();
+    let indices = select_frames(&frame_times, info.start_time, &target_times);
     anyhow::ensure!(
-        !config.strict || finished,
-        "FFmpeg reached end of video after decoding {} of {requested_frames} requested frames",
-        sampled_timestamps.len()
+        !config.strict || indices.len() == target_times.len(),
+        "Reached the end of the video after selecting {} of {requested_frames} requested frames",
+        indices.len()
+    );
+    anyhow::ensure!(
+        !indices.is_empty(),
+        "Failed to decode any frames, check for video corruption"
     );
 
-    let num_frames_decoded = sampled_timestamps.len();
+    let (frames, indices) = if config.strict {
+        let frames = video
+            .decode_with(&indices, None, &limits, RGB_CONVERSION)
+            .map_err(|error| video_decode_error(error, libvpx_available()))?;
+        (frames, indices)
+    } else {
+        // Keeps the frames that decoded. A frame that fails takes the
+        // requested frames after it with it, up to the next key frame.
+        let kept = video
+            .decode_lenient(&indices, None, &limits, RGB_CONVERSION)
+            .map_err(|error| video_decode_error(error, libvpx_available()))?;
+        if let Some(error) = &kept.first_failure {
+            tracing::debug!(
+                %error,
+                dropped = kept.dropped,
+                "Skipping video frames that failed to decode"
+            );
+        }
+        (kept.frames, kept.indices)
+    };
+
+    let num_frames_decoded = frames.frame_count();
     anyhow::ensure!(
         num_frames_decoded > 0,
         "Failed to decode any frames, check for video corruption"
     );
-    all_frames.truncate(num_frames_decoded * frame_size);
+    anyhow::ensure!(
+        num_frames_decoded == indices.len(),
+        "The decoder returned {num_frames_decoded} frames for {} frame indices",
+        indices.len()
+    );
+    let sampled_timestamps = indices
+        .iter()
+        .map(|&index| sample_timestamp(frame_times[index as usize], info.start_time))
+        .collect();
 
-    let shape = (num_frames_decoded, height as usize, width as usize, 3);
-    let array = Array4::from_shape_vec(shape, all_frames)?;
+    let shape = (num_frames_decoded, frames.height(), frames.width(), 3);
+    let array = Array4::from_shape_vec(shape, frames.into_rgb())?;
     let mut decoded: DecodedMediaData = array.try_into()?;
     decoded.tensor_info.metadata = Some(DecodedMediaMetadata::Video(VideoMetadata {
         source_fps,
-        source_duration: source_timing.duration_secs,
+        source_duration,
         sampled_timestamps,
     }));
     Ok(decoded)
@@ -579,21 +374,27 @@ mod tests {
     use super::*;
     use dynamo_model_card::media_config::VideoDecoderLimits;
     use rstest::rstest;
-    use video_rs::Location;
 
-    /// Load test video and parse expected dimensions from filename.
-    /// Filename format: "{resolution}_{frames}.mp4" (e.g., "240p_10.mp4" -> 320x240, 10 frames)
-    /// Fixtures are VP9-in-mp4: the in-tree ffmpeg only decodes a narrow
-    /// allowlist (VP8/VP9), so H.264 fixtures would not decode. Regenerate with
-    /// `ffmpeg -f lavfi -i testsrc2=size=WxH:rate=1 -frames:v N -c:v libvpx-vp9 -g 1 -strict -2 {resolution}_{frames}.mp4`.
-    fn load_test_video(filename: &str) -> (EncodedMediaData, u32, u32, u32) {
-        let path = format!(
+    fn media_path(filename: &str) -> String {
+        format!(
             "{}/../llm/tests/data/media/{}",
             env!("CARGO_MANIFEST_DIR"),
             filename
-        );
-        let bytes =
-            std::fs::read(&path).unwrap_or_else(|_| panic!("Failed to read test video: {}", path));
+        )
+    }
+
+    fn read_media(filename: &str) -> Vec<u8> {
+        let path = media_path(filename);
+        std::fs::read(&path).unwrap_or_else(|_| panic!("Failed to read test video: {}", path))
+    }
+
+    /// Load test video and parse expected dimensions from filename.
+    /// Filename format: "{resolution}_{frames}.mp4" (e.g., "240p_10.mp4" -> 320x240, 10 frames)
+    /// Fixtures are VP9-in-mp4: the frontend only decodes a narrow
+    /// allowlist (VP8/VP9), so H.264 fixtures would not decode. Regenerate with
+    /// `ffmpeg -f lavfi -i testsrc2=size=WxH:rate=1 -frames:v N -c:v libvpx-vp9 -g 1 -strict -2 {resolution}_{frames}.mp4`.
+    fn load_test_video(filename: &str) -> (EncodedMediaData, u32, u32, u32) {
+        let bytes = read_media(filename);
 
         let parts: Vec<&str> = filename.strip_suffix(".mp4").unwrap().split('_').collect();
         let resolution = parts[0];
@@ -614,60 +415,22 @@ mod tests {
         (encoded, width, height, frames)
     }
 
-    fn decode_reference_with_video_rs(
-        bytes: &[u8],
-        requested_frames: u64,
-    ) -> Result<(Vec<u8>, Vec<f64>)> {
-        let mut mem_file = MemFile::create("video", CreateOptions::new().allow_sealing(true))?;
-        mem_file.write_all(bytes)?;
-        mem_file.add_seals(Seal::Write | Seal::Shrink | Seal::Grow)?;
-        let location = Location::File(format!("/proc/self/fd/{}", mem_file.as_raw_fd()).into());
-        let mut decoder = video_rs::decode::Decoder::new(location)?;
-        let target_times = get_target_times(
-            requested_frames,
-            decoder.duration()?.as_secs() as f64,
-            decoder.frame_rate() as f64,
-        )?;
-        let (width, height) = decoder.size();
-        let frame_size = width as usize * height as usize * 3;
-        let mut frames = vec![0; requested_frames as usize * frame_size];
-        let mut sampled_timestamps = Vec::with_capacity(requested_frames as usize);
-        let mut target_index = 0;
-        let time_base = decoder.time_base();
+    fn video_metadata(decoded: DecodedMediaData) -> VideoMetadata {
+        let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
+            panic!("missing video metadata");
+        };
+        metadata
+    }
 
-        for result in decoder.decode_raw_iter() {
-            let frame = result?;
-            let timestamp = get_frame_timestamp(&frame, time_base)?;
-            if timestamp < target_times[target_index].as_secs() as f64 {
-                continue;
-            }
-            let output = &mut frames[target_index * frame_size..(target_index + 1) * frame_size];
-            copy_rgb_frame(&frame, output)?;
-            sampled_timestamps.push(timestamp);
-            target_index += 1;
-            if target_index == target_times.len() {
-                break;
-            }
-        }
-
-        anyhow::ensure!(
-            target_index == target_times.len(),
-            "video-rs reference decoded {target_index} of {requested_frames} requested frames"
+    /// A decode failure that the media loader answers with a 400: not
+    /// classified as a host fault.
+    fn assert_client_error(error: &anyhow::Error) {
+        assert!(
+            error
+                .chain()
+                .all(|cause| cause.downcast_ref::<DynamoError>().is_none()),
+            "classified as a host fault: {error:#}"
         );
-        Ok((frames, sampled_timestamps))
-    }
-
-    #[test]
-    fn test_select_video_duration_uses_frame_count_when_pts_collapse() {
-        assert_eq!(select_video_duration_secs(0.0, None, 2.0, 3.0), 3.0);
-        assert_eq!(select_video_duration_secs(0.0, Some(0.5), 2.0, 3.0), 3.0);
-    }
-
-    #[test]
-    fn test_select_video_duration_does_not_override_pts_extent_with_frame_rate_estimate() {
-        // A known variable-rate extent is more reliable than a contradictory
-        // stream frame-rate estimate.
-        assert_eq!(select_video_duration_secs(2.0, Some(2.25), 2.0, 10.0), 2.25);
     }
 
     #[test]
@@ -683,14 +446,10 @@ mod tests {
 
     #[test]
     fn test_unsupported_codec_error_is_actionable() {
-        // H.264 fixture: the in-tree FFmpeg decodes only VP8/VP9, so opening
-        // must fail -- and with the re-encode guidance, not ffmpeg's bare
-        // "Decoder not found".
-        let path = format!(
-            "{}/../llm/tests/data/media/triangle_240p_10_h264.mp4",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let bytes = std::fs::read(&path).expect("h264 fixture must exist");
+        // H.264 fixture: the frontend decodes only VP8/VP9, so opening
+        // must fail -- and with the re-encode guidance, not a bare
+        // "codec not accepted".
+        let bytes = read_media("triangle_240p_10_h264.mp4");
         let encoded = EncodedMediaData {
             bytes,
             b64_encoded: false,
@@ -707,6 +466,31 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("VP8/VP9"), "no codec guidance in: {msg}");
         assert!(msg.contains("libvpx-vp9"), "no re-encode hint in: {msg}");
+    }
+
+    /// H.264 and H.265 are refused from the container alone, strict or not,
+    /// as the client's fault (HTTP 400 through the media loader).
+    #[test]
+    fn test_h264_and_h265_are_client_errors() {
+        for (filename, codec) in [
+            ("triangle_240p_10_h264.mp4", "H.264"),
+            ("triangle_240p_10_h265.mp4", "HEVC"),
+        ] {
+            for strict in [false, true] {
+                let decoder = VideoDecoder {
+                    num_frames: Some(2),
+                    strict,
+                    ..Default::default()
+                };
+                let error = decoder
+                    .decode(EncodedMediaData::from_bytes(read_media(filename)))
+                    .expect_err("only VP8 and VP9 decode");
+                assert_client_error(&error);
+                let msg = format!("{error:#}");
+                assert!(msg.contains(codec), "{filename}: {msg}");
+                assert!(msg.contains("libvpx-vp9"), "{filename}: {msg}");
+            }
+        }
     }
 
     #[test]
@@ -841,36 +625,55 @@ mod tests {
         assert_eq!(decoded.tensor_info.dtype, DataType::UINT8);
     }
 
+    /// The metadata of a sampled decode, exactly. The values follow from the
+    /// sampling rule on a 10 s clip at 1 fps: five targets from 0 to 8.999 s,
+    /// each taking the first frame at or after it. They are not taken from a
+    /// run of the FFmpeg decoder, which no longer builds here.
     #[test]
-    fn test_sampled_decode_matches_video_rs() {
-        use dynamo_memory::actions::Slice;
-
+    fn test_sampled_decode_reports_exact_metadata() {
         let (encoded_data, ..) = load_test_video("240p_10.mp4");
-        let bytes = encoded_data.into_bytes().unwrap();
-        let requested_frames = 5;
         let decoder: VideoDecoder = serde_json::from_value(serde_json::json!({
-            "num_frames": requested_frames,
+            "num_frames": 5,
             "strict": true,
         }))
         .unwrap();
 
-        let decoded = decoder
-            .decode(EncodedMediaData::from_bytes(bytes.clone()))
-            .unwrap();
-        let (reference_frames, reference_timestamps) =
-            decode_reference_with_video_rs(&bytes, requested_frames).unwrap();
+        let decoded = decoder.decode(encoded_data).unwrap();
 
-        let decoded_frames = unsafe { decoded.data.as_slice().unwrap() };
-        assert_eq!(decoded_frames, reference_frames);
-        let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
-            panic!("missing video metadata");
+        assert_eq!(decoded.tensor_info.shape, vec![5, 240, 320, 3]);
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.source_fps, 1.0);
+        assert_eq!(metadata.source_duration, 10.0);
+        assert_eq!(metadata.sampled_timestamps, vec![0.0, 3.0, 5.0, 7.0, 9.0]);
+    }
+
+    /// One frame is the frame in the middle of the clip, not the first one:
+    /// the first frame at or after half of (3 s - one frame - 1 ms).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_decode_video_single_frame_is_mid_clip() {
+        let decoder = VideoDecoder {
+            num_frames: Some(1),
+            ..Default::default()
         };
-        assert_eq!(metadata.sampled_timestamps, reference_timestamps);
+
+        let decoded = decoder
+            .decode(EncodedMediaData::from_bytes(read_media(
+                "webm_nonzero_start_6.webm",
+            )))
+            .unwrap();
+
+        assert_eq!(decoded.tensor_info.shape, vec![1, 224, 224, 3]);
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.source_fps, 2.0);
+        assert_eq!(metadata.source_duration, 3.0);
+        assert_eq!(metadata.sampled_timestamps, vec![1.5]);
     }
 
     #[test]
     fn test_sample_error_respects_strict_mode() {
-        // Two 16x16 frames followed by two 32x32 frames trigger swscale's InputChanged error.
+        // Two 16x16 frames followed by two 32x32 frames: the last two are not
+        // the size the container declares, so they fail to decode.
         let path = format!(
             "{}/../llm/tests/data/media/dynamic_resolution_4.mp4",
             env!("CARGO_MANIFEST_DIR")
@@ -893,30 +696,10 @@ mod tests {
 
         let error = decoder(true)
             .decode(EncodedMediaData::from_bytes(bytes))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("FFmpeg RGB conversion error"), "{error}");
-    }
-
-    #[test]
-    fn test_timestamp_error_respects_strict_mode() {
-        let frame = ffmpeg_next::frame::Video::empty();
-        let time_base = Rational::new(1, 1);
-        let decoder = |strict| VideoDecoder {
-            strict,
-            ..Default::default()
-        };
-
-        assert!(
-            get_sample_timestamp(&decoder(false), &frame, time_base)
-                .unwrap()
-                .is_none()
-        );
-
-        let error = get_sample_timestamp(&decoder(true), &frame, time_base)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("FFmpeg frame timestamp error"), "{error}");
+            .unwrap_err();
+        assert_client_error(&error);
+        let error = format!("{error:#}");
+        assert!(error.contains("failed to decode the video"), "{error}");
     }
 
     #[rstest]
@@ -1002,6 +785,65 @@ mod tests {
         );
     }
 
+    /// The targets keep the microsecond grid `video-rs` held them on: a
+    /// third of a second is 333333 microseconds, below the nearest `f32`.
+    #[test]
+    fn test_target_times_keep_the_microsecond_grid() {
+        let third = Time::from_secs(1.0 / 3.0);
+        assert_eq!(third, Time(333_333));
+        assert!(third.as_secs() < 1.0 / 3.0);
+        // Half of (3 s - one frame at 2 fps - 1 ms).
+        let middle = get_target_times(1, 3.0, 2.0).unwrap();
+        assert_eq!(middle, vec![Time(1_249_500)]);
+        assert_eq!(middle[0].as_secs(), 1.2495);
+    }
+
+    /// For each target in turn, the first frame at or after it, in times
+    /// from the first frame; a frame serves one target only.
+    #[test]
+    fn test_select_frames_takes_the_first_frame_at_or_after_each_target() {
+        // Six frames at 2 fps, the first shown at 5 s: 3 s of video.
+        let frame_times = [5.0, 5.5, 6.0, 6.5, 7.0, 7.5];
+        let select = |requested| {
+            let targets = get_target_times(requested, 3.0, 2.0).unwrap();
+            select_frames(&frame_times, 5.0, &targets)
+        };
+        // Targets 0, 1.2495 and 2.499 s.
+        assert_eq!(select(3), [0, 3, 5]);
+        assert_eq!(select(1), [3]);
+        assert_eq!(select(6), [0, 1, 2, 3, 4, 5]);
+
+        // Targets past the last frame select nothing: the frames run out.
+        let late = [Time::from_secs(0.0), Time::from_secs(4.0)];
+        assert_eq!(select_frames(&frame_times, 5.0, &late), [0]);
+        // Two targets before the same frame take that frame and the next.
+        let close = [Time::from_secs(0.1), Time::from_secs(0.2)];
+        assert_eq!(select_frames(&frame_times, 5.0, &close), [1, 2]);
+    }
+
+    /// Times are rounded to `f32` from the crate's `f64` seconds: the nearest
+    /// `f32`. The FFmpeg decoder multiplied integer ticks by an `f32` time
+    /// base, which can land one `f32` step away. 10 ms in a Matroska file
+    /// (1 ms ticks) is such a time.
+    #[test]
+    fn test_sample_timestamp_is_the_nearest_f32() {
+        let now = sample_timestamp(0.010, 0.0);
+        assert_eq!(now, f64::from(0.010_f32));
+        let before = f64::from(10.0_f32 * (1.0_f32 / 1000.0_f32));
+        assert_eq!(
+            (before as f32).to_bits() - (now as f32).to_bits(),
+            1,
+            "{before} vs {now}"
+        );
+
+        // Both times are rounded before the subtraction, as before.
+        assert_eq!(sample_timestamp(5.5, 5.0), 0.5);
+        assert_eq!(
+            sample_timestamp(5.1, 5.0),
+            f64::from(5.1_f32) - f64::from(5.0_f32)
+        );
+    }
+
     #[test]
     fn test_with_runtime_limit_enforcement() {
         let server_limits = VideoDecoderLimits {
@@ -1033,32 +875,301 @@ mod tests {
         assert_eq!(merged.fps, Some(60.0));
     }
 
+    /// Only the crate's `Internal` is a host fault (HTTP 500). The other
+    /// kinds are the client's video and stay unclassified, so the media
+    /// loader answers 400 with its fixed public message.
     #[rstest]
-    #[case(ffmpeg_next::Error::Other { errno: libc::ENOMEM }, true)]
-    #[case(ffmpeg_next::Error::Other { errno: libc::EMFILE }, true)]
-    #[case(ffmpeg_next::Error::Other { errno: libc::EIO }, false)]
-    #[case(ffmpeg_next::Error::Bug, true)]
-    #[case(ffmpeg_next::Error::InvalidData, false)]
-    #[case(ffmpeg_next::Error::DecoderNotFound, false)]
-    #[case(ffmpeg_next::Error::Other { errno: libc::EINVAL }, false)]
-    fn test_ffmpeg_host_fault_classification(
-        #[case] error: ffmpeg_next::Error,
-        #[case] host_fault: bool,
-    ) {
-        let classified = ffmpeg_host_fault("decode a frame", &error);
-        assert_eq!(classified.is_some(), host_fault, "{error:?}");
-        if let Some(classified) = classified {
-            let dynamo_error = classified
-                .downcast_ref::<DynamoError>()
-                .expect("host fault is classified");
-            assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
+    #[case("internal", true)]
+    #[case("unsupported", false)]
+    #[case("limit_exceeded", false)]
+    #[case("invalid_input", false)]
+    fn test_crate_error_classification(#[case] kind: &str, #[case] host_fault: bool) {
+        let error = || match kind {
+            "internal" => MmError::internal("the cause"),
+            "unsupported" => MmError::unsupported("the cause"),
+            "limit_exceeded" => MmError::limit_exceeded("the cause"),
+            _ => MmError::invalid_input("the cause"),
+        };
+        for classified in [video_open_error(error()), video_decode_error(error(), true)] {
+            let dynamo_error = classified.downcast_ref::<DynamoError>();
+            assert_eq!(dynamo_error.is_some(), host_fault, "{kind}: {classified:#}");
+            if let Some(dynamo_error) = dynamo_error {
+                assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
+            }
+            // The cause stays in the message, for the log.
+            assert!(
+                format!("{classified:#}").contains("the cause"),
+                "{classified:#}"
+            );
         }
-        // The open path keeps its codec hint for media errors.
-        let opened = video_open_error(error);
+    }
+
+    /// The crate reports a missing libvpx as an unsupported video. That is
+    /// the host's fault, so it is a 500, and only for that kind of error.
+    #[test]
+    fn test_missing_libvpx_is_a_host_fault() {
+        let missing = || MmError::unsupported("CPU decoding is not available");
+        let error = video_decode_error(missing(), false);
+        let dynamo_error = error.downcast_ref::<DynamoError>().expect("host fault");
+        assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
+        assert_client_error(&video_decode_error(missing(), true));
+        assert_client_error(&video_decode_error(
+            MmError::invalid_input("malformed"),
+            false,
+        ));
+    }
+
+    /// Bytes that are no video are the client's fault, strict or not.
+    #[test]
+    fn test_not_a_video_is_a_client_error() {
+        for bytes in [&b""[..], b"not a video", &[0u8; 64]] {
+            for strict in [false, true] {
+                let decoder = VideoDecoder {
+                    strict,
+                    ..Default::default()
+                };
+                let error = decoder
+                    .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
+                    .expect_err("not a video");
+                assert_client_error(&error);
+            }
+        }
+    }
+
+    /// Only 8-bit 4:2:0 video decodes: 10-bit (VP9 profile 2) and 4:4:4
+    /// (profile 1) are refused as the client's fault. Fixtures (FFmpeg 6.1.1):
+    /// `ffmpeg -f lavfi -i testsrc2=size=16x16:rate=2 -frames:v 2 -c:v libvpx-vp9
+    /// -pix_fmt {yuv420p10le,yuv444p} -g 1 -an -fflags +bitexact -strict -2 out.mp4`.
+    #[test]
+    fn test_only_8_bit_420_video_decodes() {
+        for filename in ["vp9_10bit_2.mp4", "vp9_444_2.mp4"] {
+            for strict in [false, true] {
+                let error = decode_all(read_media(filename), strict).expect_err(filename);
+                assert_client_error(&error);
+                let error = format!("{error:#}");
+                assert!(error.contains("8-bit 4:2:0"), "{filename}: {error}");
+            }
+        }
+    }
+
+    /// Eight 16x16 frames at 2 fps with a key frame every four, index first.
+    /// Fixture (FFmpeg 6.1.1): `ffmpeg -f lavfi -i testsrc2=size=16x16:rate=2
+    /// -frames:v 8 -c:v libvpx-vp9 -g 4 -keyint_min 4 -lag-in-frames 0
+    /// -auto-alt-ref 0 -pix_fmt yuv420p -an -movflags +faststart -fflags +bitexact
+    /// -strict -2 vp9_gop4_faststart_8.mp4`.
+    const GOP_VIDEO: &str = "vp9_gop4_faststart_8.mp4";
+    /// Where each packet of [`GOP_VIDEO`] is and how long it is
+    /// (`ffprobe -show_packets`). Packets 0 and 4 are the key frames.
+    const GOP_PACKETS: [(usize, usize); 8] = [
+        (830, 265),
+        (1095, 53),
+        (1148, 41),
+        (1189, 32),
+        (1221, 283),
+        (1504, 22),
+        (1526, 16),
+        (1542, 29),
+    ];
+    const GOP_FRAME_BYTES: usize = 16 * 16 * 3;
+
+    /// Decode every frame, with no allocation limit.
+    fn decode_all(bytes: Vec<u8>, strict: bool) -> Result<DecodedMediaData> {
+        let decoder = VideoDecoder {
+            limits: VideoDecoderLimits { max_alloc: None },
+            strict,
+            ..Default::default()
+        };
+        decoder.decode(EncodedMediaData::from_bytes(bytes))
+    }
+
+    fn rgb(decoded: &DecodedMediaData) -> Vec<u8> {
+        use dynamo_memory::actions::Slice;
+        // SAFETY: the test owns the decoded buffer and nothing writes to it.
+        unsafe { decoded.data.as_slice().unwrap() }.to_vec()
+    }
+
+    /// Not strict, a packet that fails to decode drops the frames from it up
+    /// to the next key frame, and decoding goes on there. Each frame kept is
+    /// the frame the sound video gives. The FFmpeg decoder dropped one frame
+    /// for each failure and decoded the rest of the group from stale
+    /// references. Strict, the decode fails as the client's fault.
+    #[test]
+    fn test_lenient_decode_drops_frames_up_to_the_next_key_frame() {
+        let sound = read_media(GOP_VIDEO);
+        assert_eq!(sound.len(), GOP_PACKETS[7].0 + GOP_PACKETS[7].1);
+        let whole = decode_all(sound.clone(), true).unwrap();
+        assert_eq!(whole.tensor_info.shape, vec![8, 16, 16, 3]);
+        let whole_rgb = rgb(&whole);
+        let whole_times = video_metadata(whole).sampled_timestamps;
+        assert_eq!(whole_times, vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]);
+
+        // (the packet damaged, whether only its first byte, the frames kept)
+        let cases: [(usize, bool, &[usize]); 4] = [
+            // An inter frame of the first group: the header is refused before
+            // libvpx sees it, or libvpx refuses the frame.
+            (1, true, &[0, 4, 5, 6, 7]),
+            (1, false, &[0, 4, 5, 6, 7]),
+            // An inter frame of the last group: no key frame follows.
+            (5, true, &[0, 1, 2, 3, 4]),
+            // The first key frame: its whole group goes.
+            (0, true, &[4, 5, 6, 7]),
+        ];
+        for (packet, first_byte_only, kept) in cases {
+            let (offset, len) = GOP_PACKETS[packet];
+            let mut damaged = sound.clone();
+            if first_byte_only {
+                damaged[offset] = 0;
+            } else {
+                damaged[offset + 5..offset + len].fill(0);
+            }
+            let why = format!("packet {packet}, first byte only: {first_byte_only}");
+
+            let decoded = decode_all(damaged.clone(), false).unwrap();
+            assert_eq!(
+                decoded.tensor_info.shape,
+                vec![kept.len(), 16, 16, 3],
+                "{why}"
+            );
+            let kept_rgb: Vec<u8> = kept
+                .iter()
+                .flat_map(|&frame| {
+                    whole_rgb[frame * GOP_FRAME_BYTES..(frame + 1) * GOP_FRAME_BYTES].to_vec()
+                })
+                .collect();
+            assert!(rgb(&decoded) == kept_rgb, "{why}: frames differ");
+            let metadata = video_metadata(decoded);
+            let kept_times: Vec<f64> = kept.iter().map(|&frame| whole_times[frame]).collect();
+            assert_eq!(metadata.sampled_timestamps, kept_times, "{why}");
+            // The source is described whole, whatever was kept.
+            assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 4.0));
+
+            let error = decode_all(damaged, true).expect_err("strict");
+            assert_client_error(&error);
+        }
+    }
+
+    /// Not strict, an MP4 whose media data is cut short gives the frames
+    /// before the cut when its index comes first. Strict, or cut inside the
+    /// index, or with the index after the media data, it is refused as the
+    /// client's fault.
+    #[test]
+    fn test_truncated_mp4_keeps_the_frames_before_the_cut_unless_strict() {
+        let sound = read_media(GOP_VIDEO);
+        let mut cut = sound.clone();
+        cut.truncate(GOP_PACKETS[6].0 + 4);
+
+        let decoded = decode_all(cut.clone(), false).unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![6, 16, 16, 3]);
+        let metadata = video_metadata(decoded);
         assert_eq!(
-            opened.downcast_ref::<DynamoError>().is_some(),
-            host_fault,
-            "{opened:#}"
+            metadata.sampled_timestamps,
+            vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
         );
+        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 4.0));
+        assert_client_error(&decode_all(cut, true).expect_err("strict"));
+
+        // Cut inside the `moov` box.
+        let mut no_index = sound;
+        no_index.truncate(400);
+        // `moov` after the media data: the cut takes the index.
+        let mut index_last = read_media("triangle_240p_10.mp4");
+        index_last.truncate(index_last.len() - 100);
+        for bytes in [no_index, index_last] {
+            for strict in [false, true] {
+                let error = decode_all(bytes.clone(), strict).expect_err("no index");
+                assert_client_error(&error);
+            }
+        }
+    }
+
+    /// A WebM file cut inside its clusters is refused, strict or not.
+    #[test]
+    fn test_truncated_webm_is_refused() {
+        let mut cut = read_media("webm_nonzero_start_6.webm");
+        cut.truncate(cut.len() - 2000);
+        for strict in [false, true] {
+            let error = decode_all(cut.clone(), strict).expect_err("cut WebM");
+            assert_client_error(&error);
+        }
+    }
+
+    /// The MP4 parser refuses what it does not follow, and the decoder has
+    /// frame-size limits that `max_alloc` does not lift. FFmpeg opened both
+    /// files below.
+    #[test]
+    fn test_mp4_outside_the_parser_and_the_limits_is_refused() {
+        let sound = read_media(GOP_VIDEO);
+
+        // An edit list that plays the media at twice its rate.
+        let mut fast = sound.clone();
+        let elst = fast.windows(4).position(|w| w == b"elst").unwrap();
+        // version and flags, entry count, duration, media time, then the rate.
+        let rate = elst + 4 + 4 + 4 + 4 + 4;
+        assert_eq!(fast[rate..rate + 4], [0, 1, 0, 0]);
+        fast[rate + 1] = 2;
+
+        // A sample entry that declares 8200x16 frames: over the 8192 limit.
+        let mut wide = sound;
+        let entry = wide.windows(4).position(|w| w == b"vp09").unwrap();
+        let width = entry + 4 + 24;
+        assert_eq!(wide[width..width + 4], [0, 16, 0, 16]);
+        wide[width..width + 2].copy_from_slice(&8200u16.to_be_bytes());
+
+        for (bytes, cause) in [(fast, "rate other than 1"), (wide, "8192x8192")] {
+            for strict in [false, true] {
+                let error = decode_all(bytes.clone(), strict).expect_err(cause);
+                assert_client_error(&error);
+                let error = format!("{error:#}");
+                assert!(error.contains(cause), "{error}");
+            }
+        }
+    }
+
+    /// The frame rate is the one the container declares, rounded to `f32`.
+    /// For WebM it is one frame per `DefaultDuration`, as written: FFmpeg
+    /// reduced that to a fraction of small integers, so the FFmpeg decoder
+    /// reported 60.0 for a `DefaultDuration` of 16,666,666 ns.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_webm_frame_rate_is_the_declared_one() {
+        let mut bytes = read_media("webm_nonzero_start_6.webm");
+        // The video track's DefaultDuration: 500,000,000 ns.
+        assert_eq!(
+            bytes[313..321],
+            [0x23, 0xe3, 0x83, 0x84, 0x1d, 0xcd, 0x65, 0x00]
+        );
+        bytes[317..321].copy_from_slice(&16_666_666u32.to_be_bytes());
+        let decoder = VideoDecoder {
+            num_frames: Some(1),
+            ..Default::default()
+        };
+
+        let decoded = decoder.decode(EncodedMediaData::from_bytes(bytes)).unwrap();
+
+        let metadata = video_metadata(decoded);
+        assert_eq!(
+            metadata.source_fps,
+            f64::from((1e9_f64 / 16_666_666.0) as f32)
+        );
+        assert_ne!(metadata.source_fps, 60.0);
+    }
+
+    /// Timestamps of a 10 fps MP4 (10240 ticks a second) are the nearest
+    /// `f32` to each frame's time. The FFmpeg decoder multiplied the tick
+    /// count by an `f32` time base, which is one `f32` step above for frame 9.
+    #[test]
+    fn test_mp4_timestamps_are_the_nearest_f32() {
+        let decoded = decode_all(read_media("triangle_240p_10.mp4"), true).unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![10, 240, 320, 3]);
+        let metadata = video_metadata(decoded);
+        assert_eq!((metadata.source_fps, metadata.source_duration), (10.0, 1.0));
+        let nearest: Vec<f64> = (0..10)
+            .map(|frame| f64::from((f64::from(frame) / 10.0) as f32))
+            .collect();
+        assert_eq!(metadata.sampled_timestamps, nearest);
+
+        let before = 9216.0_f32 * (1.0_f32 / 10240.0_f32);
+        assert_eq!(metadata.sampled_timestamps[9], f64::from(0.9_f32));
+        assert_eq!(before.to_bits() - 0.9_f32.to_bits(), 1, "{before}");
     }
 }

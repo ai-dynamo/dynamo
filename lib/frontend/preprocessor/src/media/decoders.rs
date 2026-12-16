@@ -49,6 +49,10 @@ pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
     if let Some(image) = &decoder.image {
         image::warn_if_libjpeg_unavailable(image);
     }
+    #[cfg(feature = "media-ffmpeg")]
+    if decoder.video.is_some() {
+        video::warn_if_libvpx_unavailable();
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
