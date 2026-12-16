@@ -5,6 +5,10 @@ title: Deploy the Pool Relay
 subtitle: Discover existing workers and publish endpoint-local KV pool facts from Kubernetes
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 **Experimental.** Deploy NVIDIA Dynamo's Pool Relay (formerly KV DC Relay) alongside existing inference workers.
 The Relay uses the shared Dynamo runtime and universal publisher; it does not serve inference
 requests or choose a destination data center. For the producer model, see
@@ -164,8 +168,10 @@ spec:
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
   move such a relay to `globalDiscovery`, remove those entries from its `podTemplate` in the same
-  change. While one remains, `Ready` is `False` with reason `InvalidConfiguration`, and the operator
-  applies none of the change: the running Relay and its Service stay as they were.
+  change. While one remains, `Ready` is `False` with reason `InvalidConfiguration`. If the spec has
+  no other error, the operator applies none of the change: the running Relay and its Service stay
+  as they were. Otherwise it deletes the Relay's Deployment and Service, as it does for any other
+  invalid spec.
 - Adding, changing, or removing `globalDiscovery` restarts the Relay's Pods.
 - `Ready` reports the Relay's listeners, not its registration. The Relay's health field
   `routing_pool_unregistered_reason` says why the pool is not registered; see

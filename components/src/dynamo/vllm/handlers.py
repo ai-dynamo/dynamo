@@ -6,6 +6,7 @@ import base64
 import binascii
 import functools
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -151,6 +152,21 @@ from .state_agent import state_agent_settings
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 _FULL_VOCAB_LOGPROBS_SENTINEL = 2**32 - 1
+
+
+_BUILD_TOK_PARAMS_ACCEPTS_DEFAULT: dict[type[Any], bool] = {}
+
+
+def _build_tok_params_accepts_default(cls: type[Any]) -> bool:
+    """Return whether ``cls.build_tok_params`` accepts ``default_tok_params`` (vLLM 0.35+)."""
+    accepted = _BUILD_TOK_PARAMS_ACCEPTS_DEFAULT.get(cls)
+    if accepted is None:
+        accepted = (
+            "default_tok_params"
+            in inspect.signature(getattr(cls, "build_tok_params")).parameters
+        )
+        _BUILD_TOK_PARAMS_ACCEPTS_DEFAULT[cls] = accepted
+    return accepted
 
 
 # Marker set by the Rust conditional-disagg bypass path. When present on a
@@ -771,9 +787,11 @@ def build_sampling_params(
         sampling_params.prompt_logprobs = prompt_logprobs
         explicit_cache_setting = sampling_options.get(
             "skip_reading_prefix_cache",
-            extra_args.get("skip_reading_prefix_cache")
-            if isinstance(extra_args, dict)
-            else None,
+            (
+                extra_args.get("skip_reading_prefix_cache")
+                if isinstance(extra_args, dict)
+                else None
+            ),
         )
         sampling_params.skip_reading_prefix_cache = (
             True if explicit_cache_setting is None else explicit_cache_setting
@@ -1315,7 +1333,19 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.runtime.shutdown()
         os._exit(1)
 
-    def _shutdown_on_engine_dead(self, e: EngineDeadError) -> NoReturn:
+    def _shutdown_on_engine_dead(
+        self, e: EngineDeadError, request_id: Optional[str] = None
+    ) -> NoReturn:
+        # Planned shutdown stops the engine on purpose: fail the in-flight request
+        # and let graceful shutdown exit the process, not an exit with code 1.
+        if self.shutdown_event is not None and self.shutdown_event.is_set():
+            logger.warning(
+                "vLLM EngineDeadError for request %s while worker shutdown is in "
+                "progress: %s",
+                request_id,
+                e,
+            )
+            raise EngineShutdown("Engine was shut down during generation.") from e
         logger.error(f"vLLM EngineDeadError: {e}")
         self._shutdown_worker()
 
@@ -3670,10 +3700,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     yield out
 
         except EngineDeadError as e:
-            logger.error(f"vLLM EngineDeadError: {e}")
-            logger.warning("Initiating Dynamo Runtime shutdown.")
-            self.runtime.shutdown()
-            os._exit(1)
+            self._shutdown_on_engine_dead(e, request_id)
 
 
 class DecodeWorkerHandler(BaseWorkerHandler):
@@ -3727,9 +3754,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         first_token = True
         first_token_output_seen = False
         nvtx_stages = _nvtx.handler_stages(
-            "decode"
-            if self.config.disaggregation_mode == DisaggregationMode.DECODE
-            else "aggregated",
+            (
+                "decode"
+                if self.config.disaggregation_mode == DisaggregationMode.DECODE
+                else "aggregated"
+            ),
             request_id,
         )
         try:
@@ -4280,10 +4309,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             response_placeholders = None
                         yield tok
                 except EngineDeadError as e:
-                    logger.error(f"vLLM EngineDeadError: {e}")
-                    logger.warning("Initiating Dynamo Runtime shutdown.")
-                    self.runtime.shutdown()
-                    os._exit(1)
+                    self._shutdown_on_engine_dead(e, request_id)
                 finally:
                     if artifact_session is not None:
                         artifact_session.close()
@@ -4395,10 +4421,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         previous_text_per_choice[output_idx] = output.text
 
             except EngineDeadError as e:
-                logger.error(f"vLLM EngineDeadError: {e}")
-                logger.warning("Initiating Dynamo Runtime shutdown.")
-                self.runtime.shutdown()
-                os._exit(1)
+                self._shutdown_on_engine_dead(e, request_id)
 
 
 class PrefillWorkerHandler(BaseWorkerHandler):
@@ -4602,52 +4625,49 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 gen = self._generate_with_lora_admission_lock(
                     lora_request, create_engine_generator
                 )
+
+                async for res in gen:
+                    if nvtx_stages.first_output_pending:
+                        nvtx_stages.first_output()
+                    logger.debug(f"kv transfer params: {res.kv_transfer_params}")
+
+                    token_ids = res.outputs[0].token_ids if res.outputs else []
+
+                    output: Dict[str, Any] = {
+                        "token_ids": list(token_ids),
+                        "disaggregated_params": self._prefill_disaggregated_params(
+                            kv_protocol,
+                            res,
+                            multi_modal_data,
+                            mm_processor_kwargs,
+                        ),
+                        "completion_usage": BaseWorkerHandler._build_completion_usage(
+                            request_output=res,
+                        ),
+                    }
+                    # Parallel samples make the count unreliable; see generate_tokens.
+                    kv_cache_hit = (
+                        BaseWorkerHandler._kv_cache_hit_engine_data(res)
+                        if sampling_params.n == 1
+                        else {}
+                    )
+                    if kv_cache_hit:
+                        output["engine_data"] = {"kv_cache_hit": kv_cache_hit}
+
+                    # Log prefill completion with LoRA info
+                    self._log_with_lora_context(
+                        "Prefill completed for request {request_id}{lora_info}: "
+                        "generated {token_count} token(s), has_kv_params={has_kv_params}",
+                        request_id,
+                        lora_request,
+                        level="info" if lora_request else "debug",
+                        token_count=len(token_ids),
+                        has_kv_params=res.kv_transfer_params is not None,
+                    )
+
+                    yield output
             except EngineDeadError as e:
-                logger.error(f"vLLM EngineDeadError: {e}")
-                logger.warning("Initiating Dynamo Runtime shutdown.")
-                self.runtime.shutdown()
-                os._exit(1)
-
-            async for res in gen:
-                if nvtx_stages.first_output_pending:
-                    nvtx_stages.first_output()
-                logger.debug(f"kv transfer params: {res.kv_transfer_params}")
-
-                token_ids = res.outputs[0].token_ids if res.outputs else []
-
-                output: Dict[str, Any] = {
-                    "token_ids": list(token_ids),
-                    "disaggregated_params": self._prefill_disaggregated_params(
-                        kv_protocol,
-                        res,
-                        multi_modal_data,
-                        mm_processor_kwargs,
-                    ),
-                    "completion_usage": BaseWorkerHandler._build_completion_usage(
-                        request_output=res,
-                    ),
-                }
-                # Parallel samples make the count unreliable; see generate_tokens.
-                kv_cache_hit = (
-                    BaseWorkerHandler._kv_cache_hit_engine_data(res)
-                    if sampling_params.n == 1
-                    else {}
-                )
-                if kv_cache_hit:
-                    output["engine_data"] = {"kv_cache_hit": kv_cache_hit}
-
-                # Log prefill completion with LoRA info
-                self._log_with_lora_context(
-                    "Prefill completed for request {request_id}{lora_info}: "
-                    "generated {token_count} token(s), has_kv_params={has_kv_params}",
-                    request_id,
-                    lora_request,
-                    level="info" if lora_request else "debug",
-                    token_count=len(token_ids),
-                    has_kv_params=res.kv_transfer_params is not None,
-                )
-
-                yield output
+                self._shutdown_on_engine_dead(e, request_id)
 
     def _build_disaggregated_params(
         self, kv_transfer_params, embedding_params=None, expanded_prompt_token_ids=None
@@ -4843,10 +4863,18 @@ class EmbeddingWorkerHandler:
             conversations = (
                 list(chat_request.messages) if batched else [chat_request.messages]
             )
+            # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit default_tok_params;
+            # remove the 1-arg branch once they ship 0.35.
+            if _build_tok_params_accepts_default(type(chat_request)):
+                tok_params = chat_request.build_tok_params(
+                    model_config, renderer.default_chat_tok_params
+                )
+            else:
+                tok_params = chat_request.build_tok_params(model_config)
             _, engine_prompts = await renderer.render_chat_async(
                 conversations,
                 chat_params,
-                chat_request.build_tok_params(model_config),
+                tok_params,
             )
         except VLLMClientError as e:
             raise vllm_client_error_to_http_error(e) from e

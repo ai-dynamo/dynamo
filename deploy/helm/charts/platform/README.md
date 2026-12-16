@@ -215,17 +215,20 @@ relay's `podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD
 cluster to the new `clusterId` in the same edit. A `clusterId` without `$` reaches the Relay
 unchanged before and after the upgrade.
 
-To keep the pool's current name, reuse the cluster ID that the relay's Pods logged at startup:
+To keep the pool's current name, reuse the cluster ID that the relay's Pods logged at startup. List
+the relay's Pods, then print the startup line that each Pod's Relay container, `main`, logged:
 
 ```bash
 uid=$(kubectl get dynamopoolrelay -n <namespace> <name> -o jsonpath='{.metadata.uid}')
-kubectl logs -n <namespace> -l nvidia.com/relay-uid="$uid" --prefix --tail=-1 \
+kubectl get pods -n <namespace> -l nvidia.com/relay-uid="$uid" -o name
+kubectl logs -n <namespace> -l nvidia.com/relay-uid="$uid" -c main --prefix --tail=-1 \
   | grep 'Pool Relay started for cluster_id='
 ```
 
-Reuse it only if every Pod logged the same value and that value meets the rules above. A
-`clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed whenever the Pod was
-replaced, so there is no one name to keep.
+`--prefix` starts each line with the name of the Pod that logged it. Reuse the cluster ID only if
+every Pod that `kubectl get pods` lists has a line, and all lines show the same value that meets
+the rules above. A `clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed
+whenever the Pod was replaced, so there is no one name to keep.
 
 ##### LPX units-only deployment contract
 
@@ -763,9 +766,9 @@ probes, and ports unchanged and merges Dynamo defaults into each declared `runti
 **Affected:** New multinode DGDs that opt into sidecar mode.
 
 **Action:** None for existing workloads. To opt in, see the
-[SGLang](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes),
-[vLLM](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
-and [TensorRT-LLM](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes)
+[SGLang](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/sg-lang/sidecar#deploy-on-kubernetes),
+[vLLM](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/v-llm/sidecar#deploy-on-kubernetes),
+and [TensorRT-LLM](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/tensor-rt-llm/sidecar#deploy-on-kubernetes)
 sidecar guides.
 
 **Existing deployments:** No existing workload rolls. Components without a `runtime` init
