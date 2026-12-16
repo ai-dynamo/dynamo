@@ -403,6 +403,8 @@ impl PreparedRequest {
                     "remote_num_tokens".to_string(),
                     number_value(self.prompt_tokens.len() as f64),
                 ),
+                ("remote_blocks_expiry_time".to_string(), number_value(0.0)),
+                ("remote_lease_extension".to_string(), number_value(0.0)),
                 (
                     "remote_registration_generation".to_string(),
                     number_value(0.0),

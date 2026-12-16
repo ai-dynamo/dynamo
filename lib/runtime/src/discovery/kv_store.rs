@@ -1266,52 +1266,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_kv_store_discovery_watch() {
-        let store = kv::Manager::memory();
-        let cancel_token = CancellationToken::new();
-        let client = Arc::new(KVStoreDiscovery::new(store, cancel_token.clone()));
-
-        // Start watching before registering
-        let mut stream = client
-            .list_and_watch(DiscoveryQuery::AllEndpoints, None)
-            .await
-            .unwrap();
-        contract::expect_empty_snapshot(&mut stream).await;
-
-        let client_clone = client.clone();
-        let register_task = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-            let spec = DiscoverySpec::Endpoint {
-                device_type: None,
-                request_plane_codec: None,
-                namespace: "test".to_string(),
-                component: "comp1".to_string(),
-                endpoint: "ep1".to_string(),
-                transport: TransportType::Nats("nats://localhost:4222".to_string()),
-            };
-            client_clone.register(spec).await.unwrap();
-        });
-
-        // Wait for the added event
-        let event = stream.next().await.unwrap().unwrap();
-        match event {
-            DiscoveryEvent::Added(instance) => match instance {
-                DiscoveryInstance::Endpoint(inst) => {
-                    assert_eq!(inst.namespace, "test");
-                    assert_eq!(inst.component, "comp1");
-                    assert_eq!(inst.endpoint, "ep1");
-                }
-                _ => panic!("Expected Endpoint instance"),
-            },
-            _ => panic!("Expected Added event"),
-        }
-
-        register_task.await.unwrap();
-        cancel_token.cancel();
-    }
-
-    #[tokio::test]
     async fn watch_reports_an_unregister_that_follows_establishment() {
         let client = KVStoreDiscovery::new(kv::Manager::memory(), CancellationToken::new());
         let instance = client

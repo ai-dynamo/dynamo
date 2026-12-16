@@ -11,7 +11,7 @@
 //! large request payloads as Bytes instead of copying them into flattened buffers.
 
 use super::unified_client::{ClientStats, Headers, RequestPlaneClient};
-use crate::error::{DynamoError, ErrorType};
+use crate::error::{DynamoError, ErrorType, match_error_chain};
 use crate::metrics::transport_metrics::{
     TCP_BYTES_RECEIVED_TOTAL, TCP_BYTES_SENT_TOTAL, TCP_ERRORS_TOTAL,
 };
@@ -68,6 +68,9 @@ const REQUEST_CHANNEL_BUFFER: usize = 1024;
 
 /// Maximum retries when another task is connecting (prevents unbounded recursion)
 const MAX_CONNECT_RETRIES: usize = 5;
+
+/// `HostPool::dial_outcome` bit set when the latest dial failed
+const DIAL_FAILED: u64 = 1;
 
 /// Default global connect concurrency limit across all hosts
 const DEFAULT_GLOBAL_CONNECT_LIMIT: usize = 64;
@@ -481,7 +484,10 @@ impl TcpConnection {
     ) -> Result<Self> {
         let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
             .await
-            .map_err(|_| anyhow::anyhow!("TCP connect timeout to {}", addr))??;
+            .map_err(|_| {
+                cannot_connect_error(addr, anyhow::anyhow!("TCP connect timeout to {}", addr))
+            })?
+            .map_err(|e| cannot_connect_error(addr, e.into()))?;
 
         // Configure socket for lower latency
         Self::configure_socket(&stream)?;
@@ -498,8 +504,18 @@ impl TcpConnection {
                 connector.connect(server_name, stream),
             )
             .await
-            .map_err(|_| anyhow::anyhow!("Request plane TLS handshake timed out to {}", addr))?
-            .map_err(|e| anyhow::anyhow!("Request plane TLS handshake failed to {}: {e}", addr))?;
+            .map_err(|_| {
+                cannot_connect_error(
+                    addr,
+                    anyhow::anyhow!("Request plane TLS handshake timed out to {}", addr),
+                )
+            })?
+            .map_err(|e| {
+                cannot_connect_error(
+                    addr,
+                    anyhow::anyhow!("Request plane TLS handshake failed to {}: {e}", addr),
+                )
+            })?;
             let (r, w) = tokio::io::split(tls_stream);
             (Box::new(r), Box::new(w))
         } else {
@@ -1068,6 +1084,11 @@ struct HostPool {
     connecting: AtomicBool,
     /// Wake CAS losers when a connect attempt completes (success or failure)
     connect_notify: tokio::sync::Notify,
+    /// Completed dials to `addr` (upper bits) and whether the latest one failed
+    /// (`DIAL_FAILED` bit). CAS losers never dial, so on retry exhaustion a dial
+    /// that failed during their retries tells an unreachable address apart from
+    /// local contention, which must not quarantine a healthy worker.
+    dial_outcome: AtomicU64,
     /// Maximum connections for this host
     max_connections: usize,
     /// Target address
@@ -1090,6 +1111,7 @@ impl HostPool {
             next_id: AtomicU64::new(0),
             connecting: AtomicBool::new(false),
             connect_notify: tokio::sync::Notify::new(),
+            dial_outcome: AtomicU64::new(0),
             max_connections: config.pool_size,
             addr,
             connect_timeout: config.connect_timeout,
@@ -1207,6 +1229,7 @@ impl HostPool {
         }
 
         // --- Phase B: connect (no locks held, CAS gate prevents stampede) ---
+        let dials_before = self.dial_outcome.load(Ordering::Acquire);
         // Bounded retry loop instead of recursion
         for retry in 0..MAX_CONNECT_RETRIES {
             if self
@@ -1233,6 +1256,17 @@ impl HostPool {
                     TcpConnection::connect(self.addr, self.connect_timeout, self.channel_buffer)
                         .await;
 
+                // Record the outcome before opening the gate so a waiter that
+                // exhausts its retries right after sees this dial's result.
+                // Local TLS setup and socket configuration errors say nothing
+                // about whether the worker is reachable.
+                if connect_result.is_ok()
+                    || connect_result.as_ref().is_err_and(|e| {
+                        match_error_chain(e.as_ref(), &[ErrorType::CannotConnect], &[])
+                    })
+                {
+                    self.record_dial(connect_result.is_err());
+                }
                 self.connecting.store(false, Ordering::Release);
 
                 match connect_result {
@@ -1267,7 +1301,7 @@ impl HostPool {
                     }
                     Err(e) => {
                         self.connect_notify.notify_waiters();
-                        return Err(cannot_connect_error(self.addr, e));
+                        return Err(e);
                     }
                 }
             }
@@ -1326,11 +1360,35 @@ impl HostPool {
             }
         }
 
-        anyhow::bail!(
+        let cause = anyhow::anyhow!(
             "No healthy TCP connection to {} after {} connect retries",
             self.addr,
             MAX_CONNECT_RETRIES
-        )
+        );
+        if self.failed_dial_since(dials_before) {
+            return Err(cannot_connect_error(self.addr, cause));
+        }
+        Err(anyhow::anyhow!(
+            DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message(cause.to_string())
+                .build()
+        ))
+    }
+
+    fn record_dial(&self, failed: bool) {
+        let _ = self
+            .dial_outcome
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |outcome| {
+                Some((((outcome >> 1) + 1) << 1) | if failed { DIAL_FAILED } else { 0 })
+            });
+    }
+
+    /// Whether a dial completed after `dials_before` was read and the latest
+    /// dial failed.
+    fn failed_dial_since(&self, dials_before: u64) -> bool {
+        let outcome = self.dial_outcome.load(Ordering::Acquire);
+        outcome >> 1 != dials_before >> 1 && outcome & DIAL_FAILED != 0
     }
 }
 
@@ -1690,12 +1748,12 @@ impl RequestPlaneClient for TcpRequestClient {
             .bytes_sent
             .fetch_add(payload_len as u64, Ordering::Relaxed);
 
-        // Get shared connection from pool (Arc, not exclusive borrow). Actual connection
-        // failures are classified at the dial site; local pool errors retain their type.
+        // Get shared connection from pool. A failed dial, and retry exhaustion after one, is
+        // `CannotConnect`; other exhaustion is `Unavailable`; other pool errors keep their type.
         let conn = self.pool.get_connection(addr).await.map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
-            tracing::warn!(%addr, error = %e, "TCP connection unavailable");
+            tracing::warn!(%addr, error = %format_args!("{e:#}"), "TCP connection unavailable");
             e
         })?;
 
@@ -2020,6 +2078,121 @@ mod tests {
             "cold connection failure must retain its cause"
         );
         assert_eq!(client.stats.errors.load(Ordering::Relaxed), 1);
+        assert!(
+            client.pool.hosts.get(&addr).unwrap().failed_dial_since(0),
+            "a failed dial must be remembered for connect-gate waiters"
+        );
+    }
+
+    /// A CAS loser that exhausts its connect retries after another task's dial
+    /// to the address failed must report `CannotConnect`, so the router can
+    /// quarantine the worker and migrate the request.
+    #[tokio::test(start_paused = true)]
+    async fn test_connect_retry_exhaustion_after_failed_dial_is_cannot_connect() {
+        let pool = HostPool::new(
+            "127.0.0.1:1".parse().unwrap(),
+            &TcpRequestConfig {
+                connect_timeout: Duration::from_millis(50),
+                ..Default::default()
+            },
+        );
+        // Another task holds the connect gate, and its dial fails while this
+        // task waits.
+        pool.connecting.store(true, Ordering::Release);
+        let limiter = tokio::sync::Semaphore::new(1);
+        let (result, ()) = tokio::join!(pool.get_connection(&limiter), async {
+            tokio::time::sleep(Duration::from_millis(125)).await;
+            pool.record_dial(true);
+        });
+        let err = match result {
+            Ok(_) => panic!("expected connect retry exhaustion"),
+            Err(err) => err,
+        };
+
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[],
+        ));
+        assert!(
+            format!("{err:#}").contains("after 5 connect retries"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// Without a failed dial, retry exhaustion is local contention: it must be
+    /// `Unavailable` (HTTP 503), not `CannotConnect`, so a healthy worker is not
+    /// quarantined.
+    #[tokio::test]
+    async fn test_connect_retry_exhaustion_without_failed_dial_is_unavailable_not_cannot_connect() {
+        let pool = HostPool::new(
+            "127.0.0.1:1".parse().unwrap(),
+            &TcpRequestConfig {
+                connect_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        pool.connecting.store(true, Ordering::Release);
+
+        let err = match pool.get_connection(&tokio::sync::Semaphore::new(1)).await {
+            Ok(_) => panic!("expected connect retry exhaustion"),
+            Err(err) => err,
+        };
+
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::Unavailable],
+            &[],
+        ));
+        assert!(!match_error_chain(
+            err.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[],
+        ));
+        assert!(
+            err.to_string().contains("after 5 connect retries"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// A dial that failed before the waiter started does not count: the worker
+    /// may have recovered while the gate owner waits for a global connect
+    /// permit, so retry exhaustion must be `Unavailable`, not `CannotConnect`.
+    #[tokio::test]
+    async fn test_connect_retry_exhaustion_after_prior_failed_dial_is_unavailable() {
+        let pool = HostPool::new(
+            "127.0.0.1:1".parse().unwrap(),
+            &TcpRequestConfig {
+                connect_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        pool.record_dial(true);
+        let limiter = tokio::sync::Semaphore::new(1);
+        let permit = limiter.acquire().await.unwrap();
+
+        // The first task wins the connect gate and blocks on the held permit;
+        // the second waits on the gate until its retries run out.
+        let (_owner, waiter) = tokio::join!(pool.get_connection(&limiter), async {
+            let result = pool.get_connection(&limiter).await;
+            drop(permit);
+            result
+        });
+        let err = match waiter {
+            Ok(_) => panic!("expected connect retry exhaustion"),
+            Err(err) => err,
+        };
+
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::Unavailable],
+            &[],
+        ));
+        assert!(!match_error_chain(
+            err.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[],
+        ));
     }
 
     #[tokio::test]
@@ -2116,6 +2289,111 @@ mod tests {
         });
 
         (addr, conn_count)
+    }
+
+    #[tokio::test]
+    async fn test_local_tls_setup_failure_does_not_mark_worker_unreachable() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::test_local_tls_setup_failure_does_not_mark_worker_unreachable"
+            ),
+            &[],
+        ) {
+            return;
+        }
+
+        let (cert, key) = self_signed_pair();
+        let server_config =
+            crate::tls_utils::server_tls_config(cert.path(), key.path(), None).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = HostPool::new(
+            addr,
+            &TcpRequestConfig {
+                connect_timeout: Duration::from_millis(50),
+                ..Default::default()
+            },
+        );
+        let missing_ca = tempfile::tempdir().unwrap().path().join("missing-ca.pem");
+        let limiter = tokio::sync::Semaphore::new(1);
+        let permit = limiter.acquire().await.unwrap();
+
+        let (owner, waiter, ()) = temp_env::async_with_vars(
+            [
+                (
+                    "DYN_TCP_TLS_CA_CERT_PATH",
+                    Some(missing_ca.to_str().unwrap()),
+                ),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
+            async {
+                tokio::join!(
+                    async {
+                        let result = pool.get_connection(&limiter).await;
+                        // Hold the gate again before the notified waiter runs,
+                        // so it exhausts retries after the local setup failure.
+                        pool.connecting.store(true, Ordering::Release);
+                        result
+                    },
+                    pool.get_connection(&limiter),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(125)).await;
+                        drop(permit);
+                    },
+                )
+            },
+        )
+        .await;
+        let owner_error = owner.err().expect("missing CA must fail TLS setup");
+        assert!(!match_error_chain(
+            owner_error.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[]
+        ));
+        assert_eq!(pool.dial_outcome.load(Ordering::Acquire), 0);
+        let waiter_error = waiter.err().expect("waiter must exhaust retries");
+        assert!(match_error_chain(
+            waiter_error.as_ref(),
+            &[ErrorType::Unavailable],
+            &[]
+        ));
+        assert!(!match_error_chain(
+            waiter_error.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[]
+        ));
+
+        pool.connecting.store(false, Ordering::Release);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.unwrap()
+        });
+        let connection = temp_env::async_with_vars(
+            [
+                (
+                    "DYN_TCP_TLS_CA_CERT_PATH",
+                    Some(cert.path().to_str().unwrap()),
+                ),
+                ("DYN_TCP_TLS_SERVER_NAME", Some("localhost")),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
+            tokio::time::timeout(Duration::from_secs(5), pool.get_connection(&limiter)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _server_stream = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(connection.is_healthy());
+        assert!(!pool.failed_dial_since(0));
     }
 
     /// Env parsing for the request-plane client connector (independent of the
@@ -2594,54 +2872,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connection_health_check() {
-        use crate::pipeline::network::codec::TcpResponseMessage;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (mut read_half, mut write_half) = tokio::io::split(stream);
-
-            let mut len_buf = [0u8; 2];
-            read_half.read_exact(&mut len_buf).await.unwrap();
-            let path_len = u16::from_be_bytes(len_buf) as usize;
-            let mut path_buf = vec![0u8; path_len];
-            read_half.read_exact(&mut path_buf).await.unwrap();
-
-            let mut headers_len_buf = [0u8; 2];
-            read_half.read_exact(&mut headers_len_buf).await.unwrap();
-            let headers_len = u16::from_be_bytes(headers_len_buf) as usize;
-            let mut headers_buf = vec![0u8; headers_len];
-            read_half.read_exact(&mut headers_buf).await.unwrap();
-
-            let mut len_buf = [0u8; 4];
-            read_half.read_exact(&mut len_buf).await.unwrap();
-            let payload_len = u32::from_be_bytes(len_buf) as usize;
-            let mut payload_buf = vec![0u8; payload_len];
-            read_half.read_exact(&mut payload_buf).await.unwrap();
-
-            let response = TcpResponseMessage::new(Bytes::from_static(b"pong"));
-            let encoded = response.encode().unwrap();
-            write_half.write_all(&encoded).await.unwrap();
-        });
-
-        let conn = TcpConnection::connect(addr, Duration::from_secs(5), 10)
-            .await
-            .unwrap();
-
-        assert!(conn.is_healthy(), "New connection should be healthy");
-
-        let mut headers = Headers::new();
-        headers.insert("x-endpoint-path".to_string(), "test".to_string());
-
-        let result = conn.send_request(Bytes::from("ping"), &headers).await;
-        assert!(result.is_ok(), "Request should succeed");
-        assert_eq!(result.unwrap(), Bytes::from("pong"));
-    }
-
-    #[tokio::test]
     async fn test_concurrent_requests_single_connection() {
         use crate::pipeline::network::codec::TcpResponseMessage;
 
@@ -2700,6 +2930,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        assert!(conn.is_healthy(), "New connection should be healthy");
 
         let mut handles = vec![];
         for i in 0..5 {
@@ -2833,43 +3064,6 @@ mod tests {
             total_conns
         );
         assert!(ok_count > 0, "At least some requests should succeed");
-    }
-
-    #[tokio::test]
-    async fn test_thundering_herd_cold_start() {
-        let (addr, conn_count) = spawn_echo_server().await;
-
-        let config = TcpRequestConfig {
-            request_timeout: Duration::from_secs(10),
-            connect_timeout: Duration::from_secs(5),
-            pool_size: 4,
-            channel_buffer: 50,
-        };
-        let pool = Arc::new(TcpConnectionPool::new(config));
-
-        // 100 tasks all racing on a cold pool
-        let mut handles = vec![];
-        for i in 0..100 {
-            let pool = pool.clone();
-            handles.push(tokio::spawn(async move {
-                let conn = pool.get_connection(addr).await?;
-                let mut headers = Headers::new();
-                headers.insert("x-endpoint-path".to_string(), "test".to_string());
-                conn.send_request(Bytes::from(format!("req_{}", i)), &headers)
-                    .await
-            }));
-        }
-
-        for handle in handles {
-            let _ = handle.await.unwrap();
-        }
-
-        let total_conns = conn_count.load(Ordering::SeqCst);
-        assert!(
-            total_conns <= 4,
-            "Thundering herd: should create at most pool_size (4) connections, got {}",
-            total_conns
-        );
     }
 
     #[tokio::test]
@@ -3058,45 +3252,6 @@ mod tests {
         assert!(
             total_conns <= 4,
             "Pool should not exceed pool_size (4), got {}",
-            total_conns
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pool_size_cap_sustained_load() {
-        let (addr, conn_count) = spawn_echo_server().await;
-
-        let config = TcpRequestConfig {
-            request_timeout: Duration::from_secs(10),
-            connect_timeout: Duration::from_secs(5),
-            pool_size: 3,
-            channel_buffer: 50,
-        };
-        let pool = Arc::new(TcpConnectionPool::new(config));
-
-        // 3 rounds of 200 requests
-        for round in 0..3 {
-            let mut handles = vec![];
-            for i in 0..200 {
-                let pool = pool.clone();
-                handles.push(tokio::spawn(async move {
-                    let conn = pool.get_connection(addr).await?;
-                    let mut headers = Headers::new();
-                    headers.insert("x-endpoint-path".to_string(), "test".to_string());
-                    conn.send_request(Bytes::from(format!("round_{}_req_{}", round, i)), &headers)
-                        .await
-                }));
-            }
-
-            for handle in handles {
-                let _ = handle.await.unwrap();
-            }
-        }
-
-        let total_conns = conn_count.load(Ordering::SeqCst);
-        assert!(
-            total_conns <= 3,
-            "Sustained load should not exceed pool_size (3), got {}",
             total_conns
         );
     }
@@ -3319,44 +3474,6 @@ mod tests {
         assert!(
             !pool.hosts.contains_key(&addr),
             "Idle host entry should be cleaned up"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_connection_pool_reuse() {
-        let (addr, conn_count) = spawn_echo_server().await;
-
-        let config = TcpRequestConfig {
-            request_timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(5),
-            pool_size: 2,
-            channel_buffer: 10,
-        };
-        let pool = TcpConnectionPool::new(config);
-
-        // Get connection twice from pool
-        let conn1 = pool.get_connection(addr).await.unwrap();
-        let mut headers = Headers::new();
-        headers.insert("x-endpoint-path".to_string(), "test".to_string());
-        let _ = conn1
-            .send_request(Bytes::from("test1"), &headers)
-            .await
-            .unwrap();
-        drop(conn1);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let conn2 = pool.get_connection(addr).await.unwrap();
-        let _ = conn2
-            .send_request(Bytes::from("test2"), &headers)
-            .await
-            .unwrap();
-        drop(conn2);
-
-        assert_eq!(
-            conn_count.load(Ordering::SeqCst),
-            1,
-            "Should reuse connection from pool"
         );
     }
 

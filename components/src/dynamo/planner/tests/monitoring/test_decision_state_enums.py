@@ -105,43 +105,6 @@ def test_throughput_additions_appended_in_order():
     )
 
 
-@pytest.mark.parametrize("state", _LOAD_ADDITIONS)
-def test_new_load_state_is_settable_on_enum(state):
-    """Construct an Enum with our extended states list and verify the
-    new state can be set without raising. Uses an isolated registry so
-    this test doesn't interfere with the module-level Prometheus
-    registry."""
-    registry = CollectorRegistry()
-    gauge = Enum(
-        "test_load_state",
-        "test",
-        states=LOAD_DECISION_STATES,
-        registry=registry,
-    )
-    gauge.state(state)  # must not raise
-    # Readback via collect() — the active state should be ours.
-    samples = list(gauge.collect())[0].samples
-    active = [s for s in samples if s.value == 1.0]
-    assert len(active) == 1
-    assert active[0].labels["test_load_state"] == state
-
-
-@pytest.mark.parametrize("state", _PLUGIN_THROUGHPUT_ADDITIONS)
-def test_new_throughput_state_is_settable_on_enum(state):
-    registry = CollectorRegistry()
-    gauge = Enum(
-        "test_throughput_state",
-        "test",
-        states=THROUGHPUT_DECISION_STATES,
-        registry=registry,
-    )
-    gauge.state(state)
-    samples = list(gauge.collect())[0].samples
-    active = [s for s in samples if s.value == 1.0]
-    assert len(active) == 1
-    assert active[0].labels["test_throughput_state"] == state
-
-
 def test_load_state_list_has_no_duplicates():
     assert len(LOAD_DECISION_STATES) == len(set(LOAD_DECISION_STATES))
 

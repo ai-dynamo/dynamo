@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Replace <tag> with a supported SGLang image tag before deploying.
-# EXPERIMENTAL: engine-primary disaggregated SGLang with KV-aware routing
+# Engine-primary disaggregated SGLang with KV-aware routing
+
+# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
+# engine. Mount every local path the engine uses into both `main` and `runtime`
+# at the same mountPath.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
@@ -30,6 +34,8 @@ spec:
       spec:
         initContainers:
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (sglang-runtime), use command: [python3, -m, dynamo.sglang.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-sglang-sidecar
@@ -106,6 +112,9 @@ spec:
           - "30000"
           - --grpc-port
           - "30001"
+          # If requests can queue for over 300 s, add --grpc-response-timeout-secs
+          # 3600: SGLang's gRPC server ends a stream that long without output, and
+          # queue time counts. Needs SGLang v1.0.0+; in-process dynamo.sglang has none.
           - --incremental-streaming-output
           - --disaggregation-mode
           - prefill
@@ -124,6 +133,8 @@ spec:
       spec:
         initContainers:
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (sglang-runtime), use command: [python3, -m, dynamo.sglang.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-sglang-sidecar
@@ -198,6 +209,9 @@ spec:
           - "30000"
           - --grpc-port
           - "30001"
+          # If requests can queue for over 300 s, add --grpc-response-timeout-secs
+          # 3600: SGLang's gRPC server ends a stream that long without output, and
+          # queue time counts. Needs SGLang v1.0.0+; in-process dynamo.sglang has none.
           - --incremental-streaming-output
           - --disaggregation-mode
           - decode

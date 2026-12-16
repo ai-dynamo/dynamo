@@ -205,7 +205,7 @@ mod tests {
         let selection = state
             .select_and_reserve_with(&[1, 2, 3], |active_requests| {
                 selector
-                    .select_instance(&[1, 2, 3], active_requests, false)
+                    .select_instance(&[1, 2, 3], active_requests, &|_| None, false)
                     .ok_or(())
             })
             .unwrap();
