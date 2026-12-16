@@ -388,7 +388,7 @@ class RouterInfo:
     namespace: str
     worker_type: str
     revision: int
-    # The 8 PolicyParameters; None for a custom policy without runtime config.
+    # The three two-tier thresholds; None for a custom policy without runtime config.
     configuration: Optional[dict[str, float]]
     model: Optional[str] = None
 

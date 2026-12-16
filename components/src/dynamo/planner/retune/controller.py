@@ -1231,7 +1231,8 @@ def startup_router_domain(
     if startup_router_json.get("overlap_score_weight") is not None:
         raise ValueError(
             "retune.router cannot be used with the deprecated "
-            "overlap_score_weight, which overrides prefill_load_scale"
+            "overlap_score_weight, which sets linear policy weights that "
+            "retune does not search"
         )
     if startup_router_json.get("conditional_disagg_enabled"):
         raise ValueError("retune.router does not support conditional disaggregation")
