@@ -102,8 +102,26 @@ def _sglang_abort_error_message(finish_reason: Mapping[str, Any]) -> str | None:
     return message
 
 
+def _sanitize_sglang_compiler_abort(
+    finish_reason: dict[str, Any], context: Context
+) -> dict[str, Any]:
+    status_code = finish_reason.get("status_code")
+    if not isinstance(status_code, int) or status_code != 400:
+        return finish_reason
+    message = _sglang_abort_error_message(finish_reason)
+    if message is None or not has_xgrammar_compiler_location(message):
+        return finish_reason
+    logging.warning(
+        "Request %s: SGLang rejected structured-output constraint: %s",
+        context.id(),
+        message[:_MAX_ABORT_MESSAGE_LENGTH],
+    )
+    return {**finish_reason, "message": INVALID_STRUCTURED_OUTPUT_MESSAGE}
+
+
 def _raise_if_sglang_error(finish_reason: dict[str, Any], context: Context) -> None:
     """Propagate error-bearing aborts before their placeholder output is emitted."""
+    finish_reason = _sanitize_sglang_compiler_abort(finish_reason, context)
     message = _sglang_abort_error_message(finish_reason)
     if message is None:
         return
@@ -115,15 +133,6 @@ def _raise_if_sglang_error(finish_reason: dict[str, Any], context: Context) -> N
         or not 400 <= status_code < 600
     ):
         status_code = 500
-
-    if status_code == 400 and has_xgrammar_compiler_location(message):
-        # Grammar compiler diagnostics carry source paths; keep them in the log.
-        logging.warning(
-            "Request %s: SGLang rejected structured-output constraint: %s",
-            context.id(),
-            message[:_MAX_ABORT_MESSAGE_LENGTH],
-        )
-        raise InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
 
     message = message[:_MAX_ABORT_MESSAGE_LENGTH]
 
@@ -1205,6 +1214,25 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     else None
                 )
                 if isinstance(finish_reason, dict):
+                    public_finish = _sanitize_sglang_compiler_abort(
+                        finish_reason, context
+                    )
+                    if public_finish is not finish_reason:
+                        public_response = output["engine_data"]["sglang_response"]
+                        output = {
+                            **output,
+                            "engine_data": {
+                                **output["engine_data"],
+                                "sglang_response": {
+                                    **public_response,
+                                    "meta_info": {
+                                        **public_response["meta_info"],
+                                        "finish_reason": public_finish,
+                                    },
+                                },
+                            },
+                        }
+                        finish_reason = public_finish
                     output = {
                         **output,
                         **_native_terminal_fields(finish_reason, meta_info),

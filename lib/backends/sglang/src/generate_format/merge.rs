@@ -356,6 +356,7 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
                     .build());
             }
         };
+        super::errors::sanitize_native_response(&mut response);
         if prefill {
             self.assembler.set_prefill(response);
             return Ok(());

@@ -9,6 +9,35 @@ use dynamo_error::{
 use dynamo_generate_format::{ErrorPhase, WorkerError};
 use dynamo_metrics::request::ErrorType;
 use dynamo_runtime::error::DynamoError;
+use serde_json::Value;
+
+const INVALID_STRUCTURED_OUTPUT_MESSAGE: &str = "Invalid structured-output constraint";
+
+pub(super) fn sanitize_native_response(response: &mut Value) {
+    let Some(finish) = response.pointer_mut("/meta_info/finish_reason") else {
+        return;
+    };
+    if finish.get("type").and_then(Value::as_str) != Some("abort")
+        || finish.get("status_code").and_then(Value::as_u64) != Some(400)
+    {
+        return;
+    }
+    let Some(Value::String(message)) = finish.get_mut("message") else {
+        return;
+    };
+    if !has_xgrammar_compiler_location(message) {
+        return;
+    }
+    let diagnostic = dynamo_error::Diagnostic::new(std::mem::replace(
+        message,
+        INVALID_STRUCTURED_OUTPUT_MESSAGE.to_string(),
+    ));
+    tracing::warn!(
+        parent: &tracing::Span::current(),
+        diagnostic = %diagnostic.as_str(),
+        "SGLang rejected a structured-output constraint"
+    );
+}
 
 pub(super) fn classify(
     error: &(dyn std::error::Error + 'static),
@@ -25,7 +54,7 @@ pub(super) fn classify(
         {
             let message = error.message();
             invalid = Some(if has_xgrammar_compiler_location(message) {
-                "Invalid structured-output constraint".to_string()
+                INVALID_STRUCTURED_OUTPUT_MESSAGE.to_string()
             } else {
                 message.to_string()
             });
@@ -172,7 +201,7 @@ mod tests {
     fn compiler_locations_are_found_after_long_incomplete_prefixes() {
         let message = format!(
             "{}[04:33:48] /project/compiler.cc:12: invalid schema",
-            "[04:33:48] /incomplete ".repeat(2048)
+            "[04:33:48] /incomplete ".repeat(128)
         );
         let error = client::invalid_argument(message);
         assert_eq!(

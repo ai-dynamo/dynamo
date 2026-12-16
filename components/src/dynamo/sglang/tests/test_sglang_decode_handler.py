@@ -1012,7 +1012,7 @@ async def test_native_generate_stream_forwards_opaque_response_and_token_ids():
     assert chunks[0]["engine_data"]["sglang_response"] is native_response
 
 
-async def _native_terminal_chunks(finish_reason, **usage):
+async def _native_terminal_chunks(finish_reason, public_finish_reason=None, **usage):
     """Run a non-terminal and a terminal native chunk through the decode path."""
     responses = [
         {"output_ids": [101], "meta_info": {"id": "r", "finish_reason": None}},
@@ -1038,10 +1038,11 @@ async def _native_terminal_chunks(finish_reason, **usage):
             _Context(),
         )
     )
-    # The opaque response reaches the client unchanged and unmutated.
     assert responses == snapshot
+    if public_finish_reason is not None:
+        snapshot[1]["meta_info"]["finish_reason"] = public_finish_reason
     assert [c["engine_data"] for c in chunks] == [
-        {"sglang_response": r} for r in responses
+        {"sglang_response": r} for r in snapshot
     ]
     assert set(chunks[0]) == {"token_ids", "engine_data"}
     return chunks[1]
@@ -1063,6 +1064,14 @@ async def _native_terminal_chunks(finish_reason, **usage):
             "error: bad grammar",
         ),
         (
+            {
+                "type": "abort",
+                "status_code": 400,
+                "message": "[04:33:48] /source tree/compiler.cc:123: invalid schema",
+            },
+            "error: Invalid structured-output constraint",
+        ),
+        (
             {"type": "abort", "message": "", "err_type": "InternalError"},
             "error: SGLang aborted the request with an error",
         ),
@@ -1070,12 +1079,21 @@ async def _native_terminal_chunks(finish_reason, **usage):
     ],
 )
 async def test_native_generate_stream_maps_terminal_finish_reason(
-    finish_reason, expected
+    finish_reason, expected, caplog
 ):
-    final = await _native_terminal_chunks(finish_reason)
+    caplog.set_level(logging.WARNING)
+    public_finish_reason = None
+    if expected == "error: Invalid structured-output constraint":
+        public_finish_reason = {
+            **finish_reason,
+            "message": "Invalid structured-output constraint",
+        }
+    final = await _native_terminal_chunks(finish_reason, public_finish_reason)
     assert final["finish_reason"] == expected
     assert "stop_reason" not in final
     assert "completion_usage" not in final
+    if public_finish_reason is not None:
+        assert finish_reason["message"] in caplog.text
 
 
 @pytest.mark.asyncio
