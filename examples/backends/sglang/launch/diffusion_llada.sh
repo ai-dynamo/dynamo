@@ -56,7 +56,7 @@ sleep 2
 echo "Starting Diffusion LM Worker..."
 
 # Build the command with required arguments
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT:-8081}"
 CMD="python -m dynamo.sglang \
     --model-path $MODEL_PATH \
