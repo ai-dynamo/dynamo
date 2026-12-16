@@ -50,9 +50,11 @@ For a gated model or to authenticate dataset downloads, create the
 [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials)
 in the Request namespace before you start the search.
 
-New Run Jobs read `hf-token-secret` key `HF_TOKEN` as an optional environment variable
-in the AISimulate container. If the Secret or key is missing, AISimulate can make
-anonymous requests. The publisher has its own Kubernetes credentials.
+By default, new Run Jobs read `hf-token-secret` key `HF_TOKEN` as an optional
+environment variable in the AISimulate container. If the Secret or key is missing,
+AISimulate can make anonymous requests. Set `spec.aisim.huggingFaceToken` to
+[use a different Secret key](#run-a-search-in-a-restricted-network). The explicitly
+selected Secret and key must exist. The publisher has its own Kubernetes credentials.
 
 Dynamo replaces generated, unprefixed whole-Secret imports of `hf-token-secret`
 with that same optional `HF_TOKEN` key reference after applying the

@@ -488,6 +488,17 @@ func TestEnvtestCandidateHuggingFaceTokenOverrides(t *testing.T) {
 			workerEnvFrom: []corev1.EnvFromSource{configSource},
 		},
 		{
+			name:         "default token precedes dependent environment entries",
+			specOverride: fmt.Sprintf(componentOverride, `"env":[{"name":"HUGGING_FACE_HUB_TOKEN","value":"$(HF_TOKEN)"},{"name":"HF_HOME","value":"/cache/hf"}]`),
+			frontendEnv:  []corev1.EnvVar{defaultToken},
+			workerEnv: []corev1.EnvVar{
+				defaultToken,
+				{Name: "HUGGING_FACE_HUB_TOKEN", Value: "$(HF_TOKEN)"},
+				{Name: "HF_HOME", Value: "/cache/hf"},
+			},
+			workerEnvFrom: []corev1.EnvFromSource{configSource},
+		},
+		{
 			name:          "graph binding reaches both main containers",
 			specOverride:  `{"env":` + keyRef + `}`,
 			graphEnv:      []corev1.EnvVar{customToken},

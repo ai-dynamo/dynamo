@@ -291,10 +291,11 @@ env:
 New [DGDR v1beta2 searches](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face)
 use this optional key reference in the AISimulate container and in generated
 Candidate containers whose templates use the conventional Secret by default.
-An explicit `HF_TOKEN` binding or container `envFrom` override takes precedence in
-the Candidate DGD. The Run publisher only needs its Kubernetes identity. Older
-profiling Jobs and some deployment templates require the Secret to exist even
-when the model is public.
+`spec.aisim.huggingFaceToken` selects a required Secret key for the AISimulate
+container. An explicit `HF_TOKEN` binding or container `envFrom` override takes
+precedence in the Candidate DGD. The Run publisher only needs its Kubernetes
+identity. Older profiling Jobs and some deployment templates require the Secret
+to exist even when the model is public.
 
 Treat permission to create or update a DynamoGraphDeployment (DGD) or
 DynamoGraphDeploymentRequest (DGDR) as workload-creation authority in its namespace.

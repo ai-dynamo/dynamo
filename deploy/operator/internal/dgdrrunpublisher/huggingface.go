@@ -119,6 +119,7 @@ func setContainerHuggingFaceToken(container, tokenEnv map[string]any, graphHasTo
 	}
 
 	if !graphHasToken && namedDGDEntry(env, tokenEnv["name"]) == nil {
-		container["env"] = append(env, runtime.DeepCopyJSON(tokenEnv))
+		// Keep the token available to dependent variables that used to read it from envFrom.
+		container["env"] = slices.Insert(env, 0, runtime.DeepCopyJSONValue(tokenEnv))
 	}
 }
