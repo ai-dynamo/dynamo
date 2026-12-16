@@ -24,10 +24,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -50,21 +48,15 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 		return nil
 	}
 
-	c, err := newGraphClient(mgr.GetConfig(), client.Options{HTTPClient: mgr.GetHTTPClient(), Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()}, mgr.GetCache())
-	if err != nil {
-		return fmt.Errorf("unable to create the LPXGraphDeployment client: %w", err)
-	}
-
-	r := &graphReconciler{
-		recorder:              mgr.GetEventRecorder("lpxgraphdeployment"),
-		runtimeConfig:         runtimeConfig,
-		config:                config,
-		dockerSecretRetriever: secrets,
-		apiReader:             mgr.GetAPIReader(),
-		Client:                c,
-	}
+	r := newGraphReconciler(mgr.GetClient())
+	r.recorder = mgr.GetEventRecorder("lpxgraphdeployment")
+	r.runtimeConfig = runtimeConfig
+	r.config = config
+	r.dockerSecretRetriever = secrets
+	r.apiReader = mgr.GetAPIReader()
 
 	if runtimeConfig.Gate.Enabled(features.Grove) {
+		var err error
 		r.modelRegistry, err = newLPXModelRegistry(config)
 		if err != nil {
 			return err
@@ -78,11 +70,9 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 	return nil
 }
 
-// newGraphClient returns the reconciler client: it reads through reader, and a read
-// waits until reader has observed this client's earlier writes, such as Pod stages.
-func newGraphClient(config *rest.Config, options client.Options, reader cache.Cache) (client.Client, error) {
-	options.Cache = &client.CacheOptions{Reader: reader, EnableReadYourWritesConsistency: new(true)}
-	return client.New(config, options)
+// newGraphReconciler keeps placement's acknowledged Pod patches separate from other reads.
+func newGraphReconciler(c client.Client) *graphReconciler {
+	return &graphReconciler{Client: &graphPodClient{Client: c, pending: make(map[client.ObjectKey]metav1.ObjectMeta)}}
 }
 
 func (r *graphReconciler) GetRecorder() events.EventRecorder {
@@ -232,7 +222,9 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		// A replacement Cyborg Pod of a serving replica must not wait behind its placement
 		// gate for a download. A placement error must not stop the PodCliqueSet write that
 		// corrects it.
-		refused, stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
+		placementCtx, cancelPlacement := context.WithTimeout(ctx, 30*time.Second)
+		refused, stepErr = r.reconcileCyborgPlacement(placementCtx, pcs, pcsgs, pclqs, requests)
+		cancelPlacement()
 	}
 
 	// Cleanup follows DGD handoff and owned Grove observations, but precedes downloads

@@ -232,11 +232,15 @@ SPDX-License-Identifier: Apache-2.0
   download refresh is then not ignored, also for a workload that runs. After a
   build change that corrects the plan, the refusal of the earlier build stays
   in the report until the observed PodCliqueSet has the new build.
-- The Pod list of the cache can be older than the request cache. The client of
-  the reconciler therefore waits, before a read, until the cache has observed its
-  own earlier writes, so the Pod list of a pass has the stages that earlier
-  passes wrote. Keep that option on that client; without it, after a full
-  release and a new plan, two Pods of one rank can have one stage number.
+- Placement Pod lists retry until the cache reaches the Pod patch versions
+  (stage writes and pins) recorded by the same client in this process, or
+  observes that those Pods are gone. Other reads and writes use the ordinary
+  manager client. A stale placement read returns an error without holding a
+  reconcile worker. Placement also has a bounded child context.
+  After a leader change or a lost patch response, the Pod cache can still lag
+  the request cache across a full release and replan, leaving two Pods of one
+  rank with the same stage until a pass observes and removes the Pod with the
+  earlier shape.
 - Delete surplus Pods before a lower capacity, and write that capacity only in
   a pass that removes no Pod and finds the capacity of live Pods. If Grove
   observes the lower capacity first, it selects the Pods to remove by itself.

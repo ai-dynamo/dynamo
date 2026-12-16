@@ -7,7 +7,6 @@ package lpx
 
 import (
 	"context"
-	"maps"
 	"strconv"
 	"sync"
 	"testing"
@@ -18,6 +17,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/podcache"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -90,11 +90,11 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 }
 
 func TestLPXCyborgPlacementWaitsForItsStageWrite(t *testing.T) {
-	ctx := t.Context()
-
 	env := operatorenv.New(operatorenv.Options{
 		SetupWebhooks: func(ctrl.Manager, operatorenv.WebhookSetupOptions) error { return nil },
 	}).RunT(t)
+	ctx, cancelSetup := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelSetup()
 	clique := &grovev1alpha1.PodClique{
 		Name: "pcs-0-lpx-0-cond", Namespace: env.Namespace(), UID: "clique-uid",
 		Labels:      map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod},
@@ -120,14 +120,16 @@ func TestLPXCyborgPlacementWaitsForItsStageWrite(t *testing.T) {
 	b, a := pinned(0, "b"), pinned(1, "a")
 	held := a.Name
 	release := make(chan struct{})
+	heldVersion := make(chan string, 1)
+	var heldOnce sync.Once
 	var releaseOnce sync.Once
 	releaseCache := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseCache)
 	podCache, err := cache.New(env.RESTConfig(), cache.Options{
 		Scheme:            env.Scheme(),
 		DefaultNamespaces: map[string]cache.Config{env.Namespace(): {}},
 		ByObject: map[client.Object]cache.ByObject{&corev1.Pod{}: {Transform: func(obj any) (any, error) {
 			if pod, ok := obj.(*corev1.Pod); ok && pod.Name == held && pod.Annotations[cyborgPipelineStageAnnotation] != "" {
+				heldOnce.Do(func() { heldVersion <- pod.ResourceVersion })
 				select {
 				case <-release:
 				case <-ctx.Done():
@@ -137,58 +139,66 @@ func TestLPXCyborgPlacementWaitsForItsStageWrite(t *testing.T) {
 		}}},
 	})
 	require.NoError(t, err)
-	cacheCtx, stopCache := context.WithCancel(context.Background())
-	t.Cleanup(stopCache)
-	go func() { _ = podCache.Start(cacheCtx) }()
-	require.True(t, podCache.WaitForCacheSync(ctx))
-
-	c, err := newGraphClient(env.RESTConfig(), client.Options{Scheme: env.Scheme()}, podCache)
+	_, err = podCache.GetInformer(ctx, &corev1.Pod{})
 	require.NoError(t, err)
-	r := &graphReconciler{Client: c}
+	cacheCtx, stopCache := context.WithCancel(context.Background())
+	cacheDone := make(chan error, 1)
+	go func() { cacheDone <- podCache.Start(cacheCtx) }()
+	t.Cleanup(func() {
+		releaseCache()
+		stopCache()
+		select {
+		case err := <-cacheDone:
+			require.NoError(t, err)
+		case <-time.After(30 * time.Second):
+			t.Error("the Pod cache did not stop")
+		}
+	})
+	require.True(t, podCache.WaitForCacheSync(ctx))
+	c, err := client.New(env.RESTConfig(), client.Options{Scheme: env.Scheme(), Cache: &client.CacheOptions{Reader: podCache}})
+	require.NoError(t, err)
+	r := newGraphReconciler(c)
 
 	t.Log("Two placed Pods of rank 0 have no stage: B in fabric pod b with the lower Grove index, and A in fabric pod a")
 	require.NoError(t, r.Create(ctx, b))
 	require.NoError(t, r.Create(ctx, a))
-	require.Len(t, listTestCyborgPods(t, ctx, r, clique), 2)
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
+		list := &corev1.PodList{}
+		if assert.NoError(t, podCache.List(ctx, list, client.InNamespace(env.Namespace()))) {
+			assert.Len(t, list.Items, 2)
+		}
+	}, 30*time.Second, 10*time.Millisecond)
 
-	t.Log("An earlier pass wrote the P1 stage to A, and the Pod cache has not observed that write")
-	staged := a.DeepCopy()
-	maps.Copy(staged.Annotations, p1.annotations())
-	require.NoError(t, r.Patch(ctx, staged, client.MergeFromWithOptions(a, client.MergeFromWithOptimisticLock{})))
+	t.Log("P1 stages only A through the same reconciler that P2 will use")
+	require.NoError(t, r.placeCyborgPods(ctx, clique, []string{"a", "b"}, 1, &cyborgPipeline{stages: map[string]pipelineStage{"a": p1}}))
+	var rv string
+	select {
+	case rv = <-heldVersion:
+	case <-ctx.Done():
+		t.Fatal("the Pod cache did not hold the P1 stage event")
+	}
 	stale := &corev1.PodList{}
 	require.NoError(t, podCache.List(ctx, stale, client.InNamespace(env.Namespace())))
+	require.Len(t, stale.Items, 2)
 	for _, pod := range stale.Items {
 		require.Empty(t, pod.Annotations[cyborgPipelineStageAnnotation], "the cache of %s is stale", pod.Name)
 	}
 
-	t.Log("When a pass for plan P2 lists the Pods, and the cache observes the stage write only after that")
-	listing := make(chan struct{})
-	pass := &graphReconciler{Client: &podListSignal{Client: c, listing: listing}}
-	done := make(chan error, 1)
-	go func() { done <- pass.placeCyborgPods(ctx, clique, []string{"a", "b"}, 1, p2) }()
-	select {
-	case <-listing:
-	case err := <-done:
-		t.Fatalf("the pass ended before it listed the Pods: %v", err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("the pass did not list the Pods")
-	}
+	t.Log("P2 returns a retry error while the cache holds A's acknowledged stage write")
+	passCtx, cancelPass := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelPass()
+	err = r.placeCyborgPods(passCtx, clique, []string{"a", "b"}, 1, p2)
+	require.ErrorContains(t, err, "waiting to observe Pod "+client.ObjectKeyFromObject(a).String()+" resource version "+rv)
 
-	t.Log("The Pod list of the pass waits while the cache has not observed the stage write")
-	select {
-	case err := <-done:
-		t.Fatalf("the pass ended on a Pod list without the stage write: %v", err)
-	case <-time.After(500 * time.Millisecond):
-	}
-
-	t.Log("The pass ends after the cache observes the stage write")
+	t.Log("P2 succeeds once the cache observes the stage write")
 	releaseCache()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("the pass did not end after the cache observed the stage write")
-	}
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
+		observed := &corev1.Pod{}
+		if assert.NoError(t, podCache.Get(passCtx, client.ObjectKeyFromObject(a), observed)) {
+			assert.Equal(t, rv, observed.ResourceVersion)
+		}
+	}, 30*time.Second, 10*time.Millisecond)
+	require.NoError(t, r.placeCyborgPods(passCtx, clique, []string{"a", "b"}, 1, p2))
 
 	t.Log("Then B waits for A, the Pod with a stage and the same rank, and A keeps only its P1 stage until it is gone")
 	require.NoError(t, env.Client().Get(ctx, client.ObjectKeyFromObject(b), b))
@@ -213,17 +223,4 @@ func newTestAPIServerCyborgPod(clique *grovev1alpha1.PodClique, index int) *core
 	pod.UID, pod.CreationTimestamp = "", metav1.Time{}
 	pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "cyborg"}}
 	return pod
-}
-
-type podListSignal struct {
-	client.Client
-	listing chan struct{}
-	once    sync.Once
-}
-
-func (c *podListSignal) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if _, ok := list.(*corev1.PodList); ok {
-		c.once.Do(func() { close(c.listing) })
-	}
-	return c.Client.List(ctx, list, opts...)
 }
