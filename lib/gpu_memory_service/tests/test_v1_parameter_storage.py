@@ -207,6 +207,35 @@ def test_storage_across_an_unmapped_gap_is_not_gms_owned() -> None:
     assert accounting == (0, 0)
 
 
+def test_copy_out_ignores_instances_of_unhashable_classes() -> None:
+    class UnhashableMeta(type):
+        __hash__ = None
+
+    class Unrelated(metaclass=UnhashableMeta):
+        pass
+
+    instance = Unrelated()
+    assert gc.is_tracked(instance)
+    assert copy_non_parameter_tensors_to_default_allocator((), ()) == (0, 0)
+
+
+def test_discovery_skips_subclass_dispatch_for_metadata() -> None:
+    class Wrapped(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            raise RuntimeError("unsupported metadata operation")
+
+    unrelated = torch.zeros(1).as_subclass(Wrapped)
+    assert copy_non_parameter_tensors_to_default_allocator((), ()) == (0, 0)
+    assert type(unrelated) is Wrapped
+
+
+def test_copy_out_skips_uninitialized_parameters() -> None:
+    layer = torch.nn.LazyLinear(10)
+    assert copy_non_parameter_tensors_to_default_allocator((), ()) == (0, 0)
+    assert layer.has_uninitialized_params()
+
+
 def test_copy_out_skips_tensors_without_device_storage() -> None:
     """The process-wide scan can see torch.compile FakeTensors, meta tensors and
     wrapper subclasses; none of them can be GMS-backed."""

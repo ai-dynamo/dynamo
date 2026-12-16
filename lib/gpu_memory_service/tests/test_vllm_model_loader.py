@@ -41,8 +41,21 @@ def test_publication_keeps_initial_value_storage_alive(monkeypatch):
     """Readers materialize non-Parameters from their initial GMS storage."""
     storage = torch.ones(8).untyped_storage()
     alive = weakref.ref(storage)
-    monkeypatch.setattr(model_loader, "_pending_gms_client", SimpleNamespace())
-    monkeypatch.setattr(model_loader, "_pending_retained_gms_tensors", [storage])
+    monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", storage.nbytes())
+    monkeypatch.setattr(
+        model_loader,
+        "_pending_gms_client",
+        SimpleNamespace(total_bytes=storage.nbytes()),
+    )
+    monkeypatch.setattr(
+        model_loader,
+        "_pending_retained_gms_tensors",
+        [
+            model_loader._RegisteredStorage(
+                storage, storage.data_ptr(), storage.nbytes()
+            )
+        ],
+    )
     monkeypatch.setattr(model_loader, "_published_gms_tensor_owners", [])
     monkeypatch.setattr(model_loader, "publish_gms_write", lambda manager: None)
     del storage
@@ -81,3 +94,25 @@ def test_pool_that_is_still_referenced_is_reported(monkeypatch):
 
     assert events == []
     warning.assert_called_once()
+
+
+def test_private_peer_tables_are_scoped_to_the_writer(monkeypatch):
+    """Another thread and later calls must see Torch's original behavior."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def rendezvous(group):
+        return group
+
+    symm = type("SymmetricMemory", (), {"rendezvous": staticmethod(rendezvous)})
+    c10d = SimpleNamespace(_SymmetricMemory=symm)
+    monkeypatch.setattr(torch._C, "_distributed_c10d", c10d, raising=False)
+    pool = Mock(side_effect=AssertionError("unexpected private pool"))
+    monkeypatch.setattr(torch.cuda, "MemPool", pool)
+    with pytest.raises(RuntimeError, match="load failed"):
+        with model_loader._private_peer_tables(torch.device("cuda", 0)):
+            assert symm.rendezvous is not rendezvous
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                assert executor.submit(symm.rendezvous, group="tp").result() == "tp"
+            raise RuntimeError("load failed")
+    assert symm.rendezvous is rendezvous
+    pool.assert_not_called()

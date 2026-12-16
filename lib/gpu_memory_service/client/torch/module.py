@@ -18,6 +18,8 @@ import torch
 from gpu_memory_service.client.torch.tensor import GMSTensorSpec, TensorMetadata
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from gpu_memory_service.client.memory_manager import GMSClientMemoryManager
 
 logger = logging.getLogger(__name__)
@@ -125,12 +127,16 @@ def _resolve_module_attr(
 def register_module_tensors(
     gms_client_memory_manager: "GMSClientMemoryManager",
     model: torch.nn.Module,
+    *,
+    on_register: Callable[[torch.Tensor, str], None] | None = None,
 ) -> set[str]:
     """Register all model tensors into the GMS metadata store.
 
     Args:
         gms_client_memory_manager: GMS client memory manager in write mode.
         model: PyTorch model to register.
+        on_register: Called with the tensor and its kind after each metadata
+            write. A deferred writer can retain the exact storage it registered.
 
     Returns:
         Allocation IDs referenced by registered tensors.
@@ -151,6 +157,8 @@ def register_module_tensors(
                     value=meta.to_bytes(),
                 )
                 referenced_allocation_ids.add(mapping.allocation_id)
+                if on_register is not None:
+                    on_register(tensor, tensor_type)
                 break
         else:
             # No mapping matched - tensor pointer not in any GMS allocation
@@ -231,6 +239,8 @@ def materialize_module_from_gms(
 def rebind_nonparameter_tensors(
     gms_client_memory_manager: "GMSClientMemoryManager",
     model: torch.nn.Module,
+    *,
+    retain_gms_tensors: list[torch.Tensor] | None = None,
 ) -> int:
     """Re-bind GMS-resident non-parameter tensors to private clones.
 
@@ -249,6 +259,11 @@ def rebind_nonparameter_tensors(
 
     Returns the number of bytes rebound, i.e. how much memory is duplicated
     between the read-only GMS copies and the private clones.
+
+    If ``retain_gms_tensors`` is provided, the original GMS-backed tensors
+    are appended to it. A deferred writer that rebinds before commit must
+    keep those references alive so the underlying GMS pool allocations are
+    not freed before the layout is published.
     """
     mappings = gms_client_memory_manager.mappings
     rebound_bytes = 0
@@ -295,6 +310,8 @@ def rebind_nonparameter_tensors(
                 logger.debug("[GMS] Skipping property attribute %r", name)
                 continue
             setattr(mod, attr, tensor.detach().clone())
+        if retain_gms_tensors is not None:
+            retain_gms_tensors.append(tensor)
         rebound_bytes += tensor.numel() * tensor.element_size()
 
     return rebound_bytes

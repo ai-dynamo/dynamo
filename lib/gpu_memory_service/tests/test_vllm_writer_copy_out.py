@@ -113,7 +113,11 @@ def write_with(monkeypatch):
         manager = _Manager(*storages)
 
         class Pool:
-            pass
+            def snapshot(self):
+                return [
+                    {"blocks": [{"address": va, "state": "active_allocated"}]}
+                    for va in manager.mappings
+                ]
 
         monkeypatch.setattr(
             allocator,
@@ -245,6 +249,59 @@ def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
     assert manager.in_gms(model.weight)
     assert not manager.in_gms(model._k_scale)
     assert not manager.in_gms(model.scales[0])
+
+
+def test_writer_refuses_to_split_aliases_across_storages(write_with):
+    external = []
+
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        model.register_buffer("counts", _view(storage, torch.float32, 128, (8,)))
+        external.append(torch.from_dlpack(model.counts[1:]))
+        return model
+
+    with pytest.raises(RuntimeError, match="distinct storages"):
+        write_with(build)
+    assert not model_loader.has_pending_gms_write()
+
+
+def test_ownership_is_captured_when_the_property_is_registered(write_with):
+    values = []
+
+    class Layer(torch.nn.Module):
+        @property
+        def initial(self):
+            return values.pop() if values else None
+
+    def build(weight, buffer):
+        model = Layer()
+        model.weight = torch.nn.Parameter(_view(weight, torch.float32, 0, (4,)))
+        values.append(_view(buffer, torch.float32, 0, (4,)))
+        return model
+
+    manager, _, _ = write_with(build, allocations=2)
+    assert set(manager.metadata) == {"weight", "initial"}
+    assert len(model_loader._pending_retained_gms_tensors) == len(manager.mappings) == 2
+
+
+def test_eval_failure_releases_the_writer(write_with, monkeypatch):
+    closed = []
+    monkeypatch.setattr(_Manager, "close", lambda self, **kw: closed.append(self))
+
+    class BrokenLayer(torch.nn.Module):
+        def eval(self):
+            raise RuntimeError("eval failed")
+
+    def build(storage):
+        model = BrokenLayer()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        return model
+
+    with pytest.raises(RuntimeError, match="eval failed"):
+        write_with(build)
+    assert not model_loader.has_pending_gms_write()
+    assert len(closed) == 1
 
 
 def test_one_tensor_under_many_names_stays_one_copy(write_with):

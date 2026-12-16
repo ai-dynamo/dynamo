@@ -183,6 +183,17 @@ def test_free_failure_is_logged_and_prevents_publication(gms_write, monkeypatch)
     assert not model_loader.has_pending_gms_write()
 
 
+def test_successful_free_during_profiling_stops_publication(gms_write):
+    allocator, stats, events = gms_write
+    model_loader._store_pending_gms_write(allocator, stats, 12, [])
+    allocator.mappings.clear()
+    allocator.total_bytes = 0
+    with pytest.raises(RuntimeError, match="allocation changed during profiling"):
+        model_loader.publish_pending_gms_write()
+    assert events == ["register", "prune", "close_best_effort"]
+    assert not model_loader.has_pending_gms_write()
+
+
 def test_eager_finalize_preserves_publish_then_rebind_order(gms_write):
     """SGLang/TRT-LLM keep the eager register->commit->reconnect->rebind flow."""
     allocator, _, events = gms_write
@@ -228,3 +239,11 @@ def test_second_write_does_not_release_the_pending_write(gms_write):
 
     assert events == ["register", "prune"]
     assert model_loader.has_pending_gms_write()
+
+    other_events = []
+    with pytest.raises(RuntimeError, match="already awaiting"):
+        model_loader._load_write_mode(
+            _FakeAllocator(other_events), config, None, None, None
+        )
+    assert other_events == ["close_best_effort"]
+    assert model_loader._pending_gms_client is allocator

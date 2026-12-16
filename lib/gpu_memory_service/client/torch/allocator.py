@@ -387,7 +387,10 @@ def gms_use_mem_pool(tag: str, device: "torch.device | int") -> Iterator[None]:
 
 
 def release_gms_mem_pool(
-    manager: "GMSClientMemoryManager", *, collect_garbage: bool = True
+    manager: "GMSClientMemoryManager",
+    *,
+    collect_garbage: bool = True,
+    registered_storage_ptrs: set[int] | None = None,
 ) -> None:
     """Release cached blocks through Torch's allocator, preserving live storage.
 
@@ -397,6 +400,8 @@ def release_gms_mem_pool(
 
     ``collect_garbage=False`` skips the full garbage collection for a caller
     that has just run one.
+    With ``registered_storage_ptrs``, reject live blocks sharing a registered
+    segment unless they too are backed by a registered storage.
     """
     state = _tag_states.get(manager.tag)
     if state is None or state.manager is not manager or state.mem_pool is None:
@@ -408,6 +413,23 @@ def release_gms_mem_pool(
         # pool still exists, so that dropping the pool releases their blocks.
         gc.collect()
     pool = state.mem_pool
+    if registered_storage_ptrs is not None:
+        # The writer checks for wholly unregistered allocations after release.
+        # Only the pool can distinguish blocks *within* a kept allocation.
+        for segment in pool.snapshot():
+            live = {
+                block["address"]
+                for block in segment["blocks"]
+                if block["state"] == "active_allocated"
+            }
+            if live.isdisjoint(registered_storage_ptrs):
+                continue
+            if not live.issubset(registered_storage_ptrs):
+                raise RuntimeError(
+                    "[GMS] An unregistered live block shares a weight allocation "
+                    "after copy-out. Publishing it read-only could fault on a "
+                    "later write. Check for tensors hidden by gc.freeze()"
+                )
     state.mem_pool = None
     try:
         pool_ref = weakref.ref(pool)
