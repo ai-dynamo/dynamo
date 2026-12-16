@@ -158,7 +158,7 @@ pub fn encode_error_payload(error: StreamPrologueError) -> Bytes {
     match serde_json::to_vec(&wire) {
         Ok(bytes) => Bytes::from(bytes),
         Err(err) => {
-            tracing::error!(target: "dynamo_runtime::pipeline::network::quic_response",
+            tracing::error!(
                 error = %err,
                 "QUIC error prologue did not serialize; sending untyped text"
             );

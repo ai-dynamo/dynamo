@@ -10,8 +10,6 @@
 //! Writer tasks batch request header/body chunks with vectored writes, preserving
 //! large request payloads as Bytes instead of copying them into flattened buffers.
 
-const LOG_TARGET: &str = "dynamo_runtime::pipeline::network::egress::tcp_client";
-
 use super::unified_client::{ClientStats, Headers, RequestPlaneClient};
 use crate::codec::{TcpRequestFrame, TcpRequestMessage, check_tcp_request_max_message_size};
 use crate::get_tcp_max_message_size;
@@ -552,7 +550,7 @@ impl TcpConnection {
                 )
                 .await
                 {
-                    tracing::debug!(target: LOG_TARGET, "Writer task failed for {}: {}", addr, e);
+                    tracing::debug!("Writer task failed for {}: {}", addr, e);
                     // healthy and closed are already set inside writer_task before
                     // drain_pending; these are idempotent backstops.
                     healthy.store(false, Ordering::Relaxed);
@@ -574,7 +572,7 @@ impl TcpConnection {
                 if let Err(e) =
                     Self::reader_task(read_half, response_q, healthy.clone(), writer_notify).await
                 {
-                    tracing::debug!(target: LOG_TARGET, "Reader task failed for {}: {}", addr, e);
+                    tracing::debug!("Reader task failed for {}: {}", addr, e);
                     healthy.store(false, Ordering::Relaxed);
                     // Unblock any callers currently waiting to acquire a permit.
                     admission.close();
@@ -638,7 +636,7 @@ impl TcpConnection {
                 );
             }
 
-            tracing::debug!(target: LOG_TARGET, "TCP low-latency optimizations enabled (TCP_QUICKACK, SO_BUSY_POLL)");
+            tracing::debug!("TCP low-latency optimizations enabled (TCP_QUICKACK, SO_BUSY_POLL)");
         }
 
         Ok(())
@@ -810,7 +808,7 @@ impl TcpConnection {
                         let avg_batch = total_batch_size.checked_div(batch_count).unwrap_or(0);
                         let avg_write_ns =
                             total_batch_write_ns.checked_div(batch_count).unwrap_or(0);
-                        tracing::info!(target: LOG_TARGET,
+                        tracing::info!(
                             batches = batch_count,
                             avg_batch_size = avg_batch,
                             avg_batch_write_ns = avg_write_ns,
@@ -986,7 +984,7 @@ impl TcpConnection {
 
         if trace && let Some(start) = e2e_start {
             let e2e_ns = start.elapsed().as_nanos() as u64;
-            tracing::trace!(target: LOG_TARGET, e2e_ns = e2e_ns, "TCP request e2e latency");
+            tracing::trace!(e2e_ns = e2e_ns, "TCP request e2e latency");
         }
 
         result
@@ -1336,7 +1334,7 @@ impl HostPool {
             }
             drop(guard);
 
-            tracing::trace!(target: LOG_TARGET,
+            tracing::trace!(
                 "TCP pool connect retry {}/{} for {}",
                 retry + 1,
                 MAX_CONNECT_RETRIES,
@@ -1474,9 +1472,9 @@ impl TcpConnectionPool {
         host.last_used_ms
             .store(current_time_ms(), Ordering::Relaxed);
         match host.get_connection(&self.connect_limiter).await {
-            Ok(_) => tracing::debug!(target: LOG_TARGET, "TCP warmup: pre-connected to {}", addr),
+            Ok(_) => tracing::debug!("TCP warmup: pre-connected to {}", addr),
             Err(e) => {
-                tracing::warn!(target: LOG_TARGET, "TCP warmup: failed to pre-connect to {}: {}", addr, e)
+                tracing::warn!("TCP warmup: failed to pre-connect to {}: {}", addr, e)
             }
         }
     }
@@ -1510,12 +1508,12 @@ impl TcpConnectionPool {
             loop {
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
-                        tracing::debug!(target: LOG_TARGET, "TCP warmup watcher cancelled");
+                        tracing::debug!("TCP warmup watcher cancelled");
                         break;
                     }
                     result = instance_rx.changed() => {
                         if result.is_err() {
-                            tracing::debug!(target: LOG_TARGET, "TCP warmup watcher: instance channel closed");
+                            tracing::debug!("TCP warmup watcher: instance channel closed");
                             break;
                         }
 
@@ -1567,7 +1565,7 @@ impl TcpConnectionPool {
             .collect();
 
         for addr in stale {
-            tracing::debug!(target: LOG_TARGET, "Removing idle TCP host pool for {}", addr);
+            tracing::debug!("Removing idle TCP host pool for {}", addr);
             if let Some((_, host)) = self.hosts.remove(&addr) {
                 // Shut down connections: mark unhealthy, wake writers so they
                 // exit and drain pending callers, and abort readers since they
@@ -1618,7 +1616,7 @@ impl TcpConnectionPool {
         // always the case (clients are created from async contexts), but sync
         // unit tests construct TcpRequestClient without a runtime.
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            tracing::debug!(target: LOG_TARGET, "No tokio runtime available; idle host cleanup disabled");
+            tracing::debug!("No tokio runtime available; idle host cleanup disabled");
             return;
         };
         let pool = Arc::downgrade(self);
@@ -1732,7 +1730,7 @@ impl RequestPlaneClient for TcpRequestClient {
         payload: Bytes,
         mut headers: Headers,
     ) -> Result<Bytes> {
-        tracing::debug!(target: LOG_TARGET, "TCP client sending request to address: {}", address);
+        tracing::debug!("TCP client sending request to address: {}", address);
         let payload_len = payload.len();
 
         let (addr, endpoint_name) = Self::parse_address(&address)?;
@@ -1744,7 +1742,7 @@ impl RequestPlaneClient for TcpRequestClient {
         let request = prepare_request(payload, headers, self.max_message_size).map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
-            tracing::warn!(target: LOG_TARGET, %addr, error = ?e, "TCP request validation failed");
+            tracing::warn!(%addr, error = ?e, "TCP request validation failed");
             e
         })?;
         self.stats.requests_sent.fetch_add(1, Ordering::Relaxed);
@@ -1757,7 +1755,7 @@ impl RequestPlaneClient for TcpRequestClient {
         let conn = self.pool.get_connection(addr).await.map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
-            tracing::warn!(target: LOG_TARGET, %addr, error = %format_args!("{e:#}"), "TCP connection unavailable");
+            tracing::warn!(%addr, error = %format_args!("{e:#}"), "TCP connection unavailable");
             e
         })?;
 
@@ -1782,13 +1780,13 @@ impl RequestPlaneClient for TcpRequestClient {
             Ok(Err(e)) => {
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 TCP_ERRORS_TOTAL.inc();
-                tracing::warn!(target: LOG_TARGET, "TCP request failed to {}: {}", addr, e);
+                tracing::warn!("TCP request failed to {}: {}", addr, e);
                 Err(cannot_connect_error(addr, e))
             }
             Err(_) => {
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 TCP_ERRORS_TOTAL.inc();
-                tracing::warn!(target: LOG_TARGET, "TCP request timeout to {}", addr);
+                tracing::warn!("TCP request timeout to {}", addr);
                 Err(anyhow::anyhow!(
                     dynamo_error::DynamoError::builder()
                         .error_type(dynamo_error::ErrorType::ConnectionTimeout)

@@ -62,7 +62,7 @@ impl RequestPlanePayloadCodec {
             None | Some("") | Some("msgpack") => Self::Msgpack,
             Some("json") => Self::Json,
             Some(other) => {
-                tracing::warn!(target: "dynamo_runtime::pipeline::network",
+                tracing::warn!(
                     env_var = dynamo_env_names::request_plane::DYN_REQUEST_PLANE_CODEC,
                     value = other,
                     "invalid request plane payload codec, defaulting to msgpack"

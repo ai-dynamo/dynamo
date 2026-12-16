@@ -29,8 +29,6 @@
 //! - `NATS_TLS_CLIENT_KEY_PATH`: client key PEM for mutual TLS (optional)
 //! - `NATS_TLS_INSECURE`: set to a truthy value to skip certificate verification (dev only)
 
-const LOG_TARGET: &str = "dynamo_runtime::transports::nats";
-
 use anyhow::{Context, Result};
 use async_nats::{ConnectError, ConnectErrorKind, ConnectOptions, Subscriber, client, jetstream};
 use bytes::Bytes;
@@ -151,7 +149,7 @@ impl Client {
                 // which has code 404. Phew. So yeah check the string for now.
 
                 if create_if_not_found {
-                    tracing::debug!(target: LOG_TARGET, "Creating NATS bucket {bucket_name}");
+                    tracing::debug!("Creating NATS bucket {bucket_name}");
                     context
                         .create_object_store(jetstream::object_store::Config {
                             bucket: bucket_name.to_string(),
@@ -216,7 +214,7 @@ impl Client {
         match context.delete_object_store(&bucket_name).await {
             Ok(_) => Ok(()),
             Err(err) if err.to_string().contains("stream not found") => {
-                tracing::trace!(target: LOG_TARGET, bucket_name, "NATS bucket already gone");
+                tracing::trace!(bucket_name, "NATS bucket already gone");
                 Ok(())
             }
             Err(err) => Err(anyhow::anyhow!("NATS get_object_store error: {err}")),
@@ -268,7 +266,7 @@ impl Client {
         tokio::io::copy(&mut obj_reader, &mut buffer)
             .await
             .map_err(|e| anyhow::anyhow!("Failed reading object data: {e}"))?;
-        tracing::debug!(target: LOG_TARGET, "Downloaded {} bytes from {bucket_name}/{key}", buffer.len());
+        tracing::debug!("Downloaded {} bytes from {bucket_name}/{key}", buffer.len());
 
         // Deserialize from bincode
         let data = bincode::deserialize(&buffer)
@@ -366,7 +364,7 @@ fn startup_connect_timeout_from_value(value: Option<&str>) -> Duration {
         env_nats::NATS_STARTUP_CONNECT_TIMEOUT_SECONDS,
         value,
         DEFAULT_STARTUP_CONNECT_TIMEOUT,
-        |message| tracing::warn!(target: LOG_TARGET, "{message}"),
+        |message| tracing::warn!("{message}"),
     )
 }
 
@@ -433,7 +431,7 @@ async fn connect_with_startup_retry(
         let error = match attempt {
             Ok(client) => {
                 if attempts > 1 {
-                    tracing::info!(target: LOG_TARGET, attempts, "NATS startup connection established after retry");
+                    tracing::info!(attempts, "NATS startup connection established after retry");
                 }
                 return Ok(client);
             }
@@ -446,7 +444,7 @@ async fn connect_with_startup_retry(
         last_error = Some(anyhow::Error::new(error));
         let remaining = deadline.saturating_duration_since(time::Instant::now());
         let delay = backoff.min(remaining);
-        tracing::warn!(target: LOG_TARGET,
+        tracing::warn!(
             attempt = attempts,
             error_kind = ?kind,
             remaining = ?remaining,
@@ -780,20 +778,20 @@ impl NatsQueue {
                 .get_or_create_stream(stream_config)
                 .await?;
 
-            log::debug!(target: LOG_TARGET, "Stream {} is ready", self.stream_name);
+            log::debug!("Stream {} is ready", self.stream_name);
 
             // If reset_stream is true, purge all messages from the stream
             if reset_stream {
                 match stream.purge().await {
                     Ok(purge_info) => {
-                        log::info!(target: LOG_TARGET,
+                        log::info!(
                             "Successfully purged {} messages from NATS stream {}",
                             purge_info.purged,
                             self.stream_name
                         );
                     }
                     Err(e) => {
-                        log::warn!(target: LOG_TARGET, "Failed to purge NATS stream '{}': {e}", self.stream_name);
+                        log::warn!("Failed to purge NATS stream '{}': {e}", self.stream_name);
                     }
                 }
             }
@@ -850,7 +848,7 @@ impl NatsQueue {
         if let Some(ref passed_name) = consumer_name
             && self.consumer_name.as_ref() == Some(passed_name)
         {
-            log::warn!(target: LOG_TARGET,
+            log::warn!(
                 "Deleting our own consumer '{}' via explicit consumer_name parameter. \
                 Consider calling shutdown without arguments instead.",
                 passed_name
@@ -866,13 +864,13 @@ impl NatsQueue {
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to delete consumer {}: {}", consumer_to_delete, e)
                 })?;
-            log::debug!(target: LOG_TARGET,
+            log::debug!(
                 "Deleted consumer {} from stream {}",
                 consumer_to_delete,
                 self.stream_name
             );
         } else {
-            log::debug!(target: LOG_TARGET,
+            log::debug!(
                 "Cannot shutdown consumer: client or target consumer is None (client: {:?}, target_consumer: {:?})",
                 self.client.is_some(),
                 target_consumer.is_some()
@@ -1002,7 +1000,7 @@ impl NatsQueue {
                 anyhow::anyhow!("Failed to purge stream up to sequence {}: {}", sequence, e)
             })?;
 
-            log::debug!(target: LOG_TARGET,
+            log::debug!(
                 "Purged stream {} up to sequence {}",
                 self.stream_name,
                 sequence
@@ -1032,7 +1030,7 @@ impl NatsQueue {
             .map_err(|e| anyhow::anyhow!("Failed to list consumers: {}", e))?;
 
         if consumer_names.is_empty() {
-            log::debug!(target: LOG_TARGET, "No consumers found for stream {}", self.stream_name);
+            log::debug!("No consumers found for stream {}", self.stream_name);
             return Ok(());
         }
 
@@ -1053,7 +1051,7 @@ impl NatsQueue {
             // If stream_sequence is 0, it means no messages have been acknowledged yet
             if info.ack_floor.stream_sequence > 0 {
                 min_ack_sequence = min_ack_sequence.min(info.ack_floor.stream_sequence);
-                log::debug!(target: LOG_TARGET,
+                log::debug!(
                     "Consumer {} has ack_floor at sequence {}",
                     consumer_name,
                     info.ack_floor.stream_sequence
@@ -1069,14 +1067,14 @@ impl NatsQueue {
 
             self.purge_up_to_sequence(purge_sequence).await?;
 
-            log::debug!(target: LOG_TARGET,
+            log::debug!(
                 "Purged stream {} up to acknowledged sequence {} (purged up to sequence {})",
                 self.stream_name,
                 min_ack_sequence,
                 purge_sequence
             );
         } else {
-            log::debug!(target: LOG_TARGET,
+            log::debug!(
                 "No messages to purge for stream {} (min_ack_sequence: {})",
                 self.stream_name,
                 min_ack_sequence
@@ -1130,7 +1128,7 @@ mod tests {
     #[test]
     fn timeout_warnings_keep_transport_target() {
         let warnings = crate::config::env_config::tests::capture_warnings(
-            "dynamo_runtime::transports::nats",
+            module_path!().trim_end_matches("::tests"),
             || {
                 for value in [None, Some("45"), Some("0"), Some("invalid")] {
                     let _ = startup_connect_timeout_from_value(value);

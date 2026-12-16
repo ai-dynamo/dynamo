@@ -3,8 +3,6 @@
 
 //! Shared support for lazily resolved scalar environment configuration.
 
-const LOG_TARGET: &str = "dynamo_runtime::config::env_config";
-
 use std::{env::VarError, str::FromStr, time::Duration};
 
 /// Parse an environment variable or return `default` when it is unset or invalid.
@@ -18,7 +16,7 @@ where
         Ok(value) => match value.parse() {
             Ok(parsed) => parsed,
             Err(error) => {
-                tracing::warn!(target: LOG_TARGET,
+                tracing::warn!(
                     env_var = name,
                     value,
                     %error,
@@ -29,7 +27,7 @@ where
         },
         Err(VarError::NotPresent) => default,
         Err(VarError::NotUnicode(value)) => {
-            tracing::warn!(target: LOG_TARGET,
+            tracing::warn!(
                 env_var = name,
                 ?value,
                 "environment variable is not valid Unicode, using default"

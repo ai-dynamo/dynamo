@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-const LOG_TARGET: &str = "dynamo_runtime::transports::event_plane";
-
 use super::{Codec, WireStream};
 use anyhow::Result;
 use bytes::Bytes;
@@ -48,7 +46,7 @@ impl Stream for DeduplicatingStream {
                             // Check if we've seen this event before
                             if self.seen_events.contains(&key) {
                                 // Duplicate - skip and continue loop
-                                tracing::debug!(target: LOG_TARGET,
+                                tracing::debug!(
                                     publisher_id = key.0,
                                     sequence = key.1,
                                     "Filtered duplicate event from multi-broker setup"
@@ -61,7 +59,7 @@ impl Stream for DeduplicatingStream {
                             return Poll::Ready(Some(Ok(bytes)));
                         }
                         Err(e) => {
-                            tracing::warn!(target: LOG_TARGET, error = %e, "Failed to decode envelope for deduplication");
+                            tracing::warn!(error = %e, "Failed to decode envelope for deduplication");
                             return Poll::Ready(Some(Err(e)));
                         }
                     }

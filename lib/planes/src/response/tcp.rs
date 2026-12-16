@@ -117,7 +117,7 @@ impl StreamSender {
             let header_bytes: Bytes = match serde_json::to_vec(&prologue) {
                 Ok(b) => b.into(),
                 Err(err) => {
-                    tracing::error!(target: "dynamo_runtime::pipeline::network", %err, "send_prologue: ResponseStreamPrologue did not serialize to a JSON array");
+                    tracing::error!(%err, "send_prologue: ResponseStreamPrologue did not serialize to a JSON array");
                     return Err("Invalid prologue".to_string());
                 }
             };

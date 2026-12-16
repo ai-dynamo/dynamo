@@ -6,8 +6,6 @@
 pub mod quic;
 pub mod tcp;
 pub mod velo;
-const LOG_TARGET: &str = "dynamo_runtime::pipeline::network";
-
 use anyhow::Result;
 use std::sync::OnceLock;
 
@@ -33,7 +31,7 @@ impl ResponsePlaneMode {
         let mode = Self::from_config_value(value.as_deref())?.tcp_if_tls_set(&tls_settings);
         Ok(*RESPONSE_PLANE_MODE.get_or_init(|| {
             if Self::default_change_applies(value.as_deref(), &tls_settings) {
-                tracing::warn!(target: LOG_TARGET,
+                tracing::warn!(
                     "The default response plane changes from tcp to velo in Dynamo v2.0.0. \
                      {DYN_RESPONSE_PLANE} is unset, so this process uses tcp. To keep tcp, \
                      set {DYN_RESPONSE_PLANE}=tcp (or --response-plane tcp) on frontends and \
@@ -76,7 +74,7 @@ impl ResponsePlaneMode {
         // A process can build many runtimes, so warn once.
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            tracing::warn!(target: LOG_TARGET,
+            tracing::warn!(
                 "{} is set and the Velo response plane has no TLS; using the tcp response plane",
                 tls_settings.join(", ")
             );
