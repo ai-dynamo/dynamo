@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
@@ -35,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -410,6 +412,9 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 		deletionPolicy,
 		gmsMode,
 	)
+	if dynamo.GetComponentDynamoSidecar(component) != nil {
+		desired.Spec.PodSnapshotTemplate.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{vllmCheckpointHooks()}
+	}
 	snapshotJob, err := r.syncAutomaticSnapshotJob(
 		ctx,
 		dynamoDeployment,
@@ -493,6 +498,57 @@ func buildAutomaticSnapshotJob(
 					Annotations: snapshotAnnotations,
 				},
 				TargetContainers: []string{targetContainerName},
+			},
+		},
+	}
+}
+
+func prepareVLLMSidecarCapture(podTemplate *corev1.PodTemplateSpec, servingEngine *corev1.Container) error {
+	engine, err := findPodTemplateContainer(podTemplate, consts.MainContainerName)
+	if err != nil {
+		return err
+	}
+	capturePort, err := dynamo.VLLMSidecarCheckpointPort(engine)
+	if err != nil {
+		return err
+	}
+	servingPort, err := dynamo.VLLMSidecarCheckpointPort(servingEngine)
+	if err != nil {
+		return err
+	}
+	if capturePort != servingPort {
+		return fmt.Errorf("capture HTTP port %d must match serving HTTP port %d for the restored vLLM listener", capturePort, servingPort)
+	}
+	// The source never serves requests. Leave the runtime out of discovery
+	// and let Snapshot poll the engine's prepared state instead of serving probes.
+	podTemplate.Spec.InitContainers = slices.DeleteFunc(podTemplate.Spec.InitContainers, func(c corev1.Container) bool {
+		return c.Name == consts.RuntimeContainerName
+	})
+	engine.StartupProbe, engine.LivenessProbe, engine.ReadinessProbe = nil, nil, nil
+	for _, flag := range []string{"--enable-sleep-mode", "--checkpoint-prepare-on-startup"} {
+		if !slices.Contains(engine.Command, flag) && !slices.Contains(engine.Args, flag) {
+			engine.Args = append(engine.Args, flag)
+		}
+	}
+	return nil
+}
+
+// Snapshot contacts the engine directly on its named HTTP port.
+func vllmCheckpointHooks() snapshotv1alpha1.ContainerSnapshotConfig {
+	port := intstr.FromString(consts.DynamoContainerPortName)
+	return snapshotv1alpha1.ContainerSnapshotConfig{
+		Name: consts.MainContainerName,
+		CheckpointReadinessProbe: &snapshotv1alpha1.CheckpointReadinessProbe{
+			CheckpointReadinessProbeHandler: snapshotv1alpha1.CheckpointReadinessProbeHandler{
+				HTTPGet: &snapshotv1alpha1.HTTPGetAction{Port: port, Path: "/checkpoint/status"},
+			},
+		},
+		Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{
+			PostRestore: &snapshotv1alpha1.PostRestoreAction{
+				PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{
+					HTTPPost: &snapshotv1alpha1.HTTPPostAction{Port: port, Path: "/checkpoint/restore"},
+				},
+				TimeoutSeconds: 30,
 			},
 		},
 	}
@@ -1165,6 +1221,12 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 					}
 				}
 			}
+		}
+	}
+
+	if dynamo.GetComponentDynamoSidecar(component) != nil {
+		if err := prepareVLLMSidecarCapture(&podTemplate, dynamo.GetMainContainer(component)); err != nil {
+			return corev1.PodTemplateSpec{}, err
 		}
 	}
 

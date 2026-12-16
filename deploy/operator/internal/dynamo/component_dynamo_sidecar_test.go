@@ -908,7 +908,7 @@ func TestMultinodeSidecarRequiresBothRoleTemplates(t *testing.T) {
 			t.Log("Require both role templates directly in sidecar validation and when rendering without webhook admission")
 			complete := tc.omitRole == "" && tc.omitTemplate == ""
 			require.Equal(t, complete, HasCompleteMultinodeRolePodTemplates(component))
-			errs := ValidateComponentSidecarConfiguration(component, field.NewPath("spec"))
+			errs := ValidateComponentSidecarConfiguration(component, BackendFrameworkVLLM, field.NewPath("spec"))
 			if complete {
 				require.Empty(t, errs)
 			} else {
@@ -1029,4 +1029,44 @@ func TestNativeRoleRuntimeVersionsAndKVTransferPolicy(t *testing.T) {
 	require.Empty(t, component.Roles[0].PodTemplate.Spec.Containers[0].Env)
 	require.NotEmpty(t, component.Roles[0].PodTemplate.Spec.InitContainers[0].Env)
 	require.NotEmpty(t, component.Roles[0].PodTemplate.Spec.Volumes)
+}
+
+func TestNativeSidecarCheckpointConfiguration(t *testing.T) {
+	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "runtime", Image: "sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}},
+		Containers:     []corev1.Container{{Name: "main", Image: "vllm", Command: []string{"/usr/bin/vllm", "serve"}, Args: []string{"model"}, Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8100}}}},
+	}}
+	tests := []struct {
+		name    string
+		backend BackendFramework
+		change  func(*v1beta1.DynamoComponentDeploymentSharedSpec)
+		wantErr string
+	}{
+		{name: "single node vllm worker", backend: BackendFrameworkVLLM},
+		{name: "wrong backend", backend: BackendFrameworkSGLang, wantErr: "single-node vLLM worker"},
+		{name: "prefill worker", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) { c.ComponentType = v1beta1.ComponentTypePrefill }, wantErr: "single-node vLLM worker"},
+		{name: "multinode", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) { c.Multinode = &v1beta1.MultinodeSpec{} }, wantErr: "single-node vLLM worker"},
+		{name: "different checkpoint target", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) {
+			c.Experimental.Checkpoint.TargetContainerName = "other"
+		}, wantErr: "targets main"},
+		{name: "prepare on cold startup", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) {
+			engine := GetMainContainer(c)
+			engine.Args = append(engine.Args, "--checkpoint-prepare-on-startup")
+		}, wantErr: "belongs only on the operator-generated capture Pod"},
+		{name: "missing HTTP port", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) { GetMainContainer(c).Ports = nil }, wantErr: "TCP container port"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			component := &v1beta1.DynamoComponentDeploymentSharedSpec{ComponentType: v1beta1.ComponentTypeWorker, PodTemplate: template.DeepCopy(), Experimental: &v1beta1.ExperimentalSpec{Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true}}}
+			if tc.change != nil {
+				tc.change(component)
+			}
+			err := ValidateComponentSidecarConfiguration(component, tc.backend, field.NewPath("spec")).ToAggregate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
 }

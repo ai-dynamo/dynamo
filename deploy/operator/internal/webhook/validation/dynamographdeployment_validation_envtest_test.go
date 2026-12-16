@@ -505,6 +505,12 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{name: "native sidecar beta update", oldDeployment: nativeDGDForAdmission(t, false, nil), deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.PodTemplate.Spec.InitContainers[0].Image = updatedSidecarImage
 		})},
+		{name: "native sidecar beta automatic vllm checkpoint", deployment: nativeDGDForAdmission(t, false, nativeCheckpointWorker)},
+		{name: "native sidecar alpha automatic vllm checkpoint", deployment: nativeDGDForAdmission(t, true, nativeCheckpointWorker)},
+		{name: "native sidecar explicit checkpoint reference", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+			nativeCheckpointWorker(c)
+			c.Experimental.Checkpoint.CheckpointRef = new("existing")
+		}), wantWebhookErrs: []string{"spec.components[1].experimental.checkpoint.checkpointRef: Forbidden: native sidecar checkpointing requires a DGD-managed automatic checkpoint"}},
 		{name: "native sidecar beta disabled checkpoint", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: false}}
 		})},
@@ -518,7 +524,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
 		},
 		{name: "native sidecar beta rejects nonrestartable init update", oldDeployment: nativeDGDForAdmission(t, false, nil),
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -530,7 +536,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
 		},
 		{name: "native sidecar alpha create", deployment: nativeDGDForAdmission(t, true, nil)},
 		{name: "native sidecar alpha update", oldDeployment: nativeDGDForAdmission(t, true, nil), deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -549,7 +555,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
 		},
 		{name: "native sidecar alpha rejects nonrestartable init update", oldDeployment: nativeDGDForAdmission(t, true, nil),
 			deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -561,7 +567,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
 		},
 		{name: "native sidecar with regular frontend", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.FrontendSidecar = new("http-frontend")
@@ -5664,6 +5670,14 @@ func enableBetaInterPodFailover(
 }
 
 // nativeDGDForAdmission builds a user-authored native-sidecar topology in either API version.
+func nativeCheckpointWorker(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+	c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+	main := &c.PodTemplate.Spec.Containers[0]
+	main.Command = []string{"vllm"}
+	main.Args = []string{"serve", "model", "--port", "8100", "--grpc-port", "30001"}
+	main.Ports = []corev1.ContainerPort{{Name: "http", ContainerPort: 8100}}
+}
+
 func nativeDGDForAdmission(t *testing.T, alpha bool, mutate func(*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec)) runtime.Object {
 	t.Helper()
 	object := betaDGDForAdmission(nil)

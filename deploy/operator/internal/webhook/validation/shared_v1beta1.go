@@ -390,7 +390,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 		}
 	}
 
-	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
+	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, dynamo.BackendFramework(options.backendFramework), fldPath)...)
 
 	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.sourcePath, options.grovePathway)...)
 

@@ -5,6 +5,7 @@ package dynamo
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
 
@@ -22,7 +23,7 @@ import (
 // passes the selected role template as component.PodTemplate.
 // Components without a runtime init container have no sidecar-specific requirements.
 // component and fldPath must not be nil.
-func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDeploymentSharedSpec, fldPath *field.Path) field.ErrorList {
+func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDeploymentSharedSpec, backend BackendFramework, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 	var hasSidecar bool
 	detail := fmt.Sprintf("component %q with a runtime init container", component.ComponentName)
@@ -91,8 +92,8 @@ func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDep
 	// Existing incompatibilities apply to the component regardless of template source.
 	if component.Experimental != nil {
 		unsupportedDetail := "is not currently supported for " + detail + "; support is planned for a future release"
-		if component.Experimental.Checkpoint != nil && component.Experimental.Checkpoint.Enabled {
-			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "checkpoint", "enabled"), unsupportedDetail))
+		if err := validateSidecarCheckpoint(component, backend, fldPath.Child("experimental", "checkpoint")); err != nil {
+			allErrs = append(allErrs, err)
 		}
 		if component.Experimental.GPUMemoryService != nil {
 			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "gpuMemoryService"), unsupportedDetail))
@@ -102,6 +103,44 @@ func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDep
 		}
 	}
 	return allErrs
+}
+
+func validateSidecarCheckpoint(component *v1beta1.DynamoComponentDeploymentSharedSpec, backend BackendFramework, fldPath *field.Path) *field.Error {
+	cfg := component.Experimental.Checkpoint
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	if backend != BackendFrameworkVLLM || component.ComponentType != v1beta1.ComponentTypeWorker || component.Multinode != nil {
+		return field.Forbidden(fldPath.Child("enabled"), "native sidecar checkpointing requires a single-node vLLM worker")
+	}
+	if cfg.TargetContainerName != "" && cfg.TargetContainerName != commonconsts.MainContainerName {
+		return field.Forbidden(fldPath.Child("targetContainerName"), "native sidecar checkpointing targets main")
+	}
+	engine := GetMainContainer(component)
+	if _, err := VLLMSidecarCheckpointPort(engine); err != nil {
+		return field.Forbidden(fldPath.Child("enabled"), err.Error())
+	}
+	if slices.Contains(engine.Command, "--checkpoint-prepare-on-startup") || slices.Contains(engine.Args, "--checkpoint-prepare-on-startup") {
+		return field.Forbidden(fldPath.Child("enabled"), "--checkpoint-prepare-on-startup belongs only on the operator-generated capture Pod")
+	}
+	return nil
+}
+
+// VLLMSidecarCheckpointPort checks the native engine command and the
+// named port Snapshot uses on both the capture and restored Pods.
+func VLLMSidecarCheckpointPort(engine *corev1.Container) (int32, error) {
+	var argv []string
+	if engine != nil && len(engine.Command) != 0 {
+		argv = slices.Concat(engine.Command, engine.Args)
+	}
+	if len(argv) < 2 || path.Base(argv[0]) != "vllm" || argv[1] != "serve" {
+		return 0, fmt.Errorf("native sidecar checkpointing requires main to directly invoke vllm serve")
+	}
+	port := findContainerPort(engine, commonconsts.DynamoContainerPortName)
+	if port == nil || (port.Protocol != "" && port.Protocol != corev1.ProtocolTCP) {
+		return 0, fmt.Errorf("native sidecar checkpointing requires a TCP container port named %q on main", commonconsts.DynamoContainerPortName)
+	}
+	return port.ContainerPort, nil
 }
 
 // dynamoSidecarBaseContainer configures the runtime independently of engine health,

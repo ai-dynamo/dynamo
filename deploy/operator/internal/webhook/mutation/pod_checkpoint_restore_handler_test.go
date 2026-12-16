@@ -283,6 +283,38 @@ func TestPodCheckpointRestoreMutatorAutomaticSnapshotJob(t *testing.T) {
 		assert.NotContains(t, shaped.Annotations, consts.SnapshotCandidateCompatibilityHashAnnotation)
 	})
 
+	t.Run("engine-primary restore leaves the runtime fresh and gates main on Snapshot", func(t *testing.T) {
+		snapshot := automaticRestoreTestSnapshot()
+		job := automaticRestoreTestJob(true)
+		job.Status.PodSnapshotName = snapshot.Name
+		job.Status.PodSnapshotUID = snapshot.UID
+		pod := automaticRestoreCandidatePod(job, nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint)
+		pod.Annotations[consts.RestoreCandidateTargetContainersAnnotation] = consts.MainContainerName
+		pod.Spec.InitContainers = []corev1.Container{{
+			Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+		}}
+		grpcReadiness := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 30001}}}
+		pod.Spec.Containers = []corev1.Container{{
+			Name: consts.MainContainerName, Command: []string{"vllm"}, Args: []string{"serve", "Qwen/Qwen3-0.6B"},
+			StartupProbe: grpcReadiness.DeepCopy(), ReadinessProbe: grpcReadiness,
+		}}
+		mutator := automaticRestoreTestMutator(t, scheme, job, snapshot)
+		req := podCreateAdmissionRequest(t, pod)
+		resp := mutator.Handle(ctx, req)
+
+		require.True(t, resp.Allowed, "%v", resp.Result)
+		shaped := applyAdmissionPatches(t, req.Object.Raw, resp)
+		main := shaped.Spec.Containers[0]
+		assert.Equal(t, pod.Spec.InitContainers, shaped.Spec.InitContainers)
+		assert.Equal(t, pod.Spec.Containers[0].Command, main.Command)
+		assert.Equal(t, pod.Spec.Containers[0].Args, main.Args)
+		assert.NotContains(t, main.Env, corev1.EnvVar{Name: consts.RestoreStandbyEnv, Value: "1"})
+		require.NotNil(t, main.StartupProbe)
+		require.NotNil(t, main.StartupProbe.Exec)
+		assert.Equal(t, []string{"cat", "/snapshot-control/restore-complete"}, main.StartupProbe.Exec.Command)
+		assert.Equal(t, grpcReadiness, main.ReadinessProbe)
+	})
+
 	t.Run("recreated SnapshotJob never restores through the stale candidate", func(t *testing.T) {
 		t.Log("Given an Immediate Pod pinned to the UID of a deleted SnapshotJob")
 		job := automaticRestoreTestJob(true)

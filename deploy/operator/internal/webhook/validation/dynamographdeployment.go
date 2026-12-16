@@ -533,6 +533,11 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
 		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
+		// A DGD-managed snapshot acquires a checkpointRef on its generated DCD.
+		// Only the authored DGD distinguishes that internal reference from an explicit one.
+		if cfg := dynamo.GetCheckpoint(component); cfg != nil && cfg.Enabled && cfg.CheckpointRef != nil && dynamo.GetComponentDynamoSidecar(component) != nil {
+			allErrs = append(allErrs, field.Forbidden(componentPath.Child("experimental", "checkpoint", "checkpointRef"), "native sidecar checkpointing requires a DGD-managed automatic checkpoint"))
+		}
 
 		// Allow existing LPX components to survive disablement without accepting new or changed specs.
 		allErrs = append(allErrs, lpxComponentGateErrors(

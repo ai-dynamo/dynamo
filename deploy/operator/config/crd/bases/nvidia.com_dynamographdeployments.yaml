@@ -22175,7 +22175,7 @@ spec:
                           The leader must declare a runtime init container. The worker may omit it.
                           Each role's template supplies the engine command and topology arguments.
                           Declared runtime init containers still receive Dynamo defaults.
-                          Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode.
+                          Single-node vLLM workers support automatic checkpointing in sidecar mode. GPU memory service and failover are unsupported in sidecar mode.
 
                           Graph-level env applies to podTemplate.spec.containers[name=main] and any
                           declared podTemplate.spec.initContainers[name=runtime]. Compilation cache
