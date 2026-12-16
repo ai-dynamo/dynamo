@@ -53,6 +53,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate:** Upgrade workers that publish these tuples to a supported release. Supported vLLM, SGLang, and TensorRT-LLM workers publish named-map events.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **`CaseWorker` in the Router plugin test harness is no longer `Copy`** ([#20812](https://github.com/ai-dynamo/dynamo/pull/20812)). `dynamo_kv_router::plugins::testing::CaseWorker` now holds the routing taints a worker advertises, set with `CaseWorker::taint`, so it implements `Clone` but not `Copy`. A plugin test that passes one `CaseWorker` value to more than one `SelectionCase::worker` or `SelectionCase::set_worker` call no longer compiles.
+
+  > **Migrate (Rust):** Call `.clone()` on a `CaseWorker` value that a test uses more than once.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming
