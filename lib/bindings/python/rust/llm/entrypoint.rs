@@ -16,6 +16,7 @@ use pyo3_async_runtimes::TaskLocals;
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
+use dynamo_backend_common::plugins::{self, EngineParameters, host::EnginePluginRegistryHostExt};
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
@@ -23,7 +24,6 @@ use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
-use dynamo_llm::entrypoint::HttpFrontend;
 use dynamo_llm::entrypoint::input::Input;
 use dynamo_mocker_engine::make_mocker_engine;
 use dynamo_model_card::frontend_config::{
@@ -112,16 +112,23 @@ pub(super) fn normalize_ais_perf_config(
     py: Python<'_>,
     config: &Bound<'_, PyAny>,
 ) -> PyResult<serde_json::Value> {
-    let mapping = if config.hasattr("to_dict")? {
-        config.call_method0("to_dict")?
-    } else {
-        py.import("builtins")?.call_method1("dict", (config,))?
-    };
-    let canonical = py
+    let config_class = py
         .import("aisim_core.sdk")?
-        .getattr("ForwardPassPerfModelConfig")?
-        .call((), Some(mapping.cast::<pyo3::types::PyDict>()?))?;
-    Ok(pythonize::depythonize(&canonical.call_method0("to_dict")?)?)
+        .getattr("ForwardPassPerfModelConfig")?;
+    let canonical = if config.is_instance(&config_class)? {
+        config.clone()
+    } else {
+        let mapping = if config.hasattr("to_dict")? {
+            config.call_method0("to_dict")?
+        } else {
+            py.import("builtins")?.call_method1("dict", (config,))?
+        };
+        config_class.call((), Some(mapping.cast::<pyo3::types::PyDict>()?))?
+    };
+    let normalized = py
+        .import("dynamo._internal.ais")?
+        .call_method1("config_to_dict", (canonical,))?;
+    Ok(pythonize::depythonize(&normalized)?)
 }
 
 #[pymethods]
@@ -548,10 +555,20 @@ pub(crate) struct EntrypointArgs {
 }
 
 /// Engines the frontend dials directly over their native gRPC API (`--direct`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct DirectEngines {
-    backend: String,
+    /// What `--direct-backend` resolved to when the arguments were built, so an engine type
+    /// that is not linked fails before any model is fetched.
+    backend: plugins::EngineFactory,
     urls: Vec<String>,
+}
+
+impl std::fmt::Debug for DirectEngines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectEngines")
+            .field("urls", &self.urls)
+            .finish_non_exhaustive()
+    }
 }
 
 #[pymethods]
@@ -746,10 +763,16 @@ impl EntrypointArgs {
             migration_max_seq_len,
             chat_engine_factory,
             ais_perf_config,
-            direct: direct_backend.map(|backend| DirectEngines {
-                backend,
-                urls: engine_urls.unwrap_or_default(),
-            }),
+            direct: direct_backend
+                .map(|backend| {
+                    let backend =
+                        resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
+                    Ok::<_, PyErr>(DirectEngines {
+                        backend,
+                        urls: engine_urls.unwrap_or_default(),
+                    })
+                })
+                .transpose()?,
         })
     }
 }
@@ -908,13 +931,36 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let factory = match direct.backend.as_str() {
-        "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
-    };
     let specs = direct_engine_specs(&direct.urls)?;
+    let factory = plugins::host::direct_engine_factory(direct.backend, options);
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
+}
+
+/// The engine plugins this build links: the shipped ones, then what `catalog` registers. A
+/// catalog cannot take a shipped engine type's name, which is registered first.
+pub(crate) fn linked_engine_plugins(
+    catalog: impl FnOnce(
+        &mut plugins::EnginePluginRegistry,
+    ) -> Result<(), plugins::EnginePluginRegistryError>,
+) -> Result<plugins::EnginePluginRegistry, String> {
+    let mut engines = dynamo_engine_plugins::default_registry();
+    catalog(&mut engines).map_err(|error| error.to_string())?;
+    Ok(engines)
+}
+
+/// What `--direct-backend` names: the factory of an engine type from the engine plugins linked
+/// into this build. An unknown type is refused with the linked types, and one that does not
+/// list the direct host with the hosts it supports. [`EntrypointArgs`] resolves it when it is
+/// built, before `make_engine` runs.
+fn resolve_direct_backend(backend: &str) -> Result<plugins::EngineFactory, String> {
+    dynamo_engine_plugins::engine_plugin_registry()
+        .resolve(
+            plugins::EngineHost::Direct,
+            backend,
+            &EngineParameters::empty(),
+        )
+        .map_err(|error| format!("--direct-backend: {error}"))
 }
 
 /// The namespace direct engines register in: the one this frontend's model
@@ -1072,19 +1118,11 @@ pub fn run_input<'p>(
     )
     .map_err(PyValueError::new_err)?;
     crate::future_into_py(py, async move {
-        if matches!(&input_enum, Input::Http) {
-            HttpFrontend::default()
-                .frontend_route_extensions(frontend_route_extensions)
-                .plugins(plugins)
-                .run(distributed_runtime.inner.clone(), engine_config.inner)
-                .await
-                .map_err(to_pyerr)?;
-            return Ok(());
-        }
-        dynamo_llm::entrypoint::input::run_input_with_frontend_route_extensions(
+        dynamo_llm::entrypoint::input::run_input_with_plugins_and_extensions(
             distributed_runtime.inner.clone(),
             input_enum,
             engine_config.inner,
+            plugins,
             frontend_route_extensions,
         )
         .await
@@ -1102,8 +1140,8 @@ fn validate_router_plugin_input(
         if !is_kv_routing {
             return Err("linked router plugins require --router-mode kv");
         }
-        if !matches!(input, Input::Http) {
-            return Err("linked router plugins require HTTP frontend input");
+        if matches!(input, Input::Endpoint(_)) {
+            return Err("linked router plugins require a frontend input");
         }
     }
     Ok(())
@@ -1128,6 +1166,51 @@ mod direct_engine_tests {
 
         let rejected = direct_engine_specs(&["https://engine:30001".to_string()]).unwrap_err();
         assert!(rejected.to_string().contains("--engine-url"), "{rejected}");
+    }
+
+    #[test]
+    fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
+        assert!(resolve_direct_backend("sglang").is_ok());
+        assert!(resolve_direct_backend("policy-scheduler").is_ok());
+        let Err(error) = resolve_direct_backend("toy") else {
+            panic!("an engine type that is not linked must not resolve");
+        };
+        assert_eq!(
+            error,
+            r#"--direct-backend: unknown engine type "toy"; available: policy-scheduler, sglang"#
+        );
+    }
+
+    /// A catalog that registers the engine type `name` for the direct host.
+    fn catalog_with(
+        name: &'static str,
+    ) -> impl FnOnce(&mut plugins::EnginePluginRegistry) -> Result<(), plugins::EnginePluginRegistryError>
+    {
+        move |registry| {
+            registry.register(
+                name,
+                &[plugins::EngineHost::Direct],
+                Arc::new(|_: &EngineParameters| {
+                    Err(plugins::EngineProviderError::new("not built in this test"))
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_name() {
+        let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
+        assert_eq!(
+            linked.engine_types().collect::<Vec<_>>(),
+            ["policy-scheduler", "sglang", "toy"]
+        );
+
+        for shipped in ["sglang", "policy-scheduler"] {
+            let Err(err) = linked_engine_plugins(catalog_with(shipped)) else {
+                panic!("a catalog must not replace shipped engine type {shipped}");
+            };
+            assert!(err.contains("already registered"), "{err}");
+        }
     }
 
     #[test]
@@ -1166,13 +1249,18 @@ mod plugin_input_tests {
         let plugins = RouterPlugins::default()
             .with_worker_selection(dynamo_router_policies::default_factory());
         assert!(validate_router_plugin_input(&plugins, &Input::Http, true).is_ok());
+        assert!(validate_router_plugin_input(&plugins, &Input::Grpc, true).is_ok());
         assert_eq!(
             validate_router_plugin_input(&plugins, &Input::Http, false),
             Err("linked router plugins require --router-mode kv")
         );
         assert_eq!(
-            validate_router_plugin_input(&plugins, &Input::Grpc, true),
-            Err("linked router plugins require HTTP frontend input")
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Endpoint("dyn://ns.comp.ep".to_string()),
+                true,
+            ),
+            Err("linked router plugins require a frontend input")
         );
     }
 }

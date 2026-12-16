@@ -8,6 +8,7 @@
 //! request's context instead, so every processor's requests get them from this one place.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use dynamo_runtime::pipeline::Context;
@@ -94,12 +95,30 @@ impl RequestEnvelope {
                 })
                 .filter(|args| !args.is_empty()),
             sampling_args: sampling_passthrough_args(chat),
+            wants_prompt_token_ids: chat
+                .nvext()
+                .and_then(|nvext| nvext.extra_fields.as_ref())
+                .is_some_and(|fields| fields.iter().any(|field| field == "prompt_token_ids")),
         }));
         scope
     }
 
+    /// Make the request a chat processor rendered ready to route: fill what the processor left
+    /// unset from `scope`, then check the result against the token budget. The prompt is not
+    /// recorded here: see [`RequestScope::record_prompt`].
+    pub fn prepare_for_routing(
+        &self,
+        scope: Option<&RequestScope>,
+        request: &mut PreprocessedRequest,
+    ) -> anyhow::Result<()> {
+        if let Some(scope) = scope {
+            scope.complete_request(request);
+        }
+        self.validate_token_budget(request)
+    }
+
     /// Apply the engine-published token budget to the request as it will reach the worker.
-    pub fn validate_token_budget(&self, request: &PreprocessedRequest) -> anyhow::Result<()> {
+    fn validate_token_budget(&self, request: &PreprocessedRequest) -> anyhow::Result<()> {
         OpenAIPreprocessor::validate_preprocessed_token_budget(request, self.token_budget.as_ref())
             .map(drop)
     }
@@ -211,6 +230,7 @@ struct RequestFacts {
     sampling_options: Option<SamplingOptions>,
     nvext_args: Option<JsonObject>,
     sampling_args: Option<JsonObject>,
+    wants_prompt_token_ids: bool,
 }
 
 /// One request's engine-agnostic facts, read when the request arrives.
@@ -223,6 +243,10 @@ pub struct RequestScope {
     /// Set by [`RequestEnvelope::begin_chat`]. Dynamo's preprocessor writes these fields on
     /// the request builder itself.
     request: Option<Arc<RequestFacts>>,
+    /// The tracker the response is built from, for the routed request to share.
+    tracker: Option<Arc<RequestTracker>>,
+    /// Length of the prompt the processor rendered; zero until it routes a request.
+    prompt_tokens: Arc<AtomicU32>,
 }
 
 fn fill<T: Clone>(slot: &mut Option<T>, value: &Option<T>) {
@@ -259,6 +283,37 @@ impl RequestScope {
                 .map(|elapsed| *elapsed),
             lora_name: context.get_optional(LORA_NAME_CONTEXT_KEY).ok().flatten(),
             request: None,
+            tracker: None,
+            prompt_tokens: Arc::default(),
+        }
+    }
+
+    /// Have the routed request record its timing and worker on `tracker`, the one the
+    /// response reads them from.
+    pub(crate) fn share_tracker(&mut self, tracker: Arc<RequestTracker>) {
+        self.apply_upstream_elapsed(Some(&tracker));
+        self.tracker = Some(tracker);
+    }
+
+    /// Length of the prompt the processor routed. Zero until [`Self::record_prompt`] runs.
+    pub(crate) fn prompt_tokens(&self) -> Arc<AtomicU32> {
+        self.prompt_tokens.clone()
+    }
+
+    /// Note the prompt the processor routed, for the response's usage and, when the client
+    /// asked for them, its `prompt_token_ids`. Call it once routing has returned the
+    /// request's stream: the IDs of the first prompt recorded are the ones reported, so an
+    /// attempt that was rejected or failed to route must not record its own.
+    pub fn record_prompt(&self, token_ids: &[u32]) {
+        let prompt_tokens = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
+        self.prompt_tokens.store(prompt_tokens, Ordering::Relaxed);
+        if let Some(tracker) = &self.tracker
+            && self
+                .request
+                .as_deref()
+                .is_some_and(|facts| facts.wants_prompt_token_ids)
+        {
+            tracker.set_prompt_token_ids(token_ids.to_vec());
         }
     }
 
@@ -269,7 +324,7 @@ impl RequestScope {
 
     /// Start `tracker`'s arrival age from the time a gateway reports it held the request, so a
     /// backend that orders admission by arrival counts the wait in front of this process too.
-    pub fn apply_upstream_elapsed(&self, tracker: Option<&RequestTracker>) {
+    pub(crate) fn apply_upstream_elapsed(&self, tracker: Option<&RequestTracker>) {
         if let Some(tracker) = tracker
             && let Some(upstream_elapsed) = self.upstream_elapsed
         {
@@ -279,7 +334,7 @@ impl RequestScope {
 
     /// Give `request` the fields its processor left unset. A value the processor set is kept.
     /// Every field is named below, so a new one does not compile until it has an owner.
-    pub fn complete_request(&self, request: &mut PreprocessedRequest) {
+    pub(crate) fn complete_request(&self, request: &mut PreprocessedRequest) {
         let PreprocessedRequest {
             // Filled here when unset.
             agent_context,
@@ -288,6 +343,7 @@ impl RequestScope {
             routing,
             router,
             request_timestamp_ms,
+            tracker,
             // Filled field by field, below.
             stop_conditions,
             sampling_options,
@@ -320,13 +376,13 @@ impl RequestScope {
             bootstrap_info: _,
             kv_hint: _,
             elapsed_since_arrival_ms: _,
-            tracker: _,
             is_probe: _,
         } = request;
 
         if agent_context.is_none() {
             *agent_context = self.agent_context.as_deref().cloned();
         }
+        fill(tracker, &self.tracker);
         // Workers key their image caches by the session the request is routed under.
         if image_cache_scope.is_none() {
             *image_cache_scope = self
@@ -659,8 +715,7 @@ mod tests {
             let scope = envelope.begin_chat(&chat_request(client));
             let mut rendered = rendered_request();
             rendered.stop_conditions.max_tokens = processor_max_tokens;
-            scope.complete_request(&mut rendered);
-            envelope.validate_token_budget(&rendered)
+            envelope.prepare_for_routing(Some(&scope), &mut rendered)
         };
 
         check(serde_json::json!({}), Some(7)).unwrap();
@@ -668,5 +723,42 @@ mod tests {
         assert!(error.to_string().contains("asks for 1000 output tokens"));
         let error = check(serde_json::json!({"max_tokens": 8}), None).unwrap_err();
         assert!(error.to_string().contains("asks for 8 output tokens"));
+    }
+
+    /// Preparing a request records no prompt, whether the budget rejects it or not, so the
+    /// response reports the prompt of the attempt that routed.
+    #[test]
+    fn only_a_routed_prompt_is_recorded() {
+        let envelope = envelope(Some(TokenBudget {
+            combined_limit: 10,
+            reject_prompt_overflow: true,
+            reject_total_overflow: true,
+        }));
+        let request = chat_request(serde_json::json!({
+            "nvext": {"extra_fields": ["prompt_token_ids"]},
+        }));
+        let mut scope = envelope.begin_chat(&request);
+        let tracker = Arc::new(RequestTracker::new());
+        scope.share_tracker(tracker.clone());
+
+        let mut rejected = rendered_request();
+        rejected.token_ids = Arc::new((0..12).collect());
+        envelope
+            .prepare_for_routing(Some(&scope), &mut rejected)
+            .unwrap_err();
+
+        // An accepted request records nothing either until it has routed: an attempt that
+        // fails to route is not the prompt of the response.
+        let mut unrouted = rendered_request();
+        unrouted.token_ids = Arc::new(vec![17, 18, 19]);
+        envelope
+            .prepare_for_routing(Some(&scope), &mut unrouted)
+            .unwrap();
+        assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 0);
+        assert!(tracker.prompt_token_ids().is_none());
+
+        scope.record_prompt(&[42]);
+        assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.prompt_token_ids(), Some(&[42][..]));
     }
 }
