@@ -101,13 +101,26 @@ func ResolveRetuneConfiguration(dgd *v1beta1.DynamoGraphDeployment) (string, *Re
 		configuration.Router.BalanceAbsThreshold = ptr.Deref(router.BalanceAbsThreshold, configuration.Router.BalanceAbsThreshold)
 		configuration.Router.BalanceRelThreshold = ptr.Deref(router.BalanceRelThreshold, configuration.Router.BalanceRelThreshold)
 	}
-	for _, value := range []float64{configuration.Router.CacheThreshold, configuration.Router.BalanceAbsThreshold, configuration.Router.BalanceRelThreshold} {
-		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
-			return "", nil, fmt.Errorf("component %q: retune router values must be finite and non-negative", planner.ComponentName)
+
+	// Name the first invalid field and its value: the shared check first, then the field's own bound.
+	thresholds := configuration.Router
+	for _, setting := range []struct {
+		name    string
+		value   float64
+		inBound bool
+		bound   string
+	}{
+		{"cacheThreshold", thresholds.CacheThreshold, thresholds.CacheThreshold <= 1, "must be at most 1"},
+		{"balanceAbsThreshold", thresholds.BalanceAbsThreshold, math.Trunc(thresholds.BalanceAbsThreshold) == thresholds.BalanceAbsThreshold, "must be an integer"},
+		{"balanceRelThreshold", thresholds.BalanceRelThreshold, thresholds.BalanceRelThreshold >= 1, "must be at least 1"},
+	} {
+		message := setting.bound
+		if math.IsNaN(setting.value) || math.IsInf(setting.value, 0) || setting.value < 0 {
+			message = "must be finite and non-negative"
+		} else if setting.inBound {
+			continue
 		}
-	}
-	if r := configuration.Router; r.CacheThreshold > 1 || math.Trunc(r.BalanceAbsThreshold) != r.BalanceAbsThreshold || r.BalanceRelThreshold < 1 {
-		return "", nil, fmt.Errorf("component %q: invalid two-tier thresholds", planner.ComponentName)
+		return "", nil, fmt.Errorf("component %q: retune.router.%s %v %s", planner.ComponentName, setting.name, setting.value, message)
 	}
 
 	// Bind semantic intent and selected identities, never scaling or global generation.

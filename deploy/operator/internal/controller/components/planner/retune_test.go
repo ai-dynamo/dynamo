@@ -60,11 +60,21 @@ func TestRetuneSemanticBinding(t *testing.T) {
 	}
 
 	t.Log("Stored or admission-bypassed invalid numbers cannot produce a launch contract")
-	for _, invalid := range []float64{-1, math.Inf(1), math.NaN()} {
+	for _, test := range []struct {
+		router    v1beta1.RetuneRouterSpec
+		wantError string
+	}{
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(-1))}, `component "optimizer": retune.router.balanceRelThreshold -1 must be finite and non-negative`},
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(math.Inf(1))}, `component "optimizer": retune.router.balanceRelThreshold +Inf must be finite and non-negative`},
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(math.NaN())}, `component "optimizer": retune.router.balanceRelThreshold NaN must be finite and non-negative`},
+		{v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(1.5))}, `component "optimizer": retune.router.cacheThreshold 1.5 must be at most 1`},
+		{v1beta1.RetuneRouterSpec{BalanceAbsThreshold: new(float64(2.5))}, `component "optimizer": retune.router.balanceAbsThreshold 2.5 must be an integer`},
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(0.5))}, `component "optimizer": retune.router.balanceRelThreshold 0.5 must be at least 1`},
+	} {
 		changed := dgd.DeepCopy()
-		changed.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{BalanceRelThreshold: &invalid}
+		changed.Spec.Components[1].Retune.Router = &test.router
 		_, _, err := ResolveRetuneConfiguration(changed)
-		require.ErrorContains(t, err, "finite and non-negative")
+		require.EqualError(t, err, test.wantError)
 	}
 }
 
