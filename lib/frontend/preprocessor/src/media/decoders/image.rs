@@ -17,15 +17,14 @@ use serde::{Deserialize, Serialize};
 use super::super::common::EncodedMediaData;
 use super::super::rdma::DecodedMediaData;
 use super::{DecodedMediaMetadata, Decoder};
-use backends::{BackendAvailability, turbojpeg_backend};
-use dynamo_model_card::media_config::{ImageDecoder, ImageDecoderLimits};
+use dynamo_model_card::media_config::ImageDecoder;
 
-// The decode no longer uses the in-house backends. The next commit removes them.
-#[allow(dead_code)]
-mod backends;
-
-const REQUIRE_LIBJPEG_TURBO_TEST_ENV: &str = "DYNAMO_REQUIRE_LIBJPEG_TURBO_TEST";
-static LIBJPEG_TURBO_UNAVAILABLE_WARNING: Once = Once::new();
+/// Chose the JPEG decoder while the frontend had two: the system's libturbojpeg (the
+/// default) or the `image` crate (`0`). Every JPEG now decodes with the libjpeg-turbo that
+/// `dynamo-multimodal` links, so the variable is accepted and selects nothing. Neither does
+/// `ImageDecoder::enable_libjpeg`, which the model card crate still fills from it.
+const ENABLE_LIBJPEG_ENV: &str = "DYN_MM_ENABLE_LIBJPEG";
+static ENABLE_LIBJPEG_WARNING: Once = Once::new();
 
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -209,23 +208,15 @@ fn webp_exif(bytes: &[u8]) -> Result<Option<&[u8]>> {
     Ok(None)
 }
 
-pub(crate) fn warn_if_libjpeg_unavailable(decoder: &ImageDecoder) {
-    if decoder.enable_libjpeg
-        && turbojpeg_backend().availability() == BackendAvailability::Unavailable
-    {
-        LIBJPEG_TURBO_UNAVAILABLE_WARNING.call_once(|| {
-            if std::env::var_os(REQUIRE_LIBJPEG_TURBO_TEST_ENV).is_some() {
-                tracing::warn!(
-                    "libjpeg-turbo image decoding is required by \
-                     {REQUIRE_LIBJPEG_TURBO_TEST_ENV}, but libturbojpeg could not be loaded; \
-                     JPEG requests will fail"
-                );
-            } else {
-                tracing::warn!(
-                    "libjpeg-turbo image decoding is enabled, but libturbojpeg could not be \
-                     loaded; falling back to image::ImageReader for JPEG inputs"
-                );
-            }
+/// Logs one warning for the life of the process when `DYN_MM_ENABLE_LIBJPEG` is set, to any
+/// value: the variable no longer selects a JPEG decoder.
+pub(crate) fn warn_if_libjpeg_setting_is_ignored() {
+    if std::env::var_os(ENABLE_LIBJPEG_ENV).is_some() {
+        ENABLE_LIBJPEG_WARNING.call_once(|| {
+            tracing::warn!(
+                "{ENABLE_LIBJPEG_ENV} is set but has no effect: the frontend decodes every \
+                 JPEG with its built-in libjpeg-turbo. Remove the variable."
+            );
         });
     }
 }
@@ -234,7 +225,9 @@ pub(crate) fn warn_if_libjpeg_unavailable(decoder: &ImageDecoder) {
 mod tests {
     use super::super::super::rdma::DataType;
     use super::*;
-    use dynamo_model_card::media_config::DEFAULT_IMAGE_MAX_ALLOC as DEFAULT_MAX_ALLOC;
+    use dynamo_model_card::media_config::{
+        DEFAULT_IMAGE_MAX_ALLOC as DEFAULT_MAX_ALLOC, ImageDecoderLimits,
+    };
     use image::{DynamicImage, ImageBuffer};
     use rstest::rstest;
     use std::io::Cursor;

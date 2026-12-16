@@ -2978,7 +2978,6 @@ dependencies = [
  "image",
  "ipnet",
  "libc",
- "libloading",
  "lru",
  "memfile",
  "minijinja",

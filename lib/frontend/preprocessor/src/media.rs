@@ -3,7 +3,6 @@
 
 mod common;
 mod decoders;
-mod jpeg_turbo;
 mod loader;
 mod rdma;
 
@@ -27,9 +26,11 @@ pub(crate) use loader::{is_policy_rejection, map_fetch_error};
 
 pub use rdma::DecodedMediaData;
 
+/// Always `true`: `dynamo-multimodal` links libjpeg-turbo into the build. Kept for callers of
+/// the check from the time when the frontend loaded the system's libturbojpeg at run time.
 #[doc(hidden)]
 pub fn libjpeg_turbo_available() -> bool {
-    jpeg_turbo::available()
+    true
 }
 
 pub(super) fn require_image_url(
