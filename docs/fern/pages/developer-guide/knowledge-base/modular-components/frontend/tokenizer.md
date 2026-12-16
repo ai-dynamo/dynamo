@@ -38,7 +38,8 @@ The following notes describe the Rust frontend tokenizer path, except where anot
 
 - The HuggingFace backend ignores saved truncation and padding settings.
 - If `fastokens` or `basetenkenizer` cannot load a particular tokenizer file, the frontend logs a warning and transparently falls back to HuggingFace by default. Use `--no-tokenizer-fallback` to reject incompatible tokenizers during model initialization.
-- HuggingFace, fastokens and Baseten read added tokens from a sibling `tokenizer_config.json`.
+- HuggingFace and Baseten read only the `added_tokens_decoder` entries marked `special: true`
+  in a sibling `tokenizer_config.json`. The fastokens encoder reads all entries.
   If both files define the same token with the same ID, fastokens keeps the flags from
   `tokenizer.json`. HuggingFace and Baseten use the flags from `tokenizer_config.json`
   for entries marked as special there.
