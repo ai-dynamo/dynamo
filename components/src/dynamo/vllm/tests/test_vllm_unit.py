@@ -13,7 +13,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
@@ -986,6 +986,82 @@ def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, ex
 
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["hash_lookahead_tokens"] == expected
+
+
+_SELF_DESCRIBING = {"cpu_bytes_to_use": 1, "self_describing_kv_events": True}
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "extra_config", "warns"),
+    [
+        # What --kv-offloading-backend native builds.
+        ("OffloadingConnector", {"cpu_bytes_to_use": 1}, True),
+        ("OffloadingConnector", None, True),
+        ("OffloadingConnector", _SELF_DESCRIBING, False),
+        (
+            "MultiConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector"},
+                    {"kv_connector": "OffloadingConnector"},
+                ]
+            },
+            True,
+        ),
+        (
+            "PdConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector"},
+                    {
+                        "kv_connector": "OffloadingConnector",
+                        "kv_connector_extra_config": _SELF_DESCRIBING,
+                    },
+                ]
+            },
+            False,
+        ),
+        ("NixlConnector", None, False),
+        (None, None, False),
+    ],
+)
+def test_warns_when_offloaded_kv_is_invisible_to_router(
+    caplog, kv_connector, extra_config, warns
+):
+    vllm_main = _load_vllm_main()
+    vllm_config = _make_engine_cfg(kv_connector, extra_config)
+
+    with caplog.at_level(logging.WARNING, logger=vllm_main.logger.name):
+        vllm_main._warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
+
+    assert ("self_describing_kv_events" in caplog.text) is warns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("self_describing", [False, True])
+async def test_state_agent_setup_warns_when_offloaded_kv_is_invisible(
+    monkeypatch, caplog, self_describing
+):
+    vllm_main = _load_vllm_main()
+    monkeypatch.setattr(
+        vllm_main, "start_attachment_owner", AsyncMock(return_value=object())
+    )
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_main,
+        "_worker_topology_config",
+        lambda: SimpleNamespace(topology_domains={}),
+    )
+    config = SimpleNamespace()
+    endpoint = SimpleNamespace()
+    vllm_config = _make_engine_cfg(
+        "OffloadingConnector", {"self_describing_kv_events": self_describing}
+    )
+
+    with caplog.at_level(logging.WARNING, logger=vllm_main.logger.name):
+        await vllm_main.setup_kv_state_attachment_owner(config, endpoint, vllm_config)
+
+    assert ("self_describing_kv_events" in caplog.text) is not self_describing
 
 
 def _hybrid_vllm_config() -> SimpleNamespace:
@@ -2704,18 +2780,20 @@ class TestForwardPassMetricsActivation:
         assert engine_cfg.scheduler_cls == "example.CustomScheduler"
         assert "InstrumentedScheduler will NOT be injected" in caplog.text
 
-    def test_trace_only_starts_relay_on_default_port(self, monkeypatch):
+    def test_trace_only_groups_worker_ranks_on_default_ports(self, monkeypatch):
         vllm_main = _load_vllm_main()
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         monkeypatch.setattr(
-            vllm_main, "get_dp_range_for_worker", lambda _config: (0, 1)
+            vllm_main, "get_dp_range_for_worker", lambda _config: (4, 2)
         )
 
         constructed = []
 
         class FakeRelay:
-            def __init__(self, **kwargs):
-                constructed.append(kwargs)
+            @classmethod
+            def for_ranks(cls, endpoint, first_rank, sockets):
+                constructed.append((endpoint, first_rank, sockets))
+                return cls()
 
         monkeypatch.setattr(dynamo_llm, "FpmEventRelay", FakeRelay, raising=False)
         dynamo_cfg = _make_dynamo_config(fpm_trace=True)
@@ -2726,10 +2804,7 @@ class TestForwardPassMetricsActivation:
         assert relays is not None
         assert len(relays) == 1
         assert constructed == [
-            {
-                "endpoint": endpoint,
-                "zmq_endpoint": "tcp://127.0.0.1:20380",
-            }
+            (endpoint, 4, ["tcp://127.0.0.1:20384", "tcp://127.0.0.1:20385"])
         ]
 
     @pytest.mark.parametrize(

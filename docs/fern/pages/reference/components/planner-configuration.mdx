@@ -213,12 +213,18 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     `fpm_regression`. With an explicit mode and `fallback_policy: deny`, or when `fpm_regression` cannot serve the
     config, the perf model stays unavailable. To provide the data, pre-seed `AISIM_DATA_CACHE`, set
     `AISIM_OP_LATENCY_LOCAL` to a local copy of the dataset, or set `systems_paths` to existing directories.
-    An explicit `AISIM_DATASET` or `AISIM_DATA_LOCAL` pin remains authoritative for every estimator, including
-    `fpm_regression`. If that dataset is unavailable, populate it in `AISIM_DATA_CACHE` or provide its local copy
-    with `AISIM_DATA_LOCAL`; changing `fallback_policy` does not bypass the pin.
+    `AISIM_DATASET` and `AISIM_DATA_LOCAL` select a dataset before the estimator resolves `"default"`.
+    If the dataset supplies the operation tables, the built-in cache can be empty. If the dataset is
+    unavailable, even `fpm_regression` cannot bypass the pin. Populate `AISIM_DATA_CACHE` or set
+    `AISIM_DATA_LOCAL` to a local copy. A restored snapshot uses its own inputs.
+    `AISIM_OP_LATENCY_DATASET` and `AISIM_OP_LATENCY_LOCAL` pin the default op-latency root. When
+    `"default"` cannot load that data, the estimator cannot silently switch to another directory.
+    Fix or unset the pin, or omit `"default"` from `systems_paths` and specify a local directory.
+    The Planner can still fall back to `fpm_regression` when `estimation_mode` is `auto` or
+    `fallback_policy` is `allow` or `regression`.
   </ParamField>
   <ParamField path="systems_paths" type="list[string]" default="[]">
-    Key of a config. Ordered performance-data roots. The SDK resolves its packaged root when unset.
+    Key of a config. Ordered performance-data roots. The SDK resolves its default root when unset.
     `database_mode` and `transfer_policy` are also passed through unchanged.
   </ParamField>
   <ParamField path="estimator_config" type="object" default="{}">

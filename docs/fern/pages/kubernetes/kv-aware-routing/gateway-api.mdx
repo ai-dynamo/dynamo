@@ -6,6 +6,10 @@ sidebar-title: Using GAIE with Dynamo
 subtitle: Add a Dynamo Endpoint Picker Plugin and HTTPRoute to an existing DynamoGraphDeployment.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This how-to places a Kubernetes Gateway in front of an existing `DynamoGraphDeployment` (DGD). The
 Gateway API Inference Extension (GAIE) calls the Dynamo Endpoint Picker Plugin (EPP), and the Gateway
 forwards each request to the worker selected by the EPP.
@@ -140,7 +144,7 @@ worker. For the vLLM worker in `qwen-gateway.yaml`, include settings equivalent 
 ```yaml
 args:
 - >-
-  python3 -m dynamo.vllm
+  exec python3 -m dynamo.vllm
   --model $MODEL_PATH
   --enable-prefix-caching
   --block-size 16
