@@ -1676,11 +1676,12 @@ mod tests {
         let tag = installed_structural_tag(&output).unwrap().to_string();
         assert!(tag.contains("<tool_call>"), "{tag}");
         assert!(tag.contains("location"), "{tag}");
-        let parsed = unified_parser::parse_complete(
+        let parsed = unified_parser::parse_complete_with_policy(
             "hermes",
             r#"<tool_call>{"name":"get_weather","arguments":{"location":"Paris"}}</tool_call>"#,
             &constraint,
             &convert_tools(request.inner.tools.as_deref().unwrap()),
+            unified_parser::UnifiedRequestPolicy::default(),
         )
         .unwrap();
         assert_eq!(parsed.tool_calls.len(), 1);
