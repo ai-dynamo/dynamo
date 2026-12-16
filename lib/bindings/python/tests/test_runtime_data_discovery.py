@@ -634,7 +634,8 @@ async def test_audio_registration_preserves_builder_metadata_and_checksum(
         audio = next(card for card in cards if card["model_type"] == "Audios")
         full_builder = next(card for card in cards if card["model_type"] == "Chat")
         assert audio["model_info"] is not None
-        assert audio["context_length"] == 2048
+        assert audio["architectural_max_context_length"] == 2048
+        assert "context_length" not in audio
         assert audio["kv_cache_block_size"] == 16
         assert audio["aliases"] == ["tts-alias"]
 

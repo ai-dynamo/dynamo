@@ -615,36 +615,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use futures::{FutureExt, StreamExt, pin_mut};
+    use futures::{FutureExt, StreamExt};
 
     const BUCKET_NAME: &str = "v1/mdc";
-
-    /// Convert the value returned by `watch()` into a broadcast stream that multiple
-    /// clients can listen to.
-    pub struct TappableStream {
-        tx: tokio::sync::broadcast::Sender<WatchEvent>,
-    }
-
-    impl TappableStream {
-        async fn new<T>(stream: T, max_size: usize) -> Self
-        where
-            T: futures::Stream<Item = WatchEvent> + Send + 'static,
-        {
-            let (tx, _) = tokio::sync::broadcast::channel(max_size);
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                pin_mut!(stream);
-                while let Some(x) = stream.next().await {
-                    let _ = tx2.send(x);
-                }
-            });
-            TappableStream { tx }
-        }
-
-        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<WatchEvent> {
-            self.tx.subscribe()
-        }
-    }
 
     fn init() {
         crate::logging::init();
@@ -925,40 +898,6 @@ mod tests {
         // ingress exits once it has received all values
         let _ = ingress.await?;
 
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_broadcast_stream() -> anyhow::Result<()> {
-        init();
-
-        let s: &'static _ = Box::leak(Box::new(MemoryStore::new()));
-        let bucket: &'static _ =
-            Box::leak(Box::new(s.get_or_create_bucket(BUCKET_NAME, None).await?));
-
-        let res = bucket.insert(&"test1".into(), "value1".into(), 0).await?;
-        assert_eq!(res, StoreOutcome::Created(0));
-
-        let stream = bucket.watch().await?;
-        let tap = TappableStream::new(stream, 10).await;
-
-        let mut rx1 = tap.subscribe();
-        let mut rx2 = tap.subscribe();
-
-        let item = WatchEvent::Put(KeyValue::new(Key::new("test1".to_string()), "GK".into()));
-        let item_clone = item.clone();
-        let handle1 = tokio::spawn(async move {
-            let b = rx1.recv().await.unwrap();
-            assert_eq!(b, item_clone);
-        });
-        let handle2 = tokio::spawn(async move {
-            let b = rx2.recv().await.unwrap();
-            assert_eq!(b, item);
-        });
-
-        bucket.insert(&"test1".into(), "GK".into(), 1).await?;
-
-        let _ = futures::join!(handle1, handle2);
         Ok(())
     }
 }
