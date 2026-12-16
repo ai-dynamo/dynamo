@@ -7588,6 +7588,56 @@ class TestOneTokenReasoningParserStreaming:
         assert result["reasoning"] == ("Simple question." if include_reasoning else "")
 
     @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_last_chunk_with_only_a_trimmed_stop_string(
+        self, tokenizer, stream_interval
+    ):
+        """The last chunk then has no token left for the parser to read."""
+        result = self._run_output_processor(
+            tokenizer,
+            "The answer is 4! ignored",
+            reasoning_parser="hunyuan_a13b",
+            stop=["!"],
+            stream_interval=stream_interval,
+        )
+
+        assert result["content"] == "The answer is 4"
+        assert result["finish_reason"] == "stop"
+
+    @pytest.mark.parametrize("stop", [None, ["\nObservation:"]])
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_every_one_token_parser_ignores_chunk_boundaries(
+        self, tokenizer, stream_interval, stop
+    ):
+        """Every one-token parser vLLM registers splits the output the
+        same way, whatever the chunks and whether or not text is held back."""
+        text = "<think>\nCần 🤔 xem.\n</think>\n\nTrả lời 😀 nhé, cảm ơn bạn."
+        checked, different = [], {}
+        for name in ReasoningParserManager.list_registered():
+            try:
+                parser_class = ReasoningParserManager.get_reasoning_parser(name)
+                parser_class(tokenizer)
+            except Exception:
+                continue  # Needs an optional package or another tokenizer.
+            if parser_class.engine_based_streaming:
+                continue
+            single = self._run_output_processor(tokenizer, text, reasoning_parser=name)
+            if not single["content"] and not single["reasoning"]:
+                continue  # Not a parser for this format.
+            result = self._run_output_processor(
+                tokenizer,
+                text,
+                reasoning_parser=name,
+                stop=stop,
+                stream_interval=stream_interval,
+            )
+            checked.append(name)
+            if result != single:
+                different[name] = (result, single)
+
+        assert "deepseek_r1" in checked
+        assert different == {}
+
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
     def test_literal_replacement_character_keeps_the_split(
         self, tokenizer, stream_interval
     ):

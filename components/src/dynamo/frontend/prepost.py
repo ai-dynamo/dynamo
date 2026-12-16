@@ -2097,12 +2097,12 @@ class StreamingPostProcessor:
     def _extract_reasoning_token_by_token(
         self, parser: Any, token_texts: list[str], delta_token_ids: list[int]
     ) -> DeltaMessage | None:
-        """Feed a multi-token chunk to the reasoning parser one token at a time.
+        """Feed a chunk to the reasoning parser one token at a time.
 
         A parser that is not engine-based is written for one token per
         streaming call (vLLM's hunyuan_a13b asserts it), but a step can carry
-        several tokens (e.g. MTP). Once reasoning ends, the rest of the chunk
-        is content.
+        several tokens (e.g. MTP), or none when the last tokens are a trimmed
+        stop string. Once reasoning ends, the rest of the chunk is content.
         """
         previous_text = self.previous_text
         previous_token_ids = list(self.previous_token_ids)
@@ -2234,7 +2234,7 @@ class StreamingPostProcessor:
             self._reasoning_parser_streaming_started = True
             if (
                 not self.reasoning_parser.engine_based_streaming
-                and len(delta_token_ids) > 1
+                and len(delta_token_ids) != 1
             ):
                 delta_message = self._extract_reasoning_token_by_token(
                     self.reasoning_parser, token_texts, delta_token_ids
