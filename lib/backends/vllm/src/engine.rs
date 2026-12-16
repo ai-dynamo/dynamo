@@ -882,7 +882,7 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
-        let legacy_kv_hint = (!self.model.reports_proto_0_7())
+        let legacy_kv_hint = (!self.model.reads_kv_hint_json())
             .then(|| request.kv_hint.take())
             .flatten();
         let mut proto_request = build_generate_request(request, request_id, self.mode)?;

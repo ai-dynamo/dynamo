@@ -1470,7 +1470,7 @@ fn kv_hints_preserve_u64_hashes_in_json_and_drop_inexact_in_struct() {
         json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, huge]})
     );
 
-    // Pre-0.7 fallback encodes via Struct and drops actions with integers above 2^53.
+    // The pre-0.36 fallback encodes via Struct and drops actions with integers above 2^53.
     let legacy = kv_hint_to_proto_for_mode(hint, DisaggregationMode::Aggregated, false)
         .expect("legacy kv_hints");
     let [action] = legacy.actions.as_slice() else {

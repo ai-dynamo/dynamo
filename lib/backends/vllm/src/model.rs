@@ -20,7 +20,6 @@ const SUPPORTED_API_VERSION: &str = "vllm";
 /// generation controls: the reasoning gate, thinking budgets, forbidden token
 /// sequences, and explicit sampling zeros.
 const PROTO_0_6: (u64, u64, u64) = (0, 6, 0);
-const PROTO_0_7: (u64, u64, u64) = (0, 7, 0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModelIdentity {
@@ -120,12 +119,6 @@ impl DiscoveredModel {
                 self.server.proto_version, observed.server.proto_version
             )));
         }
-        if self.reports_proto_0_7() != observed.reports_proto_0_7() {
-            return Err(client::protocol_error(format!(
-                "vllm-proto 0.7 support changed between bootstrap and startup: `{}` became `{}`",
-                self.server.proto_version, observed.server.proto_version
-            )));
-        }
         Ok(())
     }
 
@@ -143,11 +136,6 @@ impl DiscoveredModel {
         parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_6)
     }
 
-    /// Whether vLLM confirms it reads vllm-proto 0.7 fields such as lossless JSON payloads.
-    pub(crate) fn reports_proto_0_7(&self) -> bool {
-        parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_7)
-    }
-
     /// Whether vLLM reports version 0.33 or later, including its pre-releases and
     /// nightlies, whose gRPC server compiles structural tags with xgrammar
     /// (vllm-project/vllm#61892).
@@ -156,6 +144,17 @@ impl DiscoveredModel {
             .engine_version
             .parse::<Version>()
             .is_ok_and(|version| version.only_release() >= Version::new([0, 33]))
+    }
+
+    /// Whether vLLM reports version 0.36 or later, including its pre-releases and
+    /// nightlies, whose gRPC server reads KV hint payloads sent as JSON text
+    /// (vllm-project/vllm#71018). The proto version cannot tell: vLLM 0.34 and
+    /// 0.35 already report vllm-proto 0.7.0 without that field.
+    pub(crate) fn reads_kv_hint_json(&self) -> bool {
+        self.server
+            .engine_version
+            .parse::<Version>()
+            .is_ok_and(|version| version.only_release() >= Version::new([0, 36]))
     }
 
     pub(crate) fn rl_capabilities(&self) -> Option<&pb::RlCapabilities> {
@@ -485,30 +484,30 @@ mod tests {
     }
 
     #[test]
-    fn startup_compatibility_tracks_proto_version_tiers() {
-        let bootstrap_0_7 = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
-        for (version, compatible) in [("0.7.1", true), ("0.6.1", false), ("", false)] {
+    fn startup_compatibility_tracks_proto_0_6_support() {
+        let bootstrap = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
+        for (version, compatible) in [("0.6.1", true), ("", false)] {
             let mut server = server_info();
             server.proto_version = version.to_string();
             let observed = DiscoveredModel::from_proto(model_info(), server).unwrap();
             assert_eq!(
-                bootstrap_0_7.ensure_startup_compatible(&observed).is_ok(),
+                bootstrap.ensure_startup_compatible(&observed).is_ok(),
                 compatible,
-                "0.7 -> {version}"
+                "{version}"
             );
         }
-        let mut server_0_6 = server_info();
-        server_0_6.proto_version = "0.6.0".to_string();
-        let bootstrap_0_6 = DiscoveredModel::from_proto(model_info(), server_0_6).unwrap();
-        for (version, compatible) in [("0.6.1", true), ("0.7.0", false), ("", false)] {
+    }
+
+    #[test]
+    fn kv_hint_json_starts_at_vllm_0_36() {
+        // `server_info()` reports vllm-proto 0.7.0, as vLLM 0.35.0 does.
+        for (engine_version, expected) in
+            [("0.35.0", false), ("0.36.0rc0", true), ("test-vllm", false)]
+        {
             let mut server = server_info();
-            server.proto_version = version.to_string();
-            let observed = DiscoveredModel::from_proto(model_info(), server).unwrap();
-            assert_eq!(
-                bootstrap_0_6.ensure_startup_compatible(&observed).is_ok(),
-                compatible,
-                "0.6 -> {version}"
-            );
+            server.engine_version = engine_version.to_string();
+            let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
+            assert_eq!(model.reads_kv_hint_json(), expected, "{engine_version}");
         }
     }
 

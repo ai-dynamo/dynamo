@@ -314,8 +314,8 @@ pub(crate) fn build_generate_request(
 /// Lowers the router's hint to vLLM's envelope. vLLM reads each action's
 /// payload by its type.
 ///
-/// Servers reporting vllm-proto 0.7.0+ read `payload_json`, which carries
-/// 64-bit integers such as block hashes losslessly. Older servers only read
+/// vLLM 0.36 and later read `payload_json`, which carries 64-bit integers
+/// such as block hashes losslessly. Older servers only read
 /// `google.protobuf.Struct`, whose numbers are doubles, so an integer above
 /// 2^53 cannot pass exactly and that advisory action is dropped.
 pub(crate) fn kv_hint_to_proto_for_mode(
