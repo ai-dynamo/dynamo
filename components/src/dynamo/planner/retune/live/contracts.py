@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Protocol
 
-from dynamo.router.thresholds import (
+from dynamo.common.router_thresholds import (
     DEFAULT_THRESHOLDS,
     ROUTER_PUBLIC_TO_LIVE,
     validate_threshold,

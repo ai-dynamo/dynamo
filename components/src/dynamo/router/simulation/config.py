@@ -28,7 +28,7 @@ from dynamo.aisimulate.domains import (
     stepped_numeric_values,
 )
 from dynamo.common.ais_perf_model import has_relative_paths
-from dynamo.router.thresholds import (
+from dynamo.common.router_thresholds import (
     DEFAULT_THRESHOLDS,
     ROUTER_PUBLIC_TO_LIVE,
     THRESHOLD_DOMAINS,

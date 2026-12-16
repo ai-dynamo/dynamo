@@ -30,7 +30,7 @@ from dynamo.common.configuration.utils import (
     add_negatable_bool_argument,
     nullable_float,
 )
-from dynamo.router.thresholds import DEFAULT_THRESHOLDS
+from dynamo.common.router_thresholds import DEFAULT_THRESHOLDS
 
 logger = logging.getLogger(__name__)
 

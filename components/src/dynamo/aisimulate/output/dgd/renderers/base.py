@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 import yaml
 
-from dynamo.router.thresholds import DEFAULT_THRESHOLDS
+from dynamo.common.router_thresholds import DEFAULT_THRESHOLDS
 
 _SUPPORTED_BACKENDS = frozenset({"sglang", "trtllm", "vllm"})
 _EVALUATION_CONTEXT_ANNOTATION = "nvidia.com/sweeper-evaluation-context"

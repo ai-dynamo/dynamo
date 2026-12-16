@@ -15,13 +15,13 @@ pytest.importorskip(
     reason="AI Simulate is an optional Dynamo simulation dependency",
 )
 
+from dynamo.common.router_thresholds import DEFAULT_THRESHOLDS
 from dynamo.llm import KvRouterConfig
 from dynamo.router.simulation.config import (
     ROUTER_KNOB_DEFAULTS,
     ROUTER_PUBLIC_TO_LIVE,
     RouterRetuneConfig,
 )
-from dynamo.router.thresholds import DEFAULT_THRESHOLDS
 
 pytestmark = [
     pytest.mark.pre_merge,
