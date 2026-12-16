@@ -174,31 +174,10 @@ impl VideoRoutingInput<'_> {
             self.sampled_timestamps.len(),
             self.frame_count
         );
-        anyhow::ensure!(
-            self.source_fps.is_finite() && self.source_fps > 0.0,
-            "mm-routing: video source fps must be finite and positive"
-        );
-        anyhow::ensure!(
-            (self.sampled_timestamps.iter())
-                .all(|timestamp| timestamp.is_finite() && *timestamp >= 0.0),
-            "mm-routing: sampled timestamps must be finite and non-negative"
-        );
-        anyhow::ensure!(
-            self.sampled_timestamps
-                .windows(2)
-                .all(|pair| pair[0] <= pair[1]),
-            "mm-routing: sampled timestamps must be non-decreasing"
-        );
-        (self.sampled_timestamps.iter())
-            .map(|timestamp| {
-                let index = (timestamp * self.source_fps).round_ties_even();
-                anyhow::ensure!(
-                    index <= u64::MAX as f64,
-                    "mm-routing: sampled frame index is out of range"
-                );
-                Ok(index as u64)
-            })
-            .collect()
+        // `round(timestamp * source_fps)`, ties to even, with the checks on
+        // the rate and the timestamps: the rule the workers use.
+        dynamo_multimodal::video::source_frame_indices(self.sampled_timestamps, self.source_fps)
+            .map_err(|error| anyhow::anyhow!("mm-routing: {error}"))
     }
 }
 
@@ -298,6 +277,82 @@ mod tests {
             "max_frames": 768
         }
     }"#;
+
+    fn frame_indices(sampled_timestamps: &[f64], source_fps: f64) -> Result<Vec<u64>> {
+        VideoRoutingInput {
+            frame_count: sampled_timestamps.len(),
+            width: 32,
+            height: 32,
+            source_fps,
+            sampled_timestamps,
+        }
+        .frame_indices()
+    }
+
+    #[test]
+    fn frame_indices_round_ties_to_even() {
+        // At 2 fps: 0.25 s is frame 0.5, 0.75 s is 1.5, 1.25 s is 2.5.
+        assert_eq!(
+            frame_indices(&[0.0, 0.25, 0.75, 1.25, 1.5, 1.74], 2.0).unwrap(),
+            [0, 0, 2, 2, 3, 3]
+        );
+        // Timestamps as the decoder reports them: rounded to f32.
+        let sampled: Vec<f64> = (0..10)
+            .map(|frame| f64::from((f64::from(frame) / 10.0) as f32))
+            .collect();
+        assert_eq!(
+            frame_indices(&sampled, 10.0).unwrap(),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            frame_indices(&[1.0], 1.8e19).unwrap(),
+            [18_000_000_000_000_000_000]
+        );
+    }
+
+    #[test]
+    fn frame_indices_keep_their_checks_and_messages() {
+        let error = |sampled_timestamps: &[f64], source_fps: f64, frame_count: usize| {
+            VideoRoutingInput {
+                frame_count,
+                width: 32,
+                height: 32,
+                source_fps,
+                sampled_timestamps,
+            }
+            .frame_indices()
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(
+            error(&[], 2.0, 0),
+            "mm-routing: video requires at least one sampled frame"
+        );
+        assert_eq!(
+            error(&[0.0], 2.0, 2),
+            "mm-routing: sampled timestamp count 1 does not match frame count 2"
+        );
+        for source_fps in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                error(&[0.0], source_fps, 1),
+                "mm-routing: video source fps must be finite and positive"
+            );
+        }
+        for timestamp in [-0.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                error(&[timestamp], 2.0, 1),
+                "mm-routing: sampled timestamps must be finite and non-negative"
+            );
+        }
+        assert_eq!(
+            error(&[1.0, 0.5], 2.0, 2),
+            "mm-routing: sampled timestamps must be non-decreasing"
+        );
+        assert_eq!(
+            error(&[1.0], 1.9e19, 1),
+            "mm-routing: sampled frame index is out of range"
+        );
+    }
 
     #[test]
     fn parses_published_sglang_qwen_contract() {
