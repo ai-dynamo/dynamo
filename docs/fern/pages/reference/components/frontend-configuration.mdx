@@ -716,7 +716,7 @@ The `router` section's values override the matching flags and environment variab
 | `slo_ttft_ms` | no | TTFT budget in whole milliseconds, `1` to `4294967295`; `0` is rejected. |
 | `controlled_delay` | no | `edf` only, default `false`. Rejects a waiting request when its due time passes; `true` with another policy fails startup. |
 | `prefill_busy_threshold_frac` | no | A worker is busy when its active prefill tokens exceed this fraction of `max_num_batched_tokens`. |
-| `decode_busy_threshold_frac` | no | A worker is busy when its active requests' KV blocks exceed this fraction of `total_kv_blocks`. |
+| `decode_busy_threshold_frac` | no | A worker is busy when its active requests' KV blocks exceed this fraction of `total_kv_blocks`. Not enforced in disaggregated serving, where the frontend logs a warning when a policy sets it. |
 | `prefill_busy_threshold` | no | Absolute token threshold. Deprecated; still accepted with a warning. |
 | `request_queue_limit_per_worker`, `raw_isl_token_queue_limit_per_worker`, `cached_token_queue_limit_per_worker` | no | Per-worker queue limits, multiplied by the discovered endpoints. Past a limit, new requests get HTTP 529; `0` means the class never queues. |
 

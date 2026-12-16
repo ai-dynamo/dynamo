@@ -171,6 +171,22 @@ impl WorkerPicker for LowestCostPicker {
 }
 ```
 
+If your policy needs Dynamo's standard picking behavior, reuse `SoftmaxPicker` from `dynamo_kv_router::plugins::worker_selection` instead of implementing softmax yourself. At temperature `0.0` it picks a lowest-cost row, breaking ties uniformly at random; at a positive temperature it samples a range-normalized softmax:
+
+```rust
+use dynamo_kv_router::plugins::worker_selection::SoftmaxPicker;
+
+let picker = Box::new(SoftmaxPicker::new(
+    context.selection_config().router_temperature(),
+));
+```
+
+`SoftmaxPicker` is the picker Dynamo's built-in `default` policy uses. A picker from `SoftmaxPicker::new` is lock-free; one from `SoftmaxPicker::with_seed` locks its RNG on each pick. Call `.with_request_temperature_override(true)` when a policy wants to honor `WorkerSelectionRequest::router_temperature_override()`, use `SoftmaxPicker::with_seed(temperature, seed)` for reproducible tests, or call `SoftmaxPicker::pick_index(input.candidates(), temperature)` from inside a custom picker that adds its own affinity logic or per-request temperature calculation.
+
+`pick_index` always draws from the thread-local random number generator, so its picks do not replay. A custom picker that must replay in its tests holds a `SoftmaxPicker::with_seed` picker and delegates to its `pick`. That `pick` samples at the seeded picker's own temperature, or at the request's override when the picker honors one, so a picker that computes its own temperature has no seeded route.
+
+A seeded sequence replays within one Dynamo version, not across versions: the picks follow Dynamo's built-in routing algorithm (see [Policy Stages](custom-routing-api-reference.md#policy-stages)).
+
 ### Parse Parameters and Create the Factory
 
 The provider runs once at startup. Validate every parameter there, then capture the values in the factory, which Dynamo calls once per routing partition:

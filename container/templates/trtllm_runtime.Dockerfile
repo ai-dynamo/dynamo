@@ -352,13 +352,15 @@ ENV IMAGEIO_FFMPEG_EXE=/usr/local/bin/ffmpeg
 #
 # - Replace the base's PyNvVideoCodec with the version requirements.trtllm.txt
 #   pins. Uninstall first, then remove leftovers: the wheel's RECORD also covers
-#   the FFmpeg source tarball under /usr/local/external/ffmpeg. 2.2.x links
-#   libavcodec into libavformat, so a filename test is blind; check_pynvvideocodec
-#   asserts the version, the bundled libraries against codec_policy.yaml and a
-#   single source tarball, and the enumeration reads what the libraries register
-#   ("0 decoders, 0 encoders" is correct for 2.2.x; the probe fails closed if
-#   av_codec_iterate is missing). The venv cross-check reads dist-info directly,
-#   since the --system-site-packages venv would resolve the system copy. No
+#   the FFmpeg source tarball under /usr/local/external/ffmpeg. 2.2.x and 3.0.0
+#   link libavcodec into libavformat, so a filename test is blind;
+#   check_pynvvideocodec asserts the version, the bundled libraries against
+#   codec_policy.yaml and that no source tarball survives beyond what the RECORD
+#   declares (3.0.0 ships none), and the enumeration reads what the libraries
+#   register ("0 decoders, 0 encoders" is correct for 2.2.x and 3.0.0; the probe
+#   fails closed if av_codec_iterate is missing). The venv cross-check reads
+#   dist-info directly, since the --system-site-packages venv would resolve the
+#   system copy. No
 #   import smoke test: it dlopens libnvcuvid, which the builder lacks. Drop the
 #   replacement once the base ships the pin or newer.
 #
@@ -396,8 +398,8 @@ RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/loca
         /usr/local/lib/python3.12/dist-packages/pynvvideocodec* \
         /usr/local/external/ffmpeg; \
     /usr/bin/python3 -m pip install --break-system-packages --no-cache-dir \
-        'PyNvVideoCodec==2.2.4'; \
-    PYTHONPATH=/tmp/compliance /usr/bin/python3 -m compliance.check_pynvvideocodec --pinned 2.2.4; \
+        'PyNvVideoCodec==3.0.0'; \
+    PYTHONPATH=/tmp/compliance /usr/bin/python3 -m compliance.check_pynvvideocodec --pinned 3.0.0; \
     v=$(/usr/bin/python3 -c 'import importlib.metadata as m; print(m.version("pynvvideocodec"))'); \
     echo "PyNvVideoCodec version: $v"; \
     examined=0; \
