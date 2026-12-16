@@ -5,6 +5,10 @@ title: Get Started with Planner
 subtitle: Deploy one model with built-in autoscaling and check its replica decisions.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Deploy Qwen3-0.6B with Planner on a development cluster. This
 workflow uses the default queue-based autoscaling policy, keeps at least one
 prefill and one decode replica, and limits Planner to four GPUs. You do not need

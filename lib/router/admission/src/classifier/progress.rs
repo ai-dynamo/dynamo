@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use dynamo_tokens::SequenceHash;
+use parking_lot::Mutex;
 
 const REPLY_UNKNOWN: u8 = 0;
 // A later non-stop outcome can disqualify a stop from short retention.
@@ -14,10 +17,20 @@ const REPLY_TOOL_CALL: u8 = 3;
 struct Observed {
     context_tokens: AtomicUsize,
     reply_end: AtomicU8,
+    /// KV block hashes for the prompt and streamed output when the
+    /// classifier declares [`super::RequestInputs::OUTPUT_HASHES`]. `None` otherwise
+    /// so non-opt-in requests pay no mutex or heap allocation.
+    hashes: Option<Box<LogicalHashes>>,
 }
 
-/// Lock-free access to what the host has observed for one request: its latest logical
-/// context and how its reply ended.
+#[derive(Debug, Default)]
+struct LogicalHashes {
+    prompt: OnceLock<Vec<SequenceHash>>,
+    output: Mutex<Vec<SequenceHash>>,
+}
+
+/// Shared view of what the host has observed for one request: its latest logical
+/// context, how its reply ended, and any opted-in per-request inputs.
 #[derive(Debug, Clone)]
 pub struct RequestProgress {
     observed: Arc<Observed>,
@@ -34,9 +47,17 @@ pub struct RequestProgressUpdater {
 
 impl RequestProgress {
     pub(crate) fn new(initial_context_tokens: usize) -> (Self, RequestProgressUpdater) {
+        Self::new_with_output_hashes(initial_context_tokens, false)
+    }
+
+    pub(crate) fn new_with_output_hashes(
+        initial_context_tokens: usize,
+        track_output_hashes: bool,
+    ) -> (Self, RequestProgressUpdater) {
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(REPLY_UNKNOWN),
+            hashes: track_output_hashes.then(Box::default),
         });
         (
             Self {
@@ -84,6 +105,29 @@ impl RequestProgress {
             reply_end => Some(reply_end == REPLY_SINGLE_CHOICE_STOP),
         }
     }
+
+    /// Stable content identities for complete prompt blocks, in the configured public
+    /// or keyed domain. Independent of the active-sequence load tracking settings.
+    pub fn prompt_sequence_hashes(&self) -> Option<&[SequenceHash]> {
+        self.observed
+            .hashes
+            .as_deref()?
+            .prompt
+            .get()
+            .map(Vec::as_slice)
+    }
+
+    /// Complete blocks materialized from streamed choice 0, extending
+    /// [`Self::prompt_sequence_hashes`] in the same hash domain.
+    ///
+    /// Populated only when the classifier declares [`super::RequestInputs::OUTPUT_HASHES`];
+    /// empty otherwise. Other choices (`n > 1`) are omitted.
+    pub fn output_sequence_hashes(&self) -> Vec<SequenceHash> {
+        self.observed
+            .hashes
+            .as_deref()
+            .map_or_else(Vec::new, |hashes| hashes.output.lock().clone())
+    }
 }
 
 impl RequestProgressUpdater {
@@ -124,5 +168,29 @@ impl RequestProgressUpdater {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+    }
+
+    pub(crate) fn observe_prompt_sequence_hashes(&self, prompt: Vec<SequenceHash>) {
+        let Some(hashes) = self.observed.hashes.as_deref() else {
+            return;
+        };
+        if let Some(original) = hashes.prompt.get() {
+            // Replayed output is now part of the prompt. Include any newly complete
+            // block exactly once and keep the original classification input intact.
+            let mut output = hashes.output.lock();
+            let seen = original.len() + output.len();
+            if let Some(new_blocks) = prompt.get(seen..) {
+                output.extend_from_slice(new_blocks);
+            }
+        } else {
+            let _ = hashes.prompt.set(prompt);
+        }
+    }
+
+    /// Append canonical KV block hashes materialized from streamed output tokens.
+    pub fn append_output_sequence_hashes(&self, hashes: impl IntoIterator<Item = SequenceHash>) {
+        if let Some(slot) = self.observed.hashes.as_deref() {
+            slot.output.lock().extend(hashes);
+        }
     }
 }

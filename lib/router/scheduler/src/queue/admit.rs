@@ -307,7 +307,11 @@ impl<
                 self.reject_due_time_passed(context.class_index, request);
                 return Admission::Refused;
             }
-            return if request.respond(Ok(response)) {
+            return if request.respond(Ok(AdmittedSchedulingResponse {
+                response,
+                attempt: AdmissionAttempt::Untracked,
+                backend_priority: context.backend_priority,
+            })) {
                 Admission::Selected
             } else {
                 Admission::Refused
@@ -363,6 +367,7 @@ impl<
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh: _,
+            backend_priority,
         } = context;
         if request.response_is_closed() {
             tracing::debug!(
@@ -400,7 +405,11 @@ impl<
         if let Some(attempt_tx) = attempt_tx {
             let _ = attempt_tx.send(attempt_id);
         }
-        if request.respond(Ok(response)) {
+        if request.respond(Ok(AdmittedSchedulingResponse {
+            response,
+            attempt: AdmissionAttempt::Tracked(attempt_id),
+            backend_priority,
+        })) {
             if let Some(selection) = non_max_overlap_selection
                 && let Some(observer) = self.non_max_overlap_selection_observer.get()
             {
