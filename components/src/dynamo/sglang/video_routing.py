@@ -13,8 +13,6 @@ import transformers
 from dynamo.llm import ModelRuntimeConfig
 from dynamo.sglang._compat import import_qwen_vl_media_module
 
-sglang_qwen_vl = import_qwen_vl_media_module()
-
 qwen3_smart_resize: Optional[Callable[..., Any]]
 try:
     from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
@@ -110,6 +108,7 @@ def _resolve_qwen_video_processor_contract(engine: Any) -> Optional[dict[str, An
             "mm_process_config.video can change frame sampling or resizing"
         )
         return None
+    sglang_qwen_vl = import_qwen_vl_media_module()
     if sglang_qwen_vl is None:
         logger.warning(
             "Exact SGLang video-aware KV routing disabled because the installed "

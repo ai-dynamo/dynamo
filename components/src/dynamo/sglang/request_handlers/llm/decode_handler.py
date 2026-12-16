@@ -786,6 +786,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         # own meta_info, so only the prefill attempt reports cache reuse.
         return self.serving_mode != DisaggregationMode.DECODE
 
+    def _validate_request_token_ids(
+        self, request: Dict[str, Any], request_input: Any
+    ) -> None:
+        # The prefill worker already validated these prompt IDs, and disaggregated
+        # decode never embeds them: it receives their KV from prefill.
+        if self.serving_mode == DisaggregationMode.DECODE:
+            return
+        super()._validate_request_token_ids(request, request_input)
+
     async def generate(
         self, request: Dict[str, Any], context: Context
     ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -935,7 +944,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
                 # Decode re-extracts the media so its token layout matches prefill's
                 # and the transferred KV lines up.
-                decode_mm_kwargs = build_disagg_mm_kwargs(request)
+                decode_mm_kwargs = build_disagg_mm_kwargs(
+                    request, routing_labels=self._mm_routing_labels_supported
+                )
 
                 nvtx_stages.engine_start(sglang_request_id)
                 decode = await self.engine.async_generate(
@@ -1043,11 +1054,17 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 routing = request.get("routing") or {}
                 dp_rank = routing.get("dp_rank")
 
+                # Use request labels when supported. Older processors can use caller hashes.
                 mm_hashes_kwargs: Dict[str, Any] = {}
-                if self._mm_hashes_supported:
+                if self._mm_routing_labels_supported or self._mm_hashes_supported:
                     forwarded = extract_mm_hashes(request)
                     if forwarded is not None:
-                        mm_hashes_kwargs["mm_hashes"] = forwarded
+                        key = (
+                            "mm_routing_labels"
+                            if self._mm_routing_labels_supported
+                            else "mm_hashes"
+                        )
+                        mm_hashes_kwargs[key] = forwarded
 
                 nvtx_stages.engine_start(sglang_request_id)
                 agg = await self.engine.async_generate(

@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
 use super::{PushRouter, RouterMode};
 use crate::{
-    component::RoutingInstances,
+    component::{DeviceType, RoutingInstances},
     engine::Data,
     error::{DynamoError, ErrorType},
     pipeline::error::PipelineError,
@@ -69,17 +69,36 @@ where
     }
 
     /// Pick a free instance by `mode`. A selector that reads in-flight counts picks under
-    /// the admission lock, and the pick is booked before the lock is released.
-    pub(super) fn select_by(&self, mode: RouterMode) -> anyhow::Result<SelectedInstance> {
+    /// the admission lock, and the pick is booked before the lock is released. `request` is
+    /// `None` for a session, which is placed before its first frame arrives.
+    pub(super) fn select_by(
+        &self,
+        mode: RouterMode,
+        request: Option<&T>,
+    ) -> anyhow::Result<SelectedInstance> {
         let selector = self.selector(mode)?;
         let routing_instances = self.client.routing_instances();
         let candidates = routing_instances.free_ids();
         if candidates.is_empty() {
             return Err(self.empty_free_pool_error(&routing_instances));
         }
+        let cache_holder =
+            request.and_then(|request| self.full_cache_holder(mode, request, candidates));
+        if let Some(instance_id) = cache_holder {
+            return Ok(SelectedInstance {
+                instance_id,
+                candidate_count: candidates.len(),
+                load: self
+                    .occupancy_state
+                    .as_deref()
+                    .map(|state| state.load(instance_id)),
+                reservation: None,
+            });
+        }
+        let device_type = self.device_type_lookup();
         if !selector.reads_active_requests() {
             let instance_id = selector
-                .select_instance(candidates, &|_| 0, false)
+                .select_instance(candidates, &|_| 0, &device_type, false)
                 .ok_or_else(|| self.empty_free_pool_error(&routing_instances))?;
             return Ok(SelectedInstance {
                 instance_id,
@@ -91,7 +110,7 @@ where
         let state = self.occupancy_state()?;
         let selection = state.select_and_reserve_with(candidates, |active_requests| {
             selector
-                .select_instance(candidates, active_requests, false)
+                .select_instance(candidates, active_requests, &device_type, false)
                 .ok_or_else(|| self.empty_free_pool_error(&routing_instances))
         })?;
         Ok(SelectedInstance {
@@ -100,6 +119,59 @@ where
             load: Some(selection.load()),
             reservation: Some(selection.into_reservation()),
         })
+    }
+
+    /// For the EPD device-aware policy (#8750), the least-loaded worker among `candidates`
+    /// that holds every embedding `request` needs. Such a request books no occupancy.
+    /// None for every other routing mode, and when no candidate holds them all.
+    pub fn select_full_cache_holder(&self, request: &T, candidates: &[u64]) -> Option<u64> {
+        self.full_cache_holder(self.router_mode, request, candidates)
+    }
+
+    fn full_cache_holder(&self, mode: RouterMode, request: &T, candidates: &[u64]) -> Option<u64> {
+        if mode != RouterMode::DeviceAwareWeighted {
+            return None;
+        }
+        let indexer = self.multimodal_cache_indexer.as_ref()?;
+        let extractor = self.multimodal_cache_key_extractor.as_ref()?;
+        let cache_keys = extractor(request);
+        if cache_keys.is_empty() {
+            return None;
+        }
+        let required_hits = cache_keys.iter().collect::<HashSet<_>>().len();
+        let load = |instance_id| {
+            self.occupancy_state
+                .as_deref()
+                .map_or(0, |state| state.load(instance_id))
+        };
+        let mut best = None;
+        let mut best_load = u64::MAX;
+        let mut ties = 0usize;
+        for (instance_id, hits) in indexer.workers_with_cache_key_hits(&cache_keys) {
+            if hits < required_hits || !candidates.contains(&instance_id) {
+                continue;
+            }
+            let instance_load = load(instance_id);
+            if instance_load < best_load {
+                best = Some(instance_id);
+                best_load = instance_load;
+                ties = 1;
+            } else if instance_load == best_load {
+                ties += 1;
+                if fastrand::usize(..ties) == 0 {
+                    best = Some(instance_id);
+                }
+            }
+        }
+        best
+    }
+
+    /// The device each instance registered with. It reads the client's device map, which
+    /// discovery keeps current, so call it before taking the admission lock: a lookup then
+    /// only reads that map.
+    pub fn device_type_lookup(&self) -> impl Fn(u64) -> Option<DeviceType> + '_ {
+        let devices = self.client.device_types();
+        move |instance_id| devices.get(instance_id).cloned()
     }
 
     /// Snapshot workers currently eligible for a new routing decision.
@@ -157,41 +229,13 @@ where
             .into())
     }
 
-    /// Select the next worker according to the routing mode.
-    /// Increments round-robin counter if applicable.
-    /// Returns None for modes that require request lifecycle tracking or explicit routing hints.
-    pub(super) fn select_next_worker(&self) -> Option<u64> {
-        match self.router_mode {
-            RouterMode::KV => {
-                panic!(
-                    "select_next_worker should not be called for {:?} routing mode",
-                    self.router_mode
-                )
-            }
-            RouterMode::Direct | RouterMode::DeviceAwareWeighted => None,
-            mode => {
-                let selector = self.selector(mode).ok()?;
-                if selector.reads_active_requests() {
-                    return None;
-                }
-                let routing_instances = self.client.routing_instances();
-                let instance_ids = routing_instances.free_ids();
-                if instance_ids.is_empty() {
-                    return None;
-                }
-                selector.select_instance(instance_ids, &|_| 0, false)
-            }
-        }
-    }
-
     /// Peek the next worker according to the routing mode without incrementing the counter.
     /// Useful for checking if a worker is suitable before committing to it.
     ///
     /// `None` for [`RouterMode::Direct`] (caller-supplied routing); panics for
     /// [`RouterMode::KV`], which selects via `kv_chooser::find_best_match`.
     pub fn peek_next_worker(&self) -> Option<u64> {
-        // Select among free (admission-eligible) workers — see select_next_worker
-        // for the per-mode selection rationale.
+        // Select among free (admission-eligible) workers, as `select_by` does.
         let routing_instances = self.client.routing_instances();
         let instance_ids = routing_instances.free_ids();
         if instance_ids.is_empty() {
@@ -199,7 +243,6 @@ where
         }
 
         match self.router_mode {
-            RouterMode::DeviceAwareWeighted => self.peek_device_aware(instance_ids),
             RouterMode::Direct => None,
             RouterMode::KV => {
                 panic!(
@@ -209,11 +252,12 @@ where
             }
             mode => {
                 let selector = self.selector(mode).ok()?;
+                let device_type = self.device_type_lookup();
                 if selector.reads_active_requests() {
                     let state = self.occupancy_state.as_deref()?;
-                    selector.select_instance(instance_ids, &|id| state.load(id), true)
+                    selector.select_instance(instance_ids, &|id| state.load(id), &device_type, true)
                 } else {
-                    selector.select_instance(instance_ids, &|_| 0, true)
+                    selector.select_instance(instance_ids, &|_| 0, &device_type, true)
                 }
             }
         }
@@ -251,7 +295,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn least_loaded_peek_returns_available_worker_select_stays_none() {
+    async fn least_loaded_peek_returns_available_worker() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
@@ -270,9 +314,8 @@ mod tests {
             .await
             .unwrap();
 
-        // LeastLoaded selection tracks request occupancy, so the advisory API is
-        // separate from select_next_worker().
-        assert_eq!(router.select_next_worker(), None);
+        // LeastLoaded selection books request occupancy; the advisory peek reads it
+        // without booking.
         assert!(
             router.peek_next_worker().is_some(),
             "LeastLoaded peek must return the available worker for disagg bootstrap"
@@ -364,6 +407,105 @@ mod tests {
             );
         }
 
+        rt.shutdown();
+    }
+
+    /// Reports `hits` matched cache keys on one worker.
+    struct StaticMultimodalCacheIndex {
+        worker_id: u64,
+        hits: usize,
+    }
+
+    impl crate::pipeline::network::egress::push_router::MultimodalCacheIndex
+        for StaticMultimodalCacheIndex
+    {
+        fn workers_with_cache_key_hits(&self, _cache_keys: &[String]) -> Vec<(u64, usize)> {
+            vec![(self.worker_id, self.hits)]
+        }
+
+        fn remove_worker(&self, _worker_id: u64) {}
+    }
+
+    async fn cache_router(
+        namespace: &str,
+        mode: RouterMode,
+        hits: usize,
+    ) -> (PushRouter<u64, TestResponse>, u64, Runtime) {
+        use crate::pipeline::network::egress::push_router::{
+            PushRouterOptions,
+            test_support::{options_test_client, test_selectors},
+        };
+        let (client, rt) = options_test_client(namespace).await;
+        client.wait_for_routable_instances().await.unwrap();
+        let worker = client.instance_ids()[0];
+        let router = PushRouter::from_client_with_options(
+            client,
+            mode,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                multimodal_cache_indexer: Some(Arc::new(StaticMultimodalCacheIndex {
+                    worker_id: worker,
+                    hits,
+                })),
+                // Two distinct keys, one repeated: a full hit matches two.
+                multimodal_cache_key_extractor: Some(Arc::new(|_| {
+                    ["image-a", "image-b", "image-a"].map(String::from).to_vec()
+                })),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        (router, worker, rt)
+    }
+
+    #[tokio::test]
+    async fn device_aware_full_cache_hit_selects_the_holder_without_booking() {
+        let (router, worker, rt) = cache_router(
+            "test_device_aware_full_cache_hit",
+            RouterMode::DeviceAwareWeighted,
+            2,
+        )
+        .await;
+        let selected = router
+            .select_by(RouterMode::DeviceAwareWeighted, Some(&42))
+            .unwrap();
+        assert_eq!(selected.instance_id, worker);
+        assert!(
+            selected.reservation.is_none(),
+            "full cache hits book no occupancy"
+        );
+        assert_eq!(router.occupancy_for_test(worker), 0);
+        assert_eq!(
+            router.full_cache_holder(RouterMode::RoundRobin, &42, &[worker]),
+            None,
+            "only the device-aware mode reads the cache"
+        );
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn device_aware_partial_cache_hit_books_through_the_selector() {
+        let (router, worker, rt) = cache_router(
+            "test_device_aware_partial_cache_hit",
+            RouterMode::DeviceAwareWeighted,
+            1,
+        )
+        .await;
+        assert_eq!(router.select_full_cache_holder(&42, &[worker]), None);
+        let selected = router
+            .select_by(RouterMode::DeviceAwareWeighted, Some(&42))
+            .unwrap();
+        assert!(selected.reservation.is_some());
+        assert_eq!(router.occupancy_for_test(worker), 1);
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn device_aware_peek_returns_available_worker() {
+        let (router, _worker, rt) =
+            cache_router("test_device_aware_peek", RouterMode::DeviceAwareWeighted, 0).await;
+        assert!(router.peek_next_worker().is_some());
         rt.shutdown();
     }
 }
