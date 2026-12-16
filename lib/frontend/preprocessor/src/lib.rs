@@ -32,6 +32,21 @@ pub mod tool_choice;
 #[path = "../../../runtime/src/test_utils.rs"]
 mod test_utils;
 
+#[cfg(test)]
+pub(crate) fn fixture_descriptor(
+    base: &str,
+    family: &str,
+) -> dynamo_parsers_v2::UnifiedParserDescriptor {
+    let mut descriptor = dynamo_parsers_v2::resolve_unified_parser(base)
+        .unwrap()
+        .descriptor;
+    descriptor.family = family.into();
+    descriptor.aliases.clear();
+    descriptor.deprecated_aliases.clear();
+    descriptor.legacy_configuration_selectors.clear();
+    descriptor
+}
+
 use anyhow::Context;
 use anyhow::{Result, bail};
 
@@ -7694,16 +7709,13 @@ impl OpenAIPreprocessor {
         use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
         use dynamo_parsers_v2::UnifiedParserStartingState;
 
+        let muse_legacy = matches!(reasoning_parser, Some("muse" | "muse_glimmer"))
+            .then(|| Self::prompt_injected_reasoning_start(None, formatted_prompt));
         if let Some(entry) =
             unified_parser::configured_registration(tool_call_parser, reasoning_parser)
         {
             let state = entry.inspect_prompt(formatted_prompt, header_search_end)?;
-            let legacy = if matches!(reasoning_parser, Some("muse" | "muse_glimmer")) {
-                // V1 uses Basic for Muse, whose prefill marker is <think>.
-                Self::prompt_injected_reasoning_start(None, formatted_prompt)
-            } else {
-                state.explicit_reasoning
-            };
+            let legacy = muse_legacy.unwrap_or(state.explicit_reasoning);
             return Ok(PromptReasoningPrefill {
                 legacy,
                 unified: state.reasoning,
@@ -7716,13 +7728,7 @@ impl OpenAIPreprocessor {
         }
 
         let unified = Self::prompt_injected_reasoning_start(reasoning_parser, formatted_prompt);
-        let legacy = if matches!(reasoning_parser, Some("muse" | "muse_glimmer")) {
-            // The legacy crate falls back to Basic for Muse, so only its generic
-            // opener may seed reasoning. Native Muse prefill would swallow tool JSON.
-            Self::prompt_injected_reasoning_start(None, formatted_prompt)
-        } else {
-            unified
-        };
+        let legacy = muse_legacy.unwrap_or(unified);
         // MiniMax M3: the request's `thinking_mode` is what the client asked for;
         // the rendered prompt is what the model was told. A chat template that
         // does not render `thinking_mode` leaves a "disabled" prompt open, so
@@ -7850,20 +7856,16 @@ impl OpenAIPreprocessor {
                     _ => None,
                 }
             });
-            let thinking = if let Some(thinking) = declared {
-                thinking
-            } else {
-                match enabled {
-                    Some(true) => Thinking::On,
-                    Some(false) => Thinking::Off,
-                    None if descriptor.thinking.reasoning_when_off
-                        == ReasoningWhenOff::WithMatchingTool =>
-                    {
-                        Thinking::Off
-                    }
-                    None => Thinking::ModelDecides,
+            let thinking = declared.unwrap_or_else(|| match enabled {
+                Some(true) => Thinking::On,
+                Some(false) => Thinking::Off,
+                None if descriptor.thinking.reasoning_when_off
+                    == ReasoningWhenOff::WithMatchingTool =>
+                {
+                    Thinking::Off
                 }
-            };
+                None => Thinking::ModelDecides,
+            });
             return descriptor.thinking.disables_reasoning(
                 thinking,
                 tool_parser.is_some_and(|selector| descriptor.accepts(selector)),
@@ -8792,10 +8794,13 @@ impl
             .inner
             .normalize_custom_tools()
             .map_err(|error| invalid_argument_error(error.to_string()))?;
-        request.normalize_responses_history_phases(tool_choice::uses_muse_spark_parser(
-            self.tool_call_parser.as_deref(),
-            self.runtime_config.reasoning_parser.as_deref(),
-        ));
+        request.normalize_responses_history_phases(
+            (dynamo_model_card::parser_family::ConfiguredParsers {
+                tool_call_parser: self.tool_call_parser.as_deref(),
+                reasoning_parser: self.runtime_config.reasoning_parser.as_deref(),
+            })
+            .preserves_response_message_phases(),
+        );
         request
             .normalize_responses_tools_for_renderer(
                 self.formatter.supports_native_tools(&request),
@@ -10709,33 +10714,22 @@ mod tests {
         #[test]
         fn minimax_tool_selector_still_controls_thinking_with_a_legacy_reasoner() {
             for reason in ["minimax_append_think", "deepseek_r1"] {
-                let mut constrained = request(json!({"response_format": {"type":"json_object"}}));
-                OpenAIPreprocessor::normalize_thinking_arg(
-                    &mut constrained,
-                    Some(reason),
-                    Some("minimax_m3"),
-                );
-                assert_eq!(
-                    args(&constrained),
-                    json!({
-                        "thinking_mode":"disabled","thinking":false,"enable_thinking":false
-                    }),
-                    "{reason}"
-                );
-                let mut explicit =
-                    request(json!({"chat_template_args":{"enable_thinking":"false"}}));
-                OpenAIPreprocessor::normalize_thinking_arg(
-                    &mut explicit,
-                    Some(reason),
-                    Some("minimax_m3"),
-                );
-                assert_eq!(
-                    args(&explicit),
-                    json!({
-                        "thinking_mode":"disabled","thinking":false,"enable_thinking":false
-                    }),
-                    "{reason}"
-                );
+                for overrides in [
+                    json!({"response_format": {"type":"json_object"}}),
+                    json!({"chat_template_args":{"enable_thinking":"false"}}),
+                ] {
+                    let mut constrained = request(overrides);
+                    OpenAIPreprocessor::normalize_thinking_arg(
+                        &mut constrained,
+                        Some(reason),
+                        Some("minimax_m3"),
+                    );
+                    assert_eq!(
+                        args(&constrained),
+                        json!({"thinking_mode":"disabled","thinking":false,"enable_thinking":false}),
+                        "{reason}"
+                    );
+                }
             }
         }
 
@@ -11400,13 +11394,8 @@ mod tests {
         ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
             dynamo_parsers_v2::create_unified_parser_for_family("gpt_oss", tools)
         }
-        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("gpt_oss")
-            .unwrap()
-            .descriptor;
-        descriptor.family = "framed_continuation_fixture".into();
+        let mut descriptor = crate::fixture_descriptor("gpt_oss", "framed_continuation_fixture");
         descriptor.aliases = vec!["framed_continuation_alias".into()];
-        descriptor.deprecated_aliases.clear();
-        descriptor.legacy_configuration_selectors.clear();
         dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
         let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
         preprocessor.tool_call_parser = Some("harmony".into());
@@ -22441,13 +22430,8 @@ mod tests {
         ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
             dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
         }
-        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
-            .unwrap()
-            .descriptor;
-        descriptor.family = "phase_rendering_fixture".into();
+        let mut descriptor = crate::fixture_descriptor("muse_spark", "phase_rendering_fixture");
         descriptor.aliases = vec!["phase_rendering_alias".into()];
-        descriptor.deprecated_aliases.clear();
-        descriptor.legacy_configuration_selectors.clear();
         dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
         use crate::OpenAIPreprocessor;
         use dynamo_frontend_protocols::openai::responses::test_fixtures::{

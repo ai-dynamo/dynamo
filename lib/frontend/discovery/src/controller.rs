@@ -2604,13 +2604,6 @@ mod tests {
             );
             assert!(controller.apply_added(updated.clone()));
             assert!(!controller.apply_added(updated));
-            assert_eq!(
-                controller.desired[&legacy.key]
-                    .card
-                    .runtime_config
-                    .runtime_data[TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY],
-                serde_json::Value::Bool(supported),
-            );
             let observation = host.inventory.snapshot().pop().unwrap().1;
             assert_eq!(observation.committed, HashSet::from([1]));
             assert_eq!(

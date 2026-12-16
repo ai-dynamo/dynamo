@@ -158,6 +158,23 @@ fn owns_reasoning_boundary(parser_name: Option<&str>) -> bool {
     registered_guidance(parser_name).is_some_and(|guidance| guidance.owns_reasoning_boundary)
 }
 
+fn accepts_reasoning_selector(parser_name: Option<&str>) -> bool {
+    registered_guidance(parser_name).is_some_and(|guidance| guidance.from_reasoning_selector)
+}
+
+pub(crate) fn requires_native_tag(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
+    forced_choice_is_named(tool_choice).is_some_and(|named| {
+        forced_tool_guidance(parser_name).is_some_and(|guidance| guidance.requires_tag(named))
+    })
+}
+
+pub(crate) fn native_tag_error(label: &str, problem: impl std::fmt::Display) -> DynamoError {
+    DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(format!("cannot constrain native {label} tools: {problem}"))
+        .build()
+}
+
 /// The forced-tool decision for the named choice, `None` for `auto` and `none`.
 fn forced_choice_is_named(tool_choice: &ToolChoice) -> Option<bool> {
     match tool_choice {
@@ -171,18 +188,9 @@ fn forced_choice_is_named(tool_choice: &ToolChoice) -> Option<bool> {
 // (Muse Spark, structural-tag plugins), so the family applies when only reasoning is set.
 fn structural_tag_parser<'a>(tool: Option<&'a str>, reasoning: Option<&'a str>) -> Option<&'a str> {
     unified_parser::selected_family(tool, reasoning)
-        .filter(|family| {
-            tool.is_some()
-                || registered_guidance(Some(family))
-                    .is_some_and(|guidance| guidance.from_reasoning_selector)
-        })
+        .filter(|family| tool.is_some() || accepts_reasoning_selector(Some(family)))
         .or(tool)
-        .or_else(|| {
-            reasoning.filter(|parser| {
-                registered_guidance(Some(parser))
-                    .is_some_and(|guidance| guidance.from_reasoning_selector)
-            })
-        })
+        .or_else(|| reasoning.filter(|parser| accepts_reasoning_selector(Some(parser))))
 }
 
 fn requires_intrinsic_structural_tag(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
@@ -578,14 +586,9 @@ pub(crate) fn structural_tag_decision(
         SelectedStructuralTagBuilder::for_unified_parser(parser_name, reasoning_parser)
             .map(|(_, builder)| builder);
     if let Some(family) = selected_family
-        && forced_choice_is_named(tool_choice).is_some_and(|named| {
-            forced_tool_guidance(Some(family)).is_some_and(|guidance| guidance.requires_tag(named))
-        })
+        && requires_native_tag(Some(family), tool_choice)
     {
-        let problem = if parser_name.is_none()
-            && !registered_guidance(Some(family))
-                .is_some_and(|guidance| guidance.from_reasoning_selector)
-        {
+        let problem = if parser_name.is_none() && !accepts_reasoning_selector(Some(family)) {
             Some("the parser does not support structural tags from the reasoning selector")
         } else if selected_builder.is_none() {
             Some("the parser has no structural-tag builder")
@@ -593,12 +596,7 @@ pub(crate) fn structural_tag_decision(
             None
         };
         if let Some(problem) = problem {
-            return Err(DynamoError::builder()
-                .error_type(ErrorType::InvalidArgument)
-                .message(format!(
-                    "cannot constrain native '{family}' tools: {problem}"
-                ))
-                .build());
+            return Err(native_tag_error(&format!("'{family}'"), problem));
         }
     }
     let parser_name = structural_tag_parser(parser_name, reasoning_parser);
@@ -658,16 +656,11 @@ pub(crate) fn structural_tag_decision(
             .flatten()
             .map(SelectedStructuralTagBuilder::V1)
     }) else {
-        if forced_choice_is_named(tool_choice).is_some_and(|named| {
-            forced_tool_guidance(Some(parser_name))
-                .is_some_and(|guidance| guidance.requires_tag(named))
-        }) {
-            return Err(DynamoError::builder()
-                .error_type(ErrorType::InvalidArgument)
-                .message(format!(
-                    "cannot constrain native '{parser_name}' tools: the parser has no structural-tag builder"
-                ))
-                .build());
+        if requires_native_tag(Some(parser_name), tool_choice) {
+            return Err(native_tag_error(
+                &format!("'{parser_name}'"),
+                "the parser has no structural-tag builder",
+            ));
         }
         return Ok(StructuralTagDecision::NotApplicable);
     };
@@ -806,10 +799,7 @@ impl OpenAIPreprocessor {
 
         // Without its native tag a tag-required forced choice runs unconstrained and ends
         // with no tool call, so it cannot fall back to prompting.
-        let requires_tag = forced_choice_is_named(tool_choice).is_some_and(|named| {
-            forced_tool_guidance(Some(parser_name))
-                .is_some_and(|guidance| guidance.requires_tag(named))
-        });
+        let requires_tag = requires_native_tag(Some(parser_name), tool_choice);
         let built_tag = if requires_tag && !self.backend_enforces_structural_tags() {
             Err(anyhow::anyhow!(
                 "this model's backend does not enforce structural tags"
@@ -828,10 +818,7 @@ impl OpenAIPreprocessor {
                 } else {
                     format!("'{parser_name}'")
                 };
-                return Err(DynamoError::builder()
-                    .error_type(ErrorType::InvalidArgument)
-                    .message(format!("cannot constrain native {tools} tools: {error}"))
-                    .build());
+                return Err(native_tag_error(&tools, error));
             }
             Err(error)
                 if !matches!(tool_choice, ToolChoice::None)
@@ -1181,13 +1168,7 @@ mod tests {
         ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
             dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
         }
-        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
-            .unwrap()
-            .descriptor;
-        descriptor.family = "qwen25".into();
-        descriptor.aliases.clear();
-        descriptor.deprecated_aliases.clear();
-        descriptor.legacy_configuration_selectors.clear();
+        let mut descriptor = crate::fixture_descriptor("muse_spark", "qwen25");
         descriptor.structural_tag_builder = None;
         if policy == "prefer" {
             descriptor.guidance.forced_tool_choice = ForcedToolGuidance::PreferTagForForced;
@@ -1249,13 +1230,7 @@ mod tests {
             dynamo_parsers_v2::create_unified_parser_for_family("solar_open2", tools)
         }
         for family in ["harmony_text", "plain_tag_inventory_fixture"] {
-            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("solar_open2")
-                .unwrap()
-                .descriptor;
-            descriptor.family = family.into();
-            descriptor.aliases.clear();
-            descriptor.deprecated_aliases.clear();
-            descriptor.legacy_configuration_selectors.clear();
+            let descriptor = crate::fixture_descriptor("solar_open2", family);
             assert!(descriptor.structural_tag_builder.is_none());
             dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
                 .unwrap();
@@ -1646,18 +1621,11 @@ mod tests {
             dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
         }
         for (family, from_reasoning, has_builder) in [
-            ("missing_tag_builder_fixture", true, false),
             ("qwen25", true, false),
             ("no_reasoning_tag_fixture", false, true),
             ("no_reasoning_missing_tag_fixture", false, false),
         ] {
-            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
-                .unwrap()
-                .descriptor;
-            descriptor.family = family.into();
-            descriptor.aliases.clear();
-            descriptor.deprecated_aliases.clear();
-            descriptor.legacy_configuration_selectors.clear();
+            let mut descriptor = crate::fixture_descriptor("muse_spark", family);
             descriptor.guidance.from_reasoning_selector = from_reasoning;
             if !has_builder {
                 descriptor.structural_tag_builder = None;
@@ -1695,11 +1663,6 @@ mod tests {
         }
         for supported in [true, false] {
             for (family, reasoning_only, problem) in [
-                (
-                    "missing_tag_builder_fixture",
-                    false,
-                    "the parser has no structural-tag builder",
-                ),
                 ("qwen25", false, "the parser has no structural-tag builder"),
                 (
                     "no_reasoning_tag_fixture",

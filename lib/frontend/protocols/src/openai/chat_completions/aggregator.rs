@@ -2871,86 +2871,84 @@ mod tests {
             )
         };
         let answer = r#"{"x":"<|end|>"}"#;
-        for multiple_choices in [false, true] {
-            for split_frame in [false, true] {
-                let index = u32::from(multiple_choices);
-                let mut input = vec![frame(json!([
-                    {"index": 0, "delta": {"content": " "}},
-                ]))];
-                if multiple_choices {
-                    let thought = json!({"index": 1, "delta": {"reasoning_content": "thought"}});
-                    if split_frame {
-                        input.push(frame(json!([thought])));
-                    } else {
-                        input[0]
-                            .data
-                            .as_mut()
-                            .unwrap()
-                            .inner
-                            .choices
-                            .push(serde_json::from_value(thought).unwrap());
-                    }
-                }
-                let thought = json!({"index": 0, "delta": {"reasoning_content": "other"}});
-                let content = json!({
-                    "index": index, "delta": {"content": answer}, "finish_reason": "stop",
-                });
-                if split_frame || !multiple_choices {
-                    input.push(frame(json!([thought])));
-                    input.push(frame(json!([content])));
-                } else {
-                    input.push(frame(json!([thought, content])));
-                }
-                let parsed: Vec<_> = apply_stream_with_policy(
-                    stream::iter(input),
-                    None,
-                    crate::openai::GuidedToolConstraint::None,
-                    UnifiedParserStartingState::Reasoning,
-                    "beam",
-                    true,
-                    UnifiedRequestPolicy {
-                        structured_response: true,
-                        ..Default::default()
-                    },
-                )
-                .collect()
-                .await;
-                assert!(
-                    parsed.iter().all(|item| {
-                        item.data
-                            .as_ref()
-                            .is_some_and(|data| data.unified_parser_processed)
-                    }),
-                    "multiple_choices={multiple_choices} split_frame={split_frame}"
-                );
-                let mut options = ParsingOptions::new(Some("beam".into()), Some("beam".into()));
-                options.structured_response = true;
-                let result = DeltaAggregator::apply_for_selected_unified_parser(
-                    stream::iter(parsed),
-                    options,
-                )
-                .await
-                .unwrap();
-                let message = &result
-                    .inner
-                    .choices
-                    .iter()
-                    .find(|choice| choice.index == index)
-                    .unwrap()
-                    .message;
-                assert_eq!(
-                    message.content,
-                    Some(ChatCompletionMessageContent::Text(answer.into()))
-                );
-                assert_eq!(
-                    message.reasoning_content.as_deref(),
-                    Some(if multiple_choices {
-                        "thought"
-                    } else {
-                        " other"
-                    })
-                );
-            }
+        for (index, input, reasoning) in [
+            (
+                0,
+                vec![
+                    frame(json!([{"index": 0, "delta": {"content": " "}}])),
+                    frame(json!([{"index": 0, "delta": {"reasoning_content": "other"}}])),
+                    frame(
+                        json!([{"index": 0, "delta": {"content": answer}, "finish_reason": "stop"}]),
+                    ),
+                ],
+                " other",
+            ),
+            (
+                1,
+                vec![
+                    frame(json!([
+                        {"index": 0, "delta": {"content": " "}},
+                        {"index": 1, "delta": {"reasoning_content": "thought"}},
+                    ])),
+                    frame(json!([
+                        {"index": 0, "delta": {"reasoning_content": "other"}},
+                        {"index": 1, "delta": {"content": answer}, "finish_reason": "stop"},
+                    ])),
+                ],
+                "thought",
+            ),
+            (
+                1,
+                vec![
+                    frame(json!([{"index": 0, "delta": {"content": " "}}])),
+                    frame(json!([{"index": 1, "delta": {"reasoning_content": "thought"}}])),
+                    frame(json!([{"index": 0, "delta": {"reasoning_content": "other"}}])),
+                    frame(
+                        json!([{"index": 1, "delta": {"content": answer}, "finish_reason": "stop"}]),
+                    ),
+                ],
+                "thought",
+            ),
+        ] {
+            let parsed: Vec<_> = apply_stream_with_policy(
+                stream::iter(input),
+                None,
+                crate::openai::GuidedToolConstraint::None,
+                UnifiedParserStartingState::Reasoning,
+                "beam",
+                true,
+                UnifiedRequestPolicy {
+                    structured_response: true,
+                    ..Default::default()
+                },
+            )
+            .collect()
+            .await;
+            assert!(
+                parsed.iter().all(|item| item
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.unified_parser_processed)),
+                "index={index} reasoning={reasoning}"
+            );
+            let mut options = ParsingOptions::new(Some("beam".into()), Some("beam".into()));
+            options.structured_response = true;
+            let result =
+                DeltaAggregator::apply_for_selected_unified_parser(stream::iter(parsed), options)
+                    .await
+                    .unwrap();
+            let message = &result
+                .inner
+                .choices
+                .iter()
+                .find(|choice| choice.index == index)
+                .unwrap()
+                .message;
+            assert_eq!(
+                message.content,
+                Some(ChatCompletionMessageContent::Text(answer.into()))
+            );
+            assert_eq!(message.reasoning_content.as_deref(), Some(reasoning));
         }
         for whitespace in [" ", "\t", "\n"] {
             for split in 0..=answer.len() {

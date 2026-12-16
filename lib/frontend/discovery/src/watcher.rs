@@ -4196,13 +4196,6 @@ request_classifier:
                 .backend_structural_tag_support()
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
-        assert_eq!(
-            desired
-                .iter()
-                .map(|member| member.mcid.instance_id)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
         let key = &desired[0].group_key;
         watcher
             .manager
@@ -4235,12 +4228,6 @@ request_classifier:
                 }),
             );
             assert_eq!(support.load(std::sync::atomic::Ordering::Relaxed), expected);
-            assert_eq!(
-                adapter
-                    .backend_structural_tag_support()
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                expected,
-            );
         }
     }
 

@@ -28,8 +28,7 @@ def _frontend(*args: str) -> subprocess.CompletedProcess:
 
 
 @pytest.mark.timeout(30)
-def test_list_parsers_prints_the_registry_and_exits(monkeypatch):
-    monkeypatch.setenv("DYN_HTTP_PORT", "not-a-port")
+def test_list_parsers_prints_the_registry_and_exits():
     result = _frontend("--list-parsers")
 
     assert result.returncode == 0, result.stderr

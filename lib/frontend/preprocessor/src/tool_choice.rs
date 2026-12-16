@@ -165,16 +165,8 @@ impl OpenAIPreprocessor {
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
         );
-        let mandatory_tag = selected_family
-            .and_then(unified_parser::registration)
-            .is_some_and(|entry| {
-                is_forced_tool_choice
-                    && entry
-                        .descriptor
-                        .guidance
-                        .forced_tool_choice
-                        .requires_tag(matches!(parser_tool_choice, ToolChoice::Named(_)))
-            });
+        let mandatory_tag =
+            crate::structural_tag::requires_native_tag(selected_family, &parser_tool_choice);
         if let Some(family) = selected_family.filter(|_| mandatory_tag) {
             crate::structural_tag::structural_tag_decision(
                 (
@@ -189,11 +181,9 @@ impl OpenAIPreprocessor {
                 self.runtime_config.exclude_tools_when_tool_choice_none,
             )?;
             if !self.backend_enforces_structural_tags() {
-                return Err(invalid_argument(
-                    format!(
-                        "cannot constrain native '{family}' tools: this model's backend does not enforce structural tags"
-                    ),
-                    None,
+                return Err(crate::structural_tag::native_tag_error(
+                    &format!("'{family}'"),
+                    "this model's backend does not enforce structural tags",
                 ));
             }
         }
@@ -1112,18 +1102,6 @@ fn forced_choice_keeps_native_format(
             .is_some_and(|entry| entry.descriptor.guidance.mistral_lark))
 }
 
-/// Whether either configured parser selects the Muse Spark native grammar.
-pub(super) fn uses_muse_spark_parser(
-    tool_call_parser: Option<&str>,
-    reasoning_parser: Option<&str>,
-) -> bool {
-    dynamo_frontend_protocols::openai::chat_completions::unified_parser::configured_registration(
-        tool_call_parser,
-        reasoning_parser,
-    )
-    .is_some_and(|entry| entry.descriptor.preserve_message_phases)
-}
-
 /// Map a forced `tool_choice` onto the guided-JSON parser constraint for its grammar.
 ///
 /// Only reachable once `get_tool_choice_guidance_from_tools` produced either JSON or
@@ -1229,13 +1207,8 @@ mod tests {
             ("framed_response_fixture", "framed_response_alias", true),
             ("plain_response_fixture", "plain_response_alias", false),
         ] {
-            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("gpt_oss")
-                .unwrap()
-                .descriptor;
-            descriptor.family = family.into();
+            let mut descriptor = crate::fixture_descriptor("gpt_oss", family);
             descriptor.aliases = vec![alias.into()];
-            descriptor.deprecated_aliases.clear();
-            descriptor.legacy_configuration_selectors.clear();
             descriptor.guidance.frames_structured_output = frames_structured_output;
             dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
                 .unwrap();
@@ -1600,13 +1573,7 @@ mod tests {
         ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
             dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
         }
-        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
-            .unwrap()
-            .descriptor;
-        descriptor.family = "gpt_oss".into();
-        descriptor.aliases.clear();
-        descriptor.deprecated_aliases.clear();
-        descriptor.legacy_configuration_selectors.clear();
+        let descriptor = crate::fixture_descriptor("muse_spark", "gpt_oss");
         dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
         for supported in [true, false] {
             let mut preprocessor = preprocessor_for("gpt_oss");
@@ -1716,13 +1683,7 @@ mod tests {
             ("required_turn_no_reasoning_fixture", false, true),
             ("required_turn_no_builder_fixture", true, false),
         ] {
-            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("beam")
-                .unwrap()
-                .descriptor;
-            descriptor.family = family.into();
-            descriptor.aliases.clear();
-            descriptor.deprecated_aliases.clear();
-            descriptor.legacy_configuration_selectors.clear();
+            let mut descriptor = crate::fixture_descriptor("beam", family);
             descriptor.guidance.forced_tool_choice =
                 dynamo_parsers_v2::unified::ForcedToolGuidance::RequireTagForForced;
             descriptor.guidance.from_reasoning_selector = from_reasoning;

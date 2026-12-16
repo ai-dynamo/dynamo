@@ -90,23 +90,21 @@ pub(super) fn create_unified_parser_for_family(
 /// The startup warning for a deprecated alias, or `None` for any other selector.
 pub fn deprecated_alias_warning(parser: &str) -> Option<String> {
     let descriptor = &registration(parser)?.descriptor;
-    if !descriptor
+    descriptor
         .deprecated_aliases
         .iter()
         .any(|alias| alias == parser)
-    {
-        return None;
-    }
-    let family = &descriptor.family;
-    let mut warning = format!(
-        "parser `{parser}` is a deprecated alias of `{family}` and will be removed in a \
-         future release; configure `{family}` instead."
-    );
-    if let Some(note) = &descriptor.deprecation_note {
-        warning.push(' ');
-        warning.push_str(note);
-    }
-    Some(warning)
+        .then(|| {
+            let family = &descriptor.family;
+            format!(
+                "parser `{parser}` is a deprecated alias of `{family}` and will be removed in a \
+             future release; configure `{family}` instead.{}",
+                descriptor
+                    .deprecation_note
+                    .as_deref()
+                    .map_or(String::new(), |note| format!(" {note}")),
+            )
+        })
 }
 
 pub(crate) fn is_v2_configured_family(
@@ -357,16 +355,59 @@ impl UnifiedRequestPolicy {
         })
     }
 
-    fn inspects_json_prefill(self, constraint: &GuidedToolConstraint) -> bool {
-        self.structured_response || constraint.installs_guided_json()
+    fn bare_json_answer(self, family: &str, constraint: &GuidedToolConstraint) -> bool {
+        self.json_answer
+            && !constraint.frames_structured_answer()
+            && registration(family).is_some_and(|entry| {
+                entry.descriptor.prompt_style
+                    == dynamo_parsers_v2::unified::prefill::PromptStyle::RecipientChannels
+                    || entry.descriptor.guidance.owns_reasoning_boundary
+            })
+    }
+
+    fn json_answer_spans(
+        self,
+        family: &str,
+        content: &str,
+        constraint: &GuidedToolConstraint,
+    ) -> bool {
+        if self.bare_json_answer(family, constraint) {
+            match StructuredJsonDocument::default().scan(content) {
+                JsonDocumentScan::Open => true,
+                JsonDocumentScan::Closed(end) => content[end..].trim().is_empty(),
+                _ => false,
+            }
+        } else {
+            StructuredJsonDocument::spans(family, content)
+        }
+    }
+
+    fn inspects_json_prefill(self, family: &str, constraint: &GuidedToolConstraint) -> bool {
+        self.structured_response
+            || constraint.installs_guided_json()
+            || self.bare_json_answer(family, constraint)
+    }
+
+    fn owns_json_document(
+        self,
+        family: &str,
+        constraint: &GuidedToolConstraint,
+        state: UnifiedParserStartingState,
+        mode: &UnifiedToolOutputMode,
+    ) -> bool {
+        self.owns_structured_json(state, mode)
+            || self.bare_json_answer(family, constraint)
+                && state == UnifiedParserStartingState::Response
+                && matches!(mode, UnifiedToolOutputMode::Native)
     }
 
     fn batch_starting_state(
         self,
         family: &str,
         content: &str,
+        constraint: &GuidedToolConstraint,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if self.json_answer && StructuredJsonDocument::spans(family, content) {
+        let inferred = if self.json_answer && self.json_answer_spans(family, content, constraint) {
             // Markers in the answer's own document say nothing about the prompt.
             UnifiedParserStartingState::Response
         } else if !self.structured_response {
@@ -421,38 +462,8 @@ impl StructuredJsonDocument {
     /// admits `{"draft":"plan</think>{}`.
     fn spans(family: &str, text: &str) -> bool {
         match Self::default().scan(text) {
-            JsonDocumentScan::Open => {
-                if let Some(entry) = registration(family)
-                    && entry.descriptor.prompt_style
-                        == dynamo_parsers_v2::unified::prefill::PromptStyle::RecipientChannels
-                {
-                    return !entry
-                        .descriptor
-                        .batch_markers
-                        .or(entry.descriptor.reasoning_markers)
-                        .is_some_and(|(opener, closer)| {
-                            !opener.is_empty()
-                                && !closer.is_empty()
-                                && text.match_indices(closer).any(|(at, _)| {
-                                    text[at + closer.len()..]
-                                        .trim_start()
-                                        .strip_prefix(opener)
-                                        .and_then(|tail| tail.strip_prefix("assistant"))
-                                        .and_then(|tail| {
-                                            let end = tail.find(['<', '>', '\n', '\r'])?;
-                                            tail[end..]
-                                                .starts_with("<|message|>")
-                                                .then_some(&tail[..end])
-                                        })
-                                        .is_some_and(|header| {
-                                            header.is_empty() || header.starts_with([' ', '\t'])
-                                        })
-                                })
-                        });
-                }
-                !reasoning_closer_end(family, text)
-                    .is_some_and(|end| opens_json_value(&text[end..]))
-            }
+            JsonDocumentScan::Open => !reasoning_closer_end(family, text)
+                .is_some_and(|end| opens_json_value(&text[end..])),
             JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
             _ => false,
         }
@@ -1114,8 +1125,8 @@ fn detect_prefill_with(
             });
         }
         if marker_prompt
-            || opener.is_empty()
-            || closer.is_empty()
+            || descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::MarkerPair
+                && (opener.is_empty() || closer.is_empty())
             || !quote_aware
                 && descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::MarkerPair
                 && descriptor.marker_free_batch_response
@@ -1884,6 +1895,7 @@ fn unified_parser_control_markers(family: &str) -> Vec<String> {
     if let Some(native_markers) = native_tool_call_start_tokens(family) {
         markers.extend(native_markers);
     }
+    markers.retain(|marker| !marker.is_empty());
     markers.sort_by_key(|marker| std::cmp::Reverse(marker.len()));
     markers.dedup();
     markers
@@ -3555,6 +3567,36 @@ pub(crate) fn parse_complete_with_eos(
 ) -> anyhow::Result<CompleteOutput> {
     let confirmed_eos = model_eos && notify_model_eos(family, guided_tool_constraint);
     let policy = policy.under(guided_tool_constraint);
+    let requested_mode = tool_output_mode(guided_tool_constraint);
+    if matches!(requested_mode, UnifiedToolOutputMode::GuidedJson { .. })
+        && !starts_bare_json(content)
+        && registration(family).is_some_and(|entry| {
+            let descriptor = &entry.descriptor;
+            descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker
+                && !descriptor.native_call_owns_following_markers
+                && descriptor
+                    .batch_markers
+                    .or(descriptor.reasoning_markers)
+                    .is_some_and(|(_, closer)| !closer.is_empty() && content.contains(closer))
+                && descriptor
+                    .native_tool_call_marker
+                    .into_iter()
+                    .chain(descriptor.native_bare_invoke_marker)
+                    .any(|marker| !marker.is_empty() && content.contains(marker))
+        })
+        && let Ok(parsed) = parse_complete_in_mode(
+            family,
+            content,
+            guided_tool_constraint,
+            tool_definitions,
+            requested_mode,
+            (policy, Some(UnifiedParserStartingState::Reasoning)),
+            confirmed_eos,
+        )
+        && !parsed.tool_calls.is_empty()
+    {
+        return Ok(parsed);
+    }
     // A remote frontend may reconstruct guided JSON even when the backend returned
     // native reasoning/content without a tool call. Keep that recovery under the
     // same grammar owner as ordinary native batch output.
@@ -3565,7 +3607,7 @@ pub(crate) fn parse_complete_with_eos(
         guided_tool_constraint,
         tool_definitions,
         mode.clone(),
-        policy,
+        (policy, None),
         confirmed_eos,
     ) {
         Err(guided_error) if !matches!(mode, UnifiedToolOutputMode::Native) => {
@@ -3575,7 +3617,7 @@ pub(crate) fn parse_complete_with_eos(
                 guided_tool_constraint,
                 tool_definitions,
                 UnifiedToolOutputMode::Native,
-                policy,
+                (policy, None),
                 confirmed_eos,
             ) {
                 Ok(parsed)
@@ -3606,7 +3648,7 @@ fn parse_complete_in_mode(
     guided_tool_constraint: &GuidedToolConstraint,
     tool_definitions: &[ToolDefinition],
     effective_mode: UnifiedToolOutputMode,
-    policy: UnifiedRequestPolicy,
+    (policy, starting_state_override): (UnifiedRequestPolicy, Option<UnifiedParserStartingState>),
     confirmed_eos: bool,
 ) -> anyhow::Result<CompleteOutput> {
     let tools = to_v2_tools(Some(tool_definitions));
@@ -3636,8 +3678,18 @@ fn parse_complete_in_mode(
     .then(|| glm_trailing_open_call(content))
     .flatten()
     .unwrap_or(content.len());
-    let starting_state = policy.batch_starting_state(family, &content[..retained])?;
-    let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
+    let starting_state = match starting_state_override {
+        Some(state) => policy.starting_state(family, state),
+        None => {
+            policy.batch_starting_state(family, &content[..retained], guided_tool_constraint)?
+        }
+    };
+    let structured_json_end = if policy.owns_json_document(
+        family,
+        guided_tool_constraint,
+        starting_state,
+        &effective_mode,
+    ) {
         match StructuredJsonDocument::default().scan(&content[..retained]) {
             JsonDocumentScan::Open => retained,
             JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => end,
@@ -4549,13 +4601,11 @@ where
     } = prefill.into();
     let policy = policy.under(&guided_tool_constraint);
     let prefill = policy.starting_state(family, prefill);
-    let mut prefill_prefix = prefill_prefix.filter(|_| {
-        registration(family).is_some_and(|entry| entry.descriptor.token_prompt_prefix.is_some())
-            || prefill == UnifiedParserStartingState::Reasoning
-    });
-    let has_consumed_harmony_prefix = registration(family)
-        .is_some_and(|entry| entry.descriptor.token_prompt_prefix.is_some())
-        && prefill_prefix.is_some();
+    let token_prefix =
+        registration(family).is_some_and(|entry| entry.descriptor.token_prompt_prefix.is_some());
+    let mut prefill_prefix =
+        prefill_prefix.filter(|_| token_prefix || prefill == UnifiedParserStartingState::Reasoning);
+    let has_consumed_harmony_prefix = token_prefix && prefill_prefix.is_some();
     let argument_framing = argument_framing(&guided_tool_constraint);
     let response_framing = if policy.json_answer {
         dynamo_parsers_v2::ResponseFraming::ConstrainedJson
@@ -5009,7 +5059,7 @@ where
                 if !states.contains_key(&original.index)
                     && (prefill == UnifiedParserStartingState::Reasoning
                         || policy.structured_response && prefill == UnifiedParserStartingState::None)
-                    && policy.inspects_json_prefill(&guided_tool_constraint)
+                    && policy.inspects_json_prefill(family, &guided_tool_constraint)
                     && !has_consumed_harmony_prefix
                     && !records.get(&original.index).is_some_and(|record| record.detoured)
                 {
@@ -5019,7 +5069,9 @@ where
                     };
                     let mut probe = undecided_guided_prefix.remove(&original.index).unwrap_or_default();
                     probe.push(text);
-                    let probe_decision = if prefill == UnifiedParserStartingState::None {
+                    let probe_decision = if policy.bare_json_answer(family, &guided_tool_constraint) && starts_bare_json(&probe.text) {
+                        Some(UnifiedParserStartingState::Response)
+                    } else if prefill == UnifiedParserStartingState::None {
                         // Without a prompt-opened channel, non-JSON may contain an explicit
                         // reasoning opener. Let the native parser recognize it.
                         probe.unopened_channel_decision(family, original.finish_reason.is_some())
@@ -5051,7 +5103,7 @@ where
                         emitted.push(original);
                         continue;
                     }
-                    if prefill == UnifiedParserStartingState::None
+                    if (prefill == UnifiedParserStartingState::None || policy.bare_json_answer(family, &guided_tool_constraint))
                         && probe_decision == Some(UnifiedParserStartingState::Response)
                     {
                         detected_prefill = UnifiedParserStartingState::Response;
@@ -5075,8 +5127,11 @@ where
                             .is_some_and(|record| record.detoured)
                         {
                             UnifiedParserStartingState::Response
+                        } else if policy.bare_json_answer(family, &guided_tool_constraint)
+                            && original.delta.content.as_ref().is_some_and(|content| matches!(content, ChatCompletionMessageContent::Text(text) if starts_bare_json(text))) {
+                            UnifiedParserStartingState::Response
                         } else if prefill == UnifiedParserStartingState::Reasoning
-                            && policy.inspects_json_prefill(&guided_tool_constraint)
+                            && policy.inspects_json_prefill(family, &guided_tool_constraint)
                             && !has_consumed_harmony_prefix
                         {
                             if policy.structured_response {
@@ -5086,7 +5141,7 @@ where
                                         if policy.json_answer
                                             && original.finish_reason.is_some()
                                             && starts_bare_json(text)
-                                            && StructuredJsonDocument::spans(family, text) =>
+                                            && policy.json_answer_spans(family, text, &guided_tool_constraint) =>
                                     {
                                         UnifiedParserStartingState::Response
                                     }
@@ -5147,7 +5202,7 @@ where
                         let cache = if uses_request_prefill { harmony_prefill_cache.as_mut() } else { None };
                         // Only a new choice may start a new JSON document.
                         let owns_structured_json = policy
-                            .owns_structured_json(choice_prefill.starting_state, &mode)
+                            .owns_json_document(family, &guided_tool_constraint, choice_prefill.starting_state, &mode)
                             && !records.get(&original.index).is_some_and(|record| record.detoured);
                         match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, response_framing, cache) {
                             Ok(mut state) => {
@@ -5534,7 +5589,10 @@ pub(crate) mod tests {
         }
     }
 
-    fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
+    pub(super) fn chunk(
+        text: &str,
+        finish: bool,
+    ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let response = NvCreateChatCompletionStreamResponse {
             message_boundary: None,
@@ -5595,7 +5653,7 @@ pub(crate) mod tests {
         }]
     }
 
-    fn collect_choices(
+    pub(super) fn collect_choices(
         responses: &[Annotated<NvCreateChatCompletionStreamResponse>],
     ) -> Vec<&ChatChoiceStream> {
         responses
@@ -5912,7 +5970,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             disabled
-                .batch_starting_state(NEMOTRON_V3_UNIFIED_FAMILY, "answer")
+                .batch_starting_state(
+                    NEMOTRON_V3_UNIFIED_FAMILY,
+                    "answer",
+                    &GuidedToolConstraint::None
+                )
                 .unwrap(),
             UnifiedParserStartingState::Response
         );
@@ -7306,6 +7368,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn solar_guided_batch_ignores_native_calls_inside_reasoning() {
+        let test = concat!(
+            module_path!(),
+            "::solar_guided_batch_ignores_native_calls_inside_reasoning"
+        );
+        if crate::test_utils::run_isolated(
+            test,
+            &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")],
+        ) {
+            assert!(crate::test_utils::run_isolated(
+                test,
+                &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "1")]
+            ));
+            return;
+        }
+
         let tools = vec![ToolDefinition {
             name: "ping".into(),
             parameters: Some(serde_json::json!({
@@ -7395,6 +7472,56 @@ pub(crate) mod tests {
                 .unwrap(),
             serde_json::json!({"city":"Paris"})
         );
+        for (input, expected_city, expected_reasoning) in [
+            (
+                "plan <|tool_call:start|>ping\n<|think:end|>{\"city\":\"Paris\"}",
+                "Paris",
+                "plan ping\n",
+            ),
+            (
+                "think <|tool_call:start|>ping\n<|tool_arg:start|>city<|tool_arg:value|>`Seoul\n<|tool_arg:end|>\n<|tool_call:end|> STILL_REASONING<|think:end|>{\"city\":\"`Paris\"}",
+                "`Paris",
+                "think  STILL_REASONING",
+            ),
+        ] {
+            let parsed = parse_complete("solar_open2", input, &constraint, &tools).unwrap();
+            assert_eq!(parsed.reasoning, expected_reasoning, "{input}");
+            assert!(parsed.text.is_empty(), "{input}");
+            assert_eq!(parsed.tool_calls.len(), 1, "{input}");
+            assert_eq!(parsed.tool_calls[0].function.name, "ping");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&parsed.tool_calls[0].function.arguments)
+                    .unwrap(),
+                serde_json::json!({"city":expected_city})
+            );
+            let output: Vec<_> = apply_stream_with_policy(
+                stream::iter([chunk(input, true)]),
+                Some(tools.clone()),
+                constraint.clone(),
+                UnifiedParserStartingState::Reasoning,
+                "solar_open2",
+                true,
+                UnifiedRequestPolicy::default(),
+            )
+            .collect()
+            .await;
+            assert!(!output.iter().any(|item| item.is_error()));
+            let choices = collect_choices(&output);
+            let reasoning: String = choices
+                .iter()
+                .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                .collect();
+            assert_eq!(reasoning, parsed.reasoning);
+            let arguments: String = choices
+                .iter()
+                .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
+                .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+                serde_json::json!({"city":expected_city})
+            );
+        }
         let native = concat!(
             "think<|think:end|><|tool_call:start|>ping\n",
             "<|tool_arg:start|>city<|tool_arg:value|>Paris<|tool_arg:end|><|tool_call:end|>"
@@ -7409,15 +7536,20 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn linked_parser_empty_batch_opener_keeps_reasoning_private() {
+    #[tokio::test]
+    async fn linked_parser_empty_batch_opener_keeps_reasoning_private() {
+        let test = concat!(
+            module_path!(),
+            "::linked_parser_empty_batch_opener_keeps_reasoning_private"
+        );
         if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::linked_parser_empty_batch_opener_keeps_reasoning_private"
-            ),
-            &[],
+            test,
+            &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")],
         ) {
+            assert!(crate::test_utils::run_isolated(
+                test,
+                &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "1")]
+            ));
             return;
         }
         fn factory(tools: &[Tool]) -> anyhow::Result<Box<dyn UnifiedParser>> {
@@ -7440,6 +7572,21 @@ pub(crate) mod tests {
             dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
                 .unwrap();
         }
+        fn kimi_factory(tools: &[Tool]) -> anyhow::Result<Box<dyn UnifiedParser>> {
+            dynamo_parsers_v2::resolve_unified_parser("kimi_k3")
+                .unwrap()
+                .create(tools)
+        }
+        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("kimi_k3")
+            .unwrap()
+            .descriptor;
+        descriptor.family = "kimi_empty_closer".into();
+        descriptor.aliases.clear();
+        descriptor.deprecated_aliases.clear();
+        descriptor.legacy_configuration_selectors.clear();
+        descriptor.batch_markers = Some(("<|open|>", ""));
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, kimi_factory)
+            .unwrap();
         for family in ["solar_empty_opener", "solar_empty_marker_pair"] {
             let parsed = parse_complete_with_policy(
                 family,
@@ -7451,6 +7598,57 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(parsed.text, "answer", "{family}");
             assert_eq!(parsed.reasoning, "private", "{family}");
+            assert!(
+                unified_parser_control_markers(family)
+                    .iter()
+                    .all(|marker| !marker.is_empty())
+            );
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                apply_stream_with_policy(
+                    stream::iter([chunk("{", false), chunk("\"k\":1}", true)]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::Reasoning,
+                    family,
+                    true,
+                    UnifiedRequestPolicy {
+                        structured_response: true,
+                        json_answer: true,
+                        ..Default::default()
+                    },
+                )
+                .collect::<Vec<_>>(),
+            )
+            .await
+            .expect("empty markers must make progress");
+            assert!(!output.iter().any(|item| item.is_error()));
+            let choices = collect_choices(&output);
+            let text: String = choices
+                .iter()
+                .filter_map(|choice| match choice.delta.content.as_ref() {
+                    Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, "{\"k\":1}");
+            assert!(choices.iter().all(|choice| {
+                choice
+                    .delta
+                    .reasoning_content
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+            }));
+        }
+        for input in [
+            "private<|close|>think<|sep|>answer",
+            "<|open|>think<|sep|>private<|close|>think<|sep|>answer",
+        ] {
+            let parsed =
+                parse_complete("kimi_empty_closer", input, &GuidedToolConstraint::None, &[])
+                    .unwrap();
+            assert_eq!(parsed.reasoning, "private");
+            assert_eq!(parsed.text, "answer");
         }
     }
 
@@ -8717,15 +8915,7 @@ pub(crate) mod tests {
         assert_eq!(actual, expected);
         assert_eq!(phased.message_boundaries, vec![None]);
 
-        let mut phased = ChoiceState::new(
-            MUSE_SPARK_UNIFIED_FAMILY,
-            &[],
-            UnifiedParserStartingState::None,
-            UnifiedToolOutputMode::Native,
-            true,
-            ArgumentFraming::default(),
-        )
-        .unwrap();
+        phased.descriptor = &registration(MUSE_SPARK_UNIFIED_FAMILY).unwrap().descriptor;
         let actual = phased.choices_for(&original, deltas, true, Some(FinishReason::Stop));
         assert_eq!(actual.len(), 3);
         assert_eq!(actual[1].delta.content, expected[0].delta.content);
@@ -16606,71 +16796,106 @@ pub(crate) mod tests {
             r#"{"note":"<|eom|>123"#,
             r#"{"note":"<|eom|><|start|>literal"#,
             r#"{"note":"<|eom|><|start|>assistant to=us"#,
+            r#"{"note":"<|eom|><|start|>assistant to=user<|message|>123"#,
+            r#"{"note":"<|eom|><|start|> assistant to=user<|message|>123"#,
         ] {
-            for structured_response in [false, true] {
-                let policy = UnifiedRequestPolicy {
-                    structured_response,
-                    json_answer: true,
-                    ..Default::default()
-                };
-                let parsed = parse_complete_with_policy(
-                    "muse_glimmer",
-                    raw,
-                    &GuidedToolConstraint::None,
-                    &[],
-                    policy,
-                )
-                .unwrap();
-                assert_eq!(parsed.text, raw);
-                assert!(parsed.reasoning.is_empty());
-                assert!(parsed.tool_calls.is_empty());
-                for split in 0..=raw.len() {
-                    let mut tail = chunk(&raw[split..], true);
-                    tail.data.as_mut().unwrap().inner.choices[0].finish_reason =
-                        Some(FinishReason::Length);
-                    let output: Vec<_> = apply_stream_with_policy(
-                        stream::iter([chunk(&raw[..split], false), tail]),
-                        None,
-                        GuidedToolConstraint::None,
-                        UnifiedParserStartingState::None,
-                        "muse_glimmer",
-                        true,
+            for family in ["muse_glimmer", "muse_spark"] {
+                for structured_response in [false, true] {
+                    let policy = UnifiedRequestPolicy {
+                        structured_response,
+                        json_answer: true,
+                        ..Default::default()
+                    };
+                    let parsed = parse_complete_with_policy(
+                        family,
+                        raw,
+                        &GuidedToolConstraint::None,
+                        &[],
                         policy,
                     )
-                    .collect()
-                    .await;
-                    assert!(!output.iter().any(|item| item.is_error()), "split {split}");
-                    let choices = collect_choices(&output);
-                    assert!(
-                        choices.iter().all(|choice| choice
-                            .delta
-                            .tool_calls
-                            .as_ref()
-                            .is_none_or(Vec::is_empty)),
-                        "split {split}"
+                    .unwrap();
+                    assert_eq!(parsed.text, raw);
+                    assert!(parsed.reasoning.is_empty());
+                    assert!(parsed.tool_calls.is_empty());
+                    let mut options = crate::openai::ParsingOptions::new(
+                        Some(family.into()),
+                        Some(family.into()),
+                    );
+                    options.json_answer = true;
+                    options.structured_response = structured_response;
+                    let mut tail = chunk(raw, true);
+                    tail.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                        Some(FinishReason::Length);
+                    let aggregate = super::super::aggregator::DeltaAggregator::apply_for_selected_unified_parser(stream::iter([tail]), options).await.unwrap();
+                    let choice = &aggregate.inner.choices[0];
+                    assert_eq!(
+                        choice.message.content,
+                        Some(ChatCompletionMessageContent::Text(raw.into()))
                     );
                     assert!(
-                        choices
-                            .iter()
-                            .any(|choice| choice.finish_reason == Some(FinishReason::Length)),
-                        "split {split}"
-                    );
-                    let text: String = choices
-                        .iter()
-                        .filter_map(|choice| match choice.delta.content.as_ref() {
-                            Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(text, raw, "split {split}");
-                    assert!(
-                        choices.iter().all(|choice| choice
-                            .delta
+                        choice
+                            .message
                             .reasoning_content
                             .as_deref()
-                            .is_none_or(str::is_empty)),
-                        "split {split}"
+                            .is_none_or(str::is_empty)
                     );
+                    assert!(choice.message.tool_calls.as_ref().is_none_or(Vec::is_empty));
+                    assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+                    for prefill in [
+                        UnifiedParserStartingState::None,
+                        UnifiedParserStartingState::Reasoning,
+                    ] {
+                        for split in 0..=raw.len() {
+                            let mut tail = chunk(&raw[split..], true);
+                            tail.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                                Some(FinishReason::Length);
+                            let output: Vec<_> = apply_stream_with_policy(
+                                stream::iter([chunk(&raw[..split], false), tail]),
+                                None,
+                                GuidedToolConstraint::None,
+                                prefill,
+                                family,
+                                true,
+                                policy,
+                            )
+                            .collect()
+                            .await;
+                            assert!(!output.iter().any(|item| item.is_error()), "split {split}");
+                            let choices = collect_choices(&output);
+                            assert!(
+                                choices.iter().all(|choice| choice
+                                    .delta
+                                    .tool_calls
+                                    .as_ref()
+                                    .is_none_or(Vec::is_empty)),
+                                "split {split}"
+                            );
+                            assert!(
+                                choices.iter().any(
+                                    |choice| choice.finish_reason == Some(FinishReason::Length)
+                                ),
+                                "split {split}"
+                            );
+                            let text: String = choices
+                                .iter()
+                                .filter_map(|choice| match choice.delta.content.as_ref() {
+                                    Some(ChatCompletionMessageContent::Text(text)) => {
+                                        Some(text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            assert_eq!(text, raw, "split {split}");
+                            assert!(
+                                choices.iter().all(|choice| choice
+                                    .delta
+                                    .reasoning_content
+                                    .as_deref()
+                                    .is_none_or(str::is_empty)),
+                                "split {split}"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -18426,6 +18651,7 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod beam_routing_tests {
+    use super::tests::{chunk, collect_choices};
     use super::*;
 
     #[tokio::test]
@@ -18669,20 +18895,10 @@ mod beam_routing_tests {
         assert_eq!(batch.text, "{\"answer\":1}");
         assert!(batch.tool_calls.is_empty());
         for split in 0..=answer.len() {
-            let chunks = [&answer[..split], &answer[split..]]
-                .into_iter()
-                .map(|text| {
-                    Annotated::from_data(
-                        serde_json::from_value::<NvCreateChatCompletionStreamResponse>(
-                            serde_json::json!({
-                                "id": "test", "object": "chat.completion.chunk",
-                                "model": "beam", "created": 0,
-                                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}],
-                            }),
-                        )
-                        .unwrap(),
-                    )
-                });
+            let chunks = [
+                chunk(&answer[..split], false),
+                chunk(&answer[split..], false),
+            ];
             let output: Vec<_> = apply_stream_with_policy(
                 futures::stream::iter(chunks),
                 None,
@@ -18695,10 +18911,7 @@ mod beam_routing_tests {
             .collect()
             .await;
             assert!(!output.iter().any(|item| item.is_error()), "split {split}");
-            let choices: Vec<_> = output
-                .iter()
-                .flat_map(|item| item.data.iter().flat_map(|data| &data.inner.choices))
-                .collect();
+            let choices = collect_choices(&output);
             let reasoning: String = choices
                 .iter()
                 .filter_map(|choice| choice.delta.reasoning_content.as_deref())
@@ -18717,36 +18930,29 @@ mod beam_routing_tests {
 
     #[test]
     fn beam_prefill_reads_the_channel_the_prompt_opened() {
-        assert_eq!(
-            dynamo_parsers_v2::unified::prefill::beam_prefill(
-                "<|channel|>analysis<|message|>t<|end|><|start|>assistant<|channel|>final<|message|>a<|return|>"
+        for (content, expected) in [
+            (
+                "<|channel|>analysis<|message|>t<|end|><|start|>assistant<|channel|>final<|message|>a<|return|>",
+                UnifiedParserStartingState::None,
             ),
-            UnifiedParserStartingState::None
-        );
-        assert_eq!(
-            dynamo_parsers_v2::unified::prefill::beam_prefill(
-                "<|start|>assistant to=get_weather<|channel|>analysis <|constrain|>xml<|message|><|call|>"
+            (
+                "<|start|>assistant to=get_weather<|channel|>analysis <|constrain|>xml<|message|><|call|>",
+                UnifiedParserStartingState::None,
             ),
-            UnifiedParserStartingState::None
-        );
-        assert_eq!(
-            dynamo_parsers_v2::unified::prefill::beam_prefill(
-                "thought<|end|><|start|>assistant<|channel|>final<|message|>a<|return|>"
+            (
+                "thought<|end|><|start|>assistant<|channel|>final<|message|>a<|return|>",
+                UnifiedParserStartingState::Reasoning,
             ),
-            UnifiedParserStartingState::Reasoning
-        );
-        assert_eq!(
-            dynamo_parsers_v2::unified::prefill::beam_prefill("answer<|return|>"),
-            UnifiedParserStartingState::Response
-        );
-        assert_eq!(
-            dynamo_parsers_v2::unified::prefill::beam_prefill("plain decoded answer"),
-            UnifiedParserStartingState::Response
-        );
-        assert_eq!(
-            detect_prefill("beam", "plain").unwrap(),
-            UnifiedParserStartingState::Response
-        );
+            ("answer<|return|>", UnifiedParserStartingState::Response),
+            ("plain decoded answer", UnifiedParserStartingState::Response),
+            ("plain", UnifiedParserStartingState::Response),
+        ] {
+            assert_eq!(
+                detect_prefill(BEAM_UNIFIED_FAMILY, content).unwrap(),
+                expected,
+                "{content}"
+            );
+        }
     }
 
     #[test]

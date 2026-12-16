@@ -49,10 +49,7 @@ pub fn canonical_family(parser: &str) -> Option<&'static str> {
 }
 
 pub fn registration(selector: &str) -> Option<&'static UnifiedParserRegistration> {
-    PARSER_REGISTRY
-        .iter()
-        .find(|entry| entry.descriptor.accepts(selector))
-        .or_else(|| resolve_unified_parser_pair_in(&PARSER_REGISTRY, Some(selector), None))
+    resolve_unified_parser_pair_in(&PARSER_REGISTRY, Some(selector), None)
 }
 
 /// Selectable names include the aliases and legacy selectors declared by each family.
