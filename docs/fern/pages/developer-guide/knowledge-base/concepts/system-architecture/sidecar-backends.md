@@ -110,6 +110,19 @@ To build it from source instead, run from the repository root with the
 docker build -f lib/sidecar/Dockerfile -t dynamo-sidecar:1.6.0-dev .
 ```
 
+The native `dynamo-<engine>-sidecar` executables are only in the `dynamo-sidecar` image. The Dynamo runtime images (`vllm-runtime`, `sglang-runtime`, `tensorrtllm-runtime`) have the sidecars as Python modules only, so a `runtime` container that uses one of them runs the module with the same arguments. Prefer `dynamo-sidecar`: it holds only the sidecars, while a runtime image also carries an engine and CUDA. Use a runtime image when the node already pulls it for another component:
+
+```yaml
+initContainers:
+- name: runtime
+  image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:<tag>
+  command: [python3, -m, dynamo.sglang.sidecar]
+  args: [--grpc-endpoint, 127.0.0.1:30001]
+  restartPolicy: Always
+```
+
+If `runtime` runs a native executable from a runtime image, `kubectl describe pod` shows `exec: "dynamo-<engine>-sidecar": executable file not found in $PATH`.
+
 ## Pod Layout
 
 The engine and sidecar share one worker pod. The engine is the `main`
@@ -136,6 +149,41 @@ For deployment examples, see the
 [SGLang guide](../../modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes),
 the [vLLM guide](../../modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
 and the [TensorRT-LLM guide](../../modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
+
+### Shared Files Between Engine and Sidecar
+
+The sidecar loads the tokenizer and chat template itself. Where it finds them
+depends on the engine:
+
+- **vLLM and SGLang:** the sidecar uses the model and tokenizer paths the
+  engine reports, such as its `--model-path` or a custom tokenizer path.
+- **TensorRT-LLM:** the sidecar uses its own `--model-path`. Point it at the
+  same model the engine serves.
+
+With a Hugging Face model ID, each container downloads its own copy, so nothing
+needs to be shared. With a local path, the `main` and `runtime` containers do
+not share a filesystem: mount the volume that holds the files into both. Use the
+same `mountPath` for vLLM and SGLang, since the sidecar opens the path the
+engine reports. This example uses a PVC that already holds the model:
+
+```yaml
+podTemplate:
+  spec:
+    volumes:
+    - name: model-files
+      persistentVolumeClaim:
+        claimName: <pvc-with-model>
+    initContainers:
+    - name: runtime
+      volumeMounts:
+      - name: model-files
+        mountPath: /models
+    containers:
+    - name: main
+      volumeMounts:
+      - name: model-files
+        mountPath: /models
+```
 
 ## Migrating from In-Process Backends
 
