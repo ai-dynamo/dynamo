@@ -300,7 +300,7 @@ spec:
         - |
           set -e
           python3 -c "from aisim_core.data.default_systems import op_latency_pin, default_systems_path; print(op_latency_pin()); print(default_systems_path())"
-          hf download Qwen/Qwen3-8B --include config.json generation_config.json tokenizer.json tokenizer_config.json tiktoken.model "*.tiktoken"
+          hf download Qwen/Qwen3-8B config.json generation_config.json tokenizer.json tokenizer_config.json tiktoken.model "*.tiktoken"
           aisim data fetch --category model-config --model Qwen/Qwen3-8B
         env:
         - name: AISIM_DATA_CACHE
