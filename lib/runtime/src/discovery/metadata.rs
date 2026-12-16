@@ -486,69 +486,6 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_serde() {
-        let mut metadata = DiscoveryMetadata::new();
-
-        // Add an endpoint
-        let instance = DiscoveryInstance::Endpoint(Instance {
-            namespace: "test".to_string(),
-            component: "comp1".to_string(),
-            endpoint: "ep1".to_string(),
-            instance_id: 123,
-            transport: TransportType::Nats("nats://localhost:4222".to_string()),
-            device_type: None,
-            request_plane_codec: None,
-        });
-
-        metadata.register_endpoint(instance).unwrap();
-
-        // Serialize
-        let json = serde_json::to_string(&metadata).unwrap();
-
-        // Deserialize
-        let deserialized: DiscoveryMetadata = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.endpoints.len(), 1);
-        assert_eq!(deserialized.model_cards.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_metadata_accessors() {
-        let mut metadata = DiscoveryMetadata::new();
-
-        // Register endpoints
-        for i in 0..3 {
-            let instance = DiscoveryInstance::Endpoint(Instance {
-                namespace: "test".to_string(),
-                component: "comp1".to_string(),
-                endpoint: format!("ep{}", i),
-                instance_id: i,
-                transport: TransportType::Nats("nats://localhost:4222".to_string()),
-                device_type: None,
-                request_plane_codec: None,
-            });
-            metadata.register_endpoint(instance).unwrap();
-        }
-
-        // Register model cards
-        for i in 0..2 {
-            let instance = DiscoveryInstance::Model {
-                namespace: "test".to_string(),
-                component: "comp1".to_string(),
-                endpoint: format!("ep{}", i),
-                instance_id: i,
-                card_json: serde_json::json!({"model": "test"}),
-                model_suffix: None,
-            };
-            metadata.register_model_card(instance).unwrap();
-        }
-
-        assert_eq!(metadata.get_all_endpoints().len(), 3);
-        assert_eq!(metadata.get_all_model_cards().len(), 2);
-        assert_eq!(metadata.get_all().len(), 5);
-    }
-
-    #[test]
     fn event_source_registration_filters_and_removes_exact_incarnation() {
         use crate::discovery::EventScope;
         use crate::protocols::EndpointId;

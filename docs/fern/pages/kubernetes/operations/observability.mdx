@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Observability
+title: Observability on Kubernetes
 subtitle: View Dynamo metrics, configure structured logs and distributed traces, capture scheduler telemetry, and check deployment health
 ---
 
@@ -16,7 +16,7 @@ Dynamo provides four core signals for running deployments:
 - **Health status** is available through `/live` and `/health`. The operator uses these signals for
   Kubernetes health probes.
 
-The monitoring stack must already be installed. See [Install Observability](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/installation/observability.md)
+The monitoring stack must already be installed. See [Install Observability](../installation/observability.md)
 for the Prometheus, Grafana, DCGM exporter, Loki, and Alloy setup.
 
 Use this page to:
@@ -31,6 +31,8 @@ Use this page to:
 For exact metric names, labels, variables, schemas, and endpoint responses, use the
 [Observability Reference](../../reference/observability/metrics-catalog.mdx). To profile chosen components with
 Nsight Systems, see [Profile with Nsight Operator](nsight-operator-profiling.mdx).
+
+Once signals are flowing, these task pages help you use them: [Find the Metric for a Symptom](../../developer-guide/knowledge-base/concepts/observability/find-the-metric-for-a-symptom.mdx), [Follow a Request Through the Logs](../../developer-guide/knowledge-base/concepts/observability/follow-a-request-through-the-logs.mdx), and [Set Up Alerts](../../developer-guide/knowledge-base/concepts/observability/set-up-alerts.mdx). For how each component reports, see [Observability](../../developer-guide/knowledge-base/concepts/observability/overview.mdx) in the Architecture tab.
 
 ## View Metrics and Dashboards
 
@@ -156,10 +158,14 @@ presets `NIXL_TELEMETRY_EXPORTER=prometheus` and `NIXL_TELEMETRY_PROMETHEUS_PORT
 prefill, and decode pods, so on an operator-managed deployment the snippet above is enough. Set all
 three variables explicitly anywhere else.
 
-A worker that runs several ranks in one container builds one NIXL agent per rank, so the configured
-port is the base of a range: SGLang gives node-local rank *i* the port `base + i` and the operator
-declares each one as a separate container port (`nixl`, `nixl-1`, …) when
-`NIXL_TELEMETRY_ENABLE=y` (case-insensitive).
+A worker that runs several ranks in one container builds one NIXL agent per rank. For SGLang, the
+configured port is the base of a range: SGLang gives node-local rank *i* the port `base + i` and the
+operator declares each one as a separate container port (`nixl`, `nixl-1`, …) when
+`NIXL_TELEMETRY_ENABLE=y` (case-insensitive). With NIXL 1.5.0 or later, vLLM ranks share the one port
+instead: Dynamo switches vLLM workers to NIXL's `prometheus_mp` exporter, where one rank on each node
+serves the metrics of every rank on that node and each series carries a `pid` label. See
+`NIXL_TELEMETRY_EXPORTER` in
+[Environment Variables](../../reference/observability/environment-variables.mdx#system-and-metrics).
 
 For upgrade compatibility, literal enable values `1`, `yes`, `on`, `true`, and `enable`
 retain their existing container port declarations. To expose the additional SGLang rank ports,

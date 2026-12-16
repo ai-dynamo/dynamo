@@ -22,6 +22,7 @@ bytes.workspace = true
 dynamo-backend-common.workspace = true
 dynamo-runtime.workspace = true
 futures.workspace = true
+parking_lot.workspace = true
 prost.workspace = true
 rmp.workspace = true
 rmp-serde.workspace = true

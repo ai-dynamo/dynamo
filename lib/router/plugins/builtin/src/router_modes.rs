@@ -3,12 +3,15 @@
 
 //! The non-KV routing modes as worker-selection policies, one module per mode.
 //!
-//! `--router-mode random`, `round-robin` and `least-loaded` resolve to these types by name. Each picker declares at most [`WorkerInputs::ACTIVE_REQUESTS`].
+//! `--router-mode random`, `round-robin`, `least-loaded` and `device-aware-weighted` resolve to
+//! these types by name. Each picker declares at most [`WorkerInputs::ACTIVE_REQUESTS`], and
+//! device-aware-weighted also declares `WorkerInputs::DEVICE`, which keeps it off the KV path.
 //! `PushRouter` runs the same pickers through the instance selectors its caller passes, so each
 //! algorithm lives only here.
 //!
 //! [`WorkerInputs::ACTIVE_REQUESTS`]: dynamo_kv_router::plugins::WorkerInputs::ACTIVE_REQUESTS
 
+mod device_aware_weighted;
 mod least_loaded;
 mod random;
 mod round_robin;
@@ -17,6 +20,7 @@ use std::sync::Arc;
 
 use dynamo_kv_router::plugins::worker_selection::*;
 
+pub use device_aware_weighted::DEVICE_AWARE_WEIGHTED;
 pub use least_loaded::LEAST_LOADED;
 pub use random::RANDOM;
 pub use round_robin::ROUND_ROBIN;
@@ -76,7 +80,7 @@ fn provider<P: WorkerPicker + 'static>(
 /// Add each routing mode `registry` doesn't already provide. Every host links them through
 /// [`crate::with_defaults`].
 pub(crate) fn register_missing(registry: &mut RouterPluginRegistry) {
-    let modes: [(&str, WorkerSelectionPolicyProvider); 3] = [
+    let modes: [(&str, WorkerSelectionPolicyProvider); 4] = [
         (RANDOM, Arc::new(provider(|| random::RandomPicker))),
         (
             ROUND_ROBIN,
@@ -85,6 +89,12 @@ pub(crate) fn register_missing(registry: &mut RouterPluginRegistry) {
         (
             LEAST_LOADED,
             Arc::new(provider(|| least_loaded::LeastLoadedPicker)),
+        ),
+        (
+            DEVICE_AWARE_WEIGHTED,
+            Arc::new(provider(
+                device_aware_weighted::DeviceAwareWeightedPicker::from_env,
+            )),
         ),
     ];
     for (name, provider) in modes {
@@ -98,6 +108,7 @@ pub(crate) fn register_missing(registry: &mut RouterPluginRegistry) {
 #[cfg(test)]
 mod tests {
     use super::Samples;
+    use super::device_aware_weighted::device_aware_weighted;
     use super::least_loaded::least_loaded;
     use super::random::random;
     use super::round_robin::round_robin;
@@ -130,6 +141,10 @@ mod tests {
         assert_eq!(random(0, &mut samples), None);
         assert_eq!(round_robin(7, 0), None);
         assert_eq!(least_loaded(0, |_| 0, &mut samples), None);
+        assert_eq!(
+            device_aware_weighted(0, |_| false, |_| 0, 8, &mut samples),
+            None
+        );
         assert_eq!(samples.consumed, 0);
     }
 
@@ -160,5 +175,54 @@ mod tests {
         let loads = [4, 1, 3];
         let mut samples = ScriptedSamples::new([]);
         assert_eq!(least_loaded(3, |index| loads[index], &mut samples), Some(1));
+    }
+
+    #[test]
+    fn device_aware_weighted_keeps_cpu_under_its_weighted_share() {
+        // Rows 0 and 1 are CPU workers; rows 2 and 3 are accelerators.
+        let is_cpu = |row: usize| row < 2;
+        let mut samples = ScriptedSamples::new([]);
+        // Accelerator total 32: the CPU share is 32 * 2 / (8 * 2) = 4.
+        let under = [1, 2, 15, 17];
+        assert_eq!(
+            device_aware_weighted(4, is_cpu, |row| under[row], 8, &mut samples),
+            Some(0)
+        );
+        let at_share = [1, 3, 15, 17];
+        assert_eq!(
+            device_aware_weighted(4, is_cpu, |row| at_share[row], 8, &mut samples),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn device_aware_weighted_with_one_device_class_is_least_loaded() {
+        let loads = [3, 1, 2];
+        let mut samples = ScriptedSamples::new([]);
+        assert_eq!(
+            device_aware_weighted(3, |_| true, |row| loads[row], 8, &mut samples),
+            Some(1)
+        );
+        assert_eq!(
+            device_aware_weighted(3, |_| false, |row| loads[row], 8, &mut samples),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn device_aware_weighted_reads_each_load_once() {
+        let reads = std::cell::Cell::new(0);
+        let mut samples = ScriptedSamples::new([]);
+        device_aware_weighted(
+            4,
+            |row| row == 0,
+            |row| {
+                reads.set(reads.get() + 1);
+                row as u64
+            },
+            8,
+            &mut samples,
+        );
+        assert_eq!(reads.get(), 4);
     }
 }
