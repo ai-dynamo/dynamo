@@ -882,6 +882,11 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
+        // TODO: At the vLLM 0.36 bump, pass `reads_kv_hint_json()` into
+        // `build_generate_request` instead of taking the hint out here and
+        // encoding it again, or remove this Struct fallback once the sidecar
+        // drops vLLM < 0.36. Until then, `build_generate_request` sees no hint
+        // on a server older than 0.36.
         let legacy_kv_hint = (!self.model.reads_kv_hint_json())
             .then(|| request.kv_hint.take())
             .flatten();
