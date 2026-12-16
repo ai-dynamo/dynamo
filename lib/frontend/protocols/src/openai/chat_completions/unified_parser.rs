@@ -423,12 +423,7 @@ impl StructuredJsonDocument {
         match Self::default().scan(text) {
             JsonDocumentScan::Open => !reasoning_marker_pair(family)
                 .and_then(|(_, closer)| text.find(closer).map(|at| &text[at + closer.len()..]))
-                .is_some_and(|answer| {
-                    matches!(
-                        answer.trim_start().as_bytes().first(),
-                        Some(b'{' | b'[' | b'"')
-                    )
-                }),
+                .is_some_and(opens_json_value),
             JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
             _ => false,
         }
@@ -868,6 +863,22 @@ fn reasoning_marker_prefill(
     has_marker
         .then(|| detect_prefill(family, content))
         .transpose()
+}
+
+/// Whether `text`, after leading blanks, can begin a JSON value.
+fn opens_json_value(text: &str) -> bool {
+    let text = text.trim_start().as_bytes();
+    match text.first() {
+        Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9') => true,
+        _ => [b"true".as_slice(), b"false", b"null"]
+            .iter()
+            .any(|literal| {
+                let shared = literal.len().min(text.len());
+                !text.is_empty()
+                    && text[..shared] == literal[..shared]
+                    && !text.get(shared).is_some_and(u8::is_ascii_alphanumeric)
+            }),
+    }
 }
 
 fn starts_bare_json(content: &str) -> bool {
@@ -16412,15 +16423,21 @@ pub(crate) mod tests {
             ..Default::default()
         };
         // The prompt opened the thought; the deferred grammar starts after `</think>`.
-        let raw = r#"{"draft":"plan</think>{}"#;
-        for family in [GLM47_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY] {
+        for (family, answer) in [
+            (GLM47_UNIFIED_FAMILY, "{}"),
+            (QWEN3_UNIFIED_FAMILY, "{}"),
+            (GLM47_UNIFIED_FAMILY, "42"),
+            (QWEN3_UNIFIED_FAMILY, " true"),
+        ] {
+            let raw = format!(r#"{{"draft":"plan</think>{answer}"#);
+            let raw = raw.as_str();
             let batch =
                 parse_complete_with_policy(family, raw, &GuidedToolConstraint::None, &[], policy)
                     .unwrap();
             assert_eq!(
                 (batch.reasoning.as_str(), batch.text.as_str()),
-                (r#"{"draft":"plan"#, "{}"),
-                "{family}"
+                (r#"{"draft":"plan"#, answer),
+                "{family} {answer}"
             );
             let responses = apply_stream_with_policy(
                 stream::iter([chunk(raw, true)]),
@@ -16447,8 +16464,8 @@ pub(crate) mod tests {
                 .collect::<String>();
             assert_eq!(
                 (reasoning.as_str(), text.as_str()),
-                (r#"{"draft":"plan"#, "{}"),
-                "{family}"
+                (r#"{"draft":"plan"#, answer),
+                "{family} {answer}"
             );
         }
     }
