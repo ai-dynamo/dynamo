@@ -199,7 +199,11 @@ Host-pinned and Disk overlap keep their physical tiers and use the configured
 weight of `0` removes that overlap credit. Hint eligibility remains controlled by the opt-in
 and worker compatibility. The router selects one source that covers a contiguous missing range
 and rechecks the live owner and receiver before emitting the hint. Within the same topology
-priority, equal coverage favors device or host-pinned sources.
+priority, equal coverage favors device or host-pinned sources. The built-in `kv_fetch` policy
+sets the optional `source_tier` preference to `ssd` for a selected Disk route, including an offer
+that joins Disk to the same owner's device or host-pinned coverage. It sets `dram` for a
+selected device or host-pinned route. The receiver uses actual read results for each block.
+Hints without a recognized preference retain the receiver's legacy read order.
 
 #### Diagnose Disk Hint Decisions
 

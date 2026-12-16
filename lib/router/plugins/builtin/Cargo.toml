@@ -27,6 +27,9 @@ xxhash-rust.workspace = true
 libc = { workspace = true }
 
 [dev-dependencies]
+dynamo-kv-events = { workspace = true }
+dynamo-kv-indexer = { workspace = true, features = ["testing"] }
+dynamo-router-protocol = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 tokio-util = { workspace = true }
 dynamo-kv-hints = { workspace = true }
