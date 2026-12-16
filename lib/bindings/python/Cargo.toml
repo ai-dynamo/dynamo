@@ -186,9 +186,3 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 inherits = "release"
 debug = true
 strip = false
-
-# Use the same frontend-crates revision until the tokenizer and renderer are published.
-[patch.crates-io]
-dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "f59c6594969f737e07c1c27314de613818b69eea" }
-dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "f59c6594969f737e07c1c27314de613818b69eea" }
-dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "f59c6594969f737e07c1c27314de613818b69eea" }
