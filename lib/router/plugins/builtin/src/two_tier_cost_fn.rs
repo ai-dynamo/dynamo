@@ -105,7 +105,7 @@ thread_local! {
 
 fn least_loaded(
     load: &[u64],
-    rows: impl Iterator<Item = usize>,
+    rows: impl Iterator<Item = usize> + Clone,
     candidates: &[ScoredWorkerCandidate],
     rng: &RandomStream,
 ) -> Option<usize> {
@@ -137,23 +137,29 @@ fn least_loaded(
             Some(ties[rng.lock().usize(0..ties.len())])
         });
     }
-    // Reservoir sampling keeps production ties uniform without buffering rows.
-    let mut best = None;
+    // Integer loads tie often, so count the rows at the minimum and draw once: one RNG call
+    // per selection, not one per tied row, and no buffered rows.
+    let mut first = None;
     let mut best_cost = f64::INFINITY;
     let mut ties = 0;
-    for (row, cost) in rows.map(costs) {
+    for (row, cost) in rows.clone().map(costs) {
         if cost < best_cost {
             best_cost = cost;
-            best = Some(row);
+            first = Some(row);
             ties = 1;
         } else if cost == best_cost {
             ties += 1;
-            if fastrand::usize(0..ties) == 0 {
-                best = Some(row);
-            }
         }
     }
-    best
+    if ties < 2 {
+        return first;
+    }
+    // The same expression gives the same cost on both passes, so exact equality is intentional.
+    let chosen = fastrand::usize(0..ties);
+    rows.map(costs)
+        .filter(|&(_, cost)| cost == best_cost)
+        .nth(chosen)
+        .map(|(row, _)| row)
 }
 
 /// Add disjoint device and host matches with weighted host credit.
@@ -161,30 +167,39 @@ fn effective_overlap(cache: WorkerCacheInput<'_>, host_cache_weight: f64) -> f64
     cache.device_overlap_blocks() + host_cache_weight * cache.host_overlap_blocks()
 }
 
+/// Each row's active request count with the smallest and largest of them, read in one pass.
+struct Load<'a> {
+    counts: &'a [u64],
+    min: u64,
+    max: u64,
+}
+
 /// Apply the load gates, then weighted cache affinity, with least load as the fallback.
 ///
-/// `load` holds each row's active request count. Cache and load rows must describe the same
-/// candidates in the same order. Empty or mismatched inputs return `None`; a zero-block
-/// request falls back to least load.
+/// Cache and load rows must describe the same candidates in the same order. Empty or
+/// mismatched inputs return `None`; a zero-block request falls back to least load.
 fn select_row(
     thresholds: &Thresholds,
     host_cache_weight: f64,
     cache: WorkerCacheInputs<'_>,
-    load: &[u64],
+    load: Load<'_>,
     request_blocks: u64,
     candidates: &[ScoredWorkerCandidate],
     rng: &RandomStream,
 ) -> Option<usize> {
-    if cache.is_empty() || cache.len() != load.len() {
+    let Load {
+        counts,
+        min: min_load,
+        max: max_load,
+    } = load;
+    if cache.is_empty() || cache.len() != counts.len() {
         return None;
     }
 
-    let min_load = load.iter().copied().min()?;
-    let max_load = load.iter().copied().max()?;
     if (max_load - min_load) as f64 > thresholds.balance_abs_threshold
         && max_load as f64 > thresholds.balance_rel_threshold * min_load as f64
     {
-        return least_loaded(load, 0..load.len(), candidates, rng);
+        return least_loaded(counts, 0..counts.len(), candidates, rng);
     }
 
     let max_overlap = cache
@@ -198,7 +213,7 @@ fn select_row(
     };
     if cache_ratio > thresholds.cache_threshold {
         return least_loaded(
-            load,
+            counts,
             cache.iter().enumerate().filter_map(|(row, item)| {
                 // Both values use the same expression, so exact equality is intentional.
                 (effective_overlap(item, host_cache_weight) == max_overlap).then_some(row)
@@ -208,7 +223,7 @@ fn select_row(
         );
     }
 
-    least_loaded(load, 0..load.len(), candidates, rng)
+    least_loaded(counts, 0..counts.len(), candidates, rng)
 }
 
 struct TwoTierCostFnPicker {
@@ -242,18 +257,22 @@ impl WorkerPicker for TwoTierCostFnPicker {
         if request.info().pinned_worker().is_some() {
             return Ok(0);
         }
-        ACTIVE_REQUEST_COUNTS.with_borrow_mut(|load| {
-            load.clear();
+        ACTIVE_REQUEST_COUNTS.with_borrow_mut(|counts| {
+            counts.clear();
             let candidates = input.candidates();
             let rng = &self.rng;
+            let mut min = u64::MAX;
+            let mut max = 0;
             for row in 0..input.len() {
                 let active = input.active_requests(row).ok_or_else(|| {
                     WorkerSelectionPolicyError::failed("active request counts unavailable")
                 })?;
-                load.push(active);
+                min = min.min(active);
+                max = max.max(active);
+                counts.push(active);
             }
             if !self.cache_enabled {
-                return least_loaded(load, 0..load.len(), candidates, rng)
+                return least_loaded(counts, 0..counts.len(), candidates, rng)
                     .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"));
             }
             let cache = input
@@ -263,7 +282,7 @@ impl WorkerPicker for TwoTierCostFnPicker {
                 &self.thresholds,
                 self.host_cache_weight,
                 cache,
-                load,
+                Load { counts, min, max },
                 request.request_blocks(),
                 candidates,
                 rng,
