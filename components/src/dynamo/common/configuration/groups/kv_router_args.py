@@ -99,6 +99,31 @@ _CONDITIONAL_DISAGG_CONFIG_FIELDS: dict[str, str] = {
     "decode_busy_threshold": "conditional_disagg_decode_busy_threshold",
 }
 
+# Help for the default two-tier policy's threshold flags, keyed as DEFAULT_THRESHOLDS.
+_THRESHOLD_HELP = {
+    "cache_threshold": (
+        "KV Router: Cache gate of the default two-tier worker-selection policy. "
+        "Unless both load gates trip, the request goes to the least-loaded of the "
+        "workers with the largest KV overlap, provided that overlap is strictly "
+        "greater than this fraction of the request's blocks. Range: 0.0 to 1.0."
+    ),
+    "balance_abs_threshold": (
+        "KV Router: Absolute load gate of the default two-tier worker-selection "
+        "policy. The request goes to the least-loaded worker, whatever the KV "
+        "overlap, only when the active-request spread between the most and the "
+        "least loaded workers exceeds this value and "
+        "--router-balance-rel-threshold is exceeded too. "
+        "Must be a non-negative integer."
+    ),
+    "balance_rel_threshold": (
+        "KV Router: Relative load gate of the default two-tier worker-selection "
+        "policy. The request goes to the least-loaded worker, whatever the KV "
+        "overlap, only when the largest active-request count exceeds this "
+        "multiple of the smallest and --router-balance-abs-threshold is exceeded "
+        "too. Must be at least 1.0."
+    ),
+}
+
 _LOAD_AWARE_KWARG_OVERRIDES = {
     "overlap_score_credit": 0.0,
     "use_kv_events": False,
@@ -364,7 +389,7 @@ class KvRouterArgGroup(ArgGroup):
                 flag_name=f"--router-{name.replace('_', '-')}",
                 env_var=f"DYN_ROUTER_{name.upper()}",
                 default=default,
-                help=f"Two-tier KV selection {name.replace('_', ' ')}.",
+                help=_THRESHOLD_HELP[name],
                 arg_type=float,
                 dest=name,
                 env=self.env,

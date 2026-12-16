@@ -384,6 +384,38 @@ def test_stage_policy_cli_and_environment_precedence(
     assert kwargs["router_decode_policy"] == "env-decode"
 
 
+@pytest.mark.parametrize(
+    ("dest", "gate", "bounds"),
+    [
+        (
+            "cache_threshold",
+            "strictly greater than this fraction of the request's blocks",
+            "Range: 0.0 to 1.0.",
+        ),
+        (
+            "balance_abs_threshold",
+            "active-request spread between the most and the least loaded workers",
+            "Must be a non-negative integer.",
+        ),
+        (
+            "balance_rel_threshold",
+            "largest active-request count exceeds this multiple of the smallest",
+            "Must be at least 1.0.",
+        ),
+    ],
+    ids=["cache_threshold", "balance_abs_threshold", "balance_rel_threshold"],
+)
+def test_two_tier_threshold_help_states_the_gate_and_its_bounds(
+    dest: str, gate: str, bounds: str
+) -> None:
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+    help_by_dest = {action.dest: action.help for action in parser._actions}
+
+    assert gate in help_by_dest[dest]
+    assert bounds in help_by_dest[dest]
+
+
 def test_stage_policy_help_describes_router_process_pool_roles() -> None:
     parser = argparse.ArgumentParser()
     KvRouterArgGroup().add_arguments(parser)
