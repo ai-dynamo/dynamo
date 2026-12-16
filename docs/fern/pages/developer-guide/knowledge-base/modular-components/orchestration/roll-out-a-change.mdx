@@ -93,6 +93,8 @@ spec:
 
 `Sequential`, the default, restarts components one at a time, in the order you list in `strategy.order` or the operator's default order. `Parallel` restarts them all at once.
 
+For the restart request, admission rules, and status phases, see [Restart a DGD](../../../../kubernetes/operations/restart-a-dgd.md).
+
 ## If a Rollout Stalls
 
 A `Coherent` rollout on Grove older than v0.1.0-alpha.15 can stall when old replicas are already unavailable, and changing the strategy annotation cannot unblock it. Upgrade Grove and its CRDs; the bundled v0.2.0-beta1 includes the fix. For an older installation, follow [Recover from a stalled Coherent update](../../../../kubernetes/model-deployment/deploy-with-dgd.md#recover-from-a-stalled-coherent-update). For other cases, see [Troubleshoot Orchestration](troubleshoot-orchestration.mdx#a-rollout-does-not-finish).
