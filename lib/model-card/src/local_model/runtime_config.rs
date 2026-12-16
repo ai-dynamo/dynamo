@@ -19,8 +19,7 @@ use dynamo_kv_hints::{
 use dynamo_runtime::{config::is_truthy, protocols::EndpointId};
 use dynamo_slot_tracker::host::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 
-use crate::parser_family::{ConfiguredParsers, unified_family_names};
-use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
+use crate::parser_family::ConfiguredParsers;
 
 /// The structural-tag types live in `dynamo-model-card-types`, so the frontend
 /// protocols name them without the runtime; they keep their path here.
@@ -626,6 +625,10 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
         self.total_kv_blocks
     }
 
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
+    }
+
     fn kv_hint_transfer_metadata_for_dp_rank(
         &self,
         dp_rank: u32,
@@ -733,28 +736,6 @@ fn validate_model_runtime_config(config: &ModelRuntimeConfig) -> Result<(), Vali
     config
         .data_parallel_rank_range()
         .map_err(|error| validation_error("invalid_data_parallel_rank_range", error))?;
-
-    if let Some(parser) = config
-        .tool_call_parser
-        .as_deref()
-        .filter(|parser| !parser.is_empty())
-    {
-        let mut supported = get_available_tool_parsers();
-        // Unified parser names live outside the v1 registry; normalize the union
-        // for a stable error message.
-        supported.extend_from_slice(unified_family_names());
-        supported.sort_unstable();
-        supported.dedup();
-        if !supported.contains(&parser) {
-            return Err(validation_error(
-                "unsupported_tool_call_parser",
-                format!(
-                    "tool_call_parser '{parser}' is not supported; available parsers: {}",
-                    supported.join(", ")
-                ),
-            ));
-        }
-    }
 
     if let Some(domain) = &config.kv_transfer_domain
         && !config.topology_domains.contains_key(domain)
@@ -951,9 +932,6 @@ impl ModelRuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Dynamo tool-parser names served by the `dynamo-parsers-v2` tool-call registry.
-    const V2_FAMILIES: &[&str] = &["qwen3_coder", "deepseek_v4", "deepseek-v4", "deepseekv4"];
 
     #[test]
     fn responses_reasoning_default_follows_deployment_policy() {
@@ -1670,23 +1648,23 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_config_checks_tool_call_parser() {
-        let validate = |parser: &str| {
-            ModelRuntimeConfig {
-                tool_call_parser: Some(parser.to_string()),
+    fn test_validate_config_accepts_arbitrary_parser_names() {
+        for (tool_call_parser, reasoning_parser) in [
+            (Some(""), None),
+            (Some("hermes"), Some("qwen3")),
+            (Some("qwen3_coder"), None),
+            (Some("muse_glimmer"), Some("muse_glimmer")),
+            (Some("engine_native_tool"), Some("engine_native_reasoning")),
+        ] {
+            let config = ModelRuntimeConfig {
+                tool_call_parser: tool_call_parser.map(str::to_string),
+                reasoning_parser: reasoning_parser.map(str::to_string),
                 ..Default::default()
-            }
-            .validate_config()
-        };
-
-        // Every v2 or unified parser must remain valid at registration.
-        for &parser in V2_FAMILIES.iter().chain(unified_family_names()) {
-            assert!(validate(parser).is_ok(), "{parser} must be supported");
+            };
+            assert!(
+                config.validate_config().is_ok(),
+                "{tool_call_parser:?} / {reasoning_parser:?}"
+            );
         }
-        assert!(validate("").is_ok());
-
-        let error = validate("not_registered").unwrap_err();
-        assert!(error.contains("not_registered"));
-        assert!(error.contains("muse_glimmer"));
     }
 }

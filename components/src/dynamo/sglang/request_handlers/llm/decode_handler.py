@@ -24,6 +24,10 @@ from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
+from dynamo.common.utils.structured_output_errors import (
+    INVALID_STRUCTURED_OUTPUT_MESSAGE,
+    has_xgrammar_compiler_location,
+)
 from dynamo.llm import HttpError
 from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
 from dynamo.sglang._compat import (
@@ -99,10 +103,31 @@ def _sglang_abort_error_message(finish_reason: Mapping[str, Any]) -> str | None:
     return message
 
 
+def _sanitize_sglang_compiler_abort(
+    finish_reason: dict[str, Any], context: Context
+) -> dict[str, Any]:
+    status_code = finish_reason.get("status_code")
+    if not isinstance(status_code, int) or status_code != 400:
+        return finish_reason
+    message = _sglang_abort_error_message(finish_reason)
+    if message is None or not has_xgrammar_compiler_location(message):
+        return finish_reason
+    logging.warning(
+        "Request %s: SGLang rejected structured-output constraint: %s",
+        context.id(),
+        message[:_MAX_ABORT_MESSAGE_LENGTH],
+    )
+    return {**finish_reason, "message": INVALID_STRUCTURED_OUTPUT_MESSAGE}
+
+
 def _raise_if_sglang_error(
-    finish_reason: dict[str, Any], *, is_disaggregated_decode: bool = False
+    finish_reason: dict[str, Any],
+    context: Context,
+    *,
+    is_disaggregated_decode: bool = False,
 ) -> None:
     """Propagate error-bearing aborts before their placeholder output is emitted."""
+    finish_reason = _sanitize_sglang_compiler_abort(finish_reason, context)
     message = _sglang_abort_error_message(finish_reason)
     if message is None:
         return
@@ -1206,6 +1231,25 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             },
                         }
                 if isinstance(finish_reason, dict):
+                    public_finish = _sanitize_sglang_compiler_abort(
+                        finish_reason, context
+                    )
+                    if public_finish is not finish_reason:
+                        public_response = output["engine_data"]["sglang_response"]
+                        output = {
+                            **output,
+                            "engine_data": {
+                                **output["engine_data"],
+                                "sglang_response": {
+                                    **public_response,
+                                    "meta_info": {
+                                        **public_response["meta_info"],
+                                        "finish_reason": public_finish,
+                                    },
+                                },
+                            },
+                        }
+                        finish_reason = public_finish
                     output = {
                         **output,
                         **_native_terminal_fields(finish_reason, meta_info),
@@ -1299,6 +1343,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         )
                     _raise_if_sglang_error(
                         finish_reason,
+                        context,
                         is_disaggregated_decode=self.serving_mode
                         == DisaggregationMode.DECODE,
                     )
@@ -1474,6 +1519,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         )
                     _raise_if_sglang_error(
                         finish_reason,
+                        context,
                         is_disaggregated_decode=self.serving_mode
                         == DisaggregationMode.DECODE,
                     )

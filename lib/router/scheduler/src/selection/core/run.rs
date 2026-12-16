@@ -199,6 +199,7 @@ impl SelectionCore {
             shared_cache_hits: _,
             booking: _,
             backend_priority: _,
+            policy_class: _,
         } = selected;
         let booked = sequence_hashes.is_some();
         let potential_decode_blocks = response.potential_decode_blocks as u64;
@@ -496,6 +497,7 @@ impl SelectionCore {
                         Some(advisory.selected_worker_load),
                         None,
                         None,
+                        None,
                     )
                 })
         } else {
@@ -509,10 +511,16 @@ impl SelectionCore {
                 .instrument(tracing::info_span!("kv_router.schedule"))
                 .await
                 .map(|(admitted, booking)| {
-                    (admitted.response, None, booking, admitted.backend_priority)
+                    (
+                        admitted.response,
+                        None,
+                        booking,
+                        admitted.backend_priority,
+                        admitted.policy_class,
+                    )
                 })
         };
-        let (response, advisory_load, booking, backend_priority) = match scheduled {
+        let (response, advisory_load, booking, backend_priority, policy_class) = match scheduled {
             Ok(scheduled) => scheduled,
             Err(KvSchedulerError::QueueRejected(rejection)) => {
                 return Ok(SelectionOutcome::QueueRejected { rejection });
@@ -638,6 +646,7 @@ impl SelectionCore {
             shared_cache_hits: host_shared_cache_hits,
             booking,
             backend_priority,
+            policy_class,
         }))
     }
 

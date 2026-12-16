@@ -482,6 +482,7 @@ fn mock_content_chunk(content: &str) -> NvCreateChatCompletionStreamResponse {
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
@@ -527,6 +528,7 @@ fn mock_multi_choice_content_chunk(
     let choices = choices
         .iter()
         .map(|(index, content)| ChatChoiceStream {
+            token_ids: None,
             index: *index,
             delta: ChatCompletionStreamResponseDelta {
                 role: Some(Role::Assistant),
@@ -573,6 +575,7 @@ fn mock_reasoning_only_chunk(reasoning: &str) -> NvCreateChatCompletionStreamRes
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: Some(Role::Assistant),
@@ -612,6 +615,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
     };
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             role: None,
@@ -687,6 +691,7 @@ fn mock_multi_choice_final_chunk(indices: &[u32]) -> NvCreateChatCompletionStrea
     let choices = indices
         .iter()
         .map(|index| ChatChoiceStream {
+            token_ids: None,
             index: *index,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -3902,6 +3907,7 @@ async fn immediate_structured_json_streams_before_finish_across_unified_parsers(
 
         let mut options = ParsingOptions::new(Some(tool.into()), Some(reasoning.into()));
         options.structured_response = true;
+        options.json_answer = true;
         let batch = NvCreateChatCompletionResponse::from_annotated_stream(
             stream::iter(first.into_iter().chain(chunks)),
             options,
@@ -4065,6 +4071,7 @@ async fn glm_immediate_json_streams_before_finish() {
                 let mut options =
                     ParsingOptions::new(tool.map(str::to_owned), reasoning.map(str::to_owned));
                 options.structured_response = true;
+                options.json_answer = true;
                 let batch = NvCreateChatCompletionResponse::from_annotated_stream(
                     stream::iter(chunks.clone()),
                     options,
