@@ -4321,17 +4321,18 @@ impl OpenAIPreprocessor {
             });
         }
 
-        // kimi_k3 emits reasoning inline, so a stop string quoted in reasoning must not
-        // end generation: the decoder ignores user stop strings until the reasoning
-        // closer passes. Two prerequisites, else the exit marker never arrives and stop
-        // matching stays disabled for the whole answer: decoding must preserve the
-        // markers (no explicit skip_special_tokens=true), and thinking must be on --
-        // with thinking off the template opens the response channel in the prompt,
-        // so the generated stream has no markers at all.
-        if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
-            self.tool_call_parser.as_deref(),
-            self.runtime_config.reasoning_parser.as_deref(),
-        ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
+        // kimi_k3 emits reasoning inline: a stop string quoted in reasoning must not end
+        // generation, so the decoder ignores user stop strings until the reasoning closer
+        // passes. Three prerequisites, each else the exit marker never arrives and stop
+        // matching stays disabled for the whole answer: a chat pipeline (raw completions
+        // carry no channel markers), decoding that preserves the markers (no explicit
+        // skip_special_tokens=true), and thinking on (off -- explicit, or forced by named
+        // tool choice -- opens the response channel in the prompt, so no markers exist).
+        if self.chat_pipeline
+            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
             && output_options.skip_special_tokens != Some(true)
             && dynamo_renderer::thinking_bool_from_args(request.chat_template_args()) != Some(false)
         {
@@ -12435,6 +12436,34 @@ mod tests {
             .await
             .unwrap();
         assert!(preprocessed.stop_conditions.stop_exempt_until.is_some());
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_skipped_for_raw_completions() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let tokenizer = card.tokenizer().unwrap();
+        let completions = OpenAIPreprocessor::new_for_completions(card, tokenizer).unwrap();
+
+        let request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "prompt": "prefix",
+            "stop": ["</block>"]
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = completions
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            preprocessed.stop_conditions.stop_exempt_until, None,
+            "raw completions must keep normal stop matching"
+        );
     }
 
     #[tokio::test]
