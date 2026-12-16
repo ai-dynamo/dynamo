@@ -1086,7 +1086,11 @@ pub mod http {
             return Ok(());
         }
         let is_health = line.starts_with("GET /health ");
-        assert!(is_health || line.starts_with("POST /generate "), "{line}");
+        let is_server_info = line.starts_with("GET /server_info ");
+        assert!(
+            is_health || is_server_info || line.starts_with("POST /generate "),
+            "{line}"
+        );
         let mut length = 0;
         loop {
             line.clear();
@@ -1106,6 +1110,16 @@ pub mod http {
             reader
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await?;
+            return Ok(());
+        }
+        if is_server_info {
+            let body = br#"{"language_only":false}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            reader.write_all(head.as_bytes()).await?;
+            reader.write_all(body).await?;
             return Ok(());
         }
         let mut body = vec![0; length];

@@ -88,9 +88,15 @@ impl PromptToolHistory {
 pub struct ToolResultIndices {
     result_count: usize,
     corrections: HashMap<usize, usize>,
+    has_rewritten_tool_results: bool,
 }
 
 impl ToolResultIndices {
+    /// Whether positional history converted an unmatched tool result to user text.
+    pub fn has_rewritten_tool_results(&self) -> bool {
+        self.has_rewritten_tool_results
+    }
+
     fn append(&mut self, matched: &mut Vec<(usize, Message)>, settled: &mut Vec<Message>) {
         matched.sort_unstable_by_key(|(index, _)| *index);
         for (ordinal, (index, message)) in matched.drain(..).enumerate() {
@@ -238,6 +244,7 @@ fn positional_tool_history(messages: Vec<Message>) -> (Vec<Message>, ToolResultI
             if let Some(&index) = calls.get(&tool.tool_call_id) {
                 matched.push((index, Message::Tool(tool)));
             } else {
+                indices.has_rewritten_tool_results = true;
                 let id = tool.tool_call_id;
                 let mut parts = vec![UserPart::Text(
                     ChatCompletionRequestMessageContentPartText {

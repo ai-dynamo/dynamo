@@ -13,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from aisim_core import _native
+from aisim_core.data.default_systems import default_systems_path
 from aisim_core.datasets import Identity, configuration_id
 from aisim_core.sdk import engine, perf_database
 
@@ -307,9 +308,11 @@ def test_profile_estimates_next_request_with_existing_planner_logic(dataset_prof
 
 @pytest.mark.parametrize("role", ["prefill", "decode", "aggregated"])
 def test_dataset_preserves_builtin_planner_estimates(tmp_path, monkeypatch, role):
+    # AISim fetches its operation-latency tables on first use; the rest of the
+    # test runs offline.
+    bundled = Path(default_systems_path())
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
-    bundled = Path(engine.__file__).parents[1] / "systems"
     # The data files are stored per version. Use the version that the pinned
     # AISim marks as current, as the profiler does.
     vllm_version = perf_database.get_latest_database_version(
