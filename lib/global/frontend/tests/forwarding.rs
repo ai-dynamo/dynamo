@@ -1465,3 +1465,308 @@ async fn a_failure_passes_through_when_no_other_pool_is_chosen() {
         assert_eq!(sample(&metrics, rejected, &[]), None, "{blue}");
     }
 }
+
+#[tokio::test]
+async fn consistent_hash_routes_prompt_cache_key_and_adapts_past_shared_system_prompt() {
+    use std::collections::{HashMap, HashSet};
+
+    use dynamo_global_router::{
+        AdaptivePrefixConfig, ConsistentHashConfig, ConsistentHashSelector, PoolSignals,
+    };
+
+    let mut servers = Vec::new();
+    let mut pools = Vec::new();
+    for idx in 0..4 {
+        let name = format!("p{idx}");
+        let label = name.clone();
+        let server = pool_frontend(
+            axum::Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    axum::routing::post({
+                        let label = label.clone();
+                        move || {
+                            let label = label.clone();
+                            async move { axum::Json(json!({"pool": label})) }
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    axum::routing::post(move || {
+                        let label = label.clone();
+                        async move { axum::Json(json!({"pool": label})) }
+                    }),
+                ),
+        )
+        .await;
+        pools.push(pool(&name, MODEL, &server.url));
+        servers.push(server);
+    }
+
+    let in_flight = Arc::new(InFlightTracker::new());
+    let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+    let selector = Arc::new(ConsistentHashSelector::new(
+        signals,
+        in_flight.clone(),
+        ConsistentHashConfig {
+            prefix: AdaptivePrefixConfig {
+                chunk_size: 64,
+                max_depth: 12,
+                min_samples: 16.0,
+                probe_samples: 32,
+                ..AdaptivePrefixConfig::default()
+            },
+            ..ConsistentHashConfig::default()
+        },
+    ));
+    let stats = selector.adaptive_stats();
+    let global = global_frontend_with(pools, selector, in_flight).await;
+
+    // 1. Explicit `prompt_cache_key` pins requests even when the prompt changes.
+    let ck_a = ok_json(
+        post(
+            &global.server.url,
+            "v1/responses",
+            &json!({"model": MODEL, "prompt_cache_key": "codex-key-1", "input": "first prompt"}),
+        )
+        .await,
+    )
+    .await;
+    let ck_b = ok_json(
+        post(
+            &global.server.url,
+            "v1/responses",
+            &json!({"model": MODEL, "prompt_cache_key": "codex-key-1", "input": "completely different"}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(ck_a["pool"], ck_b["pool"]);
+
+    // 2. Coding-agent session header pins requests across different prompts.
+    let mut agent_pools = Vec::new();
+    for text in ["turn one", "unrelated turn two"] {
+        let resp = client()
+            .post(global.server.url.join("v1/chat/completions").unwrap())
+            .header("x-claude-code-session-id", "claude-sess-99")
+            .json(&chat(MODEL, text, false))
+            .send()
+            .await
+            .unwrap();
+        agent_pools.push(ok_json(resp).await["pool"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(agent_pools[0], agent_pools[1]);
+
+    // 3. Shared multi-chunk system prompt -> 12 repos triggers adaptive branch-point
+    // splitting and keeps multi-turn follow-ups pinned to the same pool.
+    let sys = "S".repeat(160);
+    let repos: Vec<String> = (0..12)
+        .map(|i| format!("repo-{i:02}: {}", "R".repeat(96)))
+        .collect();
+
+    for step in 0..72 {
+        let repo = &repos[step % repos.len()];
+        let body = json!({
+            "model": MODEL,
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": repo}
+            ]
+        });
+        let resp = post(&global.server.url, "v1/chat/completions", &body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert!(stats.splits_committed.load(Ordering::Relaxed) >= 1);
+
+    let mut repo_to_pool = HashMap::new();
+    for (idx, repo) in repos.iter().enumerate() {
+        let turn1 = json!({
+            "model": MODEL,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": repo}
+            ]
+        });
+        let p1 =
+            ok_json(post(&global.server.url, "v1/chat/completions", &turn1).await).await["pool"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+        // Turn 2 appends assistant + follow-up messages and changes sampling params.
+        let turn2 = json!({
+            "stream": false,
+            "temperature": 0.9,
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": repo},
+                {"role": "assistant", "content": "working on it"},
+                {"role": "user", "content": format!("follow-up question for repo {idx}")}
+            ],
+            "model": MODEL
+        });
+        let p2 =
+            ok_json(post(&global.server.url, "v1/chat/completions", &turn2).await).await["pool"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert_eq!(p1, p2, "Turn 2 must stay pinned to Turn 1's pool");
+        repo_to_pool.insert(idx, p1);
+    }
+
+    let unique_pools: HashSet<&String> = repo_to_pool.values().collect();
+    assert!(
+        unique_pools.len() >= 3,
+        "expected repos to shard across pools after adaptive split, got {unique_pools:?}"
+    );
+}
+
+#[tokio::test]
+async fn consistent_hash_failover_routes_to_next_hrw_pool() {
+    use dynamo_global_router::{
+        AdaptivePrefixConfig, ConsistentHashConfig, ConsistentHashSelector, PoolSignals,
+        RoutingRequest, extract_prompt_fields,
+    };
+    use std::sync::atomic::Ordering;
+
+    let blue_server = pool_frontend(axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "blue unavailable") }),
+    ))
+    .await;
+    let green_server = pool_frontend(axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async { axum::Json(json!({"pool": "green"})) }),
+    ))
+    .await;
+    let red_server = pool_frontend(axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async { axum::Json(json!({"pool": "red"})) }),
+    ))
+    .await;
+
+    let blue = pool("blue", MODEL, &blue_server.url);
+    let green = pool("green", MODEL, &green_server.url);
+    let red = pool("red", MODEL, &red_server.url);
+
+    // Build an identical reference selector over the healthy pools (`green`,
+    // `red`) to verify exact HRW rank-2 selection on failover.
+    let ref_in_flight = Arc::new(InFlightTracker::new());
+    let adaptive_cfg = AdaptivePrefixConfig {
+        chunk_size: 64,
+        max_depth: 12,
+        min_samples: 16.0,
+        probe_samples: 32,
+        ..AdaptivePrefixConfig::default()
+    };
+    let ref_selector = ConsistentHashSelector::new(
+        Arc::new(PoolSignals::new(ref_in_flight.clone())),
+        ref_in_flight,
+        ConsistentHashConfig {
+            prefix: adaptive_cfg.clone(),
+            ..ConsistentHashConfig::default()
+        },
+    );
+
+    let in_flight = Arc::new(InFlightTracker::new());
+    let selector = Arc::new(ConsistentHashSelector::new(
+        Arc::new(PoolSignals::new(in_flight.clone())),
+        in_flight.clone(),
+        ConsistentHashConfig {
+            prefix: adaptive_cfg,
+            ..ConsistentHashConfig::default()
+        },
+    ));
+    let stats = selector.adaptive_stats();
+    let global = global_frontend_with(
+        vec![blue.clone(), green.clone(), red.clone()],
+        selector,
+        in_flight,
+    )
+    .await;
+
+    // 1. Adaptive prefix path (no prompt_cache_key): find prompts whose HRW
+    // rank-1 pool is the failing `blue` pool, verify failover lands specifically
+    // on HRW rank-2 (matching `ref_selector` over [green, red]), and confirm
+    // retry does not double-count adaptive stats (even across 24 requests,
+    // staying below min_samples=16 + probe_samples=32 = 48 with 1 count/req).
+    let mut failed_over_from_blue = 0usize;
+    for key in 0..24 {
+        let body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": format!("prefix-failover-{key:02}-{}", "P".repeat(96))}]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let fields = extract_prompt_fields(&raw);
+        let req = RoutingRequest::new(MODEL).with_prefix(Some(fields.prefix));
+        let expected_rank1 = ref_selector
+            .select_at(
+                &req.with_retry(true),
+                &[&blue, &green, &red],
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .pool
+            .id
+            .clone();
+        let expected_rank2 = ref_selector
+            .select_at(
+                &req.with_retry(true),
+                &[&green, &red],
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .pool
+            .id
+            .clone();
+
+        let short_name = |id: &dynamo_global_common::PoolId| {
+            if *id == blue.id {
+                "blue"
+            } else if *id == green.id {
+                "green"
+            } else {
+                "red"
+            }
+        };
+
+        let resp = ok_json(post(&global.server.url, "v1/chat/completions", &body).await).await;
+        if expected_rank1 == blue.id {
+            failed_over_from_blue += 1;
+            assert_eq!(
+                resp["pool"].as_str().unwrap(),
+                short_name(&expected_rank2),
+                "failover from failing blue must land on exact HRW rank-2 pool"
+            );
+        } else {
+            assert_eq!(resp["pool"].as_str().unwrap(), short_name(&expected_rank1));
+        }
+    }
+    assert!(
+        failed_over_from_blue > 0,
+        "expected at least one prefix key to hash to failing blue pool"
+    );
+    assert_eq!(
+        stats.splits_committed.load(Ordering::Relaxed),
+        0,
+        "24 distinct prompts must not double-count retries into premature probing"
+    );
+
+    // 2. Empty/whitespace x-dynamo-session-id must not block x-claude-code-session-id
+    // or prefix routing.
+    let mut empty_dynamo_pools = Vec::new();
+    for text in ["first turn", "completely different second turn"] {
+        let resp = client()
+            .post(global.server.url.join("v1/chat/completions").unwrap())
+            .header("x-dynamo-session-id", "   ")
+            .header("x-claude-code-session-id", "fallback-claude-session")
+            .json(&chat(MODEL, text, false))
+            .send()
+            .await
+            .unwrap();
+        empty_dynamo_pools.push(ok_json(resp).await["pool"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(empty_dynamo_pools[0], empty_dynamo_pools[1]);
+}

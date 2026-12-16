@@ -47,6 +47,65 @@ model; every policy then rotates across the pool's frontends.
 | `round-robin` (default) | Each pool in turn. |
 | `least-in-flight` | The pool with the fewest of this process's requests in flight. |
 | `affinity` | The session's pool, nearest region first, moving only for a pool with much more room. |
+| `consistent-hash` | Highest-Random-Weight (HRW) pool for the session, `prompt_cache_key`, or adaptive prompt prefix, with bounded-load spillover. |
+
+### Consistent hashing (`--router-policy consistent-hash`)
+
+`consistent-hash` provides approximate KV-aware routing without tokenizing the
+prompt or consulting an external affinity store. Candidate pools are ranked by
+Highest-Random-Weight (HRW / Rendezvous) hashing on the request's routing key:
+
+1. An explicit session header (`x-dynamo-session-id`, or coding-agent session
+   headers), tenant-scoped by `authorization`.
+2. OpenAI's `prompt_cache_key` field in the request body, tenant-scoped.
+3. An **adaptive prefix hash** over canonical prompt-bearing JSON fields
+   (`system`, `instructions`, `messages`, `input`, `prompt`), tenant-scoped by
+   `authorization` (unauthenticated/single-tenant traffic shares the same
+   anonymous tenant), stripping array brackets and insignificant whitespace so
+   Turn 1 is an exact prefix of Turn 2 once Turn 1 fills at least one chunk
+   (`--consistent-hash-chunk-bytes`, default `4096` B).
+
+Adaptive prefix hashing starts at chunk `0`. When a terminal prefix attracts
+more than a fair share of a scope's recency-weighted traffic (exponential decay
+with `--consistent-hash-half-life-secs`, default `30`), the selector runs a
+two-stage probe up to `--consistent-hash-max-depth` (default `160`, covering
+640 KB) to find the earliest well-spread divergent chunk (skipping multi-chunk
+shared system prompts and isolated early outliers) and commits the branch point
+once child reuse meets `--consistent-hash-min-reuse-rate` (default `0.20`). Hot
+documents followed by unique one-off turns fail the reuse guard and stay pinned
+instead of spraying across the fleet. Adaptive split state is local per Global
+Frontend replica. Pass `--consistent-hash-disable-adaptive` to hash only the
+leading chunk.
+
+Turn-prefix caveats on the sessionless path:
+- Prompts shorter than `--consistent-hash-chunk-bytes` hash the partial first
+  chunk and stabilize once Turn 1 reaches one full chunk.
+- Byte-prefix stability assumes Turn 1's serialized prompt bytes remain a prefix
+  of Turn 2 (clients that move Anthropic `cache_control` markers, change
+  `content` between a string and block arrays, or rely on Responses
+  `previous_response_id` should pass `prompt_cache_key` or a session header).
+- Prompt token estimates (`bytes / 4`) are approximate and include inline
+  base64 multimodal payloads if present in `messages`.
+
+Spillover walks the HRW ranking deterministically: when PoolRelay occupancy is
+available, a key stays on its primary HRW pool while occupancy is below
+`--consistent-hash-bounded-load` (default `0.80`) unless Relay reports
+`active_prefill_tokens` and a later under-threshold backup in HRW order has at
+least `max(estimated_prompt_tokens, 1024) * --consistent-hash-prefill-spill-ratio`
+(default `2.5`, `0` disables) fewer active prefill tokens, in which case it
+spills to the first such backup in HRW order (preventing cross-key herding
+within a Relay window). Reachable local pools whose Relay load is unknown are
+tried after known under-threshold local pools and before spilling to remote
+regions (ordered by measured RTT). Without PoolRelay signals, it falls back to
+bounded-load spillover on local in-flight counts
+(`--consistent-hash-in-flight-factor`, default `1.25`).
+
+```bash
+cargo run -p dynamo-global-frontend -- --port 8000 \
+  --router-policy consistent-hash --region ohio \
+  --pool ohio/dynamo/blue=Qwen/Qwen3-0.6B@http://127.0.0.1:8001 \
+  --pool ohio/dynamo/green=Qwen/Qwen3-0.6B@http://127.0.0.1:8002
+```
 
 `affinity` keeps each session's turns on one pool, so the pool's KV cache for
 the session is reused. It compares pools by how full they are against their own
