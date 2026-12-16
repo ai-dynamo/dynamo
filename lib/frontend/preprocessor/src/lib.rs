@@ -4323,12 +4323,14 @@ impl OpenAIPreprocessor {
 
         // kimi_k3 emits reasoning inline: a stop string quoted in reasoning must not end
         // generation, so the decoder ignores user stop strings until the reasoning closer
-        // passes. Every precondition guards a case where the closer can never arrive and
-        // stop matching would stay disabled for the whole answer: a chat pipeline (raw
-        // completions carry no channel markers), decoding that preserves the markers (no
-        // explicit skip_special_tokens=true), thinking on (off -- explicit, or forced by
-        // named tool choice -- opens the response channel in the prompt), and no bare-JSON
-        // grammar owned from token 0.
+        // passes. Only worthwhile when user stop strings exist -- without them the
+        // exemption is pure per-fragment cost (marker scans, checkpoint allocations) --
+        // and only while its exit marker can appear. Each remaining precondition guards
+        // a case where the closer never arrives and stop matching would stay disabled
+        // for the whole answer: a chat pipeline (raw completions carry no channel
+        // markers), decoding that preserves the markers (no explicit
+        // skip_special_tokens=true), thinking on (off opens the response channel in the
+        // prompt), and no bare-JSON grammar owned from token 0.
         let bare_json_owned_from_token_zero = Self::has_structured_response_format(request)
             && !Self::request_has_effective_tools(request)
             && self.runtime_config.structural_tag.is_none()
@@ -4341,6 +4343,10 @@ impl OpenAIPreprocessor {
                 ),
             );
         if self.chat_pipeline
+            && stop_conditions
+                .stop
+                .as_ref()
+                .is_some_and(|stop| !stop.is_empty())
             && dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                 self.tool_call_parser.as_deref(),
                 self.runtime_config.reasoning_parser.as_deref(),
@@ -12368,7 +12374,8 @@ mod tests {
         {
             let mut value = serde_json::json!({
                 "model": "test",
-                "messages": [{"role": "user", "content": "answer"}]
+                "messages": [{"role": "user", "content": "answer"}],
+                "stop": ["</block>"]
             });
             if let Some(skip) = skip_special_tokens {
                 value["skip_special_tokens"] = serde_json::json!(skip);
@@ -12402,6 +12409,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "model": "test",
                     "messages": [{"role": "user", "content": "answer"}],
+                    "stop": ["</block>"],
                     "chat_template_args": {"thinking": false}
                 }))
                 .unwrap(),
@@ -12411,6 +12419,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "model": "test",
                     "messages": [{"role": "user", "content": "answer"}],
+                    "stop": ["</block>"],
                     "chat_template_args": {"enable_thinking": false}
                 }))
                 .unwrap(),
@@ -12420,6 +12429,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "model": "test",
                     "messages": [{"role": "user", "content": "answer"}],
+                    "stop": ["</block>"],
                     "tools": [{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}],
                     "tool_choice": {"type": "function", "function": {"name": "f"}}
                 }))
@@ -12441,6 +12451,7 @@ mod tests {
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "test",
             "messages": [{"role": "user", "content": "answer"}],
+            "stop": ["</block>"],
             "chat_template_args": {"thinking": true}
         }))
         .unwrap();
@@ -12449,6 +12460,40 @@ mod tests {
             .await
             .unwrap();
         assert!(preprocessed.stop_conditions.stop_exempt_until.is_some());
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_requires_stop_strings() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+        for (label, stop) in [
+            ("unset", serde_json::Value::Null),
+            ("empty list", serde_json::json!([])),
+        ] {
+            let mut value = serde_json::json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "answer"}]
+            });
+            if !stop.is_null() {
+                value["stop"] = stop;
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until, None,
+                "{label}: no stop strings, no exemption"
+            );
+        }
     }
 
     #[tokio::test]
@@ -12486,6 +12531,8 @@ mod tests {
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
         };
 
+        // (label, published EXCLUDES_REASONING, published REASONING_GATE,
+        //  structural tags configured, exemption expected)
         for (label, excludes_reasoning, reasoning_gate, structural_tags, expect_exempt) in [
             (
                 "vLLM grammar owns output from token 0",
