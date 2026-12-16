@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -114,6 +115,12 @@ type dgdrRunRetryableError struct {
 func (e *dgdrRunRetryableError) Error() string { return e.cause.Error() }
 func (e *dgdrRunRetryableError) Unwrap() error { return e.cause }
 
+type dgdrRunCreateRejection struct {
+	runUID      types.UID
+	reservation string
+	err         error
+}
+
 // DynamoGraphDeploymentRunV1beta2Reconciler executes one immutable Run as an
 // AISimulate Job. The publisher sidecar owns progress and candidate publication;
 // this controller owns the Job reference, execution phase, timestamps and Completed.
@@ -127,6 +134,9 @@ type DynamoGraphDeploymentRunV1beta2Reconciler struct {
 	OperatorImage           string
 	OperatorImagePullPolicy corev1.PullPolicy
 	DockerSecretRetriever   DockerSecretRetriever
+
+	// Retain definite rejections until their reservation can be released durably.
+	rejectedCreates sync.Map // types.NamespacedName -> dgdrRunCreateRejection
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeploymentruns,verbs=get;list;watch
@@ -144,6 +154,10 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) Reconcile(
 	ctx context.Context,
 	req ctrl.Request,
 ) (ctrl.Result, error) {
+	if err := r.retryRejectedJobReservation(ctx, req.NamespacedName); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	run := &nvidiacomv1beta2.DynamoGraphDeploymentRun{}
 	if err := r.Get(ctx, req.NamespacedName, run); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -298,7 +312,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRun(
 		if len(live) > 0 {
 			return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
 		}
-		return ctrl.Result{}, r.completeRun(ctx, run, dgdrRunReasonJobMissing, "The Run Job is missing. Start a new Run to retry the search.")
+		return r.completeStoppedRun(ctx, run, dgdrRunReasonJobMissing, "The Run Job is missing. Start a new Run to retry the search.")
 	}
 	return ctrl.Result{}, r.startRunJob(ctx, run, claim)
 }
@@ -367,7 +381,9 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) startRunJob(
 	if err := validateDGDRRunJobExecution(job, run, resourceName, execution); err != nil {
 		return &dgdrRunPermanentExecutionError{cause: fmt.Errorf("validate new Job %q: %w", job.Name, err)}
 	}
-	if err := r.setRunJobCreationCondition(ctx, run, dgdrRunReasonJobCreating, "Preparing the Run Job"); err != nil {
+	// The prior resource version distinguishes attempts even when they start in the same second.
+	reservation := "Preparing the Run Job at resource version " + run.ResourceVersion
+	if err := r.setRunJobCreationCondition(ctx, run, dgdrRunReasonJobCreating, reservation); err != nil {
 		return err
 	}
 	if err := r.Create(ctx, job); err != nil {
@@ -376,12 +392,45 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) startRunJob(
 		// A quota or rate limit rejection permits another attempt to create the first Job.
 		if apierrors.IsForbidden(err) || apierrors.IsTooManyRequests(err) {
 			if statusErr := r.setRunJobCreationCondition(ctx, run, dgdrRunReasonJobCreateRetrying, createErr.Error()); statusErr != nil {
+				r.rejectedCreates.Store(client.ObjectKeyFromObject(run), dgdrRunCreateRejection{runUID: run.UID, reservation: reservation, err: createErr})
 				return errors.Join(createErr, statusErr)
 			}
 		}
 		return createErr
 	}
 	return r.reconcileRunStatus(ctx, run, job, execution.Input)
+}
+
+// retryRejectedJobReservation retries the status write before Run reconciliation can treat the
+// persisted reservation as an unknown Create outcome. Only the rejected attempt can be released.
+func (r *DynamoGraphDeploymentRunV1beta2Reconciler) retryRejectedJobReservation(ctx context.Context, key types.NamespacedName) error {
+	value, pending := r.rejectedCreates.Load(key)
+	if !pending {
+		return nil
+	}
+	rejection := value.(dgdrRunCreateRejection)
+	run := &nvidiacomv1beta2.DynamoGraphDeploymentRun{}
+	if err := r.APIReader.Get(ctx, key, run); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.rejectedCreates.Delete(key)
+			return nil
+		}
+		return fmt.Errorf("read rejected Job reservation for Run %q: %w", key, err)
+	}
+
+	condition := meta.FindStatusCondition(run.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	_, cancelRequested := dgdrRunSupersedingGeneration(run)
+	if cancelRequested || !run.DeletionTimestamp.IsZero() || run.UID != rejection.runUID || run.Status.JobRef != nil ||
+		condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonJobCreating || condition.Message != rejection.reservation {
+		r.rejectedCreates.Delete(key)
+		return nil
+	}
+
+	if err := r.setRunJobCreationCondition(ctx, run, dgdrRunReasonJobCreateRetrying, rejection.err.Error()); err != nil {
+		return errors.Join(rejection.err, err)
+	}
+	r.rejectedCreates.Delete(key)
+	return rejection.err
 }
 
 // setRunJobCreationCondition reserves or releases a create attempt through an optimistic status write.
@@ -434,6 +483,27 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) stopAndCompleteRun(
 	}
 	if !stopped {
 		return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
+	}
+	return r.completeStoppedRun(ctx, run, reason, message)
+}
+
+// completeStoppedRun checks for Pods that may outlive a recorded Job deleted in the background.
+func (r *DynamoGraphDeploymentRunV1beta2Reconciler) completeStoppedRun(
+	ctx context.Context,
+	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
+	reason, message string,
+) (ctrl.Result, error) {
+	if ref := run.Status.JobRef; ref != nil && ref.UID != "" {
+		pods := &corev1.PodList{}
+		if err := r.APIReader.List(ctx, pods, client.InNamespace(run.Namespace),
+			client.MatchingLabels{batchv1.ControllerUidLabel: string(ref.UID)}); err != nil {
+			return ctrl.Result{}, fmt.Errorf("list Pods of stopped Run Job %q: %w", ref.Name, err)
+		}
+		for i := range pods.Items {
+			if phase := pods.Items[i].Status.Phase; phase != corev1.PodSucceeded && phase != corev1.PodFailed {
+				return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
+			}
+		}
 	}
 	return ctrl.Result{}, r.completeRun(ctx, run, reason, message)
 }
@@ -660,7 +730,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) cancelForDeletedTraceClaim(
 		// The API server has just confirmed that no Job is left, so the Run completes without
 		// listing the Jobs again.
 		if len(live) == 0 {
-			return ctrl.Result{}, r.completeRun(ctx, run, dgdrRunReasonTraceSourceDeleted, message)
+			return r.completeStoppedRun(ctx, run, dgdrRunReasonTraceSourceDeleted, message)
 		}
 		jobs = live
 	}
@@ -1504,7 +1574,7 @@ func validateDGDRRunVolumes(
 	publisher, found := dgdrRunVolume(volumes, dgdrRunServiceAccountVolume)
 	if !found || publisher.Projected == nil ||
 		!dgdrRunDefaultMode(publisher.Projected.DefaultMode) ||
-		!apiequality.Semantic.DeepEqual(publisher.Projected.Sources, dgdrRunPublisherKubeAPIVolume().Projected.Sources) {
+		!apiequality.Semantic.DeepEqual(publisher.Projected.Sources, dgdrRunPublisherKubeAPIVolume(run).Projected.Sources) {
 		return errors.New("input, snapshot or publisher credential volumes differ")
 	}
 
@@ -1740,7 +1810,7 @@ func dgdrRunVolumes(run *nvidiacomv1beta2.DynamoGraphDeploymentRun, inputConfigM
 	volumes := []corev1.Volume{
 		{Name: dgdrRunInputVolume, ConfigMap: &corev1.ConfigMapVolumeSource{Name: inputConfigMapName}},
 		{Name: dgdrRunSnapshotVolume, EmptyDir: &corev1.EmptyDirVolumeSource{}},
-		dgdrRunPublisherKubeAPIVolume(),
+		dgdrRunPublisherKubeAPIVolume(run),
 	}
 	if source := dgdrRunTraceClaim(run); source != nil {
 		volumes = append(volumes, dgdrRunTraceClaimVolume(source))
@@ -1784,7 +1854,12 @@ func dgdrRunContainerSecurityContext() *corev1.SecurityContext {
 	}
 }
 
-func dgdrRunPublisherKubeAPIVolume() corev1.Volume {
+func dgdrRunStartConfigMapName(run *nvidiacomv1beta2.DynamoGraphDeploymentRun) string {
+	uid := sha256.Sum256([]byte(run.UID))
+	return dgdrRunResourceName(run.Name) + "-start-" + hex.EncodeToString(uid[:6])
+}
+
+func dgdrRunPublisherKubeAPIVolume(run *nvidiacomv1beta2.DynamoGraphDeploymentRun) corev1.Volume {
 	return corev1.Volume{
 		Name: dgdrRunServiceAccountVolume,
 		Projected: &corev1.ProjectedVolumeSource{
@@ -1799,9 +1874,43 @@ func dgdrRunPublisherKubeAPIVolume() corev1.Volume {
 				{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{
 					Path: "namespace", FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"},
 				}}}},
+				{ConfigMap: &corev1.ConfigMapProjection{Name: dgdrRunStartConfigMapName(run)}},
 			},
 		},
 	}
+}
+
+// releaseRunJobStart lets kubelet start the containers only after the Run records this Job's UID.
+// A Job created after an ambiguous Create was abandoned never gets this required ConfigMap.
+func (r *DynamoGraphDeploymentRunV1beta2Reconciler) releaseRunJobStart(
+	ctx context.Context,
+	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
+	job *batchv1.Job,
+) error {
+	name := dgdrRunStartConfigMapName(run)
+	volume, ok := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunServiceAccountVolume)
+	if !ok || volume.Projected == nil {
+		return nil
+	}
+
+	// Jobs created by earlier controllers have no start ConfigMap to release.
+	for _, source := range volume.Projected.Sources {
+		if source.ConfigMap == nil || source.ConfigMap.Name != name {
+			continue
+		}
+		gate := &corev1.ConfigMap{Name: name, Namespace: job.Namespace}
+		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, gate, func() error {
+			if gate.ResourceVersion != "" {
+				return commoncontroller.CheckControllerOwnership(gate, job, r.Scheme())
+			}
+			gate.Immutable = new(true)
+			return controllerutil.SetControllerReference(job, gate, r.Scheme())
+		}); err != nil {
+			return fmt.Errorf("release start of Run Job %q: %w", job.Name, err)
+		}
+		break
+	}
+	return nil
 }
 
 func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRunStatus(
@@ -1861,11 +1970,13 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRunStatus(
 
 	// A stale Run must not overwrite a newer status, such as a terminal cancellation, so the write
 	// carries the resourceVersion the cache showed.
-	if apiequality.Semantic.DeepEqual(original.Status, run.Status) {
-		return nil
+	if !apiequality.Semantic.DeepEqual(original.Status, run.Status) {
+		if err := r.Status().Patch(ctx, run, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+			return &dgdrRunRetryableError{cause: fmt.Errorf("update Run %q status: %w", run.Name, err)}
+		}
 	}
-	if err := r.Status().Patch(ctx, run, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
-		return &dgdrRunRetryableError{cause: fmt.Errorf("update Run %q status: %w", run.Name, err)}
+	if completed == metav1.ConditionFalse && job.DeletionTimestamp.IsZero() {
+		return r.releaseRunJobStart(ctx, run, job)
 	}
 	return nil
 }

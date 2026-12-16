@@ -848,6 +848,63 @@ func TestV1beta2RunControllerRetriesRejectedJobCreate(t *testing.T) {
 	}
 }
 
+func TestV1beta2RunControllerRetriesRejectedJobReservationRelease(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	attempts, releaseFailures := 0, 0
+	rejection := apierrors.NewTooManyRequests("Job create rate limited", 1)
+	f := newDGDRRunFixtureWithInterceptor(t, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*batchv1.Job); ok {
+				attempts++
+				if attempts == 1 {
+					return rejection
+				}
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if run, ok := obj.(*nvidiacomv1beta2.DynamoGraphDeploymentRun); ok {
+				condition := meta.FindStatusCondition(run.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+				if condition != nil && condition.Reason == dgdrRunReasonJobCreateRetrying && releaseFailures < 2 {
+					releaseFailures++
+					return apierrors.NewTooManyRequests("status patch rate limited", 1)
+				}
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	}, run)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+
+	t.Log("Retry releasing the same reservation while status writes are throttled")
+	for range 2 {
+		if _, err := f.reconciler.Reconcile(t.Context(), request); !errors.Is(err, rejection) {
+			t.Fatalf("reconcile error = %v, want the known Create rejection", err)
+		}
+		condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+		if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonJobCreating {
+			t.Fatalf("Completed condition = %+v, want the open reservation", condition)
+		}
+	}
+
+	t.Log("Keep the rejection retryable after an unrelated annotation changes the resource version")
+	stored := f.run()
+	stored.Annotations["example.com/note"] = "keep"
+	if err := f.client.Update(t.Context(), stored); err != nil {
+		t.Fatalf("annotate Run: %v", err)
+	}
+	if _, err := f.reconciler.Reconcile(t.Context(), request); !errors.Is(err, rejection) || attempts != 1 {
+		t.Fatalf("reconcile error = %v, Create attempts = %d, want backoff before the next Create", err, attempts)
+	}
+	if got := f.run().Annotations["example.com/note"]; got != "keep" {
+		t.Fatalf("annotation = %q, want keep", got)
+	}
+	f.reconcile()
+	if attempts != 2 {
+		t.Fatalf("Job create attempts = %d, want one rejection and one creation", attempts)
+	}
+	assertDGDRRunPendingStatus(t, f.run(), f.job().Name)
+}
+
 func TestDGDRRunJobCreationStatusDoesNotBypassBackoff(t *testing.T) {
 	before := dgdrRunForTest(t, map[string]any{})
 	after := before.DeepCopy()
@@ -876,18 +933,25 @@ func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		persisted bool
+		late      bool
 	}{
 		{name: "the API server created the Job", persisted: true},
 		{name: "the Job is absent"},
+		{name: "the API server creates the Job after the Run ends", late: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			attempts := 0
+			var pendingJob *batchv1.Job
+			var apiClient client.WithWatch
 			f := newDGDRRunFixtureWithInterceptor(t, interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if _, ok := obj.(*batchv1.Job); !ok {
+					job, ok := obj.(*batchv1.Job)
+					if !ok {
 						return c.Create(ctx, obj, opts...)
 					}
 					attempts++
+					job.UID = "created-job"
+					pendingJob, apiClient = job.DeepCopy(), c
 					if test.persisted {
 						if err := c.Create(ctx, obj, opts...); err != nil {
 							return err
@@ -902,6 +966,11 @@ func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "Job create response lost") {
 				t.Fatalf("reconcile error = %v, want the lost create response", err)
 			}
+			run := f.run()
+			startKey := types.NamespacedName{Namespace: run.Namespace, Name: dgdrRunStartConfigMapName(run)}
+			if err := f.client.Get(t.Context(), startKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("start ConfigMap error = %v, want no gate before recording the Job UID", err)
+			}
 
 			t.Log("Observe the outcome without a second create request")
 			f.reconcile()
@@ -911,13 +980,73 @@ func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
 			}
 			if test.persisted {
 				assertDGDRRunPendingStatus(t, f.run(), f.job().Name)
+				gate := &corev1.ConfigMap{}
+				if err := f.client.Get(t.Context(), startKey, gate); err != nil || !metav1.IsControlledBy(gate, f.job()) {
+					t.Fatalf("start ConfigMap GET error = %v, owners = %v, want the observed Job as owner", err, gate.OwnerReferences)
+				}
 				return
 			}
 			condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
 			if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
 				t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
 			}
+			if test.late {
+				t.Log("A late Job requires a start ConfigMap that the terminal Run never creates")
+				if err := apiClient.Create(t.Context(), pendingJob); err != nil {
+					t.Fatalf("commit the outstanding Create: %v", err)
+				}
+				job := f.job()
+				volume, ok := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunServiceAccountVolume)
+				if !ok || volume.Projected == nil || !slices.ContainsFunc(volume.Projected.Sources, func(source corev1.VolumeProjection) bool {
+					return source.ConfigMap != nil && source.ConfigMap.Name == startKey.Name && !ptr.Deref(source.ConfigMap.Optional, false)
+				}) {
+					t.Fatalf("late Job is missing the required start ConfigMap projection: %+v", volume)
+				}
+				f.reconcile()
+				if err := f.client.Get(t.Context(), startKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+					t.Fatalf("start ConfigMap error = %v, want the gate to stay closed", err)
+				}
+				if jobs := f.jobs(); len(jobs) != 0 {
+					t.Fatalf("Jobs = %d, want the late Job stopped", len(jobs))
+				}
+			}
 		})
+	}
+}
+
+func TestV1beta2RunControllerWaitsForPodsOfMissingJob(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	run.Status.JobRef = &nvidiacomv1beta2.ResourceReference{Name: dgdrRunResourceName(run.Name), UID: "deleted-job"}
+	pod := &corev1.Pod{
+		Name:      "old-job-pod",
+		Namespace: run.Namespace,
+		Labels:    map[string]string{batchv1.ControllerUidLabel: string(run.Status.JobRef.UID)},
+		Status:    corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	f := newDGDRRunFixture(t, run, pod)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+
+	t.Log("The API server removed the Job with background deletion, but its Pod still runs")
+	result, err := f.reconciler.Reconcile(t.Context(), request)
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want a Pod cleanup retry", result, err)
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("Run completed while its original Pod was still running")
+	}
+
+	t.Log("The Pod has stopped, so the Run can finish even if Kubernetes retains the Pod object")
+	if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(pod), pod); err != nil {
+		t.Fatalf("get original Pod: %v", err)
+	}
+	pod.Status.Phase = corev1.PodFailed
+	if err := f.client.Status().Update(t.Context(), pod); err != nil {
+		t.Fatalf("finish original Pod: %v", err)
+	}
+	f.reconcile()
+	condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+		t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
 	}
 }
 
