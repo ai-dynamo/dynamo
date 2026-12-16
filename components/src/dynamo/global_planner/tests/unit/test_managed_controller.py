@@ -4,7 +4,10 @@
 """Transfers exercise actual target/observation skew, including uncertain writes."""
 
 import asyncio
+import os
+import signal
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -483,45 +486,81 @@ def test_positive_live_minimum_required(policy):
         )
 
 
+class Endpoint:
+    def __init__(self, runtime, name):
+        self.runtime = runtime
+        self.name = name
+
+    async def serve_endpoint(self, callback, **kwargs):
+        self.runtime.serve_tasks.append(asyncio.current_task())
+        self.runtime.endpoints[self.name] = callback
+        if len(self.runtime.endpoints) == self.runtime.endpoint_count:
+            self.runtime.registered.set()
+        # Like the real runtime, serving ends only when the runtime shuts down.
+        await self.runtime.stopped.wait()
+        if self.runtime.drain_error is not None:
+            raise self.runtime.drain_error
+
+
+class Runtime:
+    def __init__(self, endpoint_count=3):
+        self.endpoint_count = endpoint_count
+        self.drain_error = None
+        self.endpoints = {}
+        self.serve_tasks = []
+        self.registered = asyncio.Event()
+        self.stopped = asyncio.Event()
+        self.shutdowns = 0
+
+    def endpoint(self, name):
+        return Endpoint(self, name)
+
+    def shutdown(self):
+        self.shutdowns += 1
+        self.stopped.set()
+
+
+def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
+    monkeypatch.setenv("DYN_NAMESPACE", "global-infra")
+    monkeypatch.setenv("POD_NAMESPACE", "prod")
+    if managed:
+        monkeypatch.setattr(
+            gp_main, "ManagedKubernetesCapacity", lambda *args: capacity
+        )
+        monkeypatch.setattr(
+            gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
+        )
+        config = GlobalPlannerConfig(
+            managed_allocation=ManagedAllocationConfig(
+                policy=policy,
+                caller_namespaces={"interactive": "chat", "batch": "jobs"},
+            )
+        )
+        runtime = Runtime()
+    else:
+        monkeypatch.setattr(
+            gp_main,
+            "ScaleRequestHandler",
+            lambda **kwargs: SimpleNamespace(scale_request=lambda request: None),
+        )
+        config = GlobalPlannerConfig(no_operation=True)
+        runtime = Runtime(endpoint_count=2)
+    task = asyncio.create_task(gp_main.main.__wrapped__(runtime, config))
+    return runtime, task
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_managed_entrypoint_serves_status_while_controller_runs(
     policy, capacity, monkeypatch
 ):
-    registered = asyncio.Event()
-    endpoints = {}
     controller = ManagedAllocationController(
         policy, capacity, poll_interval_seconds=0.001
     )
-
-    class Endpoint:
-        async def serve_endpoint(self, callback, **kwargs):
-            endpoints[self.name] = callback
-            if len(endpoints) == 3:
-                registered.set()
-            await asyncio.Event().wait()
-
-    class Runtime:
-        def endpoint(self, name):
-            endpoint = Endpoint()
-            endpoint.name = name
-            return endpoint
-
-    monkeypatch.setenv("DYN_NAMESPACE", "global-infra")
-    monkeypatch.setenv("POD_NAMESPACE", "prod")
-    monkeypatch.setattr(gp_main, "ManagedKubernetesCapacity", lambda *args: capacity)
-    monkeypatch.setattr(
-        gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
-    )
-    config = GlobalPlannerConfig(
-        managed_allocation=ManagedAllocationConfig(
-            policy=policy, caller_namespaces={"interactive": "chat", "batch": "jobs"}
-        )
-    )
-    task = asyncio.create_task(gp_main.main.__wrapped__(Runtime(), config))
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
     try:
-        await asyncio.wait_for(registered.wait(), 2)
-        assert set(endpoints) == {
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        assert set(runtime.endpoints) == {
             f"global-infra.GlobalPlanner.{name}"
             for name in ("scale_request", "allocation_status", "health")
         }
@@ -534,41 +573,92 @@ async def test_managed_entrypoint_serves_status_while_controller_runs(
     assert controller.phase == "recovery_required"
 
 
-def _managed_entrypoint(policy, capacity, monkeypatch):
-    """Run main with endpoints whose serve_endpoint futures the test resolves."""
-    served: dict[str, asyncio.Future] = {}
-    registered = asyncio.Event()
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "sig, state",
+    [
+        pytest.param(sig, state, id=f"{sig.name}-{state}")
+        for sig, state in (
+            (signal.SIGTERM, "idle"),
+            (signal.SIGINT, "idle"),
+            (signal.SIGTERM, "pending_demand"),
+            (signal.SIGINT, "pending_demand"),
+            (signal.SIGTERM, "legacy"),
+        )
+    ],
+)
+async def test_entrypoint_stops_on_signal(policy, capacity, monkeypatch, sig, state):
+    """As container PID 1 the Global Planner only stops on SIGTERM if it
+    handles the signal itself; the kernel drops it otherwise. The sentinel
+    handler stands in for that: without a handler in main the signal is
+    swallowed and main keeps running."""
+    swallowed = []
+    original = signal.signal(sig, lambda signum, frame: swallowed.append(signum))
     controller = ManagedAllocationController(
         policy, capacity, poll_interval_seconds=0.001
     )
-
-    class Endpoint:
-        def __init__(self, name):
-            self.name = name
-
-        def serve_endpoint(self, callback, **kwargs):
-            served[self.name] = asyncio.get_running_loop().create_future()
-            if len(served) == 3:
-                registered.set()
-            return served[self.name]
-
-    class Runtime:
-        def endpoint(self, name):
-            return Endpoint(name)
-
-    monkeypatch.setenv("DYN_NAMESPACE", "global-infra")
-    monkeypatch.setenv("POD_NAMESPACE", "prod")
-    monkeypatch.setattr(gp_main, "ManagedKubernetesCapacity", lambda *args: capacity)
-    monkeypatch.setattr(
-        gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
+    release = asyncio.Event()
+    runtime, task = start_entrypoint(
+        monkeypatch, policy, capacity, controller, managed=state != "legacy"
     )
-    config = GlobalPlannerConfig(
-        managed_allocation=ManagedAllocationConfig(
-            policy=policy, caller_namespaces={"interactive": "chat", "batch": "jobs"}
-        )
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        if state == "pending_demand":
+            entered = asyncio.Event()
+
+            async def blocked_observe():
+                entered.set()
+                await release.wait()
+                return dict(capacity.snapshots)
+
+            capacity.observe = blocked_observe
+            controller.submit("interactive", 3, "i1")
+            await asyncio.wait_for(entered.wait(), 2)
+        writes = list(capacity.writes)
+
+        os.kill(os.getpid(), sig)
+        await asyncio.wait_for(runtime.stopped.wait(), 2)
+        release.set()
+        await asyncio.wait_for(task, 5)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        signal.signal(sig, original)
+
+    assert swallowed == []
+    assert runtime.shutdowns == 1
+    assert capacity.writes == writes
+    if state != "legacy":
+        assert controller.phase == "recovery_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_entrypoint_signal_stop_reports_drain_failure(
+    policy, capacity, monkeypatch
+):
+    """An endpoint that fails while draining after a signal must fail main,
+    not end it as a clean stop."""
+    original = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
     )
-    task = asyncio.create_task(gp_main.main.__wrapped__(Runtime(), config))
-    return task, controller, served, registered
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    runtime.drain_error = RuntimeError("drain failed")
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        os.kill(os.getpid(), signal.SIGTERM)
+        with pytest.raises(RuntimeError, match="drain failed"):
+            await asyncio.wait_for(task, 5)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        signal.signal(signal.SIGTERM, original)
+    assert runtime.shutdowns == 1
 
 
 @pytest.mark.asyncio
@@ -576,25 +666,22 @@ def _managed_entrypoint(policy, capacity, monkeypatch):
 async def test_managed_entrypoint_stops_controller_when_endpoints_return(
     policy, capacity, monkeypatch
 ):
-    # Runtime shutdown (e.g. etcd lease loss) returns every serve_endpoint
-    # normally; main itself is never cancelled here.
-    task, controller, served, registered = _managed_entrypoint(
-        policy, capacity, monkeypatch
+    """Runtime shutdown stops the controller before it can scale again."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
     )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
     try:
-        await asyncio.wait_for(registered.wait(), 2)
-        while controller.phase != "ready":
-            await asyncio.sleep(0.001)
-        for future in served.values():
-            future.set_result(None)
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
         await asyncio.wait_for(task, 2)
     finally:
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert controller.phase == "recovery_required"
     assert controller.reason.startswith("controller stopped")
     writes = list(capacity.writes)
     controller.submit("interactive", 3, "i1")
-    await asyncio.sleep(0.01)
     assert capacity.writes == writes
 
 
@@ -603,15 +690,49 @@ async def test_managed_entrypoint_stops_controller_when_endpoints_return(
 async def test_managed_entrypoint_cancels_endpoints_when_controller_fails(
     policy, capacity, monkeypatch
 ):
-    task, controller, served, registered = _managed_entrypoint(
-        policy, capacity, monkeypatch
+    """A controller failure reaches the caller and stops every endpoint."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
     )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
     try:
-        await asyncio.wait_for(registered.wait(), 2)
+        await asyncio.wait_for(runtime.registered.wait(), 2)
         capacity.error = RuntimeError("controller bug")
         with pytest.raises(RuntimeError, match="controller bug"):
             await asyncio.wait_for(task, 2)
     finally:
         task.cancel()
-    assert all(future.cancelled() for future in served.values())
+        await asyncio.gather(task, return_exceptions=True)
     assert controller.phase == "recovery_required"
+    assert all(endpoint_task.cancelled() for endpoint_task in runtime.serve_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("cancel_controller", [False, True])
+async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
+    policy, capacity, monkeypatch, cancel_controller
+):
+    """Controller errors take precedence; cancellation leaves endpoint errors visible."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+
+    async def finish_controller():
+        await runtime.stopped.wait()
+        if cancel_controller:
+            raise asyncio.CancelledError()
+        raise RuntimeError("controller bug")
+
+    monkeypatch.setattr(controller, "run", finish_controller)
+    runtime.drain_error = RuntimeError("endpoint bug")
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
+        expected = "endpoint bug" if cancel_controller else "controller bug"
+        with pytest.raises(RuntimeError, match=expected):
+            await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

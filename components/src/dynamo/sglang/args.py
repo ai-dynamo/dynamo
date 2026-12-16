@@ -37,8 +37,10 @@ from dynamo.sglang._compat import (
     ConfigArgumentMerger,
     add_sglang_cli_compat,
     kv_events_config_with_dynamo_format,
+    override_server_args,
     resolved_server_args,
     sglang_default_mla_attention_backend,
+    sglang_dsa_supports_decode_context_parallel,
     sglang_uses_mla_backend,
 )
 from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
@@ -55,11 +57,12 @@ DCP_CAPABLE_ATTENTION_BACKENDS = frozenset({"triton", "aiter"})
 
 # MLA backends whose decode returns no log-sum-exp, which SGLang's DCP decode needs.
 # Drop entries once the SGLang pin has #35384/#37735, or #33325 adds fa3 DCP decode.
+# DSA/NSA are rejected only when the engine lacks DSA DCP support.
 MLA_DCP_UNSUPPORTED_DECODE_BACKENDS = frozenset(
     {"fa3", "fa4", "flashmla", "dsa", "nsa"}
 )
 
-# Sparse-attention MLA backends; DSA models need them, so only --dcp-size 1 helps.
+# Sparse-attention MLA backends that require the engine's DSA DCP implementation.
 MLA_SPARSE_ATTENTION_BACKENDS = frozenset({"dsa", "nsa"})
 
 ATTENTION_BACKEND_CLI_FIELDS = (
@@ -174,6 +177,7 @@ def _diffusion_generator_kwargs(server_args: Any) -> dict[str, Any]:
 
 
 CUDA_COREDUMP_WAIT_ENV = "SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS"
+MAX_NEW_TOKENS_LIMIT_ENV = "SGLANG_MAX_NEW_TOKENS_LIMIT"
 
 
 def _default_cuda_coredump_wait(server_args: Any) -> None:
@@ -196,6 +200,19 @@ def _default_cuda_coredump_wait(server_args: Any) -> None:
         "CUDA user-triggered coredumps are disabled; setting %s=0",
         CUDA_COREDUMP_WAIT_ENV,
     )
+
+
+def _export_output_token_limit(limit: Optional[int]) -> None:
+    """Let SGLang's scheduler bound omitted budgets after tokenization."""
+    if limit is None:
+        return
+    try:
+        existing = int(os.environ.get(MAX_NEW_TOKENS_LIMIT_ENV, ""))
+    except ValueError:
+        existing = 0
+    if existing > 0:
+        limit = min(limit, existing)
+    os.environ[MAX_NEW_TOKENS_LIMIT_ENV] = str(limit)
 
 
 def _unsupported_fpm_trace_role(dynamo_config: DynamoConfig) -> Optional[str]:
@@ -395,6 +412,19 @@ def _validate_mla_dcp_decode_backend(
         backend = sglang_default_mla_attention_backend(server_args)
     if backend not in MLA_DCP_UNSUPPORTED_DECODE_BACKENDS:
         return
+    if backend in MLA_SPARSE_ATTENTION_BACKENDS:
+        # Unresolved kernel choices are checked again on the engine's config.
+        support = sglang_dsa_supports_decode_context_parallel(server_args)
+        if support is not False:
+            return
+        raise ValueError(
+            f"--dcp-size {dcp_size} is not supported with the decode attention "
+            f"backend '{backend}' and the selected DSA kernels "
+            f"(prefill={getattr(resolved, 'dsa_prefill_backend', None)!r}, "
+            f"decode={getattr(resolved, 'dsa_decode_backend', None)!r}) "
+            "on this SGLang build and GPU. Use --dcp-size 1. Otherwise, select "
+            "matching DCP-capable DSA kernels supported by the engine and GPU."
+        )
 
     selected = (
         " SGLang selects it automatically for this model and GPU because no "
@@ -403,9 +433,7 @@ def _validate_mla_dcp_decode_backend(
         else ""
     )
     remedy = (
-        "Use --dcp-size 1."
-        if backend in MLA_SPARSE_ATTENTION_BACKENDS
-        else "Use --attention-backend flashinfer (or trtllm_mla / cutedsl_mla "
+        "Use --attention-backend flashinfer (or trtllm_mla / cutedsl_mla "
         "on Blackwell), or --dcp-size 1."
     )
     raise ValueError(
@@ -841,11 +869,8 @@ async def parse_args(args: list[str]) -> Config:
         parsed_args.enable_memory_saver = True
 
     fpm_source = _forward_pass_metrics_source(dynamo_config)
-    if (
-        not snapshot_enabled
-        and fpm_source
-        and not getattr(parsed_args, "enable_forward_pass_metrics", False)
-    ):
+    fpm_explicit = getattr(parsed_args, "enable_forward_pass_metrics", False)
+    if not snapshot_enabled and fpm_source and not fpm_explicit:
         parsed_args.enable_forward_pass_metrics = True
         logging.info("Enabled forward_pass_metrics from %s", fpm_source)
 
@@ -909,6 +934,41 @@ async def parse_args(args: list[str]) -> Config:
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
 
+        if getattr(server_args, "enable_forward_pass_metrics", False):
+            # Newer SGLang defers model-specific CP defaults until engine startup.
+            resolve_once = getattr(server_args, "resolve_once", None)
+            if resolve_once is not None:
+                resolve_once()
+        effective_args = resolved_server_args(server_args)
+        # SGLang 0.5.23 and 1.0.0 bind one socket from every CP rank.
+        # Remove when supported SGLang versions include the CP-rank gate in sglang#29879.
+        if (
+            getattr(effective_args, "enable_forward_pass_metrics", False)
+            and (getattr(effective_args, "attn_cp_size", None) or 1) > 1
+        ):
+            reason = (
+                "the installed SGLang starts a forward-pass metrics publisher on "
+                "every attention context-parallel rank, and those ranks race to bind "
+                "the same socket (effective attention CP size > 1)"
+            )
+            if fpm_explicit:
+                raise ValueError(
+                    f"--enable-forward-pass-metrics is not supported here: {reason}. "
+                    "Remove --enable-forward-pass-metrics or run without attention "
+                    "context parallelism."
+                )
+            override_server_args(
+                server_args,
+                "dynamo.fpm_attention_cp",
+                enable_forward_pass_metrics=False,
+            )
+            logging.warning(
+                "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
+                "not receive forward-pass metrics from this worker.",
+                fpm_source,
+                reason,
+            )
+
     if getattr(server_args, "schedule_low_priority_values_first", False):
         raise ValueError(
             "--schedule-low-priority-values-first is not supported in Dynamo's "
@@ -965,6 +1025,7 @@ async def parse_args(args: list[str]) -> Config:
     dynamo_config.use_kv_events = use_kv_events
 
     logging.debug(f"Dynamo configs: {dynamo_config}")
+    _export_output_token_limit(dynamo_config.max_output_tokens)
 
     return Config(
         server_args, dynamo_config, attention_backend_from_cli=backend_from_cli

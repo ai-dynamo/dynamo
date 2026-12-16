@@ -5,12 +5,14 @@
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any, cast
 
 import torch
+import vllm_omni
 import vllm_omni.config as omni_config
-import vllm_omni.entrypoints.utils as omni_entrypoint_utils
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
 from vllm_omni.entrypoints.stage_utils import shm_read_bytes
 from vllm_omni.entrypoints.utils import coerce_param_message_types
@@ -18,6 +20,10 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 
 from dynamo.common.utils.output_modalities import RequestType, parse_request_type
 from dynamo.common.utils.video_utils import compute_num_frames, parse_size
+from dynamo.vllm.omni.request_validation import (
+    json_schema_stage_index,
+    output_modalities_for_request,
+)
 
 DEFAULT_IMAGE_SIZE = "1024x1024"
 DEFAULT_VIDEO_SIZE = "832x480"
@@ -29,28 +35,41 @@ SIZE_LABEL_LIMIT = 32
 def resolve_stage_configs(
     model: str, *, trust_remote_code: bool, deploy_config_path: str | None
 ) -> tuple[str | None, list[Any]]:
-    """Resolve stages with either the core or the older XPU Omni API."""
-    kwargs = dict(
+    resolved = omni_config.resolve_omni_config(
+        model,
         trust_remote_code=trust_remote_code,
         deploy_config_path=deploy_config_path,
+        cli_overrides={},
         stage_overrides=None,
         strategy_config_path=None,
     )
-    if hasattr(omni_config, "resolve_omni_config"):
-        resolved = omni_config.resolve_omni_config(model, cli_overrides={}, **kwargs)
-        return resolved.config_path, [
-            _dynamo_stage_config(stage) for stage in resolved.stage_configs
-        ]
-    path, stages, _ = omni_entrypoint_utils.load_and_resolve_stage_configs(
-        model, stage_configs_path=None, kwargs={}, **kwargs
+    return resolved.config_path, [
+        _dynamo_stage_config(stage) for stage in resolved.stage_configs
+    ]
+
+
+def resolve_realtime_deploy_config(
+    model: str, *, trust_remote_code: bool, deploy_config_path: str | None
+) -> str | None:
+    """Use Qwen3-Omni's bundled duplex profile when its default is turn mode."""
+    if deploy_config_path is not None:
+        return deploy_config_path
+    pipeline = StageConfigFactory.get_pipeline_config(
+        model=model,
+        trust_remote_code=trust_remote_code,
+        deploy_config_path=None,
     )
-    return path, list(stages)
+    if (
+        pipeline is not None
+        and pipeline.default_deploy_config_name == "qwen3_omni_moe.yaml"
+    ):
+        return str(
+            Path(vllm_omni.__file__).parent / "deploy" / "qwen3_omni_duplex_mrv2.yaml"
+        )
+    return None
 
 
 def _dynamo_stage_config(stage: Any) -> Any:
-    if not hasattr(stage, "stage_pipeline_config"):
-        return stage
-
     from vllm_omni.config.resolver import _convert_dataclasses_to_dict
     from vllm_omni.config.yaml_util import create_config
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
@@ -387,6 +406,8 @@ async def parse_omni_request(
     output_modalities: list,
     default_video_fps: int = 16,
     tokenizer_getter=None,
+    *,
+    stage_config: Any | None = None,
 ) -> dict:
     """Parse a raw frontend request into engine_inputs, original_prompt, sampling_params_list.
 
@@ -400,6 +421,13 @@ async def parse_omni_request(
       original_prompt:      rich prompt dict with geometry/params for processor functions
       sampling_params_list: raw user overrides dict (height/width/nvext) or None for chat
     """
+    json_schema_stage_index(
+        request,
+        [stage_config] if stage_config is not None else None,
+        staged=True,
+        output_modalities=output_modalities,
+    )
+    output_modalities = output_modalities_for_request(request, output_modalities)
     _, request_type = parse_request_type(request, output_modalities)
 
     if request_type in (RequestType.VIDEO_GENERATION, RequestType.IMAGE_GENERATION):
@@ -529,4 +557,7 @@ def _build_sampling_params(stage_config: Any, overrides: dict | None) -> list | 
         for arg, value in overrides.items():
             if hasattr(llm_params, arg):
                 setattr(llm_params, arg, value)
+    # setattr skips __post_init__ (temperature clamp, _verify_args, greedy reset),
+    # and vLLM validates before the process_inputs clone reruns it.
+    llm_params.__post_init__()
     return [llm_params]

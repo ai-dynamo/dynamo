@@ -52,6 +52,7 @@ _ENVIRONMENTS = ["managed", "global-planner", "kubernetes", "virtual"]
 
 
 def _config(mode="decode", environment="managed", **kwargs):
+    """Build a planner config with optional budget and deployment settings."""
     managed = environment == "managed"
     return PlannerConfig(
         mode=mode,
@@ -399,6 +400,7 @@ def _reconcile_only_outcome(override_type, replicas, final_decode):
 def test_managed_reconcile_set_publishes_demand_without_propose(
     override_type, replicas, final_decode, config_kwargs, expected
 ):
+    """Keep explicit SET demand while enforcing budgets and ignoring baseline bounds."""
     adapter = OrchestratorEngineAdapter(
         _config("decode", **config_kwargs), _caps(), clock=VirtualClock()
     )
@@ -415,6 +417,7 @@ def test_managed_reconcile_set_publishes_demand_without_propose(
 
 
 def test_managed_disagg_reconcile_set_does_not_create_peer_demand():
+    """A decode SET leaves an untargeted prefill role out of demand."""
     adapter = OrchestratorEngineAdapter(
         _config("disagg"), _caps(), clock=VirtualClock()
     )
