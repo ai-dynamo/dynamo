@@ -69,3 +69,4 @@ Enhancement Proposal (DEP), link the tracking issue as well. A DEP alone does no
 After your fix merges to `main`, open a [Cherry-Pick Request](https://github.com/ai-dynamo/dynamo/issues/new?template=cherry_pick_request.yml)
 to request a backport to a release branch after code freeze. Link the merged PR, name the target release, and explain
 what breaks without the fix. The maintainer who merged the fix opens the release PR.
+Release branches are protected, so maintainers review every backport PR, including any changes needed only on the release branch.
