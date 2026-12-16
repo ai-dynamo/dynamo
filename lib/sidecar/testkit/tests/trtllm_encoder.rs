@@ -932,8 +932,20 @@ async fn consumer_follower_validates_identity_and_cancels_initial_reconnect() {
     // `old` puts an untested release on an engine the follower accepts.
     // `hold_after` 2 holds the first poll after the follower's own checks.
     for (mode, args, invalid, old, hold_after) in [
-        (DisaggregationMode::Aggregated, route, Some("role"), false, 0),
-        (DisaggregationMode::Aggregated, route, Some("schema"), true, 0),
+        (
+            DisaggregationMode::Aggregated,
+            route,
+            Some("role"),
+            false,
+            0,
+        ),
+        (
+            DisaggregationMode::Aggregated,
+            route,
+            Some("schema"),
+            true,
+            0,
+        ),
         (DisaggregationMode::Aggregated, route, None, false, 1),
         (DisaggregationMode::Decode, epd, Some("schema"), true, 0),
         (DisaggregationMode::Decode, epd, None, false, 2),
