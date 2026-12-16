@@ -421,9 +421,8 @@ impl StructuredJsonDocument {
     /// admits `{"draft":"plan</think>{}`.
     fn spans(family: &str, text: &str) -> bool {
         match Self::default().scan(text) {
-            JsonDocumentScan::Open => !reasoning_marker_pair(family)
-                .and_then(|(_, closer)| text.find(closer).map(|at| &text[at + closer.len()..]))
-                .is_some_and(opens_json_value),
+            JsonDocumentScan::Open => !reasoning_closer_end(family, text)
+                .is_some_and(|end| opens_json_value(&text[end..])),
             JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
             _ => false,
         }
@@ -1219,6 +1218,28 @@ fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> O
             first_unquoted_marker_position(content, marker)
         })
         .min()
+}
+
+/// Where the first reasoning closer in `text` ends, for families whose thought ends
+/// in a printable marker.
+fn reasoning_closer_end(family: &str, text: &str) -> Option<usize> {
+    match family {
+        "kimi_k3" => kimi_channel_marker_position(text, "<|close|>", "think").map(|at| {
+            let after = at + "<|close|>".len();
+            let end = after
+                + text[after..]
+                    .find(['<', '[', '{'])
+                    .unwrap_or(text[after..].len());
+            end + if text[end..].starts_with("<|sep|>") {
+                "<|sep|>".len()
+            } else {
+                0
+            }
+        }),
+        MISTRAL_UNIFIED_FAMILY => text.find("[/THINK]").map(|at| at + "[/THINK]".len()),
+        _ => reasoning_marker_pair(family)
+            .and_then(|(_, closer)| text.find(closer).map(|at| at + closer.len())),
+    }
 }
 
 fn infer_marker_prefill(content: &str, opener: &str, closer: &str) -> UnifiedParserStartingState {
@@ -16417,19 +16438,24 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn json_answer_leaves_a_json_shaped_thought_with_an_open_string_to_reasoning() {
-        let policy = UnifiedRequestPolicy {
-            structured_response: true,
-            json_answer: true,
-            ..Default::default()
-        };
-        // The prompt opened the thought; the deferred grammar starts after `</think>`.
-        for (family, answer) in [
-            (GLM47_UNIFIED_FAMILY, "{}"),
-            (QWEN3_UNIFIED_FAMILY, "{}"),
-            (GLM47_UNIFIED_FAMILY, "42"),
-            (QWEN3_UNIFIED_FAMILY, " true"),
+        // The prompt opened the thought; the deferred grammar starts after its closer.
+        // Mistral 4 has no `response_format` row: there the existing structured-response
+        // probe reads this output as the answer with or without `json_answer`.
+        for (family, closer, answer, structured_response) in [
+            (GLM47_UNIFIED_FAMILY, "</think>", "{}", true),
+            (QWEN3_UNIFIED_FAMILY, "</think>", "{}", true),
+            (GLM47_UNIFIED_FAMILY, "</think>", "42", true),
+            (QWEN3_UNIFIED_FAMILY, "</think>", " true", false),
+            (KIMI_K3_UNIFIED_FAMILY, "<|close|>think<|sep|>", "{}", true),
+            (KIMI_K3_UNIFIED_FAMILY, "<|close|>think<|sep|>", "{}", false),
+            (MISTRAL_UNIFIED_FAMILY, "[/THINK]", "{}", false),
         ] {
-            let raw = format!(r#"{{"draft":"plan</think>{answer}"#);
+            let policy = UnifiedRequestPolicy {
+                structured_response,
+                json_answer: true,
+                ..Default::default()
+            };
+            let raw = format!(r#"{{"draft":"plan{closer}{answer}"#);
             let raw = raw.as_str();
             let batch =
                 parse_complete_with_policy(family, raw, &GuidedToolConstraint::None, &[], policy)
@@ -16437,7 +16463,7 @@ pub(crate) mod tests {
             assert_eq!(
                 (batch.reasoning.as_str(), batch.text.as_str()),
                 (r#"{"draft":"plan"#, answer),
-                "{family} {answer}"
+                "{family} {answer} structured_response={structured_response}"
             );
             let responses = apply_stream_with_policy(
                 stream::iter([chunk(raw, true)]),
@@ -16465,7 +16491,7 @@ pub(crate) mod tests {
             assert_eq!(
                 (reasoning.as_str(), text.as_str()),
                 (r#"{"draft":"plan"#, answer),
-                "{family} {answer}"
+                "{family} {answer} structured_response={structured_response}"
             );
         }
     }
