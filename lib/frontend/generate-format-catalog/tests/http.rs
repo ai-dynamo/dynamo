@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 type Input = SingleIn<PreprocessedRequest>;

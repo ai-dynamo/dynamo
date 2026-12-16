@@ -3,8 +3,8 @@
 # Filters that trigger CI jobs:
 #   core     -> dynamo build-test, all backend builds (vllm/sglang/trtllm)
 #   operator -> operator build and test
-#   snapshot -> standalone Snapshot integration + all-framework checkpoint deploy tests
-#   snapshot_vllm / snapshot_sglang / snapshot_trtllm -> that framework's checkpoint suite
+#   snapshot / snapshot_vllm / snapshot_sglang / snapshot_trtllm -> snapshot-related PR builds and operator checks
+#   snapshot_operator -> vLLM checkpoint deploy test
 #   power_agent -> power-agent image build
 #   global_discovery_mcs -> Multi-Cluster Services module checks
 #   deploy   -> deploy tests
@@ -315,17 +315,23 @@ snapshot:
   - '.github/actions/teardown-dynamo-operator/action.yml'
   - '.github/workflows/pr.yaml'
   - '.github/workflows/post-merge-ci.yml'
-  # Where the pinned github.com/ai-dynamo/snapshot chart version/values live --
-  # a version bump or install-config change must trigger the deploy-snapshot-
-  # agent-checkpoint-*/deploy-test-checkpoint-* jobs, not just 'operator'.
+  # The snapshot chart version and install configuration affect the operator.
   # Chart.lock is gitignored (never appears in a PR diff) and so is
   # intentionally not listed here.
   - 'deploy/helm/charts/platform/Chart.yaml'
   - 'deploy/helm/charts/platform/values.yaml'
 
-# Backend-specific snapshot runtime and Pod-rendering files. These gate that
-# backend's checkpoint deploy jobs (and shared Snapshot/operator dependencies)
-# without forcing the other backends' checkpoint suites.
+# Snapshot-related changes gate PR image builds and operator checks. The narrow
+# operator filter also gates one vLLM checkpoint deploy test before merge.
+snapshot_operator:
+  - 'deploy/operator/internal/checkpoint/**'
+  - 'deploy/operator/internal/controller/*checkpoint*'
+  - 'deploy/operator/internal/controller/*snapshot*'
+  - 'deploy/operator/internal/webhook/mutation/pod_checkpoint_restore_handler*'
+  - 'deploy/checkpoint-placeholder/**'
+  - 'tests/deploy/test_dynamocheckpoint.py'
+  - '.github/actions/setup-snapshot-agent/action.yml'
+
 snapshot_vllm:
   - 'components/src/dynamo/vllm/snapshot.py'
   - 'components/src/dynamo/vllm/handlers.py'
@@ -334,8 +340,7 @@ snapshot_vllm:
 snapshot_sglang:
   - 'components/src/dynamo/sglang/args.py'
   - 'components/src/dynamo/sglang/snapshot.py'
-  # The SGLang runtime tag controls the engine version exercised by this suite,
-  # so engine bumps must trigger it. Deliberately omit broad pyproject.toml.
+  # SGLang image version changes also affect snapshot-related builds.
   - 'container/context.yaml'
   - 'deploy/operator/internal/dynamo/backend_sglang.go'
 
@@ -367,6 +372,16 @@ deploy:
   - 'deploy/utils/**'
   - 'deploy/checkpoint-placeholder/**'
   - 'tests/deploy/**'
+  # Manifests exercised by the PR framework deploy profiles.
+  - 'examples/backends/vllm/deploy/agg.yaml'
+  - 'examples/backends/vllm/deploy/agg_router.yaml'
+  - 'examples/backends/vllm/deploy/disagg.yaml'
+  - 'examples/backends/vllm/deploy/disagg_router.yaml'
+  - 'examples/backends/sglang/deploy/agg.yaml'
+  - 'examples/backends/sglang/deploy/agg_router.yaml'
+  - 'examples/backends/sglang/deploy/agg_embed.yaml'
+  - 'examples/backends/trtllm/deploy/agg.yaml'
+  - 'examples/backends/trtllm/deploy/agg_router.yaml'
   # Standalone CRD apiVersion converter: not used by the deploy-test harness and
   # has no CI test wiring, so it should not trigger the operator deploy pipeline.
   - '!deploy/utils/convert_api_version.py'

@@ -41,6 +41,7 @@ pub fn worker_with(engine_info: &Value) -> Worker<'_> {
         lora_name: None,
         tower_connector_lora_enabled: false,
         supports_content_parts: false,
+        requires_encoder_result: false,
         image_routing: None,
     }
 }

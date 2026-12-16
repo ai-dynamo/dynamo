@@ -4,6 +4,7 @@
 """Unit tests for ScaleRequestHandler."""
 
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1618,6 +1619,192 @@ async def test_pair_packing_direction_aware_order_multi_dgd(mock_runtime):
     assert results[0]["status"] == "success"
     # Down DGD must apply before up DGD.
     assert call_order == ["down", "up"]
+
+
+def _pod(component, terminating=False):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            labels={"nvidia.com/dynamo-component": component},
+            owner_references=[],
+            deletion_timestamp="2026-12-13T09:00:00Z" if terminating else None,
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+
+
+def _handoff_handler(mock_runtime, donor_prefill, max_total_gpus=5):
+    """Ticket shape: max 5 GPUs, donor pool-a (prefill N + decode 1) and
+    recipient pool-b (prefill 1 + decode 1), one GPU per worker."""
+    handler = ScaleRequestHandler(
+        runtime=mock_runtime,
+        managed_namespaces=["default-pool-a", "default-pool-b"],
+        k8s_namespace="default",
+        max_total_gpus=max_total_gpus,
+        min_total_gpus=-1,
+    )
+    handler.orchestrator.capacity_manager.capacity_release_poll_interval_s = 0
+    donor = _install_connector(
+        handler,
+        "default/pool-a",
+        _dgd_spec(prefill_replicas=donor_prefill, decode_replicas=1),
+        parent_dgd_name="pool-a",
+    )
+    recipient = _install_connector(
+        handler,
+        "default/pool-b",
+        _dgd_spec(prefill_replicas=1, decode_replicas=1),
+        parent_dgd_name="pool-b",
+    )
+    recipient.kube_api.list_pods_for_graph.return_value = [
+        _pod("prefill-svc"),
+        _pod("decode-svc"),
+    ]
+    return handler, donor, recipient
+
+
+@pytest.mark.asyncio
+async def test_cross_dgd_handoff_waits_for_donor_pod_exit(mock_runtime):
+    """The recipient scale-up is patched only after the donor's removed Pod
+    has exited, so live GPU Pods never exceed max_total_gpus."""
+    handler, donor, recipient = _handoff_handler(mock_runtime, donor_prefill=2)
+    handler.orchestrator._intent_cache["default/pool-a/prefill"] = PoolIntent(
+        last_desired=1, last_seen_at=time.time()
+    )
+    events: list[str] = []
+
+    # The removed prefill Pod stays terminating for two polls, then exits.
+    terminating = [
+        _pod("prefill-svc"),
+        _pod("prefill-svc", terminating=True),
+        _pod("decode-svc"),
+    ]
+    exited = [_pod("prefill-svc"), _pod("decode-svc")]
+    donor_pod_lists = [terminating, terminating, exited]
+
+    def list_donor_pods(_dgd_name, **_kwargs):
+        pods = (
+            donor_pod_lists.pop(0) if len(donor_pod_lists) > 1 else donor_pod_lists[0]
+        )
+        events.append(f"poll:{len(pods)}")
+        return pods
+
+    donor.set_component_replicas.side_effect = lambda targets, blocking: events.append(
+        "donor"
+    )
+    donor.kube_api.list_pods_for_graph.side_effect = list_donor_pods
+    recipient.set_component_replicas.side_effect = (
+        lambda targets, blocking: events.append("recipient")
+    )
+
+    req = _scale_req(dgd="pool-b", caller_ns="default-pool-b", prefill=2)
+    results = await _run(handler, req)
+
+    assert results[0]["status"] == "success"
+    assert events == ["donor", "poll:3", "poll:3", "poll:2", "recipient"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "paired, max_total_gpus, released",
+    [(True, 5, False), (False, 5, False), (False, 6, True)],
+    ids=["paired", "standalone", "headroom"],
+)
+async def test_cross_dgd_handoff_rejects_scale_up_when_donor_never_exits(
+    mock_runtime, paired, max_total_gpus, released
+):
+    """If the donor's removed Pod never exits, the recipient scale-up is not
+    patched and its intent stays pending for the next tick. A standalone
+    retry (donor already patched to 1) is held back the same way. With a
+    6-GPU ceiling the terminating Pod (5 held + 1 new) still fits, so the
+    scale-up is patched on the first check."""
+    handler, donor, recipient = _handoff_handler(
+        mock_runtime, donor_prefill=2 if paired else 1, max_total_gpus=max_total_gpus
+    )
+    handler.orchestrator.capacity_release_timeout_s = 0
+    if paired:
+        handler.orchestrator._intent_cache["default/pool-a/prefill"] = PoolIntent(
+            last_desired=1, last_seen_at=time.time()
+        )
+    donor.kube_api.list_pods_for_graph.return_value = [
+        _pod("prefill-svc"),
+        _pod("prefill-svc", terminating=True),
+        _pod("decode-svc"),
+    ]
+
+    req = _scale_req(dgd="pool-b", caller_ns="default-pool-b", prefill=2)
+    results = await _run(handler, req)
+
+    assert donor.set_component_replicas.call_count == (1 if paired else 0)
+    if released:
+        assert results[0]["status"] == "success"
+        recipient.set_component_replicas.assert_called_once()
+        return
+    assert results[0]["status"] == "rejected"
+    assert "not released" in results[0]["message"]
+    recipient.set_component_replicas.assert_not_called()
+    assert (
+        handler.orchestrator._intent_cache["default/pool-b/prefill"].last_desired == 2
+    )
+
+
+@pytest.mark.asyncio
+async def test_cross_dgd_handoff_counts_skipped_donor_at_its_current_target(
+    mock_runtime,
+):
+    """A donor whose patch was skipped keeps its old target, so the release
+    gate counts it there. Here p0 still targets 3 decode replicas with only
+    1 live Pod; counting it at its desired 1 would let p2 grow to 8 and
+    leave targets at 1 + 3 + 8 = 12 under a 10-GPU ceiling."""
+    handler = ScaleRequestHandler(
+        runtime=mock_runtime,
+        managed_namespaces=["default-p0", "default-p1", "default-p2"],
+        k8s_namespace="default",
+        min_total_gpus=10,
+        max_total_gpus=10,
+    )
+    handler.orchestrator.capacity_release_timeout_s = 0
+    p0 = _install_connector(
+        handler,
+        "default/p0",
+        _dgd_spec(prefill_replicas=0, decode_replicas=3),
+        parent_dgd_name="p0",
+    )
+    p1 = _install_connector(
+        handler,
+        "default/p1",
+        _dgd_spec(prefill_replicas=0, decode_replicas=5),
+        parent_dgd_name="p1",
+    )
+    p2 = _install_connector(
+        handler,
+        "default/p2",
+        _dgd_spec(prefill_replicas=0, decode_replicas=2),
+        parent_dgd_name="p2",
+    )
+    handler.orchestrator._intent_cache["default/p0/decode"] = PoolIntent(
+        last_desired=1, last_seen_at=time.time()
+    )
+    handler.orchestrator._intent_cache["default/p1/decode"] = PoolIntent(
+        last_desired=1, last_seen_at=time.time()
+    )
+    p0.set_component_replicas.side_effect = DynamoGraphDeploymentNotReadyError(
+        "p0", "default"
+    )
+    p0.kube_api.list_pods_for_graph.return_value = [_pod("decode-svc")]
+    p1.kube_api.list_pods_for_graph.return_value = [_pod("decode-svc")]
+    p2.kube_api.list_pods_for_graph.return_value = [
+        _pod("decode-svc"),
+        _pod("decode-svc"),
+    ]
+
+    req = _scale_req(dgd="p2", caller_ns="default-p2", decode=8)
+    results = await _run(handler, req)
+
+    p1.set_component_replicas.assert_called_once()
+    p0.set_component_replicas.assert_called_once()
+    p2.set_component_replicas.assert_not_called()
+    assert results[0]["status"] == "rejected"
+    assert "not released" in results[0]["message"]
 
 
 # ---------------------------------------------------------------------------- #

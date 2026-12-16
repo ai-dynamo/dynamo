@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: SGLang for Agentic Workloads
-subtitle: Priority scheduling and KV cache behavior for multi-turn agentic serving
+subtitle: Priority scheduling and session identity for multi-turn agentic serving
 ---
 
-This guide covers SGLang-specific configuration for agentic serving with Dynamo. It explains which SGLang engine flags to enable, how Dynamo's [agent hints](../../../../additional-resources/nvidia-request-extensions-nvext.md#agent-hints) map to SGLang behavior, and how to configure priority-based KV cache eviction.
+This guide covers SGLang-specific configuration for agentic serving with Dynamo. It explains which SGLang engine flags to enable, how Dynamo's [agent hints](../../../../additional-resources/nvidia-request-extensions-nvext.md#agent-hints) map to SGLang behavior, and how SGLang receives agent session IDs.
 
 ## Overview
 
@@ -128,6 +128,15 @@ for chunk in response:
         print(chunk.choices[0].delta.content, end="")
 ```
 
+## Session Identity
+
+The SGLang worker forwards the agent's session IDs to SGLang. When a request carries a session ID and an optional parent session ID (see [Identify Agent Sessions](../../../../../use-cases/agents/session-ids.mdx) for the `X-Dynamo-Session-ID` and `X-Dynamo-Parent-Session-ID` headers), the worker passes them to the engine as the top-level `session_id` and `parent_session_id` arguments. It passes only the arguments the installed SGLang build accepts.
+
+With SGLang 0.5.15 or later and `--enable-session-radix-cache` on the worker, SGLang registers each session the first time it sees its ID and uses it in the radix cache. Without that flag, SGLang stores the ID on the request and does not act on it.
+
+> [!NOTE]
+> The earlier experimental session control (`nvext.session_control`, sticky-session routing and streaming session slots) was removed in [#10214](https://github.com/ai-dynamo/dynamo/pull/10214). See [Deprecations](../../../../../reference/general/releases/deprecations.mdx) for the migration.
+
 ## Quickstart
 
 ### Launch Script
@@ -144,7 +153,7 @@ The frontend listens on port 8000 (override with `DYN_HTTP_PORT`). Worker metric
 > [!NOTE]
 > To use the same setup on Kubernetes, configure a DGD with `--router-mode kv` on the frontend and `--radix-eviction-policy priority` and `--kv-events-config` on the SGLang worker. Then use `kubectl port-forward` to access the frontend Service.
 
-### Testing with OpenCode
+### Testing with a Coding Agent
 
 After launching Dynamo, follow the OpenCode tab in [Connect an Agent Harness](../../../../../use-cases/agents/agent-harnesses.mdx#configure-your-harness) to configure the provider and connect to your frontend.
 
@@ -154,4 +163,4 @@ Dynamo reads OpenCode's `x-session-id` and `x-parent-session-id` headers to iden
 
 - **[NVIDIA Request Extensions (nvext)](../../../../additional-resources/nvidia-request-extensions-nvext.md)**: Full `nvext` field reference including agent hints
 - **[Configuration and Tuning](../../router/configuration-and-tuning.md)**: Router configuration and CLI arguments
-- **[SGLang HiCache](hicache.md)**: Enabling hierarchical KV cache
+- **[SGLang HiCache](../kv-cache-offloading.mdx)**: Enabling hierarchical KV cache
