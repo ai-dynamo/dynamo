@@ -161,20 +161,21 @@ impl OpenAIPreprocessor {
             ));
         }
 
-        let mandatory_tag = unified_parser::selected_family(
+        let selected_family = unified_parser::selected_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
-        )
-        .and_then(unified_parser::registration)
-        .is_some_and(|entry| {
-            is_forced_tool_choice
-                && entry
-                    .descriptor
-                    .guidance
-                    .forced_tool_choice
-                    .requires_tag(matches!(parser_tool_choice, ToolChoice::Named(_)))
-        });
-        if mandatory_tag {
+        );
+        let mandatory_tag = selected_family
+            .and_then(unified_parser::registration)
+            .is_some_and(|entry| {
+                is_forced_tool_choice
+                    && entry
+                        .descriptor
+                        .guidance
+                        .forced_tool_choice
+                        .requires_tag(matches!(parser_tool_choice, ToolChoice::Named(_)))
+            });
+        if let Some(family) = selected_family.filter(|_| mandatory_tag) {
             crate::structural_tag::structural_tag_decision(
                 (
                     self.tool_call_parser.as_deref(),
@@ -189,7 +190,9 @@ impl OpenAIPreprocessor {
             )?;
             if !self.backend_enforces_structural_tags() {
                 return Err(invalid_argument(
-                    "cannot constrain native tools: this model's backend does not enforce structural tags",
+                    format!(
+                        "cannot constrain native '{family}' tools: this model's backend does not enforce structural tags"
+                    ),
                     None,
                 ));
             }
@@ -1772,6 +1775,9 @@ mod tests {
                         let error = result.unwrap_err();
                         assert_eq!(error.error_type(), ErrorType::InvalidArgument);
                         assert!(error.to_string().contains(problem), "{error}");
+                        if !supported && expected_problem.is_none() {
+                            assert!(error.to_string().contains(family), "{error}");
+                        }
                         assert!(output.sampling_options.guided_decoding.is_none());
                     } else {
                         assert_eq!(
