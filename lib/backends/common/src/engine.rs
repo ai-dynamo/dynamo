@@ -299,6 +299,55 @@ pub trait LLMEngine: Send + Sync + 'static {
         std::future::pending().await
     }
 
+    /// Whether the engine takes new requests, for an engine that stays alive
+    /// while it does not: `true` while it takes them, `false` while it refuses
+    /// them (for example while paused or asleep) or cannot tell. Publish
+    /// `false` whenever the engine cannot tell: the guarantee below rests on
+    /// it. Default: `None`, the engine reports no such state.
+    ///
+    /// The `Worker` asks once, when it opens its engine routes after its
+    /// serving endpoint is registered, and keeps the receiver.
+    ///
+    /// Guarantee: apart from the registration at start, the `Worker` starts
+    /// registering the endpoint only right after it reads, under the lock that
+    /// orders discovery changes, that the latest value is `true`, that no
+    /// pause or sleep control holds the endpoint out (only its resume or wake
+    /// lifts that), and that shutdown has not begun.
+    ///
+    /// Discovery follows the value eventually, not at once. While the value is
+    /// `false`, the `Worker` withdraws the endpoint, stays up and finishes the
+    /// requests it already accepted; until the frontend sees the withdrawal, a
+    /// new request can still reach it. When the value is `true` again, the
+    /// `Worker` registers the endpoint again. Each change waits for the lock
+    /// and makes one discovery call, and a value that changes during a call is
+    /// applied by the next pass. A call that fails, or whose outcome is
+    /// unknown, is made again: at once after a control, and every second while
+    /// it fails. The endpoint is registered at start before the first read, so
+    /// a value that is `false` then withdraws it right after.
+    ///
+    /// A resume or wake control first waits for the lock, which a pause,
+    /// sleep, resume or wake control holds through its engine call, and each
+    /// discovery change holds through its call. It answers after its engine
+    /// call and at most one discovery call. If the latest value received when
+    /// the engine call returns is `true`, the endpoint is registered before
+    /// the answer; otherwise it returns when the value turns `true`, which can
+    /// be after the answer. Either way the frontend sees the change a moment
+    /// later. If that registration fails, the control answers with an error;
+    /// the `Worker` retries it at once while it follows the value, and
+    /// retrying the control also works. A resume or wake whose engine call
+    /// fails, or leaves the engine asleep, keeps the hold: the endpoint stays
+    /// out until a later resume or wake succeeds. If removing the endpoint before a
+    /// pause or sleep fails, that control answers with an error and does not
+    /// run.
+    ///
+    /// An engine that can no longer serve resolves
+    /// [`engine_lost`](LLMEngine::engine_lost) instead. Dropping the sender
+    /// keeps the last value in force; the `Worker` retries a failed call, then
+    /// stops following.
+    fn readiness(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     /// Release all engine resources. Called exactly once.
     ///
     /// `Worker` guarantees:

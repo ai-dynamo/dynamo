@@ -22,6 +22,9 @@ outputs:
   snapshot:
     description: 'Whether shared standalone Snapshot integration files changed'
     value: ${{ steps.filter.outputs.snapshot_any_modified }}
+  snapshot_operator:
+    description: 'Whether snapshot operator integration files changed'
+    value: ${{ steps.filter.outputs.snapshot_operator_any_modified }}
   snapshot_vllm:
     description: 'Whether vLLM snapshot lifecycle files changed'
     value: ${{ steps.filter.outputs.snapshot_vllm_any_modified }}

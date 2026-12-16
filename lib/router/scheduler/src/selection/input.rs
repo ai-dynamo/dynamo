@@ -90,10 +90,14 @@ impl PromptView<'_> {
             return Ok(normalize_tokens_for_selection(
                 token_ids,
                 block_size,
-                self.lora_name,
-                self.cache_namespace,
-                block_mm_infos,
-                self.lookahead_tokens.unwrap_or(default_lookahead_tokens),
+                BlockHashOptions {
+                    lora_name: self.lora_name,
+                    cache_namespace: self.cache_namespace,
+                    block_mm_infos,
+                    lookahead_tokens: Some(
+                        self.lookahead_tokens.unwrap_or(default_lookahead_tokens),
+                    ),
+                },
                 tracking,
             ));
         }
@@ -187,21 +191,12 @@ impl PromptView<'_> {
     }
 }
 
-fn normalize_tokens_for_selection(
+pub fn normalize_tokens_for_selection(
     token_ids: &[u32],
     block_size: u32,
-    lora_name: Option<&str>,
-    cache_namespace: Option<&str>,
-    block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
-    lookahead_tokens: u32,
+    hash_options: BlockHashOptions<'_>,
     tracking: Option<TrackingHashInput<'_>>,
 ) -> NormalizedPrompt {
-    let hash_options = BlockHashOptions {
-        block_mm_infos,
-        lora_name,
-        cache_namespace,
-        lookahead_tokens: Some(lookahead_tokens),
-    };
     let started = Instant::now();
     let block_hashes = tracing::info_span!("kv_router.compute_block_hashes")
         .in_scope(|| compute_block_hash_for_seq(token_ids, block_size, hash_options));
