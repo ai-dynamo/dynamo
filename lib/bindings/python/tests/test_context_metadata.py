@@ -68,3 +68,9 @@ def test_context_detached_uses_new_id_and_metadata_snapshot():
         "tenant": "alpha",
     }
     detached.notify_first_token()
+
+
+def test_context_without_session_headers_has_no_session_affinity_id():
+    # The frontend sets it from the request's session headers; a context made
+    # in Python has none. A missing or renamed property raises AttributeError.
+    assert Context(id="req-1").session_affinity_id is None
