@@ -24,6 +24,10 @@ _CONTEXT_LENGTH_ARG = {
 _RUNTIME_VERSION_PATTERN = re.compile(
     r"^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$"
 )
+# The first Dynamo release whose KV router defaults to two-tier selection. An
+# earlier runtime scores additively by default and knows neither the two-tier
+# threshold settings nor the dynamo-linear-cost-fn policy name.
+_FIRST_TWO_TIER_RUNTIME = "1.9.0"
 
 
 def _runtime_version(runtime_image: str, override: str | None) -> str:
@@ -111,7 +115,14 @@ def _materialize_dgd(*args: Any, **kwargs: Any) -> Any:
     return materialize_dgd(*args, **kwargs)
 
 
-def _apply_router_config(dgd: dict[str, Any], candidate: CandidateLike) -> None:
+def _version_key(version: str) -> tuple[int, ...]:
+    """Order canonical MAJOR.MINOR.PATCH versions numerically."""
+    return tuple(int(part) for part in version.split("."))
+
+
+def _apply_router_config(
+    dgd: dict[str, Any], candidate: CandidateLike, options: DGDGenerationOptions
+) -> None:
     """Carry the concrete Dynamo router selection into the frontend."""
     adapters = candidate.config.get("adapters")
     if adapters is None:
@@ -160,7 +171,19 @@ def _apply_router_config(dgd: dict[str, Any], candidate: CandidateLike) -> None:
             raise CandidateMaterializationError(
                 "candidate mixes linear and two-tier router parameters"
             )
-        if legacy:
+        runtime_version = options.dynamo_runtime_version
+        two_tier_runtime = _version_key(runtime_version) >= _version_key(
+            _FIRST_TWO_TIER_RUNTIME
+        )
+        if thresholds and not two_tier_runtime:
+            raise CandidateMaterializationError(
+                "candidate two-tier router thresholds need a Dynamo "
+                f"{_FIRST_TWO_TIER_RUNTIME} or later runtime, got runtime version "
+                f"{runtime_version}"
+            )
+        # An earlier runtime already scores additively and does not register the
+        # linear policy under this name, so only a two-tier runtime gets the pin.
+        if legacy and two_tier_runtime:
             env_values["DYN_ROUTER_WORKER_SELECTION_POLICY"] = "dynamo-linear-cost-fn"
         for name in DEFAULT_THRESHOLDS:
             if name in thresholds:
@@ -323,7 +346,7 @@ def patch_dgd_manifest(
             f"renderer output failed legacy DGD finalization: {exc}"
         ) from exc
 
-    _apply_router_config(dgd, candidate)
+    _apply_router_config(dgd, candidate, options)
     _apply_context_length(dgd, candidate)
 
     documents[dgd_index] = dgd

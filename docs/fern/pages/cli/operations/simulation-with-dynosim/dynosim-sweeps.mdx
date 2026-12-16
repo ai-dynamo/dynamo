@@ -85,7 +85,7 @@ dgd:
   output_file: deployment.yaml
   generator: aic
   format: manifest
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.9.0
   num_gpus_per_node: 8
 ```
 
@@ -94,7 +94,9 @@ scheduler domains add independent search dimensions. `engine.model` identifies t
 AISimulate evaluates and that the generated DGD serves. `dgd.name` is only the Kubernetes resource
 name, while `dgd.output_file` is the output filename relative to `--output-dir`. Neither field
 selects the model. `dgd.namespace` is optional; when omitted or empty, the output manifest does not
-set `metadata.namespace`.
+set `metadata.namespace`. Because this search includes the Router thresholds, the runtime must be
+Dynamo 1.9.0 or later: an earlier runtime does not read them, so the adapter rejects such a
+candidate.
 
 To search Planner settings too, add `planner: {}`. The default search keeps the scaling presets
 compatible with the optimization target: throughput and latency objectives retain disabled and
@@ -153,7 +155,7 @@ dgd:
   name: qwen
   format: kustomize
   output_dir: qwen
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.9.0
   num_gpus_per_node: 8
 ```
 
