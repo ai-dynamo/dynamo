@@ -3502,7 +3502,6 @@ dependencies = [
  "dynamo-kv-router",
  "dynamo-lora",
  "dynamo-model-card-types",
- "dynamo-parsers",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-runtime",
