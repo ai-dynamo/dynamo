@@ -22,9 +22,11 @@ pub(crate) struct RouterResponsibilities {
     /// keep the request's block chain, for previews as well as bookings, so the booked worker's
     /// copy is the one its cost counted.
     pub(crate) score_kv_copy: bool,
-    /// The picker has attached hint rules: at booking, find the booked worker's copy when the
-    /// selection didn't score one, and build the decided hints' payloads.
+    /// The picker has attached hint rules: at booking, build the decided hints' payloads.
     pub(crate) build_hints: bool,
+    /// An attached hint reads [`WorkerInputs::KV_COPY`]: at booking, find the booked worker's
+    /// copy when the selection didn't score one.
+    pub(crate) find_hint_kv_copy: bool,
 }
 
 impl RouterResponsibilities {
@@ -49,6 +51,10 @@ pub enum PluginConfigError {
         action_type: &'static str,
     },
     #[error(
+        "the worker-selection policy for {role} attaches a hint whose payload declares worker inputs other than KV_COPY; a hint payload can read only KV_COPY"
+    )]
+    UnreadableHintInputs { role: &'static str },
+    #[error(
         "the worker-selection policy for {role} reads worker devices, which the KV path does not supply; select it with its --router-mode, such as --router-mode device-aware-weighted, instead of naming it in worker_selection.{role}"
     )]
     DevicesUnavailable { role: &'static str },
@@ -60,7 +66,8 @@ pub enum PluginConfigError {
 /// Rejects the config when:
 /// - a scorer reads [`WorkerInputs::KV_COPY`] but the KV index can't keep the request's block
 ///   chain (`kv_chain_retention` is false);
-/// - two of the picker's attached hint rules send the same action type.
+/// - two of the picker's attached hint rules send the same action type;
+/// - an attached hint declares a worker input other than [`WorkerInputs::KV_COPY`];
 /// - the selection reads worker devices ([`WorkerInputs::DEVICE`]), which only `PushRouter`'s
 ///   hosted path supplies.
 ///
@@ -80,6 +87,10 @@ pub(crate) fn resolve_role(
     if score_kv_copy && !kv_chain_retention {
         return Err(PluginConfigError::CopyOffersUnavailable { role: role_label });
     }
+    let hint_inputs = selection.hint_inputs();
+    if hint_inputs.without(WorkerInputs::KV_COPY) != WorkerInputs::NONE {
+        return Err(PluginConfigError::UnreadableHintInputs { role: role_label });
+    }
     let hint_types = selection.hint_types();
     for (index, action_type) in hint_types.iter().enumerate() {
         if hint_types[..index].contains(action_type) {
@@ -93,6 +104,7 @@ pub(crate) fn resolve_role(
         prepare_inputs,
         score_kv_copy,
         build_hints: !hint_types.is_empty(),
+        find_hint_kv_copy: hint_inputs.contains(WorkerInputs::KV_COPY),
     })
 }
 

@@ -361,12 +361,12 @@ impl SelectionCore {
         // Copy sources need a worker in this partition that consumes router
         // hints and an indexer that can retain the matched chain (local,
         // event-driven, no approximate writes). Bookings use them for the
-        // booked worker's copy, which the decided hints read; when the policy
+        // booked worker's copy, which a hint that reads it sends; when the policy
         // scores copy offers, every selection retains them so previews score
         // like bookings.
         let responsibilities = &entry.responsibilities;
         let hint_capable_workers = allow_cache_credit
-            && (responsibilities.score_kv_copy || (book && responsibilities.build_hints))
+            && (responsibilities.score_kv_copy || (book && responsibilities.find_hint_kv_copy))
             && entry.hint_capable_workers.load(Ordering::Relaxed);
         let retain_kv_transfer_chain =
             hint_capable_workers && entry.indexer.supports_kv_transfer_chain_retention();

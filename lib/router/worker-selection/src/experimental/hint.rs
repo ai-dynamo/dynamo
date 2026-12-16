@@ -40,6 +40,10 @@ pub trait SelectionHint: Send + Sync + 'static {
     const TYPE: &'static str;
     /// The payload version of [`Self::TYPE`] this hint sends.
     const VERSION: &'static str;
+    /// The worker inputs [`Self::payload`] reads. A payload can read only
+    /// [`WorkerInputs::KV_COPY`], through [`BookedWorkerHintContext::kv_copy_locations`]; the
+    /// router rejects a hint that declares any other group.
+    const INPUTS: WorkerInputs = WorkerInputs::NONE;
     /// The action payload. It must serialize to a JSON object.
     type Payload: Serialize;
 
@@ -113,10 +117,12 @@ impl<'a> BookedWorkerHintContext<'a> {
     /// The booked worker's KV copy: a peer or cache owner that holds a longer prefix of the
     /// request than the booked worker. When a scorer or rule reads [`WorkerInputs::KV_COPY`],
     /// this is the copy the selection scored for the booked worker. Otherwise the router finds it
-    /// for the booked worker after the pick.
+    /// for the booked worker after the pick, when an attached hint declares `KV_COPY` in
+    /// [`SelectionHint::INPUTS`].
     ///
     /// `None` when there is no such copy, when the copy's source no longer advertises a control
-    /// endpoint, or when the partition's KV index can't keep the request's block chain.
+    /// endpoint, when the partition's KV index can't keep the request's block chain, or when the
+    /// policy reads no copy.
     pub fn kv_copy_locations(&self) -> Option<&'a KvCopyLocations<'a>> {
         self.kv_copy
     }
@@ -261,6 +267,10 @@ where
         let mut types = self.inner.hint_types(token);
         types.push(H::TYPE);
         types
+    }
+
+    fn hint_inputs(&self, token: PickerToken) -> WorkerInputs {
+        self.inner.hint_inputs(token) | H::INPUTS
     }
 }
 

@@ -8,6 +8,7 @@
 //! copy, or its source is no longer reachable, the hint sends nothing.
 
 use dynamo_kv_hints::KvSourceLocationsPayload;
+use dynamo_worker_selection::WorkerInputs;
 use dynamo_worker_selection::experimental::hint::{BookedWorkerHintContext, SelectionHint};
 
 /// KVCR's point-to-point fetch action.
@@ -31,6 +32,7 @@ pub struct KvFetch;
 impl SelectionHint for KvFetch {
     const TYPE: &'static str = KV_FETCH_ACTION_TYPE;
     const VERSION: &'static str = KV_FETCH_ACTION_VERSION;
+    const INPUTS: WorkerInputs = WorkerInputs::KV_COPY;
     type Payload = KvSourceLocationsPayload;
 
     fn payload(&self, context: &BookedWorkerHintContext<'_>) -> Option<Self::Payload> {

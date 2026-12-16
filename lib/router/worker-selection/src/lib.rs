@@ -154,6 +154,12 @@ pub trait WorkerPicker: Send + Sync {
     fn hint_types(&self, _: sealed::PickerToken) -> Vec<&'static str> {
         Vec::new()
     }
+
+    /// The worker inputs the attached hints' payloads read.
+    #[doc(hidden)]
+    fn hint_inputs(&self, _: sealed::PickerToken) -> WorkerInputs {
+        WorkerInputs::NONE
+    }
 }
 
 mod sealed {

@@ -65,6 +65,7 @@ struct TestFetch;
 impl dynamo_worker_selection::experimental::hint::SelectionHint for TestFetch {
     const TYPE: &'static str = "kv.fetch";
     const VERSION: &'static str = "1.0";
+    const INPUTS: WorkerInputs = WorkerInputs::KV_COPY;
     type Payload = KvSourceLocationsPayload;
 
     fn payload(
@@ -4930,6 +4931,7 @@ mod attached_hints {
     struct Recorded {
         worker_id: WorkerId,
         isl_tokens: usize,
+        kv_copy: bool,
     }
 
     impl SelectionHint for Recorder {
@@ -4942,6 +4944,7 @@ mod attached_hints {
             Some(Recorded {
                 worker_id: context.worker().worker_id,
                 isl_tokens: context.isl_tokens(),
+                kv_copy: context.kv_copy_locations().is_some(),
             })
         }
     }
@@ -5090,6 +5093,72 @@ mod attached_hints {
         assert_eq!(
             actions(&fetched.kv_hint.expect("both hints")),
             ["a1:kv.fetch", "a2:test.record"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_booked_workers_copy_is_found_only_for_a_hint_that_reads_it() {
+        let _serial = SERIAL.lock().await;
+        // Worker 2 has a fetchable copy.
+        fn fetch_and_record(picker: LowestCostPicker) -> impl WorkerPicker {
+            record(picker).attach_hint(WorkerInputs::NONE, |_, _, _| Some(TestFetch))
+        }
+        async fn recorded_copy<P: WorkerPicker + 'static>(
+            attach: fn(LowestCostPicker) -> P,
+        ) -> serde_json::Value {
+            let (core, _entry, tokens) =
+                attached_hint_fixture(policy(overlap, attach), hint_capable).await;
+            let response = reserve_pinned(&core, "copy", &tokens, 2).await;
+            let hint = response.kv_hint.expect("the recorder's hint");
+            let recorded = hint
+                .actions
+                .iter()
+                .find(|action| action.action_type == "test.record")
+                .expect("the recorder's action");
+            recorded.payload["kv_copy"].clone()
+        }
+        assert_eq!(recorded_copy(record).await, serde_json::json!(false));
+        assert_eq!(
+            recorded_copy(fetch_and_record).await,
+            serde_json::json!(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hint_that_declares_a_row_input_fails_the_role() {
+        struct ReadsLoad;
+
+        impl SelectionHint for ReadsLoad {
+            const TYPE: &'static str = "test.reads_load";
+            const VERSION: &'static str = "1";
+            const INPUTS: WorkerInputs = WorkerInputs::LOAD;
+            type Payload = ();
+
+            fn payload(&self, _context: &BookedWorkerHintContext<'_>) -> Option<()> {
+                None
+            }
+        }
+
+        fn reads_load(picker: LowestCostPicker) -> impl WorkerPicker {
+            picker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(ReadsLoad))
+        }
+        let core = core_with(
+            test_config(true),
+            SelectionHost::default(),
+            Some(policy(overlap, reads_load)),
+            WorkerType::Aggregated,
+            None,
+        );
+        let record = core
+            .upsert_worker(worker_with_kv_events(1))
+            .await
+            .expect("upsert");
+        assert!(
+            record
+                .not_schedulable_reasons
+                .iter()
+                .any(|reason| reason.contains("a hint payload can read only KV_COPY")),
+            "{record:?}"
         );
     }
 

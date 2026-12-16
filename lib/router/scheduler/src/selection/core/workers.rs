@@ -331,6 +331,12 @@ impl SelectionCore {
                 )
                 .map_err(|error| SelectionError::Internal(error.to_string()))?;
                 let worker_label = self.worker_type.as_str();
+                if responsibilities.score_kv_copy && !responsibilities.find_hint_kv_copy {
+                    tracing::warn!(
+                        partition = %key,
+                        "the worker-selection policy for {worker_label} credits KV copies in its cost, but no attached hint reads the booked worker's copy, so no worker is sent the copies the cost credits"
+                    );
+                }
                 let slots = Arc::new(ActiveSequencesMultiWorker::new_with_options(
                     scoped_replica_sync
                         .publisher

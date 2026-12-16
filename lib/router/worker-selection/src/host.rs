@@ -91,6 +91,10 @@ pub trait WorkerSelectionPolicyHostExt: sealed::Sealed + Sized {
     /// policy without hint rules.
     fn hint_types(&self) -> Vec<&'static str>;
 
+    /// The worker inputs the attached hints' payloads read
+    /// ([`crate::experimental::hint::SelectionHint::INPUTS`]).
+    fn hint_inputs(&self) -> crate::WorkerInputs;
+
     /// A preparer for this policy's rows, when its rows depend only on the request and
     /// worker configuration until load inputs are filled. Filters are policy callbacks, so a
     /// policy with filters builds its rows at selection.

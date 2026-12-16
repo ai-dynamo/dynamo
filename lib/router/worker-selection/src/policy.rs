@@ -327,6 +327,7 @@ impl WorkerSelectionPolicy {
             || self.exclusive_affinity != replacement.exclusive_affinity
             || self.worker_label != replacement.worker_label
             || self.hint_types() != replacement.hint_types()
+            || self.hint_inputs() != replacement.hint_inputs()
         {
             return Err(RuntimePolicyError::InvalidParameters(
                 "replacement changes routing requirements".into(),
@@ -428,6 +429,16 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
             WorkerSelectionPolicyState::Reference(..) => Vec::new(),
             WorkerSelectionPolicyState::Composed(state) => {
                 state.borrow().picker.hint_types(PickerToken(()))
+            }
+        }
+    }
+
+    fn hint_inputs(&self) -> WorkerInputs {
+        match &self.state {
+            #[cfg(any(test, feature = "testing", feature = "bench"))]
+            WorkerSelectionPolicyState::Reference(..) => WorkerInputs::NONE,
+            WorkerSelectionPolicyState::Composed(state) => {
+                state.borrow().picker.hint_inputs(PickerToken(()))
             }
         }
     }
