@@ -590,10 +590,12 @@ pub async fn start_target_subscriber<T: RecoveryTarget>(
 ) -> Result<RecoverySupervisor<T>> {
     let transport_kind = component.drt().default_event_transport_kind();
     let cancel = cancellation_token.child_token();
-    let client = WorkerQueryClient::spawn_with_recovery_limit(
+    let client = WorkerQueryClient::spawn_with_recovery_limits(
         component.clone(),
         target,
         membership_watch.clone(),
+        // Pool relay caps all worker queries across pools with one process-wide budget.
+        recovery_semaphore.clone(),
         recovery_semaphore,
         recovery_attempt_timeout,
         cancel.child_token(),

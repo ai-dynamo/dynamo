@@ -5,10 +5,11 @@
 //! `sglang.api.v1` gRPC contract.
 
 use dynamo_backend_common::{
-    CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, KvHint,
-    LLMEngineOutput, LLMEngineOutputExt, MultimodalData, PreprocessedRequest, PromptTokensDetails,
-    StopConditions, StopReason, TopLogprob, usage,
+    BackendError, CompletionUsage, DisaggregationMode, DynamoError, ErrorType,
+    GuidedDecodingOptions, KvHint, LLMEngineOutput, LLMEngineOutputExt, MultimodalData,
+    PreprocessedRequest, PromptTokensDetails, StopConditions, StopReason, TopLogprob, usage,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use dynamo_backend_common::transport::v14::PromptField;
@@ -144,7 +145,18 @@ pub(crate) fn build_generate_request(
     };
     let routing = request.routing.as_ref();
     let disaggregated = resolve_disaggregated_params(request, mode, target)?;
-    let [image_data, video_data, audio_data] = media_data(request)?;
+    // The selected encoder delivers the embeddings. SGLang refuses source
+    // media beside a handoff, though Dynamo retains it for routing and retries.
+    let encoder_handoff = request
+        .encoder_result
+        .as_ref()
+        .map(|result| crate::encoder::handoff(result).map(|handoff| handoff.to_string()))
+        .transpose()?;
+    let [image_data, video_data, audio_data] = if encoder_handoff.is_some() {
+        [None, None, None]
+    } else {
+        media_data(request)?
+    };
 
     // `routed_dp_rank` is not sent: SGLang's Rust listeners run a request on
     // their own rank, so the rank chose the listener.
@@ -180,6 +192,7 @@ pub(crate) fn build_generate_request(
             .and_then(|params| params.disagg_prefill_dp_rank)
             .map(i64::from),
         image_data,
+        encoder_handoff,
         video_data,
         audio_data,
         priority: routing.and_then(|routing| routing.priority).map(i64::from),
@@ -222,35 +235,115 @@ fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 
             }
         };
         for item in items {
-            data.push(media_source(item)?);
+            data.push(media_source(item)?.to_owned());
         }
     }
-    let media = [image_data, video_data, audio_data];
-    // Text requests ignore these options, but SGLang would decode media with its own defaults.
-    if request.media_io_kwargs.is_some() && media.iter().any(|data| !data.is_empty()) {
-        return Err(client::invalid_request(
-            "media_io_kwargs are not supported by SGLang's native Generate RPC",
+    // Text requests ignore media_io_kwargs.
+    if image_data.is_empty() && video_data.is_empty() && audio_data.is_empty() {
+        return Ok([None, None, None]);
+    }
+    let sampling = request
+        .media_io_kwargs
+        .as_ref()
+        .map(video_sampling)
+        .transpose()?
+        .unwrap_or_default();
+    let video = if sampling == VideoSampling::default() {
+        media_input(video_data, pb::media_item::Value::Source)
+    } else {
+        media_input(video_data, |url| sampling.media_ref(url))
+    };
+    Ok([
+        media_input(image_data, pb::media_item::Value::Source),
+        video,
+        media_input(audio_data, pb::media_item::Value::Source),
+    ])
+}
+
+fn media_input(
+    sources: Vec<String>,
+    item: impl Fn(String) -> pb::media_item::Value,
+) -> Option<pb::MediaInput> {
+    (!sources.is_empty()).then(|| pb::MediaInput {
+        value: Some(pb::media_input::Value::Many(pb::MediaItems {
+            items: sources
+                .into_iter()
+                .map(|source| pb::OptionalMediaItem {
+                    item: Some(pb::MediaItem {
+                        value: Some(item(source)),
+                    }),
+                })
+                .collect(),
+        })),
+    })
+}
+
+const MEDIA_IO_KWARGS_FORMAT: &str = "SGLang's Generate RPC takes media_io_kwargs only as {\"video\": {...}} with fps (a number) and num_frames, min_frames, max_frames and max_tokens_per_frame (integers)";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaIoKwargs {
+    // Parsed only to refuse image and audio options, which the RPC cannot carry.
+    #[allow(dead_code)]
+    image: Option<NoOptions>,
+    video: Option<VideoSampling>,
+    #[allow(dead_code)]
+    audio: Option<NoOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoOptions {}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct VideoSampling {
+    fps: Option<f64>,
+    num_frames: Option<i64>,
+    min_frames: Option<i64>,
+    max_frames: Option<i64>,
+    max_tokens_per_frame: Option<i64>,
+}
+
+impl VideoSampling {
+    fn media_ref(&self, url: String) -> pb::media_item::Value {
+        pb::media_item::Value::Ref(pb::MediaRef {
+            url,
+            fps: self.fps,
+            num_frames: self.num_frames,
+            min_frames: self.min_frames,
+            max_frames: self.max_frames,
+            max_tokens_per_frame: self.max_tokens_per_frame,
+            ..Default::default()
+        })
+    }
+}
+
+// SGLang checks the values and how they combine; only keys and types are checked here.
+fn video_sampling(kwargs: &Value) -> Result<VideoSampling, DynamoError> {
+    let invalid = |error: String| {
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+            .message(format!("invalid media_io_kwargs: {error}"))
+            .public_message(MEDIA_IO_KWARGS_FORMAT)
+            .build()
+    };
+    // Serde also reads a JSON array into a struct, by field position.
+    let shaped = matches!(kwargs, Value::Object(modalities)
+        if modalities.values().all(|options| options.is_object() || options.is_null()));
+    if !shaped {
+        return Err(invalid(
+            "expected an object of per-modality objects or nulls".to_string(),
         ));
     }
-    Ok(media.map(|sources| {
-        (!sources.is_empty()).then(|| pb::MediaInput {
-            value: Some(pb::media_input::Value::Many(pb::MediaItems {
-                items: sources
-                    .into_iter()
-                    .map(|source| pb::OptionalMediaItem {
-                        item: Some(pb::MediaItem {
-                            value: Some(pb::media_item::Value::Source(source)),
-                        }),
-                    })
-                    .collect(),
-            })),
-        })
-    }))
+    let MediaIoKwargs { video, .. } =
+        MediaIoKwargs::deserialize(kwargs).map_err(|error| invalid(error.to_string()))?;
+    Ok(video.unwrap_or_default())
 }
 
 /// SGLang would read `file://` URLs and bare paths from its own disk, so only
 /// network and inline sources are forwarded.
-fn media_source(item: &MultimodalData) -> Result<String, DynamoError> {
+pub(crate) fn media_source(item: &MultimodalData) -> Result<&str, DynamoError> {
     let source = match item {
         MultimodalData::Json(_) => {
             return Err(client::invalid_request(
@@ -270,11 +363,23 @@ fn media_source(item: &MultimodalData) -> Result<String, DynamoError> {
             ));
         }
     };
+    validate_media_url(source)
+}
+
+pub(crate) fn into_media_source(item: MultimodalData) -> Result<String, DynamoError> {
+    match item {
+        MultimodalData::RawUrl(source) => validate_media_url(source),
+        MultimodalData::Url(url) => validate_media_url(String::from(url)),
+        other => media_source(&other).map(str::to_owned),
+    }
+}
+
+fn validate_media_url<S: AsRef<str>>(source: S) -> Result<S, DynamoError> {
     if ["http://", "https://", "data:"]
         .iter()
-        .any(|scheme| source.starts_with(scheme))
+        .any(|scheme| source.as_ref().starts_with(scheme))
     {
-        Ok(source.to_string())
+        Ok(source)
     } else {
         Err(client::invalid_request(
             "the SGLang sidecar accepts media only as http://, https://, or data: URLs",
@@ -509,7 +614,7 @@ fn kv_hint_to_proto(hint: &KvHint) -> pb::KvHintsEnvelope {
 /// Refuse what SGLang's Generate cannot represent. Empty guided-decoding
 /// constraints are refused too: SGLang's Rust server treats them as unset and
 /// would run unconstrained.
-fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
+pub(crate) fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     // prompt_embeds requests arrive with empty token_ids, so check them first.
     if request.prompt_embeds.is_some() {
         return Err(client::invalid_request(
@@ -532,11 +637,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     {
         return Err(client::invalid_request(
             "media uuids are not supported by SGLang's native Generate RPC",
-        ));
-    }
-    if request.encoder_result.is_some() {
-        return Err(client::invalid_request(
-            "encoder handoff (encoder_result) is not supported by the SGLang sidecar",
         ));
     }
     if request.sampling_options.n.unwrap_or(1) != 1 {
@@ -824,6 +924,14 @@ pub(crate) fn terminal_from_meta(
         }
         FinishKind::Unknown(raw) => (unknown_finish(raw)?, None),
     };
+    // A zero proto3 scalar may be unreported. Leave it to the frontend estimator.
+    let reasoning_tokens = meta.reasoning_tokens.min(u64::from(generated)) as u32;
+    if reasoning_tokens > 0 {
+        completion_usage
+            .completion_tokens_details
+            .get_or_insert_default()
+            .reasoning_tokens = Some(reasoning_tokens);
+    }
     let mut output = output.with_usage(completion_usage);
     output.stop_reason = stop_reason;
     Ok(output)

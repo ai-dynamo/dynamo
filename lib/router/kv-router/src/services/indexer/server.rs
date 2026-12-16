@@ -18,7 +18,7 @@ use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 #[cfg(feature = "metrics")]
 use dynamo_kv_indexer::KvIndexerMetrics;
-use dynamo_kv_indexer::TieredMatchDetails;
+use dynamo_kv_indexer::{LowerTierQueryOptions, TieredMatchDetails, max_reusable_blocks};
 use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::default_routing_group;
@@ -101,6 +101,8 @@ struct RegisterRequest {
     /// are excluded.
     #[serde(default)]
     engine_owned_mm_identity: bool,
+    #[serde(default)]
+    mm_request_cache_scope: bool,
     /// The source sends one remove per block however many times it stored the block
     /// (SGLang), so repeated stores are not counted. Otherwise each store needs its own
     /// remove before the block leaves the index (vLLM).
@@ -192,6 +194,7 @@ async fn register(
             req.block_size,
             req.replay_endpoint,
             req.engine_owned_mm_identity,
+            req.mm_request_cache_scope,
             req.idempotent_stores,
         )
         .await
@@ -303,12 +306,24 @@ fn build_score_response(tiered: &TieredMatchDetails, block_size: u32) -> ScoreRe
 
 /// Run a tiered query and serialize the result, returning the appropriate
 /// HTTP status. Shared between `/query` and `/query_by_hash`.
+///
+/// `max_reusable_blocks` is the most blocks the engine can reuse for the
+/// prompt, for a caller that knows the prompt's length. It caps hybrid
+/// workers only.
 async fn run_tiered_query(
     indexer: &Indexer,
     block_hashes: Vec<LocalBlockHash>,
     block_size: u32,
+    max_reusable_blocks: Option<usize>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match indexer.find_tiered_matches(block_hashes).await {
+    match indexer
+        .find_tiered_matches_with_limit(
+            block_hashes,
+            LowerTierQueryOptions::default(),
+            max_reusable_blocks,
+        )
+        .await
+    {
         Ok(tiered) => (
             StatusCode::OK,
             Json(serde_json::json!(build_score_response(&tiered, block_size))),
@@ -350,7 +365,11 @@ async fn query(State(state): State<Arc<AppState>>, Json(req): Json<QueryRequest>
             ..Default::default()
         },
     );
-    let (status, json) = run_tiered_query(&indexer, block_hashes, block_size).await;
+    // The engine computes the prompt's final token, so it reuses no block
+    // that holds it.
+    let reusable_limit = max_reusable_blocks(req.token_ids.len(), block_size);
+    let (status, json) =
+        run_tiered_query(&indexer, block_hashes, block_size, Some(reusable_limit)).await;
     let mut resp = (status, json).into_response();
     resp.extensions_mut().insert(AccessLogModel(model));
     resp
@@ -397,7 +416,8 @@ async fn query_by_hash(
         .iter()
         .map(|h| LocalBlockHash(*h as u64))
         .collect();
-    let (status, json) = run_tiered_query(&indexer, block_hashes, block_size).await;
+    // Block hashes do not give the prompt's length, so there is no limit.
+    let (status, json) = run_tiered_query(&indexer, block_hashes, block_size, None).await;
     let mut resp = (status, json).into_response();
     resp.extensions_mut().insert(AccessLogModel(model));
     resp
@@ -486,43 +506,53 @@ async fn list_peers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn dump_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(dump_registry(state.registry.index()).await),
-    )
+    match state.registry.dump_with_normalization().await {
+        Ok(dump) => (StatusCode::OK, Json(dump)),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        ),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum PartitionDump {
+    Events {
+        block_size: u32,
+        events: Vec<dynamo_kv_events::event::RouterEvent>,
+    },
+    Error {
+        error: String,
+    },
+}
+
+pub(crate) async fn capture_partition(indexer: &Indexer, block_size: u32) -> PartitionDump {
+    match indexer.dump_events().await {
+        Ok(events) => PartitionDump::Events { block_size, events },
+        Err(error) => PartitionDump::Error {
+            error: error.to_string(),
+        },
+    }
 }
 
 pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value {
-    let all = registry.all_indexers_with_block_size();
-    let mut handles = Vec::with_capacity(all.len());
-
-    for (key, indexer, block_size) in all {
+    let mut handles = Vec::new();
+    for (key, indexer, block_size) in registry.all_indexers_with_block_size() {
         handles.push(tokio::spawn(async move {
-            let events = indexer.dump_events().await;
-            (key, events, block_size)
+            (key, capture_partition(&indexer, block_size).await)
         }));
     }
-
-    let mut result: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut result = HashMap::new();
     for handle in handles {
         match handle.await {
-            Ok((key, Ok(events), block_size)) => {
-                let map_key = format!("{}:{}", key.model_name, key.routing_group);
+            Ok((key, partition)) => {
                 result.insert(
-                    map_key,
-                    serde_json::json!({
-                        "block_size": block_size,
-                        "events": events,
-                    }),
+                    format!("{}:{}", key.model_name, key.routing_group),
+                    partition,
                 );
             }
-            Ok((key, Err(e), _)) => {
-                let map_key = format!("{}:{}", key.model_name, key.routing_group);
-                result.insert(map_key, serde_json::json!({"error": e.to_string()}));
-            }
-            Err(e) => {
-                tracing::warn!("dump task join error: {e}");
-            }
+            Err(error) => tracing::warn!("dump task join error: {error}"),
         }
     }
     serde_json::json!(result)
@@ -752,6 +782,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -766,6 +797,7 @@ mod tests {
                 "other".to_string(),
                 8,
                 None,
+                false,
                 false,
                 false,
             )
@@ -987,6 +1019,7 @@ mod tests {
                 "default".to_string(),
                 4,
                 None,
+                false,
                 false,
                 false,
             )

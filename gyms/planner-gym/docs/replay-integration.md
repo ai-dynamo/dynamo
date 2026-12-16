@@ -21,7 +21,8 @@ runtime behind. The setup script checks the scaling-policy and telemetry APIs.
 2. It calls the selected Arena policy factory with the shared `PlannerConfig`
    and capabilities. The built-in Planner factory constructs Dynamo's native
    `OrchestratorEngineAdapter` with a `VirtualClock`; static, reactive, and KEDA
-   factories implement the same `EngineProtocol`.
+   factories implement the same `EngineProtocol`. The capabilities carry the
+   `max_kv_tokens` of one attention-DP rank, as Dynamo reports it.
 3. It passes the resulting engine to `ReplayPlannerAdapter` and enters the
    adapter as a context manager. For the builtin Planner, Arena loads configured
    predictor-warmup observations and mirrors current Dynamo selection of
