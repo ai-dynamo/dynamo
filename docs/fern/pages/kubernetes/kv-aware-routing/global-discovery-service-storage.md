@@ -5,6 +5,10 @@ title: Global Discovery Service Registration Storage
 subtitle: Keep pool registrations in memory or in a shared DynamoDB table
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 **Experimental.** The Global Discovery Service keeps the registrations that [Pool Relays](pool-relay.md)
 send with `POST /pools`, with every `--pool-discovery` value. With `registrations`, it lists the
 registered pools. With `karmada` or `mcs`, it joins them with the EndpointSlices that Multi-Cluster
