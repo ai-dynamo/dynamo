@@ -4982,11 +4982,13 @@ class InstrumentedScheduler(AsyncScheduler):
             # prompts are built exactly like ground-truth serving prompts
             # (same dataset, same concatenation). The offset keeps these
             # derived chain indices clear of the grid's own chain range.
+            # Synthetic points and power repeats introduce new salts throughout
+            # the sweep, so keep their shuffled orders and tokens local.
             idx = 20_000_000 + (
                 int.from_bytes(hashlib.sha256(seed.encode()).digest()[:4], "big")
                 % 1_000_000
             )
-            return self._kvwarm_chain_token_ids(idx, length)
+            return self._kvwarm_chain_token_ids(idx, length, retain=False)
         rng = random.Random(seed)
         return rng.choices(range(1, vocab_size), k=length)
 
@@ -6653,17 +6655,22 @@ class InstrumentedScheduler(AsyncScheduler):
             self._kvwarm_tok = tok
         return tok
 
-    def _kvwarm_chain_token_ids(self, chain_index: int, depth: int) -> list:
+    def _kvwarm_chain_token_ids(
+        self, chain_index: int, depth: int, *, retain: bool = True
+    ) -> list[int]:
         """Deterministic chain assembly: seed = (content seed, dp_rank, chain);
-        conversation-level shuffle and packing. Per-chain caches grow
-        monotonically -- across generations a chain only extends, never
-        recomputes (prefix-cache hits also require the chain prefix to be
-        byte-stable)."""
-        cache = getattr(self, "_kvwarm_token_cache", None)
-        if cache is None:
-            cache = {}
-            self._kvwarm_token_cache = cache
-        tokens, cursor, order = cache.get(chain_index, ([], 0, None))
+        conversation-level shuffle and packing. Retained real-KV chains extend
+        across generations. Synthetic chains rebuild from the same seed so
+        their prefixes remain identical without retaining per-chain state.
+        """
+        tokens, cursor, order = [], 0, None
+        cache = None
+        if retain:
+            cache = getattr(self, "_kvwarm_token_cache", None)
+            if cache is None:
+                cache = {}
+                self._kvwarm_token_cache = cache
+            tokens, cursor, order = cache.get(chain_index, (tokens, cursor, order))
         if order is None:
             texts = self._kvwarm_load_texts()
             seed = f"content-v1:{self._bench_content_seed}:{self._fpm_dp_rank}:{chain_index}"
@@ -6683,7 +6690,8 @@ class InstrumentedScheduler(AsyncScheduler):
                     f"KVWARM: dataset too small for chain depth {depth} "
                     f"(got {len(tokens)} tokens)"
                 )
-        cache[chain_index] = (tokens, cursor, order)
+        if cache is not None:
+            cache[chain_index] = (tokens, cursor, order)
         return tokens[:depth]
 
     # ------- Ladder plan: derived entirely from the grid + the pool -------

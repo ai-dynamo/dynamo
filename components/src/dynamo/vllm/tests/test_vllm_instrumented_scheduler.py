@@ -5656,23 +5656,37 @@ def test_synthetic_content_pool_windows_share_prefix_across_lengths(monkeypatch)
     assert len(wrapped) == 1_500 and wrapped[:320] == long
 
 
-def test_synthetic_content_chain_mode_routes_through_kvwarm_chains(monkeypatch):
+def test_synthetic_content_chain_mode_preserves_prefix_without_retaining_chains(
+    monkeypatch,
+):
     monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", "sharegpt_chain")
-    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub = _kvwarm_text_stub()
     stub._bench_vocab_size = 1_000
-    stub._fpm_dp_rank = 0
-    seen = []
-    stub._kvwarm_chain_token_ids = lambda idx, depth: (
-        seen.append((idx, depth)) or [7] * depth
+    seed = hashlib.sha256(b"content-v1:0:dp0:salt").digest()
+    chain_index = 20_000_000 + int.from_bytes(seed[:4], "big") % 1_000_000
+    reference = _kvwarm_text_stub()._kvwarm_chain_token_ids(chain_index, 15)
+
+    short = stub._bench_synthetic_token_ids("salt", 6)
+    assert short == reference[:6]
+    assert getattr(stub, "_kvwarm_token_cache", None) is None
+
+    # Synthetic requests must also leave an existing real-KV cache intact.
+    real_prefix = stub._kvwarm_chain_token_ids(0, 6)
+    real_entry = stub._kvwarm_token_cache[0]
+    for i in range(128):
+        stub._bench_synthetic_token_ids(f"other:{i}", 10)
+    assert stub._bench_synthetic_token_ids("salt", 15) == reference
+    assert stub._bench_synthetic_token_ids("salt", 6) == short
+    assert list(stub._kvwarm_token_cache) == [0]
+    assert stub._kvwarm_token_cache[0] is real_entry
+    assert stub._kvwarm_chain_token_ids(0, 15)[:6] == real_prefix
+
+
+def _stub_sharegpt_chain(stub):
+    stub._kvwarm_load_texts = lambda: list(range(1, 65))
+    stub._kvwarm_tokenizer = lambda: SimpleNamespace(
+        encode=lambda text, add_special_tokens=False: [text] * 64
     )
-    out = InstrumentedScheduler._bench_synthetic_token_ids(stub, "salt", 9)
-    assert out == [7] * 9
-    ((idx, depth),) = seen
-    # Derived chain indices stay clear of the grid's own chain range and are
-    # deterministic per seed.
-    assert depth == 9 and 20_000_000 <= idx < 21_000_000
-    InstrumentedScheduler._bench_synthetic_token_ids(stub, "salt", 9)
-    assert seen[1] == (idx, 9)
 
 
 def test_content_pool_is_built_once_and_guards_small_datasets(monkeypatch):
@@ -10213,7 +10227,7 @@ def test_fake_prefix_lookahead_preserves_mixed_zero_and_cached_rows(
     assert len(scheduler._bench_results) == 1
 
 
-@pytest.mark.parametrize("content", ["random", "zeros", "sharegpt"])
+@pytest.mark.parametrize("content", ["random", "zeros", "sharegpt", "sharegpt_chain"])
 @pytest.mark.parametrize("drop", [0, 32])
 def test_real_seed_aligned_zero_kv_repeats_keep_content_and_miss_cache(
     monkeypatch, realseed_prefix_cache, content, drop
@@ -10228,6 +10242,8 @@ def test_real_seed_aligned_zero_kv_repeats_keep_content_and_miss_cache(
         stub._bench_vocab_size = 1
     elif content == "sharegpt":
         stub._bench_prefill_pool = [7] * 4096
+    elif content == "sharegpt_chain":
+        _stub_sharegpt_chain(stub)
     measured = []
     evidence = []
     salts = []
@@ -10250,9 +10266,11 @@ def test_real_seed_aligned_zero_kv_repeats_keep_content_and_miss_cache(
     assert stub._bench_skipped_points == []
     assert [result.point.benchmark_id for result in stub._bench_results] == [11, 12, 13]
     assert measured[0] == measured[1] == measured[2]
-    if content != "random":
+    if content in ("zeros", "sharegpt"):
         expected = 0 if content == "zeros" else 7
         assert all(set(prompt) == {expected} for prompt in measured[0])
+    if content == "sharegpt_chain":
+        assert getattr(stub, "_kvwarm_token_cache", None) is None
     assert evidence[0] == evidence[1] == evidence[2]
     assert len(set(salts)) == 24  # warm and measured requests are all isolated
 
@@ -11166,9 +11184,12 @@ def _prefill_power_stub():
     return stub
 
 
+@pytest.mark.parametrize("content", ["random", "sharegpt_chain"])
 def test_prefill_power_repeat_keeps_prefix_and_salt_with_a_fresh_suffix(
     monkeypatch,
+    content,
 ):
+    monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", content)
     point = BenchmarkPoint(
         point_type="prefill",
         total_prefill_tokens=16,
@@ -11176,6 +11197,8 @@ def test_prefill_power_repeat_keeps_prefix_and_salt_with_a_fresh_suffix(
         batch_size=2,
     )
     stub = _prefill_power_stub()
+    if content == "sharegpt_chain":
+        _stub_sharegpt_chain(stub)
     latency_prompts = [
         stub._bench_synthetic_token_ids(f"latency:slot{slot}", 24) for slot in (0, 1)
     ]
@@ -11205,6 +11228,11 @@ def test_prefill_power_repeat_keeps_prefix_and_salt_with_a_fresh_suffix(
         assert repeat1[:16] == repeat2[:16] == latency[:16]
         assert repeat1[16:] != latency[16:]
         assert repeat1[16:] != repeat2[16:]
+    if content == "sharegpt_chain":
+        for repeat in range(3, 129):
+            window.dispatched = repeat
+            assert stub._bench_power_prefill_requests(point, window)[1] is None
+        assert getattr(stub, "_kvwarm_token_cache", None) is None
 
 
 def test_prefill_power_repeat_cache_miss_reports_prefill_cache_mismatch(
