@@ -47,33 +47,47 @@ struct RequestMeta {
     prompt_tokens: usize,
     routing_tokens: usize,
     prompt_hashes: Vec<u64>,
-    standalone_cached_tokens: usize,
+    // Prefix credit from the session's own history, and the history version it was read
+    // from. Both change under the classifier state lock.
+    standalone_cached_tokens: Cell<usize>,
+    credit_version: Cell<u64>,
     // Prompt and output counts already charged to W, under the classifier state lock.
     accounted_tokens: Cell<(usize, usize)>,
 }
 
 impl RequestMeta {
-    fn token_counts(&self, progress: &RequestProgress, completed: Option<usize>) -> (usize, usize) {
-        // The worker can expand image placeholders. The context total alone cannot
-        // distinguish that expansion from generated tokens.
+    /// Tokens of this prompt the session's own history covers. Walking the prompt's blocks
+    /// costs one lookup per block, so the answer is kept until the session's history changes.
+    fn prefix_credit(
+        &self,
+        session: &str,
+        history: &SessionBlockHistory,
+        block_size: usize,
+    ) -> usize {
+        let version = history.blocks_version(session);
+        if version != self.credit_version.get() {
+            self.standalone_cached_tokens.set(history.cached_tokens(
+                session,
+                &self.prompt_hashes,
+                self.prompt_tokens,
+                block_size,
+            ));
+            self.credit_version.set(version);
+        }
+        self.standalone_cached_tokens.get()
+    }
+
+    /// Logical prompt and output counts, read the same way while the reply streams, at
+    /// completion, and on abort. A retry replaces the streamed output with the suffix it
+    /// replays, so tokens from a discarded attempt are not counted. The context total is not
+    /// used: it never decreases across attempts and includes routing padding.
+    fn token_counts(&self, progress: &RequestProgress) -> (usize, usize) {
+        // The worker can expand image placeholders, so it reports the multimodal prompt
+        // length separately from its output.
         if let Some((prompt, output)) = progress.mm_token_counts() {
             return (prompt.unwrap_or(self.prompt_tokens), output);
         }
-        let context = progress.context_tokens();
-        // Until output overtakes routing padding, the high-water mark hides short replies.
-        let observed = if self.prompt_tokens < self.routing_tokens && context == self.routing_tokens
-        {
-            self.prompt_tokens
-                .saturating_add(progress.output_tokens().len())
-        } else {
-            context
-        };
-        (
-            self.prompt_tokens,
-            observed
-                .max(completed.unwrap_or(0))
-                .saturating_sub(self.prompt_tokens),
-        )
+        (self.prompt_tokens, progress.output_token_count())
     }
 
     fn take_work(&self, (prompt, output): (usize, usize), shared: &SharedState) -> f64 {
@@ -87,7 +101,7 @@ impl RequestMeta {
             let estimate = |p: usize, n| {
                 shared.cost_model.estimate_request_work_secs(
                     p,
-                    self.standalone_cached_tokens,
+                    self.standalone_cached_tokens.get(),
                     p.saturating_add(n),
                     shared.config.prefill_budget,
                 )
@@ -106,7 +120,9 @@ struct RankedAdmissions {
     candidates: Vec<(String, Instant, Option<f64>)>,
     valid_until: Instant,
     alpha_wake: Option<Instant>,
-    resumable: HashSet<LaneKey>,
+    // Queued turns of paused sessions that could resume on some live rank. Room is held for
+    // them only while one heads its lane, which the host answers afresh on each pass.
+    resumable: Vec<(LaneKey, String)>,
     snapshot_id: u64,
 }
 
@@ -125,27 +141,31 @@ impl DuruInnerState {
         self.winner = None;
     }
 
-    fn refresh_cache_credit(&mut self, request_id: &str, block_size: usize) {
-        if let Some(request) = self.ta.requests.get_mut(request_id) {
-            let meta = &mut request.meta;
-            meta.standalone_cached_tokens = self.history.cached_tokens(
-                &request.session_id,
-                &meta.prompt_hashes,
-                meta.prompt_tokens,
-                block_size,
-            );
+    fn refresh_cache_credit(&self, request_id: &str, block_size: usize) {
+        if let Some(request) = self.ta.requests.get(request_id) {
+            request
+                .meta
+                .prefix_credit(&request.session_id, &self.history, block_size);
         }
     }
 
-    // Score one root without scanning other roots.
+    /// A waiting request's live score and, below alpha, when it will reach alpha. Scores one
+    /// root without scanning other roots.
     fn request_score(
         &mut self,
         id: &str,
         shared: &SharedState,
         now: Instant,
         settled: Option<&mut HashSet<String>>,
-    ) -> Option<f64> {
-        let meta = &self.ta.requests.get(id)?.meta;
+    ) -> (Option<f64>, Option<Instant>) {
+        let Some(request) = self.ta.requests.get(id) else {
+            return (None, None);
+        };
+        let cached =
+            request
+                .meta
+                .prefix_credit(&request.session_id, &self.history, shared.block_size);
+        let meta = &request.meta;
         if self.ta.in_flight_requests().len() > 0
             && !settled
                 .as_ref()
@@ -162,19 +182,21 @@ impl DuruInnerState {
                 .map(|request| {
                     request
                         .meta
-                        .take_work(request.meta.token_counts(&request.progress, None), shared)
+                        .take_work(request.meta.token_counts(&request.progress), shared)
                 })
                 .sum::<f64>();
             if work != 0.0 {
                 self.live_u.record_work(&meta.root_id, work, now);
             }
         }
-        self.live_u.effective_score(
+        self.live_u.score_and_alpha_wake(
             &meta.root_id,
             meta.prompt_tokens,
-            meta.standalone_cached_tokens,
+            cached,
             &shared.cost_model,
             shared.config.prefill_budget,
+            shared.config.alpha,
+            now,
         )
     }
 
@@ -182,7 +204,7 @@ impl DuruInnerState {
         for request in self.ta.in_flight_requests() {
             let work = request
                 .meta
-                .take_work(request.meta.token_counts(&request.progress, None), shared);
+                .take_work(request.meta.token_counts(&request.progress), shared);
             if work != 0.0 {
                 self.live_u.record_work(&request.meta.root_id, work, now);
             }
@@ -405,7 +427,8 @@ impl RequestClassifier for DuruClassifier {
                         prompt_hashes,
                         prompt_tokens,
                         routing_tokens: info.isl_tokens(),
-                        standalone_cached_tokens,
+                        standalone_cached_tokens: Cell::new(standalone_cached_tokens),
+                        credit_version: Cell::new(history.blocks_version(&session_id)),
                         accounted_tokens: Cell::new((prompt_tokens, 0)),
                     }
                 })
@@ -417,7 +440,7 @@ impl RequestClassifier for DuruClassifier {
             self.inner
                 .config
                 .backend_priority_scale
-                .and_then(|_| inner.request_score(request_id, &self.inner, now, None))
+                .and_then(|_| inner.request_score(request_id, &self.inner, now, None).0)
         };
 
         if let Some(priority) = self.inner.config.quantize_priority(ingress_score) {
@@ -455,19 +478,15 @@ impl RequestClassifier for DuruClassifier {
             }
             let inner = &mut *inner;
             let terminal = match &event {
-                ClassifyEvent::Completed {
-                    request_id,
-                    context_tokens,
-                    ..
-                } => Some((request_id, *context_tokens, true)),
-                ClassifyEvent::Aborted { request_id, .. } => Some((request_id, None, false)),
+                ClassifyEvent::Completed { request_id, .. } => Some((request_id, true)),
+                ClassifyEvent::Aborted { request_id, .. } => Some((request_id, false)),
                 _ => None,
             };
-            if let Some((id, context_tokens, completed)) = terminal
+            if let Some((id, completed)) = terminal
                 && let Some(request) = inner.ta.requests.get(id)
             {
                 let meta = &request.meta;
-                let counts = meta.token_counts(&request.progress, context_tokens);
+                let counts = meta.token_counts(&request.progress);
                 let remaining = meta.take_work(counts, &self.inner);
                 if remaining != 0.0 {
                     inner.live_u.record_work(&meta.root_id, remaining, now);
@@ -521,6 +540,7 @@ impl DispatchGate for DuruGate {
 
     fn prepare(
         &self,
+        is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
         can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
         let capacities = self.inner.capacity_cache.snapshot();
@@ -545,46 +565,29 @@ impl DispatchGate for DuruGate {
                 // Settle each running request once, even if many siblings are queued.
                 inner.refresh_in_flight_work(&self.inner, now);
                 let mut alpha_wake = None;
-                let mut resumable = HashSet::new();
+                let mut resumable = Vec::new();
                 let mut candidates: Vec<_> = inner
                     .ta
                     .queued_admissions(&capacities)
                     .map(|(id, request, arrival, can_resume)| {
                         let session = request.session_id.as_str();
                         let meta = &request.meta;
-                        let cached = inner.history.cached_tokens(
-                            session,
-                            &meta.prompt_hashes,
-                            meta.prompt_tokens,
-                            self.inner.block_size,
-                        );
-                        let score = inner.live_u.effective_score(
+                        let cached =
+                            meta.prefix_credit(session, &inner.history, self.inner.block_size);
+                        let (score, wake) = inner.live_u.score_and_alpha_wake(
                             &meta.root_id,
                             meta.prompt_tokens,
                             cached,
                             &self.inner.cost_model,
                             config.prefill_budget,
+                            config.alpha,
+                            now,
                         );
-                        if let Some(alpha) = config.alpha
-                            && !DuruPolicy::may_force_admit(Some(alpha), score)
-                        {
-                            let lookahead = self.inner.cost_model.next_five_secs(
-                                meta.prompt_tokens,
-                                cached,
-                                config.prefill_budget,
-                            );
-                            if let Some(at) = inner.live_u.next_alpha_crossing(
-                                &meta.root_id,
-                                lookahead,
-                                alpha,
-                                now,
-                            ) {
-                                alpha_wake =
-                                    Some(alpha_wake.map_or(at, |prev: Instant| prev.min(at)));
-                            }
+                        if let Some(at) = wake {
+                            alpha_wake = Some(alpha_wake.map_or(at, |prev: Instant| prev.min(at)));
                         }
                         if can_resume {
-                            resumable.insert(LaneKey::new(session));
+                            resumable.push((LaneKey::new(session), id.to_owned()));
                         }
                         (id.to_owned(), arrival, score)
                     })
@@ -609,24 +612,37 @@ impl DispatchGate for DuruGate {
             .filter(|at| *at > now)
             .min();
         inner.winner = None;
+        // Only a lane head can dispatch. A paused session's turn behind a head that cannot
+        // resume must not make new sessions leave room for it.
+        let hold_resume_room = ranking
+            .resumable
+            .iter()
+            .any(|(lane, id)| is_lane_head(*lane, id));
         let mut settled = HashSet::new();
         if reused && config.alpha.is_some() {
             inner.live_u.advance(now);
         }
         for (index, (id, _, cached_score)) in ranking.candidates.iter().enumerate().rev() {
+            let Some(lane) = inner
+                .ta
+                .requests
+                .get(id)
+                .map(|request| LaneKey::new(&request.session_id))
+            else {
+                continue;
+            };
+            if !is_lane_head(lane, id) {
+                continue;
+            }
             let mut score = *cached_score;
-            // Running children can move the root's score above or below alpha.
-            // Read their progress once per root so waiting siblings share the same work estimate.
-            if reused && let Some(alpha) = config.alpha {
-                inner.refresh_cache_credit(id, self.inner.block_size);
-                score = inner.request_score(id, &self.inner, now, Some(&mut settled));
-                if !DuruPolicy::may_force_admit(Some(alpha), score)
-                    && let Some(request) = inner.ta.requests.get(id)
-                    && let Some(at) =
-                        inner
-                            .live_u
-                            .next_alpha_crossing(&request.meta.root_id, None, alpha, now)
-                {
+            // Running children can move the root's score above or below alpha, or retry away
+            // all of its work. Keep the cached order, but take the score and its wake from one
+            // live calculation. Read running progress once per root so waiting siblings share
+            // the same work estimate.
+            if reused && config.alpha.is_some() {
+                let (live, wake) = inner.request_score(id, &self.inner, now, Some(&mut settled));
+                score = live;
+                if let Some(at) = wake {
                     hold_until = Some(hold_until.map_or(at, |prev| prev.min(at)));
                 }
             }
@@ -635,23 +651,20 @@ impl DispatchGate for DuruGate {
                 &capacities,
                 now,
                 AdmissionOptions {
-                    use_resume_ceiling_for_new: !ranking.resumable.is_empty(),
+                    use_resume_ceiling_for_new: hold_resume_room,
                     allow_alpha_exception: DuruPolicy::may_force_admit(config.alpha, score),
                     allow_timeout_force: false,
                 },
             );
             match decision {
                 DispatchDecision::Go { target, .. } => {
-                    let Some(request) = inner.ta.requests.get(id) else {
-                        continue;
-                    };
-                    if can_dispatch(LaneKey::new(&request.session_id), id, target) {
+                    if can_dispatch(lane, id, target) {
                         inner.winner =
                             Some((id.clone(), target, config.quantize_priority(score), index));
                         break;
                     }
                     // Capacity changes normally wake the host. A gate-held lane also needs
-                    // a deadline if the winning pin is busy or its turn is still hidden.
+                    // a deadline if the winning pin is busy.
                     hold_until = Some(
                         hold_until.map_or(ranking.valid_until, |at| at.min(ranking.valid_until)),
                     );
@@ -677,12 +690,11 @@ impl DispatchGate for DuruGate {
         let now = Instant::now();
         let mut inner = self.inner.state.lock();
         if inner.ta.is_immediate_admission(id) {
-            inner.refresh_cache_credit(id, self.inner.block_size);
             inner
                 .live_u
                 .set_capacity(self.inner.capacity(&capacities), now);
             let config = &self.inner.config;
-            let score = inner.request_score(id, &self.inner, now, None);
+            let (score, alpha_wake) = inner.request_score(id, &self.inner, now, None);
             let force = DuruPolicy::may_force_admit(config.alpha, score);
             return match inner.ta.check_with_policy(
                 id,
@@ -699,26 +711,13 @@ impl DispatchGate for DuruGate {
                     backend_priority: config.quantize_priority(score),
                 },
                 // A pinned continuation can be held for room outside the ranked queue.
-                DispatchDecision::Hold { until } => {
-                    let alpha_wake = config.alpha.and_then(|alpha| {
-                        let meta = &inner.ta.requests.get(id)?.meta;
-                        let lookahead = self.inner.cost_model.next_five_secs(
-                            meta.prompt_tokens,
-                            meta.standalone_cached_tokens,
-                            config.prefill_budget,
-                        );
-                        inner
-                            .live_u
-                            .next_alpha_crossing(&meta.root_id, lookahead, alpha, now)
-                    });
-                    DispatchDecision::Hold {
-                        until: until
-                            .into_iter()
-                            .chain(alpha_wake)
-                            .min()
-                            .map(|at| at.max(Instant::now() + MIN_RECHECK_DELAY)),
-                    }
-                }
+                DispatchDecision::Hold { until } => DispatchDecision::Hold {
+                    until: until
+                        .into_iter()
+                        .chain(alpha_wake)
+                        .min()
+                        .map(|at| at.max(Instant::now() + MIN_RECHECK_DELAY)),
+                },
             };
         }
         if let Some((winner, target, priority, _)) = &inner.winner
@@ -756,9 +755,8 @@ impl DispatchGate for DuruGate {
             {
                 ranking.candidates.remove(index);
                 if let Some(session) = head.info().session_context() {
-                    ranking
-                        .resumable
-                        .remove(&LaneKey::new(session.session_id()));
+                    let lane = LaneKey::new(session.session_id());
+                    ranking.resumable.retain(|(key, _)| *key != lane);
                 }
             }
             changed && inner.ta.has_queued_requests()
@@ -808,9 +806,8 @@ pub(crate) fn request_classifier_provider(
 
 #[cfg(test)]
 mod tests {
-    use dynamo_kv_router::plugins::testing::{
-        RequestProgressUpdater, classify, classify_request, request_progress_pair,
-    };
+    use dynamo_kv_router::plugins::testing::{classify, classify_request};
+    use dynamo_scheduler::host::RequestLifecycle;
     use std::collections::HashMap;
 
     use super::*;
@@ -1027,6 +1024,84 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn discarded_retry_output_is_not_charged() {
+        check_discarded_retry_output(false).await;
+        check_discarded_retry_output(true).await;
+    }
+
+    async fn check_discarded_retry_output(abort: bool) {
+        use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
+        use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
+        use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
+        use tokio_util::sync::CancellationToken;
+
+        let classifier = test_classifier(DuruConfig::default());
+        let shared = Arc::clone(&classifier.inner);
+        let cancel = CancellationToken::new();
+        let (scheduler, _configs) = local_test_scheduler(
+            HashMap::from([(1, Default::default())]),
+            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            16,
+            cancel.clone(),
+        );
+        assert!(scheduler.install_request_classifier(Box::new(classifier), cancel.clone()));
+        let worker = WorkerWithDpRank::new(1, 0);
+        let prompt = Arc::new(vec![1; 64]);
+        let mut turn = scheduler.begin_request_lifecycle("r").unwrap().unwrap();
+        turn.observe_prompt_tokens(&prompt);
+        turn.observe_context_tokens(prompt.len());
+        let mut request = test_schedule_request(
+            ScheduleMode::TrackedWithLifecycle {
+                request_id: "r".into(),
+            },
+            prompt.len(),
+        );
+        request.session_context = Some(SessionContext::new("s".into(), None, None, None));
+        scheduler.schedule_request_admitted(request).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let check_work = |output| {
+            let mut state = shared.state.lock();
+            state.refresh_in_flight_work(&shared, Instant::now());
+            let work = shared.cost_model.estimate_request_work_secs(
+                prompt.len(),
+                0,
+                prompt.len() + output,
+                shared.config.prefill_budget,
+            );
+            assert!((state.live_u.measured("s").unwrap() * work - 1.0).abs() < 1e-9);
+        };
+
+        // The first attempt streams four tokens, and they are charged while it runs.
+        turn.sent(worker);
+        turn.observe_output_tokens(4);
+        turn.observe_output_token_ids(&[2, 3, 4, 5]);
+        check_work(4);
+
+        // The handoff discards them. The retry replays only the prompt and returns one token.
+        turn.prepare_retry();
+        turn.observe_prompt_tokens(&prompt);
+        turn.observe_context_tokens(prompt.len());
+        turn.sent(worker);
+        turn.observe_output_tokens(1);
+        turn.observe_output_token_ids(&[6]);
+        check_work(1);
+        if abort {
+            turn.abort(None);
+        } else {
+            turn.complete();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.state.lock().ta.requests.contains_key("r") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        check_work(1);
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn multimodal_history_preserves_text_and_stops_at_changed_media() {
         // The last block spans the original prompt and its generated output.
         check_streamed_turn(false, 48, Some((2, 42))).await;
@@ -1115,7 +1190,8 @@ mod tests {
         assert_eq!(
             shared.state.lock().ta.requests["r2"]
                 .meta
-                .standalone_cached_tokens,
+                .standalone_cached_tokens
+                .get(),
             0
         );
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -1138,7 +1214,8 @@ mod tests {
         assert_eq!(
             shared.state.lock().ta.requests["r2"]
                 .meta
-                .standalone_cached_tokens,
+                .standalone_cached_tokens
+                .get(),
             match media {
                 Some((_, 42)) => 48,
                 Some((block, _)) => block * 16,
@@ -1153,13 +1230,68 @@ mod tests {
         SessionContext::new(id.into(), Some("root".into()), None, None)
     }
 
-    async fn start_child(classifier: &mut DuruClassifier, tokens: usize) -> RequestProgressUpdater {
+    /// Captures the progress handle the router creates for a classifier that opts into
+    /// output token IDs, as Duru does.
+    struct ProgressProbe(Arc<Mutex<Option<RequestProgress>>>);
+
+    #[async_trait]
+    impl RequestClassifier for ProgressProbe {
+        fn required_request_inputs(&self) -> RequestInputs {
+            RequestInputs::OUTPUT_TOKENS
+        }
+
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            *self.0.lock() = Some(request.progress().clone());
+            Ok(request)
+        }
+    }
+
+    /// A progress handle with output token history and the lifecycle that writes it. Duru
+    /// reads output counts from that history, which a plain progress pair does not keep.
+    async fn streamed_progress(tokens: usize) -> (RequestProgress, RequestLifecycle) {
+        use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
+        use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
+        use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
+        use tokio_util::sync::CancellationToken;
+
+        let (scheduler, _configs) = local_test_scheduler(
+            HashMap::from([(1, Default::default())]),
+            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            16,
+            CancellationToken::new(),
+        );
+        let captured = Arc::default();
+        assert!(scheduler.install_request_classifier(
+            Box::new(ProgressProbe(Arc::clone(&captured))),
+            CancellationToken::new(),
+        ));
+        let mut lifecycle = scheduler.begin_request_lifecycle("a").unwrap().unwrap();
+        // The router records the prompt first, so a retry can replay it.
+        lifecycle.observe_prompt_tokens(&Arc::new(vec![0; tokens]));
+        scheduler
+            .schedule_request_admitted(test_schedule_request(
+                ScheduleMode::TrackedWithLifecycle {
+                    request_id: "a".into(),
+                },
+                tokens,
+            ))
+            .await
+            .unwrap();
+        let progress = captured.lock().take().unwrap();
+        (progress, lifecycle)
+    }
+
+    async fn start_child(classifier: &mut DuruClassifier, tokens: usize) -> RequestLifecycle {
         classify(
             classifier,
             classify_request(tokens, Some("a"), Some(child("a")), None),
         )
         .unwrap();
-        let (progress, updater) = request_progress_pair(tokens);
+        let (progress, reply) = streamed_progress(tokens).await;
         classifier
             .inner
             .state
@@ -1175,7 +1307,7 @@ mod tests {
                 worker: WorkerWithDpRank::new(1, 0),
             })
             .await;
-        updater
+        reply
     }
 
     #[tokio::test(start_paused = true)]
@@ -1185,7 +1317,7 @@ mod tests {
         config.thunderagent.buffer_per_program = 4000;
         let mut classifier = test_classifier(config);
         let gate = classifier.dispatch_gate().unwrap();
-        let updater = start_child(&mut classifier, 2048).await;
+        let mut reply = start_child(&mut classifier, 2048).await;
         tokio::time::advance(Duration::from_millis(70)).await;
         let b = child("b");
         classify(
@@ -1196,7 +1328,7 @@ mod tests {
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
         // The score exceeds alpha, but the host cannot dispatch yet.
         let mut tried = false;
-        gate.prepare(&mut |_, _, _| {
+        gate.prepare(&|_, _| true, &mut |_, _, _| {
             tried = true;
             false
         });
@@ -1204,15 +1336,59 @@ mod tests {
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
 
         tokio::time::advance(Duration::from_millis(10)).await;
-        updater.update_context_tokens(2049);
-        gate.prepare(&mut |_, _, _| true);
+        reply.observe_output_token_ids(&[0]);
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
         // The cached order is still valid, but U is now 80 / 102.4.
         let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
             panic!("sibling work must prevent forced admission and schedule a recheck");
         };
         assert!(wake > Instant::now() && wake < Instant::now() + Duration::from_millis(90));
         tokio::time::advance(wake - Instant::now()).await;
-        gate.prepare(&mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_ranking_rearms_alpha_when_a_retry_removes_all_work() {
+        // A and B share a root. B needs an alpha exception to dispatch.
+        let mut config = DuruConfig::default();
+        config.thunderagent.buffer_per_program = 5000;
+        let mut classifier = test_classifier(config);
+        let gate = classifier.dispatch_gate().unwrap();
+        let mut reply = start_child(&mut classifier, 64).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        // A's 100 streamed tokens are the root's only work: W = 3.2 + 99 x 15 ms.
+        reply.observe_output_token_ids(&[0; 100]);
+        let b = child("b");
+        classify(
+            &mut classifier,
+            classify_request(64, Some("b"), Some(b.clone()), None),
+        )
+        .unwrap();
+        let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
+            panic!("B is far below alpha and must wait with a wake");
+        };
+        assert!(wake > Instant::now() + Duration::from_secs(1));
+
+        // Within the cached ranking's lifetime, a retry discards all of A's output.
+        tokio::time::advance(Duration::from_millis(10)).await;
+        reply.prepare_retry();
+        reply.observe_prompt_tokens(&Arc::new(vec![0; 64]));
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        // B's score falls back to its 63.2 ms lookahead: U = 30 / 63.2. The wake must follow,
+        // at 63.2 ms of entitlement, rather than the crossing computed from A's old work.
+        let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
+            panic!("B must wait for its alpha crossing");
+        };
+        let after = wake - Instant::now();
+        assert!(
+            after > Duration::from_millis(30) && after < Duration::from_millis(40),
+            "{after:?}"
+        );
+        tokio::time::advance(after).await;
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
         assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
     }
 
@@ -1224,7 +1400,7 @@ mod tests {
         config.thunderagent.buffer_per_program = 5000;
         let mut classifier = test_classifier(config);
         let gate = classifier.dispatch_gate().unwrap();
-        let updater = start_child(&mut classifier, 64).await;
+        let mut reply = start_child(&mut classifier, 64).await;
         tokio::time::advance(Duration::from_millis(10)).await;
         for id in ["b", "c"] {
             classify(
@@ -1236,22 +1412,26 @@ mod tests {
         let b = child("b");
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
         // The initial lookahead gives U = 10 / 63.2, too low to force admission.
-        gate.prepare(&mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
 
         tokio::time::advance(Duration::from_millis(10)).await;
-        updater.update_context_tokens(65);
+        reply.observe_output_token_ids(&[0]);
         // A's first token gives U = 20 / 3.2. Even if A generates more tokens
         // between the checks for B and C, both should qualify in this pass.
         let mut tried = 0;
-        gate.prepare(&mut |_, _, _| {
+        gate.prepare(&|_, _| true, &mut |_, _, _| {
             tried += 1;
-            updater.update_context_tokens(100);
+            if tried == 1 {
+                reply.observe_output_token_ids(&[0; 35]);
+            }
             false
         });
         assert_eq!(tried, 2);
         // The next pass must see the additional work, even with the same cached order.
-        gate.prepare(&mut |_, _, _| panic!("the root no longer qualifies"));
+        gate.prepare(&|_, _| true, &mut |_, _, _| {
+            panic!("the root no longer qualifies")
+        });
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
     }
 
@@ -1263,9 +1443,9 @@ mod tests {
         });
         let gate = classifier.dispatch_gate().unwrap();
         let worker = WorkerWithDpRank::new(1, 0);
-        let updater = start_child(&mut classifier, 64).await;
+        let mut reply = start_child(&mut classifier, 64).await;
         tokio::time::advance(Duration::from_millis(200)).await;
-        updater.update_context_tokens(164);
+        reply.observe_output_token_ids(&[0; 100]);
 
         // A's 100 output tokens make U < 1. Using B's five-step lookahead would force admission.
         let b = child("b");
@@ -1281,7 +1461,7 @@ mod tests {
             Some((1000.0 * expected(100, 0.2)).round() as i32)
         );
         let check = |outputs, elapsed| {
-            gate.prepare(&mut |_, _, _| true);
+            gate.prepare(&|_, _| true, &mut |_, _, _| true);
             let head =
                 DispatchHead::new(Some("b"), Some(&b), 9800, None, "default", Instant::now());
             assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
@@ -1290,11 +1470,14 @@ mod tests {
             assert!((score - expected(outputs, elapsed)).abs() < 1e-9);
         };
         check(100, 0.2);
-        updater.update_context_tokens(169);
+        reply.observe_output_token_ids(&[0; 5]);
         tokio::time::advance(RANKING_TTL).await;
         check(105, 0.3);
         tokio::time::advance(RANKING_TTL).await;
         check(105, 0.4);
+        // The final two tokens arrive with the reply's end. The context total in the
+        // completion event is not read; the streamed output is the only count.
+        reply.observe_output_token_ids(&[0; 2]);
         classifier
             .on_event(ClassifyEvent::Completed {
                 request_id: "a".into(),
@@ -1302,7 +1485,7 @@ mod tests {
                 context_tokens: Some(171),
             })
             .await;
-        gate.prepare(&mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
         let score = classifier
             .inner
             .state
@@ -1323,8 +1506,19 @@ mod tests {
         let request = |id| classify_request(32, Some(id), Some(session.clone()), None);
         classify(&mut classifier, request("first")).unwrap();
         classify(&mut classifier, request("queued")).unwrap();
+        let (progress, mut reply) = streamed_progress(32).await;
+        classifier
+            .inner
+            .state
+            .lock()
+            .ta
+            .requests
+            .get_mut("first")
+            .unwrap()
+            .progress = progress;
 
         tokio::time::advance(Duration::from_secs(2)).await;
+        reply.observe_output_token_ids(&[0; 16]);
         classifier
             .on_event(ClassifyEvent::Completed {
                 request_id: "first".into(),
@@ -1436,7 +1630,7 @@ mod tests {
             "default",
             Instant::now(),
         );
-        gate.prepare(&mut |_, _, _| false);
+        gate.prepare(&|_, _| true, &mut |_, _, _| false);
         let DispatchDecision::Hold { until: Some(at) } = gate.check(&head) else {
             panic!("busy worker must yield a timed hold");
         };
@@ -1466,7 +1660,7 @@ mod tests {
         let a_head = DispatchHead::new(Some("a"), Some(&a), 32, None, "default", t);
         let b_head = DispatchHead::new(Some("b"), Some(&b), 32, None, "default", t);
         let mut probes = Vec::new();
-        gate.prepare(&mut |_, id, _| {
+        gate.prepare(&|_, _| true, &mut |_, id, _| {
             probes.push(id.to_owned());
             id == "b"
         });
@@ -1477,7 +1671,7 @@ mod tests {
             panic!("an ordinary dispatch should not request a full recheck")
         })));
         gate.dispatched(&b_head, Some(WorkerWithDpRank::new(1, 0)));
-        gate.prepare(&mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &mut |_, _, _| true);
         assert!(matches!(gate.check(&a_head), DispatchDecision::Go { .. }));
     }
 

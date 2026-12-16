@@ -528,8 +528,14 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// preference order. The host accepts only the current head with room on its target.
     /// Pass the key used to classify the request and stop at the first accepted candidate.
     /// A readiness probe can run this hook too. Only a dispatch pass wakes the chosen lane.
+    ///
+    /// `is_lane_head(key, request_id)` says whether the request heads its lane now. The queue
+    /// orders each lane, so only its head can dispatch; a request behind it waits even when it
+    /// would fit. Ask it before letting a queued request shape a decision, such as holding
+    /// room for it. The answer can change between passes, so do not cache it.
     fn prepare(
         &self,
+        _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
         _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
     }

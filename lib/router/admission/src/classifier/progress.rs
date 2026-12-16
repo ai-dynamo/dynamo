@@ -204,6 +204,17 @@ impl RequestProgress {
             .filter(|tokens| tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS))
             .map_or_else(Vec::new, |tokens| tokens.output.lock().clone())
     }
+
+    /// Length of [`Self::output_tokens`] without copying the buffer, so it can be polled while
+    /// the reply streams. Retries reconcile it the same way: tokens a discarded attempt
+    /// generated are not counted. Zero when [`RequestInputs::OUTPUT_TOKENS`] was not requested.
+    pub fn output_token_count(&self) -> usize {
+        self.observed
+            .tokens
+            .as_deref()
+            .filter(|tokens| tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS))
+            .map_or(0, |tokens| tokens.output.lock().len())
+    }
 }
 
 impl RequestProgressUpdater {

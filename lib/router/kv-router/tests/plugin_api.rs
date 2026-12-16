@@ -119,10 +119,12 @@ impl RequestClassifier for ContractClassifier {
         impl DispatchGate for Open {
             fn prepare(
                 &self,
+                is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
                 can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {
-                    if can_dispatch(LaneKey::new(lane), request, None) {
+                    let lane = LaneKey::new(lane);
+                    if is_lane_head(lane, request) && can_dispatch(lane, request, None) {
                         break;
                     }
                 }
