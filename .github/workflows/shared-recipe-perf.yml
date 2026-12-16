@@ -256,19 +256,24 @@ jobs:
               --prefix --timestamps --since=1m --tail=20 --ignore-errors || true
             sleep 5
           done
-      - name: Link Datadog inference metrics
+      - name: Link the Datadog Inference view
         if: ${{ always() && steps.datadog-window.outputs.start != '' }}
         continue-on-error: true
         env:
           START_MS: ${{ steps.datadog-window.outputs.start }}
         run: |
           end_ms="$(date +%s)000"
-          scope=$(jq -rn --arg ns "$NAMESPACE" '
-            ("service:dsv4-pro-agg-nightly,kube_cluster_name:gcp-dev-02,kube_namespace:" + $ns) | @uri')
-          url="https://nv-enterprise-products-shared.datadoghq.com/metric/explorer"
-          url+="?start=${START_MS}&end=${end_ms}&paused=true&live=false"
-          url+="&exp_metric=dynamo.frontend.time_to_first_token.seconds&exp_scope=${scope}&exp_agg=avg"
-          printf '\n[Datadog inference metrics for this benchmark](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+          filters="service:dsv4-pro-agg-nightly kube_cluster_name:gcp-dev-02 kube_namespace:$NAMESPACE"
+          query=$(jq -rn --arg filters "$filters" '$filters | @uri')
+          window=$(jq -rn --argjson start "$START_MS" --argjson end "$end_ms" '
+            [($start / 1000 | todateiso8601), ($end / 1000 | todateiso8601)] | join(" to ")')
+          url="https://nv-enterprise-products-shared.datadoghq.com/gpu-monitoring"
+          url+="?mConfigure=false&mPage=inference-monitoring"
+          url+="&start=${START_MS}&end=${end_ms}&paused=true&query=${query}"
+          {
+            printf '\n[Datadog Inference view for this benchmark](%s)\n' "$url"
+            printf '\nRun window (UTC) `%s`\n\nDatadog filters `%s`\n' "$window" "$filters"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Collect logs and perf artifacts
         if: ${{ always() && steps.prepare.outcome == 'success' }}
         timeout-minutes: 5
