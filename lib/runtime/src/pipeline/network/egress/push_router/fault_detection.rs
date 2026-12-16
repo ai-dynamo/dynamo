@@ -137,6 +137,10 @@ where
 {
     /// Report an instance down on this router's client when fault detection is
     /// enabled, matching [`Self::wrap_with_fault_detection`].
+    ///
+    /// As with direct transport failures, [`Client::report_instance_down`](crate::component::Client::report_instance_down)
+    /// removes the instance until the client's next periodic reconciliation
+    /// pass or discovery update rather than tracking a per-report expiry.
     pub fn report_instance_down_if_enabled(&self, instance_id: u64) {
         if !self.fault_detection_enabled {
             return;

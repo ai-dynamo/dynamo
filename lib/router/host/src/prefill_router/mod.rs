@@ -2140,10 +2140,16 @@ mod tests {
         let prefill_ep = ns.component("prefill").unwrap().endpoint("generate");
         let decode_ep = ns.component("decode").unwrap().endpoint("generate");
 
-        let prefill_base = prefill_ep.client().await.unwrap();
+        let prefill_base = prefill_ep
+            .client_with_inhibited_duration(Duration::from_secs(5))
+            .await
+            .unwrap();
         let prefill_client = seed_admitted_client(prefill_base, &prefill_ep, &[101, 202]);
 
-        let decode_base = decode_ep.client().await.unwrap();
+        let decode_base = decode_ep
+            .client_with_inhibited_duration(Duration::from_secs(5))
+            .await
+            .unwrap();
         let decode_client = seed_admitted_client(decode_base, &decode_ep, &[303, 404, 505]);
 
         let prefill_load = RoutingLoadContext::start(
