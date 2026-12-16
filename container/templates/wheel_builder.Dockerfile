@@ -38,7 +38,7 @@ WORKDIR /workspace
 # `COPY --from=wheel_builder /opt/dynamo/rust-licenses` never fails, even for
 # targets that build no wheels. runtime_wheel_builder populates it post-build.
 RUN mkdir -p /opt/dynamo/rust-licenses
-{% if device == "xpu" or device == "cpu" %}
+{% if device in ("xpu", "cpu", "rocm") %}
 # Keep the CA floor in this RUN so its version participates in the layer cache key.
 RUN apt clean && apt-get update -y && \
     apt-get install -y --no-install-recommends --fix-missing \
@@ -101,7 +101,7 @@ RUN apt-get update && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 {% endif %}
 
-{% if device == "xpu" or device == "cpu" %}
+{% if device in ("xpu", "cpu", "rocm") %}
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update -y \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -175,7 +175,7 @@ ENV PROTOC=/usr/local/bin/protoc
 COPY --from=ghcr.io/astral-sh/uv:{{ context.dynamo.uv_version }} /uv /uvx /opt/uv/bin/
 ENV PATH=/opt/uv/bin:${PATH}
 
-{% if device == "xpu" or device == "cpu" %}
+{% if device in ("xpu", "cpu", "rocm") %}
 ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}
 {% else %}
 ENV CUDA_PATH=/usr/local/cuda \
@@ -284,7 +284,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     if [ "$USE_SCCACHE" = "true" ]; then \
         eval $(/tmp/use-sccache.sh setup-env); \
     fi && \
-    if [ "$DEVICE" = "xpu" ] || [ "$DEVICE" = "cpu" ]; then \
+    if [ "$DEVICE" = "xpu" ] || [ "$DEVICE" = "cpu" ]{% if device == "rocm" %} || [ "$DEVICE" = "rocm" ]{% endif %}; then \
     apt-get update -y && apt-get install -y build-essential pkg-config xz-utils git yasm; \
     apt-get clean && rm -rf /var/lib/apt/lists/*; \
     elif [ "$DEVICE" = "cuda" ]; then \

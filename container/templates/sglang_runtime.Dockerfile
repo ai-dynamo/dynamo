@@ -120,17 +120,25 @@ RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')
         find "$CUBINS_DIR" -type d -exec chmod g+rwx {} + ; \
     fi
 
-{% if device == "xpu" %}
-{# XPU runtime: NIXL + UCX are needed for P2P transport on Intel GPUs.
+{% if device in ("xpu", "rocm") %}
+{# XPU/ROCm runtime: NIXL + UCX are needed for P2P transport on non-CUDA GPUs.
    CUDA sglang runtime uses the NIXL wheel from upstream lmsysorg/sglang. #}
+{% if device == "xpu" -%}
 ENV NIXL_PREFIX=/opt/intel/intel_nixl
+{% else -%}
+ENV NIXL_PREFIX=/opt/amd/amd_nixl
+{% endif -%}
 ENV NIXL_LIB_DIR=$NIXL_PREFIX/lib/x86_64-linux-gnu
 ENV NIXL_PLUGIN_DIR=$NIXL_LIB_DIR/plugins
 
 # Copy UCX and NIXL from nixl_builder
 COPY --from=nixl_builder /usr/local/ucx /usr/local/ucx
 COPY --chown=dynamo:0 --from=nixl_builder $NIXL_PREFIX $NIXL_PREFIX
+{% if device == "xpu" -%}
 COPY --chown=dynamo:0 --from=nixl_builder /opt/intel/intel_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
+{%- else -%}
+COPY --chown=dynamo:0 --from=nixl_builder /opt/amd/amd_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
+{%- endif %}
 
 COPY --chown=dynamo:0 --from=nixl_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
 COPY --chown=dynamo:0 --from=nixl_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
@@ -179,6 +187,36 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
         /opt/dynamo/wheelhouse/aisim-*.whl
 
+{% if device == "rocm" -%}
+# ROCm builds NIXL from source in nixl_builder (the upstream lmsysorg/sglang
+# ROCm image ships no NIXL), so install that wheel here for the disaggregated
+# KV transport. LD_LIBRARY_PATH above points at the matching native libs.
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    export PIP_CACHE_DIR=/root/.cache/pip && \
+    pip install --break-system-packages --no-deps \
+        /opt/dynamo/wheelhouse/nixl/nixl_rocm-*.whl
+
+{# On ROCm the framework reaches for `rixl`, not `nixl`. RIXL is not the
+   implementation: this is a name-only namespace re-exporting the upstream
+   nixl_rocm built in nixl_builder. Mirrors the vllm_runtime block. Asserting
+   the re-export keeps a silently-broken KV path from shipping. -#}
+RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" && \
+    mkdir -p "${SITE_PACKAGES}/rixl" && \
+    printf 'from nixl_rocm import *  # noqa: F401,F403\n' > "${SITE_PACKAGES}/rixl/__init__.py" && \
+    printf 'from nixl_rocm._api import *  # noqa: F401,F403\n' > "${SITE_PACKAGES}/rixl/_api.py" && \
+    printf 'from nixl_rocm._bindings import *  # noqa: F401,F403\n' > "${SITE_PACKAGES}/rixl/_bindings.py" && \
+    python3 -c "import importlib.util, sys; \
+sys.exit('nixl_rocm not importable -- check -Dwheel_variant=rocm in nixl_builder') \
+if importlib.util.find_spec('nixl_rocm') is None else None" && \
+    python3 -c "import importlib.util, sys; \
+sys.exit('nixl_cu12 must not be co-installed with nixl_rocm: two NIXL pybind11 \
+extensions in one interpreter abort with \'nixl_thread_sync_t is already registered\'') \
+if importlib.util.find_spec('nixl_cu12') is not None else None" && \
+    python3 -c "from rixl._api import nixl_agent; from nixl_rocm._api import nixl_agent as direct; \
+assert nixl_agent is direct, 'rixl shim does not resolve to nixl_rocm'; \
+print('rixl -> nixl_rocm re-export OK')"
+
+{% endif -%}
 # Install accelerate for diffusion/video worker pipelines (diffusers requires it
 # for enable_model_cpu_offload but the upstream SGLang runtime image omits it)
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
@@ -395,7 +433,7 @@ RUN rm -rf \
         /opt/nvidia/nsight-compute/*/host/target-linux-*/plugins/efa_metrics && \
     [ -z "$(find /usr/local /opt -xdev -type d -name efa_metrics 2>/dev/null)" ]
 
-{% if device in ("cuda", "xpu") %}
+{% if device in ("cuda", "xpu", "rocm") %}
 # Copy the in-tree VP9 ffmpeg from wheel_builder: versioned shared libs
 # (libav*.so*, libsw*.so*) + libvpx + the in-tree CLI binary that imageio targets
 # via IMAGEIO_FFMPEG_EXE. On CUDA the upstream ffmpeg was purged above; the XPU
@@ -429,7 +467,7 @@ RUN python3 -c 'from dynamo.llm import MediaDecoder; assert hasattr(MediaDecoder
 ENV IMAGEIO_FFMPEG_EXE=
 {% endif %}
 
-{% if device != "xpu" %}
+{% if device not in ("xpu", "rocm") %}
 # Add generic UCX aliases beside NIXL's private libraries so native consumers
 # use the same implementation without breaking UCX's $ORIGIN-based core and
 # module lookup. The wheel's auditwheel dependency directory is deliberately
@@ -475,6 +513,10 @@ RUN --mount=type=bind,source=./container/launch_message/runtime.txt,target=/opt/
 RUN chmod 755 /opt/dynamo/.launch_screen && \
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc && \
 {%- if device == "xpu" %}
+    ln -sf /workspace /sgl-workspace/dynamo
+{%- elif device == "rocm" %}
+{#- No nsys on ROCm; mkdir -p because the ROCm sglang base may not ship /sgl-workspace. #}
+    mkdir -p /sgl-workspace && \
     ln -sf /workspace /sgl-workspace/dynamo
 {%- else %}
     ln -s /workspace /sgl-workspace/dynamo && \
@@ -531,6 +573,9 @@ ENV DYNAMO_COMMIT_SHA=${DYNAMO_COMMIT_SHA}
 
 {% if device == "xpu" %}
 CMD ["bash"]
+{% elif device == "rocm" %}
+{# The ROCm sglang base ships no nvidia_entrypoint.sh. -#}
+CMD ["bash", "-c", "source /etc/bash.bashrc && exec bash"]
 {% else %}
 ENTRYPOINT ["/opt/nvidia/nvidia_entrypoint.sh"]
 CMD []
@@ -539,8 +584,12 @@ CMD []
 
 {# Compliance is skipped for dev/local-dev: those images are not shipped (release
    ships runtime/frontend/operator/planner/snapshot-agent), compliance-extract
-   already skips them, and their pre_runtime carries no dynamo venv to scan. #}
-{% if target not in ("dev", "local-dev") %}
+   already skips them, and their pre_runtime carries no dynamo venv to scan.
+   Also skipped for rocm: the third-party accelerator runtime image is not part
+   of an NVIDIA release and its vendored packages are not covered by this
+   policy's overrides. Only the compliance stage is skipped; the final runtime
+   stage below is still emitted. #}
+{% if target not in ("dev", "local-dev") and device != "rocm" %}
 {% include "templates/compliance.Dockerfile" %}
 {% endif %}
 
@@ -556,10 +605,10 @@ FROM pre_runtime AS runtime
 # PyNvVideoCodec cannot import. Ensure the K8s pod/runtimeClass does not drop it.
 ENV NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
 {% endif %}
-{% if target not in ("dev", "local-dev") %}
+{% if target not in ("dev", "local-dev") and device != "rocm" %}
 COPY --from=licenses /legal /legal
 {% endif %}
-{% if device != "xpu" %}
+{% if device not in ("xpu", "rocm") %}
 ENTRYPOINT ["/opt/nvidia/nvidia_entrypoint.sh"]
 CMD []
 {% endif %}

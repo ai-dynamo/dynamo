@@ -131,6 +131,20 @@ vllm:
     # NIXL for the CPU source build.
     nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
+  rocm:
+    # Same image for base and runtime (the xpu precedent). Building NIXL inside the
+    # runtime image guarantees the Python ABI, glibc and ROCm minor match by
+    # construction, and gives nixl_builder the image's ROCm for UCX's --with-rocm.
+    base_image: vllm/vllm-openai-rocm
+    runtime_image: vllm/vllm-openai-rocm
+    base_image_tag: v0.26.0
+    runtime_image_tag: v0.26.0
+    # >=1.3.0 required: -Dwheel_variant was added after v1.1.0, and without
+    # wheel_variant=rocm the module installs as nixl_cu12.
+    nixl_ref: v1.3.2
+    # vLLM-Omni is pinned for the CUDA vLLM release; an empty ref skips it on rocm.
+    vllm_omni_ref: ""
+    # No baseline_sbom: rocm images are unshipped and skip the compliance stages.
   vllm_omni_ref: "v0.34.0"
   enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"
@@ -174,6 +188,18 @@ sglang:
     # NIXL for the SGLang XPU source build. CUDA uses upstream's NIXL.
     nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
+  rocm:
+    # Same image for base and runtime (the xpu precedent) — see vllm.rocm.
+    base_image: lmsysorg/sglang
+    runtime_image: lmsysorg/sglang
+    base_image_tag: v0.5.16-rocm720-mi35x
+    runtime_image_tag: v0.5.16-rocm720-mi35x
+    # This base ships Python 3.10, not the 3.12 default. The NIXL wheel is built
+    # with this interpreter, or it comes out cp312 and will not install here.
+    python_version: "3.10"
+    # >=1.3.0 required for -Dwheel_variant=rocm; see vllm.rocm.
+    nixl_ref: v1.3.2
+    # No baseline_sbom: rocm images are unshipped and skip the compliance stages.
   enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"
   enable_modelexpress: "true"
