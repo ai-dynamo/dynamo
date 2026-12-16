@@ -25,6 +25,8 @@ pub mod responses_truncation;
 mod sglang_mm_prefix_tests;
 mod speculative_prefill;
 pub mod structural_tag;
+#[cfg(all(test, feature = "mm-routing", feature = "media-ffmpeg"))]
+mod video_header_routing_tests;
 pub use structural_tag::structural_tag_parser_names;
 pub mod tool_choice;
 

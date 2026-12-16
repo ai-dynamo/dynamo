@@ -353,6 +353,32 @@ impl DecodedMediaData {
     }
 }
 
+#[cfg(all(test, feature = "mm-routing", feature = "media-ffmpeg"))]
+impl DecodedMediaData {
+    /// What exact video routing reads from the descriptor of this decoded
+    /// video: the frame count, the frame width and height, the source frame
+    /// rate and the time of each frame. For tests that compare it with
+    /// another source of the same facts.
+    pub(crate) fn video_routing_facts(&self) -> Result<(usize, u32, u32, f64, Vec<f64>)> {
+        use dynamo_memory::actions::Slice;
+
+        // SAFETY: `self` owns the storage and nothing writes to it here.
+        let bytes =
+            unsafe { self.data.as_slice().ok() }.context("decoded video has no local payload")?;
+        let (frame_count, width, height) = video_dimensions_from_parts(&self.tensor_info, bytes)?;
+        let Some(DecodedMediaMetadata::Video(metadata)) = &self.tensor_info.metadata else {
+            anyhow::bail!("decoded video metadata is missing");
+        };
+        Ok((
+            frame_count,
+            width,
+            height,
+            metadata.source_fps,
+            metadata.sampled_timestamps.clone(),
+        ))
+    }
+}
+
 // convert Array{N}<u8> to DecodedMediaData
 // TODO: Array1<f32> for audio
 
