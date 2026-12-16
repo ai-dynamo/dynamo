@@ -5,7 +5,20 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::pipeline::error::TwoPartCodecError;
+#[derive(Debug, thiserror::Error)]
+pub enum TwoPartCodecError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Message size {0} exceeds the maximum allowed size of {1} bytes")]
+    MessageTooLarge(usize, usize),
+
+    #[error("Invalid message: {0}")]
+    InvalidMessage(String),
+
+    #[error("Checksum mismatch")]
+    ChecksumMismatch,
+}
 
 #[derive(Clone, Default)]
 pub struct TwoPartCodec {

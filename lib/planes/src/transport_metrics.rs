@@ -7,7 +7,7 @@
 use once_cell::sync::{Lazy, OnceCell};
 use prometheus::{Counter, IntCounterVec, Opts};
 
-use super::prometheus_names::{name_prefix, transport};
+use dynamo_metrics::prometheus_names::{name_prefix, transport};
 
 fn transport_metric_name(suffix: &str) -> String {
     format!("{}_{}", name_prefix::TRANSPORT, suffix)

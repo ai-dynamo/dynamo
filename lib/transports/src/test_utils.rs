@@ -9,12 +9,12 @@ use tempfile::TempDir;
 /// tracing-core's single-dispatcher fast path consults the logging thread's default.
 /// A thread without capture can therefore cache Interest::never for a shared callsite;
 /// retaining a second dispatcher disables that fast path during capture.
-pub(crate) fn tracing_interest_guard() -> tracing::Dispatch {
+pub fn tracing_interest_guard() -> tracing::Dispatch {
     tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
 }
 
 /// Carry execution support without inheriting process-global test configuration.
-pub(crate) struct IsolatedCommand {
+pub struct IsolatedCommand {
     command: Command,
     _tokenizer_cache: TempDir,
 }
@@ -34,7 +34,7 @@ impl DerefMut for IsolatedCommand {
 }
 
 impl IsolatedCommand {
-    pub(crate) fn into_tokio(self) -> IsolatedTokioCommand {
+    pub fn into_tokio(self) -> IsolatedTokioCommand {
         IsolatedTokioCommand {
             command: tokio::process::Command::from(self.command),
             _tokenizer_cache: self._tokenizer_cache,
@@ -42,7 +42,7 @@ impl IsolatedCommand {
     }
 }
 
-pub(crate) struct IsolatedTokioCommand {
+pub struct IsolatedTokioCommand {
     command: tokio::process::Command,
     _tokenizer_cache: TempDir,
 }
@@ -62,12 +62,12 @@ impl DerefMut for IsolatedTokioCommand {
 }
 
 impl IsolatedTokioCommand {
-    pub(crate) async fn output(mut self) -> std::io::Result<Output> {
+    pub async fn output(mut self) -> std::io::Result<Output> {
         self.command.output().await
     }
 }
 
-pub(crate) fn isolated_command(exact_test_name: &str) -> IsolatedCommand {
+pub fn isolated_command(exact_test_name: &str) -> IsolatedCommand {
     let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     // The test owns parser/TLS/HTTP settings; carry only execution support, never credentials.
     command.env_clear();
@@ -102,7 +102,7 @@ pub(crate) fn isolated_command(exact_test_name: &str) -> IsolatedCommand {
 }
 
 /// Keep temporary environment settings out of sibling tests and their cached configuration.
-pub(crate) fn run_isolated(test: &str, env_overrides: &[(&str, &str)]) -> bool {
+pub fn run_isolated(test: &str, env_overrides: &[(&str, &str)]) -> bool {
     const CHILD: &str = "DYNAMO_RUNTIME_ISOLATED_TEST";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return false;
@@ -116,7 +116,7 @@ pub(crate) fn run_isolated(test: &str, env_overrides: &[(&str, &str)]) -> bool {
 }
 
 /// A successful exit can mean that a stale exact-test filter matched no tests.
-pub(crate) fn assert_isolated_success(output: &Output) {
+pub fn assert_isolated_success(output: &Output) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

@@ -205,10 +205,7 @@ impl TcpClient {
         });
 
         // create the stream sender
-        let stream_sender = StreamSender {
-            tx: bytes_tx,
-            prologue,
-        };
+        let stream_sender = StreamSender::new(bytes_tx, prologue);
 
         Ok(stream_sender)
     }

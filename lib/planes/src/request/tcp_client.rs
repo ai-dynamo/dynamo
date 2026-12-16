@@ -11,19 +11,15 @@
 //! large request payloads as Bytes instead of copying them into flattened buffers.
 
 use super::unified_client::{ClientStats, Headers, RequestPlaneClient};
-use crate::error::{DynamoError, ErrorType, match_error_chain};
-use crate::metrics::transport_metrics::{
-    TCP_BYTES_RECEIVED_TOTAL, TCP_BYTES_SENT_TOTAL, TCP_ERRORS_TOTAL,
-};
-use crate::pipeline::network::codec::{
-    TcpRequestFrame, TcpRequestMessage, check_tcp_request_max_message_size,
-};
-use crate::pipeline::network::get_tcp_max_message_size;
+use crate::codec::{TcpRequestFrame, TcpRequestMessage, check_tcp_request_max_message_size};
+use crate::get_tcp_max_message_size;
+use crate::transport_metrics::{TCP_BYTES_RECEIVED_TOTAL, TCP_BYTES_SENT_TOTAL, TCP_ERRORS_TOTAL};
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
+use dynamo_error::{DynamoError, ErrorType, match_error_chain};
 use futures::{StreamExt, future::poll_fn};
 use lru::LruCache;
 use std::collections::VecDeque;
@@ -92,7 +88,7 @@ const WRITE_VECTORED_CHUNKS: usize = 64;
 
 /// Check if latency tracing is enabled via environment
 fn latency_trace_enabled() -> bool {
-    crate::config::env_is_truthy("DYN_TCP_LATENCY_TRACE")
+    dynamo_transports::config::env_is_truthy("DYN_TCP_LATENCY_TRACE")
 }
 
 /// TCP request plane configuration
@@ -399,9 +395,9 @@ fn get_request_plane_tls_connector() -> anyhow::Result<&'static Option<TlsConnec
 /// no client identity). Split out from the `OnceCell` init so the env parsing
 /// can be unit-tested directly.
 fn build_request_plane_tls_connector_from_env() -> anyhow::Result<Option<TlsConnector>> {
-    use crate::config::environment_names::tcp_response_stream::tls as env;
+    use dynamo_transports::config::environment_names::tcp_response_stream::tls as env;
     let ca_cert_path = std::env::var(env::DYN_TCP_TLS_CA_CERT_PATH).ok();
-    let insecure = crate::config::env_is_truthy(env::DYN_TCP_TLS_INSECURE);
+    let insecure = dynamo_transports::config::env_is_truthy(env::DYN_TCP_TLS_INSECURE);
     let client_cert = std::env::var(env::DYN_TCP_TLS_CLIENT_CERT_PATH).ok();
     let client_key = std::env::var(env::DYN_TCP_TLS_CLIENT_KEY_PATH).ok();
     build_request_plane_tls_connector(
@@ -426,7 +422,7 @@ fn build_request_plane_tls_connector(
     if !tls_requested {
         return Ok(None);
     }
-    use crate::config::environment_names::tcp_response_stream::tls as env;
+    use dynamo_transports::config::environment_names::tcp_response_stream::tls as env;
     // Validate the client identity pair before the CA check so a lone cert/key
     // produces the accurate "set both" error rather than a misleading CA error.
     if client_cert.is_some() != client_key.is_some() {
@@ -444,8 +440,12 @@ fn build_request_plane_tls_connector(
             env::DYN_TCP_TLS_INSECURE,
         );
     }
-    let tls_config =
-        crate::tls_utils::client_tls_config(ca_cert_path, insecure, client_cert, client_key)?;
+    let tls_config = dynamo_transports::tls_utils::client_tls_config(
+        ca_cert_path,
+        insecure,
+        client_cert,
+        client_key,
+    )?;
     Ok(Some(TlsConnector::from(std::sync::Arc::new(tls_config))))
 }
 
@@ -493,14 +493,14 @@ impl TcpConnection {
         Self::configure_socket(&stream)?;
 
         let (read_half, write_half): (BoxRead, BoxWrite) = if let Some(connector) = connector {
-            use crate::config::environment_names::tcp_response_stream::tls as env;
+            use dynamo_transports::config::environment_names::tcp_response_stream::tls as env;
             let server_name = match std::env::var(env::DYN_TCP_TLS_SERVER_NAME) {
                 Ok(name) => rustls::pki_types::ServerName::try_from(name)
                     .map_err(|e| anyhow::anyhow!("invalid TLS server name: {e}"))?,
                 Err(_) => rustls::pki_types::ServerName::IpAddress(addr.ip().into()),
             };
             let tls_stream = tokio::time::timeout(
-                crate::tls_utils::handshake_timeout(),
+                dynamo_transports::tls_utils::handshake_timeout(),
                 connector.connect(server_name, stream),
             )
             .await
@@ -850,7 +850,7 @@ impl TcpConnection {
         healthy: Arc<AtomicBool>,
         writer_notify: Arc<tokio::sync::Notify>,
     ) -> Result<()> {
-        use crate::pipeline::network::codec::TcpResponseCodec;
+        use crate::codec::TcpResponseCodec;
 
         let max_message_size = get_tcp_max_message_size();
         let codec = TcpResponseCodec::new(Some(max_message_size));
@@ -1011,12 +1011,12 @@ impl TcpConnection {
 }
 
 fn cannot_connect_error(addr: SocketAddr, error: anyhow::Error) -> anyhow::Error {
-    let cause = crate::error::DynamoError::from(
+    let cause = dynamo_error::DynamoError::from(
         error.into_boxed_dyn_error() as Box<dyn std::error::Error + 'static>
     );
     anyhow::anyhow!(
-        crate::error::DynamoError::builder()
-            .error_type(crate::error::ErrorType::CannotConnect)
+        dynamo_error::DynamoError::builder()
+            .error_type(dynamo_error::ErrorType::CannotConnect)
             .message(format!("TCP connection to {addr} failed"))
             .cause(cause)
             .build()
@@ -1484,7 +1484,7 @@ impl TcpConnectionPool {
     /// addresses, only warms truly new ones.
     fn start_warmup_watcher(
         self: &Arc<Self>,
-        mut instance_rx: tokio::sync::watch::Receiver<Vec<crate::component::Instance>>,
+        mut instance_rx: tokio::sync::watch::Receiver<Vec<crate::request::Instance>>,
         cancel_token: tokio_util::sync::CancellationToken,
     ) {
         let pool = Arc::clone(self);
@@ -1495,7 +1495,7 @@ impl TcpConnectionPool {
             {
                 let instances = instance_rx.borrow_and_update();
                 for inst in instances.iter() {
-                    if let crate::component::TransportType::Tcp(ref addr_str) = inst.transport
+                    if let crate::request::TransportType::Tcp(ref addr_str) = inst.transport
                         && let Ok((sock, _)) = TcpRequestClient::parse_address(addr_str)
                     {
                         known_addrs.insert(sock);
@@ -1519,7 +1519,7 @@ impl TcpConnectionPool {
                         let mut current_addrs = std::collections::HashSet::<SocketAddr>::new();
 
                         for inst in &instances {
-                            if let crate::component::TransportType::Tcp(ref addr_str) = inst.transport
+                            if let crate::request::TransportType::Tcp(ref addr_str) = inst.transport
                                 && let Ok((sock, _)) = TcpRequestClient::parse_address(addr_str)
                             {
                                 current_addrs.insert(sock);
@@ -1683,7 +1683,7 @@ impl TcpRequestClient {
     /// Delegates to `TcpConnectionPool::start_warmup_watcher`.
     pub fn start_warmup(
         &self,
-        instance_rx: tokio::sync::watch::Receiver<Vec<crate::component::Instance>>,
+        instance_rx: tokio::sync::watch::Receiver<Vec<crate::request::Instance>>,
         cancel_token: tokio_util::sync::CancellationToken,
     ) {
         self.pool.start_warmup_watcher(instance_rx, cancel_token);
@@ -1692,7 +1692,7 @@ impl TcpRequestClient {
     /// Parse TCP address from string
     /// Supports formats: "host:port" or "tcp://host:port" or "host:port/endpoint_name"
     /// Returns (SocketAddr, Option<endpoint_name>)
-    pub(crate) fn parse_address(address: &str) -> Result<(SocketAddr, Option<String>)> {
+    pub fn parse_address(address: &str) -> Result<(SocketAddr, Option<String>)> {
         let addr_str = if let Some(stripped) = address.strip_prefix("tcp://") {
             stripped
         } else {
@@ -1786,8 +1786,8 @@ impl RequestPlaneClient for TcpRequestClient {
                 TCP_ERRORS_TOTAL.inc();
                 tracing::warn!("TCP request timeout to {}", addr);
                 Err(anyhow::anyhow!(
-                    crate::error::DynamoError::builder()
-                        .error_type(crate::error::ErrorType::ConnectionTimeout)
+                    dynamo_error::DynamoError::builder()
+                        .error_type(dynamo_error::ErrorType::ConnectionTimeout)
                         .message(format!("TCP request to {addr} timed out"))
                         .build()
                 ))
@@ -1805,7 +1805,7 @@ impl RequestPlaneClient for TcpRequestClient {
 
     fn start_warmup(
         &self,
-        instance_rx: tokio::sync::watch::Receiver<Vec<crate::component::Instance>>,
+        instance_rx: tokio::sync::watch::Receiver<Vec<crate::request::Instance>>,
         cancel_token: tokio_util::sync::CancellationToken,
     ) {
         TcpRequestClient::start_warmup(self, instance_rx, cancel_token);
@@ -1829,8 +1829,8 @@ impl RequestPlaneClient for TcpRequestClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::match_error_chain;
-    use crate::tls_utils::test_certs::{mtls_chain, self_signed_pair};
+    use dynamo_error::match_error_chain;
+    use dynamo_transports::tls_utils::test_certs::{mtls_chain, self_signed_pair};
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::task::{Context, Poll};
@@ -1845,7 +1845,7 @@ mod tests {
     #[tokio::test]
     async fn request_plane_mtls_rejects_untrusted_clients() {
         let (ca, server_cert, server_key, _client_cert, _client_key) = mtls_chain();
-        let server_config = crate::tls_utils::server_tls_config(
+        let server_config = dynamo_transports::tls_utils::server_tls_config(
             server_cert.path(),
             server_key.path(),
             Some(ca.path()),
@@ -1867,7 +1867,8 @@ mod tests {
 
         // No client identity presented.
         let no_identity =
-            crate::tls_utils::client_tls_config(Some(ca.path()), false, None, None).unwrap();
+            dynamo_transports::tls_utils::client_tls_config(Some(ca.path()), false, None, None)
+                .unwrap();
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _ = tokio_rustls::TlsConnector::from(std::sync::Arc::new(no_identity))
             .connect(sni.clone(), stream)
@@ -1875,7 +1876,7 @@ mod tests {
 
         // Client cert signed by an untrusted (self-signed) CA, not the server's.
         let (wrong_cert, wrong_key) = self_signed_pair();
-        let untrusted = crate::tls_utils::client_tls_config(
+        let untrusted = dynamo_transports::tls_utils::client_tls_config(
             Some(ca.path()),
             false,
             Some(wrong_cert.path()),
@@ -2068,9 +2069,9 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(crate::error::match_error_chain(
+        assert!(dynamo_error::match_error_chain(
             err.as_ref(),
-            &[crate::error::ErrorType::CannotConnect],
+            &[dynamo_error::ErrorType::CannotConnect],
             &[],
         ));
         assert!(
@@ -2215,9 +2216,9 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!crate::error::match_error_chain(
+        assert!(!dynamo_error::match_error_chain(
             err.as_ref(),
-            &[crate::error::ErrorType::CannotConnect],
+            &[dynamo_error::ErrorType::CannotConnect],
             &[],
         ));
         assert!(err.to_string().contains("Global connect limiter closed"));
@@ -2257,7 +2258,7 @@ mod tests {
                 break;
             }
 
-            use crate::pipeline::network::codec::TcpResponseMessage;
+            use crate::codec::TcpResponseMessage;
             let encoded = TcpResponseMessage::new(Bytes::from(payload))
                 .encode()
                 .unwrap();
@@ -2305,7 +2306,7 @@ mod tests {
 
         let (cert, key) = self_signed_pair();
         let server_config =
-            crate::tls_utils::server_tls_config(cert.path(), key.path(), None).unwrap();
+            dynamo_transports::tls_utils::server_tls_config(cert.path(), key.path(), None).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2509,7 +2510,7 @@ mod tests {
     // Accept one TLS connection, read a single request-plane frame, and echo its
     // payload back as a response frame. Shared by the TLS and mTLS e2e tests.
     async fn tls_echo_one_request(listener: TcpListener, acceptor: tokio_rustls::TlsAcceptor) {
-        use crate::pipeline::network::codec::TcpResponseMessage;
+        use crate::codec::TcpResponseMessage;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (tcp, _) = listener.accept().await.unwrap();
         let tls = acceptor.accept(tcp).await.expect("server TLS handshake");
@@ -2549,10 +2550,11 @@ mod tests {
         // Self-signed cert (SAN=localhost), trusted as the CA by the client.
         let (cert, key) = self_signed_pair();
         let server_config =
-            crate::tls_utils::server_tls_config(cert.path(), key.path(), None).unwrap();
+            dynamo_transports::tls_utils::server_tls_config(cert.path(), key.path(), None).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
         let client_config =
-            crate::tls_utils::client_tls_config(Some(cert.path()), false, None, None).unwrap();
+            dynamo_transports::tls_utils::client_tls_config(Some(cert.path()), false, None, None)
+                .unwrap();
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
 
         // TLS-wrapped echo server speaking the request-plane wire framing.
@@ -2605,14 +2607,14 @@ mod tests {
         }
 
         let (ca, server_cert, server_key, client_cert, client_key) = mtls_chain();
-        let server_config = crate::tls_utils::server_tls_config(
+        let server_config = dynamo_transports::tls_utils::server_tls_config(
             server_cert.path(),
             server_key.path(),
             Some(ca.path()),
         )
         .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
-        let client_config = crate::tls_utils::client_tls_config(
+        let client_config = dynamo_transports::tls_utils::client_tls_config(
             Some(ca.path()),
             false,
             Some(client_cert.path()),
@@ -2873,7 +2875,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_requests_single_connection() {
-        use crate::pipeline::network::codec::TcpResponseMessage;
+        use crate::codec::TcpResponseMessage;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3102,7 +3104,7 @@ mod tests {
                                             let mut pbuf = vec![0u8; pl];
                                             read_half.read_exact(&mut pbuf).await?;
 
-                                            use crate::pipeline::network::codec::TcpResponseMessage;
+                                            use crate::codec::TcpResponseMessage;
                                             let resp = TcpResponseMessage::new(Bytes::from(pbuf));
                                             let enc = resp.encode()?;
                                             write_half.write_all(&enc).await?;
@@ -3194,7 +3196,7 @@ mod tests {
                             break;
                         }
 
-                        use crate::pipeline::network::codec::TcpResponseMessage;
+                        use crate::codec::TcpResponseMessage;
                         let resp = TcpResponseMessage::new(Bytes::from(pbuf));
                         let enc = resp.encode().unwrap();
                         if write_half.write_all(&enc).await.is_err() {
@@ -3315,15 +3317,21 @@ mod tests {
             handles.push(tokio::spawn(async move { pool.get_connection(addr).await }));
         }
 
-        let mut ok = 0;
+        let mut connected = None;
         for handle in handles {
-            if handle.await.unwrap().is_ok() {
-                ok += 1;
+            if let Ok(connection) = handle.await.unwrap() {
+                connected = Some(connection);
             }
         }
 
-        // All should succeed (one connects, others retry via hot path)
-        assert!(ok > 0, "At least some tasks should get connections");
+        // connect() can finish before the server task polls accept(). Wait for
+        // a reply on the existing connection before reading its accept count.
+        let connection = connected.expect("at least one task should get a connection");
+        let headers = Headers::from([("x-endpoint-path".into(), "test".into())]);
+        connection
+            .send_request(Bytes::from_static(b"ping"), &headers)
+            .await
+            .unwrap();
         assert_eq!(
             conn_count.load(Ordering::SeqCst),
             1,
@@ -3383,7 +3391,7 @@ mod tests {
                                 break;
                             }
 
-                            use crate::pipeline::network::codec::TcpResponseMessage;
+                            use crate::codec::TcpResponseMessage;
                             let resp = TcpResponseMessage::new(Bytes::from(pbuf));
                             let enc = resp.encode().unwrap();
                             if write_half.write_all(&enc).await.is_err() {
@@ -3527,7 +3535,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_warmup_pre_connects_on_instance_discovery() {
-        use crate::component::{Instance, TransportType};
+        use crate::request::{Instance, TransportType};
 
         let (addr, conn_count) = spawn_echo_server().await;
 

@@ -692,7 +692,7 @@ pub struct AddressedPushRouter {
 enum ResponseServer {
     Tcp(Arc<tcp::server::TcpStreamServer>),
     /// QUIC or Velo. Request streams still use `request_callbacks`.
-    Registered(Arc<dyn RegisteredResponsePlane>),
+    Registered(Arc<dyn RegisteredResponsePlane<Arc<dyn AsyncEngineContext>, StreamReceiver>>),
 }
 
 impl AddressedPushRouter {

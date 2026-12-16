@@ -3,6 +3,7 @@
 
 //! Pipeline Error
 //
+#[cfg(feature = "runtime-errors")]
 use async_nats::error::Error as NatsError;
 
 pub use anyhow::{Context, Error, Result, anyhow, anyhow as error, bail, ensure};
@@ -85,45 +86,58 @@ pub enum PipelineError {
     #[error("An endpoint URL must have the format: namespace/component/endpoint")]
     InvalidEndpointFormat,
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Request Error: {0}")]
     NatsRequestError(#[from] NatsError<async_nats::jetstream::context::RequestErrorKind>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Get Stream Error: {0}")]
     NatsGetStreamError(#[from] NatsError<async_nats::jetstream::context::GetStreamErrorKind>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Create Stream Error: {0}")]
     NatsCreateStreamError(#[from] NatsError<async_nats::jetstream::context::CreateStreamErrorKind>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Consumer Error: {0}")]
     NatsConsumerError(#[from] NatsError<async_nats::jetstream::stream::ConsumerErrorKind>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Batch Error: {0}")]
     NatsBatchError(#[from] NatsError<async_nats::jetstream::consumer::pull::BatchErrorKind>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Publish Error: {0}")]
     NatsPublishError(#[from] NatsError<async_nats::client::PublishErrorKind>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Connect Error: {0}")]
     NatsConnectError(#[from] NatsError<async_nats::ConnectErrorKind>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS Subscriber Error: {0}")]
     NatsSubscriberError(#[from] async_nats::SubscribeError),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("Local IP Address Error: {0}")]
     LocalIpAddressError(#[from] local_ip_address::Error),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("Prometheus Error: {0}")]
     PrometheusError(#[from] prometheus::Error),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("Other NATS Error: {0}")]
     NatsError(#[from] Box<dyn std::error::Error + Send + Sync>),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("Two Part Codec Error: {0}")]
     TwoPartCodec(#[from] TwoPartCodecError),
 
     #[error("Serde Json Error: {0}")]
     SerdeJsonError(#[from] serde_json::Error),
 
+    #[cfg(feature = "runtime-errors")]
     #[error("NATS KV Err: {0} for bucket '{1}")]
     KeyValueError(String, String),
 
@@ -132,17 +146,5 @@ pub enum PipelineError {
     ServiceOverloaded(String),
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum TwoPartCodecError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("Message size {0} exceeds the maximum allowed size of {1} bytes")]
-    MessageTooLarge(usize, usize),
-
-    #[error("Invalid message: {0}")]
-    InvalidMessage(String),
-
-    #[error("Checksum mismatch")]
-    ChecksumMismatch,
-}
+#[cfg(feature = "runtime-errors")]
+pub use dynamo_transports::two_part::TwoPartCodecError;

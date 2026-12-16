@@ -485,8 +485,8 @@ impl rustls::client::ResolvesClientCert for ReloadingCertifiedKey {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_certs {
+#[cfg(any(test, feature = "testing"))]
+pub mod test_certs {
     use std::io::Write;
 
     use rcgen::{
@@ -494,8 +494,8 @@ pub(crate) mod test_certs {
     };
     use tempfile::NamedTempFile;
 
-    pub(crate) type IdentityFiles = (NamedTempFile, NamedTempFile);
-    pub(crate) type MtlsChainFiles = (
+    pub type IdentityFiles = (NamedTempFile, NamedTempFile);
+    pub type MtlsChainFiles = (
         NamedTempFile,
         NamedTempFile,
         NamedTempFile,
@@ -509,7 +509,7 @@ pub(crate) mod test_certs {
         file
     }
 
-    pub(crate) fn self_signed_pem() -> (String, String) {
+    pub fn self_signed_pem() -> (String, String) {
         let key_pair = KeyPair::generate().unwrap();
         let cert = CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()
@@ -518,12 +518,12 @@ pub(crate) mod test_certs {
         (cert.pem(), key_pair.serialize_pem())
     }
 
-    pub(crate) fn self_signed_pair() -> IdentityFiles {
+    pub fn self_signed_pair() -> IdentityFiles {
         let (cert, key) = self_signed_pem();
         (write_pem(&cert), write_pem(&key))
     }
 
-    pub(crate) fn mtls_chain() -> MtlsChainFiles {
+    pub fn mtls_chain() -> MtlsChainFiles {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

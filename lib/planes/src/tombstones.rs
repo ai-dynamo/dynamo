@@ -7,33 +7,33 @@ use std::{collections::HashMap, time::Duration};
 
 use tokio::time::Instant;
 
-use crate::discovery::EndpointInstanceId;
+use crate::EndpointInstanceId;
 
 /// Tombstone lifetime. Bridges the `register()` → `associate_instance()`
 /// window (sub-millisecond in practice); 5s bounds the set by recent worker
 /// churn rather than process lifetime, since etcd lease IDs are unique per
 /// restart and never get cleared by an `Added` event for the same identity.
-pub(crate) const TOMBSTONE_TTL: Duration = Duration::from_secs(5);
+pub const TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 
 /// Instances removed from discovery in the last [`TOMBSTONE_TTL`]. They close
 /// the race between `cancel_instance_streams` and a later `associate_instance`
 /// for the same instance. Expired entries are pruned on every insert and lookup.
 #[derive(Default)]
-pub(crate) struct InstanceTombstones(HashMap<EndpointInstanceId, Instant>);
+pub struct InstanceTombstones(HashMap<EndpointInstanceId, Instant>);
 
 impl InstanceTombstones {
-    pub(crate) fn insert(&mut self, instance: &EndpointInstanceId) {
+    pub fn insert(&mut self, instance: &EndpointInstanceId) {
         let now = Instant::now();
         self.prune(now);
         self.0.insert(instance.clone(), now);
     }
 
-    pub(crate) fn contains(&mut self, instance: &EndpointInstanceId) -> bool {
+    pub fn contains(&mut self, instance: &EndpointInstanceId) -> bool {
         self.prune(Instant::now());
         self.0.contains_key(instance)
     }
 
-    pub(crate) fn remove(&mut self, instance: &EndpointInstanceId) {
+    pub fn remove(&mut self, instance: &EndpointInstanceId) {
         self.0.remove(instance);
     }
 

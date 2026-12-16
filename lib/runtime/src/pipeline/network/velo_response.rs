@@ -7,10 +7,9 @@ use anyhow::{Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use futures::Stream;
-use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -25,15 +24,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use velo::{
     InstanceId, PeerInfo, Velo, WorkerAddress,
-    streaming::{
-        AnchorConfig, AutoFlush, ByteItemBuilder, FlushPolicy, MuxConfig, StreamAnchor,
-        StreamAnchorHandle, StreamController, StreamFrame, StreamSender, control::StreamOpenTicket,
-    },
+    streaming::{AnchorConfig, ByteItemBuilder, StreamAnchor, StreamFrame, StreamSender},
 };
 
 use super::{
     ConnectionInfo, RegisteredResponsePlane, RegisteredStream, ResponseStreamPrologue,
-    StreamPrologueError, StreamReceiver, tombstones::InstanceTombstones,
+    StreamPrologueError, StreamReceiver,
 };
 use crate::{
     discovery::EndpointInstanceId,
@@ -41,11 +37,15 @@ use crate::{
     error::{DynamoError, ErrorType},
 };
 
-pub const TRANSPORT_NAME: &str = "velo_response";
-/// A worker reports a version mismatch over the stream it opens, so later
-/// versions must keep `ResponseAddress`'s `version`, `peer_id`,
-/// `peer_address`, `anchor` and `ticket` decodable.
-const VERSION: u32 = 4;
+pub use dynamo_planes::response::velo::TRANSPORT_NAME;
+use dynamo_planes::response::velo::{ResponseAddress, VERSION};
+#[cfg(test)]
+use dynamo_transports::velo::response_mux_config;
+use dynamo_transports::velo::{
+    ResponseTransport, reject_tls_settings, response_heartbeat, response_port,
+};
+#[cfg(test)]
+use velo::streaming::{AutoFlush, FlushPolicy};
 /// Process-wide services, keyed by [`service_key`].
 static PROCESS_SERVICES: LazyLock<
     tokio::sync::Mutex<HashMap<Option<tokio::runtime::Id>, Weak<SharedService>>>,
@@ -62,202 +62,12 @@ pub(crate) fn register_metrics(registry: &crate::MetricsRegistry) {
     registry.add_child_registry(&PROCESS_METRICS.0);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ResponseTransport {
-    Tcp,
-    Ucx,
-}
-
-/// Per-stream credit. A larger window lets busy streams delay a new stream's
-/// first token on the shared connection.
-const RESPONSE_CREDIT_WINDOW: u32 = 32;
-
-/// TCP lanes to each frontend. The frontend reads each lane on its own task,
-/// so a single lane limits a busy worker's throughput.
-const RESPONSE_TCP_LANES: u16 = 4;
-
 /// A restarted frontend returns with a new instance ID, so a worker forgets a
 /// frontend that has had no open stream for this long.
 const PEER_IDLE_TTL: Duration = Duration::from_secs(600);
 const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Per-stream heartbeat, in place of Velo's 5 s. Velo does not report a closed
-/// connection to its streams, so a frontend sees a lost worker only after
-/// three to four missed heartbeats.
-const RESPONSE_HEARTBEAT_MS: u64 = 1_000;
-
-/// Reads the setting `name`, or returns `default` when it is unset.
-fn env_setting<T>(
-    name: &str,
-    default: T,
-    expected: &str,
-    parse: impl FnOnce(&str) -> Option<T>,
-) -> Result<T> {
-    match std::env::var(name) {
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Ok(value) => parse(&value).ok_or_else(|| anyhow::anyhow!("{name} must be {expected}")),
-        Err(error) => bail!("{name}: {error}"),
-    }
-}
-
-fn response_heartbeat() -> Result<Duration> {
-    env_setting(
-        crate::config::environment_names::response_plane::DYN_VELO_RESPONSE_HEARTBEAT_MS,
-        RESPONSE_HEARTBEAT_MS,
-        "a positive integer in milliseconds",
-        |value| value.parse().ok().filter(|ms| *ms > 0),
-    )
-    .map(Duration::from_millis)
-}
-
-fn response_mux_config() -> Result<MuxConfig> {
-    let batch_ms: u64 = env_setting(
-        crate::config::environment_names::response_plane::DYN_VELO_RESPONSE_BATCH_MS,
-        2,
-        "a non-negative integer in milliseconds",
-        |value| value.parse().ok(),
-    )?;
-    Ok(MuxConfig {
-        enabled: true,
-        initial_credit: RESPONSE_CREDIT_WINDOW,
-        flush_policy: FlushPolicy::Auto(AutoFlush {
-            on_admission: batch_ms == 0,
-            max_linger: (batch_ms != 0).then(|| Duration::from_millis(batch_ms)),
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
-}
-
-/// The `DYN_TCP_TLS_*` settings present in this process.
-pub(crate) fn tcp_tls_settings() -> Vec<&'static str> {
-    use crate::config::environment_names::tcp_response_stream::tls::*;
-
-    [
-        DYN_TCP_TLS_CERT_PATH,
-        DYN_TCP_TLS_KEY_PATH,
-        DYN_TCP_TLS_CA_CERT_PATH,
-        DYN_TCP_TLS_CLIENT_CERT_PATH,
-        DYN_TCP_TLS_CLIENT_KEY_PATH,
-        DYN_TCP_TLS_CLIENT_CA_CERT_PATH,
-    ]
-    .into_iter()
-    .filter(|name| std::env::var_os(name).is_some())
-    .chain(crate::config::env_is_truthy(DYN_TCP_TLS_INSECURE).then_some(DYN_TCP_TLS_INSECURE))
-    .collect()
-}
-
-/// Velo has no TLS, so refuse to build a service while TLS is configured
-/// for the TCP planes. A runtime with TLS settings never selects Velo, so
-/// this is reached only when a frontend asks such a worker for Velo.
-fn reject_tls_settings() -> Result<()> {
-    let set = tcp_tls_settings();
-    ensure!(
-        set.is_empty(),
-        "the Velo response plane has no TLS, but {} is set; unset it or use DYN_RESPONSE_PLANE=tcp",
-        set.join(", ")
-    );
-    Ok(())
-}
-
-fn response_port() -> Result<u16> {
-    env_setting(
-        crate::config::environment_names::response_plane::DYN_VELO_RESPONSE_PORT,
-        0,
-        "a port number from 0 to 65535",
-        |value| value.parse().ok(),
-    )
-}
-
-fn tcp_transport(address: SocketAddr) -> Result<velo::transports::tcp::TcpTransport> {
-    velo::transports::tcp::TcpTransportBuilder::new()
-        .bind_addr(address)
-        .lanes(RESPONSE_TCP_LANES)
-        .build()
-}
-
-impl ResponseTransport {
-    fn configured() -> Result<Self> {
-        env_setting(
-            crate::config::environment_names::response_plane::DYN_VELO_RESPONSE_TRANSPORT,
-            Self::Tcp,
-            "tcp or ucx",
-            |value| match value {
-                "tcp" => Some(Self::Tcp),
-                "ucx" => Some(Self::Ucx),
-                _ => None,
-            },
-        )
-    }
-}
-
-/// The frontend's response endpoint, carried in every request.
-#[derive(Serialize, Deserialize)]
-struct ResponseAddress<'a> {
-    version: u32,
-    transport: ResponseTransport,
-    peer_id: InstanceId,
-    /// Base64 of the frontend's `WorkerAddress`, decoded only for a frontend
-    /// the worker has not prepared.
-    peer_address: &'a str,
-    anchor: StreamAnchorHandle,
-    ticket: StreamOpenTicket,
-}
-
-struct Registration {
-    controller: StreamController,
-    done: CancellationToken,
-    instance: Option<EndpointInstanceId>,
-}
-
-impl Registration {
-    fn cancel(&self) {
-        self.done.cancel();
-        self.controller.cancel();
-    }
-}
-
-#[derive(Default)]
-struct Registrations {
-    requests: HashMap<Uuid, Registration>,
-    /// Requests still waiting for their prologue. As on TCP, a request leaves
-    /// this index when its prologue arrives, so worker removal lets it drain.
-    instance_requests: HashMap<EndpointInstanceId, HashSet<Uuid>>,
-    tombstones: InstanceTombstones,
-}
-
-impl Registrations {
-    /// Unlinks an established request from its instance. Returns false when a
-    /// cancellation already removed it.
-    fn accept(&mut self, id: Uuid) -> bool {
-        let Some(registration) = self.requests.get_mut(&id) else {
-            return false;
-        };
-        if let Some(instance) = registration.instance.take()
-            && let Some(ids) = self.instance_requests.get_mut(&instance)
-        {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.instance_requests.remove(&instance);
-            }
-        }
-        true
-    }
-
-    fn take(&mut self, id: Uuid) -> Option<Registration> {
-        let registration = self.requests.remove(&id)?;
-        if let Some(instance) = &registration.instance
-            && let Some(ids) = self.instance_requests.get_mut(instance)
-        {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.instance_requests.remove(instance);
-            }
-        }
-        Some(registration)
-    }
-}
+use dynamo_planes::response::velo::ResponseRegistrations;
 
 /// A service on an owned runtime keeps that runtime alive, so all owned
 /// runtimes share one. A service on an External runtime stops with it, so only
@@ -318,7 +128,7 @@ impl RuntimeService {
         };
         tokio::time::sleep(window).await;
         let _ = tokio::time::timeout(headroom, async {
-            while !service.registrations.lock().requests.is_empty() {
+            while !service.registrations.is_empty() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -442,12 +252,11 @@ pub struct VeloResponseService {
     heartbeat: Duration,
     /// This service's `ResponseAddress::peer_address`, encoded once.
     peer_address: String,
-    registrations: Mutex<Registrations>,
+    registrations: ResponseRegistrations,
     /// Frontends this worker serves, by instance ID. Idle ones are evicted.
     prepared_peers: dashmap::DashMap<velo::InstanceId, Arc<PreparedPeer>>,
     started: tokio::time::Instant,
     stop_sweep: CancellationToken,
-    closing: AtomicBool,
     closed: OnceCell<()>,
 }
 
@@ -472,35 +281,17 @@ impl VeloResponseService {
 
     async fn new(transport: ResponseTransport, address: SocketAddr) -> Result<Arc<Self>> {
         let heartbeat = response_heartbeat()?;
-        let mut builder = Velo::builder()
-            .metrics(PROCESS_METRICS.1.clone())
-            .mux_only()
-            .messenger_mux(response_mux_config()?)?;
-        if transport == ResponseTransport::Ucx {
-            // Added first, so Velo prefers UCX for every peer that has it.
-            #[cfg(all(target_os = "linux", feature = "velo-ucx"))]
-            {
-                builder = builder.add_transport(Arc::new(
-                    velo::transports::ucx::UcxTransportBuilder::new().build()?,
-                ));
-            }
-            #[cfg(not(all(target_os = "linux", feature = "velo-ucx")))]
-            bail!("Velo UCX responses require a Linux build with the velo-ucx feature");
-        }
-        // Every service also has TCP, so a worker configured for another
-        // transport can still open the stream and report the mismatch.
-        builder = builder.add_transport(Arc::new(tcp_transport(address)?));
-        let velo = builder.build().await?;
+        let velo =
+            dynamo_transports::velo::open(transport, address, PROCESS_METRICS.1.clone()).await?;
         let service = Arc::new(Self {
             peer_address: BASE64.encode(velo.peer_info().worker_address().as_bytes()),
             velo,
             transport,
             heartbeat,
-            registrations: Mutex::new(Registrations::default()),
+            registrations: ResponseRegistrations::default(),
             prepared_peers: dashmap::DashMap::new(),
             started: tokio::time::Instant::now(),
             stop_sweep: CancellationToken::new(),
-            closing: AtomicBool::new(false),
             closed: OnceCell::new(),
         });
         let weak = Arc::downgrade(&service);
@@ -552,16 +343,8 @@ impl VeloResponseService {
     async fn shutdown(&self) {
         self.closed
             .get_or_init(|| async {
-                self.closing.store(true, Ordering::Release);
+                self.registrations.close();
                 self.stop_sweep.cancel();
-                let requests = {
-                    let mut state = self.registrations.lock();
-                    state.instance_requests.clear();
-                    std::mem::take(&mut state.requests)
-                };
-                for registration in requests.into_values() {
-                    registration.cancel();
-                }
                 // Bound the drain to five seconds, then await transport close.
                 self.velo
                     .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(5)))
@@ -576,7 +359,7 @@ impl VeloResponseService {
         defer_cancellation_until_prologue: bool,
     ) -> Result<RegisteredStream<StreamReceiver>> {
         ensure!(
-            !self.closing.load(Ordering::Acquire),
+            !self.registrations.is_closing(),
             "Velo response service is shut down"
         );
         // Item 0 is the JSON prologue; later items are response data. The
@@ -603,20 +386,8 @@ impl VeloResponseService {
         };
         let id = Uuid::new_v4();
         let done = CancellationToken::new();
-        let mut registrations = self.registrations.lock();
-        ensure!(
-            !self.closing.load(Ordering::Acquire),
-            "Velo response service is shut down"
-        );
-        registrations.requests.insert(
-            id,
-            Registration {
-                controller: controller.clone(),
-                done: done.clone(),
-                instance: None,
-            },
-        );
-        drop(registrations);
+        self.registrations
+            .insert(id, controller.clone(), done.clone())?;
         tracing::debug!(context_id = %context.id(), registration_id = %id, "Registered Velo response stream");
         let lease = ResponseLease {
             service: self.clone(),
@@ -680,7 +451,7 @@ impl VeloResponseService {
                     return;
                 }
             }
-            if !lease.service.registrations.lock().accept(lease.id) {
+            if !lease.service.registrations.accept(lease.id) {
                 return;
             }
             let receiver = VeloResponseReceiver {
@@ -719,17 +490,11 @@ impl VeloResponseService {
     }
 
     fn remove(&self, id: Uuid) {
-        let registration = self.registrations.lock().take(id);
-        if let Some(registration) = registration {
-            registration.cancel();
-        }
+        self.registrations.cancel_response(id);
     }
 
     fn complete(&self, id: Uuid) {
-        let registration = self.registrations.lock().take(id);
-        if let Some(registration) = registration {
-            registration.done.cancel();
-        }
+        self.registrations.complete(id);
     }
 
     /// `address` is the peer's base64 `WorkerAddress`, decoded only if the peer
@@ -775,7 +540,7 @@ impl VeloResponseService {
         cancellation: Option<prometheus::IntCounter>,
     ) -> Result<VeloResponseSender> {
         ensure!(
-            !self.closing.load(Ordering::Acquire),
+            !self.registrations.is_closing(),
             "Velo response service is shut down"
         );
         ensure!(
@@ -869,7 +634,7 @@ impl VeloResponseService {
 }
 
 #[async_trait::async_trait]
-impl RegisteredResponsePlane for VeloResponseService {
+impl RegisteredResponsePlane<Arc<dyn AsyncEngineContext>, StreamReceiver> for VeloResponseService {
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
@@ -879,48 +644,19 @@ impl RegisteredResponsePlane for VeloResponseService {
     }
 
     async fn associate_instance(&self, id: Uuid, instance: &EndpointInstanceId) -> bool {
-        let mut state = self.registrations.lock();
-        if state.tombstones.contains(instance) {
-            let registration = state.take(id);
-            drop(state);
-            if let Some(registration) = registration {
-                registration.cancel();
-            }
-            return false;
-        }
-        if let Some(request) = state.requests.get_mut(&id) {
-            debug_assert!(request.instance.is_none(), "registration associated twice");
-            request.instance = Some(instance.clone());
-            state
-                .instance_requests
-                .entry(instance.clone())
-                .or_default()
-                .insert(id);
-        }
-        true
+        self.registrations.associate_instance(id, instance)
     }
 
     async fn cancel_response(&self, id: Uuid) {
-        self.remove(id);
+        self.registrations.cancel_response(id);
     }
 
     async fn cancel_instance_streams(&self, instance: &EndpointInstanceId) -> usize {
-        let registrations = {
-            let mut state = self.registrations.lock();
-            state.tombstones.insert(instance);
-            let ids = state.instance_requests.remove(instance).unwrap_or_default();
-            ids.into_iter()
-                .filter_map(|id| state.requests.remove(&id))
-                .collect::<Vec<_>>()
-        };
-        for registration in &registrations {
-            registration.cancel();
-        }
-        registrations.len()
+        self.registrations.cancel_instance_streams(instance)
     }
 
     async fn clear_instance_tombstone(&self, instance: &EndpointInstanceId) {
-        self.registrations.lock().tombstones.remove(instance);
+        self.registrations.clear_instance_tombstone(instance);
     }
 }
 
@@ -1146,7 +882,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(tokio::net::TcpStream::connect(address).await.is_err());
-                assert!(service.registrations.lock().requests.is_empty());
+                assert!(service.registrations.is_empty());
                 assert!(
                     service
                         .register_response(EngineContext::new(()).context(), false)
@@ -1544,7 +1280,7 @@ mod tests {
                 .register_response(EngineContext::new(()).context(), false)
                 .unwrap();
             let id = registered.registration_id().unwrap();
-            let done = consumer.registrations.lock().requests[&id].done.clone();
+            let done = consumer.registrations.completion(id).unwrap();
             let cancelled_before = cancellation_operations();
             let mut sender = producer
                 .sender(

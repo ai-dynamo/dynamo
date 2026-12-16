@@ -867,16 +867,8 @@ impl DistributedRuntime {
         Ok(nats_client.client().publish(subject, payload).await?)
     }
 
-    /// TODO: This is a temporary KV router measure for component/component.rs EventSubscriber impl for
-    /// Component, to allow it to subscribe to NATS. KV Router is the only user.
-    pub(crate) async fn kv_router_nats_subscribe(
-        &self,
-        subject: String,
-    ) -> Result<async_nats::Subscriber> {
-        let Some(nats_client) = self.nats_client.as_ref() else {
-            anyhow::bail!("KV router's EventSubscriber requires NATS");
-        };
-        Ok(nats_client.client().subscribe(subject).await?)
+    pub(crate) fn event_nats_client(&self) -> Option<transports::nats::Client> {
+        self.nats_client.clone()
     }
 
     /// TODO (karenc): This is a temporary KV router measure for worker query requests.

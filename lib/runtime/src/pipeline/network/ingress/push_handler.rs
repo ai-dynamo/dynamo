@@ -602,34 +602,30 @@ struct ParsedRequest<Req> {
 /// open, `segment.generate`, prologue, pump — lives in
 /// [`Ingress::handle_payload_shared`] below.
 #[async_trait]
-trait IngressDispatch: Send + Sync {
-    type Request: PipelineIO;
-
+trait IngressDispatch<T, U: Data, Adapter>: PipelineIO + Sync + Sized {
     async fn parse_and_build_request(
-        &self,
+        ingress: &Ingress<Self, ManyOut<U>, Adapter>,
         control_msg: RequestControlMessage,
         data: Option<Bytes>,
-    ) -> Result<ParsedRequest<Self::Request>, PipelineError>;
+    ) -> Result<ParsedRequest<Self>, PipelineError>;
 }
 
 #[async_trait]
-impl<T, U, Adapter> IngressDispatch for Ingress<SingleIn<T>, ManyOut<U>, Adapter>
+impl<T, U, Adapter> IngressDispatch<T, U, Adapter> for SingleIn<T>
 where
     T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
     U: Data + std::fmt::Debug,
     Adapter: IngressRequestDecoder<T> + Send + Sync + 'static,
 {
-    type Request = SingleIn<T>;
-
     async fn parse_and_build_request(
-        &self,
+        ingress: &Ingress<Self, ManyOut<U>, Adapter>,
         control_msg: RequestControlMessage,
         data: Option<Bytes>,
     ) -> Result<ParsedRequest<SingleIn<T>>, PipelineError> {
         // The unary path carries the request body in the data half; a
         // header-only envelope means the sender used the bidirectional shape.
         let data = data.ok_or_else(|| {
-            if let Some(m) = self.metrics() {
+            if let Some(m) = ingress.metrics() {
                 m.error_counter
                     .with_label_values(&[work_handler::error_types::INVALID_MESSAGE])
                     .inc();
@@ -639,12 +635,12 @@ where
             ))
         })?;
         let payload_codec = control_msg.payload_codec;
-        let request_t: T = self
+        let request_t: T = ingress
             .payload_adapter
             .decode_request(payload_codec, data)
             .await
             .inspect_err(|_| {
-                if let Some(m) = self.metrics() {
+                if let Some(m) = ingress.metrics() {
                     m.error_counter
                         .with_label_values(&[work_handler::error_types::DESERIALIZATION])
                         .inc();
@@ -671,16 +667,14 @@ where
 }
 
 #[async_trait]
-impl<T, U, Adapter> IngressDispatch for Ingress<ManyIn<T>, ManyOut<U>, Adapter>
+impl<T, U, Adapter> IngressDispatch<T, U, Adapter> for ManyIn<T>
 where
     T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
     U: Data + std::fmt::Debug,
     Adapter: IngressRequestDecoder<T> + Send + Sync + 'static,
 {
-    type Request = ManyIn<T>;
-
     async fn parse_and_build_request(
-        &self,
+        ingress: &Ingress<Self, ManyOut<U>, Adapter>,
         control_msg: RequestControlMessage,
         data: Option<Bytes>,
     ) -> Result<ParsedRequest<ManyIn<T>>, PipelineError> {
@@ -689,7 +683,7 @@ where
         // dialed in. A data payload means the sender used the unary wire
         // shape; reject it.
         if data.is_some() {
-            if let Some(m) = self.metrics() {
+            if let Some(m) = ingress.metrics() {
                 m.error_counter
                     .with_label_values(&[work_handler::error_types::INVALID_MESSAGE])
                     .inc();
@@ -700,7 +694,7 @@ where
         }
 
         if !matches!(control_msg.request_type, RequestType::ManyIn) {
-            if let Some(m) = self.metrics() {
+            if let Some(m) = ingress.metrics() {
                 m.error_counter
                     .with_label_values(&[work_handler::error_types::INVALID_MESSAGE])
                     .inc();
@@ -739,7 +733,7 @@ where
         )
         .await
         .map_err(|e| {
-            if let Some(m) = self.metrics() {
+            if let Some(m) = ingress.metrics() {
                 m.error_counter
                     .with_label_values(&[work_handler::error_types::RESPONSE_STREAM])
                     .inc();
@@ -753,7 +747,7 @@ where
         // header-only.
         let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<T>(8);
         let forwarder_ctx = context_arc.clone();
-        let payload_adapter = self.payload_adapter.clone();
+        let payload_adapter = ingress.payload_adapter.clone();
         tokio::spawn(async move {
             let mut rx = request_stream_recv.rx;
             while let Some(bytes) = rx.recv().await {
@@ -815,7 +809,8 @@ where
         mut publisher: P,
     ) -> Result<(), PipelineError>
     where
-        Self: IngressDispatch<Request = Req>,
+        Req: crate::pipeline::RequestInput,
+        Req: IngressDispatch<Req::Item, U, Adapter>,
         P: ResponsePublisher,
     {
         let request_context = request.context();
@@ -948,7 +943,8 @@ where
         request_id: Option<String>,
     ) -> Result<(), PipelineError>
     where
-        Self: IngressDispatch<Request = Req>,
+        Req: crate::pipeline::RequestInput,
+        Req: IngressDispatch<Req::Item, U, Adapter>,
     {
         // Outer band for one request's entire time inside the worker, from wire
         // arrival to terminal frame. Held across awaits, hence a start/end range.
@@ -1002,7 +998,7 @@ where
             response_connection_info,
             frontend_send_ts_ns,
             payload_codec,
-        } = self.parse_and_build_request(control_msg, data).await?;
+        } = Req::parse_and_build_request(self, control_msg, data).await?;
         drop(nvtx_parse);
 
         // Compute network transit time (T2 - T1) using cross-process wall-clock timestamps
@@ -1156,47 +1152,12 @@ where
 }
 
 #[async_trait]
-impl<T, U, Adapter> PushWorkHandler for Ingress<SingleIn<T>, ManyOut<U>, Adapter>
+impl<Req, U, Adapter> PushWorkHandler for Ingress<Req, ManyOut<U>, Adapter>
 where
-    T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
+    Req: PipelineIO + Sync + crate::pipeline::RequestInput,
     U: Data + std::fmt::Debug,
-    Adapter: IngressPayloadAdapter<T, U> + Send + Sync + 'static,
-{
-    fn bind_endpoint(&self, endpoint: &crate::component::Endpoint) {
-        self.bind_endpoint_config(endpoint);
-    }
-
-    fn add_metrics(
-        &self,
-        endpoint: &crate::component::Endpoint,
-        metrics_labels: Option<&[(&str, &str)]>,
-    ) -> Result<()> {
-        // Call the inherent `Ingress::add_metrics`, not this trait method.
-        Ingress::add_metrics(self, endpoint, metrics_labels)
-    }
-
-    fn set_endpoint_health_check_notifier(&self, notifier: Arc<tokio::sync::Notify>) -> Result<()> {
-        self.endpoint_health_check_notifier
-            .set(notifier)
-            .map_err(|_| anyhow::anyhow!("Endpoint health check notifier already set"))?;
-        Ok(())
-    }
-
-    async fn handle_payload(
-        &self,
-        payload: Bytes,
-        request_id: Option<String>,
-    ) -> Result<(), PipelineError> {
-        self.handle_payload_shared(payload, request_id).await
-    }
-}
-
-#[async_trait]
-impl<T, U, Adapter> PushWorkHandler for Ingress<ManyIn<T>, ManyOut<U>, Adapter>
-where
-    T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
-    U: Data + std::fmt::Debug,
-    Adapter: IngressPayloadAdapter<T, U> + Send + Sync + 'static,
+    Adapter: IngressPayloadAdapter<Req::Item, U> + Send + Sync + 'static,
+    Req: IngressDispatch<Req::Item, U, Adapter>,
 {
     fn bind_endpoint(&self, endpoint: &crate::component::Endpoint) {
         self.bind_endpoint_config(endpoint);
@@ -1635,7 +1596,7 @@ mod tests {
         // Capacity covers every content frame, so a send only fails once the
         // receiver is gone — never merely because the channel is full.
         let (tx, mut rx) = tokio::sync::mpsc::channel(content_frames + 8);
-        let publisher = StreamSender { tx, prologue: None };
+        let publisher = StreamSender::new(tx, None);
 
         let ctx = Context::new(serde_json::json!({}));
         let engine_ctx = ctx.context();
@@ -1755,7 +1716,7 @@ mod tests {
 
         let content_frames = 3;
         let (tx, mut rx) = tokio::sync::mpsc::channel(content_frames + 8);
-        let publisher = StreamSender { tx, prologue: None };
+        let publisher = StreamSender::new(tx, None);
 
         let ctx = Context::new(serde_json::json!({}));
         let content: Vec<TestResponse> = (0..content_frames)
@@ -1820,7 +1781,7 @@ mod tests {
 
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let _rx = receiver_alive.then_some(rx);
-        let publisher = StreamSender { tx, prologue: None };
+        let publisher = StreamSender::new(tx, None);
 
         let ctx = Context::new(serde_json::json!({}));
         let engine_ctx = ctx.context();
