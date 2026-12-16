@@ -3,6 +3,8 @@
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +25,12 @@ from dynamo.common.snapshot.restore_context import (
     write_snapshot_restore_context,
 )
 
-pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.gpu_0,
+    pytest.mark.pre_merge,
+    pytest.mark.timeout(60),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -368,3 +375,182 @@ async def test_refresh_snapshot_restore_config_validates_kubernetes_env(
                 event_plane=None,
             ),
         )
+
+
+# Runs in a process of its own, standing in for the restore container's PID 1,
+# so the standby installs its handlers and reaps children there and not in pytest.
+_STANDBY_PREAMBLE = """
+import ctypes, os, signal, sys, time
+from pathlib import Path
+from dynamo.common.snapshot import restore_context as rc
+
+rc._PROC_ROOT = Path("/proc")
+rc._FOLLOW_INTERVAL_S = 0.05
+rc._CHILD_GRACE_S = 1.0
+control = Path(os.environ["{control_env}"])
+go = control / "go"
+# A child that does nothing until the scenario creates the go file.
+WAIT_FOR_GO = f"import os, time\\nwhile not os.path.exists({{str(go)!r}}): time.sleep(0.01)\\n"
+
+def spawn(code):
+    return os.posix_spawn(sys.executable, [sys.executable, "-c", code], os.environ)
+
+def restored(pid):
+    (control / "restore-complete").write_text(f"pid={{pid}}\\n")
+
+def on_reap(hook):
+    # Calls hook(n, reaped) after the standby's n-th reap attempt, which it
+    # makes once per loop after installing its signal handlers.
+    reap, calls = rc._reap_child, []
+    def hooked():
+        calls.append(reap())
+        hook(len(calls), calls[-1])
+        return calls[-1]
+    rc._reap_child = hooked
+
+def follow():
+    code = rc._follow_restored_worker()
+    assert rc._list_children() == [], rc._list_children()
+    sys.exit(code)
+"""
+
+
+def run_standby(tmp_path, scenario):
+    """Run a standby scenario in its own process and return its exit code."""
+    script = _STANDBY_PREAMBLE.format(control_env=SNAPSHOT_CONTROL_DIR_ENV) + scenario
+    env = os.environ | {SNAPSHOT_CONTROL_DIR_ENV: str(tmp_path)}
+    return subprocess.run(
+        [sys.executable, "-c", script], env=env, timeout=30
+    ).returncode
+
+
+def test_standby_forwards_stop_once_worker_handles_it(tmp_path):
+    """A stop that arrives before the worker installs its handler still drains it."""
+    scenario = """
+worker = spawn(WAIT_FOR_GO + "import signal, sys\\n"
+    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(7))\\ntime.sleep(60)\\n")
+restored(worker)
+def hook(n, _):
+    if n == 1:
+        signal.raise_signal(signal.SIGTERM)
+    if n == 3:
+        # The standby has seen the worker without a handler at least once.
+        go.touch()
+on_reap(hook)
+follow()
+"""
+    assert run_standby(tmp_path, scenario) == 7
+
+
+def test_standby_exits_with_worker_status(tmp_path):
+    assert (
+        run_standby(tmp_path, 'restored(spawn("raise SystemExit(3)"))\nfollow()') == 3
+    )
+
+
+def test_standby_ends_for_a_worker_that_exited_before_it_was_named(tmp_path):
+    scenario = """
+worker = spawn("raise SystemExit(3)")
+on_reap(lambda n, reaped: reaped and reaped[0] == worker and restored(worker))
+follow()
+"""
+    assert run_standby(tmp_path, scenario) == 3
+
+
+def test_standby_follows_a_worker_whose_pid_an_earlier_child_had(tmp_path):
+    """Restore keeps the captured PID, which a reaped child may have had."""
+    scenario = """
+worker = spawn(WAIT_FOR_GO + "raise SystemExit(4)")
+reap, earlier = rc._reap_child, [(worker, 9)]
+rc._reap_child = lambda: earlier.pop() if earlier else reap()
+on_reap(lambda n, _: n == 3 and (restored(worker), go.touch()))
+follow()
+"""
+    assert run_standby(tmp_path, scenario) == 4
+
+
+def test_standby_ends_when_the_named_worker_does_not_exist(tmp_path):
+    scenario = """
+gone = spawn("pass")
+os.waitpid(gone, 0)
+restored(gone)
+follow()
+"""
+    assert run_standby(tmp_path, scenario) == 1
+
+
+def test_standby_exits_on_stop_before_restore(tmp_path):
+    scenario = """
+on_reap(lambda n, _: n == 1 and signal.raise_signal(signal.SIGTERM))
+follow()
+"""
+    assert run_standby(tmp_path, scenario) == 0
+
+
+def test_standby_ends_children_the_worker_leaves(tmp_path):
+    """A worker that dies leaving a child behind still ends the Pod."""
+    scenario = """
+# Like PID 1 in a Pod, adopt the worker's orphans (PR_SET_CHILD_SUBREAPER).
+assert ctypes.CDLL(None, use_errno=True).prctl(36, 1) == 0
+# The worker exits only once its child ignores SIGTERM, so ending it takes SIGKILL.
+ignore_stop = (
+    "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "pathlib.Path(sys.argv[1]).touch(); time.sleep(60)"
+)
+worker = spawn(
+    "import subprocess, sys\\n"
+    f"subprocess.Popen([sys.executable, '-c', {ignore_stop!r}, {str(go)!r}])\\n"
+    + WAIT_FOR_GO + "raise SystemExit(5)\\n"
+)
+restored(worker)
+follow()
+"""
+    assert run_standby(tmp_path, scenario) == 5
+
+
+def test_standby_ignores_other_children(tmp_path):
+    """An orphan exiting before the worker appears, and one with a lower PID
+    that outlives it, neither end nor misidentify the worker."""
+    scenario = """
+orphan = spawn("raise SystemExit(9)")
+# The go file names the worker, so roles follow the PIDs the kernel handed out.
+role = WAIT_FOR_GO + (
+    f"import time\\nif int(open({str(go)!r}).read()) != os.getpid(): time.sleep(60)\\n"
+    "raise SystemExit(4)\\n"
+)
+lower, worker = sorted([spawn(role), spawn(role)])
+def hook(n, reaped):
+    if reaped and reaped[0] == orphan:
+        restored(worker)
+        (control / "go.tmp").write_text(str(worker))
+        (control / "go.tmp").rename(go)
+on_reap(hook)
+follow()
+"""
+    assert run_standby(tmp_path, scenario) == 4
+
+
+@pytest.mark.parametrize("sentinel", ["restore-complete", "restore-failed"])
+def test_standby_starts_worker_cold_after_used_restore(monkeypatch, tmp_path, sentinel):
+    """A restarted container must not wait for a restore its Pod already used."""
+    (tmp_path / sentinel).touch()
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(SNAPSHOT_RESTORE_STANDBY_ENV, "1")
+    monkeypatch.setattr(
+        sys, "orig_argv", ["python3", "-m", "dynamo.vllm", "--model", "m"]
+    )
+    calls = []
+
+    def fake_execve(path, argv, env):
+        calls.append((path, argv, env))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(restore_context.os, "execve", fake_execve)
+    with pytest.raises(SystemExit):
+        restore_context.maybe_run_restore_standby_mode()
+    [(path, argv, env)] = calls
+    assert path == sys.executable
+    assert argv == [sys.executable, "-m", "dynamo.vllm", "--model", "m"]
+    assert SNAPSHOT_RESTORE_STANDBY_ENV not in env
+    assert SNAPSHOT_CONTROL_DIR_ENV not in env
+    assert not (tmp_path / SNAPSHOT_RESTORE_CONTEXT_FILE).exists()
