@@ -35,6 +35,8 @@ use crate::model::DiscoveredModel;
 use crate::proto as pb;
 use crate::test_fixtures::*;
 use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
+use pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams;
+use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 
 #[derive(Clone, Default)]
 struct FakeVllm {
@@ -191,18 +193,13 @@ impl pb::inference_server::Inference for FakeVllm {
         let request_kv = request
             .kv
             .as_ref()
-            .and_then(|kv| kv.kv_transfer_params_encoding.clone())
-            .map(|encoding| match encoding {
-                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(value) => {
-                    struct_to_json_v14(value, "vLLM", "kv_transfer_params")
-                        .map_err(|error| Status::invalid_argument(error.to_string()))
-                }
-                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(raw) => {
-                    serde_json::from_str(&raw)
-                        .map_err(|error| Status::invalid_argument(error.to_string()))
-                }
+            .and_then(|kv| match kv.kv_transfer_params_encoding.clone() {
+                Some(KvTransferParams(value)) => Some(value),
+                _ => None,
             })
-            .transpose()?;
+            .map(|value| struct_to_json_v14(value, "vLLM", "kv_transfer_params"))
+            .transpose()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let is_prefill = request_kv
             .as_ref()
             .and_then(|kv| kv.get("do_remote_decode"))
@@ -1743,9 +1740,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             .cloned()
             .expect("downstream request");
         assert_eq!(wire_media(&downstream_wire), expected_media, "{topology}");
-        let Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
-            forwarded_ec_struct,
-        )) = downstream_wire
+        let Some(EcTransferParams(forwarded_ec_struct)) = downstream_wire
             .kv
             .as_ref()
             .and_then(|kv| kv.ec_transfer_params_encoding.clone())
@@ -1791,9 +1786,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             assert_eq!(wire_media(&decode_wire), expected_media);
             let decode_cache = decode_wire.kv.expect("decode cache parameters");
             assert!(decode_cache.kv_transfer_params_encoding.is_some());
-            let Some(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
-                decode_ec_struct,
-            )) = decode_cache.ec_transfer_params_encoding
+            let Some(EcTransferParams(decode_ec_struct)) = decode_cache.ec_transfer_params_encoding
             else {
                 panic!("missing decode EC metadata");
             };
@@ -2604,9 +2597,8 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
 
         let requests = server.service.requests.lock().await;
         let decode_wire = requests.last().unwrap().kv.as_ref().unwrap();
-        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
-            decode_kv_struct,
-        )) = decode_wire.kv_transfer_params_encoding.clone()
+        let Some(KvTransferParams(decode_kv_struct)) =
+            decode_wire.kv_transfer_params_encoding.clone()
         else {
             panic!("missing decode kv_transfer_params");
         };

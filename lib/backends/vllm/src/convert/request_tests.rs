@@ -5,6 +5,8 @@ use super::*;
 use crate::test_fixtures::*;
 use dynamo_backend_common::engine::RoutingHints;
 use dynamo_backend_common::{BackendError, ErrorType, SamplingOptions, StopConditions};
+use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs;
+use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 use serde_json::json;
 
 fn assert_invalid(error: DynamoError) {
@@ -123,9 +125,7 @@ fn plugin_projects_kv_transfer() {
             "kv_transfer_params": {"remote_engine_id": "caller"}
         }));
         let wire = build_generate_request(request, "native".into(), mode).unwrap();
-        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(kv_struct)) =
-            wire.kv.unwrap().kv_transfer_params_encoding
-        else {
+        let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding else {
             panic!("missing kv_transfer_params");
         };
         let kv = struct_to_json_v14(kv_struct, PEER, KV_TRANSFER_PARAMS).unwrap();
@@ -388,9 +388,7 @@ fn native_handoff_ports_and_opaque_payloads_are_preserved() {
                 DisaggregationMode::Decode,
             )
             .unwrap();
-            let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
-                kv_struct,
-            )) = wire.kv.unwrap().kv_transfer_params_encoding
+            let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding
             else {
                 panic!("missing kv_transfer_params");
             };
@@ -421,9 +419,7 @@ fn vllm_extensions_preserve_native_fields() {
     let kv = sent.kv.as_ref().unwrap();
     assert!(kv.bypass_prefix_cache);
     assert_eq!(kv.cache_salt, "dynamo-cache-salt:cache-salt");
-    let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(kv_struct)) =
-        kv.kv_transfer_params_encoding.clone()
-    else {
+    let Some(KvTransferParams(kv_struct)) = kv.kv_transfer_params_encoding.clone() else {
         panic!("missing kv_transfer_params");
     };
     assert_eq!(
@@ -571,9 +567,7 @@ fn reasoning_parser_kwargs_ignore_keys_the_gate_cannot_carry() {
         .unwrap()
         .engine_reasoning_gate
         .unwrap();
-    let Some(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs(kwargs)) =
-        gate.chat_template_kwargs_encoding
-    else {
+    let Some(ChatTemplateKwargs(kwargs)) = gate.chat_template_kwargs_encoding else {
         panic!("missing chat_template_kwargs");
     };
     assert_eq!(
@@ -742,9 +736,7 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
     });
     let wire =
         build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
-    let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(kv_struct)) =
-        wire.kv.unwrap().kv_transfer_params_encoding
-    else {
+    let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding else {
         panic!("missing kv_transfer_params");
     };
     assert_eq!(
@@ -1466,10 +1458,7 @@ fn kv_hints_preserve_u64_hashes_in_json_and_drop_inexact_in_struct() {
     assert_eq!(hints.protocol_version, "0.1");
     assert_eq!(hints.message_id, "msg-123");
     let [a1, a2] = hints.actions.as_slice() else {
-        panic!(
-            "expected both actions in payload_json, got {:?}",
-            hints.actions
-        );
+        panic!("expected a1 and a2, got {:?}", hints.actions);
     };
     assert_eq!((a1.action_id.as_str(), a2.action_id.as_str()), ("a1", "a2"));
     let Some(pb::kv_hint_action::PayloadEncoding::PayloadJson(raw)) = a2.payload_encoding.as_ref()
@@ -1485,10 +1474,7 @@ fn kv_hints_preserve_u64_hashes_in_json_and_drop_inexact_in_struct() {
     let legacy = kv_hint_to_proto_for_mode(hint, DisaggregationMode::Aggregated, false)
         .expect("legacy kv_hints");
     let [action] = legacy.actions.as_slice() else {
-        panic!(
-            "expected only a1 in Struct fallback, got {:?}",
-            legacy.actions
-        );
+        panic!("expected only a1, got {:?}", legacy.actions);
     };
     assert_eq!(action.action_id, "a1");
     let Some(pb::kv_hint_action::PayloadEncoding::Payload(payload)) =

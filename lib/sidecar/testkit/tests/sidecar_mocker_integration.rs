@@ -1532,6 +1532,7 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
 async fn vllm_generation_controls_preserve_values_over_grpc() {
     bounded("vLLM engine generation controls", async {
         use dynamo_vllm::proto as pb;
+        use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs;
         use serde_json::json;
         let controller = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
@@ -1593,16 +1594,8 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             let wire = handle.native_request().expect("native request");
             match control {
                 "reasoning_parser_kwargs" => {
-                    let Some(
-                        pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs(
-                            kwargs,
-                        ),
-                    ) = wire
-                        .engine_reasoning_gate
-                        .as_ref()
-                        .unwrap()
-                        .chat_template_kwargs_encoding
-                        .as_ref()
+                    let gate = wire.engine_reasoning_gate.as_ref().unwrap();
+                    let Some(ChatTemplateKwargs(kwargs)) = &gate.chat_template_kwargs_encoding
                     else {
                         panic!("missing chat_template_kwargs");
                     };
