@@ -148,6 +148,7 @@ The default model is `Qwen/Qwen3-0.6B`. The script declares a GPU requirement of
 | `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
 | `DYN_SYSTEM_PORT_WORKER1` | `8081` | System and metrics port for the corresponding worker. |
 | `DYN_SYSTEM_PORT_WORKER2` | `8082` | System and metrics port for the corresponding worker. |
+| `CUDA_VISIBLE_DEVICES` | `0,1` | Workers use the first and second entries, respectively. Set at least two entries. |
 
 **Command-line flags:** `--enable-otel` enables OpenTelemetry tracing; `--approx` configures the
 corresponding launch option.
@@ -207,6 +208,7 @@ The default model is `Qwen/Qwen3-0.6B`. The script declares a GPU requirement of
 | `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
 | `DYN_SYSTEM_PORT1` | `8081` | System and metrics port for the first worker. |
 | `DYN_SYSTEM_PORT2` | `8082` | System and metrics port for the second worker. |
+| `CUDA_VISIBLE_DEVICES` | `0,1` | Prefill uses the first entry and decode uses the second. Set at least two entries. |
 
 **Command-line flags:** `--enable-otel` enables OpenTelemetry tracing.
 
