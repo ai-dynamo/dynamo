@@ -28,7 +28,36 @@ jobs:
   # ============================================================================
   # SETUP & DETECTION JOBS
   # ============================================================================
+  # Exactly one of these two jobs is approved for a run. The approval workflow
+  # approves the matching environment and rejects the other, and runner
+  # admission checks that the approved environment matches the runner pool.
+  # The rejected job fails, so continue-on-error keeps the run from failing.
+  trust-gate-trusted:
+    runs-on: ubuntu-24.04
+    environment: trusted
+    continue-on-error: true
+    outputs:
+      trusted: ${{ steps.gate.outputs.trusted }}
+    steps:
+      - id: gate
+        run: echo 'trusted=true' >> "$GITHUB_OUTPUT"
+
+  trust-gate-untrusted:
+    runs-on: ubuntu-24.04
+    environment: untrusted
+    continue-on-error: true
+    outputs:
+      trusted: ${{ steps.gate.outputs.trusted }}
+    steps:
+      - id: gate
+        run: echo 'trusted=false' >> "$GITHUB_OUTPUT"
+
   changed-files:
+    needs: [trust-gate-trusted, trust-gate-untrusted]
+    # Nothing runs unless one of the gates was approved.
+    if: >-
+      ${{ !cancelled() && (needs.trust-gate-trusted.outputs.trusted == 'true'
+      || needs.trust-gate-untrusted.outputs.trusted == 'false') }}
     runs-on: ubuntu-24.04
     outputs:
       core: ${{ steps.changes.outputs.core }}
@@ -56,24 +85,8 @@ jobs:
       builder_name: ${{ steps.export-builder-name.outputs.builder_name }}
       run_deploy_tests: ${{ steps.deploy-test-configuration.outputs.enabled }}
       run_multigpu_tests: ${{ steps.multigpu-test-configuration.outputs.enabled }}
-      untrusted: ${{ steps.classify-trust.outputs.untrusted }}
+      untrusted: ${{ needs.trust-gate-trusted.outputs.trusted == 'true' && 'false' || 'true' }}
     steps:
-      # Placeholder until the trusted/untrusted qualifier exists. pull_request
-      # events are untrusted: builds use the untrusted runner, BuildKit service,
-      # ECR repository and sccache bucket, and the jobs that need prod
-      # resources or secrets are skipped. Other events (push to
-      # pull-request/N or main) stay trusted and use the existing runners,
-      # which also keeps them out of the untrusted runner admission policy.
-      - name: Classify event trust
-        id: classify-trust
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            echo 'untrusted=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'untrusted=false' >> "$GITHUB_OUTPUT"
-          fi
       - name: Validate deploy test configuration
         id: deploy-test-configuration
         env:
@@ -190,7 +203,7 @@ jobs:
     steps:
       - name: Check all dependent jobs
         run: |
-          echo '${{ toJson(needs) }}' | jq -e 'to_entries | map(.value.result) | all(. as $result | ["success", "skipped"] | any($result == .))'
+          echo '${{ toJson(needs) }}' | jq -e '.["changed-files"].result == "success" and (to_entries | map(.value.result) | all(. as $result | ["success", "skipped"] | any($result == .)))'
 
   deploy-status-check:
     runs-on: ubuntu-24.04
@@ -232,7 +245,8 @@ jobs:
 
           errors=$(jq -r '
             to_entries[]
-            | select(.value.result != "success" and .value.result != "skipped")
+            | select((.key == "changed-files" and .value.result != "success")
+                     or (.value.result != "success" and .value.result != "skipped"))
             | "::error::Deploy dependency \(.key) finished with result: \(.value.result)"
           ' <<< "$NEEDS_JSON")
           if [[ -n "$errors" ]]; then
@@ -251,7 +265,7 @@ jobs:
     steps:
       - name: Check all dynamo jobs
         run: |
-          echo '${{ toJson(needs) }}' | jq -e 'to_entries | map(.value.result) | all(. as $result | ["success", "skipped"] | any($result == .))'
+          echo '${{ toJson(needs) }}' | jq -e '.["changed-files"].result == "success" and (to_entries | map(.value.result) | all(. as $result | ["success", "skipped"] | any($result == .)))'
 
   # ============================================================================
   # Operator
