@@ -25,12 +25,12 @@ Starting in v1.8.0, `dynamo-sidecar-enterprise` runs alongside a separate engine
 Even when paired with a supported NIM vLLM engine container, commercial support for the sidecar in v1.8.0 excludes:
 
 - SLA-based Planner and autoscaling.
-- [KV Cache Runner (KVCR)](../developer-guide/knowledge-base/kv-offload/kvcr.md) cross-worker cache transfer.
+- [KV Cache Runner (KVCR)](https://github.com/ai-dynamo/dynamo/blob/release/1.8.0/examples/backends/vllm/deploy/kvcr/README.md) cross-worker cache transfer.
 - Embeddings.
 - Requests for more than one completion (`n>1`).
 - Nemotron 3.5 Super VL video workloads.
 
-[GPU Memory Service (GMS)](../developer-guide/knowledge-base/modular-components/model-express/gpu-memory-service.md), [checkpointing](../kubernetes/model-deployment/model-loading/snapshot.mdx), and [shadow engine failover](../developer-guide/knowledge-base/concepts/fault-tolerance/set-up-shadow-engine-failover.mdx) are included in v1.8.0 sidecar support, but each requires setup separate from the base sidecar deployment.
+[GPU Memory Service (GMS)](https://github.com/ai-dynamo/dynamo/blob/release/1.8.0/lib/gpu_memory_service/README.md), [checkpointing](../kubernetes/model-deployment/model-loading/snapshot.mdx), and [shadow engine failover](../kubernetes/fault-tolerance/introduction.md) are included in v1.8.0 sidecar support, but each requires setup separate from the base sidecar deployment.
 
 ## Additional Components
 
