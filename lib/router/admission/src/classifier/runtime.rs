@@ -1501,14 +1501,14 @@ mod tests {
                 .unwrap();
             let progress = classified.progress().clone();
 
-            // First attempt sets initial context to 3, dispatches, and observes token A
-            // before a prefill failure discards A and parks the lifecycle for retry.
+            // First attempt sets initial context to 3, dispatches, and observes four
+            // tokens before a prefill failure discards them and parks the lifecycle.
             lc.observe_context_tokens(prompt.len());
             lc.sent(worker1);
-            lc.observe_output_tokens(1);
-            lc.observe_output_token_ids(&[101]);
-            assert_eq!(progress.output_tokens(), vec![101]);
-            assert_eq!(progress.context_tokens(), 4);
+            lc.observe_output_tokens(4);
+            lc.observe_output_token_ids(&[101, 102, 103, 104]);
+            assert_eq!(progress.output_tokens(), vec![101, 102, 103, 104]);
+            assert_eq!(progress.context_tokens(), 7);
 
             lc.prepare_retry();
 
@@ -1526,7 +1526,9 @@ mod tests {
                 progress.prompt_tokens(),
                 expect_prompt.then_some(prompt.as_slice())
             );
-            assert_eq!(progress.context_tokens(), 4);
+            // Shared high-water mark stays at 7 while Completed reports the winning
+            // attempt's 4 tokens.
+            assert_eq!(progress.context_tokens(), 7);
 
             assert_eq!(
                 event_rx.recv().await,
