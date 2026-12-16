@@ -37,6 +37,30 @@ struct SglangVideoPreprocess {
     resize: VideoPreResize,
 }
 
+impl SglangVideoPreprocess {
+    /// The frames SGLang keeps of a clip of `frame_count` frames at `fps`,
+    /// and the size it resizes them to before the processor runs.
+    fn clip(
+        &self,
+        frame_count: u64,
+        fps: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<PreparedVideoInput> {
+        let frame_indices = plan_frames(&self.frames, frame_count, fps, None)?;
+        let (height, width) =
+            self.resize
+                .resize(frame_indices.len(), height as usize, width as usize)?;
+        Ok(PreparedVideoInput {
+            width: u32::try_from(width).context("mm-routing: resized video width exceeds u32")?,
+            height: u32::try_from(height)
+                .context("mm-routing: resized video height exceeds u32")?,
+            source_fps: fps,
+            frame_indices,
+        })
+    }
+}
+
 fn sglang_preprocess(contract: SglangQwenVideoPreprocessContract) -> Result<SglangVideoPreprocess> {
     let frame_factor = contract.frame_factor as u64;
     let preprocess = SglangVideoPreprocess {
@@ -99,7 +123,12 @@ impl Qwen3VideoRoutingSpec {
         &self,
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
-        let prepared = self.prepare_input(input)?;
+        self.replacement(self.prepare_input(input)?)
+    }
+
+    /// The placeholder of one video and the tokens that replace it, for the
+    /// frames and the frame size the processor gets.
+    fn replacement(&self, prepared: PreparedVideoInput) -> Result<VideoRoutingReplacement> {
         let replacement_tokens = self.video.expand(
             prepared.width,
             prepared.height,
@@ -149,24 +178,12 @@ impl Qwen3VideoRoutingSpec {
         } else {
             input.source_fps
         };
-        let frame_indices = plan_frames(
-            &preprocess.frames,
+        preprocess.clip(
             input.frame_count as u64,
             effective_fps,
-            None,
-        )?;
-        let (height, width) = preprocess.resize.resize(
-            frame_indices.len(),
-            input.height as usize,
-            input.width as usize,
-        )?;
-        Ok(PreparedVideoInput {
-            width: u32::try_from(width).context("mm-routing: resized video width exceeds u32")?,
-            height: u32::try_from(height)
-                .context("mm-routing: resized video height exceeds u32")?,
-            source_fps: effective_fps,
-            frame_indices,
-        })
+            input.width,
+            input.height,
+        )
     }
 }
 
