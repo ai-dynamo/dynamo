@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 
 use anyhow::Result;
+use dynamo_multimodal::video::{VideoOptions, resolve_num_frames};
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use ffmpeg_next::Rational;
 use memfile::{CreateOptions, MemFile, Seal};
@@ -123,6 +124,15 @@ fn select_video_duration_secs(
         })
 }
 
+/// The number of frames to sample from a video of `duration_secs` seconds.
+/// `total_frames` is the count that the container declares; 0 means that it
+/// declares none, and the count is then the duration at `frame_rate`.
+///
+/// `dynamo-multimodal` owns the rule: `fps` gives `trunc(duration * fps)`,
+/// `num_frames` gives itself, and neither gives every frame. `max_frames` caps
+/// the result, which is at least 1. It is an error to ask for more frames than
+/// the video holds, to sample by `fps` without a duration, or to pass an `fps`
+/// that is not positive and finite, or a `max_frames` or `num_frames` of 0.
 fn get_num_requested_frames(
     config: &VideoDecoder,
     duration_secs: f64,
@@ -135,25 +145,12 @@ fn get_num_requested_frames(
 
     anyhow::ensure!(total_frames > 0, "Cannot determine the video frame count");
 
-    let requested_frames = if let Some(target_fps) = config.fps {
-        // fps based sampling
-        anyhow::ensure!(duration_secs > 0.0, "Cannot determine the video duration");
-        (duration_secs * target_fps) as u64
-    } else {
-        // frame count based sampling; the last fallback is to decode all frames
-        config.num_frames.unwrap_or(total_frames)
+    let options = VideoOptions {
+        fps: config.fps,
+        max_frames: config.max_frames,
+        num_frames: config.num_frames,
     };
-
-    let requested_frames = requested_frames
-        .min(config.max_frames.unwrap_or(requested_frames))
-        .max(1);
-
-    anyhow::ensure!(
-        requested_frames > 0 && requested_frames <= total_frames,
-        "Cannot decode {requested_frames} frames from {total_frames} total frames",
-    );
-
-    Ok(requested_frames)
+    Ok(resolve_num_frames(&options, duration_secs, total_frames)?)
 }
 
 fn check_max_alloc(width: u32, height: u32, requested_frames: u64, max_alloc: u64) -> Result<()> {
@@ -668,6 +665,102 @@ mod tests {
         // A known variable-rate extent is more reliable than a contradictory
         // stream frame-rate estimate.
         assert_eq!(select_video_duration_secs(2.0, Some(2.25), 2.0, 10.0), 2.25);
+    }
+
+    fn sampling(
+        fps: Option<f64>,
+        max_frames: Option<u64>,
+        num_frames: Option<u64>,
+    ) -> VideoDecoder {
+        VideoDecoder {
+            fps,
+            max_frames,
+            num_frames,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_requested_frames_follow_the_sampling_options() {
+        // The options, then the duration, frame rate and declared frame count.
+        for (config, duration_secs, frame_rate, total_frames, expected) in [
+            // fps: the duration times the rate, truncated, and at least 1.
+            (sampling(Some(2.0), None, None), 10.0, 30.0, 300, 20),
+            (sampling(Some(2.0), None, None), 3.9, 30.0, 300, 7),
+            (sampling(Some(1.0), None, None), 0.4, 30.0, 300, 1),
+            (sampling(Some(30.0), None, None), 10.0, 30.0, 300, 300),
+            // max_frames caps fps sampling and the every-frame default.
+            (sampling(Some(2.0), Some(5), None), 10.0, 30.0, 300, 5),
+            (sampling(Some(60.0), Some(300), None), 10.0, 30.0, 300, 300),
+            (sampling(None, Some(5), None), 10.0, 30.0, 300, 5),
+            (sampling(None, Some(500), None), 10.0, 30.0, 300, 300),
+            // num_frames, else every frame.
+            (sampling(None, None, Some(8)), 10.0, 30.0, 300, 8),
+            (sampling(None, None, Some(300)), 10.0, 30.0, 300, 300),
+            (sampling(None, None, None), 10.0, 30.0, 300, 300),
+            // No declared frame count: the duration at the frame rate.
+            (sampling(None, None, None), 10.0, 30.0, 0, 300),
+            (sampling(None, None, Some(8)), 2.5, 24.0, 0, 8),
+            (sampling(Some(2.0), None, None), 2.5, 24.0, 0, 5),
+            // Without fps the duration is not needed.
+            (sampling(None, None, Some(8)), 0.0, 0.0, 300, 8),
+        ] {
+            assert_eq!(
+                get_num_requested_frames(&config, duration_secs, frame_rate, total_frames).unwrap(),
+                expected,
+                "{config:?} {duration_secs} {frame_rate} {total_frames}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_requested_frames_refuse_what_the_video_cannot_give() {
+        for (config, duration_secs, frame_rate, total_frames) in [
+            // No frame count, and nothing to estimate it from.
+            (sampling(None, None, None), 0.0, 30.0, 0),
+            (sampling(None, None, None), 10.0, 0.0, 0),
+            (sampling(None, None, None), 0.01, 30.0, 0),
+            // fps sampling needs the duration.
+            (sampling(Some(2.0), None, None), 0.0, 30.0, 300),
+            (sampling(Some(2.0), None, None), f64::NAN, 30.0, 300),
+            // More frames than the video holds.
+            (sampling(Some(60.0), None, None), 10.0, 30.0, 300),
+            (sampling(None, None, Some(301)), 10.0, 30.0, 300),
+            (sampling(Some(60.0), Some(301), None), 10.0, 30.0, 300),
+        ] {
+            assert!(
+                get_num_requested_frames(&config, duration_secs, frame_rate, total_frames).is_err(),
+                "{config:?} {duration_secs} {frame_rate} {total_frames}"
+            );
+        }
+        assert_eq!(
+            get_num_requested_frames(&sampling(None, None, None), 0.0, 30.0, 0)
+                .unwrap_err()
+                .to_string(),
+            "Cannot determine the video frame count"
+        );
+    }
+
+    /// Before this decoder took `dynamo-multimodal`'s rule, each of these
+    /// options gave one frame, and an infinite `fps` or duration gave
+    /// `max_frames` frames.
+    #[test]
+    fn test_requested_frames_refuse_degenerate_options() {
+        for (config, duration_secs) in [
+            (sampling(Some(0.0), None, None), 10.0),
+            (sampling(Some(-1.0), None, None), 10.0),
+            (sampling(Some(f64::NAN), None, None), 10.0),
+            (sampling(Some(f64::INFINITY), Some(5), None), 10.0),
+            (sampling(Some(2.0), Some(5), None), f64::INFINITY),
+            (sampling(None, Some(0), None), 10.0),
+            (sampling(Some(2.0), Some(0), None), 10.0),
+            (sampling(None, None, Some(0)), 10.0),
+        ] {
+            assert!(
+                get_num_requested_frames(&config, duration_secs, 30.0, 300).is_err(),
+                "{config:?} {duration_secs}"
+            );
+        }
     }
 
     #[test]
