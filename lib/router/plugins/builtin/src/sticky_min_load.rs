@@ -196,6 +196,7 @@ impl StickyMinLoadPicker {
         rows: usize,
         worker: impl Fn(usize) -> WorkerWithDpRank,
         active_requests: impl Fn(usize) -> usize,
+        preview: bool,
         now: Instant,
     ) -> Option<usize> {
         if rows == 0 {
@@ -226,7 +227,9 @@ impl StickyMinLoadPicker {
                 fewest(rows, &active_requests)
             }
         });
-        if can_bind {
+        // A preview, such as the prefill-load probe of conditional disaggregation, may route
+        // nothing, so it creates, moves, and refreshes no binding.
+        if can_bind && !preview {
             self.bind(session_key, worker(row), now);
         }
         Some(row)
@@ -291,6 +294,7 @@ impl WorkerPicker for SharedStickyMinLoadPicker {
                 candidates.len(),
                 |row| candidates[row].worker(),
                 |row| load[row].active_requests(),
+                request.is_preview(),
                 Instant::now(),
             )
             .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
@@ -335,10 +339,11 @@ mod tests {
         StickyMinLoadPicker::new(Parameters::default())
     }
 
-    fn select(
+    fn pick_at(
         picker: &mut StickyMinLoadPicker,
         session_id: Option<&str>,
         rows: &[(u64, usize)],
+        preview: bool,
         now: Instant,
     ) -> u64 {
         let row = picker
@@ -347,10 +352,29 @@ mod tests {
                 rows.len(),
                 |row| worker(rows[row].0),
                 |row| rows[row].1,
+                preview,
                 now,
             )
             .unwrap();
         rows[row].0
+    }
+
+    fn select(
+        picker: &mut StickyMinLoadPicker,
+        session_id: Option<&str>,
+        rows: &[(u64, usize)],
+        now: Instant,
+    ) -> u64 {
+        pick_at(picker, session_id, rows, false, now)
+    }
+
+    fn preview(
+        picker: &mut StickyMinLoadPicker,
+        session_id: Option<&str>,
+        rows: &[(u64, usize)],
+        now: Instant,
+    ) -> u64 {
+        pick_at(picker, session_id, rows, true, now)
     }
 
     #[test]
@@ -487,6 +511,28 @@ mod tests {
         assert_eq!(select(&mut picker, Some(&long), &[(A, 0), (B, 9)], now), A);
         assert_eq!(select(&mut picker, Some("t"), &[(A, 0), (B, 9)], now), A);
         assert_eq!((sessions_on(&picker, A), sessions_on(&picker, B)), (1, 0));
+    }
+
+    /// An advisory selection, such as the prefill-load probe of conditional disaggregation, may
+    /// route nothing: it picks as admission would and leaves every binding as it was.
+    #[test]
+    fn previews_leave_bindings_unchanged() {
+        let mut picker = bound_sessions_picker(10);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        // A new session is not bound or counted.
+        assert_eq!(preview(&mut picker, Some("p"), &[(A, 0), (B, 5)], at(0)), A);
+        assert!(picker.bindings.is_empty());
+        // A bound session keeps its worker, and the preview does not refresh it.
+        assert_eq!(select(&mut picker, Some("s"), &[(A, 0), (B, 5)], at(0)), A);
+        assert_eq!(preview(&mut picker, Some("s"), &[(A, 9), (B, 0)], at(8)), A);
+        assert_eq!(select(&mut picker, Some("t"), &[(A, 5), (B, 0)], at(11)), B);
+        assert_eq!((sessions_on(&picker, A), sessions_on(&picker, B)), (0, 1));
+        // When the bound worker is not a candidate, the binding does not move.
+        assert_eq!(select(&mut picker, Some("u"), &[(A, 0), (B, 5)], at(12)), A);
+        assert_eq!(preview(&mut picker, Some("u"), &[(B, 0)], at(12)), B);
+        assert_eq!((sessions_on(&picker, A), sessions_on(&picker, B)), (1, 1));
+        assert_eq!(select(&mut picker, Some("u"), &[(A, 9), (B, 0)], at(12)), A);
     }
 
     #[test]

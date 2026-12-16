@@ -442,6 +442,7 @@ What exists only at worker selection is on the `WorkerSelectionRequest` itself:
 | `tracks_prefill_tokens()` | Whether the request contributes to prefill-load tracking |
 | `affinity_target()` | Optional advisory worker and data-parallel rank from soft session affinity |
 | `router_temperature_override()` | Optional per-request router temperature override |
+| `is_preview()` | Whether Dynamo only previews a worker and may route nothing to it, as in a selection without admission such as the prefill-load probe of conditional disaggregation. A picker that keeps state between selections, such as a session binding, should read that state without changing it |
 
 ### Session Context
 

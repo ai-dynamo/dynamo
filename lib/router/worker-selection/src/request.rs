@@ -200,9 +200,9 @@ impl<'a> WorkerSelectionRequest<'a> {
 
     /// Whether this selection only previews a worker, as a peek does, without routing the
     /// request to it. A picker that keeps state between selections, such as a rotation
-    /// cursor, should read that state without advancing it. Always `false` when the router
-    /// routes with KV state; today only the hosted path, which runs the builtin router-mode
-    /// pickers, sets it.
+    /// cursor or a session binding, should read that state without advancing it. The hosted
+    /// path sets it for a peek; the KV scheduler sets it for a selection without admission,
+    /// such as the prefill-load probe of conditional disaggregation.
     #[inline]
     pub fn is_preview(&self) -> bool {
         self.preview

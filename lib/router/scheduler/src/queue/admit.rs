@@ -142,7 +142,8 @@ impl<
                             self.block_size,
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
-                        .with_decode_progress(Some(&progress)),
+                        .with_decode_progress(Some(&progress))
+                        .with_preview(!admitted),
                         prepared,
                         trace,
                     )
