@@ -744,6 +744,79 @@ func TestV1beta2RunControllerWaitsForPublisherImageBeforeFreezingExecution(t *te
 	}
 }
 
+func TestV1beta2RunControllerRetriesRejectedJobCreate(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "quota rejection", err: apierrors.NewForbidden(batchv1.Resource("jobs"), "search-1-aisimulate", errors.New("exceeded quota"))},
+		{name: "rate limit rejection", err: apierrors.NewTooManyRequests("rate limited", 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempts := 0
+			f := newDGDRRunFixtureWithInterceptor(t, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						attempts++
+						if attempts < 3 {
+							return test.err
+						}
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}, dgdrRunForTest(t, map[string]any{}))
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())}
+
+			t.Log("Return each rejection to the rate limiter and keep the Run open")
+			for range 2 {
+				result, err := f.reconciler.Reconcile(t.Context(), request)
+				if !result.IsZero() || !errors.Is(err, test.err) {
+					t.Fatalf("reconcile result/error = %+v/%v, want rate-limited retry for %v", result, err, test.err)
+				}
+				condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+				if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonJobCreateRetrying {
+					t.Fatalf("Completed condition = %+v, want False/%s", condition, dgdrRunReasonJobCreateRetrying)
+				}
+			}
+			if jobs := f.jobs(); len(jobs) != 0 {
+				t.Fatalf("Jobs = %d, want no Job after rejected creates", len(jobs))
+			}
+
+			t.Log("Create the first Job once the API server accepts the request")
+			f.reconcile()
+			f.reconcile()
+			if attempts != 3 {
+				t.Fatalf("Job create attempts = %d, want two rejections and one creation", attempts)
+			}
+			assertDGDRRunPendingStatus(t, f.run(), f.job().Name)
+		})
+	}
+}
+
+func TestDGDRRunJobCreationStatusDoesNotBypassBackoff(t *testing.T) {
+	before := dgdrRunForTest(t, map[string]any{})
+	after := before.DeepCopy()
+
+	t.Log("Creation status updates do not wake the controller before its backoff expires")
+	for _, reason := range []string{dgdrRunReasonJobCreating, dgdrRunReasonJobCreateRetrying} {
+		meta.SetStatusCondition(&after.Status.Conditions, metav1.Condition{
+			Type:   nvidiacomv1beta2.DGDRRunConditionCompleted,
+			Status: metav1.ConditionFalse,
+			Reason: reason,
+		})
+		if dgdrRunUpdateTriggersReconcile(event.UpdateEvent{ObjectOld: before, ObjectNew: after}) {
+			t.Fatalf("%s status update bypasses the reconciliation backoff", reason)
+		}
+		before = after.DeepCopy()
+	}
+
+	t.Log("Supersession wakes a Run that is waiting to retry creation")
+	after.Annotations[dgdrV1beta2CancelRequestedByGenerationAnnotation] = "2"
+	if !dgdrRunUpdateTriggersReconcile(event.UpdateEvent{ObjectOld: before, ObjectNew: after}) {
+		t.Fatal("supersession update did not enqueue the Run")
+	}
+}
+
 func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
 	for _, test := range []struct {
 		name      string

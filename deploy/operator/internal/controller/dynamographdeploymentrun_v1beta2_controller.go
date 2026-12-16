@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -80,6 +81,7 @@ const (
 	dgdrRunLegacyFSGroup           = int64(65532)
 	dgdrRunReasonPending           = "JobPending"
 	dgdrRunReasonJobCreating       = "JobCreating"
+	dgdrRunReasonJobCreateRetrying = "JobCreateRetrying"
 	dgdrRunReasonJobMissing        = "JobMissing"
 	dgdrRunReasonRunning           = "JobRunning"
 	dgdrRunReasonSucceeded         = "SearchSucceeded"
@@ -372,29 +374,41 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) startRunJob(
 	if err := validateDGDRRunJobExecution(job, run, resourceName, execution); err != nil {
 		return &dgdrRunPermanentExecutionError{cause: fmt.Errorf("validate new Job %q: %w", job.Name, err)}
 	}
-	if err := r.reserveRunJob(ctx, run); err != nil {
+	if err := r.setRunJobCreationCondition(ctx, run, dgdrRunReasonJobCreating, "Preparing the Run Job"); err != nil {
 		return err
 	}
 	if err := r.Create(ctx, job); err != nil {
-		// Reconciliation observes the creation outcome without issuing a second create.
-		return fmt.Errorf("create Job %q: %w", job.Name, err)
+		createErr := fmt.Errorf("create Job %q: %w", job.Name, err)
+
+		// A quota or rate limit rejection permits another attempt to create the first Job.
+		if apierrors.IsForbidden(err) || apierrors.IsTooManyRequests(err) {
+			if statusErr := r.setRunJobCreationCondition(ctx, run, dgdrRunReasonJobCreateRetrying, createErr.Error()); statusErr != nil {
+				return errors.Join(createErr, statusErr)
+			}
+		}
+		return createErr
 	}
 	return r.reconcileRunStatus(ctx, run, job, execution.Input)
 }
 
-// reserveRunJob grants one create attempt through an optimistic status write.
-// run must not be nil and must have no previous Job or creation reservation.
-func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reserveRunJob(ctx context.Context, run *nvidiacomv1beta2.DynamoGraphDeploymentRun) error {
+// setRunJobCreationCondition reserves or releases a create attempt through an optimistic status write.
+// run must not be nil and must have no previous Job.
+func (r *DynamoGraphDeploymentRunV1beta2Reconciler) setRunJobCreationCondition(
+	ctx context.Context,
+	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
+	reason string,
+	message string,
+) error {
 	original := run.DeepCopy()
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               nvidiacomv1beta2.DGDRRunConditionCompleted,
 		Status:             metav1.ConditionFalse,
-		Reason:             dgdrRunReasonJobCreating,
-		Message:            "Preparing the Run Job",
+		Reason:             reason,
+		Message:            message,
 		ObservedGeneration: run.Generation,
 	})
 	if err := r.Status().Patch(ctx, run, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
-		return &dgdrRunRetryableError{cause: fmt.Errorf("reserve Job for Run %q: %w", run.Name, err)}
+		return &dgdrRunRetryableError{cause: fmt.Errorf("record Job creation state %s for Run %q: %w", reason, run.Name, err)}
 	}
 	return nil
 }
@@ -1998,7 +2012,9 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) SetupWithManager(mgr ctrl.Ma
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("dynamographdeploymentrun-v1beta2").
-		For(&nvidiacomv1beta2.DynamoGraphDeploymentRun{}).
+		For(&nvidiacomv1beta2.DynamoGraphDeploymentRun{}, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: dgdrRunUpdateTriggersReconcile,
+		})).
 		Owns(&batchv1.Job{}).
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.ServiceAccount{}).
@@ -2009,6 +2025,20 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) SetupWithManager(mgr ctrl.Ma
 			builder.WithPredicates(predicate.NewPredicateFuncs(dgdrRunJobPod))).
 		WithEventFilter(commoncontroller.EphemeralDeploymentEventFilter(r.Config, r.RuntimeConfig)).
 		Complete(r)
+}
+
+// dgdrRunUpdateTriggersReconcile keeps creation status writes from bypassing the error backoff.
+func dgdrRunUpdateTriggersReconcile(update event.UpdateEvent) bool {
+	oldRun := update.ObjectOld.(*nvidiacomv1beta2.DynamoGraphDeploymentRun)
+	newRun := update.ObjectNew.(*nvidiacomv1beta2.DynamoGraphDeploymentRun)
+	if oldRun.Generation != newRun.Generation ||
+		!apiequality.Semantic.DeepEqual(oldRun.Annotations, newRun.Annotations) ||
+		!oldRun.DeletionTimestamp.Equal(newRun.DeletionTimestamp) {
+		return true
+	}
+
+	condition := meta.FindStatusCondition(newRun.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	return condition == nil || condition.Reason != dgdrRunReasonJobCreating && condition.Reason != dgdrRunReasonJobCreateRetrying
 }
 
 func dgdrRunJobControllerUIDs(obj client.Object) []string {

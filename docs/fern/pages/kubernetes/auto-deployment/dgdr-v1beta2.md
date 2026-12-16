@@ -420,7 +420,8 @@ lowers that snapshot exactly once, writes the effective input to an immutable Ru
 and reports the same public input at `status.aisim.input`.
 
 Each Run starts at most one Job and keeps that Job through operator configuration changes.
-If the Job disappears, the Run fails. To retry, [start a new search](#start-a-new-search).
+If the Job disappears while the Run is active, the Run fails. To retry,
+[start a new search](#start-a-new-search).
 
 While execution is active, an abridged status resembles:
 
