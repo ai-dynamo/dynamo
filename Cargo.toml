@@ -302,6 +302,11 @@ tokio-rustls = { version = "0.26" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = { version = "2" }
 
+# DO NOT MERGE. Temporary: build against the local dynamo-multimodal integration
+# branch (DIS-3712). A pin bump replaces this once the crate release exists.
+[patch.crates-io]
+dynamo-multimodal = { path = "../crates-integration/multimodal" }
+
 [profile.dev.package]
 insta.opt-level = 3
 
