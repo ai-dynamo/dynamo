@@ -3913,6 +3913,7 @@ async fn immediate_structured_json_streams_before_finish_across_unified_parsers(
 
         let mut options = ParsingOptions::new(Some(tool.into()), Some(reasoning.into()));
         options.structured_response = true;
+        options.json_answer = true;
         let batch = NvCreateChatCompletionResponse::from_annotated_stream(
             stream::iter(first.into_iter().chain(chunks)),
             options,
@@ -4076,6 +4077,7 @@ async fn glm_immediate_json_streams_before_finish() {
                 let mut options =
                     ParsingOptions::new(tool.map(str::to_owned), reasoning.map(str::to_owned));
                 options.structured_response = true;
+                options.json_answer = true;
                 let batch = NvCreateChatCompletionResponse::from_annotated_stream(
                     stream::iter(chunks.clone()),
                     options,
