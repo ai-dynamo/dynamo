@@ -96,7 +96,10 @@ def test_fetch_mirror_propagates_failure_without_partial_cache(
 
     assert calls == 3
     assert sleeps == [1, 2]
-    assert not list((tmp_path / "cache").glob("**/*"))
+    assert not [path for path in (tmp_path / "cache").glob("**/*") if path.is_file()]
+    assert case_runner._cache_path(
+        "https://example.invalid/revision/config.json"
+    ).parent.is_dir()
 
 
 def test_fetch_mirror_retries_transient_failure(
@@ -154,7 +157,10 @@ def test_fetch_mirror_removes_partial_download(
     with pytest.raises(URLError, match="connection lost"):
         case_runner.fetch_mirror("https://example.invalid/revision/config.json")
 
-    assert not list((tmp_path / "cache").glob("**/*"))
+    assert not [path for path in (tmp_path / "cache").glob("**/*") if path.is_file()]
+    assert case_runner._cache_path(
+        "https://example.invalid/revision/config.json"
+    ).parent.is_dir()
 
 
 @pytest.mark.timeout(1)

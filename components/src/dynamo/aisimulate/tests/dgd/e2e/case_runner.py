@@ -177,36 +177,29 @@ def fetch_mirror(source: str) -> Path:
         return cached
 
     cached.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        for attempt in range(_MIRROR_DOWNLOAD_ATTEMPTS):
-            temporary_path: Path | None = None
-            try:
-                with urllib.request.urlopen(source, timeout=60) as response:
-                    with tempfile.NamedTemporaryFile(
-                        dir=cached.parent, delete=False
-                    ) as temporary:
-                        temporary_path = Path(temporary.name)
-                        shutil.copyfileobj(response, temporary)
-                        temporary.flush()
-                        os.fsync(temporary.fileno())
-                os.replace(temporary_path, cached)
-                return cached
-            except (HTTPError, URLError, TimeoutError, ConnectionError) as error:
-                if (
-                    not _is_transient_download_error(error)
-                    or attempt == _MIRROR_DOWNLOAD_ATTEMPTS - 1
-                ):
-                    raise
-                time.sleep(2**attempt)
-            finally:
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
-    finally:
-        if not cached.exists():
-            try:
-                cached.parent.rmdir()
-            except OSError:
-                pass
+    for attempt in range(_MIRROR_DOWNLOAD_ATTEMPTS):
+        temporary_path: Path | None = None
+        try:
+            with urllib.request.urlopen(source, timeout=60) as response:
+                with tempfile.NamedTemporaryFile(
+                    dir=cached.parent, delete=False
+                ) as temporary:
+                    temporary_path = Path(temporary.name)
+                    shutil.copyfileobj(response, temporary)
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+            os.replace(temporary_path, cached)
+            return cached
+        except (HTTPError, URLError, TimeoutError, ConnectionError) as error:
+            if (
+                not _is_transient_download_error(error)
+                or attempt == _MIRROR_DOWNLOAD_ATTEMPTS - 1
+            ):
+                raise
+            time.sleep(2**attempt)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
     raise AssertionError("mirror download retry loop exited unexpectedly")
 
 
