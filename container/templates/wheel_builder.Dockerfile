@@ -414,14 +414,14 @@ COPY lib/ /opt/dynamo/lib/
 COPY components/ /opt/dynamo/components/
 
 # Build ai-dynamo (pure Python) and ai-dynamo-runtime (maturin) wheels
-# Lock the per-arch mounts because Cargo's package-cache lock is outside them.
+# Use private caches to isolate concurrent writers without serializing wheel builds.
 ARG USE_SCCACHE
 ARG TARGETARCH
 ARG ENABLE_MEDIA_FFMPEG
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
     --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
-    --mount=type=cache,id=dynamo-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=dynamo-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=dynamo-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=shared \
     export AWS_WEB_IDENTITY_TOKEN_FILE=/run/secrets/aws-token && \
     export UV_CACHE_DIR=/root/.cache/uv && \
@@ -534,8 +534,8 @@ RUN set -u; injected=0; \
 # wheels' embedded SBOMs to keep only the third-party crates we actually
 # ship. Stay scoped to one RUN layer (cache invalidation contained).
 ARG ENABLE_SOURCE_ARCHIVAL=false
-RUN --mount=type=cache,id=dynamo-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=dynamo-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=dynamo-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
     if [ "$ENABLE_SOURCE_ARCHIVAL" = "true" ]; then \
         mkdir -p /tmp/dynamo-vendor-full && \
         cd /opt/dynamo && \
