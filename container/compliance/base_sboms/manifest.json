@@ -158,23 +158,23 @@
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:6ecb5cbadd7237fce6dd1dedb2511fb7c2a11a1797d68f2ac00ec43818cb1e58",
+      "baseline_digest": "sha256:2f26a0999777cc2843431bbe57847777ee5ee6ebcd6e7366c29b68a45bdf9570",
       "baseline_image": "nvcr.io/nvidia/vllm-base-enterprise-nightly",
-      "baseline_sbom": "vllm-base-enterprise-nightly@6ecb5cba-amd64.cdx.json",
-      "baseline_tag": "20261210-a72210e",
-      "from_digest": "sha256:6ecb5cbadd7237fce6dd1dedb2511fb7c2a11a1797d68f2ac00ec43818cb1e58",
+      "baseline_sbom": "vllm-base-enterprise-nightly@2f26a099-amd64.cdx.json",
+      "baseline_tag": "20261214-cdba56a",
+      "from_digest": "sha256:2f26a0999777cc2843431bbe57847777ee5ee6ebcd6e7366c29b68a45bdf9570",
       "from_image": "nvcr.io/nvidia/vllm-base-enterprise-nightly",
-      "from_tag": "20261210-a72210e",
+      "from_tag": "20261214-cdba56a",
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:6ecb5cbadd7237fce6dd1dedb2511fb7c2a11a1797d68f2ac00ec43818cb1e58",
+      "baseline_digest": "sha256:2f26a0999777cc2843431bbe57847777ee5ee6ebcd6e7366c29b68a45bdf9570",
       "baseline_image": "nvcr.io/nvidia/vllm-base-enterprise-nightly",
-      "baseline_sbom": "vllm-base-enterprise-nightly@6ecb5cba-arm64.cdx.json",
-      "baseline_tag": "20261210-a72210e",
-      "from_digest": "sha256:6ecb5cbadd7237fce6dd1dedb2511fb7c2a11a1797d68f2ac00ec43818cb1e58",
+      "baseline_sbom": "vllm-base-enterprise-nightly@2f26a099-arm64.cdx.json",
+      "baseline_tag": "20261214-cdba56a",
+      "from_digest": "sha256:2f26a0999777cc2843431bbe57847777ee5ee6ebcd6e7366c29b68a45bdf9570",
       "from_image": "nvcr.io/nvidia/vllm-base-enterprise-nightly",
-      "from_tag": "20261210-a72210e",
+      "from_tag": "20261214-cdba56a",
       "platform": "linux/arm64"
     },
     {
@@ -210,6 +210,6 @@
     "platform": "platform pinned for layer-prefix verification, e.g. linux/amd64"
   },
   "format": "CycloneDX 1.6 JSON, slim filter (drop properties/hashes/dependencies; keep evidence). Hard cap 5 MB per file.",
-  "generated_at": "2026-12-11T22:54:58+00:00",
+  "generated_at": "2026-12-15T19:37:32+00:00",
   "schema_version": 2
 }
