@@ -228,7 +228,8 @@ def test_linker_registration_uses_state_agent(monkeypatch, request_scope):
 @pytest.mark.parametrize(
     "change,mode,match",
     [
-        ({"tp_size": 2}, DisaggregationMode.AGGREGATED, "supported linker"),
+        ({"dp_size": 2}, DisaggregationMode.AGGREGATED, "supported linker"),
+        ({"attn_cp_size": 2}, DisaggregationMode.AGGREGATED, "supported linker"),
         ({}, DisaggregationMode.ENCODE, "hint-forwarding LLM worker"),
     ],
 )
@@ -238,6 +239,30 @@ def test_linker_inventory_rejects_unsupported_layouts(change, mode, match):
     config.serving_mode = mode
     with pytest.raises(ValueError, match=match):
         state_agent_descriptors(engine, config)
+
+
+def test_linker_inventory_supports_single_node_tp_gt_1(monkeypatch):
+    monkeypatch.setattr(
+        state_agent,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: _compat.MmRoutingMode(
+            engine_owned_mm_identity=False,
+            routing_labels=False,
+            request_cache_scope=False,
+        ),
+    )
+    engine, config, source, _ = linker_fixture()
+    config.server_args.tp_size = 4
+    # TP ranks 1..3 report empty hint/event sources; rank 0 owns the replica source.
+    engine._scheduler_init_result.scheduler_infos.extend(
+        {"kv_event_sources": []} for _ in range(3)
+    )
+    (descriptor,) = state_agent_descriptors(engine, config)
+    assert descriptor["cache_owner_id"] == source["cache_owner_id"]
+    assert (
+        descriptor["router_hint_source"]["source_control_endpoint"]
+        == "tcp://worker:24100"
+    )
 
 
 def test_linker_inventory_requires_hint_forwarding_and_reported_inventory():

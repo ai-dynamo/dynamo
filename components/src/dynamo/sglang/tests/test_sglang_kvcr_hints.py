@@ -117,9 +117,18 @@ def test_linker_hint_advertisement_requires_real_inventory_and_supported_engine(
     publish_kvcr_hint_capabilities(runtime, engine, args, worker_type)
     assert values == {}
     source["capabilities"].append("kvcr_inventory")
-    args.tp_size = 2
-    publish_kvcr_hint_capabilities(runtime, engine, args, worker_type)
-    assert values == {}
+    args.tp_size = 4
+    publish_kvcr_hint_capabilities(
+        runtime, engine, args, worker_type, canonical_block_ids=canonical
+    )
+    assert values == {
+        KV_HINT_TRANSFER_CAPABILITY_KEY: expected,
+        KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY: str(worker_type),
+        KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY: {
+            "0": "tcp://worker:24100"
+        },
+    }
+    values.clear()
     args.tp_size = 1
     args.dp_size = 2
     publish_kvcr_hint_capabilities(runtime, engine, args, worker_type)
