@@ -516,10 +516,9 @@ pub(super) fn uses_gpt_oss_required_array(
 ) -> bool {
     // TODO(parser removal): move GPT-OSS required + parallel_tool_calls array guidance
     // to the frontend-crates descriptor; retain its guided-JSON argument format.
-    dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
-        parser_name,
-        reasoning_parser,
-    ) == Some("gpt_oss")
+    let family = unified_parser::selected_family(parser_name, reasoning_parser);
+    family == Some("gpt_oss")
+        && forced_tool_guidance(family) == Some(ForcedToolGuidance::Generic)
         && matches!(tool_choice, ToolChoice::Required)
         && parallel_tool_calls != Some(false)
 }
@@ -574,10 +573,11 @@ pub(crate) fn structural_tag_decision(
     // Validate before any mode or family gate. Kimi K3 required requests use a
     // prompt-level XTML path, but they still need an actual tool to require.
     validate_forced_tool_choice(tool_choice, tools)?;
+    let selected_family = unified_parser::selected_family(parser_name, reasoning_parser);
     let selected_builder =
         SelectedStructuralTagBuilder::for_unified_parser(parser_name, reasoning_parser)
             .map(|(_, builder)| builder);
-    if let Some(family) = unified_parser::selected_family(parser_name, reasoning_parser)
+    if let Some(family) = selected_family
         && forced_choice_is_named(tool_choice).is_some_and(|named| {
             forced_tool_guidance(Some(family)).is_some_and(|guidance| guidance.requires_tag(named))
         })
@@ -651,7 +651,11 @@ pub(crate) fn structural_tag_decision(
     };
 
     let Some(builder) = selected_builder.or_else(|| {
-        v1::StructuralTagBuilder::for_parser(parser_name).map(SelectedStructuralTagBuilder::V1)
+        selected_family
+            .is_none()
+            .then(|| v1::StructuralTagBuilder::for_parser(parser_name))
+            .flatten()
+            .map(SelectedStructuralTagBuilder::V1)
     }) else {
         if forced_choice_is_named(tool_choice).is_some_and(|named| {
             forced_tool_guidance(Some(parser_name))
@@ -865,7 +869,7 @@ impl OpenAIPreprocessor {
 
     /// Whether the worker's backend enforces `structural_tag`. Workers that publish
     /// nothing predate the key and are treated as enforcing it.
-    fn backend_enforces_structural_tags(&self) -> bool {
+    pub(super) fn backend_enforces_structural_tags(&self) -> bool {
         if let Some(support) = &self.structural_tag_support {
             return support.load(std::sync::atomic::Ordering::Relaxed);
         }
@@ -1153,6 +1157,78 @@ mod tests {
             structural_tag_parser(Some("qwen3_coder"), Some("qwen3")),
             Some("qwen3")
         );
+    }
+
+    #[test]
+    fn optional_v2_tags_do_not_fall_back_to_a_v1_builder_with_the_same_name() {
+        const CHILD: &str = "DYNAMO_OPTIONAL_TAG_POLICY_CHILD";
+        let Ok(policy) = std::env::var(CHILD) else {
+            for policy in ["prefer", "require"] {
+                let output = crate::test_utils::isolated_command(
+                    "structural_tag::tests::optional_v2_tags_do_not_fall_back_to_a_v1_builder_with_the_same_name"
+                )
+                .env(CHILD, policy)
+                .env(env_llm::DYN_PARSER_VERSION, "2")
+                .output()
+                .unwrap();
+                crate::test_utils::assert_isolated_success(&output);
+            }
+            return;
+        };
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
+        }
+        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
+            .unwrap()
+            .descriptor;
+        descriptor.family = "qwen25".into();
+        descriptor.aliases.clear();
+        descriptor.deprecated_aliases.clear();
+        descriptor.legacy_configuration_selectors.clear();
+        descriptor.structural_tag_builder = None;
+        if policy == "prefer" {
+            descriptor.guidance.forced_tool_choice = ForcedToolGuidance::PreferTagForForced;
+        }
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
+
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        card.runtime_config.tool_call_parser = Some("qwen25".into());
+        card.runtime_config.structural_tag = Some(StructuralTagConfig::default());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        for (choice, strict, parallel) in [
+            (ToolChoice::Required, None, None),
+            (ToolChoice::Named("lookup".into()), None, None),
+            (ToolChoice::Auto, Some(true), None),
+            (ToolChoice::Auto, None, Some(false)),
+        ] {
+            let tools = [ToolDefinition {
+                name: "lookup".into(),
+                parameters: Some(serde_json::json!({
+                    "type":"object", "properties":{"location":{"type":"string"}},
+                    "required":["location"], "additionalProperties":false
+                })),
+                strict,
+            }];
+            let mut output = preprocessed_request();
+            let result = preprocessor.apply_tool_choice_structural_tag(
+                &choice,
+                &tools,
+                parallel,
+                false,
+                None,
+                &mut output,
+            );
+            if policy == "require" && !matches!(choice, ToolChoice::Auto) {
+                assert_eq!(result.unwrap_err().error_type(), ErrorType::InvalidArgument);
+            } else {
+                assert!(!result.unwrap());
+            }
+            assert!(output.sampling_options.guided_decoding.is_none());
+        }
     }
 
     #[test]

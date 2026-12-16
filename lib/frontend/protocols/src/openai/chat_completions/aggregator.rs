@@ -2952,6 +2952,46 @@ mod tests {
                 );
             }
         }
+        for whitespace in [" ", "\t", "\n"] {
+            for split in 0..=answer.len() {
+                let input = [
+                    frame(json!([{"index": 0, "delta": {"content": whitespace}}])),
+                    frame(json!([{"index": 0, "delta": {"reasoning_content": "thought"}}])),
+                    frame(json!([{"index": 0, "delta": {"content": &answer[..split]}}])),
+                    frame(json!([{
+                        "index": 0, "delta": {"content": &answer[split..]}, "finish_reason": "stop"
+                    }])),
+                ];
+                let parsed = apply_stream_with_policy(
+                    stream::iter(input),
+                    None,
+                    crate::openai::GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    "beam",
+                    true,
+                    UnifiedRequestPolicy {
+                        structured_response: true,
+                        json_answer: true,
+                        ..Default::default()
+                    },
+                );
+                let mut options = ParsingOptions::new(Some("beam".into()), Some("beam".into()));
+                options.structured_response = true;
+                options.json_answer = true;
+                let result = DeltaAggregator::apply_for_selected_unified_parser(parsed, options)
+                    .await
+                    .unwrap();
+                let message = &result.inner.choices[0].message;
+                assert_eq!(
+                    message.content,
+                    Some(ChatCompletionMessageContent::Text(format!(
+                        "{whitespace}{answer}"
+                    ))),
+                    "whitespace {whitespace:?}, split {split}"
+                );
+                assert_eq!(message.reasoning_content.as_deref(), Some("thought"));
+            }
+        }
     }
 
     #[tokio::test]

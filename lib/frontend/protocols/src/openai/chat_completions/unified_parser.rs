@@ -1019,9 +1019,9 @@ fn detect_prefill_with(
     content: &str,
     quote_aware: bool,
 ) -> anyhow::Result<UnifiedParserStartingState> {
-    let descriptor = &registration(family)
-        .ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?
-        .descriptor;
+    let entry =
+        registration(family).ok_or_else(|| anyhow::anyhow!("unknown parser family '{family}'"))?;
+    let descriptor = &entry.descriptor;
     if descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::HarmonyChannels {
         // These special tokens remain channel boundaries even after an open quote.
         let opener = ["<|channel|>", "<|start|>"]
@@ -1046,7 +1046,9 @@ fn detect_prefill_with(
     ) && descriptor.prompt_style
         == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker;
     let marker_position = |marker: &str| {
-        if quote_aware {
+        if marker.is_empty() {
+            None
+        } else if quote_aware {
             first_unquoted_marker_position(content, marker)
         } else {
             content.find(marker)
@@ -1064,7 +1066,22 @@ fn detect_prefill_with(
                 .min()
                 .is_some_and(|tool_at| open.into_iter().chain(close).all(|at| tool_at < at))
         {
-            return Ok(UnifiedParserStartingState::None);
+            if descriptor.native_call_owns_following_markers || open.is_none() && close.is_none() {
+                return Ok(UnifiedParserStartingState::None);
+            }
+            return first_reasoning_marker_outside_call(
+                entry,
+                content,
+                opener,
+                closer,
+                quote_aware,
+            )
+            .map(|marker| match marker {
+                Some(at) if content[at..].starts_with(closer) => {
+                    UnifiedParserStartingState::Reasoning
+                }
+                _ => UnifiedParserStartingState::None,
+            });
         }
         if marker_prompt
             || !quote_aware
@@ -1082,6 +1099,49 @@ fn detect_prefill_with(
         }
     }
     Ok(descriptor.infer_batch_starting_state(content))
+}
+
+fn first_reasoning_marker_outside_call(
+    entry: &UnifiedParserRegistration,
+    content: &str,
+    opener: &str,
+    closer: &str,
+    quote_aware: bool,
+) -> anyhow::Result<Option<usize>> {
+    let mut parser = entry.create(&[])?;
+    parser.initialize_request(UnifiedParserInit::default())?;
+    let markers: Vec<_> = [opener, closer]
+        .into_iter()
+        .filter(|marker| !marker.is_empty())
+        .collect();
+    let mut cursor = 0;
+    let mut output = UnifiedParserOutput::default();
+    let mut error = None;
+    let mut inspect = |at| {
+        if error.is_some()
+            || !markers
+                .iter()
+                .any(|marker| content[at..].starts_with(marker))
+        {
+            return None;
+        }
+        if let Err(failure) = parser.parse_into(&content[cursor..at], &mut output) {
+            error = Some(failure);
+            return None;
+        }
+        cursor = at;
+        output.events.clear();
+        (!parser.has_pending_native_tool_call()).then_some(at)
+    };
+    let marker = if quote_aware {
+        scan_unquoted_markers(content, &markers, &mut inspect)
+    } else {
+        content.char_indices().find_map(|(at, _)| inspect(at))
+    };
+    match error {
+        Some(error) => Err(error),
+        None => Ok(marker),
+    }
 }
 
 /// The first unquoted Kimi K3 channel marker, as its start and end offsets.
@@ -7065,8 +7125,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn solar_batch_recovers_reasoning_opened_by_the_prompt() {
+    #[tokio::test]
+    async fn solar_batch_recovers_reasoning_opened_by_the_prompt() {
         assert_eq!(
             structured_json_response_prefill(
                 "solar_open2",
@@ -7123,6 +7183,98 @@ pub(crate) mod tests {
                 .arguments
                 .contains("<|think:end|>")
         );
+        let tools = vec![ToolDefinition {
+            name: "lookup".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object", "properties": {"city": {"type": "string"}}
+            })),
+            strict: None,
+        }];
+        for city in ["Paris", "<|think:end|>"] {
+            let input = format!(
+                "private<|tool_call:start|>lookup\n<|tool_arg:start|>city<|tool_arg:value|>\"{city}\"<|tool_arg:end|><|tool_call:end|><|think:end|>answer"
+            );
+            for quote_aware in [false, true] {
+                assert_eq!(
+                    detect_prefill_with(SOLAR_OPEN2_UNIFIED_FAMILY, &input, quote_aware).unwrap(),
+                    UnifiedParserStartingState::Reasoning,
+                );
+            }
+            let parsed = parse_complete(
+                SOLAR_OPEN2_UNIFIED_FAMILY,
+                &input,
+                &GuidedToolConstraint::None,
+                &tools,
+            )
+            .unwrap();
+            assert_eq!(parsed.text, "answer");
+            assert_eq!(parsed.reasoning, "private");
+            assert_eq!(parsed.tool_calls.len(), 1);
+            for split in 0..=input.len() {
+                let output: Vec<_> = apply_stream_with_policy(
+                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    Some(tools.clone()),
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::Reasoning,
+                    SOLAR_OPEN2_UNIFIED_FAMILY,
+                    true,
+                    UnifiedRequestPolicy::default(),
+                )
+                .collect()
+                .await;
+                assert!(!output.iter().any(|item| item.is_error()), "split {split}");
+                let choices = collect_choices(&output);
+                let reasoning: String = choices
+                    .iter()
+                    .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                    .collect();
+                let text: String = choices
+                    .iter()
+                    .filter_map(|choice| match choice.delta.content.as_ref() {
+                        Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(text, parsed.text, "split {split}");
+                assert_eq!(reasoning, parsed.reasoning, "split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn linked_parser_empty_batch_opener_keeps_reasoning_private() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::linked_parser_empty_batch_opener_keeps_reasoning_private"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        fn factory(tools: &[Tool]) -> anyhow::Result<Box<dyn UnifiedParser>> {
+            dynamo_parsers_v2::resolve_unified_parser("solar_open2")
+                .ok_or_else(|| anyhow::anyhow!("missing Solar parser"))?
+                .create(tools)
+        }
+        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("solar_open2")
+            .unwrap()
+            .descriptor;
+        descriptor.family = "solar_empty_opener".into();
+        descriptor.aliases.clear();
+        descriptor.legacy_configuration_selectors.clear();
+        descriptor.batch_markers = Some(("", "<|think:end|>"));
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
+        let parsed = parse_complete_with_policy(
+            "solar_empty_opener",
+            "private<|think:end|>answer",
+            &GuidedToolConstraint::None,
+            &[],
+            UnifiedRequestPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.text, "answer");
+        assert_eq!(parsed.reasoning, "private");
     }
 
     #[test]
