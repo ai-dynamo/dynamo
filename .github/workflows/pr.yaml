@@ -1725,6 +1725,7 @@ jobs:
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() &&
       needs.changed-files.outputs.snapshot_operator == 'true'
+      )
     needs: [changed-files, deploy-operator-checkpoint-vllm, deploy-snapshot-agent-checkpoint-vllm, deploy-test-checkpoint-vllm]
     runs-on: prod-deploy-tester-v1
     steps:
@@ -1740,6 +1741,7 @@ jobs:
       needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always()
+      )
     needs: [changed-files, deploy-operator, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr]
     runs-on: prod-deploy-tester-v1
     steps:
