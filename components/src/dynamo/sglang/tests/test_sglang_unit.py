@@ -1307,13 +1307,27 @@ async def test_parse_args_applies_dynamo_defaults_before_resolution(
 async def test_parse_args_sets_raw_memory_saver_before_resolution(
     monkeypatch, mock_sglang_cli, tmp_path, snapshot_enabled, expected
 ):
-    monkeypatch.setattr(
-        "dynamo.sglang.args.configure_snapshot_capture_env", lambda: None
-    )
     monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
+    for name in (
+        "NCCL_CUMEM_ENABLE",
+        "NCCL_NVLS_ENABLE",
+        "NCCL_IB_DISABLE",
+        "NCCL_RAS_ENABLE",
+        "TORCH_NCCL_ENABLE_MONITORING",
+        "TORCH_NCCL_DUMP_ON_TIMEOUT",
+        "HF_HUB_OFFLINE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name in (
+        "NCCL_CUMEM_ENABLE",
+        "NCCL_NVLS_ENABLE",
+        "NCCL_IB_DISABLE",
+        "NCCL_RAS_ENABLE",
+        "TORCH_NCCL_ENABLE_MONITORING",
+    ):
+        monkeypatch.setenv(name, "unexpected")
     if snapshot_enabled:
         monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
-        monkeypatch.setenv("NCCL_CUMEM_ENABLE", "0")
     else:
         monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
     server_args = SimpleNamespace(
@@ -1324,6 +1338,14 @@ async def test_parse_args_sets_raw_memory_saver_before_resolution(
     )
 
     def resolve(parsed_args):
+        if snapshot_enabled:
+            assert os.environ["NCCL_CUMEM_ENABLE"] == "unexpected"
+            assert os.environ["NCCL_NVLS_ENABLE"] == "unexpected"
+            assert os.environ["NCCL_IB_DISABLE"] == "1"
+            assert os.environ["NCCL_RAS_ENABLE"] == "0"
+            assert os.environ["TORCH_NCCL_ENABLE_MONITORING"] == "0"
+            assert os.environ["TORCH_NCCL_DUMP_ON_TIMEOUT"] == "0"
+            assert os.environ["HF_HUB_OFFLINE"] == "1"
         # SGLang copies this raw field unchanged; configuration resolution does
         # not update it before the parent process launches the scheduler.
         server_args.enable_memory_saver = parsed_args.enable_memory_saver
@@ -3240,6 +3262,7 @@ def _decode_warmup_engine(events, image=False):
 
     return SimpleNamespace(
         async_generate=async_generate,
+        shutdown=Mock(),
         tokenizer_manager=SimpleNamespace(
             model_config=SimpleNamespace(is_image_understandable_model=image),
             freeze_gc=freeze_gc,
@@ -3354,16 +3377,18 @@ def warmup_startup(monkeypatch):
         engine.server_args = server_args
         config = SimpleNamespace(
             server_args=server_args,
-            dynamo_args=SimpleNamespace(
-                namespace="test",
-                component="worker",
-                endpoint="generate",
-                freeze_gc_after_init=False,
-                frontend_decoding=False,
-                use_sglang_tokenizer=False,
-                endpoint_types="chat",
-                custom_jinja_template=None,
-                response_plane="tcp",
+            dynamo_args=sglang_args.DynamoConfig.from_cli_args(
+                argparse.Namespace(
+                    namespace="test",
+                    component="worker",
+                    endpoint="generate",
+                    freeze_gc_after_init=False,
+                    frontend_decoding=False,
+                    use_sglang_tokenizer=False,
+                    endpoint_types="chat",
+                    custom_jinja_template=None,
+                    response_plane="tcp",
+                )
             ),
             serving_mode=DisaggregationMode.AGGREGATED
             if mode == "null"

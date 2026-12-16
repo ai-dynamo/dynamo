@@ -2660,6 +2660,15 @@ impl OpenAIPreprocessor {
         })
     }
 
+    /// Whether the request constrains the answer to one JSON document: a JSON
+    /// `response_format` or a top-level `guided_json`.
+    pub(crate) fn has_json_answer(
+        request: &NvCreateChatCompletionRequest,
+        structured_response: bool,
+    ) -> bool {
+        structured_response || request.common.guided_json.is_some()
+    }
+
     /// Match the rendered prompt's reasoning mode before selecting SGLang NativeGrammar.
     fn sglang_effective_reasoning_enabled(
         reasoning_parser: Option<&str>,
@@ -6016,7 +6025,8 @@ impl OpenAIPreprocessor {
             // migrate equivalent batch/stream branches together while preserving legacy/v2 behavior.
             let policy = unified_parser::UnifiedRequestPolicy {
                 reasoning_disabled,
-                structured_response: Self::has_structured_response_format(request),
+                structured_response: is_structured_response,
+                json_answer: Self::has_json_answer(request, is_structured_response),
                 multiple_choices: request.inner.n.unwrap_or(1) > 1,
             };
             let prefill = policy.resolve_stream_prefill(
@@ -8974,6 +8984,8 @@ impl
                         self.runtime_config.reasoning_parser.clone(),
                     );
                     options.structured_response = Self::has_structured_response_format(&request);
+                    options.json_answer =
+                        Self::has_json_answer(&request, options.structured_response);
                     options.tool_choice = request.inner.tool_choice.clone();
                     options.guided_tool_constraint = guided_tool_constraint.clone();
                     options.parallel_tool_calls = request.inner.parallel_tool_calls;
@@ -19209,6 +19221,99 @@ mod tests {
             object.insert(key.clone(), value.clone());
         }
         body
+    }
+
+    #[tokio::test]
+    async fn test_minimax_m3_json_answer_keeps_think_markers_inside_its_strings() {
+        // The parser version is process-global; run with the default (no DYN_PARSER_VERSION).
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::test_minimax_m3_json_answer_keeps_think_markers_inside_its_strings"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let forms = [
+            (
+                "guided_json",
+                serde_json::json!({"guided_json": {"type": "object"}}),
+            ),
+            (
+                "response_format",
+                serde_json::json!({"response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "s", "schema": {"type": "object"}}
+                }}),
+            ),
+        ];
+        let closer = r#"{"city":"Zürich 🙂","note":"</mm:think>"}"#;
+        let ordinary = r#"{"city":"Zürich 🙂","note":"ordinary"}"#;
+        let opener = r#"{"note":"<mm:think>x"}"#;
+        let nested = r#"{"a":{"note":"x\"</mm:think>"},"b":["</mm:think>"]}"#;
+        // (thinking_mode, backend output, content, reasoning_content). With
+        // `enabled` the prompt opens the thought, so the output starts inside it.
+        let rows = [
+            ("adaptive", closer.to_string(), closer, ""),
+            ("adaptive", ordinary.to_string(), ordinary, ""),
+            ("disabled", closer.to_string(), closer, ""),
+            ("adaptive", opener.to_string(), opener, ""),
+            ("adaptive", nested.to_string(), nested, ""),
+            (
+                "adaptive",
+                format!("<mm:think>Plan.</mm:think>{closer}"),
+                closer,
+                "Plan.",
+            ),
+            (
+                "adaptive",
+                format!("<mm:think>Plan.</mm:think>{nested}"),
+                nested,
+                "Plan.",
+            ),
+            (
+                "enabled",
+                format!("Plan.</mm:think>{closer}"),
+                closer,
+                "Plan.",
+            ),
+        ];
+        let mut mismatched = Vec::new();
+        for (form, form_body) in &forms {
+            for (thinking_mode, model_output, content, reasoning) in &rows {
+                let body = minimax_m3_merge_body(
+                    form_body.clone(),
+                    &serde_json::json!({"chat_template_kwargs": {"thinking_mode": thinking_mode}}),
+                );
+                let expected = (content.to_string(), reasoning.to_string());
+                let characters = model_output
+                    .char_indices()
+                    .map(|(at, character)| &model_output[at..at + character.len_utf8()])
+                    .collect();
+                for (chunking, chunks) in [
+                    ("whole", vec![model_output.as_str()]),
+                    ("per character", characters),
+                ] {
+                    let trip =
+                        minimax_m3_round_trip(body.clone(), &chunks, MiniMaxM3StreamEnd::Stop)
+                            .await;
+                    let streamed = minimax_m3_streamed_text(&trip.chunks);
+                    if streamed != expected || trip.message != expected {
+                        mismatched.push((
+                            format!("{form} + thinking_mode={thinking_mode}: {model_output} [{chunking}]"),
+                            streamed,
+                            trip.message,
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            mismatched,
+            Vec::<(String, (String, String), (String, String))>::new(),
+            "rows whose (content, reasoning_content) was wrong: (row, streamed, aggregated)"
+        );
     }
 
     #[tokio::test]
