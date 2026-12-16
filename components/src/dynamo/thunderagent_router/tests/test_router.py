@@ -996,3 +996,58 @@ async def test_oversized_paused_program_uses_idle_smaller_replica_in_heterogeneo
     assert p_big.lifecycle == ProgramLifecycle.ACTIVE
     assert p_big.assigned_replica == (2, 0)
     assert router._table.programs["holder"].assigned_replica == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_oversized_paused_program_does_not_displace_earlier_normal_program():
+    """Rooms: R1 = 850 (idle), R2 = R3 = 600. ``s`` (700) fits only R1 and is ahead of
+    the oversized ``b`` (900), so ``b`` must not claim R1 first."""
+    router, capacity = make_router()
+    await pause_program(router, "s", 600)
+    await pause_program(router, "b", 800)
+    await hold_replica(router, "holder2", (2, 0), 150)
+    await hold_replica(router, "holder3", (3, 0), 150)
+    capacity.workers = {(1, 0): 1000, (2, 0): 1000, (3, 0): 1000}
+    s_waiter = await start_paused_turn(router, "s")  # REASONING: ahead of b
+
+    await router._scheduler_tick()
+
+    s = router._table.programs["s"]
+    assert s.lifecycle == ProgramLifecycle.ACTIVE
+    assert s.assigned_replica == (1, 0)
+    assert router._table.programs["b"].lifecycle == ProgramLifecycle.PAUSED
+    decision = await asyncio.wait_for(s_waiter, timeout=0.5)
+    assert decision.assigned_replica_hint == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_oversized_skipped_after_normal_flush_does_not_starve_later_normal_programs():
+    """Rooms: R1 = 850 (idle), R2 = R3 = 600. ``s1`` (700) takes R1, so the oversized
+    ``b`` (900) finds no idle replica; ``s2`` and ``s3`` (500 each) still resume."""
+    router, capacity = make_router()
+    await pause_program(router, "s1", 600)
+    await pause_program(router, "b", 800)
+    await pause_program(router, "s2", 400)
+    await pause_program(router, "s3", 400)
+    await hold_replica(router, "holder2", (2, 0), 150)
+    await hold_replica(router, "holder3", (3, 0), 150)
+    capacity.workers = {(1, 0): 1000, (2, 0): 1000, (3, 0): 1000}
+    s1_waiter = await start_paused_turn(router, "s1")
+    b_waiter = await start_paused_turn(router, "b")
+
+    await router._scheduler_tick()
+
+    programs = router._table.programs
+    assert programs["s1"].lifecycle == ProgramLifecycle.ACTIVE
+    assert programs["s1"].assigned_replica == (1, 0)
+    assert programs["b"].lifecycle == ProgramLifecycle.PAUSED
+    assert programs["s2"].lifecycle == ProgramLifecycle.ACTIVE
+    assert programs["s2"].assigned_replica == (2, 0)
+    assert programs["s3"].lifecycle == ProgramLifecycle.ACTIVE
+    assert programs["s3"].assigned_replica == (3, 0)
+    decision = await asyncio.wait_for(s1_waiter, timeout=0.5)
+    assert decision.assigned_replica_hint == (1, 0)
+
+    b_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await b_waiter

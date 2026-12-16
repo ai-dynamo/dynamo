@@ -692,51 +692,10 @@ class ThunderAgentScheduler:
 
         backend_caps.sort(key=lambda x: (-x[1], -x[2]))
 
-        # A program whose requirement exceeds every replica's room can still resume,
-        # alone, on an idle replica: there its requirement is capped at the replica's
-        # resume limit. Otherwise it would wait for the forced-resume timeout.
-        max_remaining = backend_caps[0][1]
-        idle_limits = sorted(
-            (limit for _, rem, limit in backend_caps if rem == limit and limit > 0),
-            reverse=True,
-        )
-        total_capacity = sum(rem for _, rem, _ in backend_caps)
-        resumable_programs: list[Program] = []
-        cumulative = 0
-        for program in paused_programs:
-            required = program.token_total + buffer
-            if required <= max_remaining:
-                if cumulative + required <= total_capacity:
-                    resumable_programs.append(program)
-                    cumulative += required
-            elif idle_limits and cumulative + idle_limits[0] <= total_capacity:
-                # Reserve a whole idle replica. An oversized program with no idle
-                # replica is skipped without charging capacity, so it cannot starve
-                # smaller paused programs that do fit.
-                cumulative += idle_limits.pop(0)
-                resumable_programs.append(program)
-
-        if not resumable_programs:
-            return
-
-        resumable_programs.sort(key=lambda p: -p.token_total)
-
         resumed_this_tick = 0
-        for program in resumable_programs:
-            if not backend_caps:
-                break
-            required = program.token_total + buffer
-            # First (roomiest) replica that fits. A capped requirement fits only an
-            # idle replica, which may not be first in a heterogeneous cluster.
-            match: Optional[tuple[int, int]] = None
-            for idx, (_, remaining, limit) in enumerate(backend_caps):
-                effective_required = min(required, limit) if limit > 0 else required
-                if effective_required <= remaining:
-                    match = (idx, effective_required)
-                    break
-            if match is None:
-                continue
-            idx, effective_required = match
+
+        def _place_program(program: Program, idx: int, effective_required: int) -> None:
+            nonlocal resumed_this_tick
             replica, remaining, limit = backend_caps[idx]
             self._resume_program(program, replica)
             entry = usage[replica]
@@ -749,6 +708,53 @@ class ThunderAgentScheduler:
                 backend_caps.sort(key=lambda x: (-x[1], -x[2]))
             else:
                 backend_caps.pop(idx)
+
+        def _flush_normal(batch: list[Program]) -> None:
+            if not batch:
+                return
+            batch.sort(key=lambda p: -p.token_total)
+            for program in batch:
+                if not backend_caps:
+                    break
+                required = program.token_total + buffer
+                if required > backend_caps[0][1]:
+                    continue
+                _place_program(program, 0, required)
+            batch.clear()
+
+        normal_batch: list[Program] = []
+        cumulative = 0
+        total_capacity = sum(rem for _, rem, _ in backend_caps)
+        for program in paused_programs:
+            if not backend_caps:
+                break
+            required = program.token_total + buffer
+            if required <= backend_caps[0][1]:
+                if cumulative + required <= total_capacity:
+                    normal_batch.append(program)
+                    cumulative += required
+                continue
+
+            # Oversized for every replica's current room: place higher-priority
+            # normal-fitting programs first so this program cannot displace them,
+            # then claim a remaining idle replica (capped at its resume limit).
+            _flush_normal(normal_batch)
+            cumulative = 0
+            if not backend_caps:
+                break
+            idle_idx = next(
+                (
+                    idx
+                    for idx, (replica, rem, limit) in enumerate(backend_caps)
+                    if rem == limit and limit > 0 and not usage[replica].programs
+                ),
+                None,
+            )
+            if idle_idx is not None:
+                _place_program(program, idle_idx, backend_caps[idle_idx][2])
+            total_capacity = sum(rem for _, rem, _ in backend_caps)
+
+        _flush_normal(normal_batch)
 
         if resumed_this_tick:
             logger.info(
