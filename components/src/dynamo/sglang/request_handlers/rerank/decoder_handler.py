@@ -18,6 +18,7 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 
 from dynamo._core import Context
 from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
+from dynamo.sglang._compat import resolved_server_args
 from dynamo.sglang.protocol import RerankRequest
 from dynamo.sglang.request_handlers.llm.decode_handler import _raise_if_sglang_error
 from dynamo.sglang.request_handlers.rerank.rerank_handler import (
@@ -133,8 +134,17 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
 
             async def finish_candidate() -> None:
                 try:
-                    if not completed:
-                        # Submit the abort while the native request is still registered.
+                    if not completed and not (
+                        callable(
+                            getattr(manager, "_release_req_states_on_failure", None)
+                        )
+                        and not self._requires_abort_retry(
+                            resolved_server_args(self.config.server_args),
+                            dispatch_observed=True,
+                        )
+                    ):
+                        # Older managers and parallel layouts that need retries use
+                        # Dynamo's ordered abort while the request is registered.
                         await self._abort_sglang_request(
                             manager, request_id, manager.rid_to_state, context.id()
                         )
@@ -145,7 +155,7 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
                     await asyncio.gather(inference, *signals, return_exceptions=True)
                     await responses.aclose()
 
-            # Cancelling siblings must not interrupt abort before the waiter closes.
+            # Sibling cancellation must not interrupt native or ordered cleanup.
             cleanup = asyncio.create_task(finish_candidate())
             cancelled_during_cleanup: asyncio.CancelledError | None = None
             while not cleanup.done():

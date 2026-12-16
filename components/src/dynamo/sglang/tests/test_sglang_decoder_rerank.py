@@ -172,6 +172,62 @@ async def test_aborts_all_candidates_before_waiters_are_cancelled(signal):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pp_size", [1, 2])
+async def test_native_waiter_cancel_releases_candidates(monkeypatch, pp_size):
+    handler, manager = _handler([[], []], block=True)
+    handler.config = SimpleNamespace(server_args=SimpleNamespace(pp_size=pp_size))
+    context = _Context()
+    waiters_cancelled = []
+    ordered_aborts = []
+
+    def release(states):
+        for rid, dispatched in states.items():
+            manager.rid_to_state.pop(rid)
+            if dispatched and rid not in manager.aborts:
+                manager.aborts.append(rid)
+
+    async def generate(request, _):
+        dispatched = bool(manager.requests)
+        manager.requests.append(request)
+        manager.rid_to_state[request.rid] = dispatched
+        if len(manager.requests) == 2:
+            manager.started.set()
+        try:
+            await asyncio.Event().wait()
+            yield {}
+        except asyncio.CancelledError:
+            waiters_cancelled.append(request.rid)
+            manager._release_req_states_on_failure({request.rid: dispatched})
+            raise
+
+    async def ordered_abort(manager, request_id, registry, context_id):
+        assert request_id in registry
+        ordered_aborts.append(request_id)
+        manager.aborts.append(request_id)
+
+    monkeypatch.setattr(
+        manager, "_release_req_states_on_failure", release, raising=False
+    )
+    monkeypatch.setattr(manager, "generate_request", generate)
+    monkeypatch.setattr(handler, "_abort_sglang_request", ordered_abort)
+    task = asyncio.create_task(_generate(handler, context))
+    await asyncio.wait_for(manager.started.wait(), timeout=2)
+    context.stop.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    ids = {request.rid for request in manager.requests}
+    assert set(waiters_cancelled) == ids
+    assert manager.rid_to_state == {}
+    if pp_size == 1:
+        assert ordered_aborts == []
+        assert manager.aborts == [manager.requests[1].rid]
+    else:
+        assert set(ordered_aborts) == ids
+        assert set(manager.aborts) == ids
+
+
+@pytest.mark.asyncio
 async def test_sibling_cancellation_waits_for_delayed_abort(monkeypatch):
     handler, manager = _handler([[], []], block=True)
     context = _Context()
