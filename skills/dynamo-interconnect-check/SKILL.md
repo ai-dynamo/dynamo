@@ -1,6 +1,6 @@
 ---
 name: dynamo-interconnect-check
-description: Validate that a Dynamo disaggregated deployment's NIXL/UCX/NCCL interconnect is ready for RDMA/NVLink serving by inspecting manifest transport environment variables and running non-mutating in-pod fabric and NIXL tooling probes via scripts/check_interconnect.py. Use after deploy-dynamo-recipe brings a disaggregated or multi-node deployment up; do not use for recipe bring-up (deploy-dynamo-recipe), router-mode setup or changes (dynamo-router-starter), or diagnosing already-crashing or unschedulable pods (troubleshoot-dynamo).
+description: Validate that a Dynamo disaggregated deployment's NIXL/UCX/NCCL interconnect is ready for RDMA/NVLink serving by inspecting manifest transport environment variables and running non-mutating in-pod fabric and NIXL tooling probes via scripts/check_interconnect.py. Use after dynamo-deploy-recipe brings a disaggregated or multi-node deployment up; do not use for recipe bring-up (dynamo-deploy-recipe), router-mode setup or changes (dynamo-router-starter), or diagnosing already-crashing or unschedulable pods (dynamo-troubleshoot).
 license: Apache-2.0
 metadata:
   author: Dan Gil <dagil@nvidia.com>
@@ -33,9 +33,9 @@ a disaggregated deployment or its benchmark numbers.
 
 | Request | Correct Skill | Why |
 | --- | --- | --- |
-| Deploy a disaggregated or aggregated recipe on a cluster | `deploy-dynamo-recipe` | Recipe bring-up runs before interconnect verification |
+| Deploy a disaggregated or aggregated recipe on a cluster | `dynamo-deploy-recipe` | Recipe bring-up runs before interconnect verification |
 | Set up, switch, or compare router modes (`round-robin`, `kv`, `least-loaded`, etc.) | `dynamo-router-starter` | Router mode configuration is separate from RDMA/NVLink fabric checks |
-| Diagnose crashing, `Pending`, or unschedulable pods | `troubleshoot-dynamo` | Broken pods need read-only failure triage before fabric validation |
+| Diagnose crashing, `Pending`, or unschedulable pods | `dynamo-troubleshoot` | Broken pods need read-only failure triage before fabric validation |
 
 When a request matches any row above, do not invoke `dynamo-interconnect-check`
 or run `check_interconnect.py`. Name the correct sibling skill, explain why
@@ -58,7 +58,7 @@ or run `check_interconnect.py`. Name the correct sibling skill, explain why
 
 ## When To Use
 
-- After `deploy-dynamo-recipe` deploys a **disagg** or multi-node recipe.
+- After `dynamo-deploy-recipe` deploys a **disagg** or multi-node recipe.
 - Before reporting disaggregated throughput or latency numbers, so results reflect the real RDMA/NVLink transport rather than a silent fallback.
 - When aggregated serving works but disaggregated serving is slow, hangs, or returns wrong output and you suspect the fabric rather than the model.
 

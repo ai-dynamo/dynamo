@@ -14,6 +14,7 @@ pub mod agents;
 pub mod annotations;
 pub mod anthropic;
 pub mod codec;
+pub mod experimental;
 pub mod nvext;
 pub mod openai;
 pub mod parser_version;
@@ -26,7 +27,7 @@ pub mod unified;
 pub mod worker;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 /// The token ID type

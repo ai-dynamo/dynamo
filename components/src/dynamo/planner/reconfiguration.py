@@ -147,7 +147,10 @@ def _restore_excluded(model: BaseModel, dumped: dict[str, Any]) -> None:
         if info.exclude is True:
             dumped[name] = value
         elif isinstance(value, BaseModel):
-            _restore_excluded(value, dumped[name])
+            # A section the serializer leaves out at its defaults
+            # (burst_scaling) has nothing to restore.
+            if name in dumped:
+                _restore_excluded(value, dumped[name])
         elif isinstance(value, list):
             for item, item_dump in zip(value, dumped[name]):
                 if isinstance(item, BaseModel):

@@ -28,7 +28,7 @@ on:
         type: string
         default: '0'
       containers:
-        description: 'Containers to stage: all | none | csv of vllm[:runtime|:efa|:enterprise],sglang[...],trtllm[...],frontend,operator,planner,sidecar. A bare vllm means runtime and efa; all also includes the enterprise image when the branch builds it.'
+        description: 'Containers to stage: all | none | csv of vllm[:runtime|:efa|:enterprise],sglang[:runtime|:efa|:enterprise],trtllm[...],frontend,operator,planner,sidecar. A bare vllm means runtime and efa; all also includes the enterprise images when the branch builds them.'
         required: false
         type: string
         default: all
@@ -229,6 +229,9 @@ jobs:
                   if tok == "vllm:enterprise":
                       out.append("vllm-enterprise")
                       continue
+                  if tok == "sglang:enterprise":
+                      out.append("sglang-enterprise")
+                      continue
                   fw, _, var = tok.partition(":")
                   if fw not in FRAMEWORKS:
                       fail(f"unknown container token '{tok}'")
@@ -237,7 +240,7 @@ jobs:
                   elif var in VARIANTS:
                       out.append(f"{fw}-{var}")
                   else:
-                      fail(f"unknown variant in '{tok}' (use runtime|efa, or vllm:enterprise)")
+                      fail(f"unknown variant in '{tok}' (use runtime|efa, or vllm:enterprise|sglang:enterprise)")
               # A separators-only spec (e.g. ',') is an empty selection, not 'all'.
               return ",".join(dedupe(out)) or "none"
 
@@ -351,20 +354,28 @@ jobs:
           # for it when selected by name, or under "all" when the branch builds it.
           # A failed read must not look like "no enterprise build": that would let
           # an "all" rc publish without the enterprise image. Only a 404 means absent.
+          # SGLang joined enterprise-ci.yml later, so it also needs the sglang-build job.
           ENTERPRISE_ON_BRANCH=false
+          ENTERPRISE_SGLANG_ON_BRANCH=false
           if [ "${CSET}" = "all" ]; then
             ENT_HTTP=$(curl -sS --retry 5 --retry-delay 2 -o "${RUNNER_TEMP}/enterprise-ci.yml" -w '%{http_code}' \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github.raw" \
               "https://api.github.com/repos/${REPO}/contents/.github/workflows/enterprise-ci.yml?ref=${SHA}") || ENT_HTTP=000
             case "${ENT_HTTP}" in
-              200) if grep -q "release/\*\.\*\.\*" "${RUNNER_TEMP}/enterprise-ci.yml"; then ENTERPRISE_ON_BRANCH=true; fi ;;
+              200)
+                if grep -q "release/\*\.\*\.\*" "${RUNNER_TEMP}/enterprise-ci.yml"; then ENTERPRISE_ON_BRANCH=true; fi
+                if [ "${ENTERPRISE_ON_BRANCH}" = "true" ] && grep -q "^  sglang-build:" "${RUNNER_TEMP}/enterprise-ci.yml"; then ENTERPRISE_SGLANG_ON_BRANCH=true; fi
+                ;;
               404) ;;
               *) echo "::error::could not read enterprise-ci.yml at ${SHA} (HTTP ${ENT_HTTP})"; exit 1 ;;
             esac
           fi
           if ctr_selected vllm-enterprise && { [ "${CSET}" != "all" ] || [ "${ENTERPRISE_ON_BRANCH}" = "true" ]; }; then
             TAGS+=("${SHA}-vllm-runtime-enterprise")
+          fi
+          if ctr_selected sglang-enterprise && { [ "${CSET}" != "all" ] || [ "${ENTERPRISE_SGLANG_ON_BRANCH}" = "true" ]; }; then
+            TAGS+=("${SHA}-sglang-runtime-enterprise")
           fi
           if [ "${WHEELS:-all}" != "none" ]; then TAGS+=("${SHA}-dynamo-runtime"); fi
           if [ "${CRATES:-all}" != "none" ]; then TAGS+=("${SHA}-dynamo-runtime-test"); fi
@@ -409,14 +420,17 @@ jobs:
             if ! STATUS=$(echo "${RUNS}" | jq -r '.workflow_runs[0].status // "pending"' 2>/dev/null); then
               API_OK=false; STATUS=pending
             fi
-            # The enterprise tag comes from enterprise-ci.yml, not post-merge, so
-            # post-merge completing says nothing about it; probe its own run.
+            # The enterprise tags come from enterprise-ci.yml, not post-merge, so
+            # post-merge completing says nothing about them; probe its own run.
             pm_missing=()
-            ent_missing=false
+            ent_missing=()
             for TAG in "${missing[@]}"; do
-              if [ "${TAG}" = "${SHA}-vllm-runtime-enterprise" ]; then ent_missing=true; else pm_missing+=("${TAG}"); fi
+              case "${TAG}" in
+                "${SHA}-vllm-runtime-enterprise"|"${SHA}-sglang-runtime-enterprise") ent_missing+=("${TAG}") ;;
+                *) pm_missing+=("${TAG}") ;;
+              esac
             done
-            if [ "${ent_missing}" = "true" ]; then
+            if [ ${#ent_missing[@]} -gt 0 ]; then
               if ENT_RUNS=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
                   -H "Authorization: Bearer ${GH_TOKEN}" \
                   -H "Accept: application/vnd.github+json" \
@@ -424,12 +438,12 @@ jobs:
                 && ENT_COUNT=$(echo "${ENT_RUNS}" | jq -r '.workflow_runs | length' 2>/dev/null) \
                 && ENT_STATUS=$(echo "${ENT_RUNS}" | jq -r '.workflow_runs[0].status // "pending"' 2>/dev/null); then
                 if [ "${ENT_COUNT}" = "0" ] && [ "$(date +%s)" -ge "${start_deadline}" ]; then
-                  echo "::error::enterprise CI never started for ${SHA} (push event); ${SHA}-vllm-runtime-enterprise is missing"
+                  echo "::error::enterprise CI never started for ${SHA} (push event); missing: ${ent_missing[*]}"
                   exit 1
                 fi
                 if [ "${ENT_STATUS}" = "completed" ]; then
                   ENT_CONCLUSION=$(echo "${ENT_RUNS}" | jq -r '.workflow_runs[0].conclusion // "unknown"')
-                  echo "::error::enterprise CI for ${SHA} completed (${ENT_CONCLUSION}) without ${SHA}-vllm-runtime-enterprise"
+                  echo "::error::enterprise CI for ${SHA} completed (${ENT_CONCLUSION}) without: ${ent_missing[*]}"
                   exit 1
                 fi
               else

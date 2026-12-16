@@ -1327,7 +1327,6 @@ def render_matrix(
                 f"generated overlays are stale for {config.command_path}; run "
                 f"scripts/kustomize-matrix.py unfold {config.command_path}"
             )
-    generate_kustomize_openapi(check=check)
 
     variants = expand_matrix(config)
     expected_outputs = {
@@ -1460,6 +1459,7 @@ def main(arguments: list[str] | None = None) -> int:
                 report_stale("Kustomize overlays", stale_overlays) if args.check else 0
             )
         if args.command == "render":
+            generate_kustomize_openapi(check=args.check)
             stale_manifests = [
                 path
                 for config in configs
@@ -1472,13 +1472,12 @@ def main(arguments: list[str] | None = None) -> int:
         stale_overlays = [
             path for config in configs for path in unfold_matrix(config, check=True)
         ]
-        stale_manifests = (
-            []
-            if stale_overlays
-            else [
+        stale_manifests = []
+        if not stale_overlays:
+            generate_kustomize_openapi(check=True)
+            stale_manifests = [
                 path for config in configs for path in render_matrix(config, check=True)
             ]
-        )
         return report_stale("Kustomize overlays", stale_overlays) or report_stale(
             "recipe manifests", stale_manifests
         )
