@@ -5,6 +5,7 @@
 
 import asyncio
 import multiprocessing
+import threading
 from multiprocessing.connection import Connection
 
 import pytest
@@ -44,14 +45,16 @@ def stub_fetch_worker(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(2)
 @pytest.mark.usefixtures("stub_fetch_worker")
 async def test_fetch_receives_result_before_worker_exits() -> None:
     # A message larger than the pipe buffer cannot be sent until the parent reads.
     with pytest.raises(RuntimeError, match="exit code 1: x+end of diagnostic"):
-        await asyncio.wait_for(model_fetch.fetch_model_in_subprocess("large-error"), 10)
+        await model_fetch.fetch_model_in_subprocess("large-error")
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(1)
 @pytest.mark.usefixtures("stub_fetch_worker")
 @pytest.mark.parametrize(
     ("name", "message"),
@@ -59,19 +62,19 @@ async def test_fetch_receives_result_before_worker_exits() -> None:
 )
 async def test_fetch_worker_exits_without_result(name: str, message: str) -> None:
     with pytest.raises(RuntimeError, match=message):
-        await asyncio.wait_for(model_fetch.fetch_model_in_subprocess(name), 10)
+        await model_fetch.fetch_model_in_subprocess(name)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(2)
 @pytest.mark.usefixtures("stub_fetch_worker")
 async def test_fetch_returns_local_path() -> None:
-    path = await asyncio.wait_for(
-        model_fetch.fetch_model_in_subprocess("model", ignore_weights=True), 10
-    )
+    path = await model_fetch.fetch_model_in_subprocess("model", ignore_weights=True)
     assert path == "/cache/config"
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(1)
 @pytest.mark.usefixtures("stub_fetch_worker")
 async def test_cancelling_fetch_reaps_worker() -> None:
     task = asyncio.create_task(model_fetch.fetch_model_in_subprocess("large-error"))
@@ -83,3 +86,37 @@ async def test_cancelling_fetch_reaps_worker() -> None:
         child.name == "dynamo-model-fetch"
         for child in multiprocessing.active_children()
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(2)
+@pytest.mark.usefixtures("stub_fetch_worker")
+async def test_cancelling_fetch_keeps_pipe_open_until_recv_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    receiving: asyncio.Future[Connection] = loop.create_future()
+    resume = threading.Event()
+    recv = Connection.recv
+
+    def paused_recv(conn: Connection) -> tuple[str, str]:
+        loop.call_soon_threadsafe(receiving.set_result, conn)
+        if not resume.wait(timeout=1):
+            raise TimeoutError("receive was not resumed")
+        return recv(conn)
+
+    monkeypatch.setattr(Connection, "recv", paused_recv)
+    task = asyncio.create_task(model_fetch.fetch_model_in_subprocess("large-error"))
+    try:
+        conn = await receiving
+        # Cancel once during recv and again while cleanup waits for the reader.
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not conn.closed
+            assert not task.done()
+    finally:
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert conn.closed

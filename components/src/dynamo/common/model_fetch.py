@@ -8,6 +8,7 @@ import logging
 import multiprocessing
 import os
 import sys
+from contextlib import suppress
 from multiprocessing.connection import Connection
 
 from dynamo.common.snapshot.lifecycle import (
@@ -52,6 +53,14 @@ def _fetch_model_process_main(
         os._exit(1)
 
 
+def _receive_fetch_result(conn: Connection) -> tuple[str, str] | None:
+    try:
+        return conn.recv()
+    except (EOFError, OSError):
+        # The worker exited before sending a complete result.
+        return None
+
+
 async def fetch_model_in_subprocess(
     remote_name: str,
     ignore_weights: bool = False,
@@ -69,17 +78,17 @@ async def fetch_model_in_subprocess(
         with child_conn:
             proc.start()
 
+        receive = None
         try:
             # The worker sends before exiting. Waiting for exit first can
             # deadlock when the diagnostic is larger than the pipe buffer.
             while not parent_conn.poll():
                 await asyncio.sleep(SENTINEL_POLL_INTERVAL_SEC)
-            try:
-                # Readability only guarantees part of the frame is available.
-                result = await asyncio.to_thread(parent_conn.recv)
-            except (EOFError, OSError):
-                # The worker exited before sending a complete result.
-                result = None
+            # Readability only guarantees part of the frame is available.
+            receive = asyncio.get_running_loop().run_in_executor(
+                None, _receive_fetch_result, parent_conn
+            )
+            result = await asyncio.shield(receive)
 
             while proc.is_alive():
                 await asyncio.sleep(SENTINEL_POLL_INTERVAL_SEC)
@@ -87,6 +96,11 @@ async def fetch_model_in_subprocess(
             if proc.is_alive():
                 proc.terminate()
             proc.join()
+            # Cancellation cannot stop a blocking read. Keep the descriptor
+            # open until the reader finishes, even if cleanup is cancelled again.
+            while receive is not None and not receive.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(receive)
 
     if proc.exitcode != 0:
         message = result[1] if result is not None else "no result"
