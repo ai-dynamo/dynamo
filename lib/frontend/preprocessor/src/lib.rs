@@ -4323,11 +4323,23 @@ impl OpenAIPreprocessor {
 
         // kimi_k3 emits reasoning inline: a stop string quoted in reasoning must not end
         // generation, so the decoder ignores user stop strings until the reasoning closer
-        // passes. Three prerequisites, each else the exit marker never arrives and stop
-        // matching stays disabled for the whole answer: a chat pipeline (raw completions
-        // carry no channel markers), decoding that preserves the markers (no explicit
-        // skip_special_tokens=true), and thinking on (off -- explicit, or forced by named
-        // tool choice -- opens the response channel in the prompt, so no markers exist).
+        // passes. Every precondition guards a case where the closer can never arrive and
+        // stop matching would stay disabled for the whole answer: a chat pipeline (raw
+        // completions carry no channel markers), decoding that preserves the markers (no
+        // explicit skip_special_tokens=true), thinking on (off -- explicit, or forced by
+        // named tool choice -- opens the response channel in the prompt), and no bare-JSON
+        // grammar owned from token 0.
+        let bare_json_owned_from_token_zero = Self::has_structured_response_format(request)
+            && !Self::request_has_effective_tools(request)
+            && self.runtime_config.structural_tag.is_none()
+            && Self::json_grammar_is_immediate(
+                &self.runtime_config,
+                Self::request_requires_reasoning(
+                    request,
+                    self.runtime_config.reasoning_parser.as_deref(),
+                    has_thinking_budget,
+                ),
+            );
         if self.chat_pipeline
             && dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                 self.tool_call_parser.as_deref(),
@@ -4335,6 +4347,7 @@ impl OpenAIPreprocessor {
             ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
             && output_options.skip_special_tokens != Some(true)
             && dynamo_renderer::thinking_bool_from_args(request.chat_template_args()) != Some(false)
+            && !bare_json_owned_from_token_zero
         {
             stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
         }
@@ -12464,6 +12477,89 @@ mod tests {
             preprocessed.stop_conditions.stop_exempt_until, None,
             "raw completions must keep normal stop matching"
         );
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_skipped_when_bare_json_grammar_starts_output() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+
+        for (label, excludes_reasoning, reasoning_gate, structural_tags, expect_exempt) in [
+            (
+                "vLLM grammar owns output from token 0",
+                Some(false),
+                None,
+                false,
+                false,
+            ),
+            (
+                "unknown worker contract keeps exemption",
+                None,
+                None,
+                false,
+                true,
+            ),
+            (
+                "engine reasoning parser holds grammar back",
+                Some(true),
+                None,
+                false,
+                true,
+            ),
+            (
+                "SGLang request gate waits for reasoning",
+                None,
+                Some(true),
+                false,
+                true,
+            ),
+            ("structural tags frame the answer", None, None, true, true),
+        ] {
+            let mut card = ModelDeploymentCard::load_from_disk(
+                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+            card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+            if let Some(value) = excludes_reasoning {
+                card.runtime_config
+                    .set_engine_specific(
+                        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                        value,
+                    )
+                    .unwrap();
+            }
+            if let Some(value) = reasoning_gate {
+                card.runtime_config
+                    .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, value)
+                    .unwrap();
+            }
+            if structural_tags {
+                card.runtime_config.structural_tag = Some(StructuralTagConfig::default());
+            }
+            let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "response_format": {"type": "json_object"},
+                    "stop": ["</block>"]
+                }))
+                .unwrap();
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until.is_some(),
+                expect_exempt,
+                "{label}"
+            );
+        }
     }
 
     #[tokio::test]
