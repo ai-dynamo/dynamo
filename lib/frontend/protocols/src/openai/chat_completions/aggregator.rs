@@ -797,6 +797,7 @@ impl DeltaAggregator {
                     super::unified_parser::UnifiedRequestPolicy {
                         reasoning_disabled: parsing_options.reasoning_disabled,
                         structured_response: parsing_options.structured_response,
+                        json_answer: parsing_options.json_answer,
                         ..Default::default()
                     },
                     choice.model_eos
@@ -1088,6 +1089,7 @@ impl From<DeltaChoice> for dynamo_protocols::types::ChatChoice {
         };
 
         dynamo_protocols::types::ChatChoice {
+            token_ids: None,
             message: dynamo_protocols::types::ChatCompletionResponseMessage {
                 role: delta
                     .role
@@ -1632,6 +1634,7 @@ mod tests {
             }
         });
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,
@@ -1685,6 +1688,7 @@ mod tests {
             reasoning_content: Some(reasoning_content.to_string()),
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
@@ -1810,6 +1814,7 @@ mod tests {
             reasoning_content: Some("thinking".to_string()),
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta,
             finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
@@ -1872,6 +1877,7 @@ mod tests {
             reasoning_content: None,
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,
@@ -2517,6 +2523,7 @@ mod tests {
                 system_fingerprint: None,
                 choices: vec![
                     dynamo_protocols::types::ChatChoiceStream {
+                        token_ids: None,
                         index: 0,
                         delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                             role: Some(dynamo_protocols::types::Role::Assistant),
@@ -2532,6 +2539,7 @@ mod tests {
                         logprobs: None,
                     },
                     dynamo_protocols::types::ChatChoiceStream {
+                        token_ids: None,
                         index: 1,
                         delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                             role: Some(dynamo_protocols::types::Role::Assistant),
@@ -4392,6 +4400,90 @@ mod tests {
                 Some(dynamo_protocols::types::FinishReason::Stop)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_batch_aggregation_keeps_only_live_truncation_evidence() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_batch_aggregation_keeps_only_live_truncation_evidence"
+            ),
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+
+        let tools = vec![dynamo_parsers::tool_calling::ToolDefinition {
+            name: "bash".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"]
+            })),
+            strict: None,
+        }];
+        let completed_then_truncated = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo complete",
+            "<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo unfinished",
+        );
+        let abandoned_then_retry = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo unfinished",
+            "<|close|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+
+        let cases = [
+            (
+                completed_then_truncated,
+                dynamo_protocols::types::FinishReason::Length,
+                "echo complete",
+            ),
+            (
+                abandoned_then_retry,
+                dynamo_protocols::types::FinishReason::ToolCalls,
+                "echo retry",
+            ),
+        ];
+        let expected_finish_reasons = cases.map(|(_, finish_reason, _)| finish_reason);
+        let mut observed_finish_reasons = Vec::new();
+        for (input, _, expected_command) in cases {
+            let delta = create_test_delta(
+                0,
+                input,
+                Some(dynamo_protocols::types::Role::Assistant),
+                Some(dynamo_protocols::types::FinishReason::Stop),
+                None,
+                None,
+            );
+            let response = DeltaAggregator::apply(
+                Box::pin(stream::iter(vec![delta])),
+                ParsingOptions::new(Some("kimi_k3".to_string()), None).with_tools(tools.clone()),
+            )
+            .await
+            .unwrap();
+            let choice = &response.inner.choices[0];
+            observed_finish_reasons.push(choice.finish_reason.unwrap());
+            let calls = choice.message.tool_calls.as_ref().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap()["command"],
+                expected_command
+            );
+        }
+        assert_eq!(observed_finish_reasons, expected_finish_reasons);
     }
 
     #[test]

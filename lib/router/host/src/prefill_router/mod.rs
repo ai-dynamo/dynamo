@@ -27,7 +27,10 @@ use futures::{StreamExt, stream};
 use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
-    routing_host::{PrefillDispatch, cancelled_error},
+    routing_host::{
+        PrefillDispatch, ResponseItemOutcome, cancelled_error, classification_failure,
+        classifier_abort_error, classifier_failure_response, classify_response_item,
+    },
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
@@ -36,7 +39,10 @@ use dynamo_frontend_protocols::response_merge::{
 };
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    request_state::tracker::RequestPhase,
+    request_state::{
+        migration::{MigrationState, owned_abort_error},
+        tracker::RequestPhase,
+    },
     worker::{
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
         preprocessor::{BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, TraceLink},
@@ -248,6 +254,16 @@ fn strip_terminal_disaggregated_params(
 /// a DECODE-mode worker to run prefill+decode locally.
 pub(crate) const BYPASS_REMOTE_PREFILL_ANNOTATION: &str = "x-bypass-remote-prefill";
 
+/// The classifier runtime that the bindings of one `PrefillRouter` share, set by the first
+/// KV-routed binding that activates and never replaced. The `AtomicU32` is the block size the
+/// classifier's context reports: each binding that activates stores its own.
+type SharedClassifierRuntime = Arc<
+    OnceLock<(
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<dynamo_admission::RequestClassifierRuntime>,
+    )>,
+>;
+
 /// PrefillRouter is a forward-only operator that sits between Migration and the decode router.
 /// It optionally calls a prefill worker before routing to decode, extracting disaggregated_params
 /// from the prefill response and injecting them into the decode request.
@@ -278,6 +294,16 @@ pub struct PrefillRouter {
     /// installed after the frontend constructs its one decode `RoutingHost`.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
+    plugins: Option<crate::plugins::RouterPluginBuilder>,
+    /// The frontend configures a request classifier or request queueing. In a decode set only
+    /// a KV-routed prefill hop runs them, so the states without one are logged.
+    admission_configured: bool,
+    /// The frontend's router configuration enables request queueing. A KV-routed prefill
+    /// target whose card advertises a configuration without it is logged.
+    queueing_configured: bool,
+    classifier_runtime: SharedClassifierRuntime,
+    classifier_workers:
+        Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
     provider: Arc<dyn PrefillEndpointProvider>,
     cancel_token: CancellationToken,
@@ -315,6 +341,9 @@ struct PrefillBinding {
     /// and changes when the binding is rebuilt.
     prefill_router_mode: RouterMode,
     encoder_result_requires_prefill: bool,
+    /// The request classifier is installed on this binding's router, so the prefill hop
+    /// classifies, queues and gates each request. Fixed when the binding is built.
+    owns_request_classifier: bool,
 }
 
 struct PrefillBuildContext {
@@ -322,12 +351,25 @@ struct PrefillBuildContext {
     /// Fallback mode for the prefill hop when the prefill card advertises none.
     decode_router_mode: RouterMode,
     selection_policy: SelectionPolicySource,
+    plugins: Option<crate::plugins::RouterPluginBuilder>,
+    /// [`PrefillRouter::admission_configured`].
+    admission_configured: bool,
+    /// [`PrefillRouter::queueing_configured`].
+    queueing_configured: bool,
+    classifier_runtime: SharedClassifierRuntime,
+    classifier_workers:
+        Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     session_affinity_ttl: Option<std::time::Duration>,
     session_affinity_mode: SessionAffinityMode,
     model_name: String,
     load_thresholds: dynamo_state_sync::load::LoadThresholdHandle,
+    /// Scoped to this one build: `with_admitted_instances_and_cancellation` cancels it when
+    /// a committed target retires.
     parent_token: CancellationToken,
+    /// The prefill router's own token. What bindings share, as the classifier runtime, must
+    /// stop with the router and not with the target that first built it.
+    router_token: CancellationToken,
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
 }
 
@@ -474,7 +516,7 @@ impl
             && self.binding_for_request(&req)?.is_none()
         {
             self.validate_passthrough(&req, requires_prefill)?;
-            return next.generate(context.map(|_| req)).await;
+            return self.pass_through(next, context.map(|_| req)).await;
         }
 
         crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
@@ -757,9 +799,190 @@ struct RemotePrefill {
     outcome: PrefillOutcome,
     topology_constraints: Option<RoutingConstraints>,
     completion: Option<PrefillTask>,
+    backend_priority: Option<i32>,
+    policy_class: Option<String>,
+}
+
+/// `migration_state` is the request's, or `None` when the request may not be replayed.
+fn park_or_abort_lifecycle(
+    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    migration_state: Option<&MigrationState>,
+    error: Option<&(dyn std::error::Error + Send + Sync + 'static)>,
+) {
+    let Some(mut lifecycle) = lifecycle else {
+        return;
+    };
+    // Most requests carry no migration state: ask for it before walking the error chain.
+    if let Some(state) = migration_state
+        && error.is_some_and(|error| crate::migration::is_migratable(error))
+    {
+        lifecycle.prepare_retry();
+        state.store_request_lifecycle(lifecycle);
+    } else {
+        lifecycle.abort(error.map(owned_abort_error));
+    }
+}
+
+fn observe_response_tokens(
+    lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
+    item: &Annotated<LLMEngineOutput>,
+) {
+    let Some(data) = item.data.as_ref() else {
+        return;
+    };
+    lifecycle.observe_output_tokens(data.token_ids.len());
+    if let Some(usage) = data.completion_usage.as_ref() {
+        lifecycle.observe_context_tokens(usage.total_tokens as usize);
+    }
+}
+
+/// The decode response stream, driving the classifier lifecycle as decode's own
+/// `monitor_response_stream` judges a response: it completed only if the stream ended without
+/// an error item, without a terminal frame whose finish reason reports a failure, and without
+/// a stop.
+///
+/// A plain adapter, not a generator with a `select!`: this runs once per response item.
+struct LifecycleStream {
+    response_stream: ManyOut<Annotated<LLMEngineOutput>>,
+    context: Arc<dyn AsyncEngineContext>,
+    /// `None` once the lifecycle has ended.
+    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    migration_state: Option<MigrationState>,
+    /// Decode withholds a failed terminal frame until its stream ends, so one that is still
+    /// the last frame at the end of the stream ended the request.
+    failed_terminal: bool,
+}
+
+impl futures::Stream for LifecycleStream {
+    type Item = Annotated<LLMEngineOutput>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        // A failed item ended the lifecycle, and ends the stream with it.
+        let Some(lifecycle) = this.lifecycle.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let Some(item) = std::task::ready!(this.response_stream.poll_next_unpin(cx)) else {
+            // Decode ends its stream when the request is stopped, so a stop arrives here as
+            // the end of the stream and must not count as a completion.
+            let completed = !this.failed_terminal && !this.context.is_stopped();
+            if let Some(mut lifecycle) = this.lifecycle.take() {
+                if completed {
+                    lifecycle.complete();
+                } else {
+                    lifecycle.abort(None);
+                }
+            }
+            return std::task::Poll::Ready(None);
+        };
+        let outcome = classify_response_item(&item);
+        // An error item is not a response: when background prefill fails, the hop builds one
+        // for an attempt whose decode may have produced nothing.
+        if !matches!(outcome, ResponseItemOutcome::Failed) {
+            lifecycle.responding();
+        }
+        observe_response_tokens(lifecycle, &item);
+        match outcome {
+            ResponseItemOutcome::Failed => park_or_abort_lifecycle(
+                this.lifecycle.take(),
+                this.migration_state.as_ref(),
+                item.error.as_ref().map(|error| error as _),
+            ),
+            ResponseItemOutcome::DrainableTerminal => this.failed_terminal = true,
+            ResponseItemOutcome::Healthy => this.failed_terminal = false,
+        }
+        std::task::Poll::Ready(Some(item))
+    }
+}
+
+fn observe_classifier_lifecycle(
+    response_stream: ManyOut<Annotated<LLMEngineOutput>>,
+    lifecycle: Box<dynamo_scheduler::host::RequestLifecycle>,
+    migration_state: Option<MigrationState>,
+) -> ManyOut<Annotated<LLMEngineOutput>> {
+    let context = response_stream.context();
+    ResponseStream::new(
+        Box::pin(LifecycleStream {
+            response_stream,
+            context: context.clone(),
+            lifecycle: Some(lifecycle),
+            migration_state,
+            failed_terminal: false,
+        }),
+        context,
+    )
+}
+
+/// Attaches `lifecycle` to the attempt that produced `result`: a response stream drives it to
+/// its end, and a dispatch that failed parks or aborts it.
+fn drive_lifecycle(
+    result: Result<ManyOut<Annotated<LLMEngineOutput>>>,
+    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    migration_state: Option<MigrationState>,
+) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+    match result {
+        Ok(response_stream) => Ok(match lifecycle {
+            Some(lifecycle) => {
+                observe_classifier_lifecycle(response_stream, lifecycle, migration_state)
+            }
+            None => response_stream,
+        }),
+        Err(error) => {
+            park_or_abort_lifecycle(lifecycle, migration_state.as_ref(), Some(error.as_ref()));
+            Err(error)
+        }
+    }
 }
 
 impl PrefillRouter {
+    /// Takes the lifecycle that a classified attempt of `request` parked for its retry.
+    ///
+    /// The router that classified a request owns its lifecycle until the request ends, so it
+    /// resumes a parked one on every later attempt, also on an attempt it does not classify.
+    /// A router that never installed the classifier parked nothing: a lifecycle in
+    /// `migration_state` is then the decode or aggregated host's, and stays there.
+    fn take_parked_lifecycle(
+        &self,
+        request: &PreprocessedRequest,
+    ) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
+        let state = request.migration_state.as_ref()?;
+        self.classifier_runtime.get()?;
+        state.take_request_lifecycle()
+    }
+
+    /// Sends `request` to decode with no prefill hop: there is no prefill target.
+    ///
+    /// Nothing classifies the request here. A retry of a request that an earlier attempt
+    /// classified still carries that attempt's lifecycle, and this router drives it from the
+    /// response stream as on the prefill path, so decode never resumes it. The attempt
+    /// selects no prefill worker and reports no `Sent` or `Responding`; the terminal event
+    /// names the worker of the classified attempt.
+    async fn pass_through(
+        &self,
+        next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+        let Some(mut lifecycle) = self.take_parked_lifecycle(&request) else {
+            return next.generate(request).await;
+        };
+        lifecycle.observe_context_tokens(request.expanded_prompt_token_count());
+        if let Some(tracker) = request.tracker.as_ref() {
+            tracker.set_classifier_progress(lifecycle.progress_updater());
+        }
+        let migration_state = request
+            .migration_state
+            .clone()
+            .filter(|_| crate::lora_routing::allows_replay(&request));
+        drive_lifecycle(
+            next.generate(request).await,
+            Some(lifecycle),
+            migration_state,
+        )
+    }
+
     pub(super) async fn prefill_and_decode(
         &self,
         request: SingleIn<PreprocessedRequest>,
@@ -769,7 +992,7 @@ impl PrefillRouter {
         passthrough_phase: RequestPhase,
         requires_prefill: bool,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-        let (mut req, context) = request.into_parts();
+        let (mut req, mut context) = request.into_parts();
         let engine_ctx = context.context();
         let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
@@ -794,7 +1017,7 @@ impl PrefillRouter {
             {
                 let _permit = tracker.set_phase(passthrough_phase).await;
             }
-            return next.generate(context.map(|_| req)).await;
+            return self.pass_through(next, context.map(|_| req)).await;
         };
         if binding.prefill_router_mode.is_direct_routing()
             && req
@@ -808,22 +1031,116 @@ impl PrefillRouter {
                  Expected prefill_worker_id to be set via x-dynamo-prefill-instance-id header by external router (e.g., EPP)."
             );
         }
+
+        // Only a binding whose router has the classifier classifies the request, so only
+        // such a binding starts a lifecycle for it and reports its prefill worker. A
+        // lifecycle that an earlier attempt parked is resumed on any binding.
+        let classifier_router = binding
+            .owns_request_classifier
+            .then(|| binding.router.kv_router_if_enabled())
+            .flatten();
+        let mut request_lifecycle = match (self.take_parked_lifecycle(&req), classifier_router) {
+            (Some(parked), _) => Some(parked),
+            (None, Some(kv)) => kv
+                .begin_request_lifecycle(engine_ctx.id())
+                .map_err(|error| classifier_failure_response(engine_ctx.id(), &error))?
+                .map(Box::new),
+            (None, None) => None,
+        };
+        // Where a failed attempt parks the lifecycle for its retry: the request's migration
+        // state, unless the request may not be replayed. Read only with a lifecycle, and
+        // captured here because `req` moves into the decode request. Not the migration state
+        // `forward_decode` takes below, which every retryable request has.
+        let mut lifecycle_retry_state = None;
+        if let Some(lifecycle) = request_lifecycle.as_mut() {
+            lifecycle.observe_context_tokens(req.expanded_prompt_token_count());
+            tracker.set_classifier_progress(lifecycle.progress_updater());
+            lifecycle_retry_state = req
+                .migration_state
+                .clone()
+                .filter(|_| crate::lora_routing::allows_replay(&req));
+        }
+
+        let mut selected_prefill_worker = None;
+        let prefill_result = async {
+            let dispatched = self
+                .dispatch_prefill(
+                    prefill_context,
+                    &binding,
+                    handoff,
+                    engine_ctx.clone(),
+                    &mut selected_prefill_worker,
+                )
+                .await?;
+            // A lifecycle resumed on a binding without the classifier keeps the classified
+            // attempt's worker.
+            if binding.owns_request_classifier
+                && let (Some(lc), Some(worker)) =
+                    (request_lifecycle.as_mut(), selected_prefill_worker)
+            {
+                lc.sent(worker);
+            }
+            self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
+                .await
+        }
+        .await;
         let RemotePrefill {
             outcome,
             topology_constraints,
             completion,
-        } = async {
-            let dispatched = self
-                .dispatch_prefill(prefill_context, &binding, handoff, engine_ctx.clone())
-                .await?;
-            self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
-                .await
-        }
-        .await
-        .inspect_err(log_prefill_failure)?;
+            backend_priority,
+            policy_class,
+        } = match prefill_result {
+            Ok(remote) => remote,
+            Err(error) => {
+                if let Some(mut lc) = request_lifecycle.take() {
+                    if binding.owns_request_classifier
+                        && let Some(worker) = selected_prefill_worker
+                    {
+                        lc.selected(worker);
+                    }
+                    if let Some(classifier_error) = classification_failure(&error) {
+                        lc.abort(Some(classifier_abort_error(classifier_error)));
+                        return Err(classifier_failure_response(
+                            engine_ctx.id(),
+                            classifier_error,
+                        ));
+                    }
+                    park_or_abort_lifecycle(
+                        Some(lc),
+                        lifecycle_retry_state.as_ref(),
+                        Some(error.as_ref()),
+                    );
+                }
+                log_prefill_failure(&error);
+                return Err(error);
+            }
+        };
 
         let outcome = match outcome {
             PrefillOutcome::Terminal { output } => {
+                if let Some(mut lifecycle) = request_lifecycle {
+                    let outcome = classify_response_item(&output);
+                    if !matches!(outcome, ResponseItemOutcome::Failed) {
+                        lifecycle.responding();
+                    }
+                    observe_response_tokens(&mut lifecycle, &output);
+                    match outcome {
+                        ResponseItemOutcome::Failed => {
+                            park_or_abort_lifecycle(
+                                Some(lifecycle),
+                                lifecycle_retry_state.as_ref(),
+                                output.error.as_ref().map(|error| error as _),
+                            );
+                        }
+                        ResponseItemOutcome::DrainableTerminal => {
+                            lifecycle.abort(None);
+                        }
+                        ResponseItemOutcome::Healthy => {
+                            lifecycle.complete();
+                        }
+                    }
+                }
                 let output = strip_terminal_disaggregated_params(*output);
                 return Ok(ResponseStream::new(
                     Box::pin(stream::once(async move { output })),
@@ -847,6 +1164,15 @@ impl PrefillRouter {
             let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         }
         let mut decode_req = into_decode_request(req, outcome);
+        if let Some(priority) = backend_priority {
+            decode_req.routing_mut().priority = Some(priority);
+        }
+        // Decode resolves the class from this metadata, so it must be the classifier's.
+        if let Some(policy_class) = policy_class
+            && context.metadata().get("policy-class") != Some(&policy_class)
+        {
+            context.insert_metadata("policy-class", policy_class);
+        }
         if let Some(topology_constraints) = topology_constraints {
             merge_decode_topology_constraints(&mut decode_req, topology_constraints);
         }
@@ -867,7 +1193,7 @@ impl PrefillRouter {
         };
         let migration_state = decode_req.migration_state.clone();
         let decode = next.generate(context.map(|_| decode_req));
-        match completion {
+        let decode_result = match completion {
             Some(completion) => {
                 completion
                     .forward_decode(
@@ -880,7 +1206,8 @@ impl PrefillRouter {
                     .await
             }
             None => decode.await,
-        }
+        };
+        drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state)
     }
 
     async fn dispatch_prefill(
@@ -889,11 +1216,16 @@ impl PrefillRouter {
         binding: &Arc<PrefillBinding>,
         handoff: EncoderHandoff,
         client: Arc<dyn AsyncEngineContext>,
+        selected_worker: &mut Option<dynamo_router_protocol::worker::WorkerWithDpRank>,
     ) -> Result<PrefillDispatch<PreparedPrefill>> {
         let prefill_ctx = prefill_context.context();
         binding
             .router
             .select_and_dispatch_prefill(prefill_context, |request, target| {
+                *selected_worker = Some(dynamo_router_protocol::worker::WorkerWithDpRank::new(
+                    target.worker_id,
+                    target.dp_rank.unwrap_or(0),
+                ));
                 if handoff != EncoderHandoff::None {
                     handoff.check_cancellation(client.as_ref())?;
                     if !matches!(self.activation_snapshot(), ActivationSnapshot::Active(current)
@@ -932,6 +1264,8 @@ impl PrefillRouter {
             metadata: prepared,
             stream,
             booking,
+            backend_priority,
+            policy_class,
         } = dispatch;
         if let (Some(state), Some(booking)) = (request.migration_state.as_ref(), booking) {
             state.store_prefill_release(Box::new(booking));
@@ -978,6 +1312,8 @@ impl PrefillRouter {
             outcome,
             topology_constraints: prepared.topology_constraints,
             completion,
+            backend_priority,
+            policy_class,
         })
     }
 }
@@ -1012,6 +1348,7 @@ pub(crate) use tests::epd::reject_stale_media_plan;
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod classifier;
     pub(super) mod epd;
 
     use super::*;
@@ -1475,7 +1812,7 @@ mod tests {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             None,
         )
@@ -1641,7 +1978,7 @@ mod tests {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             None,
         )

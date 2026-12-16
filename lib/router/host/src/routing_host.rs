@@ -81,13 +81,15 @@ pub(crate) struct PrefillDispatch<M> {
     /// Early release for the prefill's scheduler booking, held by `stream`
     /// until prefill finishes. `None` when the routing policy books nothing.
     pub(crate) booking: Option<RequestAttemptRelease>,
+    pub(crate) backend_priority: Option<i32>,
+    pub(crate) policy_class: Option<String>,
 }
 
 pub(crate) fn is_cancelled(error: &Error) -> bool {
     match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[])
 }
 
-fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
+pub(crate) fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     error.chain().find_map(|cause| {
         let error = cause.downcast_ref::<KvSchedulerError>()?;
         matches!(
@@ -100,7 +102,7 @@ fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     })
 }
 
-fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
+pub(crate) fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
     match error {
         KvSchedulerError::RequestClassifierFailed(source) => Arc::clone(source),
         _ => owned_abort_error(error),
@@ -111,7 +113,7 @@ fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
 /// returned by the plugin is an intentional, client-visible decision (flow
 /// control) and passes through with its status; everything else is sanitized
 /// to hide classifier internals from the client and logged for the operator.
-fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
+pub(crate) fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
     if let KvSchedulerError::RequestClassifierFailed(source) = error {
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
         while let Some(current) = cause {
@@ -283,7 +285,6 @@ enum RoutingPolicy {
     Kv(Arc<KvRouter>),
     Hosted(HostedWorkerPicker),
     Direct,
-    DeviceAwareWeighted,
 }
 
 struct HostedSelection {
@@ -292,13 +293,6 @@ struct HostedSelection {
     occupancy_reservation: Option<dynamo_runtime::pipeline::OccupancyReservation>,
     candidate_count: usize,
     selected_occupancy: Option<u64>,
-    device_aware_telemetry: Option<DeviceAwareTelemetry>,
-}
-
-struct DeviceAwareTelemetry {
-    is_cpu: bool,
-    embedding_cache_hit: bool,
-    request_cache_keys: usize,
 }
 
 /// Owns request routing from worker selection through response cleanup.
@@ -408,7 +402,6 @@ impl RoutingHost {
             RoutingPolicy::Kv(chooser) => chooser.required_worker_inputs(),
             RoutingPolicy::Hosted(picker) => picker.inputs(),
             RoutingPolicy::Direct => WorkerInputs::NONE,
-            RoutingPolicy::DeviceAwareWeighted => WorkerInputs::ACTIVE_REQUESTS,
         }
     }
 
@@ -434,9 +427,7 @@ impl RoutingHost {
     pub(crate) fn kv_router_if_enabled(&self) -> Option<&Arc<KvRouter>> {
         match &self.policy {
             RoutingPolicy::Kv(chooser) => Some(chooser),
-            RoutingPolicy::Hosted(_)
-            | RoutingPolicy::Direct
-            | RoutingPolicy::DeviceAwareWeighted => None,
+            RoutingPolicy::Hosted(_) | RoutingPolicy::Direct => None,
         }
     }
 
@@ -447,16 +438,19 @@ impl RoutingHost {
                 None => self
                     .inner
                     .with_selectable_worker_ids(|ids| {
-                        picker.select(
+                        let device_type = self.inner.device_type_lookup();
+                        let devices =
+                            |worker_id| device_type(worker_id).map(crate::plugins::worker_device);
+                        picker.select_with_devices(
                             ids,
                             None,
+                            &devices,
                             &HostedSelectionRequest::new(0).with_preview(true),
                         )
                     })
                     .ok()
                     .and_then(Result::ok),
             },
-            RoutingPolicy::DeviceAwareWeighted => self.inner.peek_next_worker(),
             RoutingPolicy::Direct => None,
             RoutingPolicy::Kv(_) => None,
         }
@@ -665,10 +659,7 @@ impl RoutingHost {
             .await?;
         if self.session_affinity_mode == SessionAffinityMode::Soft
             && explicit.is_none()
-            && matches!(
-                &self.policy,
-                RoutingPolicy::Hosted(_) | RoutingPolicy::DeviceAwareWeighted
-            )
+            && matches!(&self.policy, RoutingPolicy::Hosted(_))
             && operation
                 .target()
                 .is_some_and(|target| !self.inner.client.is_instance_discovered(target.worker_id))
@@ -704,9 +695,7 @@ impl RoutingHost {
     {
         match &self.policy {
             RoutingPolicy::Kv(_) => self.select_and_dispatch_kv_prefill(request, prepare).await,
-            RoutingPolicy::Hosted(_)
-            | RoutingPolicy::Direct
-            | RoutingPolicy::DeviceAwareWeighted => {
+            RoutingPolicy::Hosted(_) | RoutingPolicy::Direct => {
                 let (metadata, stream) = self
                     .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
                     .await?;
@@ -714,6 +703,8 @@ impl RoutingHost {
                     metadata,
                     stream,
                     booking: None,
+                    backend_priority: None,
+                    policy_class: None,
                 })
             }
         }
@@ -815,7 +806,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     }
 }
 
-enum ResponseItemOutcome {
+pub(crate) enum ResponseItemOutcome {
     /// The stream is healthy and must keep running.
     Healthy,
     /// Terminal by finish reason only; withheld while the stream drains for a trailing error.
@@ -824,7 +815,7 @@ enum ResponseItemOutcome {
     Failed,
 }
 
-fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
+pub(crate) fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
     if item.error.is_some() || item.event.as_deref() == Some("error") {
         return ResponseItemOutcome::Failed;
     }

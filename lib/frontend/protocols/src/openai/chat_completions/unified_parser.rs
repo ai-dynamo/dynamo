@@ -59,7 +59,8 @@ use crate::openai::GuidedToolConstraint;
 use dynamo_model_card_types::parser_family::{
     BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY,
     MISTRAL_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY,
-    NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY, configured_family,
+    NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY, SOLAR_OPEN2_UNIFIED_FAMILY,
+    configured_family,
 };
 #[cfg(test)]
 use dynamo_model_card_types::parser_family::{
@@ -288,6 +289,10 @@ pub fn needs_tokenizer_check(
 pub struct UnifiedRequestPolicy {
     pub reasoning_disabled: bool,
     pub structured_response: bool,
+    /// The request constrains the answer to one JSON document: a JSON
+    /// `response_format` or a top-level `guided_json`. The parser then keeps
+    /// reasoning and tool markers inside that document's strings.
+    pub json_answer: bool,
     pub multiple_choices: bool,
 }
 
@@ -361,7 +366,10 @@ impl UnifiedRequestPolicy {
         family: &str,
         content: &str,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if !self.structured_response {
+        let inferred = if self.json_answer && StructuredJsonDocument::spans(family, content) {
+            // Markers in the answer's own document say nothing about the prompt.
+            UnifiedParserStartingState::Response
+        } else if !self.structured_response {
             detect_prefill_with(family, content, quote_aware_parsing())?
         } else if structured_json_response_prefill(family, content, true)?
             == Some(UnifiedParserStartingState::Response)
@@ -406,6 +414,20 @@ enum JsonDocumentScan {
 }
 
 impl StructuredJsonDocument {
+    /// Whether `text` is one JSON document, complete or cut off, and nothing else.
+    ///
+    /// A cut-off document is a thought instead when the text after its first
+    /// reasoning closer can open a JSON answer: a grammar that waits for the closer
+    /// admits `{"draft":"plan</think>{}`.
+    fn spans(family: &str, text: &str) -> bool {
+        match Self::default().scan(text) {
+            JsonDocumentScan::Open => !reasoning_closer_end(family, text)
+                .is_some_and(|end| opens_json_value(&text[end..])),
+            JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
+            _ => false,
+        }
+    }
+
     fn scan(&mut self, text: &str) -> JsonDocumentScan {
         for (at, character) in text.char_indices() {
             if !self.started {
@@ -842,6 +864,21 @@ fn reasoning_marker_prefill(
         .transpose()
 }
 
+fn opens_json_value(text: &str) -> bool {
+    let text = text.trim_start().as_bytes();
+    match text.first() {
+        Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9') => true,
+        _ => [b"true".as_slice(), b"false", b"null"]
+            .iter()
+            .any(|literal| {
+                let shared = literal.len().min(text.len());
+                !text.is_empty()
+                    && text[..shared] == literal[..shared]
+                    && !text.get(shared).is_some_and(u8::is_ascii_alphanumeric)
+            }),
+    }
+}
+
 fn starts_bare_json(content: &str) -> bool {
     matches!(content.trim_start().as_bytes().first(), Some(b'[' | b'{'))
 }
@@ -1085,9 +1122,9 @@ fn detect_prefill_with(
                 (None, None) => UnifiedParserStartingState::Response,
             })
         }
-        "gemma4" => {
+        "gemma4" | SOLAR_OPEN2_UNIFIED_FAMILY => {
             let (opener, closer) = reasoning_marker_pair(family)
-                .expect("Gemma 4 has a configured reasoning marker pair");
+                .expect("Gemma 4 and Solar Open2 have a configured reasoning marker pair");
             Ok(infer_marker_prefill(content, opener, closer))
         }
         "kimi_k3" => Ok(
@@ -1149,11 +1186,17 @@ fn reasoning_marker_pair(family: &str) -> Option<(&'static str, &'static str)> {
         "qwen3" | "deepseek_v4" | "deepseek_v41" | "glm47" | "kimi_k2" | "nemotron_v3"
         | "hermes" => Some(("<think>", "</think>")),
         "gemma4" => Some(("<|channel>", "<channel|>")),
+        SOLAR_OPEN2_UNIFIED_FAMILY => Some(("<|think:start|>", "<|think:end|>")),
         _ => None,
     }
 }
 
 fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> Option<usize> {
+    kimi_channel_marker_span(content, prefix, channel).map(|(start, _)| start)
+}
+
+/// The first unquoted Kimi K3 channel marker, as its start and end offsets.
+fn kimi_channel_marker_span(content: &str, prefix: &str, channel: &str) -> Option<(usize, usize)> {
     content
         .match_indices(prefix)
         .filter_map(|(offset, _)| {
@@ -1176,9 +1219,20 @@ fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> O
                 return None;
             }
             let marker = &content[offset..end + suffix_len];
-            first_unquoted_marker_position(content, marker)
+            first_unquoted_marker_position(content, marker).map(|at| (at, at + marker.len()))
         })
         .min()
+}
+
+/// Where the first reasoning closer in `text` ends, for families whose thought ends
+/// in a printable marker.
+fn reasoning_closer_end(family: &str, text: &str) -> Option<usize> {
+    match family {
+        "kimi_k3" => kimi_channel_marker_span(text, "<|close|>", "think").map(|(_, end)| end),
+        MISTRAL_UNIFIED_FAMILY => text.find("[/THINK]").map(|at| at + "[/THINK]".len()),
+        _ => reasoning_marker_pair(family)
+            .and_then(|(_, closer)| text.find(closer).map(|at| at + closer.len())),
+    }
 }
 
 fn infer_marker_prefill(content: &str, opener: &str, closer: &str) -> UnifiedParserStartingState {
@@ -1862,6 +1916,7 @@ fn native_family_marker(family: &str) -> Option<&'static str> {
         "kimi_k3" => Some("<|open|>call"),
         "muse_glimmer" | "muse_spark" => Some("<atem:invoke"),
         "beam" => Some("<|start|>assistant to="),
+        SOLAR_OPEN2_UNIFIED_FAMILY => Some("<|tool_call:start|>"),
         _ => None,
     }
 }
@@ -1909,6 +1964,7 @@ pub(crate) fn fanout_llm_metrics_position(choices: &[ChatChoiceStream]) -> Optio
 pub fn empty_choice(index: u32) -> ChatChoiceStream {
     #[allow(deprecated)]
     ChatChoiceStream {
+        token_ids: None,
         index,
         delta: ChatCompletionStreamResponseDelta {
             role: None,
@@ -2414,6 +2470,7 @@ pub struct ChoiceState {
     message_boundaries: Vec<Option<super::MessageBoundary>>,
     parser: Box<dyn UnifiedParser>,
     tool_output_mode: UnifiedToolOutputMode,
+    stream_kimi_native_tool_calls: bool,
     /// Tool indices that have emitted at least one `tool_calls` delta.
     opened_calls: HashSet<usize>,
     /// Upstream IDs and types may arrive after an index opens. Names remain fragments.
@@ -2429,8 +2486,16 @@ pub struct ChoiceState {
     /// Tool indices whose UnifiedParser events have not emitted an explicit completion.
     pending_tool_calls: HashSet<usize>,
     parser_call_completion: HashMap<usize, bool>,
+    /// Kimi call slots whose truncation evidence may be cleared by a completed retry.
+    abandoned_kimi_tool_indices: HashSet<usize>,
+    /// Parser-local indices for buffered Kimi truncations. These stay distinct from
+    /// public slots until a completed sibling establishes the slot ordering.
+    abandoned_kimi_parser_indices: HashSet<usize>,
     /// Pass-through OpenAI call argument fragments awaiting terminal or JSON completion.
     pending_parsed_tool_calls: HashMap<usize, String>,
+    /// Native Kimi K3 deltas have no OpenAI completion marker until the parser
+    /// confirms a call. Keep their fragments private until that confirmation.
+    pending_kimi_native_tool_calls: HashMap<usize, BufferedKimiNativeToolCall>,
     /// Whether any tool-call delta was emitted, including a streamed fragment.
     tool_emitted: bool,
     /// The parser errored. Later chunks pass through as plain text instead of failing
@@ -2439,6 +2504,12 @@ pub struct ChoiceState {
     parse_error: Option<anyhow::Error>,
     /// Leading JSON document of a structured response, while open.
     structured_json: Option<StructuredJsonDocument>,
+}
+
+#[derive(Default)]
+struct BufferedKimiNativeToolCall {
+    name: Option<String>,
+    arguments: String,
 }
 
 impl ChoiceState {
@@ -2458,10 +2529,12 @@ impl ChoiceState {
             tool_output_mode,
             guided_streaming,
             argument_framing,
+            dynamo_parsers_v2::ResponseFraming::default(),
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_prefill_cache(
         family: &str,
         tools: &[Tool],
@@ -2469,6 +2542,7 @@ impl ChoiceState {
         tool_output_mode: UnifiedToolOutputMode,
         guided_streaming: bool,
         argument_framing: ArgumentFraming,
+        response_framing: dynamo_parsers_v2::ResponseFraming,
         mut cache: Option<&mut HarmonyPrefill>,
     ) -> anyhow::Result<Self> {
         // The built-in Harmony initializer resets its call counter. Replay consumed
@@ -2546,6 +2620,10 @@ impl ChoiceState {
                 invalid_guided_payload: invalid_guided_payload_policy(guided_streaming),
             })?;
             apply_argument_framing(family, parser.as_mut(), argument_framing)?;
+            // Before any prompt prefix is replayed. A forked Harmony checkpoint cannot
+            // take the call and needs none: a Harmony JSON message body already keeps
+            // markers inside strings.
+            parser.set_response_framing(response_framing)?;
             if let Some(tokens) = harmony_prefix_tokens {
                 // Consumed prompt deltas stay private; token replay preserves literal
                 // delimiter fragments without joining them to generated text.
@@ -2600,6 +2678,9 @@ impl ChoiceState {
             message_boundaries: Vec::new(),
             parser,
             tool_output_mode,
+            stream_kimi_native_tool_calls: dynamo_truthy::env_is_truthy(
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+            ),
             opened_calls: HashSet::new(),
             tool_ids_emitted: HashSet::new(),
             tool_types_emitted: HashSet::new(),
@@ -2609,7 +2690,10 @@ impl ChoiceState {
             next_tool_index: 0,
             pending_tool_calls: HashSet::new(),
             parser_call_completion: HashMap::new(),
+            abandoned_kimi_tool_indices: HashSet::new(),
+            abandoned_kimi_parser_indices: HashSet::new(),
             pending_parsed_tool_calls: HashMap::new(),
+            pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
             parse_error: None,
@@ -3021,6 +3105,7 @@ impl ChoiceState {
         self.message_boundaries.push(boundary);
         match delta {
             UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd => {}
+            UnifiedParserEvent::ToolCallAbandoned { .. } => {}
             UnifiedParserEvent::Text(text) => {
                 choice.delta.content = Some(ChatCompletionMessageContent::Text(text));
             }
@@ -3029,11 +3114,19 @@ impl ChoiceState {
             }
             UnifiedParserEvent::ToolCall(call) => {
                 let parser_index = call.tool_index + self.tool_index_offset;
+                let allocation = if self.family == KIMI_K3_UNIFIED_FAMILY
+                    && matches!(self.tool_output_mode, UnifiedToolOutputMode::Native)
+                {
+                    ToolIndexAllocation::Sequential
+                } else {
+                    ToolIndexAllocation::PreserveSource
+                };
                 let tool_index = stable_tool_index(
                     parser_index,
                     &mut self.parser_tool_indices,
                     &self.opened_calls,
                     &mut self.next_tool_index,
+                    allocation,
                 );
                 self.tool_emitted = true;
                 let complete = self
@@ -3090,6 +3183,7 @@ impl ChoiceState {
         emit_tool_calls: bool,
         finish_reason: Option<FinishReason>,
     ) -> Vec<ChatChoiceStream> {
+        let deltas = self.complete_only_kimi_native_tool_calls(deltas);
         self.message_boundaries.clear();
         let terminal_tool_call_delta = finish_reason_closes_tool_calls(finish_reason.as_ref());
         // Queued reasoning belongs to its earlier source response. Coalescing it
@@ -3107,11 +3201,12 @@ impl ChoiceState {
         for (position, delta) in deltas.into_iter().enumerate() {
             // Muse Spark boundaries feed the Responses API through the sidecar.
             // Other families must not create empty chunks for optional metadata.
-            if self.family != MUSE_SPARK_UNIFIED_FAMILY
-                && matches!(
-                    delta,
-                    UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd
-                )
+            if matches!(delta, UnifiedParserEvent::ToolCallAbandoned { .. })
+                || (self.family != MUSE_SPARK_UNIFIED_FAMILY
+                    && matches!(
+                        delta,
+                        UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd
+                    ))
             {
                 continue;
             }
@@ -3280,6 +3375,112 @@ impl ChoiceState {
         choices
     }
 
+    fn complete_only_kimi_native_tool_calls(
+        &mut self,
+        deltas: Vec<UnifiedParserEvent>,
+    ) -> Vec<UnifiedParserEvent> {
+        if self.family != KIMI_K3_UNIFIED_FAMILY
+            || !matches!(self.tool_output_mode, UnifiedToolOutputMode::Native)
+        {
+            return deltas;
+        }
+        if self.stream_kimi_native_tool_calls {
+            for delta in &deltas {
+                match delta {
+                    UnifiedParserEvent::ToolCall(call) => {
+                        stable_tool_index(
+                            call.tool_index + self.tool_index_offset,
+                            &mut self.parser_tool_indices,
+                            &self.opened_calls,
+                            &mut self.next_tool_index,
+                            ToolIndexAllocation::Sequential,
+                        );
+                        if call.complete {
+                            self.clear_kimi_abandonment_evidence();
+                        }
+                    }
+                    UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
+                        self.abandon_kimi_native_tool_call(*tool_index);
+                    }
+                    _ => {}
+                }
+            }
+            return deltas;
+        }
+
+        let mut ready = Vec::with_capacity(deltas.len());
+        for delta in deltas {
+            let mut call = match delta {
+                UnifiedParserEvent::ToolCall(call) => call,
+                UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
+                    self.abandon_kimi_native_tool_call(tool_index);
+                    continue;
+                }
+                other => {
+                    ready.push(other);
+                    continue;
+                }
+            };
+            let index = call.tool_index;
+            let completed = {
+                let buffered = self
+                    .pending_kimi_native_tool_calls
+                    .entry(index)
+                    .or_default();
+                if let Some(name) = call.name.take() {
+                    buffered.name = Some(name);
+                }
+                buffered.arguments.push_str(&call.arguments);
+                call.complete.then(|| {
+                    self.pending_kimi_native_tool_calls
+                        .remove(&index)
+                        .expect("completed Kimi call has a buffer")
+                })
+            };
+            if let Some(buffered) = completed {
+                call.name = buffered.name.or(call.name);
+                call.arguments = buffered.arguments;
+                // Reserve the public slot here, in parser-event order. If a later
+                // call in this same backend chunk is abandoned, its truncation must
+                // belong to the slot after this completed sibling.
+                stable_tool_index(
+                    call.tool_index + self.tool_index_offset,
+                    &mut self.parser_tool_indices,
+                    &self.opened_calls,
+                    &mut self.next_tool_index,
+                    ToolIndexAllocation::Sequential,
+                );
+                let completed_parser_index = call.tool_index + self.tool_index_offset;
+                self.abandoned_kimi_parser_indices
+                    .retain(|abandoned_index| *abandoned_index > completed_parser_index);
+                ready.push(UnifiedParserEvent::ToolCall(call));
+            }
+        }
+        ready
+    }
+
+    fn clear_kimi_abandonment_evidence(&mut self) {
+        for abandoned_index in self.abandoned_kimi_tool_indices.drain() {
+            self.parser_call_completion.remove(&abandoned_index);
+        }
+    }
+
+    fn abandon_kimi_native_tool_call(&mut self, parser_tool_index: usize) {
+        self.pending_kimi_native_tool_calls
+            .remove(&parser_tool_index);
+        let parser_tool_index = parser_tool_index + self.tool_index_offset;
+        if !self.stream_kimi_native_tool_calls {
+            self.abandoned_kimi_parser_indices.insert(parser_tool_index);
+            return;
+        }
+        let tool_index = self.parser_tool_indices.get(&parser_tool_index).copied();
+        if let Some(tool_index) = tool_index {
+            self.pending_tool_calls.remove(&tool_index);
+            self.parser_call_completion.insert(tool_index, false);
+            self.abandoned_kimi_tool_indices.insert(tool_index);
+        }
+    }
+
     pub(crate) fn unterminated_finish_reason(&self) -> Option<FinishReason> {
         self.normalize_finish_reason(Some(FinishReason::Stop))
             .filter(|reason| *reason == FinishReason::Length || *reason == FinishReason::ToolCalls)
@@ -3317,6 +3518,8 @@ impl ChoiceState {
             self.incomplete_native_call
                 || !self.pending_tool_calls.is_empty()
                 || !self.pending_parsed_tool_calls.is_empty()
+                || !self.pending_kimi_native_tool_calls.is_empty()
+                || !self.abandoned_kimi_parser_indices.is_empty()
                 || has_incomplete_call_evidence(&self.parser_call_completion),
         )
     }
@@ -3366,23 +3569,33 @@ fn finish_reason_closes_tool_calls(finish_reason: Option<&FinishReason>) -> bool
     )
 }
 
+#[derive(Clone, Copy)]
+enum ToolIndexAllocation {
+    PreserveSource,
+    Sequential,
+}
+
 fn stable_tool_index(
     source_index: usize,
     indices: &mut HashMap<usize, usize>,
     opened_calls: &HashSet<usize>,
     next_tool_index: &mut usize,
+    allocation: ToolIndexAllocation,
 ) -> usize {
     if let Some(tool_index) = indices.get(&source_index) {
         return *tool_index;
     }
-    let tool_index = if opened_calls.contains(&source_index) {
-        let mut candidate = *next_tool_index;
-        while opened_calls.contains(&candidate) {
-            candidate += 1;
+    let tool_index = match allocation {
+        ToolIndexAllocation::PreserveSource if !opened_calls.contains(&source_index) => {
+            source_index
         }
-        candidate
-    } else {
-        source_index
+        ToolIndexAllocation::PreserveSource | ToolIndexAllocation::Sequential => {
+            let mut candidate = *next_tool_index;
+            while opened_calls.contains(&candidate) {
+                candidate += 1;
+            }
+            candidate
+        }
     };
     indices.insert(source_index, tool_index);
     *next_tool_index = (*next_tool_index).max(tool_index + 1);
@@ -3397,7 +3610,13 @@ fn normalize_passthrough_tool_call(
     types_emitted: &mut HashSet<usize>,
     next_tool_index: &mut usize,
 ) -> usize {
-    let tool_index = stable_tool_index(call.index as usize, indices, opened_calls, next_tool_index);
+    let tool_index = stable_tool_index(
+        call.index as usize,
+        indices,
+        opened_calls,
+        next_tool_index,
+        ToolIndexAllocation::PreserveSource,
+    );
     if call.id.is_some() && !ids_emitted.insert(tool_index) {
         call.id = None;
     }
@@ -3558,10 +3777,13 @@ fn parse_complete_in_mode(
     };
     let glm_native =
         family == GLM47_UNIFIED_FAMILY && matches!(&effective_mode, UnifiedToolOutputMode::Native);
-    let retained = glm_native
-        .then(|| glm_trailing_open_call(content))
-        .flatten()
-        .unwrap_or(content.len());
+    let kimi_native = family == KIMI_K3_UNIFIED_FAMILY
+        && matches!(&effective_mode, UnifiedToolOutputMode::Native);
+    let retained = (glm_native
+        && !(policy.json_answer && StructuredJsonDocument::spans(family, content)))
+    .then(|| glm_trailing_open_call(content))
+    .flatten()
+    .unwrap_or(content.len());
     let starting_state = policy.batch_starting_state(family, &content[..retained])?;
     let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
         match StructuredJsonDocument::default().scan(&content[..retained]) {
@@ -3591,6 +3813,9 @@ fn parse_complete_in_mode(
         parser.as_mut(),
         argument_framing(guided_tool_constraint),
     )?;
+    if policy.json_answer {
+        parser.set_response_framing(dynamo_parsers_v2::ResponseFraming::ConstrainedJson)?;
+    }
 
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -3606,7 +3831,7 @@ fn parse_complete_in_mode(
         } else {
             parser.finish()?
         });
-        false
+        kimi_native && incomplete_kimi_native_call(&parsed.events)
     };
     let mut output = UnifiedParserOutput::default();
     output.push_text(structured_json);
@@ -3706,12 +3931,17 @@ fn parse_complete_in_mode(
 #[derive(Default)]
 struct ChoiceRecord {
     incomplete_native_call: bool,
+    pending_kimi_native_tool_call: bool,
     opened_calls: HashSet<usize>,
     tool_ids_emitted: HashSet<usize>,
     tool_types_emitted: HashSet<usize>,
     parser_tool_indices: HashMap<usize, usize>,
     passthrough_tool_indices: HashMap<usize, usize>,
     next_tool_index: usize,
+    /// Abandoned Kimi attempts whose truncation evidence may be cleared by a retry.
+    abandoned_kimi_tool_indices: HashSet<usize>,
+    /// Parser-local indices for buffered Kimi truncations.
+    abandoned_kimi_parser_indices: HashSet<usize>,
     /// Incomplete events from the live UnifiedParser instance.
     pending_tool_calls: HashSet<usize>,
     parser_call_completion: HashMap<usize, bool>,
@@ -3966,12 +4196,15 @@ impl ChoiceRecord {
             self.incomplete_native_call
                 || !self.pending_tool_calls.is_empty()
                 || !self.pending_parsed_tool_calls.is_empty()
+                || self.pending_kimi_native_tool_call
+                || !self.abandoned_kimi_parser_indices.is_empty()
                 || has_incomplete_call_evidence(&self.parser_call_completion),
         )
     }
 
     fn remember_state(&mut self, state: &ChoiceState) {
         self.incomplete_native_call |= state.incomplete_native_call;
+        self.pending_kimi_native_tool_call = !state.pending_kimi_native_tool_calls.is_empty();
         self.opened_calls.extend(state.opened_calls.iter().copied());
         self.tool_ids_emitted
             .extend(state.tool_ids_emitted.iter().copied());
@@ -3984,6 +4217,16 @@ impl ChoiceRecord {
         self.next_tool_index = self.next_tool_index.max(state.next_tool_index);
         self.pending_tool_calls
             .clone_from(&state.pending_tool_calls);
+        for cleared in self
+            .abandoned_kimi_tool_indices
+            .difference(&state.abandoned_kimi_tool_indices)
+        {
+            self.parser_call_completion.remove(cleared);
+        }
+        self.abandoned_kimi_tool_indices
+            .clone_from(&state.abandoned_kimi_tool_indices);
+        self.abandoned_kimi_parser_indices
+            .clone_from(&state.abandoned_kimi_parser_indices);
         for (&index, &complete) in &state.parser_call_completion {
             self.parser_call_completion
                 .entry(index)
@@ -4100,6 +4343,41 @@ fn normalize_tool_finish_reason(
 
 fn has_incomplete_call_evidence(completion: &HashMap<usize, bool>) -> bool {
     completion.values().any(|complete| !complete)
+}
+
+fn incomplete_kimi_native_call(events: &[UnifiedParserEvent]) -> bool {
+    let mut completion = HashMap::new();
+    let mut abandoned = HashSet::new();
+    for event in events {
+        match event {
+            UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
+                completion.insert(*tool_index, false);
+                abandoned.insert(*tool_index);
+            }
+            UnifiedParserEvent::ToolCall(call) => {
+                if call.complete {
+                    // A completed retry can supersede earlier abandoned call indices,
+                    // but a later abandoned sibling must remain truncation evidence even
+                    // when the parser reports that abandonment before projecting this
+                    // earlier completed call.
+                    abandoned.retain(|index| {
+                        if *index < call.tool_index {
+                            completion.remove(index);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                completion
+                    .entry(call.tool_index)
+                    .and_modify(|complete| *complete |= call.complete)
+                    .or_insert(call.complete);
+            }
+            _ => {}
+        }
+    }
+    has_incomplete_call_evidence(&completion)
 }
 
 fn merge_passthrough_completion(
@@ -4365,6 +4643,56 @@ pub fn apply_stream_with_policy<S>(
 where
     S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
 {
+    apply_stream_with_policy_and_kimi_native_tool_call_streaming(
+        stream_in,
+        tool_definitions,
+        guided_tool_constraint,
+        prefill,
+        family,
+        guided_streaming,
+        (policy, None),
+    )
+}
+
+#[cfg(test)]
+fn apply_stream_with_kimi_native_tool_call_streaming<S>(
+    stream_in: S,
+    tool_definitions: Option<Vec<ToolDefinition>>,
+    guided_tool_constraint: GuidedToolConstraint,
+    prefill: impl Into<StreamPrefill>,
+    family: &'static str,
+    guided_streaming: bool,
+    kimi_native_tool_call_streaming: bool,
+) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send
+where
+    S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+{
+    apply_stream_with_policy_and_kimi_native_tool_call_streaming(
+        stream_in,
+        tool_definitions,
+        guided_tool_constraint,
+        prefill,
+        family,
+        guided_streaming,
+        (
+            UnifiedRequestPolicy::default(),
+            Some(kimi_native_tool_call_streaming),
+        ),
+    )
+}
+
+fn apply_stream_with_policy_and_kimi_native_tool_call_streaming<S>(
+    stream_in: S,
+    tool_definitions: Option<Vec<ToolDefinition>>,
+    guided_tool_constraint: GuidedToolConstraint,
+    prefill: impl Into<StreamPrefill>,
+    family: &'static str,
+    guided_streaming: bool,
+    (policy, kimi_native_tool_call_streaming): (UnifiedRequestPolicy, Option<bool>),
+) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send
+where
+    S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+{
     let StreamPrefill {
         starting_state: prefill,
         prefix: prefill_prefix,
@@ -4375,6 +4703,11 @@ where
         .filter(|_| family == "gpt_oss" || prefill == UnifiedParserStartingState::Reasoning);
     let has_consumed_harmony_prefix = family == "gpt_oss" && prefill_prefix.is_some();
     let argument_framing = argument_framing(&guided_tool_constraint);
+    let response_framing = if policy.json_answer {
+        dynamo_parsers_v2::ResponseFraming::ConstrainedJson
+    } else {
+        Default::default()
+    };
     let mut harmony_prefill_cache = policy.harmony_prefill_cache(family, prefill_prefix.clone());
     let tools = to_v2_tools(tool_definitions.as_deref());
     stream! {
@@ -4496,6 +4829,49 @@ where
                     // starting at `Response`, not the outer request-level `prefill` —
                     // see the `Vacant` arm below and the field doc on `ChoiceRecord`.
                     record.detoured = true;
+                    let has_parsed_tool_calls = original
+                        .delta
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty());
+                    let has_buffered_native_kimi_call = states
+                        .get(&original.index)
+                        .is_some_and(|state| !state.pending_kimi_native_tool_calls.is_empty());
+                    // Buffered Kimi calls have not reserved public indices yet; flush them before
+                    // allocating indices for already-parsed calls in the detour.
+                    if has_parsed_tool_calls
+                        && has_buffered_native_kimi_call
+                        && let Some(mut state) = states.remove(&original.index)
+                    {
+                        let deltas = state.finish_for_terminal(original.finish_reason, false);
+                        if let Some(error) = state.parse_error.take() {
+                            yield Annotated::from_error(error.to_string());
+                            return;
+                        }
+                        let flushed = state.choices_for(
+                            &empty_choice(original.index),
+                            deltas,
+                            true,
+                            None,
+                        );
+                        for output in stream_chunks_for_choices(&state, record, flushed) {
+                            match output {
+                                FinishedStreamChunk::Error(error) => {
+                                    yield Annotated::from_error(error.to_string());
+                                    return;
+                                }
+                                FinishedStreamChunk::Source(response) => {
+                                    deferred_qwen_responses.push((emitted.len(), response));
+                                }
+                                FinishedStreamChunk::Boundary(choice, boundary) => {
+                                    phase_boundaries.insert(emitted.len(), boundary);
+                                    emitted.push(choice);
+                                }
+                                FinishedStreamChunk::Choice(choice) => emitted.push(choice),
+                            }
+                        }
+                        record.remember_state(&state);
+                    }
                     if let Some(state) = states.get(&original.index) {
                         record.remember_state(state);
                     }
@@ -4850,6 +5226,15 @@ where
                         {
                             if policy.structured_response {
                                 match original.delta.content.as_ref() {
+                                    // An answer cut off inside a string still owns the markers in it.
+                                    Some(ChatCompletionMessageContent::Text(text))
+                                        if policy.json_answer
+                                            && original.finish_reason.is_some()
+                                            && starts_bare_json(text)
+                                            && StructuredJsonDocument::spans(family, text) =>
+                                    {
+                                        UnifiedParserStartingState::Response
+                                    }
                                     Some(ChatCompletionMessageContent::Text(text)) => match structured_json_response_prefill(family, text, original.finish_reason.is_some()) {
                                         Ok(Some(state)) => state,
                                         Ok(None) => UnifiedParserStartingState::Reasoning,
@@ -4909,8 +5294,11 @@ where
                         let owns_structured_json = policy
                             .owns_structured_json(choice_prefill.starting_state, &mode)
                             && !records.get(&original.index).is_some_and(|record| record.detoured);
-                        match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, cache) {
+                        match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, response_framing, cache) {
                             Ok(mut state) => {
+                                if let Some(streaming) = kimi_native_tool_call_streaming {
+                                    state.stream_kimi_native_tool_calls = streaming;
+                                }
                                 state.preserve_message_phases(family == MUSE_SPARK_UNIFIED_FAMILY);
                                 if owns_structured_json {
                                     state.own_structured_json_document();
@@ -4932,7 +5320,12 @@ where
                                 }
                                 if let Some(record) = records.get(&original.index) {
                                     state.incomplete_native_call = record.incomplete_native_call;
-                                    state.tool_index_offset = record.next_tool_index;
+                                    state.tool_index_offset = record
+                                        .parser_tool_indices
+                                        .keys()
+                                        .chain(record.abandoned_kimi_parser_indices.iter())
+                                        .max()
+                                        .map_or(0, |index| index.saturating_add(1));
                                     state.next_tool_index = record.next_tool_index;
                                     state.opened_calls.extend(record.opened_calls.iter().copied());
                                     state
@@ -4954,6 +5347,12 @@ where
                                     state
                                         .pending_tool_calls
                                         .extend(record.pending_tool_calls.iter().copied());
+                                    state
+                                        .abandoned_kimi_tool_indices
+                                        .extend(record.abandoned_kimi_tool_indices.iter().copied());
+                                    state.abandoned_kimi_parser_indices.extend(
+                                        record.abandoned_kimi_parser_indices.iter().copied(),
+                                    );
                                     state
                                         .pending_parsed_tool_calls
                                         .clone_from(&record.pending_parsed_tool_calls);
@@ -5282,6 +5681,7 @@ pub(crate) mod tests {
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         role: Some(Role::Assistant),
@@ -6133,6 +6533,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut cache),
         )
         .unwrap();
@@ -6158,6 +6559,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut cache),
         )
         .unwrap();
@@ -6273,6 +6675,7 @@ pub(crate) mod tests {
                     UnifiedToolOutputMode::Native,
                     true,
                     ArgumentFraming::default(),
+                    dynamo_parsers_v2::ResponseFraming::default(),
                     Some(&mut cache),
                 )
                 .unwrap()
@@ -6318,6 +6721,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut other_cache),
         )
         .unwrap();
@@ -6337,6 +6741,7 @@ pub(crate) mod tests {
             },
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut other_cache),
         )
         .unwrap();
@@ -6439,6 +6844,7 @@ pub(crate) mod tests {
                     mode,
                     true,
                     ArgumentFraming::default(),
+                    dynamo_parsers_v2::ResponseFraming::default(),
                     Some(&mut cache),
                 )
                 .unwrap();
@@ -6684,6 +7090,7 @@ pub(crate) mod tests {
         let structured = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         assert!(
@@ -6717,6 +7124,7 @@ pub(crate) mod tests {
         let policy = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             multiple_choices: false,
         };
         let chunks = vec![
@@ -6891,6 +7299,14 @@ pub(crate) mod tests {
             "an apostrophe in prose must not hide a later control marker"
         );
         assert!(detect_prefill("unknown", "answer").is_err());
+        assert_eq!(
+            detect_prefill(SOLAR_OPEN2_UNIFIED_FAMILY, "reason<|think:end|>answer").unwrap(),
+            UnifiedParserStartingState::Reasoning
+        );
+        assert_eq!(
+            detect_prefill(SOLAR_OPEN2_UNIFIED_FAMILY, "answer").unwrap(),
+            UnifiedParserStartingState::None
+        );
     }
 
     #[test]
@@ -7022,6 +7438,743 @@ pub(crate) mod tests {
             arguments: arguments.to_string(),
             complete: false,
         })
+    }
+
+    #[test]
+    fn buffered_kimi_abandonment_finish_reason_is_independent_of_event_order() {
+        let completed_sibling = call_delta(0, Some("bash"), "{\"command\":\"echo good\"}");
+        let later_abandonment = UnifiedParserEvent::ToolCallAbandoned { tool_index: 1 };
+        let abandoned_attempt = UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 };
+        let completed_retry = call_delta(1, Some("bash"), "{\"command\":\"echo retry\"}");
+
+        assert!(incomplete_kimi_native_call(&[
+            completed_sibling.clone(),
+            later_abandonment.clone(),
+        ]));
+        assert!(incomplete_kimi_native_call(&[
+            later_abandonment,
+            completed_sibling,
+        ]));
+        assert!(incomplete_kimi_native_call(&[
+            partial_call_delta(1, Some("bash"), "{\"command\":"),
+            call_delta(0, Some("bash"), "{\"command\":\"echo good\"}"),
+        ]));
+        assert!(!incomplete_kimi_native_call(&[
+            abandoned_attempt,
+            completed_retry,
+        ]));
+    }
+
+    #[test]
+    fn buffered_kimi_abandonment_keeps_parser_indices_until_retry_order_is_known() {
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        state.stream_kimi_native_tool_calls = false;
+        let output = state.complete_only_kimi_native_tool_calls(vec![
+            UnifiedParserEvent::ToolCallAbandoned { tool_index: 1 },
+            call_delta(0, Some("bash"), "{\"command\":\"echo good\"}"),
+        ]);
+
+        assert_eq!(output.len(), 1);
+        assert_eq!(state.parser_tool_indices.get(&0), Some(&0));
+        assert!(state.abandoned_kimi_parser_indices.contains(&1));
+        assert_eq!(
+            state.unterminated_finish_reason(),
+            Some(FinishReason::Length)
+        );
+
+        let mut retry = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        retry.stream_kimi_native_tool_calls = false;
+        retry.complete_only_kimi_native_tool_calls(vec![
+            UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 },
+            call_delta(1, Some("bash"), "{\"command\":\"echo retry\"}"),
+        ]);
+        assert!(retry.abandoned_kimi_parser_indices.is_empty());
+        assert_eq!(retry.unterminated_finish_reason(), None);
+    }
+
+    #[test]
+    fn native_kimi_calls_wait_for_completion_and_receive_compact_public_indices() {
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        state.stream_kimi_native_tool_calls = false;
+        let base = empty_choice(0);
+        let before_retry = state.choices_for(
+            &base,
+            vec![
+                partial_call_delta(0, Some("abandoned"), "{\"partial\":"),
+                UnifiedParserEvent::Text("assistant text still streams".into()),
+            ],
+            true,
+            None,
+        );
+        assert_eq!(before_retry.len(), 1);
+        assert_eq!(
+            before_retry[0].delta.content,
+            Some(ChatCompletionMessageContent::Text(
+                "assistant text still streams".into()
+            ))
+        );
+        assert!(before_retry[0].delta.tool_calls.is_none());
+        assert!(state.opened_calls.is_empty());
+        assert_eq!(state.next_tool_index, 0);
+        assert_eq!(state.pending_kimi_native_tool_calls.len(), 1);
+
+        let abandoned = state.choices_for(
+            &base,
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+        assert!(abandoned.is_empty());
+        assert!(state.pending_kimi_native_tool_calls.is_empty());
+
+        let completed = state.choices_for(
+            &base,
+            vec![
+                partial_call_delta(8, Some("retry"), "{\"path\":"),
+                call_delta(8, None, "\"ok\"}"),
+            ],
+            true,
+            None,
+        );
+        assert_eq!(completed.len(), 1);
+        let calls = completed[0].delta.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].index, 0, "abandoned parser indices stay private");
+        assert!(calls[0].id.is_some());
+        let function = calls[0].function.as_ref().unwrap();
+        assert_eq!(function.name.as_deref(), Some("retry"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(function.arguments.as_deref().unwrap())
+                .unwrap(),
+            serde_json::json!({"path":"ok"})
+        );
+        assert_eq!(state.opened_calls, HashSet::from([0]));
+    }
+
+    #[test]
+    fn kimi_abandonment_only_chunk_preserves_source_logprobs() {
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        state.stream_kimi_native_tool_calls = false;
+        let buffered = state.choices_for(
+            &empty_choice(0),
+            vec![partial_call_delta(0, Some("abandoned"), "{\"path\":")],
+            true,
+            None,
+        );
+        assert!(buffered.is_empty());
+        assert_eq!(state.pending_kimi_native_tool_calls.len(), 1);
+
+        let mut source = empty_choice(0);
+        source.logprobs = Some(
+            serde_json::from_value(serde_json::json!({
+                "content": [{
+                    "token": "retry",
+                    "logprob": -0.5,
+                    "bytes": [114, 101, 116, 114, 121],
+                    "top_logprobs": []
+                }],
+                "refusal": null
+            }))
+            .unwrap(),
+        );
+        let expected_logprobs = source.logprobs.clone();
+
+        let choices = state.choices_for(
+            &source,
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].index, 0);
+        assert_eq!(choices[0].logprobs, expected_logprobs);
+        assert_eq!(choices[0].finish_reason, None);
+        assert!(state.pending_kimi_native_tool_calls.is_empty());
+        assert_eq!(state.next_tool_index, 0);
+
+        let without_logprobs = state.choices_for(
+            &empty_choice(0),
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+        assert!(without_logprobs.is_empty());
+        assert_eq!(state.next_tool_index, 0);
+    }
+
+    #[test]
+    fn streamed_abandoned_kimi_call_without_retry_keeps_length_finish_reason() {
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        state.stream_kimi_native_tool_calls = true;
+        let base = empty_choice(0);
+        let partial = state.choices_for(
+            &base,
+            vec![partial_call_delta(0, Some("abandoned"), "{\"command\":")],
+            true,
+            None,
+        );
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].delta.tool_calls.as_ref().unwrap()[0].index, 0);
+
+        let abandoned = state.choices_for(
+            &base,
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+        assert!(abandoned.is_empty());
+
+        let terminal = state.choices_for(&base, Vec::new(), true, Some(FinishReason::Stop));
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].finish_reason, Some(FinishReason::Length));
+    }
+
+    #[tokio::test]
+    async fn truncated_kimi_call_keeps_length_finish_reason_in_both_modes() {
+        let prefix = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>",
+        );
+        let arguments = "echo unfinished";
+
+        for streaming in [false, true] {
+            for split in 1..arguments.len() {
+                let first = format!("{prefix}{}", &arguments[..split]);
+                let second = &arguments[split..];
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter([chunk(&first, false), chunk(second, true)]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&responses);
+                let finish_reasons: Vec<_> = choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect();
+
+                assert_eq!(
+                    finish_reasons,
+                    vec![FinishReason::Length],
+                    "truncation must remain visible in streaming mode {streaming} at argument split {split}"
+                );
+                assert_eq!(
+                    choices
+                        .iter()
+                        .any(|choice| choice.delta.tool_calls.is_some()),
+                    streaming,
+                    "only streaming mode exposes the incomplete call fragments at argument split {split}"
+                );
+            }
+        }
+
+        let literal_marker_text =
+            serde_json::to_string("echo literal <|close|>argument<|sep|><|close|>call<|sep|>")
+                .unwrap();
+        let literal_marker_then_truncated_argument = format!(
+            "<|open|>tools<|sep|><|open|>call tool=\"bash\" index=\"0\"<|sep|>\
+             <|open|>argument key=\"command\" type=\"string\"<|sep|>{literal_marker_text}\
+             <|open|>argument key=\"timeout\" type=\"number\"<|sep|>30"
+        );
+        let batch = parse_complete(
+            KIMI_K3_UNIFIED_FAMILY,
+            &literal_marker_then_truncated_argument,
+            &GuidedToolConstraint::None,
+            &[],
+        )
+        .unwrap();
+        assert!(batch.incomplete_native_call);
+        assert!(batch.tool_calls.is_empty());
+
+        for streaming in [false, true] {
+            if !streaming {
+                let mut state = ChoiceState::new(
+                    KIMI_K3_UNIFIED_FAMILY,
+                    &[],
+                    UnifiedParserStartingState::None,
+                    UnifiedToolOutputMode::Native,
+                    true,
+                    ArgumentFraming::default(),
+                )
+                .unwrap();
+                state.stream_kimi_native_tool_calls = false;
+                let events = state.push(&literal_marker_then_truncated_argument);
+                let events = state.complete_only_kimi_native_tool_calls(events);
+                assert!(
+                    events.is_empty() && state.pending_kimi_native_tool_calls.len() == 1,
+                    "the dropped terminal call must remain buffered; parser events were {events:?}"
+                );
+                assert!(state.pending_tool_calls.is_empty());
+                assert!(!has_incomplete_call_evidence(&state.parser_call_completion));
+                let mut record = ChoiceRecord::default();
+                record.remember_state(&state);
+                assert_eq!(
+                    state.normalize_finish_reason(Some(FinishReason::Stop)),
+                    Some(FinishReason::Length)
+                );
+                assert_eq!(
+                    record.normalize_finish_reason(Some(FinishReason::Stop)),
+                    Some(FinishReason::Length)
+                );
+            }
+            for split in 0..=literal_marker_then_truncated_argument.len() {
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter([
+                        chunk(&literal_marker_then_truncated_argument[..split], false),
+                        chunk(&literal_marker_then_truncated_argument[split..], true),
+                    ]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&responses);
+                let finish_reasons: Vec<_> = choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect();
+                assert_eq!(
+                    finish_reasons,
+                    vec![FinishReason::Length],
+                    "literal close markers inside a typed string must not erase terminal truncation for streaming={streaming}, split={split}"
+                );
+                let aggregate = super::super::aggregator::DeltaAggregator::apply(
+                    stream::iter(responses),
+                    crate::openai::ParsingOptions::default(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    aggregate.inner.choices[0].finish_reason,
+                    Some(FinishReason::Length),
+                    "aggregation must preserve terminal truncation for streaming={streaming}, split={split}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_kimi_completed_sibling_before_abandonment_keeps_length_for_every_chunking() {
+        let completed = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo good",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|>",
+        );
+        let truncated = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo unfinished",
+        );
+        let combined = format!("{completed}{truncated}");
+
+        for streaming in [false, true] {
+            let mut baseline = None;
+            for split in std::iter::once(None).chain((1..combined.len()).map(Some)) {
+                let inputs = match split {
+                    Some(split) => vec![
+                        chunk(&combined[..split], false),
+                        chunk(&combined[split..], true),
+                    ],
+                    None => vec![chunk(&combined, true)],
+                };
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter(inputs),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&responses);
+                let calls = streamed_calls(&choices);
+                let finish_reasons: Vec<_> = choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect();
+
+                assert!(
+                    calls
+                        .iter()
+                        .any(|(_, arguments)| arguments.contains("echo good")),
+                    "the complete sibling must survive streaming={streaming}, split={split:?}"
+                );
+                assert_eq!(
+                    calls
+                        .iter()
+                        .any(|(_, arguments)| arguments.contains("echo unfinished")),
+                    streaming,
+                    "only streaming mode exposes the abandoned call fragments"
+                );
+                assert_eq!(
+                    finish_reasons,
+                    vec![FinishReason::Length],
+                    "the later abandonment must remain visible for streaming={streaming}, split={split:?}"
+                );
+                let normalized = (calls, finish_reasons);
+                if let Some(baseline) = &baseline {
+                    assert_eq!(
+                        &normalized, baseline,
+                        "normalized output must not depend on chunk split for streaming={streaming}, split={split:?}"
+                    );
+                } else {
+                    baseline = Some(normalized);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_kimi_abandonment_with_completed_retry_does_not_keep_length() {
+        let first = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+        );
+        let retry = concat!(
+            "<|close|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+
+        for streaming in [false, true] {
+            let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                stream::iter([chunk(first, false), chunk(retry, true)]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::None,
+                KIMI_K3_UNIFIED_FAMILY,
+                true,
+                streaming,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let calls: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                .flatten()
+                .collect();
+            let finish_reasons: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice.finish_reason)
+                .collect();
+
+            assert!(calls.iter().any(|call| {
+                call.function
+                    .as_ref()
+                    .and_then(|function| function.arguments.as_deref())
+                    .is_some_and(|arguments| arguments.contains("echo retry"))
+            }));
+            assert_eq!(finish_reasons, vec![FinishReason::ToolCalls]);
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_completed_retry_after_parts_detour_clears_abandonment_in_both_modes() {
+        let first = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo unfinished",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry prefix",
+            "<|close|>response<|sep|><|open|>tools<|sep|>",
+        );
+        let retry = concat!(
+            "<|open|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+        let mut parts_detour = chunk("", false);
+        parts_detour.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .content = Some(ChatCompletionMessageContent::Parts(Vec::new()));
+
+        for streaming in [false, true] {
+            let mut terminal = chunk("", true);
+            let terminal_delta = &mut terminal.data.as_mut().unwrap().inner.choices[0].delta;
+            terminal_delta.content = Some(ChatCompletionMessageContent::Parts(Vec::new()));
+            let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                stream::iter([
+                    chunk(first, false),
+                    parts_detour.clone(),
+                    chunk(retry, false),
+                    terminal,
+                ]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::None,
+                KIMI_K3_UNIFIED_FAMILY,
+                true,
+                streaming,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let abandoned_call_used_public_index_zero = choices
+                .iter()
+                .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                .flatten()
+                .any(|call| {
+                    call.index == 0
+                        && call
+                            .function
+                            .as_ref()
+                            .and_then(|function| function.arguments.as_deref())
+                            .is_some_and(|arguments| arguments.contains("echo unfinished"))
+                });
+            let calls: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                .flatten()
+                .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+                .collect();
+
+            assert_eq!(
+                abandoned_call_used_public_index_zero, streaming,
+                "only streaming mode exposes the abandoned attempt at public index 0"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|arguments| arguments.contains("echo retry"))
+            );
+            assert_eq!(
+                choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect::<Vec<_>>(),
+                vec![FinishReason::ToolCalls],
+                "completed retry after Parts detour must clear truncation in streaming={streaming}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_kimi_abandonment_and_completed_sibling_finish_reason_tracks_order() {
+        let base = empty_choice(0);
+        let mut abandoned_then_sibling = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        abandoned_then_sibling.stream_kimi_native_tool_calls = true;
+
+        let abandoned = abandoned_then_sibling.choices_for(
+            &base,
+            vec![partial_call_delta(0, Some("abandoned"), "{\"partial\":")],
+            true,
+            None,
+        );
+        assert_eq!(abandoned[0].delta.tool_calls.as_ref().unwrap()[0].index, 0);
+        assert!(
+            abandoned_then_sibling
+                .choices_for(
+                    &base,
+                    vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+                    true,
+                    None,
+                )
+                .is_empty()
+        );
+        let sibling = abandoned_then_sibling.choices_for(
+            &base,
+            vec![call_delta(1, Some("sibling"), "{\"ok\":true}")],
+            true,
+            None,
+        );
+        assert_eq!(sibling[0].delta.tool_calls.as_ref().unwrap()[0].index, 1);
+        let terminal =
+            abandoned_then_sibling.choices_for(&base, Vec::new(), true, Some(FinishReason::Stop));
+        assert_eq!(terminal[0].finish_reason, Some(FinishReason::ToolCalls));
+
+        let mut sibling_then_abandoned = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        sibling_then_abandoned.stream_kimi_native_tool_calls = true;
+        let sibling = sibling_then_abandoned.choices_for(
+            &base,
+            vec![call_delta(1, Some("sibling"), "{\"ok\":true}")],
+            true,
+            None,
+        );
+        assert_eq!(sibling[0].delta.tool_calls.as_ref().unwrap()[0].index, 0);
+        let abandoned = sibling_then_abandoned.choices_for(
+            &base,
+            vec![partial_call_delta(0, Some("abandoned"), "{\"partial\":")],
+            true,
+            None,
+        );
+        assert_eq!(abandoned[0].delta.tool_calls.as_ref().unwrap()[0].index, 1);
+        assert!(
+            sibling_then_abandoned
+                .choices_for(
+                    &base,
+                    vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+                    true,
+                    None,
+                )
+                .is_empty()
+        );
+        let terminal =
+            sibling_then_abandoned.choices_for(&base, Vec::new(), true, Some(FinishReason::Stop));
+        assert_eq!(terminal[0].finish_reason, Some(FinishReason::Length));
+    }
+
+    #[test]
+    fn streamed_kimi_abandonment_finish_reason_matches_emitted_progress_at_every_split() {
+        let input = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+            "<|close|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+        );
+        let mut unexpected_finish_reasons = Vec::new();
+
+        for split in 0..=input.len() {
+            let mut state = ChoiceState::new(
+                KIMI_K3_UNIFIED_FAMILY,
+                &[],
+                UnifiedParserStartingState::None,
+                UnifiedToolOutputMode::Native,
+                true,
+                ArgumentFraming::default(),
+            )
+            .unwrap();
+            state.stream_kimi_native_tool_calls = true;
+            let base = empty_choice(0);
+            let mut streamed_tool_call = false;
+            for part in [&input[..split], &input[split..]] {
+                let deltas = state.parser.push(part).unwrap();
+                let choices = state.choices_for(&base, deltas, true, None);
+                streamed_tool_call |= choices.iter().any(|choice| {
+                    choice
+                        .delta
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty())
+                });
+            }
+            let final_deltas = state.parser.finish().unwrap().events;
+            let terminal = state.choices_for(&base, final_deltas, true, Some(FinishReason::Stop));
+            let finish_reason = terminal
+                .last()
+                .and_then(|choice| choice.finish_reason)
+                .map(|reason| format!("{reason:?}"));
+            let expected = if streamed_tool_call { "Length" } else { "Stop" };
+            if finish_reason.as_deref() != Some(expected) {
+                unexpected_finish_reasons.push((split, streamed_tool_call, finish_reason));
+            }
+        }
+
+        assert!(
+            unexpected_finish_reasons.is_empty(),
+            "unexpected finish reasons by split: {unexpected_finish_reasons:?}"
+        );
+    }
+
+    #[test]
+    fn other_families_keep_streaming_incomplete_tool_call_deltas() {
+        let mut state = test_state();
+        let choices = state.choices_for(
+            &empty_choice(0),
+            vec![partial_call_delta(4, Some("get_weather"), "{\"city\":")],
+            true,
+            None,
+        );
+        assert_eq!(choices.len(), 1);
+        let call = &choices[0].delta.tool_calls.as_ref().unwrap()[0];
+        let function = call.function.as_ref().unwrap();
+        assert_eq!(function.name.as_deref(), Some("get_weather"));
+        assert_eq!(function.arguments.as_deref(), Some("{\"city\":"));
+    }
+
+    #[test]
+    fn abandoned_call_does_not_create_an_empty_non_kimi_choice() {
+        let mut state = test_state();
+        let choices = state.choices_for(
+            &empty_choice(0),
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 4 }],
+            true,
+            None,
+        );
+        assert!(choices.is_empty());
     }
 
     fn test_state() -> ChoiceState {
@@ -9018,6 +10171,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn kimi_retry_call_after_parts_detour_gets_a_new_public_index() {
+        let first = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+        );
+        let retry = concat!(
+            "<|close|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+        let parts_detour = {
+            let mut value = chunk("", false);
+            value.data.as_mut().unwrap().inner.choices[0].delta.content =
+                Some(ChatCompletionMessageContent::Parts(Vec::new()));
+            value
+        };
+        let next_call = concat!(
+            "<|open|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo next",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                chunk(first, false),
+                chunk(retry, false),
+                parts_detour,
+                chunk(next_call, true),
+            ]),
+            None,
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::None,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let calls: Vec<_> = collect_choices(&responses)
+            .iter()
+            .filter_map(|choice| choice.delta.tool_calls.as_ref())
+            .flatten()
+            .filter_map(|call| Some((call.index, call.function.as_ref()?.arguments.as_deref()?)))
+            .collect();
+
+        assert!(
+            calls
+                .iter()
+                .any(|(index, args)| *index == 0 && args.contains("echo retry"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(index, args)| *index == 1 && args.contains("echo next"))
+        );
+    }
+
+    #[tokio::test]
     async fn mixed_preparsed_reasoning_still_parses_raw_content() {
         let output = concat!(
             "<tool_call>\n<function=get_weather>\n",
@@ -9213,6 +10430,80 @@ pub(crate) mod tests {
                 .as_ref()
                 .and_then(|function| function.name.as_deref()),
             None
+        );
+
+        let kimi_call = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo naïve",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+        );
+        let mut kimi_collisions = Vec::new();
+        for streaming in [false, true] {
+            for split in (0..=kimi_call.len()).filter(|split| kimi_call.is_char_boundary(*split)) {
+                let mut parsed_call = chunk("", false);
+                let choice = &mut parsed_call.data.as_mut().unwrap().inner.choices[0];
+                choice.delta.content = None;
+                choice.delta.tool_calls = Some(vec![ChatCompletionMessageToolCallChunk {
+                    custom: None,
+                    index: 0,
+                    id: Some("parsed-call".to_string()),
+                    r#type: Some(FunctionType::Function),
+                    function: Some(FunctionCallStream {
+                        name: Some("upstream".to_string()),
+                        arguments: Some("{}".to_string()),
+                    }),
+                }]);
+
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter([
+                        chunk(&kimi_call[..split], false),
+                        chunk(&kimi_call[split..], false),
+                        parsed_call,
+                    ]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let calls: Vec<_> = collect_choices(&responses)
+                    .iter()
+                    .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                    .flatten()
+                    .collect();
+                let native_call = calls
+                    .iter()
+                    .find(|call| {
+                        call.function
+                            .as_ref()
+                            .and_then(|function| function.name.as_deref())
+                            == Some("bash")
+                    })
+                    .expect("buffered native Kimi call must be flushed at the parsed detour");
+                let parsed_call = calls
+                    .iter()
+                    .find(|call| {
+                        call.function
+                            .as_ref()
+                            .and_then(|function| function.name.as_deref())
+                            == Some("upstream")
+                    })
+                    .expect("already-parsed tool call must be preserved");
+                if native_call.index != 0 || parsed_call.index != 1 {
+                    kimi_collisions.push(format!(
+                        "streaming={streaming}, split={split}, native={}, parsed={}",
+                        native_call.index, parsed_call.index
+                    ));
+                }
+            }
+        }
+        assert!(
+            kimi_collisions.is_empty(),
+            "Kimi detour call index collisions: {kimi_collisions:?}"
         );
     }
 
@@ -9538,6 +10829,7 @@ pub(crate) mod tests {
             index1: (&str, bool),
         ) -> Annotated<NvCreateChatCompletionStreamResponse> {
             let make = |index: u32, text: &str, finish: bool| ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -10771,6 +12063,7 @@ pub(crate) mod tests {
     async fn qwen_multi_choice_queued_reasoning_emits_source_metadata_once() {
         fn choice(index: u32, content: Option<&str>, reasoning: Option<&str>) -> ChatChoiceStream {
             ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -11131,6 +12424,7 @@ pub(crate) mod tests {
     async fn multi_choice_interleave_finishes_each_unfinished_index_once() {
         fn choice(index: u32, text: &str, finish: bool) -> ChatChoiceStream {
             ChatChoiceStream {
+                token_ids: None,
                 index,
                 delta: ChatCompletionStreamResponseDelta {
                     role: Some(Role::Assistant),
@@ -11495,6 +12789,7 @@ pub(crate) mod tests {
                 recovered: "<broken>".to_string(),
             }),
             tool_output_mode: UnifiedToolOutputMode::Native,
+            stream_kimi_native_tool_calls: false,
             opened_calls: HashSet::new(),
             tool_ids_emitted: HashSet::new(),
             tool_types_emitted: HashSet::new(),
@@ -11504,7 +12799,10 @@ pub(crate) mod tests {
             next_tool_index: 0,
             pending_tool_calls: HashSet::new(),
             parser_call_completion: HashMap::new(),
+            abandoned_kimi_tool_indices: HashSet::new(),
+            abandoned_kimi_parser_indices: HashSet::new(),
             pending_parsed_tool_calls: HashMap::new(),
+            pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
             parse_error: None,
@@ -11655,6 +12953,7 @@ pub(crate) mod tests {
     async fn structured_json_then_reasoning_close_matches_batch_and_streaming() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let raw = r#"{"plan":"check"}</think>{"answer":42}"#;
@@ -13329,6 +14628,7 @@ pub(crate) mod tests {
                         ArgumentFraming::default(),
                     )
                     .unwrap();
+                    adapter.stream_kimi_native_tool_calls = false;
                     let mut library = Vec::new();
                     let mut wire = Vec::new();
                     let mut start = 0;
@@ -13416,7 +14716,12 @@ pub(crate) mod tests {
                     eprintln!(
                         "progress {family}/{shape}/guided={guided}/named={named}: {progress:?} final=true"
                     );
-                    if progress != [(true, true), (true, true)] {
+                    let expected_progress = if !guided && family == KIMI_K3_UNIFIED_FAMILY {
+                        [(true, false), (true, false)]
+                    } else {
+                        [(true, true), (true, true)]
+                    };
+                    if progress != expected_progress {
                         failures.push(format!("{family}/{shape}/{named}: {progress:?}"));
                     }
                 }
@@ -13541,6 +14846,9 @@ pub(crate) mod tests {
                 ArgumentFraming::default(),
             )
             .unwrap();
+            if family == KIMI_K3_UNIFIED_FAMILY {
+                state.stream_kimi_native_tool_calls = require_early;
+            }
             let events = state.push(&input[..stop]);
             let early = state.choices_for(&empty_choice(0), events, true, None);
             if require_early {
@@ -14075,7 +15383,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn all_family_native_calls() -> [(&'static str, &'static str); 10] {
+    fn all_family_native_calls() -> [(&'static str, &'static str); 11] {
         [
             (
                 "minimax_m3",
@@ -14116,6 +15424,10 @@ pub(crate) mod tests {
             (
                 "qwen3",
                 "<tool_call><function=get_weather><parameter=city>Tokyo</parameter></function></tool_call>",
+            ),
+            (
+                "solar_open2",
+                "<|tool_call:start|>get_weather\n<|tool_arg:start|>city<|tool_arg:value|>Tokyo<|tool_arg:end|>\n<|tool_call:end|>",
             ),
         ]
     }
@@ -14335,6 +15647,7 @@ pub(crate) mod tests {
                     "<|eom|>",
                     "<|start|>assistant to=user<|message|>answer<|eot|>",
                 ),
+                "solar_open2" => ("<|think:start|>", "<|think:end|>", "answer"),
                 _ => ("<think>", "</think>", "answer"),
             };
             for prefilling in [false, true] {
@@ -14627,10 +15940,14 @@ pub(crate) mod tests {
     fn all_registered_families_route_to_one_unified_owner() {
         for (family, _) in all_family_native_calls() {
             assert_eq!(configured_family(Some(family), Some(family)), Some(family));
-            assert!(
+            // Solar Open2's think and tool markers are ordinary tokens, so its
+            // parser keeps the default special-token skipping.
+            assert_eq!(
                 create_unified_parser_for_family(family, &[])
                     .unwrap()
-                    .preserve_special_tokens()
+                    .preserve_special_tokens(),
+                family != SOLAR_OPEN2_UNIFIED_FAMILY,
+                "{family}"
             );
         }
         assert_eq!(
@@ -14705,7 +16022,7 @@ pub(crate) mod tests {
             "/../llm/tests/data/sample-models/mock-mistral-tekken/tekken.json"
         ))
         .unwrap();
-        let pre_v11: tokenizers::Tokenizer = serde_json::from_value(serde_json::json!({
+        let pre_v11 = dynamo_tokenizers::HuggingFaceTokenizer::from_json(serde_json::json!({
             "version": "1.0", "truncation": null, "padding": null,
             "added_tokens": [{"id": 1, "content": "[TOOL_CALLS]", "special": true,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}],
@@ -14713,7 +16030,6 @@ pub(crate) mod tests {
             "model": {"type": "BPE", "vocab": {"a": 0, "[TOOL_CALLS]": 1}, "merges": []}
         }))
         .unwrap();
-        let pre_v11 = dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(pre_v11);
 
         for (tool, reasoning) in [
             (Some("mistral"), Some("mistral")),
@@ -15021,6 +16337,7 @@ pub(crate) mod tests {
     async fn muse_spark_structured_response_bare_and_final_json_stay_content() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let cases = [
@@ -15093,10 +16410,89 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    #[test]
+    fn glm47_cut_off_json_answer_keeps_a_tool_marker_inside_its_string() {
+        let raw = r#"{"note":"<tool_call> more"#;
+        // `response_format`, then a top-level `guided_json`.
+        for structured_response in [true, false] {
+            let policy = UnifiedRequestPolicy {
+                structured_response,
+                json_answer: true,
+                ..Default::default()
+            };
+            let batch =
+                parse_complete_with_policy("glm47", raw, &GuidedToolConstraint::None, &[], policy)
+                    .unwrap();
+            assert_eq!((batch.text.as_str(), batch.reasoning.as_str()), (raw, ""));
+            assert!(batch.tool_calls.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn json_answer_leaves_a_json_shaped_thought_with_an_open_string_to_reasoning() {
+        // The prompt opened the thought; the deferred grammar starts after its closer.
+        // Mistral 4 has no `response_format` row: there the existing structured-response
+        // probe reads this output as the answer with or without `json_answer`.
+        for (family, closer, answer, structured_response) in [
+            (GLM47_UNIFIED_FAMILY, "</think>", "{}", true),
+            (QWEN3_UNIFIED_FAMILY, "</think>", "{}", true),
+            (GLM47_UNIFIED_FAMILY, "</think>", "42", true),
+            (QWEN3_UNIFIED_FAMILY, "</think>", " true", false),
+            (KIMI_K3_UNIFIED_FAMILY, "<|close|>think<|sep|>", "{}", true),
+            (KIMI_K3_UNIFIED_FAMILY, "<|close|>think<|sep|>", "{}", false),
+            (MISTRAL_UNIFIED_FAMILY, "[/THINK]", "{}", false),
+        ] {
+            let policy = UnifiedRequestPolicy {
+                structured_response,
+                json_answer: true,
+                ..Default::default()
+            };
+            let raw = format!(r#"{{"draft":"plan{closer}{answer}"#);
+            let raw = raw.as_str();
+            let batch =
+                parse_complete_with_policy(family, raw, &GuidedToolConstraint::None, &[], policy)
+                    .unwrap();
+            assert_eq!(
+                (batch.reasoning.as_str(), batch.text.as_str()),
+                (r#"{"draft":"plan"#, answer),
+                "{family} {answer} structured_response={structured_response}"
+            );
+            let responses = apply_stream_with_policy(
+                stream::iter([chunk(raw, true)]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::Reasoning,
+                family,
+                false,
+                policy,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let reasoning = choices
+                .iter()
+                .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                .collect::<String>();
+            let text = choices
+                .iter()
+                .filter_map(|choice| match choice.delta.content.as_ref() {
+                    Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(
+                (reasoning.as_str(), text.as_str()),
+                (r#"{"draft":"plan"#, answer),
+                "{family} {answer} structured_response={structured_response}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn structured_response_json_stays_content_at_every_split_for_all_families_and_choices() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for prefill in [
@@ -15216,6 +16612,7 @@ pub(crate) mod tests {
     async fn structured_unopened_channel_prefix_flush_and_progress() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for raw in [" \n", "\"unterminated <think>", "{", "[", "42"] {
@@ -15292,6 +16689,7 @@ pub(crate) mod tests {
     async fn structured_mistral_think_opener_is_not_a_json_root() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for (chunks, want_content, want_reasoning) in [
@@ -15376,6 +16774,7 @@ pub(crate) mod tests {
         assert_eq!(probe.decision(true), Some(UnifiedParserStartingState::None));
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let resolved =
@@ -15467,6 +16866,7 @@ pub(crate) mod tests {
     async fn structured_response_literal_native_markers_match_batch_and_stream() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -15558,6 +16958,7 @@ pub(crate) mod tests {
     fn structured_json_document_is_owned_only_for_native_structured_responses() {
         let structured = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         use UnifiedParserStartingState as State;
@@ -15631,6 +17032,7 @@ pub(crate) mod tests {
     async fn structured_response_channel_markers_in_json_strings_match_batch_and_stream() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -15706,6 +17108,7 @@ pub(crate) mod tests {
      {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -16949,6 +18352,7 @@ mod beam_routing_tests {
         let structured = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let framed = parse_complete_with_policy(
