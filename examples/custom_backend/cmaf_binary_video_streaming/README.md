@@ -45,7 +45,7 @@ not included. The vLLM-Omni backend implements this route.
 > a request because that path is not executable, point `DYN_FFMPEG_PATH` at an
 > ffmpeg the image does carry that includes `libvpx-vp9`.
 
-### Hardware AV1 on Intel GPUs
+## Hardware AV1 on Intel GPUs
 
 Set `DYN_XPU_FFMPEG_PATH` to an ffmpeg built with VA-API and the `av1_vaapi`
 encoder, and both `/v1/videos` and this route encode AV1 on the GPU instead:
@@ -75,8 +75,9 @@ Start a video worker, for example the aggregated vLLM-Omni one:
 ./examples/backends/vllm/launch/agg_omni_video.sh
 ```
 
-Then stream from the headless client, which writes `init.mp4`, `segNNN.m4s`, a
-playable concatenated `stream.mp4`, and prints the arrival time of every frame:
+In a second terminal, stream from the headless client, which writes `init.mp4`,
+`segNNN.m4s`, a playable concatenated `stream.mp4`, and prints the arrival time
+of every frame:
 
 ```bash
 python examples/custom_backend/cmaf_binary_video_streaming/cmaf_client.py \
@@ -88,8 +89,9 @@ python examples/custom_backend/cmaf_binary_video_streaming/cmaf_client.py \
 ## Play it in a browser
 
 [`client.html`](client.html) feeds each fragment to an MSE `SourceBuffer` as it
-lands. Serve it with [`run_proxy.py`](run_proxy.py), which waits for the frontend
-and then answers both the page and `/v1/*` on one port:
+lands. With the worker still running, start [`run_proxy.py`](run_proxy.py) in a
+second terminal. It waits for the frontend and then answers both the page and
+`/v1/*` on one port until interrupted:
 
 ```bash
 python examples/custom_backend/cmaf_binary_video_streaming/run_proxy.py \

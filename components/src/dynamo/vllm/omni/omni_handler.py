@@ -511,6 +511,7 @@ class OmniHandler(BaseOmniHandler):
                     per_request_kwargs["lora_request"] = admitted_lora_request
 
             cmaf_streamed = False
+            streamed_response = False
             async for stage_output in self.engine_client.generate(**per_request_kwargs):
                 if cmaf:
                     if self.output_formatter.streams_cmaf(stage_output):
@@ -564,6 +565,7 @@ class OmniHandler(BaseOmniHandler):
                     input_images=inputs.input_images,
                     num_inference_steps=inputs.num_inference_steps,
                 )
+                streamed_response = streamed_response or chunk is not None
                 yield {"stage_output": stage_output, "formatted_chunk": chunk}
 
             if audio_aggregate_state is not None:
@@ -575,6 +577,15 @@ class OmniHandler(BaseOmniHandler):
                     speed=inputs.speed,
                 )
                 yield {"stage_output": None, "formatted_chunk": chunk}
+            elif audio_stream_state is not None and not streamed_response:
+                # A streamed request has no final encode to catch an engine
+                # stream without audio, so fail it here as finish_audio does.
+                yield {
+                    "stage_output": None,
+                    "formatted_chunk": self.output_formatter.no_audio_response(
+                        request_id
+                    ),
+                }
 
         async with self._abort_monitor(context, request_id):
             try:
