@@ -1602,7 +1602,7 @@ mod tests {
         // Capacity covers every content frame, so a send only fails once the
         // receiver is gone — never merely because the channel is full.
         let (tx, mut rx) = tokio::sync::mpsc::channel(content_frames + 8);
-        let publisher = StreamSender::new(tx, None);
+        let publisher = StreamSender::for_request(tx);
 
         let ctx = Context::new(serde_json::json!({}));
         let engine_ctx = ctx.context();
@@ -1722,7 +1722,7 @@ mod tests {
 
         let content_frames = 3;
         let (tx, mut rx) = tokio::sync::mpsc::channel(content_frames + 8);
-        let publisher = StreamSender::new(tx, None);
+        let publisher = StreamSender::for_request(tx);
 
         let ctx = Context::new(serde_json::json!({}));
         let content: Vec<TestResponse> = (0..content_frames)
@@ -1787,7 +1787,7 @@ mod tests {
 
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let _rx = receiver_alive.then_some(rx);
-        let publisher = StreamSender::new(tx, None);
+        let publisher = StreamSender::for_request(tx);
 
         let ctx = Context::new(serde_json::json!({}));
         let engine_ctx = ctx.context();

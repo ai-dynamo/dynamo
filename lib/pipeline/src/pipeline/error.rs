@@ -31,6 +31,7 @@ impl PipelineErrorExt for Error {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[cfg_attr(not(feature = "runtime-errors"), non_exhaustive)]
 pub enum PipelineError {
     /// For starter, to remove as code matures.
     #[error("Generic error: {0}")]

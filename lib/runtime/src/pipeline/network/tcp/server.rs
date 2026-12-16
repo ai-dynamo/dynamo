@@ -1165,8 +1165,8 @@ async fn tcp_listener(
         let (request_tx, request_rx) = data_plane_channel(send_buffer_count);
 
         if connection
-            .send(Ok(crate::pipeline::network::StreamSender::new(
-                request_tx, None,
+            .send(Ok(crate::pipeline::network::StreamSender::for_request(
+                request_tx,
             )))
             .is_err()
         {

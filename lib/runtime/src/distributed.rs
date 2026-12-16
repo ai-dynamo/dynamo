@@ -850,21 +850,11 @@ impl DistributedRuntime {
         subject: String,
         payload: bytes::Bytes,
     ) -> anyhow::Result<()> {
-        self.kv_router_nats_publish_subject(subject.into(), payload)
-            .await
-    }
+        use crate::transports::event_plane::{EventTransportTx, nats_transport::NatsTransport};
 
-    pub(crate) async fn kv_router_nats_publish_subject(
-        &self,
-        subject: async_nats::Subject,
-        payload: bytes::Bytes,
-    ) -> anyhow::Result<()> {
-        let Some(nats_client) = self.nats_client.as_ref() else {
-            // NATS not available - this is expected in approximate mode (--no-kv-events)
-            tracing::trace!("Skipping NATS publish (NATS not configured): {subject}");
-            return Ok(());
-        };
-        Ok(nats_client.client().publish(subject, payload).await?)
+        NatsTransport::new(self.event_nats_client())
+            .publish(&subject, payload)
+            .await
     }
 
     pub(crate) fn event_nats_client(&self) -> Option<transports::nats::Client> {

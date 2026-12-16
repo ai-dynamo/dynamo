@@ -64,15 +64,24 @@ pub struct CallHomeHandshake {
 /// A callback stream sends the response prologue at most once.
 pub struct StreamSender {
     tx: tokio::sync::mpsc::Sender<TwoPartMessage>,
-    prologue: Option<ResponseStreamPrologue>,
+    needs_prologue: bool,
 }
 
 impl StreamSender {
-    pub fn new(
-        tx: tokio::sync::mpsc::Sender<TwoPartMessage>,
-        prologue: Option<ResponseStreamPrologue>,
-    ) -> Self {
-        Self { tx, prologue }
+    /// Request streams carry data without a response prologue.
+    pub fn for_request(tx: tokio::sync::mpsc::Sender<TwoPartMessage>) -> Self {
+        Self {
+            tx,
+            needs_prologue: false,
+        }
+    }
+
+    /// Supply any initial error when calling [`Self::send_prologue_typed`].
+    pub fn for_response(tx: tokio::sync::mpsc::Sender<TwoPartMessage>) -> Self {
+        Self {
+            tx,
+            needs_prologue: true,
+        }
     }
 
     pub async fn closed(&self) {
@@ -104,30 +113,29 @@ impl StreamSender {
         &mut self,
         error: Option<StreamPrologueError>,
     ) -> Result<(), String> {
-        // leaving the original logic in place for now
-        if let Some(_prologue) = self.prologue.take() {
-            let (error, typed_error) = match error {
-                Some(StreamPrologueError {
-                    message,
-                    typed_error,
-                }) => (Some(message), typed_error),
-                None => (None, None),
-            };
-            let prologue = ResponseStreamPrologue { error, typed_error };
-            let header_bytes: Bytes = match serde_json::to_vec(&prologue) {
-                Ok(b) => b.into(),
-                Err(err) => {
-                    tracing::error!(%err, "send_prologue: ResponseStreamPrologue did not serialize to a JSON array");
-                    return Err("Invalid prologue".to_string());
-                }
-            };
-            self.tx
-                .send(TwoPartMessage::from_header(header_bytes))
-                .await
-                .map_err(|e| e.to_string())?;
-        } else {
-            panic!("Prologue already sent; or not set; logic error");
-        }
+        assert!(
+            std::mem::take(&mut self.needs_prologue),
+            "Prologue already sent; or not set; logic error"
+        );
+        let (error, typed_error) = match error {
+            Some(StreamPrologueError {
+                message,
+                typed_error,
+            }) => (Some(message), typed_error),
+            None => (None, None),
+        };
+        let prologue = ResponseStreamPrologue { error, typed_error };
+        let header_bytes: Bytes = match serde_json::to_vec(&prologue) {
+            Ok(b) => b.into(),
+            Err(err) => {
+                tracing::error!(%err, "send_prologue: ResponseStreamPrologue did not serialize to a JSON array");
+                return Err("Invalid prologue".to_string());
+            }
+        };
+        self.tx
+            .send(TwoPartMessage::from_header(header_bytes))
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
