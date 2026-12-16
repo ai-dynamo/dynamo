@@ -247,6 +247,50 @@ fn encoder_generate_rejects_invalid_sources_and_processor_overrides() {
     }
 }
 
+/// The encoder handoff checks a media URL with the frontend's media URL
+/// policy, which is the one of `dynamo-multimodal`.
+#[test]
+fn encoder_generate_checks_urls_with_the_media_url_policy() {
+    // The policy is built from the environment, once. Either switch changes
+    // which of these URLs pass.
+    if ["DYN_MM_ALLOW_INTERNAL", "DYN_MM_ALLOW_REMOTE_URLS"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return;
+    }
+
+    let allowed = "https://example.com/image.png";
+    let bound = bind_native(&json!({"input_ids": [1], "image_data": allowed}), true).unwrap();
+    assert_eq!(
+        serde_json::to_value(bound.request.multi_modal_data.as_ref().unwrap()).unwrap(),
+        json!({"image_url": [{"Url": allowed}]})
+    );
+
+    for (url, reason) in [
+        (
+            "http://127.0.0.1/image.png",
+            "Direct IP access is not allowed",
+        ),
+        ("https://example.com:8443/image.png", "Direct port access"),
+        ("https://localhost/image.png", "blocked"),
+        // Refused since the policy is the crate's.
+        ("https://media.internal/image.png", "blocked"),
+        ("https://user:secret@example.com/image.png", "credentials"),
+    ] {
+        let Err(error) = bind_native(&json!({"input_ids": [1], "image_data": url}), true) else {
+            panic!("{url} was accepted");
+        };
+        assert_eq!(error.status, StatusCode::BAD_REQUEST, "{url}");
+        assert!(error.message.contains(reason), "{url}: {}", error.message);
+        assert!(
+            !error.message.contains("secret"),
+            "{url}: {}",
+            error.message
+        );
+    }
+}
+
 #[test]
 fn encoder_generate_caps_data_urls_whatever_the_case_of_their_scheme() {
     let small = "DATA:image/png;base64,AQ==";
