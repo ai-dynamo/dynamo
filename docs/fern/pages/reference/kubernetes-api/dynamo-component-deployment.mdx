@@ -250,6 +250,8 @@ These fields are shared between a standalone DCD and each entry of a DGD `spec.c
 
   LPX components use `agent` for Agent Pods and `conductor` for the GPU runtime of a hybrid build. A component with a hybrid build declares a conductor role with an explicit template. A component with an LPU-only build declares no conductor role and serves through a `runtime` init container in its agent template. In a speculative pair, both builds are LPU-only, the draft has only an agent role, and the target serves through its agent `runtime` init container. Reconciliation rejects a conductor role on an LPU-only build, and the DGD reports `status.state: failed`. A component with no conductor role and no `runtime` init container serves no Dynamo endpoint. When the DGD has no serving LPX component, the operator runs each such component as an independent engine with its own scaling group, and it gets no discovery Service. Keep its `replicas` at `1`: a change of that count changes the worker hash of the DGD, and all workers of the DGD start again. When some LPX components of a DGD serve and some do not, the DGD must have exactly two LPX components, which form one speculative pair. Reconciliation rejects a different mix, and the DGD reports `status.state: failed`.
 
+  With Kubernetes discovery, the LPX Service selects only Pod index `0` in each serving Agent clique, or all conductor Pods for a hybrid build. Bind the Agent sidecar rank to `GROVE_PCLQ_POD_INDEX` so only index `0` serves.
+
   Standalone DCD roles cannot use LPX templates or DGD-only provider overrides. See [ComponentRoleSpec](full-api-reference.mdx#componentrolespec).
 </ParamField>
 
@@ -270,6 +272,8 @@ These fields are shared between a standalone DCD and each entry of a DGD `spec.c
     For multinode components, supplying complete role templates transfers ownership of backend-specific leader and worker commands and topology arguments to the user; Dynamo skips its vLLM, SGLang, and TensorRT-LLM role-dependent launch rewrites. Common Pod and workload wiring remains operator-owned. When the engine and Dynamo run together in `main`, Dynamo still injects the shared vLLM multiprocessing coordination port `29500`. In sidecar mode the role templates own every launch flag, including `--master-port`. Multinode role templates cannot currently be combined with GMS or failover. The component remains the lifecycle, rollout, scaling, service, and status boundary.
 
     For LPX components, every declared role requires its own template. Agent and conductor templates are independent.
+
+    The LPX Service targets `system` by name unless the Pod uses `hostNetwork: true`, its `runtime` init container declares no port named `system`, and its last rendered `DYN_SYSTEM_PORT` is a literal integer from 1 to 65535. In that case, the Service targets that number. Changing between named and numeric targets, or changing the numeric target, replaces the PodCliqueSet before updating the Service and causes downtime. Changes that keep the same target use the normal Grove rollout.
 
     <a href="https://pkg.go.dev/k8s.io/api/core/v1#PodTemplateSpec" target="_blank">core/v1.PodTemplateSpec</a>
   </ParamField>

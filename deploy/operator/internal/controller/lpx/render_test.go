@@ -446,6 +446,12 @@ func TestLPXRenderingIncludesDiscoveryServices(t *testing.T) {
 			dgd.Spec.Components[0].ModelRef = &v1beta1.ModelReference{Name: "test/model"}
 			second := dgd.Spec.Components[0].DeepCopy()
 			second.ComponentName = "second"
+			secondServing := second.ComponentRole(lpx.RuntimeSidecarRole(second))
+			secondServing.PodTemplate.Spec.HostNetwork = true
+			secondRuntime := common.FindContainerByName(secondServing.PodTemplate.Spec.InitContainers, consts.RuntimeContainerName)
+			require.NotNil(t, secondRuntime)
+			secondRuntime.Ports = nil
+			secondRuntime.Env = append(secondRuntime.Env, corev1.EnvVar{Name: "DYN_SYSTEM_PORT", Value: "19091"})
 			dgd.Spec.Components = append(dgd.Spec.Components, *second)
 			dgd.Spec.Env = []corev1.EnvVar{{Name: consts.DynamoNamespaceEnvVar, Value: "authored"}, {Name: consts.DynamoNamespaceWorkerSuffixEnvVar, Value: "custom"}}
 			dgd.Spec.Labels = map[string]string{"example.com/team": "inference"}
@@ -537,7 +543,105 @@ func TestLPXRenderingIncludesDiscoveryServices(t *testing.T) {
 					wantSelector[grovecommon.LabelPodCliquePodIndex] = "0"
 				}
 				require.Equal(t, wantSelector, service.Spec.Selector)
+
+				t.Log("Each Service targets the port of its own serving runtime")
+				wantTarget := intstr.FromString(consts.DynamoSystemPortName)
+				if groupName == "second" {
+					wantTarget = intstr.FromInt32(19091)
+				}
+				require.Len(t, service.Spec.Ports, 1)
+				require.Equal(t, consts.DynamoSystemPortName, service.Spec.Ports[0].Name)
+				require.Equal(t, wantTarget, service.Spec.Ports[0].TargetPort)
 			}
+		})
+	}
+}
+
+func TestHostNetworkSystemPort(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		hostNetwork    bool
+		missingRuntime bool
+		ports          []corev1.ContainerPort
+		env            []corev1.EnvVar
+		wantPort       int32
+		wantNumeric    bool
+	}{
+		{name: "literal", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "19091"}}, wantPort: 19091, wantNumeric: true},
+		{name: "last literal wins", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "18090"}, {Name: "DYN_SYSTEM_PORT", Value: " 19091 "}}, wantPort: 19091, wantNumeric: true},
+		{name: "no host networking", env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "19091"}}},
+		{name: "missing runtime", hostNetwork: true, missingRuntime: true},
+		{name: "missing variable", hostNetwork: true},
+		{name: "named port", hostNetwork: true, ports: []corev1.ContainerPort{{Name: consts.DynamoSystemPortName, ContainerPort: 19091}}, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "19091"}}},
+		{name: "last valueFrom wins", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "19091"}, {Name: "DYN_SYSTEM_PORT", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}},
+		{name: "last malformed value wins", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "19091"}, {Name: "DYN_SYSTEM_PORT", Value: "bad"}}},
+		{name: "zero", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "0"}}},
+		{name: "above maximum", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "65536"}}},
+		{name: "minimum", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "1"}}, wantPort: 1, wantNumeric: true},
+		{name: "maximum", hostNetwork: true, env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "65535"}}, wantPort: 65535, wantNumeric: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Resolve the target without changing the Pod template")
+			spec := corev1.PodSpec{HostNetwork: tc.hostNetwork}
+			if !tc.missingRuntime {
+				spec.InitContainers = []corev1.Container{{Name: consts.RuntimeContainerName, Ports: tc.ports, Env: tc.env}}
+			}
+			before := spec.DeepCopy()
+			port, numeric := hostNetworkSystemPort(&spec)
+			require.Equal(t, tc.wantPort, port)
+			require.Equal(t, tc.wantNumeric, numeric)
+			require.Equal(t, before, &spec)
+		})
+	}
+}
+
+func TestPodCliqueSetLayoutMatchesServingPort(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		oldPort           string
+		newPort           string
+		oldNamed          bool
+		newNamed          bool
+		nonServing        bool
+		discoveryDisabled bool
+		wantMatch         bool
+	}{
+		{name: "named to numeric", oldPort: "9090", oldNamed: true, newPort: "19091"},
+		{name: "numeric to named", oldPort: "19091", newPort: "9090", newNamed: true},
+		{name: "numeric port changes", oldPort: "18090", newPort: "19091"},
+		{name: "same numeric port", oldPort: "19091", newPort: "19091", wantMatch: true},
+		{name: "named port resolves per Pod", oldPort: "9090", oldNamed: true, newPort: "19091", newNamed: true, wantMatch: true},
+		{name: "non-serving clique", oldPort: "18090", newPort: "19091", nonServing: true, wantMatch: true},
+		{name: "no discovery Service", oldPort: "18090", newPort: "19091", discoveryDisabled: true, wantMatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Build observed and desired serving templates with identical Grove layouts")
+			observed := &grovev1alpha1.PodCliqueSet{}
+			clique := &grovev1alpha1.PodCliqueTemplateSpec{
+				Name:   "serving",
+				Labels: map[string]string{dynamo.LPXServingLabel: consts.KubeLabelValueTrue, consts.KubeLabelDynamoDiscoveryEnabled: consts.KubeLabelValueTrue},
+				Spec:   grovev1alpha1.PodCliqueSpec{PodSpec: corev1.PodSpec{HostNetwork: true, InitContainers: []corev1.Container{{Name: consts.RuntimeContainerName, Env: []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: tc.oldPort}}}}}},
+			}
+			if tc.nonServing {
+				delete(clique.Labels, dynamo.LPXServingLabel)
+			}
+			if tc.discoveryDisabled {
+				delete(clique.Labels, consts.KubeLabelDynamoDiscoveryEnabled)
+			}
+			if tc.oldNamed {
+				clique.Spec.PodSpec.InitContainers[0].Ports = []corev1.ContainerPort{{Name: consts.DynamoSystemPortName, ContainerPort: 9090}}
+			}
+			observed.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{clique}
+			desired := observed.DeepCopy()
+			desiredRuntime := &desired.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0]
+			desiredRuntime.Env[0].Value = tc.newPort
+			desiredRuntime.Ports = nil
+			if tc.newNamed {
+				desiredRuntime.Ports = []corev1.ContainerPort{{Name: consts.DynamoSystemPortName, ContainerPort: 19091}}
+			}
+
+			t.Log("Require PCS replacement only when the shared Service target changes")
+			require.Equal(t, tc.wantMatch, podCliqueSetLayoutMatches(observed, desired))
 		})
 	}
 }

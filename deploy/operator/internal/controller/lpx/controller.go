@@ -659,7 +659,7 @@ func downloadRefreshAt(status *v1alpha1.LPXGraphDeploymentStatus) (refreshAt tim
 	return slices.MinFunc(lastChecks, time.Time.Compare).Add(modelDownloadRefreshInterval), true
 }
 
-// podCliqueSetLayoutMatches compares the variable immutable fields emitted by LPX.
+// podCliqueSetLayoutMatches compares immutable layout and serving Service targets emitted by LPX.
 func podCliqueSetLayoutMatches(observed, desired *grovev1alpha1.PodCliqueSet) bool {
 	layout := func(pcs *grovev1alpha1.PodCliqueSet) grovev1alpha1.PodCliqueSetTemplateSpec {
 		result := grovev1alpha1.PodCliqueSetTemplateSpec{TopologyConstraint: pcs.Spec.Template.TopologyConstraint}
@@ -676,5 +676,21 @@ func podCliqueSetLayoutMatches(observed, desired *grovev1alpha1.PodCliqueSet) bo
 		}
 		return result
 	}
-	return apiequality.Semantic.DeepEqual(layout(observed), layout(desired))
+	if !apiequality.Semantic.DeepEqual(layout(observed), layout(desired)) {
+		return false
+	}
+
+	// Replace serving Pods before changing a numeric Service target shared by all revisions.
+	for i, clique := range desired.Spec.Template.Cliques {
+		if clique.Labels[dynamo.LPXServingLabel] != consts.KubeLabelValueTrue ||
+			clique.Labels[consts.KubeLabelDynamoDiscoveryEnabled] != consts.KubeLabelValueTrue {
+			continue
+		}
+		observedPort, observedNumeric := hostNetworkSystemPort(&observed.Spec.Template.Cliques[i].Spec.PodSpec)
+		desiredPort, desiredNumeric := hostNetworkSystemPort(&clique.Spec.PodSpec)
+		if observedNumeric != desiredNumeric || observedPort != desiredPort {
+			return false
+		}
+	}
+	return true
 }

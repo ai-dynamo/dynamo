@@ -153,6 +153,9 @@ SPDX-License-Identifier: Apache-2.0
   A replacement error preserves the existing workload, even if its digest differs.
 - For incompatible layouts, foreground-delete the PCS and recreate it after
   garbage collection. Grove rolls compatible layouts, including build changes.
+- With Kubernetes discovery, replace the PCS before changing a serving Service
+  between named and numeric targets or changing its numeric target. This causes
+  downtime and resets externally managed capacity; unchanged targets use Grove rollouts.
 - Admission rejects OnDelete for LPX DGDs: Grove would leave running Pods on
   stale templates, which the LPX scheduler treats as dependency loss. Do not
   add OnDelete-specific rollout handling.
