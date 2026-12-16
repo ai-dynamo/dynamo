@@ -387,10 +387,7 @@ impl RoutingHost {
                 {
                     operation.invalidate();
                 }
-                let typed_error = error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<DynamoError>().cloned());
-                guard.record_migration_failure(typed_error);
+                guard.record_migration_failure(super::typed_migration_error(&error));
                 guard.abort(Some(error.as_ref())).await;
                 return Err(error);
             }

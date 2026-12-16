@@ -18,7 +18,7 @@ use dynamo_runtime::{
         AsyncEngineContextProvider, Context, ManyOut, Operator, ResponseStream, RouterMode,
         ServerStreamingEngine, SingleIn, async_trait, propagate_first_response_guard,
     },
-    protocols::{EndpointId, annotated::Annotated},
+    protocols::{EndpointId, annotated::Annotated, maybe_error::MaybeError},
 };
 use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
@@ -865,8 +865,20 @@ impl PrefillRouter {
             (true, false) => PrefillNeed::BeforeLast,
             (true, true) => PrefillNeed::BeforeFirst,
         };
+        let prefill_worker_id = decode_req
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.prefill_worker_id);
+        let prefill_router = Arc::clone(&binding.router);
         let migration_state = decode_req.migration_state.clone();
-        let decode = next.generate(context.map(|_| decode_req));
+        let decode_input = context.map(|_| decode_req);
+        let decode = async move {
+            inhibit_prefill_on_kv_transfer_failure(
+                next.generate(decode_input).await,
+                prefill_worker_id,
+                prefill_router,
+            )
+        };
         match completion {
             Some(completion) => {
                 completion
@@ -980,6 +992,40 @@ impl PrefillRouter {
             completion,
         })
     }
+}
+
+fn report_prefill_kv_transfer_failure(prefill_router: &RoutingHost, worker_id: u64) {
+    tracing::debug!(
+        instance_id = worker_id,
+        "Reporting prefill instance down due to KV transfer failure"
+    );
+    prefill_router.report_worker_down(worker_id);
+}
+
+fn inhibit_prefill_on_kv_transfer_failure(
+    decode_result: Result<ManyOut<Annotated<LLMEngineOutput>>>,
+    prefill_worker_id: Option<u64>,
+    prefill_router: Arc<RoutingHost>,
+) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+    let Some(worker_id) = prefill_worker_id else {
+        return decode_result;
+    };
+    let stream = decode_result.inspect_err(|err| {
+        if dynamo_runtime::pipeline::is_kv_transfer_failed(err.as_ref()) {
+            report_prefill_kv_transfer_failure(&prefill_router, worker_id);
+        }
+    })?;
+    let stream_ctx = stream.context();
+    let mapped = stream.map(move |item| {
+        if item
+            .err()
+            .is_some_and(|err| dynamo_runtime::pipeline::is_kv_transfer_failed(&err))
+        {
+            report_prefill_kv_transfer_failure(&prefill_router, worker_id);
+        }
+        item
+    });
+    Ok(ResponseStream::new(Box::pin(mapped), stream_ctx))
 }
 
 fn log_prefill_failure(error: &anyhow::Error) {
@@ -1937,5 +1983,341 @@ mod tests {
             "bootstrap_room": 1,
         });
         assert!(extract_bootstrap_info(&params).is_none());
+    }
+
+    #[tokio::test]
+    async fn reported_kv_transfer_failure_inhibits_the_handoff_prefill_worker_and_not_decode() {
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        use dynamo_runtime::{
+            DistributedRuntime, Runtime,
+            component::{Client, Instance, TransportType},
+            distributed::DistributedConfig,
+            error::{BackendError, RetryHint},
+            pipeline::{AddressedRequest, StreamingDispatch},
+        };
+        use dynamo_state_sync::load::{RouterLoadSource, RoutingLoadContext};
+
+        #[derive(Default)]
+        struct PrefillHandoffDispatch {
+            selected_workers: Mutex<Vec<u64>>,
+        }
+
+        #[async_trait]
+        impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for PrefillHandoffDispatch {
+            async fn generate(
+                &self,
+                request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+            ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+                let (addressed, context) = request.transfer(());
+                let (_, _, instance) = addressed.into_parts();
+                let worker_id = instance.expect("selected prefill worker").id();
+                self.selected_workers.lock().push(worker_id);
+                let item = Annotated::from_data(LLMEngineOutput {
+                    disaggregated_params: Some(Box::new(serde_json::json!({
+                        "ctx_request_id": worker_id,
+                    }))),
+                    ..LLMEngineOutput::length()
+                });
+                Ok(ResponseStream::new(
+                    Box::pin(stream::once(async move { item })),
+                    context.context(),
+                ))
+            }
+
+            async fn generate_bidirectional(
+                &self,
+                _instance: Instance,
+                _address: String,
+                _input: dynamo_runtime::pipeline::ManyIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+                unreachable!("unary dispatch only")
+            }
+        }
+
+        enum DecodeScript {
+            OkToken,
+            StreamError(DynamoError),
+            PreStreamError(DynamoError),
+        }
+
+        struct ScriptedDecodeDispatch {
+            script: Mutex<VecDeque<DecodeScript>>,
+            handoff_prefill_workers: Mutex<Vec<Option<u64>>>,
+        }
+
+        #[async_trait]
+        impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for ScriptedDecodeDispatch {
+            async fn generate(
+                &self,
+                request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+            ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+                let (addressed, context) = request.transfer(());
+                let (req, _, _) = addressed.into_parts();
+                self.handoff_prefill_workers.lock().push(
+                    req.routing
+                        .as_ref()
+                        .and_then(|routing| routing.prefill_worker_id),
+                );
+                match self
+                    .script
+                    .lock()
+                    .pop_front()
+                    .unwrap_or(DecodeScript::OkToken)
+                {
+                    DecodeScript::OkToken => {
+                        let item = Annotated::from_data(LLMEngineOutput {
+                            token_ids: vec![42],
+                            finish_reason: Some(FinishReason::Stop),
+                            ..Default::default()
+                        });
+                        Ok(ResponseStream::new(
+                            Box::pin(stream::once(async move { item })),
+                            context.context(),
+                        ))
+                    }
+                    DecodeScript::StreamError(err) => {
+                        let item = Annotated::<LLMEngineOutput>::from_err(err);
+                        Ok(ResponseStream::new(
+                            Box::pin(stream::once(async move { item })),
+                            context.context(),
+                        ))
+                    }
+                    DecodeScript::PreStreamError(err) => Err(err.into()),
+                }
+            }
+
+            async fn generate_bidirectional(
+                &self,
+                _instance: Instance,
+                _address: String,
+                _input: dynamo_runtime::pipeline::ManyIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+                unreachable!("unary dispatch only")
+            }
+        }
+
+        fn seed_admitted_client(
+            mut base: Client,
+            endpoint: &dynamo_runtime::component::Endpoint,
+            ids: &[u64],
+        ) -> Client {
+            let endpoint_id = endpoint.id();
+            let instances = ids
+                .iter()
+                .copied()
+                .map(|instance_id| Instance {
+                    namespace: endpoint_id.namespace.clone(),
+                    component: endpoint_id.component.clone(),
+                    endpoint: endpoint_id.name.clone(),
+                    instance_id,
+                    transport: TransportType::Nats(format!(
+                        "test.{}.{instance_id}",
+                        endpoint_id.component
+                    )),
+                    device_type: None,
+                    request_plane_codec: None,
+                })
+                .collect::<Vec<_>>();
+            let (source_tx, source_rx) = watch::channel(instances);
+            let (admitted_tx, admitted_rx) = watch::channel(ids.to_vec());
+            std::mem::forget(source_tx);
+            std::mem::forget(admitted_tx);
+            base.instance_source = Arc::new(source_rx);
+            base.with_admitted_instances(admitted_rx)
+        }
+
+        tokio::time::pause();
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let ns = distributed
+            .namespace("kv-transfer-fault-isolation")
+            .unwrap();
+        let prefill_ep = ns.component("prefill").unwrap().endpoint("generate");
+        let decode_ep = ns.component("decode").unwrap().endpoint("generate");
+
+        let prefill_base = prefill_ep.client().await.unwrap();
+        let prefill_client = seed_admitted_client(prefill_base, &prefill_ep, &[101, 202]);
+
+        let decode_base = decode_ep.client().await.unwrap();
+        let decode_client = seed_admitted_client(decode_base, &decode_ep, &[303, 404, 505]);
+
+        let prefill_load = RoutingLoadContext::start(
+            prefill_client.clone(),
+            RouterLoadSource::Prefill,
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
+            &distributed.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        let prefill_dispatch = Arc::new(PrefillHandoffDispatch::default());
+        let prefill_host = Arc::new(
+            RoutingHost::builder(prefill_client.clone(), RouterMode::RoundRobin)
+                .load_context(prefill_load)
+                .dispatch(prefill_dispatch.clone() as crate::routing_host::LlmDispatch)
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let kv_transfer_failed = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message("decode could not load prefill worker KV cache")
+            .retry_hint(RetryHint::KvTransferFailed)
+            .build();
+        let response_timeout = DynamoError::builder()
+            .error_type(ErrorType::ResponseTimeout)
+            .message("backend response inactivity timeout")
+            .build();
+        let plain_decode_disconnect = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message("decode worker disconnected")
+            .build();
+        let pre_stream_kv_failure =
+            dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error(
+                dynamo_runtime::pipeline::network::StreamPrologueError::new(
+                    "Generate Error",
+                    kv_transfer_failed.clone(),
+                ),
+            );
+
+        let decode_dispatch = Arc::new(ScriptedDecodeDispatch {
+            script: Mutex::new(VecDeque::from([
+                DecodeScript::StreamError(kv_transfer_failed),
+                DecodeScript::OkToken,
+                DecodeScript::OkToken,
+                DecodeScript::StreamError(response_timeout),
+                DecodeScript::StreamError(plain_decode_disconnect),
+                DecodeScript::PreStreamError(pre_stream_kv_failure),
+            ])),
+            handoff_prefill_workers: Mutex::new(Vec::new()),
+        });
+        let decode_load = RoutingLoadContext::start(
+            decode_client.clone(),
+            RouterLoadSource::Decode,
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
+            &distributed.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        let decode_host = Arc::new(
+            RoutingHost::builder(decode_client.clone(), RouterMode::RoundRobin)
+                .load_context(decode_load)
+                .dispatch(decode_dispatch.clone() as crate::routing_host::LlmDispatch)
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let router = fresh_decode_router();
+        let binding = Arc::new(PrefillBinding {
+            target_id: WorkerSetTargetId::Legacy(prefill_ep.id()),
+            endpoint_id: prefill_ep.id(),
+            router: prefill_host,
+            prefill_router_mode: RouterMode::RoundRobin,
+            encoder_result_requires_prefill: false,
+        });
+        *router.target.lock() = Some(binding.target_id.clone());
+        router.binding.store(Some(binding));
+        router.lifecycle.store(
+            PrefillLifecycleState::Active as u8,
+            std::sync::atomic::Ordering::Release,
+        );
+
+        let next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            decode_host.clone();
+
+        // 1. Request 1: prefill picks 101, decode 303 reports KvTransferFailed -> 101 inhibited, decode untouched.
+        let mut stream1 = router
+            .generate(SingleIn::new(inference_request()), next.clone())
+            .await
+            .unwrap();
+        let first_item = stream1.next().await.unwrap();
+        assert_eq!(
+            first_item.err().unwrap().retry_hint(),
+            Some(RetryHint::KvTransferFailed)
+        );
+        assert_eq!(
+            prefill_client.instance_ids_avail(),
+            vec![202],
+            "reported KV transfer failure must inhibit the handoff's prefill worker"
+        );
+        assert_eq!(
+            decode_client.instance_ids_avail(),
+            vec![303, 404, 505],
+            "reported KV transfer failure must leave the decode worker in rotation"
+        );
+
+        // 2. Subsequent requests skip inhibited 101 and go straight to 202.
+        for _ in 0..2 {
+            let mut ok_stream = router
+                .generate(SingleIn::new(inference_request()), next.clone())
+                .await
+                .unwrap();
+            assert!(ok_stream.next().await.unwrap().err().is_none());
+        }
+        assert_eq!(
+            prefill_dispatch.selected_workers.lock().as_slice(),
+            &[101, 202, 202]
+        );
+
+        // 3. A decode timeout or a plain decode disconnect without the hint must NOT inhibit prefill 202.
+        for _ in 0..2 {
+            let mut err_stream = router
+                .generate(SingleIn::new(inference_request()), next.clone())
+                .await
+                .unwrap();
+            assert!(err_stream.next().await.unwrap().err().is_some());
+            assert_eq!(
+                prefill_client.instance_ids_avail(),
+                vec![202],
+                "decode timeout or plain disconnect must not inhibit the prefill worker"
+            );
+        }
+
+        // 4. After the 5 s inhibition window, reconciliation automatically restores prefill 101.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            prefill_client.instance_ids_avail(),
+            vec![101, 202],
+            "reconcile_interval must restore the inhibited prefill worker"
+        );
+
+        // 5. A pre-stream wrapped KvTransferFailed also inhibits + excludes the handoff prefill worker, not decode.
+        let decode_avail_before = decode_client.instance_ids_avail();
+        let migration =
+            dynamo_frontend_protocols::request_state::migration::MigrationState::default();
+        let mut pre_stream_req = inference_request();
+        pre_stream_req.migration_state = Some(migration.clone());
+        let pre_stream_err = router
+            .generate(SingleIn::new(pre_stream_req), next)
+            .await
+            .expect_err("pre-stream decode error propagates");
+        assert!(
+            pre_stream_err.to_string().contains("Generate Error"),
+            "unexpected pre-stream error: {pre_stream_err:#}"
+        );
+        let picked_prefill = *prefill_dispatch
+            .selected_workers
+            .lock()
+            .last()
+            .expect("prefill selected a worker");
+        let remaining_prefill = if picked_prefill == 101 { 202 } else { 101 };
+        assert_eq!(prefill_client.instance_ids_avail(), vec![remaining_prefill]);
+        assert_eq!(decode_client.instance_ids_avail(), decode_avail_before);
+        assert_eq!(migration.excluded_worker_ids(), vec![picked_prefill]);
+
+        drop(router);
+        drop(decode_host);
+        runtime.shutdown();
     }
 }

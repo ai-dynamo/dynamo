@@ -24,7 +24,7 @@ pub use network::egress::addressed_router::{
 };
 pub use network::egress::push_router::{
     MultimodalCacheIndex, MultimodalCacheKeyExtractor, PinnedRoute, PushRouter, PushRouterOptions,
-    RouterMode, WorkerLoadMonitor,
+    RouterMode, WorkerLoadMonitor, is_kv_transfer_failed,
 };
 pub mod registry;
 
