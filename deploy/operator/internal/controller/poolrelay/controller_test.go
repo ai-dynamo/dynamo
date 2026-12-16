@@ -6,6 +6,7 @@
 package poolrelay
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -651,10 +652,14 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 
 func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
+		name string
+		// clusterID is the relay's clusterId; it defaults to east.
+		clusterID       string
 		globalDiscovery *v1alpha1.DynamoPoolRelayGlobalDiscovery
 		// want are the registration settings in the Relay's Pod template.
 		want map[string]string
+		// wantArg is the Relay's --cluster-id argument; it defaults to the cluster ID.
+		wantArg string
 	}{
 		{
 			name: "without the block the operator sets nothing",
@@ -682,24 +687,31 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 			},
 		},
 		{
-			name: "a $ reaches the Relay as it is, not as a reference to a variable such as POD_NAMESPACE",
+			name:      "with the block, each $ reaches the Relay as it is, also in values whose schema rejects a $",
+			clusterID: "$(POD_NAME)",
 			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
 				URL: "http://discovery:8080/tenant$$/", Region: "$(POD_UID)",
 				Frontends: []string{"http://green.example.com/$(POD_NAMESPACE)"},
 			},
 			want: map[string]string{
 				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/tenant$$$$/",
-				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
+				"DYN_RELAY_ROUTING_POOL":           "$$(POD_NAME)/inference/green",
 				"DYN_RELAY_ROUTING_POOL_REGION":    "$$(POD_UID)",
 				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_NAMESPACE)",
 			},
+			wantArg: "$$(POD_NAME)",
+		},
+		{
+			name:      "without the block, a $ that an earlier operator stored in the cluster ID reaches the Relay as it is",
+			clusterID: "$(POD_NAME)$$x",
+			wantArg:   "$$(POD_NAME)$$$$x",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Render the relay of DGD green")
 			relay := &v1alpha1.DynamoPoolRelay{
 				Name: "green", Namespace: "inference",
-				Spec: relaySpec("east"),
+				Spec: relaySpec(cmp.Or(tc.clusterID, "east")),
 			}
 			relay.Spec.GlobalDiscovery = tc.globalDiscovery
 			_, deployment, err := render(relay, []string{"green-runtime"})
@@ -707,9 +719,12 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			t.Log("Check the registration settings that the Relay gets")
+			t.Log("Check the registration settings and the cluster ID that the Relay gets")
 			if got := registrationEnvOf(t, deployment); !maps.Equal(got, tc.want) {
 				t.Fatalf("registration settings = %v, want %v", got, tc.want)
+			}
+			if got, want := deployment.Spec.Template.Spec.Containers[0].Args[:2], []string{"--cluster-id", cmp.Or(tc.wantArg, relay.Spec.ClusterID)}; !slices.Equal(got, want) {
+				t.Fatalf("Relay args start %q, want %q", got, want)
 			}
 		})
 	}

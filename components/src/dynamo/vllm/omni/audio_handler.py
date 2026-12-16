@@ -23,6 +23,7 @@ except ImportError:
 
 from dynamo.common.http import HttpStatusError, HttpTimeoutError, fetch_bytes
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
 from dynamo.common.multimodal.media_source import decode_data_uri
 from dynamo.common.protocols import sanitize_media_passthrough
 from dynamo.common.protocols.audio_protocol import NvCreateAudioSpeechRequest
@@ -295,26 +296,17 @@ class AudioGenerationHandler:
         """Whether the worker may emit audio chunks instead of one waveform.
 
         URL delivery, whole-file encoders, and speed adjustment require the
-        complete waveform before the worker can emit a response. A missing or
-        false capability identifies a legacy frontend that also needs one
-        aggregated item. TODO(v1.7): Remove this compatibility check after
-        v1.4 leaves the N-2 window.
+        complete waveform before the worker can emit a response. The format
+        match follows the frontend's: only a missing format defaults to WAV, and
+        the comparison is case-sensitive, so ``""`` and ``"WAV"`` get one
+        response. A frontend that joins chunks into one response drops a later
+        chunk's failure, so both sides must agree on which requests stream.
         """
-        frontend_accepts_audio_chunks = bool(
-            req.nvext and req.nvext.frontend_accepts_audio_chunks
-        )
+        response_format = "wav" if req.response_format is None else req.response_format
         returns_audio_bytes = req.data_source != "url"
-        supports_chunk_encoding = (req.response_format or "wav").lower() in {
-            "pcm",
-            "wav",
-        }
+        supports_chunk_encoding = response_format in {"pcm", "wav"}
         uses_default_speed = req.speed == 1.0
-        return (
-            frontend_accepts_audio_chunks
-            and returns_audio_bytes
-            and supports_chunk_encoding
-            and uses_default_speed
-        )
+        return returns_audio_bytes and supports_chunk_encoding and uses_default_speed
 
     # -- Qwen3-TTS-specific helpers -------------------------------------------
 
@@ -506,6 +498,8 @@ class AudioGenerationHandler:
                 # without decoding the rest of it.
                 wav_data = audio.read(max_frames + 1, dtype="float32", always_2d=True)
         except sf.LibsndfileError as exc:
+            if exc.code in SOUNDFILE_HOST_ERROR_CODES:
+                raise
             # LibsndfileError is a RuntimeError, so without this a payload that
             # is valid base64 but not audio still reaches the client as a 500.
             raise ValueError(

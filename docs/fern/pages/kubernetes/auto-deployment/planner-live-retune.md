@@ -100,8 +100,12 @@ This applies to all DGDR trace Runs, not only those the Planner creates.
 - **Run Job scheduling.** The namespace needs a LimitRange for the Run Jobs, and the operator
   must discover GPUs, through DCGM or GPU discovery with labeled nodes. See
   [Auto Deploy with DGDR](auto-deploy-with-dgdr.md#prerequisites).
-- **A public model.** The Run Job has no Hugging Face credentials and no model mount, so
-  `retune.dgdr.model` must be a public Hugging Face repository id that AISimulate can resolve.
+- **A public model.** Retune Requests set no Hugging Face token and no AISimulate data cache, and
+  the Run Job has no model mount, so `retune.dgdr.model` must be a public Hugging Face repository
+  id that AISimulate can resolve. Each Run also downloads the AISimulate operation data, so the
+  Run Jobs need Hugging Face access. A hand-written v1beta2 Request can set
+  `spec.aisim.huggingFaceToken` and `spec.aisim.dataCache`; retune does not pass them through yet.
+  See [Run a Search in a Restricted Network](dgdr-v1beta2.md#run-a-search-in-a-restricted-network).
 - **A ReadWriteMany claim** in the DGD namespace, dedicated to traces and writable by the user
   the frontend and Planner containers run as. The operator does not provision the claim. The
   Planner writes each window file with mode `0644`, so the Run Job, which reads it as UID 1000
@@ -599,7 +603,8 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Missing or unsupported Planner launch binding | P4/P10 cannot resolve the operator-provided settings; inspecting launch flags cannot replace the binding |
 | Router overrides hidden in environment values, variable references, shell scripts, or image entrypoints | The remaining direct-flag checks do not reconstruct effective runtime configuration |
 | Raising `overlap_score_credit` on a frontend that starts it at 0: an omitted credit then searches only 0, and a written positive value fails P4 | A live router rejects a positive credit after starting at 0 |
-| Private, fine-tuned or local-path models | The Run Job has no Hugging Face credentials or model mount |
+| Private, fine-tuned or local-path models | Retune Requests set no `spec.aisim.huggingFaceToken`, and the Run Job has no model mount |
+| Hugging Face blocked or rate-limited for the Run Jobs | Retune Requests set no `spec.aisim.dataCache`, so every Run downloads the AISimulate operation data |
 | Several frontends without router replica sync | AISimulate simulates one router |
 | EPP or Gateway API Inference Extension frontends, `frontendSidecar`, TLS frontends | No `/router_policy` there, different addressing, or certificates |
 | Run Job resources, deadline and tolerations | Fixed by the DGDR Run Job |

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead,
+    DispatchDecision, DispatchGate, DispatchHead, LaneKey,
 };
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
@@ -98,20 +98,45 @@ impl RequestClassifier for ContractClassifier {
         Ok(request)
     }
 
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::OUTPUT_HASHES
+    }
+
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
+            fn prepare(
+                &self,
+                can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {
+                    if can_dispatch(LaneKey::new(lane), request, None) {
+                        break;
+                    }
+                }
+            }
+
             fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
                 let info: RequestInfo<'_> = head.info();
                 let _: Option<&str> = info.request_id();
                 let _: Option<u32> = info.expected_output_tokens();
                 let _: f64 = info.priority_jump();
                 let _: u32 = info.strict_priority();
-                DispatchDecision::Go { target: None }
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(10),
+                }
             }
         }
         Some(Arc::new(Open))
     }
+}
+
+fn _assert_request_inputs_reexported(progress: &RequestProgress) {
+    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
+    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
+    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
+    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(
@@ -132,6 +157,10 @@ fn plugins_resolve_through_the_registry() {
     let _: Box<dyn WorkerFilter> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerScorer> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerPicker> = Box::new(ContractPolicy);
+    let _: Box<dyn WorkerPicker> =
+        Box::new(SoftmaxPicker::new(0.0).with_request_temperature_override(false));
+    let _: Box<dyn WorkerPicker> = Box::new(SoftmaxPicker::with_seed(0.5, 42));
+    let _: Option<usize> = SoftmaxPicker::pick_index(&[], 0.0);
     let _: Box<dyn RequestClassifier> = Box::new(ContractClassifier);
 
     let mut registry = RouterPluginRegistry::default();
@@ -192,4 +221,51 @@ fn active_requests_pickers_select_through_the_hosted_api() {
     assert_eq!(selected, 4);
     let _: Result<WorkerId, SelectionFailure> =
         picker.select(&[], None, &HostedSelectionRequest::new(0));
+}
+
+/// Picks the first CPU row, reading each row's device with no input group.
+struct CpuFirstPicker;
+
+impl WorkerPicker for CpuFirstPicker {
+    fn pick(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        (0..input.len())
+            .find(|&row| input.device(row) == Some(WorkerDevice::Cpu))
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("no CPU row"))
+    }
+}
+
+#[test]
+fn pickers_read_the_hosts_worker_devices() {
+    let Ok(picker) = WorkerSelectionPolicy::new("encode", Vec::new(), Box::new(CpuFirstPicker))
+        .into_hosted_picker()
+    else {
+        panic!("a picker-only policy runs hosted");
+    };
+    let lookups = std::cell::Cell::new(0);
+    let devices = |worker_id: u64| {
+        lookups.set(lookups.get() + 1);
+        match worker_id {
+            4 => Some(WorkerDevice::Cpu),
+            6 => Some(WorkerDevice::Accelerator),
+            _ => None,
+        }
+    };
+    let selected = picker
+        .select_with_devices(
+            &[2, 6, 4, 8],
+            None,
+            &devices,
+            &HostedSelectionRequest::new(0),
+        )
+        .unwrap();
+    assert_eq!(selected, 4);
+    assert_eq!(
+        lookups.get(),
+        3,
+        "the host looks up only the rows the picker reads"
+    );
 }

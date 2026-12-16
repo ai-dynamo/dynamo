@@ -207,9 +207,24 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     Key of a config. `deny` rejects failure of an explicitly selected mode. `allow` tries the other modes in
     `op_level`, `fpm_interpolation`, `fpm_regression` priority order; `regression` permits a regression fallback.
     Auto selection searches the full priority order even with `deny`.
+    The Planner downloads the pinned AISimulate op-latency data only when it builds the estimator for
+    `optimization_target: sla`; the threshold targets never read it. If the data cannot be loaded and either
+    `estimation_mode` is `auto` or `fallback_policy` is `allow` or `regression`, the Planner falls back to
+    `fpm_regression`. With an explicit mode and `fallback_policy: deny`, or when `fpm_regression` cannot serve the
+    config, the perf model stays unavailable. To provide the data, pre-seed `AISIM_DATA_CACHE`, set
+    `AISIM_OP_LATENCY_LOCAL` to a local copy of the dataset, or set `systems_paths` to existing directories.
+    `AISIM_DATASET` and `AISIM_DATA_LOCAL` select a dataset before the estimator resolves `"default"`.
+    If the dataset supplies the operation tables, the built-in cache can be empty. If the dataset is
+    unavailable, even `fpm_regression` cannot bypass the pin. Populate `AISIM_DATA_CACHE` or set
+    `AISIM_DATA_LOCAL` to a local copy. A restored snapshot uses its own inputs.
+    `AISIM_OP_LATENCY_DATASET` and `AISIM_OP_LATENCY_LOCAL` pin the default op-latency root. When
+    `"default"` cannot load that data, the estimator cannot silently switch to another directory.
+    Fix or unset the pin, or omit `"default"` from `systems_paths` and specify a local directory.
+    The Planner can still fall back to `fpm_regression` when `estimation_mode` is `auto` or
+    `fallback_policy` is `allow` or `regression`.
   </ParamField>
   <ParamField path="systems_paths" type="list[string]" default="[]">
-    Key of a config. Ordered performance-data roots. The SDK resolves its packaged root when unset.
+    Key of a config. Ordered performance-data roots. The SDK resolves its default root when unset.
     `database_mode` and `transfer_policy` are also passed through unchanged.
   </ParamField>
   <ParamField path="estimator_config" type="object" default="{}">
