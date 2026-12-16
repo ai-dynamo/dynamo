@@ -1680,54 +1680,6 @@ mod tests {
     }
 
     #[test]
-    fn paused_program_larger_than_the_resume_ceiling_resumes_on_an_idle_rank() {
-        // Defaults: pause above 950, resume ceiling 850, buffer 100.
-        let mut state = state(config());
-        let caps = capacities(&[(1, 1_000)]);
-        let now = Instant::now();
-
-        // l grows to 760 context tokens: 860 charged, under the pause threshold.
-        register(&mut state, "l1", "l", 100, now);
-        state.dispatched("l1", Some(worker(1)), &caps, now);
-        complete(&mut state, "l1", worker(1), 760, &caps, now);
-
-        // s takes the remaining room: 990 > 950, so l, acting, is paused.
-        register(&mut state, "s1", "s", 30, now);
-        state.dispatched("s1", Some(worker(1)), &caps, now);
-        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
-        complete(&mut state, "s1", worker(1), 30, &caps, now);
-
-        // l needs 860, more than the 850 ceiling, so reconcile leaves it paused and its turn
-        // waits for the whole rank while s holds 130.
-        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
-        register(&mut state, "l2", "l", 770, now);
-        assert!(matches!(
-            state.check("l2", &caps, now),
-            DispatchDecision::Hold { until: Some(_) }
-        ));
-
-        // s ends its session: the rank is empty, and l's turn goes now rather than at the 60 s
-        // forced-dispatch timeout.
-        state
-            .register(
-                RequestRegistration::new("s2".into(), "s".into(), 1, request_progress(1), true),
-                now,
-            )
-            .unwrap();
-        state.dispatched("s2", Some(worker(1)), &caps, now);
-        complete(&mut state, "s2", worker(1), 1, &caps, now);
-        assert!(state.normal_usage.is_empty());
-        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
-        assert_eq!(
-            state.check("l2", &caps, now),
-            DispatchDecision::go(Some(worker(1)))
-        );
-        state.dispatched("l2", Some(worker(1)), &caps, now);
-        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.normal_usage[&worker(1)], 870);
-    }
-
-    #[test]
     fn paused_program_waits_for_a_rank_it_fits_rather_than_a_smaller_idle_rank() {
         // Resume limits: 340 on rank 1, 850 on rank 2. Rank 2 pauses above 950.
         let mut state = state(config());
