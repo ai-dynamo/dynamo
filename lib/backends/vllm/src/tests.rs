@@ -2769,6 +2769,39 @@ async fn check_decode_cancellation(is_cancelled_before_submission: bool) {
 }
 
 #[tokio::test]
+async fn decode_without_handoff_cancels_before_submission() {
+    // Conditional disaggregation: no transferred KV to release, so a cancelled
+    // local-prefill decode request must not reach vLLM.
+    let service = FakeVllm::default();
+    service.hang_before_headers.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(service).await;
+    let engine = engine(
+        &server.endpoint,
+        DisaggregationMode::Decode,
+        1,
+        model_info(),
+    );
+    engine.start(0).await.expect("start");
+
+    let context = dynamo_backend_common::testing::mock_context();
+    context.stop_generating();
+    let request = request();
+    assert!(request.prefill_result.is_none());
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine.generate(request, GenerateContext::new(context, None)),
+    )
+    .await
+    .expect("local-prefill decode cancellation waited for vLLM")
+    .expect("cancelled stream");
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().finish_reason,
+        Some(FinishReason::Cancelled)
+    );
+    assert!(server.service.requests.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn decode_cancellation_maps_premature_eof_to_cancelled() {
     let service = FakeVllm::default();
     service
