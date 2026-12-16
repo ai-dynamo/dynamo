@@ -275,9 +275,26 @@ stringData:
   HF_TOKEN: "<your-read-only-token>"
 ```
 
-For a hand-authored deployment, use `env[].valueFrom.secretKeyRef` to expose only
-`HF_TOKEN` to containers that download models, tokenizers, or simulation data.
-Set `optional: true` for containers that can run without credentials.
+Save the manifest as `hf-token-secret.yaml` and create the Secret.
+
+```bash
+kubectl create -f hf-token-secret.yaml
+```
+
+For a hand-authored deployment, set `HF_TOKEN` on each container that downloads
+models, tokenizers, or simulation data. Reference the single Secret key so other
+keys stay out of the container environment. Set `optional: true` for workloads
+that can also run without credentials.
+
+```yaml
+env:
+  - name: HF_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: hf-token-secret
+        key: HF_TOKEN
+        optional: true
+```
 
 New [DGDR v1beta2 searches](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face)
 use this optional key reference in the AISimulate container and in generated

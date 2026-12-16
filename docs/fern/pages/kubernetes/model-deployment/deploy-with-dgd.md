@@ -11,7 +11,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 A **DynamoGraphDeployment (DGD)** is the Kubernetes Custom Resource (CRD) that describes how to deploy a model with Dynamo. You write the spec, `kubectl apply` it, and the Dynamo operator reconciles it into the running pods, services, and scheduling resources that serve your model. One DGD describes one inference graph: a Frontend plus one or more workers.
 
-This guide walks through authoring that spec end to end: choose a model, pick a backend, choose aggregated or disaggregated serving, size the topology and parallelism for your hardware, then apply the deployment and send it a request. Each step fills in more of a single DGD spec. Set the namespace and runtime image through `envsubst` when applying the manifest. Hugging Face credentials come from a Secret in the workload namespace.
+This guide walks through authoring that spec end to end: choose a model, pick a backend, choose aggregated or disaggregated serving, size the topology and parallelism for your hardware, then apply the deployment and send it a request. Each step fills in more of a single DGD spec. Environment-specific values — namespace, runtime image, HuggingFace token — stay in shell variables and are filled into the spec at apply time with `envsubst`, so the same YAML file moves between clusters unchanged.
 
 The examples use the `nvidia.com/v1beta1` API: `spec.components` is a list, and each component carries a standard Kubernetes `podTemplate`. (The older `nvidia.com/v1alpha1` API used a `spec.services` map with `extraPodSpec`; the operator still serves it and converts between the two.)
 
@@ -23,7 +23,7 @@ Before authoring a DGD, make sure you have:
 
 - A Kubernetes cluster with the **Dynamo Platform installed**. See the [Installation Guide](../installation/install-dynamo.md).
 - `kubectl` access to that cluster and a target namespace.
-- A [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials) for gated or rate-limited models.
+- A **HuggingFace token** for gated or rate-limited models (you create the Secret in step 1).
 - New to Dynamo on Kubernetes? Run one model end to end with the [Kubernetes Quickstart](../getting-started/quickstart.mdx) first, then come back here to author your own spec.
 
 For the concepts behind the CRDs and the operator, see the [Model Deployment](introduction.mdx) and the [API Reference](../../reference/kubernetes-api/full-api-reference.mdx).
@@ -69,10 +69,19 @@ The steps below fill in these fields, building one spec from a model to a runnin
 
 Pick the model you want to serve from HuggingFace. This guide uses **Qwen3-32B** as the running example; substitute your own anywhere you see it.
 
-Set the namespace now and choose the runtime image in the next step. `envsubst` (from the `gettext` package) fills these values into the spec when you apply it.
+A few values change per environment — the target namespace, the runtime image, and your HuggingFace token. Rather than hard-code them, keep them in shell variables and fill them into the spec at apply time with `envsubst` (from the `gettext` package). Export the two you know now — you pick the image in the next step:
 
 ```bash
 export NAMESPACE=your-namespace
+export HF_TOKEN=hf_xxxxxxxx                 # your HuggingFace token
+```
+
+For gated or rate-limited models, create the [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials) in your namespace. If you have the token in `$HF_TOKEN`, use the following command.
+
+```bash
+kubectl create secret generic hf-token-secret \
+  --from-literal=HF_TOKEN=${HF_TOKEN} \
+  -n ${NAMESPACE}
 ```
 
 Start the spec with a Frontend and one worker. The `${NAMESPACE}` and `${RUNTIME_IMAGE}` placeholders are expanded by `envsubst` when you apply (see the *Apply* step). The worker reads `HF_TOKEN` through an optional `secretKeyRef` and passes the model name to the engine as an argument. The worker's launch command is backend-specific — this guide defaults to **vLLM**; select your backend and the choice syncs across every code block on this page (you set the matching image in the next step):
@@ -220,7 +229,7 @@ spec:
 </Tab>
 </Tabs>
 
-Substitute `Qwen/Qwen3-32B` with your model. If you use a different Secret name, update the `secretKeyRef`.
+Substitute `Qwen/Qwen3-32B` with your model, `hf-token-secret` with your Secret name if you changed it. Keeping the namespace, image, and token in the environment means the same YAML file works across clusters — you change the exports, not the spec.
 
 > [!TIP]
 > **Large model?** By default every worker pod downloads the weights from HuggingFace on startup — slow for big models and prone to rate limits across many replicas. Cache the weights once on a shared volume and mount them into each worker. See the [Model Storage Overview](../installation/model-storage/overview.md).

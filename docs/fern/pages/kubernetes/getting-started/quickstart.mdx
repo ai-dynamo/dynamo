@@ -97,10 +97,18 @@ kubectl get pods --namespace "$NAMESPACE"
   </Step>
 
   <Step title="Create the model access secret">
-    The DGDR profiler and example DGD expect `hf-token-secret` with key `HF_TOKEN` in the workload
-    namespace. Reuse an existing Secret or use the
-    [Hugging Face Secret example](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials)
-    with an empty `HF_TOKEN` for the public model `Qwen/Qwen3-0.6B`.
+    `Qwen/Qwen3-0.6B` is public and does not require a Hugging Face token. The DGDR profiler and
+    example DGD expect a Secret named `hf-token-secret`. If it does not exist, create it with an
+    empty token:
+
+```bash
+kubectl create secret generic hf-token-secret \
+  --namespace "$NAMESPACE" \
+  --from-literal=HF_TOKEN=
+```
+
+    For a gated or private model, use the [Hugging Face Secret example](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials)
+    with a token that has access to the model.
   </Step>
 
   <Step title="Deploy Qwen3 0.6B">
