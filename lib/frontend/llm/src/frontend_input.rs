@@ -478,6 +478,10 @@ pub(crate) async fn run_frontend_input(
     result
 }
 
+/// Host the frontend input and its companion system routes under one shutdown lifecycle.
+///
+/// Runtime shutdown withdraws readiness before the graceful drain. A forced
+/// shutdown drops the serving futures and cancels the drain task.
 async fn host_and_run(
     input: Box<dyn FrontendInput>,
     setup: InputSetup,

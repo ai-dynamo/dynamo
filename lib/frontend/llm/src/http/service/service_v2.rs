@@ -184,6 +184,8 @@ impl InferenceReadinessState {
     }
 }
 
+/// Admit inference through endpoint propagation and keep its permit until the
+/// response body finishes or is dropped so shutdown can wait for streams.
 async fn track_inflight_inference(
     axum::extract::State(readiness): axum::extract::State<Arc<InferenceReadinessState>>,
     request: axum::extract::Request,
@@ -1311,6 +1313,8 @@ impl HttpService {
     }
 }
 
+/// Read the endpoint propagation delay. Zero skips the propagation window.
+/// An unset or invalid value uses the five-second default.
 pub(crate) fn propagation_delay_from_env() -> Duration {
     const DEFAULT_SECS: u64 = 5;
     let secs = std::env::var(env_llm::DYN_FRONTEND_PROPAGATION_DELAY_SECS)
