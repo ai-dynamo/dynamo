@@ -14,15 +14,37 @@ use dynamo_global_router::affinity::{
     AffinityConfig, AffinityStats, AffinityStore, BreakerConfig, CacheStats, CachedAffinityStore,
     InMemoryAffinityStore, SessionAffinity, StoreBackedSessionAffinity,
 };
+use dynamo_global_router_store_cosmosdb::CosmosDbAffinityStore;
 use dynamo_global_router_store_dynamodb::DynamoDbAffinityStore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// How long opening the Cosmos DB container may take at startup: fetching
+/// its metadata and its partition topology, both far slower than a request's
+/// affinity deadline.
+const COSMOS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum Store {
     #[default]
     Memory,
     Dynamodb,
+    Cosmosdb,
+}
+
+/// How the Global Frontend authenticates to Azure Cosmos DB, through
+/// Microsoft Entra ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CosmosCredential {
+    /// AKS workload identity, from AZURE_CLIENT_ID, AZURE_TENANT_ID and
+    /// AZURE_FEDERATED_TOKEN_FILE.
+    #[default]
+    WorkloadIdentity,
+    /// The host's managed identity: the user-assigned one whose client ID
+    /// is AZURE_CLIENT_ID if set, otherwise the host's only identity.
+    ManagedIdentity,
+    /// The Azure CLI or Azure Developer CLI login, for development.
+    DeveloperTools,
 }
 
 #[derive(Args)]
@@ -35,11 +57,11 @@ pub(crate) struct AffinityArgs {
         default_value = "memory"
     )]
     store: Store,
-    /// Shared deployment/tenant scope; required for DynamoDB. Never derived from client headers.
+    /// Shared deployment/tenant scope; required for a shared store. Never derived from client headers.
     #[arg(
         long = "affinity-scope",
         env = "DYN_GLOBAL_AFFINITY_SCOPE",
-        required_if_eq("store", "dynamodb")
+        required_if_eq_any([("store", "dynamodb"), ("store", "cosmosdb")])
     )]
     scope: Option<String>,
     /// Stable namespace for compatible affinity policies, shared across router replicas.
@@ -85,14 +107,55 @@ pub(crate) struct AffinityArgs {
         env = "DYN_GLOBAL_AFFINITY_DDB_ENDPOINT"
     )]
     endpoint: Option<Url>,
-    /// Strong reads within the contacted region; does not provide global consistency on MREC.
+    /// DynamoDB only: strong reads within the contacted region; does not
+    /// provide global consistency on MREC tables. Cosmos DB reads always use
+    /// the account's Session consistency.
     #[arg(long = "affinity-consistent-reads", env = "DYN_GLOBAL_AFFINITY_CONSISTENT_READS", default_value_t = true, action = clap::ArgAction::Set)]
     consistent_reads: bool,
+    /// Cosmos DB for NoSQL account endpoint, for example
+    /// https://<account>.documents.azure.com:443/.
+    #[arg(
+        long = "affinity-cosmos-endpoint",
+        env = "DYN_GLOBAL_AFFINITY_COSMOS_ENDPOINT",
+        required_if_eq("store", "cosmosdb")
+    )]
+    cosmos_endpoint: Option<Url>,
+    /// Existing Cosmos DB database.
+    #[arg(
+        long = "affinity-cosmos-database",
+        env = "DYN_GLOBAL_AFFINITY_COSMOS_DATABASE",
+        required_if_eq("store", "cosmosdb")
+    )]
+    cosmos_database: Option<String>,
+    /// Existing container with partition key path /id; enable its TTL to clean
+    /// up expired bindings.
+    #[arg(
+        long = "affinity-cosmos-container",
+        env = "DYN_GLOBAL_AFFINITY_COSMOS_CONTAINER",
+        required_if_eq("store", "cosmosdb")
+    )]
+    cosmos_container: Option<String>,
+    /// Azure region this replica runs in, such as eastus. Requests go to the
+    /// account's nearest region first.
+    #[arg(
+        long = "affinity-cosmos-region",
+        env = "DYN_GLOBAL_AFFINITY_COSMOS_REGION",
+        required_if_eq("store", "cosmosdb")
+    )]
+    cosmos_region: Option<String>,
+    /// Microsoft Entra ID credential for Cosmos DB.
+    #[arg(
+        long = "affinity-cosmos-credential",
+        env = "DYN_GLOBAL_AFFINITY_COSMOS_CREDENTIAL",
+        value_enum,
+        default_value = "workload-identity"
+    )]
+    cosmos_credential: CosmosCredential,
 }
 
 impl AffinityArgs {
-    pub(crate) fn uses_dynamodb(&self) -> bool {
-        self.store == Store::Dynamodb
+    pub(crate) fn uses_shared_store(&self) -> bool {
+        matches!(self.store, Store::Dynamodb | Store::Cosmosdb)
     }
 
     /// The configured affinity mechanism, its selector configuration, and the
@@ -102,6 +165,10 @@ impl AffinityArgs {
         idle: Duration,
         shutdown: CancellationToken,
     ) -> Result<(Arc<dyn SessionAffinity>, AffinityConfig, AffinityMetrics)> {
+        // Also enforced here for construction outside the CLI parser.
+        if self.uses_shared_store() && self.scope.is_none() {
+            bail!("--affinity-scope is required for a shared store");
+        }
         let scope = self.scope.as_deref().unwrap_or("default");
         if scope.trim().is_empty() || self.policy.trim().is_empty() {
             bail!("--affinity-scope and --affinity-policy must be nonempty");
@@ -116,17 +183,22 @@ impl AffinityArgs {
             },
         };
         let metrics = AffinityMetrics::default();
-        let store: Arc<dyn AffinityStore> = match self.store {
+        let remote: Arc<dyn AffinityStore> = match self.store {
             Store::Memory => {
                 let store = Arc::new(InMemoryAffinityStore::default());
                 tokio::spawn(sweep_pins(store.clone(), shutdown));
-                store
+                return Ok((
+                    Arc::new(StoreBackedSessionAffinity::with_stats(
+                        store,
+                        idle,
+                        metrics.affinity.clone(),
+                    )?),
+                    config,
+                    metrics,
+                ));
             }
+            Store::Cosmosdb => Arc::new(self.cosmos_store(&config).await?),
             Store::Dynamodb => {
-                // Also enforce this here for construction outside the CLI parser.
-                self.scope
-                    .as_ref()
-                    .context("--affinity-scope is required for DynamoDB")?;
                 let table = self
                     .table
                     .clone()
@@ -157,28 +229,28 @@ impl AffinityArgs {
                     }
                     client = client.endpoint_url(endpoint.as_str());
                 }
-                let store: Arc<dyn AffinityStore> = Arc::new(DynamoDbAffinityStore::new(
+                Arc::new(DynamoDbAffinityStore::new(
                     aws_sdk_dynamodb::Client::from_conf(client.build()),
                     table,
                     self.consistent_reads,
+                )?)
+            }
+        };
+        // The memory store is already memory, so only a remote store is
+        // worth a cache. A hit skips the network round trip entirely; a stale
+        // entry costs one conditional-write conflict, which the selector's
+        // retry reads through.
+        let store: Arc<dyn AffinityStore> = match self.cache_ttl_ms {
+            0 => remote,
+            ttl_ms => {
+                let cache = Arc::new(CachedAffinityStore::with_stats(
+                    remote,
+                    Duration::from_millis(ttl_ms),
+                    self.cache_entries,
+                    metrics.cache.clone(),
                 )?);
-                // The memory store is already memory, so only a remote store
-                // is worth a cache. A hit skips the network round trip
-                // entirely; a stale entry costs one conditional-write
-                // conflict, which the selector's retry reads through.
-                match self.cache_ttl_ms {
-                    0 => store,
-                    ttl_ms => {
-                        let cache = Arc::new(CachedAffinityStore::with_stats(
-                            store,
-                            Duration::from_millis(ttl_ms),
-                            self.cache_entries,
-                            metrics.cache.clone(),
-                        )?);
-                        tokio::spawn(sweep_cache(cache.clone(), shutdown));
-                        cache
-                    }
-                }
+                tokio::spawn(sweep_cache(cache.clone(), shutdown));
+                cache
             }
         };
         Ok((
@@ -190,6 +262,78 @@ impl AffinityArgs {
             config,
             metrics,
         ))
+    }
+
+    /// Connects to the container before the replica takes traffic. Fetching
+    /// an Entra ID token and the container's metadata takes far longer than
+    /// the affinity deadline, which would cancel them on every request, so
+    /// this also checks the account, credential and container at startup.
+    async fn cosmos_store(&self, config: &AffinityConfig) -> Result<CosmosDbAffinityStore> {
+        use azure_data_cosmos::options::{
+            ContainerClientOptions, EndToEndOperationLatencyPolicy, OperationOptions, Region,
+        };
+        use azure_data_cosmos::{AccountReference, CosmosClient, RoutingStrategy};
+        use azure_identity::{
+            DeveloperToolsCredential, ManagedIdentityCredential, WorkloadIdentityCredential,
+        };
+
+        let endpoint = self
+            .cosmos_endpoint
+            .clone()
+            .context("--affinity-cosmos-endpoint is required")?;
+        let database = self
+            .cosmos_database
+            .as_deref()
+            .context("--affinity-cosmos-database is required")?;
+        let container = self
+            .cosmos_container
+            .as_deref()
+            .context("--affinity-cosmos-container is required")?;
+        let region = self
+            .cosmos_region
+            .as_deref()
+            .context("--affinity-cosmos-region is required")?;
+        let credential: Arc<dyn azure_core::credentials::TokenCredential> =
+            match self.cosmos_credential {
+                CosmosCredential::WorkloadIdentity => WorkloadIdentityCredential::new(None)?,
+                CosmosCredential::ManagedIdentity => {
+                    // The SDK takes a user-assigned identity only through its
+                    // options; AZURE_CLIENT_ID is the usual way to name one.
+                    let user_assigned_id = std::env::var("AZURE_CLIENT_ID")
+                        .ok()
+                        .filter(|id| !id.is_empty())
+                        .map(azure_identity::UserAssignedId::ClientId);
+                    ManagedIdentityCredential::new(Some(
+                        azure_identity::ManagedIdentityCredentialOptions {
+                            user_assigned_id,
+                            ..Default::default()
+                        },
+                    ))?
+                }
+                CosmosCredential::DeveloperTools => DeveloperToolsCredential::new(None)?,
+            };
+        let mut operation = OperationOptions::default();
+        operation.end_to_end_latency_policy =
+            Some(EndToEndOperationLatencyPolicy::new(config.timeout));
+        let client = CosmosClient::builder()
+            .with_default_operation_options(operation)
+            .build(
+                AccountReference::with_credential(endpoint.into(), credential),
+                RoutingStrategy::ProximityTo(Region::new(region.to_owned())),
+            )
+            .await
+            .context("connect to the Cosmos DB account")?;
+        // Requests default to the affinity deadline; opening the container
+        // would otherwise inherit it, and fail on a distant account.
+        let mut opening = ContainerClientOptions::default();
+        opening.operation.end_to_end_latency_policy =
+            Some(EndToEndOperationLatencyPolicy::new(COSMOS_OPEN_TIMEOUT));
+        let container = client
+            .database_client(database.to_owned())
+            .container_client(container.to_owned(), Some(opening))
+            .await
+            .with_context(|| format!("open Cosmos DB container {database}/{container}"))?;
+        Ok(CosmosDbAffinityStore::new(container))
     }
 }
 

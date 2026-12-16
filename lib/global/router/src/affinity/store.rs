@@ -6,6 +6,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dynamo_global_common::PoolId;
 
+/// A full BLAKE3 digest over length-prefixed UTF-8 `parts`, which remote
+/// stores build their keys from. The derivation context and encoding are part
+/// of every store's v1 schema and must stay stable.
+pub fn storage_digest(parts: &[&str]) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("dynamo.global_router.affinity.v1");
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Scope is supplied by the deployment, never inferred from client headers.
 /// All replicas sharing bindings must use the same scope and policy namespace.
 ///
@@ -91,4 +103,28 @@ pub trait AffinityStore: Send + Sync {
         expected: &Expected,
         binding: &AffinityBinding,
     ) -> Result<WriteOutcome, AffinityError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_storage_digest_is_stable() {
+        // Computed independently; a change here orphans every stored binding.
+        assert_eq!(
+            storage_digest(&["production", "anonymous", "session-1"]),
+            "f1f60d0c193808f7690958aa15220cec50255a4d035867958f9185c0b6c72e62"
+        );
+        assert_eq!(
+            storage_digest(&[
+                "production",
+                "anonymous",
+                "session-1",
+                "qwen",
+                "headroom-v1"
+            ]),
+            "bea037ae5f4b287f20a1f98439371326e9a4ff9dbb8e4e16ac922d3415625748"
+        );
+    }
 }

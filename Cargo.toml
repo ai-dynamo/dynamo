@@ -43,6 +43,7 @@ members = [
     "lib/global/discovery-service",
     "lib/global/frontend",
     "lib/global/router",
+    "lib/global/router-store-cosmosdb",
     "lib/global/router-store-dynamodb",
     "lib/global/view-broadcaster",
     "lib/global/view-receiver",
@@ -143,6 +144,7 @@ dynamo-kv-hints = { path = "lib/router/kv-hints", version = "1.9.0" }
 dynamo-kv-indexer = { path = "lib/router/kv-indexer", version = "1.9.0" }
 dynamo-global-common = { path = "lib/global/common", version = "1.9.0" }
 dynamo-global-router = { path = "lib/global/router", version = "1.9.0" }
+dynamo-global-router-store-cosmosdb = { path = "lib/global/router-store-cosmosdb", version = "1.9.0" }
 dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb", version = "1.9.0" }
 dynamo-http-server = { path = "lib/http-server", version = "1.9.0" }
 dynamo-memory = { path = "lib/memory", version = "1.9.0" }
@@ -187,6 +189,11 @@ aws-sdk-dynamodb = { version = "1.105.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
+# Azure Cosmos DB for NoSQL, for the Global Router's affinity and discovery stores.
+azure_core = { version = "1.1.0" }
+# 1.1 needs url 2.5.9, and video-rs 0.13 pins url =2.5.8, so this resolves to 1.0.
+azure_data_cosmos = { version = "1.0" }
+azure_identity = { version = "1.0.0" }
 blake3 = { version = "1.8.7" }
 bytes = { version = "1.9" }
 chrono = { version = "0.4", default-features = false, features = [

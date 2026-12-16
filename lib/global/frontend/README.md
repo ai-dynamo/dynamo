@@ -61,7 +61,7 @@ room. The session's pin moves with it. Ties among equally full pools in the same
 region break by fewer pool-wide active prefill tokens (preferring pools with a
 complete prefill report over unknown). Pins expire after
 `--session-idle-secs` (default 1800) without a request, and are held in this
-process unless `--affinity-store dynamodb` shares them (see
+process unless `--affinity-store dynamodb` or `cosmosdb` shares them (see
 [Session affinity storage](#session-affinity-storage)).
 
 `affinity` needs `--region`, matching the pool's region (the cluster name for
@@ -123,9 +123,10 @@ on the pool that could not take the request.
 
 `--affinity-store` decides where `affinity`'s session pins live. `memory`, the
 default, keeps them in this process: a restart or a second replica starts with
-none. `dynamodb` keeps them in a DynamoDB table, so replicas of this binary
-agree on a session's pool and a restart resumes where it left off. No other
-component reads or writes the table, and nothing else in Dynamo depends on it.
+none. `dynamodb` keeps them in a DynamoDB table and `cosmosdb` in an Azure
+Cosmos DB for NoSQL container, so replicas of this binary agree on a session's
+pool and a restart resumes where it left off. No other component reads or
+writes the store, and nothing else in Dynamo depends on it.
 
 Affinity is advisory throughout. A lookup or write that fails, or that runs
 past `--affinity-timeout-ms` (default 20), leaves the request on the pool the
@@ -134,6 +135,12 @@ After `--affinity-breaker-failures` consecutive failures (default 5) the
 frontend stops consulting storage for `--affinity-breaker-cooldown-ms` (default
 5000), so an outage costs one deadline per cooldown rather than one per
 request; a single request then retests it.
+
+Keep the store close to the frontend. A new session reads, finds nothing, and
+writes, and both calls must fit in `--affinity-timeout-ms`. When the store's
+round trip is too long for that, every new session times out, the breaker
+opens, and the probe after each cooldown times out the same way: affinity is
+off, not slow. [Azure Cosmos DB](#azure-cosmos-db) gives measured numbers.
 
 A request that keeps its session's pool writes nothing. The binding is written
 when a session is new or its pin has expired, when it moves pools, when an
@@ -144,13 +151,13 @@ as concurrent tool calls, do not conflict with each other.
 
 Reads are cached in this process for `--affinity-cache-ttl-ms` (default 1000,
 0 to disable) across at most `--affinity-cache-entries` sessions (default
-100000), so a busy session reads the table about once per TTL rather than once
+100000), so a busy session reads the store about once per TTL rather than once
 per request. When another replica moves a session, this replica may keep
 routing it to the old pool until its cached entry ages out, which is at most
 the TTL. A stale entry never overwrites the newer binding: a write made from it
 loses its conditional write and is re-read.
 
-#### Table
+#### DynamoDB table
 
 Provision the table yourself; the frontend never creates it. It needs a string
 partition key `itemHashKey`, a string sort key `sortKey`, and TTL enabled on
@@ -198,12 +205,15 @@ Within a scope, a session's binding is also keyed by a digest of the request's
 binding; requests with no credential share one `anonymous` namespace. Note what
 this is not: the Global Frontend does not validate credentials, and selection
 happens before the pool authorizes the request, so a request the pool will
-reject can still create or refresh a binding. Treat the table as writable by
+reject can still create or refresh a binding. Treat the store as writable by
 anyone who can reach the frontend, and keep the frontend behind whatever admits
-traffic to the deployment. Give each tenant its own `--affinity-scope` where
-their bindings must not share a table at all.
+traffic to the deployment. Give each tenant its own `--affinity-scope` to keep
+their bindings apart. The scope only changes the key: frontends with different
+scopes over one table or container store their bindings side by side. Where
+tenants must not share storage at all, give each its own table
+(`--affinity-ddb-table`) or container (`--affinity-cosmos-container`).
 
-#### IAM
+#### DynamoDB IAM
 
 The frontend's role needs only item access on the table:
 
@@ -220,7 +230,7 @@ Credentials and region come from the standard AWS provider chain, with
 pointing at DynamoDB Local for development. `--affinity-consistent-reads`
 (default true) asks for strongly consistent reads within the contacted region.
 
-#### Starting it
+#### Starting it with DynamoDB
 
 ```bash
 cargo run -p dynamo-global-frontend -- --port 8000 \
@@ -235,8 +245,91 @@ cargo run -p dynamo-global-frontend -- --port 8000 \
 ```
 
 Every flag has an environment variable (`DYN_GLOBAL_AFFINITY_STORE`,
-`DYN_GLOBAL_AFFINITY_SCOPE`, `DYN_GLOBAL_AFFINITY_DDB_TABLE` and the rest), for
-deployments that configure the frontend through the environment.
+`DYN_GLOBAL_AFFINITY_SCOPE`, `DYN_GLOBAL_AFFINITY_DDB_TABLE`,
+`DYN_GLOBAL_AFFINITY_COSMOS_ENDPOINT` and the rest), for deployments that
+configure the frontend through the environment.
+
+#### Azure Cosmos DB
+
+`--affinity-store cosmosdb` keeps each binding as one item in an Azure Cosmos
+DB for NoSQL container, through the account's gateway. Provision the database
+and container yourself; the frontend never creates them, and does not start if
+it cannot open the container. The container needs partition key path `/id`,
+which makes every lookup and write a point operation on one partition, and TTL
+turned on with default `-1`. Each item sets its own `ttl` to one day past its
+`expiresAt`, so expired bindings are deleted; an item past `expiresAt` is
+treated as expired on read whether or not it has been deleted.
+
+```bash
+az cosmosdb sql database create --account-name <account> --resource-group <group> \
+  --name dynamo
+az cosmosdb sql container create --account-name <account> --resource-group <group> \
+  --database-name dynamo --name affinity \
+  --partition-key-path /id --ttl -1 --throughput 400
+```
+
+Items hold `poolId`, `revision`, `updatedAt`, `expiresAt`, `schemaVersion` and
+`ttl`. The item ID is `affinity-v1-` and a BLAKE3 digest, so no session ID,
+credential or model name is stored in the clear, and an item that cannot be
+decoded is replaced as in DynamoDB. A conditional write is atomic in the
+account's write region. An account with several write regions resolves
+conflicting writes by last writer wins, so pins are soft across regions, as
+with a Global Table. Reads use the account's Session consistency, so a
+frontend sees its own writes at once and other frontends' writes once
+replicated; the account's default consistency must be Session, Bounded
+Staleness or Strong. `--affinity-consistent-reads` applies to DynamoDB only.
+
+Use provisioned or autoscale throughput, and give the account a region where
+the frontend runs: `--affinity-cosmos-region` names the frontend's region, and
+requests go to the account's nearest region first. Serverless accounts do not
+fit the budget: a point read took about 21 ms inside Cosmos DB alone. From AKS
+through a private endpoint to the pod's own region, a read took 3 to 5 ms and a
+new session (a read that finds nothing, then a create) about 11 ms, within the
+default budget. One region away, from East US to East US 2, a new session took
+about 24 ms and needed `--affinity-timeout-ms 50`. A new client also spends 25
+to 150 ms on its first operations, which the budget cuts off, so the first
+requests after a start route without affinity.
+
+The frontend authenticates with Microsoft Entra ID, never an account key.
+`--affinity-cosmos-credential` selects how:
+
+- `workload-identity` (default): AKS workload identity. Annotate the pod's
+  service account with `azure.workload.identity/client-id: <client ID>`, label
+  the pod `azure.workload.identity/use: "true"`, and federate the identity with
+  the service account.
+- `managed-identity`: the host's managed identity; set `AZURE_CLIENT_ID` to
+  choose a user-assigned one.
+- `developer-tools`: the Azure CLI or Azure Developer CLI login, for
+  development.
+
+The identity needs a Cosmos DB data-plane role. The built-in Data Contributor
+role is the one tested:
+
+```bash
+az cosmosdb sql role assignment create --account-name <account> \
+  --resource-group <group> --scope / \
+  --role-definition-id 00000000-0000-0000-0000-000000000002 \
+  --principal-id <identity principal ID>
+```
+
+If the account allows no public network access, reach it through a private
+endpoint, with the `privatelink.documents.azure.com` private DNS zone linked
+to the cluster's virtual network.
+
+```bash
+cargo run -p dynamo-global-frontend -- --port 8000 \
+  --router-policy affinity --region eastus \
+  --pool eastus/dynamo/blue=Qwen/Qwen3-0.6B@http://127.0.0.1:8001 \
+  --pool westus2/dynamo/green=Qwen/Qwen3-0.6B@http://127.0.0.1:8002 \
+  --pool-relay eastus/dynamo/blue=http://127.0.0.1:50051 \
+  --pool-relay westus2/dynamo/green=http://127.0.0.1:50052 \
+  --affinity-store cosmosdb \
+  --affinity-scope production \
+  --affinity-cosmos-endpoint https://<account>.documents.azure.com:443/ \
+  --affinity-cosmos-database dynamo \
+  --affinity-cosmos-container affinity \
+  --affinity-cosmos-region eastus
+```
 
 ## Relay-initiated state
 
