@@ -4,6 +4,7 @@
 """Decoder rerank protocol and lifecycle tests; no model is loaded."""
 
 import asyncio
+import logging
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from dynamo.llm.exceptions import (  # noqa: E402
     HttpError,
     InvalidArgument,
 )
+from dynamo.sglang.request_handlers.cancellation import CancellationMixin  # noqa: E402
 from dynamo.sglang.request_handlers.rerank.decoder_handler import (  # noqa: E402
     DecoderRerankWorkerHandler,
 )
@@ -70,6 +72,10 @@ class _Manager:
             hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]),
         )
 
+    def abort_request(self, *, rid, abort_all):
+        assert not abort_all
+        self.aborts.append(rid)
+
     async def generate_request(self, request, raw_request):
         index = len(self.requests)
         self.requests.append(request)
@@ -104,11 +110,11 @@ def _handler(scores, *, block=False):
     handler.enable_trace = False
     handler.shutdown_event = asyncio.Event()
 
-    async def abort(manager, request_id, registry, context_id):
+    async def abort(manager, request_id, registry, context_id, *, log_level):
         # Older SGLang drops the registration when its waiter is cancelled.
         # Prove the adapter aborts before cancelling that waiter.
         if request_id in registry:
-            manager.aborts.append(request_id)
+            CancellationMixin._submit_abort(manager, request_id, context_id, log_level)
 
     handler._abort_sglang_request = abort
     return handler, manager
@@ -153,11 +159,12 @@ async def test_native_template_label_scores_and_top_n():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signal", ["stop", "shutdown", "cancel_task"])
-async def test_aborts_all_candidates_before_waiters_are_cancelled(signal):
+async def test_aborts_all_candidates_before_waiters_are_cancelled(signal, caplog):
     handler, manager = _handler([[], []], block=True)
     context = _Context()
     task = asyncio.create_task(_generate(handler, context))
     await asyncio.wait_for(manager.started.wait(), timeout=2)
+    caplog.set_level(logging.DEBUG)
     if signal == "stop":
         context.stop.set()
     elif signal == "shutdown":
@@ -169,6 +176,15 @@ async def test_aborts_all_candidates_before_waiters_are_cancelled(signal):
         await asyncio.wait_for(task, timeout=2)
     assert set(manager.aborts) == {request.rid for request in manager.requests}
     assert manager.rid_to_state == {}
+    info = [
+        record.message for record in caplog.records if record.levelno == logging.INFO
+    ]
+    assert info.count("Stopped decoder rerank request context with 2 documents") == 1
+    assert "Aborted Request ID: context" not in info
+    assert all(
+        f"Aborted SGLang request {request.rid} for context context" in caplog.messages
+        for request in manager.requests
+    )
 
 
 @pytest.mark.asyncio
@@ -187,13 +203,15 @@ async def test_sibling_cancellation_waits_for_delayed_abort(monkeypatch):
             slow_candidate = asyncio.current_task()
         return await score_document(query, document, labels, context)
 
-    async def abort(manager, request_id, registry, context_id):
+    async def abort(manager, request_id, registry, context_id, *, log_level):
         if request_id == manager.requests[1].rid:
             slow_abort_started.set()
             await release_slow_abort.wait()
         else:
             await slow_abort_started.wait()
-        await submit_abort(manager, request_id, registry, context_id)
+        await submit_abort(
+            manager, request_id, registry, context_id, log_level=log_level
+        )
 
     monkeypatch.setattr(handler, "_score_document", score)
     monkeypatch.setattr(handler, "_abort_sglang_request", abort)

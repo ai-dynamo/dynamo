@@ -136,7 +136,11 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
                     if not completed:
                         # Submit the abort while the native request is still registered.
                         await self._abort_sglang_request(
-                            manager, request_id, manager.rid_to_state, context.id()
+                            manager,
+                            request_id,
+                            manager.rid_to_state,
+                            context.id(),
+                            log_level=logging.DEBUG,
                         )
                 finally:
                     for task in [inference, *signals]:
@@ -198,6 +202,13 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
         ]
         try:
             return await asyncio.gather(*tasks)
+        except (asyncio.CancelledError, Exception):
+            logger.info(
+                "Stopped decoder rerank request %s with %d documents",
+                context.id(),
+                len(rerank_request.documents),
+            )
+            raise
         finally:
             for task in tasks:
                 if not task.done():
