@@ -67,6 +67,9 @@ class TextPrefillCommit:
     def is_set(self) -> bool:
         return self._set
 
+    def __call__(self) -> bool:
+        return self.is_set()
+
     def set(self) -> None:
         self._set = True
         if self.render is not None:

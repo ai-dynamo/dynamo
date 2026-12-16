@@ -362,9 +362,11 @@ def test_text_commit_hands_prefill_to_final_generation(monkeypatch, overflow):
     async def prefill(messages, updates, tool_options, committed):
         prefill_messages.extend(messages)
         async for update in updates:
+            assert committed() is False
             updates_seen.append(update)
             if update == "Hello world":
                 prefill_seen.set()
+        assert committed() is True
         prefill_done.set()
         return held
 
