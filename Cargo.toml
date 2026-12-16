@@ -39,6 +39,7 @@ members = [
     "lib/router/worker-selection",
     "lib/http-server",
     "lib/global/common",
+    "lib/global/redis",
     "lib/global/discovery-client",
     "lib/global/discovery-service",
     "lib/global/frontend",
@@ -141,6 +142,7 @@ dynamo-kv-hashing = { path = "lib/router/kv-hashing", version = "1.9.0" }
 dynamo-kv-hints = { path = "lib/router/kv-hints", version = "1.9.0" }
 dynamo-kv-indexer = { path = "lib/router/kv-indexer", version = "1.9.0" }
 dynamo-global-common = { path = "lib/global/common", version = "1.9.0" }
+dynamo-global-redis = { path = "lib/global/redis", version = "1.9.0" }
 dynamo-global-router = { path = "lib/global/router", version = "1.9.0" }
 dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb", version = "1.9.0" }
 dynamo-global-router-store-redis = { path = "lib/global/router-store-redis", version = "1.9.0" }
@@ -227,7 +229,7 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "rustls-tls",
 ] }
 rmp = "0.8"
-redis = { version = "1.8.4", default-features = false, features = ["connection-manager", "script", "tokio-rustls-comp"] }
+redis = { version = "1.8.4", default-features = false, features = ["script", "tokio-rustls-comp"] }
 rmp-serde = { version = "1" }
 serde_bytes = { version = "0.11" }
 seqlock = { version = "0.2.0" }

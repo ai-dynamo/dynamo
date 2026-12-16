@@ -2921,6 +2921,7 @@ dependencies = [
  "clap",
  "dynamo-global-common",
  "dynamo-global-discovery-client",
+ "dynamo-global-redis",
  "dynamo-http-server",
  "dynamo-runtime",
  "futures",
@@ -2981,6 +2982,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-global-redis"
+version = "1.9.0"
+dependencies = [
+ "futures",
+ "redis",
+ "tokio",
+]
+
+[[package]]
 name = "dynamo-global-router"
 version = "1.9.0"
 dependencies = [
@@ -3024,8 +3034,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "dynamo-global-common",
+ "dynamo-global-redis",
  "dynamo-global-router",
- "futures",
  "redis",
  "rustls",
  "serde",
@@ -9247,14 +9257,11 @@ version = "1.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ece4ecb6aedca8e106b6c9adde031be35d31e0e8573cc90c4370e4709a2e715f"
 dependencies = [
- "arc-swap",
  "arcstr",
  "async-lock",
- "backon",
  "bytes",
  "cfg-if",
  "combine",
- "futures-channel",
  "futures-util",
  "itoa",
  "percent-encoding",
