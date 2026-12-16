@@ -140,11 +140,7 @@ class Config:
             return DisaggregationMode.AGGREGATED
 
     def validate_engine_server_args(self, server_args: Any) -> None:
-        """Re-run the launch checks a built engine's configuration can answer.
-
-        Call this on ``engine.server_args`` before the engine takes a request
-        of any kind, including a warmup one.
-        """
+        """Check the resolved attention backend before serving or warmup."""
         _validate_dcp_attention_backend(
             server_args, backend_from_cli=self.attention_backend_from_cli
         )
@@ -329,11 +325,8 @@ def _validate_dcp_attention_backend(
     and the scheduler dies on the first real request. Fail here instead, before
     the worker registers and starts taking traffic.
 
-    Call this twice: once on the arguments the CLI produced, which catches a
-    backend the user named, and once on the engine's own configuration, which
-    is the only place a backend SGLang chose for itself can be read. SGLang
-    SGLang keeps ``ServerArgs`` at what the caller asked for and resolves in a
-    separate pass, so at CLI time an automatic backend is still ``None``.
+    Check before engine construction and again on the engine's configuration
+    to catch backends SGLang selected automatically.
     """
     # Diffusion/video argument stubs and older SGLang releases omit dcp_size.
     dcp_size = int(getattr(server_args, "dcp_size", 1) or 1)
@@ -951,7 +944,9 @@ async def parse_args(args: list[str]) -> Config:
         )
 
     backend_from_cli = _attention_backend_from_cli(parsed_args)
-    _validate_dcp_attention_backend(server_args, backend_from_cli=backend_from_cli)
+    # FPM workers run this model lookup after SGLang normalizes --quantization unquant.
+    if not parsed_args.enable_forward_pass_metrics:
+        _validate_dcp_attention_backend(server_args, backend_from_cli=backend_from_cli)
 
     if dynamo_config.use_sglang_tokenizer:
         warnings.warn(

@@ -53,16 +53,17 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 
 
-def _configure_forward_pass_metrics(config: Config) -> None:
+def _resolve_server_args_for_fpm(config: Config) -> None:
     server_args = config.server_args
-    if not getattr(server_args, "enable_forward_pass_metrics", False):
+    if not server_args.enable_forward_pass_metrics:
         return
 
-    # The engine normally loads plugins before resolving the model's CP defaults.
+    # Only the image and video worker stubs lack resolve_once().
     if hasattr(server_args, "resolve_once"):
         load_plugins()
         server_args.resolve_once()
 
+    config.validate_engine_server_args(server_args)
     effective = resolved_server_args(server_args)
     cp_size = getattr(effective, "attn_cp_size", None) or 1
     if not effective.enable_forward_pass_metrics or cp_size <= 1:
@@ -108,19 +109,20 @@ async def worker(argv: list[str] | None = None):
     # sgl-project/sglang#50803 (see keep_dynamo_root_logging).
     keep_dynamo_root_logging()
 
+    gms_loader = None
     if (
         config.server_args.load_format == "gms"
         and os.environ.get("DYN_GMS_USE_V1") != "true"
     ):
         from gpu_memory_service.integrations.sglang import setup_gms
 
-        override_server_args(
-            config.server_args,
-            "dynamo.gms",
-            load_format=setup_gms(config.server_args),
-        )
+        # Enable memory saver before sizing, but select the loader after URI inference.
+        gms_loader = setup_gms(config.server_args)
 
-    _configure_forward_pass_metrics(config)
+    _resolve_server_args_for_fpm(config)
+    if gms_loader is not None:
+        override_server_args(config.server_args, "dynamo.gms", load_format=gms_loader)
+
     gateway_count = effective_gateway_workers(config.server_args, config.dynamo_args)
     validate_gateway_mode(config.server_args, config.dynamo_args, gateway_count)
     if gateway_worker_count(config.server_args, config.dynamo_args) > 1:
