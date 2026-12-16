@@ -537,6 +537,7 @@ pub(crate) fn worker_request_from_runtime_config(
         ),
         total_kv_blocks: config.total_kv_blocks,
         cache_owner_capacity_blocks: config.cache_owner_capacity_blocks,
+        max_num_seqs: config.max_num_seqs,
         stable_routing_id: config.stable_routing_id.clone(),
         lookahead_tokens: Some(lookahead_tokens),
         taints: config.taints().clone(),
@@ -616,6 +617,7 @@ mod tests {
             max_num_batched_tokens: Some(8192),
             total_kv_blocks: Some(4096),
             cache_owner_capacity_blocks: Some(1024),
+            max_num_seqs: Some(64),
             stable_routing_id: Some("worker-0".to_string()),
             ..ModelRuntimeConfig::default()
         };
@@ -643,6 +645,7 @@ mod tests {
         assert_eq!(request.max_num_batched_tokens, Some(8192));
         assert_eq!(request.total_kv_blocks, Some(4096));
         assert_eq!(request.cache_owner_capacity_blocks, Some(1024));
+        assert_eq!(request.max_num_seqs, Some(64));
         assert_eq!(request.stable_routing_id.as_deref(), Some("worker-0"));
         assert!(request.taints.contains("gpu=h100"));
         assert_eq!(request.router_hint_worker_type.as_deref(), Some("decode"));

@@ -308,6 +308,7 @@ impl<
             let decay_now = Instant::now();
             // An expired head is rejected here rather than dispatched.
             self.expire_due_classes(decay_now);
+            self.pending.promote_overdue(decay_now);
             // Load is read after the previous admission booked, so this one sees that
             // reservation. Frees and peer bookings from other tasks can land between
             // two reads, as they can right after the gate.

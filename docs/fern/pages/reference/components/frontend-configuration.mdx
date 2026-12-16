@@ -711,12 +711,13 @@ The `router` section's values override the matching flags and environment variab
 | Key | Required | Meaning |
 |---|---|---|
 | `name` | yes | Unique, metric-safe name (`[A-Za-z0-9_.-]+`). |
-| `quantum` | yes | Positive integer DRR share, in uncached input tokens. |
+| `quantum` | yes | Positive integer DRR share, in scheduling-cost tokens: uncached input tokens unless a request classifier sets the cost. |
 | `queue_policy` | no | `edf` (default), `fcfs` or `wspt`. |
 | `slo_ttft_ms` | no | TTFT budget in whole milliseconds, `1` to `4294967295`; `0` is rejected. |
 | `controlled_delay` | no | `edf` only, default `false`. Rejects a waiting request when its due time passes; `true` with another policy fails startup. |
 | `prefill_busy_threshold_frac` | no | A worker is busy when its active prefill tokens exceed this fraction of `max_num_batched_tokens`. |
 | `decode_busy_threshold_frac` | no | A worker is busy when its active requests' KV blocks exceed this fraction of `total_kv_blocks`. |
+| `request_busy_threshold_frac` | no | A worker is busy when its active requests reach this fraction of its `max_num_seqs`. Must be greater than zero. |
 | `prefill_busy_threshold` | no | Absolute token threshold. Deprecated; still accepted with a warning. |
 | `request_queue_limit_per_worker`, `raw_isl_token_queue_limit_per_worker`, `cached_token_queue_limit_per_worker` | no | Per-worker queue limits, multiplied by the discovered endpoints. Past a limit, new requests get HTTP 529; `0` means the class never queues. |
 
@@ -724,13 +725,15 @@ The `router` section's values override the matching flags and environment variab
 |---|---|---|
 | `edf` | The classifier's explicit deadline, else router ingress plus `slo_ttft_ms`; requests with neither go last, in arrival order. | Per-class TTFT budgets |
 | `fcfs` | `priority_jump - arrival_offset` | Tail TTFT |
-| `wspt` | `(1 + priority_jump) / scheduling_cost_tokens`, where `scheduling_cost_tokens = max(1, raw_isl_tokens - cached_tokens)` | Average TTFT |
+| `wspt` | `(1 + priority_jump) / scheduling_cost_tokens`, where `scheduling_cost_tokens = max(1, raw_isl_tokens - cached_tokens)` unless a request classifier sets the cost. With `slo_ttft_ms`, a request whose budget has run out goes first. | Average TTFT |
 
 - Clients pick a class with its exact name in `x-dynamo-meta-policy-class`; without it, a request uses `default_policy_class`. An unknown name fails the request with HTTP 400. A request classifier can set the class with `set_policy_class` before that check.
 - `default_policy_class` is required with more than one class and optional with one.
 - Profiles resolve as the model's profile, then the root profile, then a synthetic `default` class. A model profile replaces the root profile completely. Without a file, the `default` class queues only when `--router-queue-threshold` is set.
 - A class queues only when it has a busy threshold and every eligible worker is busy, or when a dispatch gate holds the request. Absolute and fractional thresholds combine with OR.
-- The queue key is `(strict_priority, due_at, policy_key)`, where `due_at` is only a classifier's explicit deadline, so a higher strict tier always wins. For `fcfs` and `wspt`, `nvext.agent_hints.strict_priority` selects the tier and `nvext.agent_hints.priority` adjusts order within the policy. `edf` ignores both. The soft `priority` can still affect a backend engine with priority scheduling on.
+- The queue key is `(strict_priority, due_at, policy_key)`, where `due_at` is a classifier's explicit deadline or, in a `wspt` class, a class due time that has passed, which orders after every explicit deadline. A higher strict tier always wins. For `fcfs` and `wspt`, `nvext.agent_hints.strict_priority` selects the tier and `nvext.agent_hints.priority` adjusts order within the policy. `edf` ignores both. The soft `priority` can still affect a backend engine with priority scheduling on.
+- In a `wspt` class with `slo_ttft_ms`, a request still queued when its budget runs out moves ahead of the requests in its strict-priority tier that are still within budget, earliest due time first, so cost cannot hold it back for much longer than the budget. The router checks at each dispatch, with no timer of its own, and after a pass that moves one request it waits 100 ms before it moves the next. The request still waits for a worker with room, so the budget does not bound its time to first token.
+- Frontends older than `request_busy_threshold_frac` reject a policy file that sets it. Workers that advertise `--router-policy-config` publish only the path, and each frontend reads the file itself, so omit the key until every frontend that reads the file supports it.
 - The TTFT budget counts from router ingress and bounds only the wait for admission. It does not limit an admitted request or predict its TTFT.
 - Expired requests count in `dynamo_frontend_router_admission_rejected_total` with `reason="due_time_passed"`. In every class, a classifier's explicit deadline expires a waiting request.
 - `default_policy_family`, `uncached_isl_buckets`, `policy_family` and `cache_bucket` are removed. A profile that sets any of them, even to `null` or an empty value, fails to load and names the field.
