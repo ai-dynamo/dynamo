@@ -1399,6 +1399,89 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
         )
 
 
+def test_setup_vllm_engine_gives_vllm_no_state_agent_section(monkeypatch, tmp_path):
+    """vLLM's OffloadingConnector rejects top-level extra-config keys that it
+    does not declare, so the engine must not get dynamo_state_agent. Dynamo's
+    own engine args keep the section for the state agent."""
+    from vllm.config import KVTransferConfig
+
+    from dynamo.vllm import main as vllm_main
+
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
+    for var in (
+        "NIXL_TELEMETRY_ENABLE",
+        "NIXL_TELEMETRY_EXPORTER",
+        "NIXL_TELEMETRY_DIR",
+        "NIXL_TELEMETRY_PROMETHEUS_PORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    section = {"raw_advertise_host": "worker-a.example", "cache_owner_ids": {}}
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 30,
+            "dynamo_state_agent": section,
+        },
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(get_diff_sampling_param=dict),
+        kv_transfer_config=transfer,
+    )
+    engine_args = SimpleNamespace(
+        enable_lora=False,
+        enable_log_requests=False,
+        disable_log_stats=True,
+        load_format="auto",
+        kv_transfer_config=transfer,
+        create_engine_config=lambda usage_context: vllm_config,
+    )
+
+    class EngineStarted(Exception):
+        pass
+
+    def from_vllm_config(vllm_config, **_kwargs):
+        raise EngineStarted(vllm_config.kv_transfer_config)
+
+    for name in (
+        "configure_muse_structural_tag_reasoning",
+        "pin_guidance_for_tekken_checkpoints",
+        "configure_engine_reasoning_parser_for_structured_outputs",
+        "qualify_vllm_decision_runtime",
+    ):
+        monkeypatch.setattr(vllm_main, name, lambda *_args: None)
+    monkeypatch.setattr(vllm_main, "setup_multiprocess_prometheus", lambda: None)
+    monkeypatch.setattr(vllm_main, "LLMBackendMetrics", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        vllm_main, "AsyncLLM", SimpleNamespace(from_vllm_config=from_vllm_config)
+    )
+    config = SimpleNamespace(
+        component="backend",
+        namespace="dynamo",
+        engine_args=engine_args,
+        embedding_worker=False,
+        multimodal_embedding_cache_capacity_gb=0,
+        route_to_encoder=False,
+        served_model_name="Qwen/Qwen3-0.6B",
+    )
+
+    with pytest.raises(EngineStarted) as started:
+        vllm_main.setup_vllm_engine(config)
+
+    [given] = started.value.args
+    assert given.kv_connector_extra_config == {"cpu_bytes_to_use": 1 << 30}
+    assert given.kv_connector == "OffloadingConnector"
+    assert given.engine_id == transfer.engine_id
+    assert (
+        engine_args.kv_transfer_config.kv_connector_extra_config["dynamo_state_agent"]
+        is section
+    )
+
+
 # --disaggregation-mode tests
 
 
