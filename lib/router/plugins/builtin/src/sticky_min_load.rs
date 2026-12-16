@@ -143,6 +143,11 @@ impl StickyMinLoadPicker {
 
     fn evict_idle(&mut self, now: Instant) {
         if let Some(sessions) = self.sessions.as_mut() {
+            // This loop ends only because every `by_last_access` entry has a binding with the
+            // same key and last access, which `bind` maintains as the only writer of both. An
+            // entry without a binding would stay at the front and the loop would never end, so
+            // a change that adds another writer must keep the two in step or pop the entry here
+            // unconditionally.
             while let Some(&(last_access, key)) = sessions.by_last_access.first()
                 && now.saturating_duration_since(last_access) > self.max_idle
             {
