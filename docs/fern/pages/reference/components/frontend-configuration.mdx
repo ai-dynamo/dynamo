@@ -1127,9 +1127,9 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
   [Python Route Extensions](../../developer-guide/knowledge-base/modular-components/frontend/python-route-extensions.md) for a packaged and direct-load example.
 
   Environment variable: `DYN_FRONTEND_ROUTE_EXTENSIONS` accepts whitespace-separated values. Unlike
-  other flags, the flag does not replace the environment variable: flag values are added after the
-  environment values, and each distinct name loads once, in first-seen order. To drop a provider set
-  by the environment variable, change or unset the variable.
+  other flags, `--frontend-route-extension` does not replace the environment variable: flag values
+  are added after the environment values, and each distinct name loads once, in first-seen order. To
+  drop a provider set by the environment variable, change or unset the variable.
 </ParamField>
 
 #### Handler contract
