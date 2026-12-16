@@ -2121,6 +2121,7 @@ impl tracing::field::Visit for JsonVisitor {
 
 #[cfg(test)]
 pub mod tests {
+    // Unchanged logging tests for the Pre Merge timing baseline.
     use super::*;
     use crate::otlp::DEFAULT_OTLP_ENDPOINT;
     use anyhow::{Result, anyhow};
