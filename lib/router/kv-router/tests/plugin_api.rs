@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead,
+    DispatchDecision, DispatchGate, DispatchHead, LaneKey,
 };
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
@@ -36,6 +36,7 @@ impl WorkerFilter for ContractPolicy {
         let _: Option<&SessionContext> = request.info().session_context();
         let _: Option<u32> = request.info().expected_output_tokens();
         let _: WorkerWithDpRank = candidate.worker();
+        let _: Option<u64> = candidate.info().max_num_seqs();
         let cache = candidate.cache().expect("requested cache inputs");
         Ok(cache.device_overlap_blocks() + cache.host_overlap_blocks() >= 0.0)
     }
@@ -98,20 +99,45 @@ impl RequestClassifier for ContractClassifier {
         Ok(request)
     }
 
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::OUTPUT_HASHES
+    }
+
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
+            fn prepare(
+                &self,
+                can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {
+                    if can_dispatch(LaneKey::new(lane), request, None) {
+                        break;
+                    }
+                }
+            }
+
             fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
                 let info: RequestInfo<'_> = head.info();
                 let _: Option<&str> = info.request_id();
                 let _: Option<u32> = info.expected_output_tokens();
                 let _: f64 = info.priority_jump();
                 let _: u32 = info.strict_priority();
-                DispatchDecision::Go { target: None }
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(10),
+                }
             }
         }
         Some(Arc::new(Open))
     }
+}
+
+fn _assert_request_inputs_reexported(progress: &RequestProgress) {
+    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
+    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
+    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
+    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(
@@ -132,6 +158,10 @@ fn plugins_resolve_through_the_registry() {
     let _: Box<dyn WorkerFilter> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerScorer> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerPicker> = Box::new(ContractPolicy);
+    let _: Box<dyn WorkerPicker> =
+        Box::new(SoftmaxPicker::new(0.0).with_request_temperature_override(false));
+    let _: Box<dyn WorkerPicker> = Box::new(SoftmaxPicker::with_seed(0.5, 42));
+    let _: Option<usize> = SoftmaxPicker::pick_index(&[], 0.0);
     let _: Box<dyn RequestClassifier> = Box::new(ContractClassifier);
 
     let mut registry = RouterPluginRegistry::default();
