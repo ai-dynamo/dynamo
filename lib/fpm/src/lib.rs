@@ -780,7 +780,7 @@ mod tests {
             cancel.child_token(),
         )
         .await?;
-        ingress.start().await;
+        ingress.start().await?;
         let socket =
             dynamo_runtime::transports::zmq::sockets::bind_pub_socket("tcp://127.0.0.1:*").await?;
         let address = socket
