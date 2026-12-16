@@ -7478,8 +7478,14 @@ class TestOneTokenReasoningParserStreaming:
             skip_special_tokens=False,
             output_kind=RequestOutputKind.DELTA,
         )
+        # vLLM 0.33 and 0.34 call it log_stats; remove once every image ships 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats" in inspect.signature(OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
         output_processor = OutputProcessor(
-            tokenizer, collect_stats=False, stream_interval=stream_interval
+            tokenizer, stream_interval=stream_interval, **{stats_kwarg: False}
         )
         output_processor.add_request(
             EngineCoreRequest(
