@@ -165,6 +165,20 @@ $NIXL_PLUGIN_DIR:\
 ${LD_LIBRARY_PATH:-}
 {% endif %}
 
+{% if device == "rocm" -%}
+# ROCm builds NIXL from source in nixl_builder (the upstream lmsysorg/sglang
+# ROCm image ships no NIXL), so install that wheel here, for every target (dev
+# and local-dev too, as in the vLLM template), for the disaggregated KV transport. SGLang imports `nixl`; the meta wheel (>= v1.5.2) resolves it to
+# nixl_rocm when no CUDA is found. LD_LIBRARY_PATH above points at the native libs.
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    export PIP_CACHE_DIR=/root/.cache/pip && \
+    pip install --break-system-packages --no-deps \
+        /opt/dynamo/wheelhouse/nixl/nixl*.whl && \
+    python3 -c "import importlib.util, sys; sys.exit('nixl_cu12/nixl_cu13 must not be co-installed with nixl_rocm') if any(importlib.util.find_spec(m) for m in ('nixl_cu12', 'nixl_cu13')) else None" && \
+    python3 -c "from nixl._api import nixl_agent; from nixl_rocm._api import nixl_agent as direct; assert nixl_agent is direct, 'nixl meta does not resolve to nixl_rocm'; print('nixl -> nixl_rocm: OK')"
+
+{% endif -%}
+
 {% if target not in ("dev", "local-dev") %}
 # Runtime target installs only the prebuilt Dynamo wheels. SGLang and its NIXL
 # packages come from the upstream lmsysorg/sglang runtime image; --no-deps keeps
@@ -187,19 +201,6 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
         /opt/dynamo/wheelhouse/aisim-*.whl
 
-{% if device == "rocm" -%}
-# ROCm builds NIXL from source in nixl_builder (the upstream lmsysorg/sglang
-# ROCm image ships no NIXL), so install that wheel here for the disaggregated
-# KV transport. SGLang imports `nixl`; the meta wheel (>= v1.5.2) resolves it to
-# nixl_rocm when no CUDA is found. LD_LIBRARY_PATH above points at the native libs.
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    export PIP_CACHE_DIR=/root/.cache/pip && \
-    pip install --break-system-packages --no-deps \
-        /opt/dynamo/wheelhouse/nixl/nixl*.whl && \
-    python3 -c "import importlib.util, sys; sys.exit('nixl_cu12/nixl_cu13 must not be co-installed with nixl_rocm') if any(importlib.util.find_spec(m) for m in ('nixl_cu12', 'nixl_cu13')) else None" && \
-    python3 -c "from nixl._api import nixl_agent; from nixl_rocm._api import nixl_agent as direct; assert nixl_agent is direct, 'nixl meta does not resolve to nixl_rocm'; print('nixl -> nixl_rocm: OK')"
-
-{% endif -%}
 # Install accelerate for diffusion/video worker pipelines (diffusers requires it
 # for enable_model_cpu_offload but the upstream SGLang runtime image omits it)
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
