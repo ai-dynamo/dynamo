@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Configuration-driven SGLang ``/engine/*`` route registration."""
+"""SGLang engine routes and configuration-driven route registration."""
 
 from __future__ import annotations
 
@@ -29,6 +29,48 @@ from typing import (
 _ROUTE_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 EngineRouteTarget: TypeAlias = Literal["engine", "tm"]
 _TARGETS: frozenset[EngineRouteTarget] = frozenset({"engine", "tm"})
+WEIGHTS_CHECKER_ROUTE = "control/weights_checker"
+
+
+async def weights_checker(manager: Any, request_type: type, request: dict) -> dict:
+    """Expose only read-only checks and preserve SGLang's named HTTP response."""
+    if request["path"]:
+        return {"status": 404, "body": {"error": "Unknown engine route"}}
+    if request["method"] != "POST":
+        return {"status": 405, "body": {"error": "Use POST"}}
+
+    def invalid(message: str) -> dict:
+        return {"status": 400, "body": {"success": False, "message": message}}
+
+    body = request["body"] if request["body"] is not None else {}
+    if not isinstance(body, dict) or body.keys() - {"action", "selector", "names"}:
+        return invalid("Expected a JSON object with only action, selector and names")
+    action = body.get("action", "checksum")
+    if action not in ("checksum", "raw_checksum"):
+        return invalid("Use checksum or raw_checksum")
+    if body.get("selector", "all") not in ("all", "target", "draft"):
+        return invalid("Use selector all, target or draft")
+    if "names" in body:
+        names = body["names"]
+        if action != "raw_checksum" or not isinstance(names, list) or not names:
+            return invalid("names requires raw_checksum and a nonempty list")
+        if not all(isinstance(name, str) and name for name in names):
+            return invalid("Expected nonempty tensor names")
+        # A missing name on one shard can leave peers waiting in all-gather.
+        if manager.server_args.tp_size > 1 or manager.server_args.pp_size > 1:
+            return invalid("Omit names for sharded models")
+    try:
+        obj = request_type(**body)
+    except TypeError as error:
+        return invalid(str(error))
+    success, message, ranks, checksum = await manager.check_weights(obj, None)
+    if not success:
+        return invalid(message)
+    if not ranks or not checksum:
+        return invalid("No weight checksums returned for the selected runners")
+    result = {"success": True, "message": message, "ranks": ranks}
+    result["per_engine_checksum"] = checksum
+    return {"status": 200, "body": result}
 
 
 @dataclass(frozen=True)

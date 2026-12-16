@@ -547,7 +547,8 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "reserved_path", ["control/start_profile", "update/model_taints"]
+    "reserved_path",
+    ["control/start_profile", "update/model_taints", "control/weights_checker"],
 )
 def test_configured_engine_route_cannot_replace_built_in_route(reserved_path):
     handler = object.__new__(DecodeWorkerHandler)
@@ -619,8 +620,13 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
     taint_route_endpoints = []
 
     class Runtime:
+        def system_status_server_url(self):
+            return "system-listener"
+
         def register_engine_route(self, path, route_handler):
             registered_routes.append((path, route_handler))
+
+        register_engine_http_handler = register_engine_route
 
     runtime = Runtime()
     monkeypatch.setattr(
@@ -634,6 +640,7 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
 
     assert taint_route_endpoints == [(runtime, handler.generate_endpoint)]
     assert {path for path, _ in registered_routes} >= {
+        "control/weights_checker",
         "control/start_profile",
         "control/stop_profile",
         "pause_generation",

@@ -9,7 +9,7 @@ import dataclasses
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
@@ -19,6 +19,7 @@ from dynamo.sglang.engine_routes import (
     normalize_engine_route_result,
     parse_engine_route_descriptors,
     resolve_configured_engine_routes,
+    weights_checker,
 )
 
 try:
@@ -32,6 +33,79 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.core,
 ]
+
+
+class CheckRequest(msgspec.Struct, kw_only=True):
+    action: str = "checksum"
+    selector: str = "all"
+    names: list[str] | None = None
+
+
+@pytest.mark.asyncio
+async def test_weights_checker_preserves_rank_reports():
+    ranks = [
+        {
+            "parallelism_info": [{"tp_rank": i}],
+            "per_gpu_checksum": str(i),
+            "checksums": {"draft.proj.weight": str(i)},
+        }
+        for i in range(2)
+    ]
+    manager = AsyncMock()
+    manager.check_weights.return_value = (True, "OK", ranks, "engine")
+    response = await weights_checker(
+        manager, CheckRequest, {"method": "POST", "path": "", "body": {}}
+    )
+    manager.check_weights.assert_awaited_once_with(CheckRequest(), None)
+    assert response == {
+        "status": 200,
+        "body": {
+            "success": True,
+            "message": "OK",
+            "ranks": ranks,
+            "per_engine_checksum": "engine",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_weights_checker_forwards_raw_selection_and_reports_failure():
+    manager = SimpleNamespace(
+        server_args=SimpleNamespace(tp_size=1, pp_size=1),
+        check_weights=AsyncMock(return_value=(False, "missing tensor", None, None)),
+    )
+    body = {"action": "raw_checksum", "selector": "target", "names": ["proj.weight"]}
+    response = await weights_checker(
+        manager, CheckRequest, {"method": "POST", "path": "", "body": body}
+    )
+    manager.check_weights.assert_awaited_once_with(CheckRequest(**body), None)
+    assert response == {
+        "status": 400,
+        "body": {"success": False, "message": "missing tensor"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"action": "reset_tensors"},
+        {"action": "snapshot"},
+        {"selector": "unknown"},
+        {"rid": "internal"},
+        {"names": ["x"]},
+        {"action": "raw_checksum", "names": ["x"]},
+    ],
+)
+async def test_weights_checker_rejects_unsafe_requests(body):
+    manager = SimpleNamespace(
+        server_args=SimpleNamespace(tp_size=1, pp_size=2), check_weights=AsyncMock()
+    )
+    response = await weights_checker(
+        manager, CheckRequest, {"method": "POST", "path": "", "body": body}
+    )
+    assert response["status"] == 400
+    manager.check_weights.assert_not_awaited()
 
 
 class Request:

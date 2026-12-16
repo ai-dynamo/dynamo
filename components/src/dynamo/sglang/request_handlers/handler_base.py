@@ -9,10 +9,11 @@ import random
 import re
 import threading
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import Any, AsyncIterator, Dict, Generic, Optional, Tuple, TypeVar
 
 import sglang as sgl
-from sglang.srt.managers.io_struct import ProfileReq
+from sglang.srt.managers.io_struct import CheckWeightsReqInput, ProfileReq
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 from dynamo._core import Context
@@ -46,7 +47,11 @@ from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import kv_event_block_size
 from dynamo.sglang.drain import DrainConflict, WorkerDrain
 from dynamo.sglang.engine_generate import native_generate_payload
-from dynamo.sglang.engine_routes import resolve_configured_engine_routes
+from dynamo.sglang.engine_routes import (
+    WEIGHTS_CHECKER_ROUTE,
+    resolve_configured_engine_routes,
+    weights_checker,
+)
 from dynamo.sglang.gateway import follow_pause_broadcasts
 from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.cancellation import CancellationMixin
@@ -980,7 +985,7 @@ class BaseWorkerHandler(
             built_in_routes[
                 "control/is_scaling_elastic_ep"
             ] = self.is_scaling_elastic_ep
-        reserved_routes = {*built_in_routes, MODEL_TAINT_ROUTE}
+        reserved_routes = {*built_in_routes, MODEL_TAINT_ROUTE, WEIGHTS_CHECKER_ROUTE}
         for path, _ in configured_routes:
             if path in reserved_routes:
                 raise ValueError(
@@ -1001,6 +1006,13 @@ class BaseWorkerHandler(
         )
 
         register_model_taint_route(runtime, self.generate_endpoint)
+        if runtime.system_status_server_url() is not None:
+            runtime.register_engine_http_handler(
+                WEIGHTS_CHECKER_ROUTE,
+                partial(
+                    weights_checker, self.engine.tokenizer_manager, CheckWeightsReqInput
+                ),
+            )
         for path, handler in built_in_routes.items():
             runtime.register_engine_route(path, handler)
         for path, route_handler in [*default_native_routes, *configured_routes]:
