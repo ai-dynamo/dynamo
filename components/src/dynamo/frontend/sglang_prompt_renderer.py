@@ -304,7 +304,7 @@ class KimiK3PromptRenderer:
         except (TemplateError, TypeError) as exc:
             raise PreprocessError(str(exc)) from exc
         token_ids = _normalize_prompt_token_ids(rendered)
-        if has_result_indices:
+        if has_result_indices and result_indices:
             token_ids = _apply_kimi_k3_tool_result_indices(
                 self._tokenizer,
                 token_ids,
