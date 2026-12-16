@@ -375,7 +375,18 @@ def test_process_locking_and_publication(
         "        log.write('download\\n')\n"
         f"    return Response(pathlib.Path({str(archive)!r}).read_bytes())\n"
         "tool.urllib.request.urlopen = transport\n"
-        "print('READY', file=sys.stderr, flush=True)\n"
+        "flock = tool.fcntl.flock\n"
+        "def check_contention(lock, operation):\n"
+        "    assert operation == tool.fcntl.LOCK_EX\n"
+        "    try:\n"
+        "        flock(lock, operation | tool.fcntl.LOCK_NB)\n"
+        "    except BlockingIOError:\n"
+        "        print('CONTENDED', file=sys.stderr, flush=True)\n"
+        "        flock(lock, operation)\n"
+        "    else:\n"
+        "        raise AssertionError('The writer did not hold the lock')\n"
+        "if sys.argv[1] == 'run':\n"
+        "    tool.fcntl.flock = check_contention\n"
         f"sys.exit(tool.main(['--cache-dir', {str(cache)!r}]))\n"
     )
     first: Optional[subprocess.Popen[str]] = None
@@ -389,9 +400,10 @@ def test_process_locking_and_publication(
             text=True,
         )
         assert first.stderr is not None
-        assert first.stderr.readline().strip() == "READY"
         assert first.stderr.readline().startswith("Downloading")
         assert first.stderr.readline().strip() == "TRANSPORT"
+        staging_pattern = f".{corpus.tool.ARCHIVE_SHA256}-*"
+        assert list(cache.glob(staging_pattern))
         second = subprocess.Popen(
             [sys.executable, str(runner), "run"],
             stdin=subprocess.DEVNULL,
@@ -400,7 +412,7 @@ def test_process_locking_and_publication(
             text=True,
         )
         assert second.stderr is not None
-        assert second.stderr.readline().strip() == "READY"
+        assert second.stderr.readline().strip() == "CONTENDED"
         if kill_writer:
             first.kill()
             first_out, first_err = first.communicate(timeout=10)
@@ -418,6 +430,7 @@ def test_process_locking_and_publication(
         assert downloads.read_text().splitlines() == ["download"] * (
             2 if kill_writer else 1
         )
+        assert not list(cache.glob(staging_pattern))
     finally:
         for process in (first, second):
             if process is not None:

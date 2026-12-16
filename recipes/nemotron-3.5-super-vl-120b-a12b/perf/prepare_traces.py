@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tarfile
@@ -206,9 +207,14 @@ def prepare_traces(cache_dir: Path) -> Path:
     cache_dir = cache_dir.expanduser().resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     entry = cache_dir / ARCHIVE_SHA256
+    staging_prefix = f".{ARCHIVE_SHA256}-"
     # Keep the lock outside the atomically published directory; never unlink it.
     with (cache_dir / f".{ARCHIVE_SHA256}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # With the lock held, any staging directories for this archive are abandoned.
+        for stale in cache_dir.glob(f"{staging_prefix}*"):
+            if stat.S_ISDIR(stale.lstat().st_mode):
+                shutil.rmtree(stale)
         seeded = entry.exists() or entry.is_symlink()
         if seeded:
             if not stat.S_ISDIR(entry.lstat().st_mode):
@@ -222,9 +228,7 @@ def prepare_traces(cache_dir: Path) -> Path:
                 _verify_complete(entry / "complete")
                 return entry / "complete" / TRACE_DIRNAME
         # A failed/interrupted preparation never exposes an incomplete directory.
-        with tempfile.TemporaryDirectory(
-            prefix=f".{ARCHIVE_SHA256}-", dir=cache_dir
-        ) as tmp:
+        with tempfile.TemporaryDirectory(prefix=staging_prefix, dir=cache_dir) as tmp:
             staging = Path(tmp) / "entry"
             staging.mkdir()
             archive = entry / ARCHIVE_NAME if seeded else staging / ARCHIVE_NAME
