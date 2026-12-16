@@ -288,8 +288,10 @@ pub struct PrefillRouter {
     /// decisions, and is the fallback for the prefill hop -- not its mode. That
     /// lives on [`PrefillBinding::prefill_router_mode`].
     decode_router_mode: RouterMode,
-    /// The decode set publishes `decode_first`: route decode before prefill.
-    decode_first: bool,
+    /// Set when the decode set publishes `decode_first`: route decode before
+    /// prefill. The decode endpoint, whose worker's KV-transfer policy
+    /// constrains the prefill.
+    decode_first: Option<EndpointId>,
     session_affinity_ttl: Option<std::time::Duration>,
     decode_supports_prefill_cancellation: bool,
 
@@ -477,7 +479,7 @@ impl
         if self.is_query_only(&req) {
             return next.generate(context.map(|_| req)).await;
         }
-        if self.decode_first && req.get_annotation_value("query_instance_id").is_none() {
+        if self.decode_first.is_some() && req.get_annotation_value("query_instance_id").is_none() {
             let session_affinity = disaggregated_preflight(&req, &context)?;
             return self
                 .generate_decode_first(req, context, next, session_affinity)

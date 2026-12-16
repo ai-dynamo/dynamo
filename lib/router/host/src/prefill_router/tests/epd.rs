@@ -98,7 +98,7 @@ fn conditional_router(supports_cancellation: bool) -> Arc<PrefillRouter> {
         LoadThresholdHandle::new(Default::default()),
         CancellationToken::new(),
         None,
-        false,
+        None,
     );
     assert!(router.conditional_disagg_enabled());
     router

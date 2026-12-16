@@ -2813,9 +2813,28 @@ impl ModelManager {
             kv_transfer_constraints,
         })
     }
+
+    /// The topology constraints a KV-transfer peer of this worker must satisfy, from its runtime
+    /// config. Fails when its topology is required and cannot be derived.
+    pub fn kv_transfer_constraints(
+        &self,
+        endpoint_id: &EndpointId,
+        worker_id: WorkerId,
+    ) -> anyhow::Result<Option<RoutingConstraints>> {
+        let Some(rx) = self.runtime_configs.get(endpoint_id) else {
+            tracing::debug!(%endpoint_id, worker_id, "no runtime configs for topology routing");
+            return Ok(None);
+        };
+        let configs = rx.borrow();
+        let Some(config) = configs.get(&worker_id) else {
+            kv_transfer_constraints_for_missing_worker(endpoint_id, worker_id, &configs)?;
+            return Ok(None);
+        };
+        kv_transfer_routing_constraints(endpoint_id, worker_id, config)
+    }
 }
 
-/// A selected prefill worker that is missing from the runtime configs has no KV transfer
+/// A selected worker that is missing from the runtime configs has no KV transfer
 /// topology. That fails the request only when some worker requires one.
 fn kv_transfer_constraints_for_missing_worker(
     endpoint_id: &EndpointId,
@@ -2827,18 +2846,18 @@ fn kv_transfer_constraints_for_missing_worker(
         worker_id,
         num_workers = configs.len(),
         worker_ids = ?configs.keys().collect::<Vec<_>>(),
-        "selected prefill worker missing from runtime configs for topology routing"
+        "selected worker missing from runtime configs for topology routing"
     );
     if has_required_kv_transfer_policy(configs) {
         anyhow::bail!(
-            "selected prefill worker {worker_id} missing from runtime configs for endpoint {endpoint_id}; \
+            "selected worker {worker_id} missing from runtime configs for endpoint {endpoint_id}; \
              cannot derive KV transfer topology constraints for required policy"
         );
     }
     Ok(())
 }
 
-/// Build topology routing constraints from a selected prefill worker's metadata.
+/// Build topology routing constraints from a selected worker's metadata.
 fn kv_transfer_routing_constraints(
     endpoint_id: &EndpointId,
     worker_id: WorkerId,
@@ -2849,13 +2868,13 @@ fn kv_transfer_routing_constraints(
             %endpoint_id,
             worker_id,
             topology_domains = ?config.topology_domains,
-            "selected prefill worker has no kv_transfer_domain"
+            "selected worker has no kv_transfer_domain"
         );
         return Ok(None);
     };
     let Some(value) = config.topology_domains.get(domain) else {
         anyhow::bail!(
-            "selected prefill worker {worker_id} configured kv_transfer_domain={domain:?}, \
+            "selected worker {worker_id} configured kv_transfer_domain={domain:?}, \
              but topology_domains does not contain that domain"
         );
     };
@@ -2869,7 +2888,7 @@ fn kv_transfer_routing_constraints(
         Some(KvTransferEnforcement::Preferred) => {
             let Some(weight) = config.kv_transfer_preferred_weight else {
                 anyhow::bail!(
-                    "selected prefill worker {worker_id} configured preferred KV transfer \
+                    "selected worker {worker_id} configured preferred KV transfer \
                      enforcement for domain {domain:?}, but kv_transfer_preferred_weight is missing"
                 );
             };
@@ -2877,7 +2896,7 @@ fn kv_transfer_routing_constraints(
         }
         None => {
             anyhow::bail!(
-                "selected prefill worker {worker_id} configured kv_transfer_domain={domain:?}, \
+                "selected worker {worker_id} configured kv_transfer_domain={domain:?}, \
                  but kv_transfer_enforcement is missing"
             );
         }
@@ -2903,6 +2922,14 @@ impl PrefillEndpointProvider for ModelManager {
         worker_id: WorkerId,
     ) -> anyhow::Result<PrefillWorkerInfo> {
         ModelManager::prefill_worker_info(self, endpoint_id, worker_id)
+    }
+
+    fn kv_transfer_constraints(
+        &self,
+        endpoint_id: &EndpointId,
+        worker_id: WorkerId,
+    ) -> anyhow::Result<Option<RoutingConstraints>> {
+        ModelManager::kv_transfer_constraints(self, endpoint_id, worker_id)
     }
 
     async fn kv_chooser_for_with_policy_and_client(
@@ -3814,8 +3841,42 @@ mod tests {
             .prefill_worker_info(&endpoint_id, missing_worker_id)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("selected prefill worker 99 missing from runtime configs"));
+        assert!(err.contains("selected worker 99 missing from runtime configs"));
         assert!(err.contains("required policy"));
+    }
+
+    #[test]
+    fn kv_transfer_constraints_read_any_endpoints_worker_and_fail_closed_when_missing() {
+        let mm = ModelManager::new();
+        let endpoint_id = EndpointId::from("test.decode.generate");
+        assert!(
+            mm.kv_transfer_constraints(&endpoint_id, 7)
+                .unwrap()
+                .is_none()
+        );
+
+        insert_runtime_configs(
+            &mm,
+            &endpoint_id,
+            HashMap::from([(
+                7,
+                topology_runtime_config(KvTransferEnforcement::Required, None),
+            )]),
+        );
+        let constraints = mm
+            .kv_transfer_constraints(&endpoint_id, 7)
+            .unwrap()
+            .unwrap();
+        assert!(
+            constraints
+                .required_taints
+                .contains("dynamo.topology/zone=us-east-1a")
+        );
+        let err = mm
+            .kv_transfer_constraints(&endpoint_id, 99)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("selected worker 99 missing from runtime configs"));
     }
 
     // -- CRUD delegation tests --

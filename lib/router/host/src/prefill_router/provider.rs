@@ -75,6 +75,14 @@ pub trait PrefillEndpointProvider: Send + Sync {
         worker_id: WorkerId,
     ) -> anyhow::Result<PrefillWorkerInfo>;
 
+    /// The topology constraints a KV-transfer peer of this worker on any endpoint must satisfy.
+    /// Fails when the worker's KV transfer topology is required and cannot be derived.
+    fn kv_transfer_constraints(
+        &self,
+        endpoint_id: &EndpointId,
+        worker_id: WorkerId,
+    ) -> anyhow::Result<Option<RoutingConstraints>>;
+
     /// Build the `KvRouter` of the worker set behind `args.client`.
     async fn kv_chooser_for_with_policy_and_client(
         &self,
@@ -87,6 +95,21 @@ pub trait PrefillEndpointProvider: Send + Sync {
 #[derive(Default)]
 pub(crate) struct TestEndpointProvider {
     configs: parking_lot::Mutex<std::collections::HashMap<EndpointId, RuntimeConfigWatch>>,
+    /// KV-transfer constraints of every worker on an endpoint; `Err` fails the lookup.
+    kv_transfer: parking_lot::Mutex<
+        std::collections::HashMap<EndpointId, Result<RoutingConstraints, String>>,
+    >,
+}
+
+#[cfg(test)]
+impl TestEndpointProvider {
+    pub(crate) fn set_kv_transfer(
+        &self,
+        endpoint: EndpointId,
+        constraints: Result<RoutingConstraints, String>,
+    ) {
+        self.kv_transfer.lock().insert(endpoint, constraints);
+    }
 }
 
 #[cfg(test)]
@@ -119,20 +142,37 @@ impl PrefillEndpointProvider for TestEndpointProvider {
         worker: WorkerId,
     ) -> anyhow::Result<PrefillWorkerInfo> {
         use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
-        let configs = self.configs.lock();
-        let Some(configs) = configs.get(endpoint) else {
-            return Ok(PrefillWorkerInfo::default());
-        };
-        let configs = configs.borrow();
-        Ok(configs
-            .get(&worker)
-            .map_or_else(PrefillWorkerInfo::default, |config| PrefillWorkerInfo {
-                disaggregated_endpoint: config.disaggregated_endpoint.clone(),
-                data_parallel_size: Some(config.data_parallel_size),
-                supports_cancel_anytime: config
-                    .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
-                kv_transfer_constraints: None,
-            }))
+        let mut info = self
+            .configs
+            .lock()
+            .get(endpoint)
+            .and_then(|configs| {
+                configs
+                    .borrow()
+                    .get(&worker)
+                    .map(|config| PrefillWorkerInfo {
+                        disaggregated_endpoint: config.disaggregated_endpoint.clone(),
+                        data_parallel_size: Some(config.data_parallel_size),
+                        supports_cancel_anytime: config
+                            .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+                        kv_transfer_constraints: None,
+                    })
+            })
+            .unwrap_or_default();
+        info.kv_transfer_constraints = self.kv_transfer_constraints(endpoint, worker)?;
+        Ok(info)
+    }
+
+    fn kv_transfer_constraints(
+        &self,
+        endpoint: &EndpointId,
+        _worker: WorkerId,
+    ) -> anyhow::Result<Option<RoutingConstraints>> {
+        match self.kv_transfer.lock().get(endpoint) {
+            None => Ok(None),
+            Some(Ok(constraints)) => Ok(Some(constraints.clone())),
+            Some(Err(error)) => Err(anyhow::anyhow!("{error}")),
+        }
     }
 
     async fn kv_chooser_for_with_policy_and_client(

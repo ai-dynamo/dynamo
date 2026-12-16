@@ -25,7 +25,7 @@ use super::{
     ActivationSnapshot, PrefillBinding, PrefillError, PrefillRouter, PrefillTask,
     build_decode_router_override, cancellation,
     handoff::{end_decode, stop_decode},
-    prefill_activation_pending_error,
+    merge_decode_topology_constraints, prefill_activation_pending_error,
 };
 use crate::routing_host::PrefillDispatch;
 use dynamo_frontend_protocols::{
@@ -39,6 +39,7 @@ use dynamo_frontend_protocols::{
         preprocessor::DecodeAdmission,
     },
 };
+use dynamo_scheduler::host::RoutingConstraints;
 
 impl PrefillRouter {
     pub(super) async fn generate_decode_first(
@@ -82,6 +83,11 @@ impl PrefillRouter {
                 prefill_request.decode_admission = Some(DecodeAdmission {
                     disaggregated_params,
                 });
+                // KV flows prefill -> decode, so prefill selection honors decode's domain
+                let decode_constraints = self.decode_kv_transfer_constraints(&tracker)?;
+                if let Some(constraints) = decode_constraints.clone() {
+                    merge_decode_topology_constraints(&mut prefill_request, constraints);
+                }
                 let endpoint_id = &binding.endpoint_id;
                 let PrefillDispatch {
                     stream: prefill,
@@ -95,6 +101,10 @@ impl PrefillRouter {
                         |request, target| {
                             let prepared =
                                 self.prepare_prefill_dispatch(request, target, endpoint_id)?;
+                            check_kv_transfer_domains(
+                                prepared.topology_constraints.as_ref(),
+                                decode_constraints.as_ref(),
+                            )?;
                             if let Some(guard) = cancellation::arm_for(
                                 prepared.supports_cancel_anytime,
                                 self.decode_supports_prefill_cancellation,
@@ -125,12 +135,47 @@ impl PrefillRouter {
         .await
     }
 
+    /// The KV-transfer constraints of the decode worker this attempt was routed to, if known.
+    fn decode_kv_transfer_constraints(
+        &self,
+        tracker: &RequestTracker,
+    ) -> Result<Option<RoutingConstraints>> {
+        let (Some(endpoint_id), Some(worker_id)) =
+            (self.decode_first.as_ref(), tracker.decode_worker_id())
+        else {
+            return Ok(None);
+        };
+        self.provider
+            .kv_transfer_constraints(endpoint_id, worker_id)
+    }
+
     fn active_binding(&self) -> Option<Arc<PrefillBinding>> {
         match self.activation_snapshot() {
             ActivationSnapshot::Active(binding) => Some(binding),
             ActivationSnapshot::Pending | ActivationSnapshot::Untargeted => None,
         }
     }
+}
+
+/// Refuses a prefill worker whose required KV-transfer domain differs from decode's: a prefill
+/// set whose selection ignores routing constraints, or an unknown decode worker, would otherwise
+/// pair workers across domains.
+fn check_kv_transfer_domains(
+    prefill: Option<&RoutingConstraints>,
+    decode: Option<&RoutingConstraints>,
+) -> Result<()> {
+    let required = |constraints: Option<&RoutingConstraints>| {
+        constraints
+            .map(|constraints| constraints.required_taints.clone())
+            .unwrap_or_default()
+    };
+    let (prefill, decode) = (required(prefill), required(decode));
+    if prefill != decode {
+        anyhow::bail!(
+            "prefill worker requires KV-transfer topology {prefill:?}, decode worker requires {decode:?}"
+        );
+    }
+    Ok(())
 }
 
 /// The prefill's context, as `independent_prefill_context` makes it but under
@@ -330,6 +375,7 @@ mod tests {
         worker_set_target::WorkerSetTargetId,
     };
     use dynamo_frontend_protocols::request_state::migration::MigrationState;
+    use dynamo_runtime::protocols::EndpointId;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         component::Instance,
@@ -855,6 +901,9 @@ mod tests {
         }
     }
 
+    /// The worker id a routed decode records in the request's tracker.
+    const DECODE_WORKER_ID: u64 = 1;
+
     struct DecodeWorker(Legs);
 
     #[async_trait]
@@ -866,6 +915,9 @@ mod tests {
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
             let (request, context) = request.into_parts();
+            if let Some(tracker) = request.tracker.as_ref() {
+                tracker.record_worker(DECODE_WORKER_ID, None, "decode");
+            }
             self.0.record("decode", context.id(), request);
             let outputs = [
                 admission(),
@@ -957,18 +1009,56 @@ mod tests {
     }
 
     async fn active_router(decode_first: bool, legs: &Legs) -> Arc<PrefillRouter> {
-        let mut router = PrefillRouter::disabled(
+        active_router_with(
             Arc::new(TestEndpointProvider::default()),
-            RouterMode::RoundRobin,
-            None,
-        );
-        Arc::get_mut(&mut router).unwrap().decode_first = decode_first;
+            decode_first,
+            legs,
+        )
+        .await
+    }
+
+    async fn active_router_with(
+        provider: Arc<TestEndpointProvider>,
+        decode_first: bool,
+        legs: &Legs,
+    ) -> Arc<PrefillRouter> {
+        let mut router = PrefillRouter::disabled(provider, RouterMode::RoundRobin, None);
+        Arc::get_mut(&mut router).unwrap().decode_first =
+            decode_first.then(|| EndpointId::from(DECODE_ENDPOINT));
         router
             .binding
             .store(Some(prefill_binding(legs.clone()).await));
         router
             .lifecycle
             .store(PrefillLifecycleState::Active as u8, Ordering::Release);
+        router
+    }
+
+    const DECODE_ENDPOINT: &str = "test.decode.generate";
+
+    fn required(taint: &str) -> RoutingConstraints {
+        RoutingConstraints {
+            required_taints: [taint.to_string()].into(),
+            ..Default::default()
+        }
+    }
+
+    /// A decode-first router whose decode worker and prefill workers have
+    /// the given KV-transfer constraints.
+    async fn topology_router(
+        decode: Option<Result<RoutingConstraints, String>>,
+        prefill: Option<RoutingConstraints>,
+        legs: &Legs,
+    ) -> Arc<PrefillRouter> {
+        let provider = Arc::new(TestEndpointProvider::default());
+        let router = active_router_with(provider.clone(), true, legs).await;
+        if let Some(decode) = decode {
+            provider.set_kv_transfer(EndpointId::from(DECODE_ENDPOINT), decode);
+        }
+        if let Some(prefill) = prefill {
+            let binding = router.binding.load_full().unwrap();
+            provider.set_kv_transfer(binding.endpoint_id.clone(), Ok(prefill));
+        }
         router
     }
 
@@ -1036,6 +1126,115 @@ mod tests {
             prefill_id.starts_with(&format!("{decode_id}-")),
             "{prefill_id}"
         );
+    }
+
+    #[tokio::test]
+    async fn decode_first_constrains_the_prefill_to_decodes_transfer_domain() {
+        let legs = Legs::default();
+        let mut decode = required("dynamo.topology/zone=zone-b");
+        decode
+            .preferred_taints
+            .insert("dynamo.topology/rack=rack-1".to_string(), 0.5);
+        let router = topology_router(
+            Some(Ok(decode)),
+            Some(required("dynamo.topology/zone=zone-b")),
+            &legs,
+        )
+        .await;
+        let mut request = incoming();
+        request.routing_mut().routing_constraints = Some(required("client"));
+        let output =
+            within(router.generate(SingleIn::new(request), Arc::new(DecodeWorker(legs.clone()))))
+                .await
+                .unwrap();
+        assert_eq!(within(token_ids(output)).await, vec![vec![7], vec![]]);
+
+        let legs = legs.0.lock().unwrap();
+        let (_, _, decode) = &legs[0];
+        let (_, _, prefill) = &legs[1];
+        assert_eq!(
+            decode.routing.as_ref().unwrap().routing_constraints,
+            Some(required("client"))
+        );
+        let constraints = prefill
+            .routing
+            .as_ref()
+            .unwrap()
+            .routing_constraints
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            constraints.required_taints,
+            [
+                "client".to_string(),
+                "dynamo.topology/zone=zone-b".to_string()
+            ]
+            .into()
+        );
+        assert_eq!(
+            constraints.preferred_taints,
+            [("dynamo.topology/rack=rack-1".to_string(), 0.5)].into()
+        );
+    }
+
+    /// A prefill worker outside decode's transfer domain, or a decode whose
+    /// domain can't be read, fails the request before the prefill dispatches,
+    /// and ends decode.
+    #[tokio::test]
+    async fn decode_first_refuses_a_prefill_outside_decodes_transfer_domain() {
+        let zone_a = || required("dynamo.topology/zone=zone-a");
+        let zone_b = || required("dynamo.topology/zone=zone-b");
+        let cases = [
+            (
+                "cross-domain",
+                Some(Ok(zone_b())),
+                Some(zone_a()),
+                "KV-transfer topology",
+            ),
+            (
+                "unknown decode domain",
+                None,
+                Some(zone_a()),
+                "KV-transfer topology",
+            ),
+            (
+                "decode lookup fails",
+                Some(Err("decode worker missing".to_string())),
+                None,
+                "decode worker missing",
+            ),
+        ];
+        for (case, decode, prefill, expected) in cases {
+            let legs = Legs::default();
+            let router = topology_router(decode, prefill, &legs).await;
+            let request = SingleIn::new(incoming());
+            let request_context = request.context();
+            let error = match within(router.generate(request, Arc::new(DecodeWorker(legs.clone()))))
+                .await
+            {
+                Ok(output) => within(handoff_failure(Ok(output))).await,
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains(expected), "{case}: {error}");
+            let order: Vec<_> = legs
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(leg, ..)| *leg)
+                .collect();
+            assert_eq!(order, ["decode"], "{case}");
+            assert!(request_context.is_stopped(), "{case}");
+        }
+    }
+
+    #[test]
+    fn matching_kv_transfer_domains_pass_the_check() {
+        let zone_a = required("dynamo.topology/zone=zone-a");
+        check_kv_transfer_domains(None, None).unwrap();
+        check_kv_transfer_domains(Some(&RoutingConstraints::default()), None).unwrap();
+        check_kv_transfer_domains(Some(&zone_a), Some(&zone_a)).unwrap();
+        check_kv_transfer_domains(None, Some(&zone_a)).unwrap_err();
     }
 
     #[tokio::test]
@@ -1360,7 +1559,7 @@ mod tests {
                 LoadThresholdHandle::new(Default::default()),
                 frontend_runtime.child_token(),
                 None,
-                true,
+                Some(frontend_workers.endpoint("decode").id()),
             );
             let (_admissions, admitted_ids) = watch::channel(ids("prefill"));
             router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {

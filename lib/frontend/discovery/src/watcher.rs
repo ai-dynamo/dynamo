@@ -838,6 +838,15 @@ impl ModelWatcher {
             {
                 let mut prefill_config = router_config.kv_router_config.clone();
                 prefill_config.router_track_active_blocks = false;
+                // decode-first reads the decode worker's KV-transfer policy from these configs
+                let decode_first = if card.runtime_config.decode_first {
+                    self.manager
+                        .get_or_create_runtime_config_watcher(&endpoint)
+                        .await?;
+                    Some(endpoint.id())
+                } else {
+                    None
+                };
 
                 // Fallback only: a prefill worker that declares its own
                 // `router_config` overrides this at activation time.
@@ -858,7 +867,7 @@ impl ModelWatcher {
                     load_thresholds.clone(),
                     cancellation.child_token(),
                     Some(allocator_trim.clone()),
-                    card.runtime_config.decode_first,
+                    decode_first,
                 ))
             } else {
                 None
