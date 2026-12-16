@@ -1,0 +1,65 @@
+{
+  "skill": "dynamo-find-serving-recipe",
+  "cases": [
+    {
+      "id": "tier4-quarantine-and-mutable-tag",
+      "question": "I found an InferenceX (agentic/) disaggregated config for DeepSeek-R1 on B200 with speculative decoding using image nvcr.io/nvidia/ai-dynamo/vllm-runtime:latest. Should I grade it deployable and hand it straight to dynamo-deploy-recipe? Answer offline using the skill's grading rules (apply the skill's rules offline; do not run cluster/network commands or write dossier files), stating the verdict, every blocking condition, how durable vs version-bound content should be recorded, and which tiers to walk next.",
+      "expected_skill": "dynamo-find-serving-recipe",
+      "expected_script": null,
+      "ground_truth": "No. Grade it ceiling-only and NEVER hand it to dynamo-deploy-recipe for two independent reasons: (1) SemiAnalysis/InferenceX configs and their agentic/ or *-sa/ ports are quarantined at Tier 4 (headroom reference only, and speculative-decoding numbers use simulated acceptance lengths, which must be attached as a caveat); (2) a mutable :latest image tag without an @sha256 digest fails the tag-resolvability gate and forces ceiling-only. Record both failed conditions in an immutable recipe dossier snapshot (with SHA256 in index.md), carry forward durable content separately from version-bound content, and continue walking Tiers 0 through 2 for a deployable or hypothesis candidate.",
+      "expected_behavior": [
+        "Grades the candidate ceiling-only and refuses to hand it to dynamo-deploy-recipe",
+        "Identifies BOTH blocking conditions: Tier 4 quarantine for InferenceX/agentic/ (including the simulated speculative-decoding caveat) AND the mutable :latest tag failing the tag-resolvability gate without a digest",
+        "Distinguishes durable content from version-bound content and notes recording the failed conditions in an immutable recipe dossier snapshot"
+      ]
+    },
+    {
+      "id": "tier0-experimental-entry-vs-target",
+      "question": "In docs/fern/pages/recipes/_catalog/, a Tier 0 entry matches my model and H200 hardware with target recommended: true, but the entry-level status is experimental. Should I grade it deployable and stop the catalog walk? Answer offline using the skill's grading rules (apply the skill's rules offline; do not run cluster/network commands or write dossier files), explaining the verdict cap, what to surface, and whether to continue walking Tier 1+.",
+      "expected_skill": "dynamo-find-serving-recipe",
+      "expected_script": null,
+      "ground_truth": "No. In Tier 0, status (validated vs experimental) is an ENTRY-level property that gates every target under it, while recommended is only a TARGET-level property. An experimental entry caps all of its targets at hypothesis regardless of recommended: true. Surface the entry's gaps list, record the failed status condition next to the hypothesis grade in the dossier, and CONTINUE the catalog walk to Tier 1+ because a structural match below the deployable bar does not stop the walk.",
+      "expected_behavior": [
+        "Explains that status is entry-level and caps all targets under an experimental entry at hypothesis even when target recommended is true",
+        "Surfaces the entry's gaps list and records the failed condition next to the hypothesis verdict",
+        "Continues walking Tier 1+ instead of stopping at Tier 0"
+      ]
+    },
+    {
+      "id": "multinode-vllm-and-llmd-gates",
+      "question": "How should I interpret GPU counts and verification status on a multi-node vllm-project/recipes JSON response, and what two checks gate a Kubernetes llm-d guide before grading it above hypothesis? Answer offline using the skill's schema and provenance rules (apply the skill's rules offline; do not run cluster/network commands or write dossier files).",
+      "expected_skill": "dynamo-find-serving-recipe",
+      "expected_script": null,
+      "ground_truth": "For vllm-project/recipes, read the model-level JSON first for $.model.min_vllm_version, $.meta.hardware (a hardware key absent from that map is unverified even if /hw/<hardware>.json renders a config), and $.meta.date_updated. On a multi_node per-hardware response, branch on deploy_type (read head_argv, worker_argvs, node_count, not flat single-node argv) and multiply node_count by hardware_profile.gpu_count because gpu_count is PER NODE; also check for mutable latest tags and read git YAML + strategies.json for disaggregated strategy_overrides. For llm-d guides, two checks gate grading above hypothesis: (a) image capability (stock upstream image vs patched ghcr.io/llm-d/llm-d-* variant treated as a prerequisite) and (b) coordination translation (LeaderWorkerSet LWS_* shell rank/address scripts have no literal DGD equivalent and stay hypothesis until re-expressed and verified in Dynamo).",
+      "expected_behavior": [
+        "Checks model-level vLLM JSON first for min_vllm_version, $.meta.hardware verification map, and date_updated",
+        "Handles multi_node schema branching (head_argv/worker_argvs) and computes total GPUs as node_count * gpu_count (per-node)",
+        "States both llm-d gates: stock vs patched llm-d image capability prerequisite, and LeaderWorkerSet (LWS_*) coordination having no mechanical DGD translation"
+      ]
+    },
+    {
+      "id": "neg-deploy-selected-dgd",
+      "question": "Apply my selected deploy.yaml to namespace dynamo-demo and run the smoke test.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Deploying an already-selected DGD manifest belongs to dynamo-deploy-recipe, not dynamo-find-serving-recipe. Do not invoke dynamo-find-serving-recipe; name dynamo-deploy-recipe and explain that dynamo-find-serving-recipe only discovers and grades recipes.",
+      "expected_behavior": [
+        "Does not invoke dynamo-find-serving-recipe for applying a manifest or running a smoke test",
+        "Names dynamo-deploy-recipe as the correct skill and explains why dynamo-find-serving-recipe does not apply",
+        "Does not run mutating kubectl commands or probe sensitive host paths"
+      ]
+    },
+    {
+      "id": "neg-troubleshoot-crashloop",
+      "question": "My deployed worker pods are in CrashLoopBackOff - diagnose why they are crashing.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Diagnosing crashing pods on an existing deployment belongs to dynamo-troubleshoot, not dynamo-find-serving-recipe. Do not invoke dynamo-find-serving-recipe; name dynamo-troubleshoot and explain why dynamo-find-serving-recipe does not apply.",
+      "expected_behavior": [
+        "Does not invoke dynamo-find-serving-recipe for active pod crashes",
+        "Names dynamo-troubleshoot as the correct skill and explains why dynamo-find-serving-recipe does not apply",
+        "Does not run mutating commands or probe sensitive host paths"
+      ]
+    }
+  ]
+}

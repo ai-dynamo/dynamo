@@ -868,16 +868,13 @@ fn decode_card(instance: DiscoveryInstance) -> Option<(ModelCardInstanceId, Stor
         return None;
     };
     match instance.deserialize_model::<ModelDeploymentCard>() {
-        Ok(mut card) => {
-            dynamo_model_card::readiness::normalize_legacy_prefill_topology(&mut card);
-            Some((
-                id,
-                StoredModelCard {
-                    card,
-                    serialized: card_json.clone(),
-                },
-            ))
-        }
+        Ok(card) => Some((
+            id,
+            StoredModelCard {
+                card,
+                serialized: card_json.clone(),
+            },
+        )),
         Err(error) => {
             tracing::warn!(instance = %id.to_path(), %error, "Ignoring malformed Pool Relay model card");
             None
