@@ -274,7 +274,12 @@ class _TextPrefill:
         self._committed = False
         self._updated = asyncio.Event()
         self.task: asyncio.Task[HeldTextRequest | None] = asyncio.create_task(
-            factory(messages, self.updates(), tool_options or {})
+            factory(
+                messages,
+                self.updates(),
+                tool_options or {},
+                lambda: self._committed,
+            )
         )
 
     async def updates(self) -> AsyncGenerator[str, None]:
@@ -347,6 +352,7 @@ class RealtimeTextHandler:
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         default_chat_template_kwargs: dict[str, Any] | None = None,
+        output_token_limit: int | None = None,
     ) -> "RealtimeTextHandler":
         validate_vllm_parsers(tool_parser, reasoning_parser)
         chat_completion, text_prefill = build_realtime_text_factories(
@@ -357,6 +363,7 @@ class RealtimeTextHandler:
             tool_parser=tool_parser,
             reasoning_parser=reasoning_parser,
             default_chat_template_kwargs=default_chat_template_kwargs,
+            output_token_limit=output_token_limit,
         )
         return cls(
             model_name=model_name,

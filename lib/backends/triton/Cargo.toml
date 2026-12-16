@@ -17,7 +17,6 @@ dynamo-llm = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-protocols = { workspace = true }
-dynamo-sidecar-common = { workspace = true }
 
 async-stream = { workspace = true }
 async-trait = { workspace = true }

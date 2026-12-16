@@ -1,19 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Command-line flags for a gRPC sidecar: [`GrpcTransportArgs`] and
+//! [`SidecarArgs`], which flattens the worker flags
+//! ([`dynamo_backend_common::CommonArgs`]) with the engine endpoint and the
+//! transport settings.
+
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use clap::Args;
-use dynamo_backend_common::error::invalid_argument;
-use dynamo_backend_common::{CommonArgs, DynamoError};
-
-use crate::GrpcEndpoint;
-
-const DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
-const DEFAULT_GRPC_RETRY_INTERVAL_SECS: u64 = 1;
-const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
+use dynamo_backend_common::CommonArgs;
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 
 fn parse_grpc_endpoint(raw: &str) -> Result<GrpcEndpoint, String> {
     GrpcEndpoint::parse(raw, "--grpc-endpoint").map_err(|error| error.to_string())
@@ -29,7 +27,7 @@ pub struct GrpcTransportArgs {
     #[arg(
         long = "grpc-connections",
         env = "DYN_SIDECAR_GRPC_CONNECTIONS",
-        default_value_t = DEFAULT_GRPC_CONNECTIONS
+        default_value_t = GrpcTransportConfig::default().connections
     )]
     pub grpc_connections: NonZeroUsize,
 
@@ -37,7 +35,7 @@ pub struct GrpcTransportArgs {
     #[arg(
         long = "grpc-connect-attempt-timeout-secs",
         env = "DYN_SIDECAR_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS",
-        default_value_t = DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS,
+        default_value_t = GrpcTransportConfig::default().connect_attempt_timeout.as_secs(),
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub grpc_connect_attempt_timeout_secs: u64,
@@ -46,7 +44,7 @@ pub struct GrpcTransportArgs {
     #[arg(
         long = "grpc-retry-interval-secs",
         env = "DYN_SIDECAR_GRPC_RETRY_INTERVAL_SECS",
-        default_value_t = DEFAULT_GRPC_RETRY_INTERVAL_SECS,
+        default_value_t = GrpcTransportConfig::default().retry_interval.as_secs(),
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub grpc_retry_interval_secs: u64,
@@ -55,7 +53,7 @@ pub struct GrpcTransportArgs {
     #[arg(
         long = "grpc-startup-deadline-secs",
         env = "DYN_SIDECAR_GRPC_STARTUP_DEADLINE_SECS",
-        default_value_t = DEFAULT_GRPC_STARTUP_DEADLINE_SECS,
+        default_value_t = GrpcTransportConfig::default().startup_deadline.as_secs(),
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub grpc_startup_deadline_secs: u64,
@@ -91,50 +89,6 @@ pub struct SidecarArgs {
     pub grpc: GrpcTransportArgs,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct GrpcTransportConfig {
-    pub connections: NonZeroUsize,
-    pub connect_attempt_timeout: Duration,
-    pub retry_interval: Duration,
-    pub startup_deadline: Duration,
-}
-
-impl GrpcTransportConfig {
-    /// Reject a zero retry interval, connect-attempt timeout or startup
-    /// deadline, which the sidecar's flags cannot produce and a typed caller
-    /// can; and a startup deadline the clock cannot represent. A zero retry
-    /// interval would retry without a pause until the startup deadline. A zero
-    /// connect-attempt timeout leaves each TCP connect a race against an
-    /// immediate timer, and is also the engines' Abort and health-watch
-    /// timeout.
-    pub fn validate(&self) -> Result<(), DynamoError> {
-        for (field, value) in [
-            ("retry_interval", self.retry_interval),
-            ("connect_attempt_timeout", self.connect_attempt_timeout),
-            ("startup_deadline", self.startup_deadline),
-        ] {
-            if value.is_zero() {
-                return Err(invalid_argument(format!(
-                    "`transport.{field}` must be greater than zero"
-                )));
-            }
-        }
-        crate::startup_deadline(self.startup_deadline)?;
-        Ok(())
-    }
-}
-
-impl Default for GrpcTransportConfig {
-    fn default() -> Self {
-        Self {
-            connections: DEFAULT_GRPC_CONNECTIONS,
-            connect_attempt_timeout: Duration::from_secs(DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS),
-            retry_interval: Duration::from_secs(DEFAULT_GRPC_RETRY_INTERVAL_SECS),
-            startup_deadline: Duration::from_secs(DEFAULT_GRPC_STARTUP_DEADLINE_SECS),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -150,39 +104,6 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_duration_is_rejected() {
-        GrpcTransportConfig::default().validate().unwrap();
-        let zero = Duration::ZERO;
-        let defaults = GrpcTransportConfig::default();
-        for (field, config) in [
-            (
-                "retry_interval",
-                GrpcTransportConfig {
-                    retry_interval: zero,
-                    ..defaults
-                },
-            ),
-            (
-                "connect_attempt_timeout",
-                GrpcTransportConfig {
-                    connect_attempt_timeout: zero,
-                    ..defaults
-                },
-            ),
-            (
-                "startup_deadline",
-                GrpcTransportConfig {
-                    startup_deadline: zero,
-                    ..defaults
-                },
-            ),
-        ] {
-            let error = config.validate().unwrap_err();
-            assert!(error.to_string().contains(field), "{field}: {error}");
-        }
-    }
-
-    #[test]
     fn parses_defaults_and_overrides() {
         let defaults = TestArgs::try_parse_from(["test", "--grpc-endpoint", "127.0.0.1:50051"])
             .expect("parse defaults");
@@ -191,6 +112,15 @@ mod tests {
         assert_eq!(config.connect_attempt_timeout, Duration::from_secs(30));
         assert_eq!(config.retry_interval, Duration::from_secs(1));
         assert_eq!(config.startup_deadline, Duration::from_secs(1800));
+        // The flags are whole seconds, so each default must survive `as_secs()`.
+        let expected = GrpcTransportConfig::default();
+        assert_eq!(config.connections, expected.connections);
+        assert_eq!(
+            config.connect_attempt_timeout,
+            expected.connect_attempt_timeout
+        );
+        assert_eq!(config.retry_interval, expected.retry_interval);
+        assert_eq!(config.startup_deadline, expected.startup_deadline);
 
         let overrides = TestArgs::try_parse_from([
             "test",

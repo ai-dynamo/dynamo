@@ -30,7 +30,7 @@ fn load_card(dir: &Path, backend: TokenizerBackend) -> anyhow::Result<ModelDeplo
 fn model_card_tokenizer_cache_reuses_only_matching_identities() -> anyhow::Result<()> {
     temp_env::with_vars(CACHE_ENV, || -> anyhow::Result<()> {
         let model_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/TinyLlama_v1.1");
+            .join("../frontend/llm/tests/data/sample-models/TinyLlama_v1.1");
         let card = load_card(&model_dir, TokenizerBackend::Default)?;
         let cached = TOKENIZER_CACHE_CACHED_TOKENS_TOTAL.with_label_values(&[&card.display_name]);
         let uncached =
@@ -102,7 +102,7 @@ fn model_card_tokenizer_cache_reuses_only_matching_identities() -> anyhow::Resul
 fn model_card_tokenizer_ignores_truncation_and_padding() -> anyhow::Result<()> {
     temp_env::with_vars(CACHE_ENV, || -> anyhow::Result<()> {
         let model_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/TinyLlama_v1.1");
+            .join("../frontend/llm/tests/data/sample-models/TinyLlama_v1.1");
         let temp = tempfile::tempdir()?;
         for entry in std::fs::read_dir(&model_dir)? {
             let entry = entry?;

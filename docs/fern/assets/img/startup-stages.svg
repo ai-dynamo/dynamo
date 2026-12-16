@@ -1,0 +1,94 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 640" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">What a new worker does before it serves, and what shortens each stage</title>
+<desc id="dyo-desc">Top row, the four stages of a worker&#x27;s startup: get the model files from the hub, load the weights from storage into GPU memory, initialize the engine (CUDA, KV cache, kernels and graphs), then register with Dynamo and serve. Below, the tools that shorten them. Model Express covers the first two stages: one download for the cluster, and weights copied from a running replica&#x27;s GPU. Fast loaders and storage layout shorten the weight load. GPU Memory Service lets a worker on the same GPU import weights that are already in GPU memory. Dynamo Snapshot covers the first three stages by restoring an already initialized worker.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<rect x="20" y="60" width="185" height="100" class="dyo-pool"/>
+<text x="112.5" y="102.3" text-anchor="middle" class="t-name">Get files</text>
+<text x="112.5" y="130.3" text-anchor="middle" class="t-sub">Hub to storage</text>
+<circle cx="112.5" cy="60" r="15" class="dyo-step"/>
+<text x="112.5" y="66" text-anchor="middle" class="t-step">1</text>
+<rect x="225" y="60" width="185" height="100" class="dyo-pool"/>
+<text x="317.5" y="102.3" text-anchor="middle" class="t-name">Load weights</text>
+<text x="317.5" y="130.3" text-anchor="middle" class="t-sub">Storage to GPU</text>
+<circle cx="317.5" cy="60" r="15" class="dyo-step"/>
+<text x="317.5" y="66" text-anchor="middle" class="t-step">2</text>
+<rect x="430" y="60" width="185" height="100" class="dyo-pool"/>
+<text x="522.5" y="102.3" text-anchor="middle" class="t-name">Initialize</text>
+<text x="522.5" y="130.3" text-anchor="middle" class="t-sub">CUDA, KV, graphs</text>
+<circle cx="522.5" cy="60" r="15" class="dyo-step"/>
+<text x="522.5" y="66" text-anchor="middle" class="t-step">3</text>
+<rect x="635" y="60" width="185" height="100" class="dyo-pool"/>
+<text x="727.5" y="102.3" text-anchor="middle" class="t-name">Serve</text>
+<text x="727.5" y="130.3" text-anchor="middle" class="t-sub">Register with Dynamo</text>
+<circle cx="727.5" cy="60" r="15" class="dyo-step"/>
+<text x="727.5" y="66" text-anchor="middle" class="t-step">4</text>
+<polyline points="207,110 223,110" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="412,110 428,110" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="617,110 633,110" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="20" y="215" text-anchor="start" class="t-section">WHAT SHORTENS EACH STAGE</text>
+<rect x="20" y="235" width="390" height="70" class="dyo-gbox"/>
+<text x="215" y="262.3" text-anchor="middle" class="t-gname">MODEL EXPRESS</text>
+<text x="215" y="290.3" text-anchor="middle" class="t-sub">One download; weights from a peer GPU</text>
+<rect x="225" y="325" width="185" height="70" class="dyo-nbox"/>
+<text x="317.5" y="352.3" text-anchor="middle" class="t-name">Fast loaders</text>
+<text x="317.5" y="380.3" text-anchor="middle" class="t-sub">Concurrent reads</text>
+<rect x="225" y="415" width="185" height="70" class="dyo-gbox"/>
+<text x="317.5" y="442.3" text-anchor="middle" class="t-gname">GPU MEMORY SVC</text>
+<text x="317.5" y="470.3" text-anchor="middle" class="t-sub">Same-GPU import</text>
+<rect x="20" y="505" width="595" height="70" class="dyo-gbox"/>
+<text x="317.5" y="532.3" text-anchor="middle" class="t-gname">DYNAMO SNAPSHOT</text>
+<text x="317.5" y="560.3" text-anchor="middle" class="t-sub">Restores an initialized worker (experimental)</text>
+<text x="420" y="620" text-anchor="middle" class="t-label">Snapshot also skips stages 1 and 2: the restored process already holds its weights.</text>
+</svg>

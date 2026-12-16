@@ -3,10 +3,10 @@
 
 use async_trait::async_trait;
 use dynamo_backend_common::error::invalid_argument;
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{DynamoError, EngineConfig, GenerateContext, RawEngine, WorkerConfig};
 use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::tensor_model::TensorModelConfig;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::stream::BoxStream;
 
 use crate::client::TritonClient;
@@ -41,9 +41,7 @@ impl TritonEngineOptions {
     pub fn validate(&self) -> Result<(), DynamoError> {
         self.transport.validate()?;
         if self.grpc_endpoint.is_none() && self.http_endpoint.is_none() {
-            return Err(invalid_argument(
-                "at least one of `grpc_endpoint` and `http_endpoint` is required (`--grpc` and `--http` on the sidecar)",
-            ));
+            return Err(no_endpoint());
         }
         if let Some(model) = self
             .classify_models
@@ -71,6 +69,12 @@ impl TritonEngineOptions {
     pub(crate) fn text_models(&self) -> impl Iterator<Item = &String> {
         self.classify_models.iter().chain(&self.embeddings_models)
     }
+}
+
+pub(crate) fn no_endpoint() -> DynamoError {
+    invalid_argument(
+        "at least one of `grpc_endpoint` and `http_endpoint` is required (`--grpc` and `--http` on the sidecar)",
+    )
 }
 
 /// Endpoint a Triton model is served through.
@@ -149,7 +153,7 @@ impl RawEngine for TritonModelEngine {
             match response.and_then(from_triton_response) {
                 Ok(response) => match serde_json::to_value(response) {
                     Ok(response) => yield Ok(response),
-                    Err(error) => yield Err(dynamo_sidecar_common::protocol_error(
+                    Err(error) => yield Err(dynamo_backend_common::transport::protocol_error(
                         "Triton",
                         format!("could not serialize Triton response: {error}")
                     )),
@@ -217,14 +221,16 @@ mod tests {
             "{error}"
         );
 
-        options.grpc_endpoint =
-            Some(dynamo_sidecar_common::GrpcEndpoint::parse("localhost:8001", "test").unwrap());
+        options.grpc_endpoint = Some(
+            dynamo_backend_common::transport::GrpcEndpoint::parse("localhost:8001", "test")
+                .unwrap(),
+        );
         options.validate().unwrap();
 
         options.transport.retry_interval = std::time::Duration::ZERO;
         let error = options.validate().unwrap_err().to_string();
         assert!(error.contains("retry_interval"), "{error}");
-        options.transport = dynamo_sidecar_common::GrpcTransportConfig::default();
+        options.transport = dynamo_backend_common::transport::GrpcTransportConfig::default();
 
         options.classify_models = vec!["a".to_string(), "b".to_string()];
         options.embeddings_models = vec!["b".to_string()];
@@ -355,10 +361,10 @@ mod tests {
 
     mod grpc_transport {
         use dynamo_backend_common::RawEngine;
+        use dynamo_backend_common::transport::GrpcEndpoint;
         use dynamo_frontend_protocols::tensor::{FlattenTensor, NvCreateTensorResponse};
         use dynamo_llm::grpc::service::kserve::inference;
         use dynamo_llm::grpc::service::kserve::inference::grpc_inference_service_server::GrpcInferenceServiceServer;
-        use dynamo_sidecar_common::GrpcEndpoint;
         use dynamo_triton_mocker::{TritonMockerConfig, TritonMockerService};
         use futures::StreamExt;
         use tokio::net::TcpListener;

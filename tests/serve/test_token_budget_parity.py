@@ -19,7 +19,7 @@ from tests.utils.constants import DynamoPortRange
 from tests.utils.engine_process import EngineConfig
 from tests.utils.managed_process import ManagedProcess
 from tests.utils.payloads import check_models_api
-from tests.utils.port_utils import allocate_port, deallocate_port
+from tests.utils.port_utils import allocate_port, deallocate_port, reserved_ports
 
 MODEL = "Qwen/Qwen3-0.6B"
 CONTEXT_LIMIT = 128
@@ -44,7 +44,7 @@ class BackendParitySpec:
 class RequestCase:
     name: str
     prompt: str
-    max_tokens: int
+    max_tokens: int | None
     stream: bool
 
 
@@ -55,6 +55,7 @@ class RequestOutcome:
     stream_finished: bool
     usage: TokenUsage | None
     stream_error: dict | None
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,22 @@ def native_server_port():
         deallocate_port(port)
 
 
+@pytest.fixture
+def native_nccl_port(spec):
+    """Keep SGLang's rendezvous port reserved until the native server stops."""
+    count = 1 if spec.framework == "sglang" else 0
+    with reserved_ports(count, DynamoPortRange.NCCL.value) as ports:
+        yield ports[0] if ports else None
+
+
+@pytest.fixture
+def dynamo_nccl_port(spec):
+    """Keep SGLang's rendezvous port reserved until the Dynamo worker stops."""
+    count = 1 if spec.framework == "sglang" else 0
+    with reserved_ports(count, DynamoPortRange.NCCL.value) as ports:
+        yield ports[0] if ports else None
+
+
 def _write_trtllm_options(tmp_path: Path) -> Path:
     path = tmp_path / "trtllm-token-budget.yaml"
     path.write_text(
@@ -166,7 +183,9 @@ def _write_trtllm_options(tmp_path: Path) -> Path:
     return path
 
 
-def _native_command(spec: BackendParitySpec, port: int, tmp_path: Path) -> list[str]:
+def _native_command(
+    spec: BackendParitySpec, port: int, tmp_path: Path, nccl_port: int | None
+) -> list[str]:
     """Build the native server command with the test's context and KV limits."""
     if spec.framework == "vllm":
         return [
@@ -218,13 +237,15 @@ def _native_command(spec: BackendParitySpec, port: int, tmp_path: Path) -> list[
             "--max-running-requests",
             "2",
             "--skip-server-warmup",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--cuda-graph-backend-prefill",
             "disabled",
             "--trust-remote-code",
         ]
         if spec.mode == "auto-truncate":
             command.append("--allow-auto-truncate")
+        command.extend(["--nccl-port", str(nccl_port)])
         return command
 
     if spec.framework == "trtllm":
@@ -242,7 +263,13 @@ def _native_command(spec: BackendParitySpec, port: int, tmp_path: Path) -> list[
     raise AssertionError(f"Unsupported framework: {spec.framework}")
 
 
-def _dynamo_config(spec: BackendParitySpec, tmp_path: Path) -> EngineConfig:
+def _dynamo_config(
+    spec: BackendParitySpec,
+    tmp_path: Path,
+    *,
+    nccl_port: int | None,
+    output_limit: int | None = None,
+) -> EngineConfig:
     backend_dir = os.path.join(WORKSPACE_DIR, "examples", "backends", spec.framework)
     script_args: list[str] = []
     env: dict[str, str] = {}
@@ -261,6 +288,7 @@ def _dynamo_config(spec: BackendParitySpec, tmp_path: Path) -> EngineConfig:
         ]
         if spec.mode == "auto-truncate":
             script_args.append("--allow-auto-truncate")
+        script_args.extend(["--nccl-port", str(nccl_port)])
     elif spec.framework == "trtllm":
         delayed_start = 5
         env = {
@@ -270,6 +298,9 @@ def _dynamo_config(spec: BackendParitySpec, tmp_path: Path) -> EngineConfig:
         }
     else:
         raise AssertionError(f"Unsupported framework: {spec.framework}")
+
+    if output_limit is not None:
+        env["DYN_OUTPUT_TOKEN_LIMIT"] = str(output_limit)
 
     return EngineConfig(
         name=f"dynamo-{spec.name}",
@@ -286,10 +317,14 @@ def _dynamo_config(spec: BackendParitySpec, tmp_path: Path) -> EngineConfig:
 
 
 def _native_process(
-    spec: BackendParitySpec, port: int, tmp_path: Path, request
+    spec: BackendParitySpec,
+    port: int,
+    tmp_path: Path,
+    request,
+    nccl_port: int | None,
 ) -> ManagedProcess:
     return ManagedProcess(
-        command=_native_command(spec, port, tmp_path),
+        command=_native_command(spec, port, tmp_path, nccl_port),
         env=os.environ.copy(),
         health_check_urls=[(f"http://127.0.0.1:{port}/v1/models", check_models_api)],
         timeout=600,
@@ -305,10 +340,11 @@ def _send_case(port: int, case: RequestCase) -> RequestOutcome:
     payload = {
         "model": MODEL,
         "prompt": case.prompt,
-        "max_tokens": case.max_tokens,
         "temperature": 0.0,
         "stream": case.stream,
     }
+    if case.max_tokens is not None:
+        payload["max_tokens"] = case.max_tokens
     if case.stream:
         payload["stream_options"] = {"include_usage": True}
     if case.name == "output-overflow":
@@ -336,12 +372,14 @@ def _send_case(port: int, case: RequestCase) -> RequestOutcome:
                 False,
                 _parse_usage(body),
                 None,
+                (body.get("choices") or [{}])[0].get("finish_reason") if body else None,
             )
 
         stream_finished = False
         saw_data = False
         usage = None
         stream_error = None
+        finish_reason = None
         for line in response.iter_lines(decode_unicode=True):
             if not line or not line.startswith("data:"):
                 continue
@@ -355,6 +393,8 @@ def _send_case(port: int, case: RequestCase) -> RequestOutcome:
                 stream_error = event["error"]
                 continue
             usage = _parse_usage(event) or usage
+            for choice in event.get("choices", []):
+                finish_reason = choice.get("finish_reason") or finish_reason
 
         assert saw_data, "Successful streaming response did not contain SSE data"
         return RequestOutcome(
@@ -363,6 +403,7 @@ def _send_case(port: int, case: RequestCase) -> RequestOutcome:
             stream_finished,
             usage,
             stream_error,
+            finish_reason,
         )
     finally:
         response.close()
@@ -481,13 +522,17 @@ def test_native_and_dynamo_token_budget_parity(
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
     native_server_port,
+    native_nccl_port,
+    dynamo_nccl_port,
     predownload_models,
     tmp_path,
 ):
     """Pin native overflow semantics and require Dynamo to match them."""
-    dynamo_config = _dynamo_config(spec, tmp_path)
+    dynamo_config = _dynamo_config(spec, tmp_path, nccl_port=dynamo_nccl_port)
 
-    with _native_process(spec, native_server_port, tmp_path, request):
+    with _native_process(
+        spec, native_server_port, tmp_path, request, nccl_port=native_nccl_port
+    ):
         with managed_serve_deployment(
             dynamo_config, request, ports=dynamo_dynamic_ports
         ):
@@ -522,3 +567,69 @@ def test_native_and_dynamo_token_budget_parity(
                 f"{case.name}: native={native_outcome.usage}, "
                 f"Dynamo={dynamo_outcome.usage}"
             )
+
+
+@pytest.mark.pre_merge
+@pytest.mark.gpu_1
+@pytest.mark.e2e
+@pytest.mark.core
+@pytest.mark.token_budget_parity
+@pytest.mark.model(MODEL)
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("spec", PARITY_SPECS)
+@pytest.mark.parametrize("ceiling_source", ["worker", "generation-config"])
+def test_worker_output_ceiling(
+    spec,
+    ceiling_source,
+    request,
+    runtime_services_dynamic_ports,
+    dynamo_dynamic_ports,
+    dynamo_nccl_port,
+    predownload_models,
+    tmp_path,
+):
+    """Prove termination at a small configured ceiling, with EOS disabled."""
+    if ceiling_source == "generation-config" and spec.framework != "vllm":
+        pytest.skip("Explicit generation-config ceiling is a vLLM server control")
+    config = _dynamo_config(
+        spec,
+        tmp_path,
+        output_limit=32 if ceiling_source == "worker" else None,
+        nccl_port=dynamo_nccl_port,
+    )
+    if ceiling_source == "generation-config":
+        config.script_args.extend(
+            ["--override-generation-config", '{"max_new_tokens":32}']
+        )
+    # vLLM legacy Completions keeps its 16-token default below a worker ceiling.
+    omitted = 16 if spec.framework == "vllm" and ceiling_source == "worker" else 32
+    with managed_serve_deployment(config, request, ports=dynamo_dynamic_ports):
+        for stream in (False, True):
+            for requested in (None, 8, 32, 64):
+                outcome = _send_case(
+                    dynamo_dynamic_ports.frontend_port,
+                    RequestCase("output-overflow", "Hello", requested, stream),
+                )
+                assert outcome.status_code == 200
+                assert outcome.stream_error is None
+                assert outcome.usage is not None
+                assert outcome.usage.completion_tokens == (
+                    omitted if requested is None else min(requested, 32)
+                )
+                assert outcome.finish_reason == "length"
+                if stream:
+                    assert outcome.stream_finished
+        response = requests.post(
+            f"http://127.0.0.1:{dynamo_dynamic_ports.frontend_port}/v1/completions",
+            json={
+                "model": MODEL,
+                "prompt": "Hello",
+                "max_tokens": 64,
+                "min_tokens": 33,
+            },
+            timeout=180,
+        )
+        try:
+            assert response.status_code == 400
+        finally:
+            response.close()

@@ -1134,9 +1134,11 @@ def test_client_timeout_outlasts_the_server_control_timeout() -> None:
 
     source = next(
         (
-            parent / "lib/llm/src/http/service/router_policy.rs"
+            parent / "lib/frontend/llm/src/frontend_input/router_policy.rs"
             for parent in Path(__file__).resolve().parents
-            if (parent / "lib/llm/src/http/service/router_policy.rs").is_file()
+            if (
+                parent / "lib/frontend/llm/src/frontend_input/router_policy.rs"
+            ).is_file()
         ),
         None,
     )

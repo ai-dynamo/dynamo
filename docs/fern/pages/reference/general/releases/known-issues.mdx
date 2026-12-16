@@ -12,9 +12,15 @@ import { RELEASE_STATS } from "@/components/releases.data";
 
 Known issues summarize each release's GitHub release notes. The current release is listed first, with older releases collapsed below; artifact-specific issues sit at the bottom of the page.
 
+<a id="v171"></a>
+
+## v1.7.1 — current release
+
+No new known issues. The [v1.7.0 known issues](#v170) still apply, except the misreported migration metrics and the HTTP 503 during a rolling update, which v1.7.1 fixes.
+
 <a id="v170"></a>
 
-## v1.7.0 — current release
+## v1.7.0
 
 <span className="dynref-badge dynref-badge--blue">SGLang</span> **Multimodal-Aware KV Routing Falls Back to Text:** Multimodal-aware KV routing does not work with SGLang in v1.7.0. SGLang now owns multimodal item identity ([sgl-project/sglang#43043](https://github.com/sgl-project/sglang/pull/43043)), so Dynamo routes SGLang image and video requests on their text prefix only. The upstream fix ([sgl-project/sglang#45737](https://github.com/sgl-project/sglang/pull/45737)) is merged but is not in SGLang v0.5.23, and a future Dynamo release picks it up with the next SGLang upgrade. No workaround is available yet.
 
@@ -34,7 +40,7 @@ Known issues summarize each release's GitHub release notes. The current release 
 
 <span className="dynref-badge dynref-badge--blue">vLLM</span> **CPU KV Offload Recomputes a Chunk on Aligned Prompts:** With CPU KV cache offloading on hybrid sliding-window and full-attention models, a prompt whose length is a multiple of the 64-token offload alignment reloads one chunk short of its prefix, so the request recomputes 64 prompt tokens instead of 1. Outputs are not affected. The cause is an upstream vLLM v0.33.0 defect, and a fix is planned for v1.8.0. No workaround is available yet.
 
-<span className="dynref-badge dynref-badge--blue">Frontend</span> **Migration Metrics Misreported:** The `dynamo_frontend_model_migration_limit` gauge reports a worker-sourced value instead of the Frontend's `--migration-limit`, and `dynamo_frontend_model_migration_total` increments even when no request moves to another worker. Request handling and failover are not affected. A fix is planned for v1.7.1. No workaround is available yet.
+<span className="dynref-badge dynref-badge--blue">Frontend</span> **Migration Metrics Misreported:** The `dynamo_frontend_model_migration_limit` gauge reports a worker-sourced value instead of the Frontend's `--migration-limit`, and `dynamo_frontend_model_migration_total` increments even when no request moves to another worker. Request handling and failover are not affected. Fixed in [v1.7.1](#v171).
 
 <span className="dynref-badge dynref-badge--blue">Frontend</span> **Request Error Details Dropped:** When a backend worker rejects a request with a request-level error, the Frontend returns a generic error without the worker's message, so clients cannot see why the request failed. The issue also affects v1.6.0. No workaround is available yet.
 
@@ -50,7 +56,7 @@ Known issues summarize each release's GitHub release notes. The current release 
 
 <span className="dynref-badge dynref-badge--blue">Router</span> **Decode-Only Worker Pin Fails in Disaggregated Serving:** In disaggregated deployments, a request that pins only a decode worker with `x-dynamo-worker-instance-id` or `decode_worker_id`, and sets no prefill pin, fails instead of letting the Router select a prefill worker. The issue also affects v1.6.0. **Workaround:** pin both workers with `x-dynamo-worker-instance-id` and `x-dynamo-prefill-instance-id`, or pin neither.
 
-<span className="dynref-badge dynref-badge--blue">Operator</span> **Rolling Update Returns HTTP 503:** During a Deployment-backed rolling update with Grove disabled, requests can fail with HTTP 503 when Dynamo Operator retires the old prefill worker before the replacement generation can serve, for example while a replacement decode pod is unschedulable. A fix is planned for v1.7.1. No workaround is available yet.
+<span className="dynref-badge dynref-badge--blue">Operator</span> **Rolling Update Returns HTTP 503:** During a Deployment-backed rolling update with Grove disabled, requests can fail with HTTP 503 when Dynamo Operator retires the old prefill worker before the replacement generation can serve, for example while a replacement decode pod is unschedulable. Fixed in [v1.7.1](#v171).
 
 <span className="dynref-badge dynref-badge--blue">Operator</span> **Brief 404 Errors During Rolling Updates:** During a rolling update of a disaggregated deployment annotated with `nvidia.com/deployment-rolling-update-max-surge: "1"` and `nvidia.com/deployment-rolling-update-max-unavailable: "0"`, inference requests can return HTTP 404 for up to about one second and then recover on their own. The issue also affects v1.6.0. No workaround is available yet.
 

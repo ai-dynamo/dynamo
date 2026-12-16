@@ -6,7 +6,7 @@
 
 - Trace records are read across versions by offline tools (`benchmarks/request_trace`, `lib/data-gen`, planner retune), so field changes are wire changes. Read `src/request_trace/AGENTS.md` before changing request tracing and keep sink I/O off the request path.
 - Explicit `target: "dynamo_llm::request_trace"` log targets stay as written so existing log filters keep matching.
-- Features: `request-trace-s3` gates the S3 sink; `request-trace-bench` gates hooks used by `lib/llm/benches/request_trace_finish_metadata.rs`.
+- Features: `request-trace-s3` gates the S3 sink; `request-trace-bench` gates hooks used by `lib/frontend/llm/benches/request_trace_finish_metadata.rs`.
 
 ## Test
 

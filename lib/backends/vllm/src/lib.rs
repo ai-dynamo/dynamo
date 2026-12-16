@@ -18,6 +18,7 @@ mod engine;
 pub mod generate_format;
 mod lora;
 mod model;
+pub mod plugin;
 
 /// vLLM's gRPC types from the `vllm-proto` crate, re-exported for the Mocker
 /// server.
@@ -25,7 +26,7 @@ mod model;
 pub use vllm_proto as proto;
 
 /// The transport types of [`VllmEngineOptions`].
-pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
+pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 pub use engine::{VllmEngine, VllmEngineOptions};
 
 #[cfg(test)]

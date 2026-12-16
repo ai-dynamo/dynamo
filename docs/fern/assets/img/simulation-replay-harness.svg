@@ -1,0 +1,96 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 470" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">DynoSim replay harness</title>
+<desc id="dyo-desc">A load driver sends a trace or a synthetic workload to the replay harness, which runs on a virtual clock. The harness runs either an aggregated simulation, one event loop for one or many workers and attention data parallelism, or a disaggregated simulation with separate prefill and decode pools. It admits requests into the Mocker engine cores and advances them; the engine cores return token timing. The harness passes request lifecycle events to the trace collector, which writes an AIPerf-style terminal summary and a JSON report.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="20" y="160" width="180" height="120" class="dyo-nbox"/>
+<text x="110" y="198.5" text-anchor="middle" class="t-name">LOAD DRIVER</text>
+<text x="110" y="230.5" text-anchor="middle" class="t-sub">Trace or</text>
+<text x="110" y="256.5" text-anchor="middle" class="t-sub">synthetic load</text>
+<rect x="300" y="30" width="420" height="290" class="dyo-gbox"/>
+<text x="510" y="69.8095" text-anchor="middle" class="t-gtitle">REPLAY HARNESS</text>
+<text x="510" y="101.81" text-anchor="middle" class="t-sub">Virtual clock</text>
+<rect x="318" y="120" width="188" height="175" class="dyo-pool"/>
+<text x="412" y="173" text-anchor="middle" class="t-name">Aggregated</text>
+<text x="412" y="205" text-anchor="middle" class="t-sub">One event loop:</text>
+<text x="412" y="231" text-anchor="middle" class="t-sub">1 or N workers,</text>
+<text x="412" y="257" text-anchor="middle" class="t-sub">attention DP</text>
+<rect x="514" y="120" width="188" height="175" class="dyo-pool"/>
+<text x="608" y="186" text-anchor="middle" class="t-name">Disaggregated</text>
+<text x="608" y="218" text-anchor="middle" class="t-sub">Separate prefill</text>
+<text x="608" y="244" text-anchor="middle" class="t-sub">and decode pools</text>
+<polyline points="200,220 296,220" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="248" y="208" text-anchor="middle" class="t-label-strong">Requests</text>
+<rect x="316" y="408" width="420" height="110" class="dyo-shadow"/>
+<rect x="308" y="414" width="420" height="110" class="dyo-shadow"/>
+<rect x="300" y="420" width="420" height="110" class="dyo-gbox"/>
+<text x="510" y="467.333" text-anchor="middle" class="t-gtitle">MOCKER ENGINE CORES</text>
+<text x="510" y="499.333" text-anchor="middle" class="t-sub">Scheduling · KV cache · timing</text>
+<polyline points="440,320 440,404" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="430" y="368" text-anchor="end" class="t-label-strong">Admit · advance</text>
+<polyline points="600,404 600,320" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="612" y="368" text-anchor="start" class="t-label">Token timing</text>
+<rect x="790" y="30" width="190" height="120" class="dyo-gbox"/>
+<text x="885" y="81.5" text-anchor="middle" class="t-gname">COLLECTOR</text>
+<text x="885" y="113.5" text-anchor="middle" class="t-sub">Lifecycle timing</text>
+<polyline points="720,90 786,90" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="753" y="78" text-anchor="middle" class="t-label">Events</text>
+<rect x="790" y="230" width="190" height="120" class="dyo-nbox"/>
+<text x="885" y="268.5" text-anchor="middle" class="t-name">REPORT</text>
+<text x="885" y="300.5" text-anchor="middle" class="t-sub">AIPerf-style</text>
+<text x="885" y="326.5" text-anchor="middle" class="t-sub">summary · JSON</text>
+<polyline points="885,150 885,226" class="dyo-solid" marker-end="url(#ah-solid)"/>
+</g>
+</svg>

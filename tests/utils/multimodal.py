@@ -43,7 +43,7 @@ from tests.utils.payloads import (
 # word. Keeping them different subjects is what let expectations drift from the
 # footage they were written against.
 LOCAL_VIDEO_TEST_PATH = Path(
-    WORKSPACE_DIR, "lib/llm/tests/data/media/triangle_240p_10.mp4"
+    WORKSPACE_DIR, "lib/frontend/llm/tests/data/media/triangle_240p_10.mp4"
 ).resolve()
 LOCAL_VIDEO_TEST_URI = LOCAL_VIDEO_TEST_PATH.as_uri()
 
@@ -301,10 +301,15 @@ class UuidPassthroughChatPayload(ChatPayload):
         self._uuid_eviction_image_uuid = (
             f"{image_uuid}-eviction" if exercise_embedding_cache else None
         )
+        # vLLM 0.35+ prefixes caller-supplied UUIDs with "uuid:"; 0.33/0.34 keep them bare.
+        logged_identifiers = "|".join(
+            re.escape(repr(identifier))
+            for identifier in (image_uuid, f"uuid:{image_uuid}")
+        )
         self._uuid_final_expected_log = (
             [
                 "Dynamo multimodal embedding cache hit: "
-                f"identifier={re.escape(repr(image_uuid))}"
+                f"identifier=(?:{logged_identifiers})"
             ]
             if exercise_embedding_cache
             else []

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read-only checks that a Dynamo deployment's interconnect is disagg-ready.
+"""Non-mutating checks that a Dynamo deployment's interconnect is disagg-ready.
 
 A deployment can come up and answer ``/v1/models`` while disaggregated serving
 is silently wrong, because nothing has exercised the NIXL/UCX transport that
@@ -10,10 +10,10 @@ moves KV cache between prefill and decode workers. This tool inspects the three
 things that decide whether that transport will actually work:
 
 * ``env``  - the NIXL/UCX/NCCL transport env vars set on a recipe or pod
-* ``node`` - host/pod RDMA + GPUDirect + NVLink capabilities (read-only)
-* ``nixl`` - a best-effort NIXL reachability probe between two pods
+* ``node`` - host/pod RDMA + GPUDirect + NVLink capabilities (non-mutating)
+* ``nixl`` - NIXL test tooling and install presence inside a worker pod
 
-Everything is read-only and degrades gracefully when a tool, pod, or cluster is
+Everything is non-mutating and degrades gracefully when a tool, pod, or cluster is
 not available, emitting structured JSON instead of crashing.
 """
 
@@ -76,8 +76,7 @@ ENV_CATALOG: dict[str, dict[str, str]] = {
     "NCCL_SOCKET_IFNAME": {
         "group": "nccl",
         "disagg": "yes",
-        "why": "Control-plane NIC for NCCL bootstrap; a wrong guess stalls "
-        "rendezvous.",
+        "why": "Control-plane NIC for NCCL bootstrap; a wrong guess stalls rendezvous.",
     },
     "NCCL_IB_DISABLE": {
         "group": "nccl",
@@ -104,7 +103,7 @@ ENV_CATALOG: dict[str, dict[str, str]] = {
 
 @dataclass
 class Check:
-    """One read-only probe result.
+    """One non-mutating probe result.
 
     ``status`` is one of ok / warn / fail / skipped / unknown so callers can
     triage without parsing free text.
@@ -116,7 +115,7 @@ class Check:
 
 
 def run(cmd: list[str], timeout: int = DEFAULT_PROBE_TIMEOUT_SEC) -> dict[str, Any]:
-    """Run a command read-only, never raising on failure or a missing binary."""
+    """Run a non-mutating probe command, never raising on failure or a missing binary."""
     try:
         proc = subprocess.run(
             cmd, text=True, capture_output=True, timeout=timeout, check=False
@@ -209,12 +208,12 @@ def check_env(target: Path) -> list[Check]:
     return checks
 
 
-# Read-only capability probes: (check name, argv, how to read the result).
+# Non-mutating capability probes: (check name, argv, how to read the result).
 NODE_PROBES: list[tuple[str, list[str]]] = [
     ("ib-devices", ["ls", "/dev/infiniband"]),
     ("ibv-devinfo", ["ibv_devinfo", "-l"]),
     ("ib-link", ["ibstat"]),
-    ("gpudirect-peermem", ["sh", "-c", "lsmod | grep -E 'nvidia_peermem|nv_peer_mem'"]),
+    ("gpudirect-peermem", ["lsmod"]),
     ("gdrcopy", ["ls", "/dev/gdrdrv"]),
     ("gpu-topology", ["nvidia-smi", "topo", "-m"]),
 ]
@@ -238,7 +237,12 @@ def classify_node_probe(name: str, res: dict[str, Any]) -> Check:
     if name in {"ib-devices", "ibv-devinfo"}:
         return Check(name, "ok" if out else "warn", out[:200] or "no devices listed")
     if name == "gpudirect-peermem":
-        return Check(name, "ok" if out else "warn", out[:120] or "module not loaded")
+        match = re.search(r"^(?:nvidia_peermem|nv_peer_mem)\b.*$", out, re.MULTILINE)
+        return Check(
+            name,
+            "ok" if match else "warn",
+            match.group(0)[:120] if match else "module not loaded",
+        )
     if name == "gdrcopy":
         return Check(name, "ok", out[:120])
     return Check(name, "ok", out[:200])
@@ -259,12 +263,12 @@ def check_node(
 def check_nixl(
     namespace: str | None, pod: str | None, container: str | None
 ) -> list[Check]:
-    """Best-effort NIXL transport probe; needs a real multi-pod GPU/IB cluster.
+    """Check NIXL tooling presence inside a worker pod.
 
-    Looks for a NIXL test/bench binary inside the pod and reports how to run a
-    pairwise RDMA/NVLink check. A correct cross-pod transfer test cannot be
-    synthesized without two scheduled GPU pods on the fabric, so this surfaces
-    the exact next command rather than asserting a false pass.
+    Uses non-mutating in-pod probes for NIXL test tooling and install
+    presence. It does not run a pairwise transfer or print a pairwise transfer
+    command; that validation remains a separate follow-up once tooling is
+    confirmed.
     """
     if not pod:
         return [
@@ -277,16 +281,26 @@ def check_nixl(
             )
         ]
     prefix = exec_prefix(namespace, pod, container)
-    probe = run(
-        prefix
-        + [
-            "sh",
-            "-c",
-            "command -v nixlbench nixl_test 2>/dev/null; ls /usr/local/nixl 2>/dev/null",
+    found_items: list[str] = []
+    probe_rcs: list[int] = []
+    for label, probe_cmd in [
+        ("nixlbench", ["nixlbench", "--help"]),
+        ("nixl_test", ["nixl_test", "--help"]),
+        ("/usr/local/nixl", ["ls", "/usr/local/nixl"]),
+    ]:
+        res = run(prefix + probe_cmd)
+        probe_rcs.append(res["rc"])
+        if res["rc"] == 0:
+            found_items.append(label)
+    if all(rc == RETURNCODE_COMMAND_NOT_FOUND for rc in probe_rcs):
+        return [
+            Check(
+                "nixl",
+                "skipped",
+                "kubectl or NIXL probe binary not present in this environment",
+            )
         ]
-    )
-    found = (probe["out"] or "").strip()
-    if probe["rc"] == RETURNCODE_COMMAND_NOT_FOUND or not found:
+    if not found_items:
         return [
             Check(
                 "nixl:binary",
@@ -300,24 +314,37 @@ def check_nixl(
         Check(
             "nixl:binary",
             "ok",
-            f"found NIXL tooling: {found}. Run a pairwise transfer between a "
-            "prefill and decode pod to confirm the transport (see references).",
+            f"found NIXL tooling: {', '.join(found_items)}. Run a pairwise transfer "
+            "between a prefill and decode pod to confirm the transport (see references).",
         )
     ]
 
 
 def summarize(checks: list[Check]) -> dict[str, Any]:
     """Roll the checks up into a verdict on disagg transport readiness."""
-    counts = {s: sum(c.status == s for c in checks) for s in ("ok", "warn", "fail")}
+    counts = {
+        s: sum(c.status == s for c in checks) for s in ("ok", "warn", "fail", "skipped")
+    }
     if counts["fail"]:
-        verdict = "transport blockers found; disagg will not be correct"
+        fast_path_status = "fallback-or-blocker"
+        verdict = "transport blockers found; disagg fast path is not ready"
     elif counts["warn"]:
-        verdict = "potential transport gaps; verify before trusting disagg"
+        fast_path_status = "fallback-suspected"
+        verdict = (
+            "potential transport gaps or fallback risk; verify before trusting disagg"
+        )
+    elif counts["skipped"]:
+        fast_path_status = "inconclusive"
+        verdict = (
+            "inconclusive: probes were skipped; RDMA/NVLink fast path is not verified"
+        )
     else:
-        verdict = "no transport gaps detected by read-only checks"
+        fast_path_status = "fast-path-signals-ok"
+        verdict = "non-mutating transport signals look healthy; confirm pairwise NIXL transfer before trusting disagg"
     return {
         "checks": [asdict(c) for c in checks],
         "counts": counts,
+        "fast_path_status": fast_path_status,
         "verdict": verdict,
     }
 
@@ -332,7 +359,10 @@ def main() -> int:
 
     for name, helptext in [
         ("node", "Check RDMA/GPUDirect/NVLink capabilities (local or in a pod)"),
-        ("nixl", "Best-effort NIXL RDMA/NVLink reachability probe"),
+        (
+            "nixl",
+            "Check NIXL test tooling and install presence in a worker pod",
+        ),
     ]:
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--namespace", "-n")

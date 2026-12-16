@@ -68,10 +68,7 @@ pub(crate) async fn relay(
             "sidecar role does not match native encoder role"
         );
         if is_encoder || options.worker.route_to_encoder {
-            ensure!(
-                info.schema_release == include_str!("../proto/SCHEMA_RELEASE").trim(),
-                "encoder routing requires the pinned OpenEngine schema release"
-            );
+            crate::check_schema_release(&info.schema_release).map_err(anyhow::Error::msg)?;
         }
         ensure!(
             NodeMetadata::from_info(Some(&info))?.as_ref() == Some(&node),
@@ -177,7 +174,10 @@ pub(crate) async fn relay(
                     expected_rank: Some(rank),
                     liveness: heartbeat_timeout.map(|timeout| (rank, timeout)),
                     engine_owned_mm_identity: false,
+                    mm_request_cache_scope: false,
                     idempotent_stores,
+                    recurrent_groups: None,
+                    hash_lookahead_tokens: None,
                     recovery: None,
                 }),
                 leader_config.enable_local_indexer,

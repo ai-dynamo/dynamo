@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
 
 | Path | Contents |
 |------|----------|
-| `lib/` | Rust crates, including `runtime`, `llm`, `kv-router`, `mocker`, `backends/*` (the SGLang, vLLM, TensorRT-LLM, LPX and Triton engines, and the SGLang and vLLM `/generate` formats), `sidecar/*` (engine gRPC sidecars), and `bindings/python` (the PyO3 extension, built with maturin, outside the Cargo workspace) |
+| `lib/` | Rust crates, including `runtime`, `llm`, `kv-router`, `mocker`, `backends/*` (the SGLang, vLLM, TensorRT-LLM, LPX, Triton and experimental robot-policy engines, and the SGLang and vLLM `/generate` formats), `sidecar/*` (engine gRPC sidecars), and `bindings/python` (the PyO3 extension, built with maturin, outside the Cargo workspace) |
 | `components/src/dynamo/` | Python packages: `frontend`, `planner`, `router`, `vllm`/`sglang`/`trtllm`/`tokenspeed` backends, `mocker`, `profiler`, and more |
 | `deploy/` | Kubernetes `operator`, Helm charts, `inference-gateway` ext-proc, `observability` |
 | `container/` | Dockerfiles and build scripts for runtime and dev images |
@@ -73,11 +73,11 @@ to it — edit only the canonical copy. Discovery through them needs a checkout 
 
 **Deploy and operate:**
 
-- `find-serving-recipe` — find the best known serving configuration for a model, hardware, and workload, with provenance
+- `dynamo-find-serving-recipe` — find the best known serving configuration for a model, hardware, and workload, with provenance
 - `dynamo-router-starter` — start or patch router modes and smoke-test the endpoint
 - `dynamo-interconnect-check` — validate NIXL/UCX/NCCL readiness for disaggregated serving
-- `troubleshoot-dynamo` — diagnose failed or unhealthy deployments
-- `profile-with-nsight-operator` — profile chosen components with Nsight Systems through Nsight Operator and verify every report arrived
+- `dynamo-troubleshoot` — diagnose failed or unhealthy deployments
+- `dynamo-profile-with-nsight-operator` — profile chosen components with Nsight Systems through Nsight Operator and verify every report arrived
 
 **Recipe optimization loop** — start from
 [`agent-docs/guides/optimization/optimize-loop.md`](agent-docs/guides/optimization/optimize-loop.md),
@@ -85,7 +85,7 @@ which sequences these skills:
 
 - `synthesize-user-workload` — interview the user, capture their baseline DGD, and write the workload contract
 - `author-baseline-dgd` — draft a baseline DGD when no recipe matches, for the user's confirmation
-- `deploy-dynamo-recipe` — deploy one assigned DGD and smoke-test its API
+- `dynamo-deploy-recipe` — deploy one assigned DGD and smoke-test its API
 - `configure-aiperf-benchmark` — freeze a comparable AIPerf workload for a deployed candidate
 - `run-aiperf-benchmark` — run and collect one AIPerf Kubernetes benchmark
 - `analyze-aiperf-results` — validate AIPerf results and compare them against SLOs and prior runs

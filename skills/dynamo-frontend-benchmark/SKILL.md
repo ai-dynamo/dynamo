@@ -1,9 +1,9 @@
 ---
 name: dynamo-frontend-benchmark
-description: Benchmark and profile the Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker). Use when measuring frontend throughput/latency, A/B-testing a frontend change, or on-CPU/off-CPU profiling the frontend or mock workers to find bottlenecks. Covers topology setup, CPU isolation, aiperf load generation, perf/BPF profiling, throughput analysis, and the sharp edges of this setup.
+description: Benchmark and profile the local Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker) - launch and tear down local topologies (start.sh, stop.sh) with pre-flight local endpoint checks (smoke.sh), drive aiperf load (run_aiperf.sh), post-process saved aiperf JSONL and folded perf/BCC stack artifacts offline (extract_throughput.py, analyze_folded.py), and optionally run privileged (sudo) host CPU/IRQ isolation (isolate.sh, unisolate.sh) or on-CPU/off-CPU kernel profiling (profile_oncpu.sh, capture_offcpu.sh). Use for frontend throughput/latency A/B tests and bottleneck profiling; do not use for Kubernetes Nsight GPU profiling (dynamo-profile-with-nsight-operator), deploying production GPU recipes (dynamo-deploy-recipe), configuring or comparing router modes (dynamo-router-starter), or diagnosing crashing cluster pods (dynamo-troubleshoot).
 license: Apache-2.0
 metadata:
-  author: NVIDIA
+  author: NVIDIA Dynamo Team <dynamo@nvidia.com>
   tags:
     - dynamo
     - performance
@@ -15,19 +15,55 @@ metadata:
 
 # Dynamo frontend benchmarking
 
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 End-to-end harness for measuring and profiling the Dynamo **frontend** under load
 from a configurable client, served by **mock workers** so the backend isn't the
 variable under test. Bundled scripts are in `scripts/`; they all
 `source env.sh`, which requires `DYN_REPO` to point at your Dynamo checkout.
 
-## TL;DR workflow
+## When Not To Use
+
+| Request | Correct Skill | Why |
+| --- | --- | --- |
+| Profile GPU workloads on Kubernetes with Nsight Systems (`nsys`) | `dynamo-profile-with-nsight-operator` | Nsight operator targets live GPU pods, not CPU mock-worker frontend benches |
+| Deploy a `DynamoGraphDeployment` recipe on Kubernetes | `dynamo-deploy-recipe` | Production deployment is separate from local mock-worker benchmarking |
+| Configure or compare router modes (`round-robin`, `kv`, `least-loaded`) | `dynamo-router-starter` | Router mode setup does not require CPU isolation, `aiperf`, or BPF profiling |
+| Diagnose crashing pods, stuck PVCs, or failing cluster endpoints | `dynamo-troubleshoot` | Active cluster failure triage belongs to troubleshooting |
+
+When a request matches any row above, do not invoke `dynamo-frontend-benchmark`. Name
+the correct sibling skill, explain why `dynamo-frontend-benchmark` does not apply, and stop.
+
+## Permissions And Privileged Operations
+
+- **Default non-root scope:** Offline artifact analysis (`scripts/extract_throughput.py`, `scripts/analyze_folded.py`), local unisolated mock topologies (`ISOLATE=0` in `scripts/start.sh`, `scripts/stop.sh`), local pre-flight endpoint checks (`scripts/smoke.sh`), and `aiperf` load runs (`scripts/run_aiperf.sh`) run without `sudo`. The frontend binds to `0.0.0.0` by default; pass `--host 127.0.0.1` to `dynamo.frontend` to restrict access to loopback.
+- **Opt-in privileged (`sudo`) host management:** `scripts/isolate.sh` and `scripts/unisolate.sh` modify host cgroup slices (`bench.slice`, `system.slice`, `user.slice`), `irqbalance`, and `/proc/irq/*/smp_affinity_list`, and `ISOLATE=1` in `scripts/start.sh` uses `sudo systemd-run`. Require explicit user confirmation before any `sudo` invocation.
+- **Opt-in kernel tracing:** `scripts/profile_oncpu.sh` (non-root when `perf_event_paranoid<=1`) and `scripts/capture_offcpu.sh` (requires `sudo` for `offcputime-bpfcc` / `sched:sched_switch`) capture process stack traces that may include local paths or command arguments; require explicit user confirmation before running `sudo` or sharing traces externally.
+- **Rollback:** Stop launched processes with `bash scripts/stop.sh`. Run `sudo bash scripts/unisolate.sh` only after an isolated run (`scripts/isolate.sh` or `ISOLATE=1`).
+
+## Instructions
+
+Safety and environment guardrails:
+
+- Never run `sudo` commands (`isolate.sh`, `capture_offcpu.sh`, `sysctl`, or `sudo pkill`)
+  without explicit user confirmation.
+- Never inspect cluster credential files, mounted service-account token paths,
+  process environment files, or run `env` / `printenv`.
+- If `DYN_REPO`, `etcd`, `nats-server`, `aiperf`, `perf`, or `offcputime-bpfcc` are
+  unavailable in the current environment, report the environment blocker honestly without
+  fabricating benchmark numbers, and run local analysis scripts (`scripts/extract_throughput.py`,
+  `scripts/analyze_folded.py`) directly on any provided artifacts.
+
+### Workflow
 
 ```bash
 export DYN_REPO=/path/to/dynamo          # checkout with built .venv
 # 0. one-time: request plane up, venv built, FlameGraph cloned (see Setup)
 sudo bash scripts/isolate.sh             # optional but recommended: CPU isolation
-BLOCK_SIZE=512 FRONTEND_LD_PRELOAD=$DYN_REPO/bench/jemalloc/libjemalloc.so \
-  bash scripts/start.sh                  # frontend (pinned) + N mockers
+BLOCK_SIZE=512 bash scripts/start.sh     # frontend (pinned) + N mockers; set FRONTEND_LD_PRELOAD first for measured runs (Setup step 5)
 WARMUP_REQUESTS=512 bash scripts/run_aiperf.sh   # one measured run
 python3 scripts/extract_throughput.py $DYN_REPO/bench/results/aiperf-*  # robust numbers
 bash scripts/stop.sh                     # teardown + etcd drain
@@ -221,6 +257,24 @@ cores with ~0 internal lock contention. Frontend micro-opts therefore show flat
 e2e throughput on this setup; their value is CPU-efficiency/headroom. To make
 the frontend the bottleneck, use small block size + high concurrency, or
 real backends, or move the client off-box.
+
+## Examples
+
+Recompute throughput and latency directly from a raw `aiperf` JSONL when the finalizer stalls:
+
+```bash
+python3 scripts/extract_throughput.py evals/files/profile_export.jsonl --conc 16
+```
+
+Summarize an off-CPU `offcputime-bpfcc` folded capture (separating benign `futex/park` waits from `parking_lot`/Mutex lock contention):
+
+```bash
+python3 scripts/analyze_folded.py evals/files/offcpu_bcc.folded --offcpu
+```
+
+Negative-case handoff (Kubernetes Nsight profiling):
+
+> Profiling GPU worker pods on Kubernetes with Nsight Systems belongs to `dynamo-profile-with-nsight-operator`, not `dynamo-frontend-benchmark`.
 
 ## Script reference (`scripts/`)
 - `env.sh` — config; **set `DYN_REPO`**; everything else overridable.
