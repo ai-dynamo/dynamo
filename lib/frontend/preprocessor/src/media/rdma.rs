@@ -208,10 +208,11 @@ impl TryFrom<RdmaMediaDataDescriptor> for DecodedMediaDescriptor {
     }
 }
 
+/// The identity of a decoded video: `dynamo-multimodal`'s canonical video
+/// hash over the shape, the dtype, the JSON of the video metadata and the
+/// frame bytes.
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
 fn hash_video_content(tensor_info: &MediaTensorInfo, bytes: &[u8]) -> Result<u64> {
-    use xxhash_rust::xxh3::Xxh3;
-
     anyhow::ensure!(!bytes.is_empty(), "decoded video payload is empty");
     let metadata = tensor_info
         .metadata
@@ -222,20 +223,15 @@ fn hash_video_content(tensor_info: &MediaTensorInfo, bytes: &[u8]) -> Result<u64
     };
     let metadata_bytes = serde_json::to_vec(metadata)
         .map_err(|error| anyhow::anyhow!("failed to serialize video metadata: {error}"))?;
-
-    let mut hasher = Xxh3::new();
-    update_len_prefixed(&mut hasher, b"video");
-    hasher.update(&(tensor_info.shape.len() as u64).to_le_bytes());
-    for &dim in &tensor_info.shape {
-        hasher.update(&(dim as u64).to_le_bytes());
-    }
-    let dtype_byte = match tensor_info.dtype {
-        DataType::UINT8 => 0,
+    let dtype = match tensor_info.dtype {
+        DataType::UINT8 => dynamo_multimodal::MediaDtype::U8,
     };
-    hasher.update(&[dtype_byte]);
-    update_len_prefixed(&mut hasher, &metadata_bytes);
-    update_len_prefixed(&mut hasher, bytes);
-    Ok(hasher.digest())
+    Ok(dynamo_multimodal::content_hash_canonical_video(
+        &tensor_info.shape,
+        dtype,
+        &metadata_bytes,
+        bytes,
+    ))
 }
 
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
@@ -277,12 +273,6 @@ fn video_dimensions_from_parts(
     let height = u32::try_from(*height).context("decoded video height exceeds u32")?;
 
     Ok((*frames, width, height))
-}
-
-#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
-fn update_len_prefixed(hasher: &mut xxhash_rust::xxh3::Xxh3, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
 }
 
 /// The identity of a decoded image: XXH3-64 over the tensor rank, dimensions,
@@ -676,6 +666,66 @@ mod video_tests {
         let mut changed_bytes = bytes;
         changed_bytes[0] = 42;
         assert_ne!(hash_video_content(&info, &changed_bytes).unwrap(), expected);
+    }
+
+    /// The hash is a cross-process key. The value is the one
+    /// `dynamo-multimodal` pins for these inputs, which was computed outside
+    /// both crates (python-xxhash over the byte stream below).
+    #[test]
+    fn video_hash_value_is_stable() {
+        let bytes = [0_u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let info = video_info(vec![0.0, 5.0]);
+
+        let hash = hash_video_content(&info, &bytes).unwrap();
+
+        assert_eq!(hash, 0x7e4b_54c4_6acd_410c);
+        assert_eq!(format!("{hash:016x}"), "7e4b54c46acd410c");
+    }
+
+    /// The hash must stay the byte stream that this crate hashed before it
+    /// took the `dynamo-multimodal` function: the tag, the shape, the dtype,
+    /// the metadata JSON and the frames, with the tag, the metadata and the
+    /// frames each after their length.
+    #[test]
+    fn video_hash_matches_the_xxh3_byte_stream() {
+        fn update_len_prefixed(hasher: &mut xxhash_rust::xxh3::Xxh3, bytes: &[u8]) {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+
+        let bytes: Vec<u8> = (0..=255).cycle().take(4 * 6 * 3 * 2).collect();
+        let cases = [
+            (vec![2, 4, 6, 3], vec![0.0, 5.0]),
+            (vec![2, 6, 4, 3], vec![0.0, 5.0]),
+            (vec![4, 2, 6, 3], vec![0.0, 0.1, 5.25, 9.5]),
+            (vec![1, 8, 6, 3], vec![0.30000001192092896]),
+            (vec![144], vec![]),
+        ];
+        for (shape, sampled_timestamps) in cases {
+            let mut info = video_info(sampled_timestamps);
+            info.shape = shape;
+            let Some(DecodedMediaMetadata::Video(metadata)) = info.metadata.as_ref() else {
+                panic!("missing video metadata");
+            };
+            let metadata_bytes = serde_json::to_vec(metadata).unwrap();
+
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            update_len_prefixed(&mut hasher, b"video");
+            hasher.update(&(info.shape.len() as u64).to_le_bytes());
+            for &dim in &info.shape {
+                hasher.update(&(dim as u64).to_le_bytes());
+            }
+            hasher.update(&[0]);
+            update_len_prefixed(&mut hasher, &metadata_bytes);
+            update_len_prefixed(&mut hasher, &bytes);
+
+            assert_eq!(
+                hash_video_content(&info, &bytes).unwrap(),
+                hasher.digest(),
+                "{:?}",
+                info.shape
+            );
+        }
     }
 
     #[test]
