@@ -350,6 +350,10 @@ impl FrontendReports {
                 aggregate.gauges.add(&model.gauges);
             }
         }
+        let relay_models = models
+            .keys()
+            .filter_map(|&(namespace, model)| (namespace == relay_namespace).then_some(model))
+            .collect::<HashSet<_>>();
         let mut coverage = HashMap::<&str, NamespaceCoverage>::new();
         models
             .into_iter()
@@ -373,6 +377,16 @@ impl FrontendReports {
                     gauges: match model_coverage.status() {
                         Coverage::Complete(()) => Coverage::Complete(aggregate.gauges),
                         Coverage::Partial => Coverage::Partial,
+                        // A separate Relay-namespace entry accounts for shared frontend load.
+                        // Only a known-empty revision roster contributes an authoritative zero.
+                        Coverage::Missing
+                            if namespace != relay_namespace
+                                && model_coverage.roster_known
+                                && model_coverage.expected == 0
+                                && relay_models.contains(model) =>
+                        {
+                            Coverage::Complete(aggregate.gauges)
+                        }
                         Coverage::Missing => Coverage::Missing,
                     },
                     totals,
@@ -576,11 +590,15 @@ mod tests {
     }
 
     fn pool(namespace: &str, model: &str) -> PoolDescriptor {
+        pool_with_scope(namespace, model, 2)
+    }
+
+    fn pool_with_scope(namespace: &str, model: &str, scope: u8) -> PoolDescriptor {
         let format = DcCkfState::new(CkfConfig::new(32)).unwrap().format();
         let pool_id = PoolId::new(
             IndexerDomainId::new(
                 CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
-                RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+                RoutingScopeId::new([scope; 16], IdentitySource::Explicit),
             ),
             ClusterId::new(3),
         );
@@ -880,6 +898,102 @@ mod tests {
         assert_eq!(model.totals.requests_started, 5);
         assert_eq!((model.expected_frontends, model.observed_frontends), (1, 1));
         assert_eq!(model.serving_pools, [catalog.pools()[0].pool_id()]);
+    }
+
+    #[test]
+    fn rollout_namespaces_preserve_shared_frontend_load_and_coverage() {
+        let mut reports = FrontendReports::default();
+        reports.record(
+            RELAY_NS.to_string(),
+            event(PUBLISHER, frame(1, 1, vec![model_load("a", 2, 5)])),
+        );
+        let catalog = catalog(vec![pool(NS, "a"), pool_with_scope("ns-next", "a", 3)]);
+        let registered = HashMap::from([
+            (NS.to_string(), HashSet::new()),
+            ("ns-next".to_string(), HashSet::new()),
+            (RELAY_NS.to_string(), HashSet::from([PUBLISHER])),
+        ]);
+
+        let models = reports.model_loads(&catalog, RELAY_NS, &registered, Instant::now());
+        assert_eq!(models.len(), 3);
+        for model in &models {
+            assert_eq!(
+                awaiting(model),
+                Some(if model.namespace == RELAY_NS { 2 } else { 0 })
+            );
+            if model.namespace != RELAY_NS {
+                assert_eq!(model.expected_frontends, 0);
+                assert_eq!(model.observed_frontends, 0);
+                assert_eq!(model.serving_pools.len(), 1);
+            }
+        }
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| awaiting(model).unwrap())
+                .sum::<u64>(),
+            2
+        );
+
+        // Unknown discovery and a registered frontend that has not reported remain incomplete.
+        for namespace in [NS, "ns-next"] {
+            let mut unknown = registered.clone();
+            unknown.remove(namespace);
+            let models = reports.model_loads(&catalog, RELAY_NS, &unknown, Instant::now());
+            assert_eq!(
+                models
+                    .iter()
+                    .find(|model| model.namespace == namespace)
+                    .unwrap()
+                    .gauges,
+                Coverage::Missing
+            );
+
+            let mut silent = registered.clone();
+            silent.insert(namespace.to_string(), HashSet::from([2]));
+            let models = reports.model_loads(&catalog, RELAY_NS, &silent, Instant::now());
+            let model = models
+                .iter()
+                .find(|model| model.namespace == namespace)
+                .unwrap();
+            assert_eq!(model.gauges, Coverage::Missing);
+            assert_eq!(model.expected_frontends, 1);
+        }
+
+        // A revision with its own frontend contributes its load alongside the shared frontend.
+        record(&mut reports, 2, frame(1, 1, vec![model_load("a", 3, 7)]));
+        let models = reports.model_loads(&catalog, RELAY_NS, &registered, Instant::now());
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| awaiting(model).unwrap())
+                .sum::<u64>(),
+            5
+        );
+
+        let silent = FrontendReports::default();
+        let models = silent.model_loads(&catalog, RELAY_NS, &registered, Instant::now());
+        assert!(models.iter().all(|model| model.gauges == Coverage::Missing));
+
+        // A catalog entry in the Relay namespace cannot make missing load complete.
+        let silent_catalog = PoolCatalogSnapshot::new(
+            relay(),
+            1,
+            vec![pool(RELAY_NS, "a"), pool_with_scope(NS, "a", 3)],
+        );
+        let empty_rosters = HashMap::from([
+            (NS.to_string(), HashSet::new()),
+            (RELAY_NS.to_string(), HashSet::new()),
+        ]);
+        let models = silent.model_loads(&silent_catalog, RELAY_NS, &empty_rosters, Instant::now());
+        assert_eq!(
+            models
+                .iter()
+                .find(|model| model.namespace == RELAY_NS)
+                .unwrap()
+                .gauges,
+            Coverage::Missing
+        );
     }
 
     /// One frontend serving a name the wire rejects must not poison the window:

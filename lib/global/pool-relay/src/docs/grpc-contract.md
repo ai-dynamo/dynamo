@@ -322,6 +322,11 @@ serve every namespace's models, so their load of a model that catalog pools regi
 one other namespace counts under that namespace, and their coverage counts toward it. A model
 registered in several namespaces stays under the Relay's namespace.
 
+When the shared frontend has a separate model entry in the Relay namespace, a catalog namespace
+with a known empty frontend roster reports `COMPLETE` with zero request gauges. Its catalog links
+remain available. The Relay-namespace entry counts the shared frontend load once. Unknown or
+incomplete frontend coverage remains incomplete.
+
 Totals stay monotonic within a frontend incarnation. Three cases still miscount; they are bounded
 and never make a counter go backwards:
 
