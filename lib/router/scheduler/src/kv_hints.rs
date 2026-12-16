@@ -247,9 +247,15 @@ pub struct KvCopyLocations<'a> {
     chain: Cow<'a, [ExternalSequenceBlockHash]>,
     local_prefix_blocks: usize,
     source_prefix_blocks: usize,
+    source_tier: Option<&'static str>,
 }
 
 impl<'a> KvCopyLocations<'a> {
+    /// Preferred source tier for this selected route, if known.
+    pub fn source_tier(&self) -> Option<&'static str> {
+        self.source_tier
+    }
+
     /// The source's KV control endpoint, from the router's current worker and cache-owner
     /// snapshots. Never empty.
     pub fn source_address(&self) -> &str {
@@ -325,6 +331,12 @@ fn copy_locations<'a>(
         chain: Cow::Borrowed(&candidates.block_hashes),
         local_prefix_blocks: copy.local_prefix_blocks,
         source_prefix_blocks: copy.choice.prefix_blocks,
+        source_tier: match copy.choice.source {
+            KvTransferCandidateSource::Worker(_) | KvTransferCandidateSource::CacheOwner(_) => {
+                Some("dram")
+            }
+            KvTransferCandidateSource::DiskCacheOwner(_) => Some("ssd"),
+        },
     })
 }
 
@@ -429,6 +441,7 @@ mod tests {
             chain: Cow::Borrowed(&chain),
             local_prefix_blocks: 1,
             source_prefix_blocks: 2,
+            source_tier: None,
         };
         let hint = |kind, source, hashes| {
             KvHint::new(

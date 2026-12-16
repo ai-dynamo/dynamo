@@ -89,10 +89,13 @@ impl crate::hint_policy::HintPolicy for TestFetch {
             source_control_endpoint: locations.source_address().to_string(),
             block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
         };
+        let mut fields: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
+        if let Some(tier) = locations.source_tier() {
+            fields.insert("source_tier".into(), serde_json::json!(tier));
+        }
         Ok(vec![dynamo_kv_hints::KvHintAction::unnumbered(
-            "kv.fetch",
-            "1.0",
-            serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap(),
+            "kv.fetch", "1.0", fields,
         )])
     }
 }
@@ -5589,6 +5592,7 @@ mod hint_policies {
             let action = &hint.actions[0];
             assert_eq!(action.action_type, "kv.fetch");
             assert_eq!(action.action_version, "1.0");
+            assert_eq!(action.payload["source_tier"], "ssd");
             let payload: KvSourceLocationsPayload =
                 serde_json::from_value(serde_json::to_value(&action.payload).unwrap()).unwrap();
             assert_eq!(payload.source_control_endpoint, b_endpoint);

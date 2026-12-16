@@ -341,6 +341,7 @@ worker_selection:
         serde_json::json!({
             "source_control_endpoint": "tcp://worker-1:9000",
             "block_hashes": prompt_hashes(),
+            "source_tier": "dram",
         })
     );
 }
