@@ -40,7 +40,6 @@ const DEFAULT_EVICTION_INTERVAL_SECS: u64 = 60;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum BalanceBy {
-    /// Requests in flight on each worker.
     #[default]
     ActiveRequests,
     /// Live sessions bound to each worker, then requests in flight.
