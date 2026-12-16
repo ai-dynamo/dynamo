@@ -155,6 +155,12 @@ pub(super) trait SliceIndex: Default + Send + Sync + 'static {
 
     /// Whether no item is listed.
     fn is_empty(&self) -> bool;
+
+    /// Whether a relist that lists nothing gets a warning, as one of imports
+    /// does: MCS may import nothing, or under unexpected names.
+    fn warn_when_empty(_rules: &Self::Rules) -> bool {
+        true
+    }
 }
 
 pub(super) struct CacheState<I: SliceIndex> {
@@ -652,7 +658,7 @@ pub(super) async fn follow<I: SliceIndex>(
         };
         match event {
             Some(Ok(event)) => {
-                if cache.apply(event) {
+                if cache.apply(event) && I::warn_when_empty(&cache.rules) {
                     tracing::warn!(
                         wanted,
                         "the EndpointSlices list nothing: check that MCS imports the expected Services into this cluster, under the expected names"

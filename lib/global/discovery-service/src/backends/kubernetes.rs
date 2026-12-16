@@ -3,7 +3,8 @@
 
 //! The MCS backend, using SIG Multicluster: pools ([`McsPoolDirectory`]) and
 //! Global Router replicas ([`McsReplicaDirectory`]) from the EndpointSlices
-//! that MCS imports.
+//! that MCS imports, and the router replicas in this cluster from the router
+//! Service's own, which stay current while MCS cannot update its imports.
 //!
 //! It assumes a trusted network where pod addresses are reachable between
 //! clusters (for example Azure CNI with peered VNets, or the AWS VPC CNI with

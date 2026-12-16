@@ -73,8 +73,9 @@ no flag names one. It works with an implementation that does the following:
 The network must also let pods reach each other's addresses between clusters, both ways: routers
 reach frontends, and Pool Relays reach routers. The `topology.kubernetes.io/region` label on imported
 slices is optional: `--cluster-region` gives the region of a cluster whose slices have none. The
-service reads only imported EndpointSlices, never `ServiceImport`s, so with an implementation that
-imports none, it lists no pools and no router replicas, and reports nothing about why. Where an
+service reads EndpointSlices, never `ServiceImport`s: the imported ones, and the router Service's own.
+So with an implementation that imports none, it lists no pools and no router replicas, and only warns
+that the EndpointSlices list nothing. Where an
 implementation cannot meet these needs, as one with its own API group in place of
 `multicluster.x-k8s.io` cannot, use `--pool-discovery registrations`: Pool Relays register their pools
 over HTTP, and routers are listed with `--router` or register themselves with
@@ -118,11 +119,16 @@ with the label selector `endpointslice.kubernetes.io/managed-by notin
 way it is named. A slice with the standard `multicluster.kubernetes.io/source-cluster` and
 `multicluster.kubernetes.io/service-name` labels is read by them. A slice without the `source-cluster`
 label that Karmada manages, named `imported-<cluster>-<source slice>` for a Service named
-`derived-<service>`, is read by those names. The service ignores every other slice, and needs read
-access to `endpointslices` only.
+`derived-<service>`, is read by those names. The service also watches the router Service's own
+EndpointSlices in `--router-namespace`, with the label selector
+`kubernetes.io/service-name=<router Service>,endpointslice.kubernetes.io/managed-by in
+(endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)`. It ignores every other
+slice, and needs read access to `endpointslices` only.
 Let one MCS implementation import Dynamo's Services into the cluster that the service reads. Where
 two do, as while moving from one implementation to another, the service reads both, so a cluster that
-they name differently has its pools and router replicas listed twice, once under each name.
+they name differently has its pools and router replicas listed twice, once under each name. The
+router replicas in the service's own cluster are the exception: once the service has learned both
+names, it lists them once, under the name that sorts first.
 Some implementations, such as Karmada, import a Service as `derived-<name>`, which must fit a
 63-character label value, so an exported Service name has at most 55 characters: DGD names up to 44
 with the default `-pool-relay` suffix.
@@ -156,9 +162,21 @@ list stays complete. Routers send requests only to pools whose state streams are
 that changed meanwhile, as in a rollout, is not updated until MCS is back, and requests can reach
 whichever pod has the old address by then.
 
+Router replicas in the service's own cluster are listed from the router Service's own EndpointSlices,
+which Kubernetes keeps current without MCS. So a router replica replaced while MCS cannot update its
+imports is listed, and Pool Relays connect to it. For this, the service learns its cluster's name in
+MCS from the imports: an imported router replica at the address of one of its own comes from its own
+cluster. From then on, it lists its own replicas in place of every import from its own cluster, under
+the same names, `<cluster>/<pod>`, and keeps the name until it restarts. Until then, it lists the
+imports alone. So a service that restarts while MCS cannot update its imports, after every router
+replica in its cluster was replaced, lists the old ones until MCS imports a new one. A service that
+reads the Karmada control plane has no router replicas of its own, so it lists imports only.
+
 This mode trusts what MCS imports: whoever can export a Service named like a Pool Relay, frontend or
 router Service, or write to an MCS implementation that does not authenticate its clients, can add
-frontends or router replicas.
+frontends or router replicas. An export of the router Service that lists the address of a router
+replica in the service's own cluster also makes the service take the exporting cluster for its own:
+it leaves out that cluster's router replicas, and may list its own under that cluster's name.
 
 ### With `--registration-storage dynamodb`
 

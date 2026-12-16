@@ -251,11 +251,11 @@ enum PoolDiscovery {
     /// The pools PoolRelays register (`POST /pools`), while their leases
     /// last. Router replicas come from `--router`.
     Registrations,
-    /// The pools whose PoolRelay Services MCS imports, and the router
-    /// Service's replicas, from the imported EndpointSlices, by their standard
-    /// MCS labels or a known implementation's names; no registrations. A pool's
-    /// region is its slices' `topology.kubernetes.io/region` label, else its
-    /// cluster's `--cluster-region`, else the cluster's name.
+    /// Pools and router replicas from the EndpointSlices that MCS imports, by
+    /// their standard MCS labels or a known implementation's names, and the
+    /// routers in this cluster from the router Service's own; no registrations.
+    /// A pool's region is its slices' `topology.kubernetes.io/region` label,
+    /// else its cluster's `--cluster-region`, else the cluster's name.
     Mcs,
     /// Deprecated, and hidden from `--help`: works as `mcs`, which reads the
     /// slices that Karmada imports too. Kept so that 1.8 settings still work.
@@ -661,8 +661,8 @@ fn dynamodb_config(args: &Args) -> Result<DynamoDbConfig> {
 /// Pools from what MCS imports: a pool is listed while MCS imports a Ready
 /// PoolRelay endpoint for it. MCS gives the addresses, and [`ClusterRegions`]
 /// the region; routers learn what a pool serves from its PoolRelays' state
-/// streams. Router replicas come from the router Service's imports. The
-/// service takes no registrations.
+/// streams. Router replicas come from the router Service's imports, and from
+/// its own slices in this cluster. The service takes no registrations.
 async fn mcs_backend(args: &Args) -> Result<PoolDiscoveryBackend> {
     let Some(router) = router_service(args) else {
         bail!(

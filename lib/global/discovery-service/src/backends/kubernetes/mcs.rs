@@ -49,6 +49,18 @@ pub fn imported_selector() -> Selector {
     .into()
 }
 
+/// Label selector for the slices that Kubernetes' own controllers make for
+/// `service` in this cluster: the slices [`imported_selector`] leaves out.
+pub fn local_selector(service: &str) -> Selector {
+    Selector::from_iter([
+        Expression::Equal(KUBERNETES_SERVICE_NAME_LABEL.to_owned(), service.to_owned()),
+        Expression::In(
+            MANAGED_BY_LABEL.to_owned(),
+            KUBERNETES_SLICE_MANAGERS.map(str::to_owned).into(),
+        ),
+    ])
+}
+
 /// The longest Service name that every MCS implementation can import. Some
 /// import a Service as `derived-<name>`, which must fit a 63-character label
 /// value.
@@ -397,6 +409,27 @@ mod tests {
         }
         assert!(selector.matches(&managed_by(SLICE_MANAGER)));
         assert!(selector.matches(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn the_local_selector_takes_only_the_services_own_slices() {
+        let labels = |service: &str, manager: &str| {
+            BTreeMap::from([
+                (KUBERNETES_SERVICE_NAME_LABEL.to_owned(), service.to_owned()),
+                (MANAGED_BY_LABEL.to_owned(), manager.to_owned()),
+            ])
+        };
+        let selector = local_selector("global-router");
+        for manager in KUBERNETES_SLICE_MANAGERS {
+            assert!(
+                selector.matches(&labels("global-router", manager)),
+                "{manager}"
+            );
+            assert!(!selector.matches(&labels("echo", manager)), "{manager}");
+        }
+        // An import never matches, however it names its Service.
+        assert!(!selector.matches(&labels("global-router", SLICE_MANAGER)));
+        assert!(!selector.matches(&labels("derived-global-router", SLICE_MANAGER)));
     }
 
     #[test]
