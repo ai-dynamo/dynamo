@@ -283,6 +283,24 @@ func TestPodCheckpointRestoreMutatorAutomaticSnapshotJob(t *testing.T) {
 		assert.NotContains(t, shaped.Annotations, consts.SnapshotCandidateCompatibilityHashAnnotation)
 	})
 
+	t.Run("an injected runtime does not bypass Python standby", func(t *testing.T) {
+		snapshot := automaticRestoreTestSnapshot()
+		job := automaticRestoreTestJob(true)
+		job.Status.PodSnapshotName, job.Status.PodSnapshotUID = snapshot.Name, snapshot.UID
+		pod := automaticRestoreCandidatePod(job, nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint)
+		pod.Annotations[consts.RestoreCandidateTargetContainersAnnotation] = consts.MainContainerName
+		pod.Spec.Containers = pod.Spec.Containers[:1]
+		pod.Spec.Containers[0].Name = consts.MainContainerName
+		pod.Spec.InitContainers = []corev1.Container{{
+			Name: consts.RuntimeContainerName, Image: "other", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+		}}
+		req := podCreateAdmissionRequest(t, pod)
+		resp := automaticRestoreTestMutator(t, scheme, job, snapshot).Handle(ctx, req)
+		require.True(t, resp.Allowed, "%v", resp.Result)
+		shaped := applyAdmissionPatches(t, req.Object.Raw, resp)
+		assert.Contains(t, shaped.Spec.Containers[0].Env, corev1.EnvVar{Name: consts.RestoreStandbyEnv, Value: "1"})
+	})
+
 	t.Run("engine-primary restore leaves the runtime fresh and gates main on Snapshot", func(t *testing.T) {
 		snapshot := automaticRestoreTestSnapshot()
 		job := automaticRestoreTestJob(true)
@@ -293,7 +311,7 @@ func TestPodCheckpointRestoreMutatorAutomaticSnapshotJob(t *testing.T) {
 		pod.Spec.InitContainers = []corev1.Container{{
 			Name: consts.RuntimeContainerName, Image: "dynamo-sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
 		}}
-		grpcReadiness := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 30001}}}
+		grpcReadiness := &corev1.Probe{GRPC: &corev1.GRPCAction{Port: 30001, Service: new("readiness")}}
 		pod.Spec.Containers = []corev1.Container{{
 			Name: consts.MainContainerName, Command: []string{"vllm"}, Args: []string{"serve", "Qwen/Qwen3-0.6B"},
 			StartupProbe: grpcReadiness.DeepCopy(), ReadinessProbe: grpcReadiness,

@@ -26,11 +26,12 @@ A stock engine server runs beside a CPU-only Dynamo sidecar, and the request pla
 | Dependencies | Dynamo and the engine share one Python environment | Dynamo and engine dependencies stay in separate processes and images |
 | Text generation, tool calling, disaggregated serving, KV-aware routing | Supported | Supported on all three engines |
 | SLA-based planner and autoscaling | Supported | Not yet |
-| GPU Memory Service, checkpoint and restore | Supported where the engine supports them | Require separate integration |
+| GPU Memory Service | Supported where the engine supports it | Requires separate integration |
+| Checkpoint and restore | Supported where the engine supports it | Automatic capture for single-node vLLM workers in a DGD |
 | Observability: metrics, logs, and tracing | Supported | Limited |
 | Feature coverage | Every Dynamo feature | See the [support matrix](#engine-support-matrix) for each engine |
 
-Choose an in-process engine when you need the planner, fast startup with GPU Memory Service or Snapshot, or the widest feature set. Choose a sidecar when you want to run the engine exactly as it ships, with its own serve command, and keep its dependencies out of Dynamo's.
+Choose an in-process engine when you need the planner, GPU Memory Service, or the widest feature set. Choose a sidecar when you want to run the engine exactly as it ships, with its own serve command, and keep its dependencies out of Dynamo's.
 
 ## Sidecar Engines
 
@@ -73,7 +74,7 @@ To run one, see [Deploy with a Sidecar Engine on Kubernetes](../../../../kuberne
 | SLA-based planner and autoscaling | No | No | No |
 | Native engine cache offloading | Engine-configured | Engine-configured | Engine-configured |
 | GPU Memory Service (GMS) | Requires separate integration | Requires separate integration | Requires separate integration |
-| Checkpoint/restore | Requires separate integration | Requires separate integration | Requires separate integration |
+| Checkpoint/restore | [Automatic capture for single-node vLLM workers in a DGD](../../../../reference/kubernetes-api/dynamo-component-deployment.mdx#dynamo-sidecar-mode) | Requires separate integration | Requires separate integration |
 | Shadow-engine failover | Requires separate integration | Requires separate integration | Requires separate integration |
 | In-flight request migration | Supported: opt-in token replay | Supported: opt-in token replay | Supported: opt-in token replay |
 | Graceful shutdown and draining | Limited: bounded drain | Limited: bounded drain | Limited: bounded drain |

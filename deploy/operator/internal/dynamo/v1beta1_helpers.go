@@ -583,7 +583,7 @@ func mergeLowPriorityMetadata(dst, src map[string]string) map[string]string {
 // component must not be nil. The returned component is an independent copy.
 func lowerComponentForRole(component *v1beta1.DynamoComponentDeploymentSharedSpec, role Role, backend BackendFramework) (*v1beta1.DynamoComponentDeploymentSharedSpec, roleLaunchOwnership, bool, error) {
 	// Validate the authored component while both role declarations are available.
-	if errs := ValidateComponentSidecarConfiguration(component, backend, field.NewPath("spec")); len(errs) > 0 {
+	if errs := ValidateSidecarForRender(component, backend, field.NewPath("spec")); len(errs) > 0 {
 		return nil, roleLaunchOwnedByOperator, false, errs.ToAggregate()
 	}
 

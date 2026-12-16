@@ -511,6 +511,14 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			nativeCheckpointWorker(c)
 			c.Experimental.Checkpoint.CheckpointRef = new("existing")
 		}), wantWebhookErrs: []string{"spec.components[1].experimental.checkpoint.checkpointRef: Forbidden: native sidecar checkpointing requires a DGD-managed automatic checkpoint"}},
+		{name: "native sidecar alpha explicit checkpoint reference", deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+			nativeCheckpointWorker(c)
+			c.Experimental.Checkpoint.CheckpointRef = new("existing")
+		}), wantWebhookErrs: []string{"spec.services[worker].checkpoint.checkpointRef: Forbidden: native sidecar checkpointing requires a DGD-managed automatic checkpoint"}},
+		{name: "native sidecar blank reference requests automatic capture", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+			nativeCheckpointWorker(c)
+			c.Experimental.Checkpoint.CheckpointRef = new(" ")
+		})},
 		{name: "native sidecar beta disabled checkpoint", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: false}}
 		})},
@@ -524,7 +532,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
+			wantWebhookErrs: []string{
+				`spec.components[1].podTemplate.spec.containers[0].command: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`,
+				`spec.components[1].podTemplate.spec.containers[0].ports: Required value: native sidecar checkpointing requires a TCP container port named "http" on main`,
+			},
 		},
 		{name: "native sidecar beta rejects nonrestartable init update", oldDeployment: nativeDGDForAdmission(t, false, nil),
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -536,7 +547,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
+			wantWebhookErrs: []string{
+				`spec.components[1].podTemplate.spec.containers[0].command: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`,
+				`spec.components[1].podTemplate.spec.containers[0].ports: Required value: native sidecar checkpointing requires a TCP container port named "http" on main`,
+			},
 		},
 		{name: "native sidecar alpha create", deployment: nativeDGDForAdmission(t, true, nil)},
 		{name: "native sidecar alpha update", oldDeployment: nativeDGDForAdmission(t, true, nil), deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -555,7 +569,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
+			wantWebhookErrs: []string{
+				`spec.services[worker].extraPodSpec.mainContainer.command: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`,
+				`spec.services[worker].extraPodSpec.mainContainer.ports: Required value: native sidecar checkpointing requires a TCP container port named "http" on main`,
+			},
 		},
 		{name: "native sidecar alpha rejects nonrestartable init update", oldDeployment: nativeDGDForAdmission(t, true, nil),
 			deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -567,7 +584,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`},
+			wantWebhookErrs: []string{
+				`spec.services[worker].extraPodSpec.mainContainer.command: Forbidden: native sidecar checkpointing requires main to directly invoke vllm serve`,
+				`spec.services[worker].extraPodSpec.mainContainer.ports: Required value: native sidecar checkpointing requires a TCP container port named "http" on main`,
+			},
 		},
 		{name: "native sidecar with regular frontend", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.FrontendSidecar = new("http-frontend")
@@ -5669,7 +5689,6 @@ func enableBetaInterPodFailover(
 	}
 }
 
-// nativeDGDForAdmission builds a user-authored native-sidecar topology in either API version.
 func nativeCheckpointWorker(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 	c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
 	main := &c.PodTemplate.Spec.Containers[0]
@@ -5678,6 +5697,7 @@ func nativeCheckpointWorker(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedS
 	main.Ports = []corev1.ContainerPort{{Name: "http", ContainerPort: 8100}}
 }
 
+// nativeDGDForAdmission builds a user-authored native-sidecar topology in either API version.
 func nativeDGDForAdmission(t *testing.T, alpha bool, mutate func(*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec)) runtime.Object {
 	t.Helper()
 	object := betaDGDForAdmission(nil)

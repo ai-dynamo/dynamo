@@ -397,7 +397,9 @@ podTemplate:
         restartPolicy: Always
 ```
 
-For automatic capture, set the DGD's `spec.backendFramework` to `vllm` and use a single-node `worker` with `experimental.checkpoint.enabled: true`. Enable the operator's Checkpoint feature and install Snapshot with its NRI restore proxy on containerd 2.2 or newer nodes. Configure the engine as in this worker fragment, and keep the usual GPU resources and serving probes:
+For automatic capture, set the DGD's `spec.backendFramework` to `vllm` and use a single-node `worker` with `experimental.checkpoint.enabled: true`. Standalone DCDs and explicit `checkpointRef` values are unsupported for sidecar workers.
+
+Enable the operator's Checkpoint feature. Schedule restored Pods only on nodes running containerd 2.2 or newer with Snapshot's NRI restore proxy enabled. Use the following worker configuration.
 
 ```yaml
 experimental:
@@ -421,11 +423,15 @@ podTemplate:
           - {name: VLLM_USE_RUST_FRONTEND, value: "1"}
         ports:
           - {name: http, containerPort: 8100}
+        readinessProbe:
+          grpc: {port: 30001, service: readiness}
         resources:
           limits: {nvidia.com/gpu: "1"}
 ```
 
 The `http` port must match the engine's HTTP listener on both capture and restore and be reachable from the Snapshot agent. Use the gRPC port for inference. The operator adds sleep mode and preparation on startup to the capture command, removes the runtime sidecar from the capture Pod, and waits for `GET /checkpoint/status`. On restore, Snapshot calls `POST /checkpoint/restore`, and a fresh runtime connects to the engine. Leave preparation on startup out of the serving command so that an `Immediate` cold start can serve.
+
+Keep the same engine image, command, arguments, and HTTP port in any capture job overrides. The gRPC `readiness` service signals when the engine can serve requests after restore. Snapshot restores each Pod once. If the restored engine fails, replace the Pod to restore again.
 
 Multinode sidecar deployments require complete `leader` and `worker` `roles[].podTemplate` definitions instead of a shared `podTemplate`. Set `backendFramework` explicitly, as the examples do; without it the operator applies no backend defaults and no provider startup ordering. The leader must declare a runtime init container. The worker may omit it when its engine ranks do not publish KV events or serve requests. Each role's template supplies the engine command and topology arguments. The operator does not inject executor or coordination flags in sidecar mode, and it does not apply the TensorRT-LLM SSH key mount, `mpirun` wrapper, or worker probe rewrite.
 

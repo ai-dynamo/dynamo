@@ -1706,7 +1706,7 @@ func generateBasePodSpecWithDefaults(
 	options GenerateBasePodSpecOptions,
 ) (*corev1.PodSpec, *semanticenv.ContainerLayers, error) {
 	// Stored objects must satisfy admission invariants before defaults are applied.
-	if errs := ValidateComponentSidecarConfiguration(component, backendFramework, field.NewPath("spec")); len(errs) > 0 {
+	if errs := ValidateSidecarForRender(component, backendFramework, field.NewPath("spec")); len(errs) > 0 {
 		return nil, nil, errs.ToAggregate()
 	}
 

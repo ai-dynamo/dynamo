@@ -8,6 +8,7 @@ import (
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -23,7 +24,7 @@ import (
 // passes the selected role template as component.PodTemplate.
 // Components without a runtime init container have no sidecar-specific requirements.
 // component and fldPath must not be nil.
-func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDeploymentSharedSpec, backend BackendFramework, fldPath *field.Path) field.ErrorList {
+func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDeploymentSharedSpec, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 	var hasSidecar bool
 	detail := fmt.Sprintf("component %q with a runtime init container", component.ComponentName)
@@ -92,9 +93,6 @@ func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDep
 	// Existing incompatibilities apply to the component regardless of template source.
 	if component.Experimental != nil {
 		unsupportedDetail := "is not currently supported for " + detail + "; support is planned for a future release"
-		if err := validateSidecarCheckpoint(component, backend, fldPath.Child("experimental", "checkpoint")); err != nil {
-			allErrs = append(allErrs, err)
-		}
 		if component.Experimental.GPUMemoryService != nil {
 			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "gpuMemoryService"), unsupportedDetail))
 		}
@@ -105,42 +103,103 @@ func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDep
 	return allErrs
 }
 
-func validateSidecarCheckpoint(component *v1beta1.DynamoComponentDeploymentSharedSpec, backend BackendFramework, fldPath *field.Path) *field.Error {
-	cfg := component.Experimental.Checkpoint
-	if cfg == nil || !cfg.Enabled {
-		return nil
+// ValidateSidecarForRender applies the same sidecar rules as admission to stored components.
+func ValidateSidecarForRender(component *v1beta1.DynamoComponentDeploymentSharedSpec, backend BackendFramework, fldPath *field.Path) field.ErrorList {
+	errs := ValidateComponentSidecarConfiguration(component, fldPath)
+	if GetCheckpoint(component) == nil {
+		return errs
 	}
-	if backend != BackendFrameworkVLLM || component.ComponentType != v1beta1.ComponentTypeWorker || component.Multinode != nil {
-		return field.Forbidden(fldPath.Child("enabled"), "native sidecar checkpointing requires a single-node vLLM worker")
+	mainPath := fldPath.Child("podTemplate", "spec", "containers")
+	if component.PodTemplate != nil {
+		for i, c := range component.PodTemplate.Spec.Containers {
+			if c.Name == commonconsts.MainContainerName {
+				mainPath = mainPath.Index(i)
+				break
+			}
+		}
 	}
-	if cfg.TargetContainerName != "" && cfg.TargetContainerName != commonconsts.MainContainerName {
-		return field.Forbidden(fldPath.Child("targetContainerName"), "native sidecar checkpointing targets main")
-	}
-	engine := GetMainContainer(component)
-	if _, err := VLLMSidecarCheckpointPort(engine); err != nil {
-		return field.Forbidden(fldPath.Child("enabled"), err.Error())
-	}
-	if slices.Contains(engine.Command, "--checkpoint-prepare-on-startup") || slices.Contains(engine.Args, "--checkpoint-prepare-on-startup") {
-		return field.Forbidden(fldPath.Child("enabled"), "--checkpoint-prepare-on-startup belongs only on the operator-generated capture Pod")
+	return append(errs, ValidateSidecarCheckpoint(component, fldPath.Child("experimental", "checkpoint"), mainPath, backend)...)
+}
+
+// ValidateDGDSidecarCheckpointRef applies only to authored DGDs. A generated DCD
+// receives a reference to the automatic snapshot from its parent.
+func ValidateDGDSidecarCheckpointRef(component *v1beta1.DynamoComponentDeploymentSharedSpec, checkpointPath *field.Path) field.ErrorList {
+	cfg := GetCheckpoint(component)
+	if cfg != nil && strings.TrimSpace(ptr.Deref(cfg.CheckpointRef, "")) != "" && GetComponentDynamoSidecar(component) != nil {
+		return field.ErrorList{field.Forbidden(checkpointPath.Child("checkpointRef"), "native sidecar checkpointing requires a DGD-managed automatic checkpoint")}
 	}
 	return nil
 }
 
-// VLLMSidecarCheckpointPort checks the native engine command and the
-// named port Snapshot uses on both the capture and restored Pods.
-func VLLMSidecarCheckpointPort(engine *corev1.Container) (int32, error) {
-	var argv []string
-	if engine != nil && len(engine.Command) != 0 {
-		argv = slices.Concat(engine.Command, engine.Args)
+// ValidateSidecarCheckpoint checks the converted component at the submitted field paths.
+// The alpha API exposes main directly, while beta stores it in the containers list.
+func ValidateSidecarCheckpoint(component *v1beta1.DynamoComponentDeploymentSharedSpec, checkpointPath, mainPath *field.Path, backend BackendFramework) field.ErrorList {
+	cfg := GetCheckpoint(component)
+	if cfg == nil || GetComponentDynamoSidecar(component) == nil {
+		return nil
 	}
-	if len(argv) < 2 || path.Base(argv[0]) != "vllm" || argv[1] != "serve" {
-		return 0, fmt.Errorf("native sidecar checkpointing requires main to directly invoke vllm serve")
+	var errs field.ErrorList
+	if backend != BackendFrameworkVLLM || component.ComponentType != v1beta1.ComponentTypeWorker || component.Multinode != nil {
+		errs = append(errs, field.Forbidden(checkpointPath.Child("enabled"), "native sidecar checkpointing requires a single-node vLLM worker"))
 	}
+	if cfg.TargetContainerName != "" && cfg.TargetContainerName != commonconsts.MainContainerName {
+		errs = append(errs, field.Forbidden(checkpointPath.Child("targetContainerName"), "native sidecar checkpointing targets main"))
+	}
+	engine := GetMainContainer(component)
+	if engine == nil {
+		return errs // The sidecar template check reports a missing main container.
+	}
+	if !IsVLLMServe(engine) {
+		errs = append(errs, field.Forbidden(mainPath.Child("command"), "native sidecar checkpointing requires main to directly invoke vllm serve"))
+	}
+	for _, entry := range []struct {
+		name string
+		args []string
+	}{{"command", engine.Command}, {"args", engine.Args}} {
+		if slices.Contains(normalizeVLLMFlags(entry.args), checkpointPrepareFlag) {
+			errs = append(errs, field.Forbidden(mainPath.Child(entry.name), checkpointPrepareFlag+" belongs only on the operator-generated capture Pod"))
+		}
+	}
+	if vllmCheckpointPort(engine) == nil {
+		errs = append(errs, field.Required(mainPath.Child("ports"), fmt.Sprintf("native sidecar checkpointing requires a TCP container port named %q on main", commonconsts.DynamoContainerPortName)))
+	}
+	return errs
+}
+
+// IsVLLMServe reports whether main directly launches the upstream vLLM server.
+func IsVLLMServe(engine *corev1.Container) bool {
+	if engine == nil || len(engine.Command) == 0 || path.Base(engine.Command[0]) != "vllm" {
+		return false
+	}
+	argv := slices.Concat(engine.Command, engine.Args)
+	return len(argv) >= 2 && argv[1] == "serve"
+}
+
+func vllmCheckpointPort(engine *corev1.Container) *corev1.ContainerPort {
 	port := findContainerPort(engine, commonconsts.DynamoContainerPortName)
 	if port == nil || (port.Protocol != "" && port.Protocol != corev1.ProtocolTCP) {
-		return 0, fmt.Errorf("native sidecar checkpointing requires a TCP container port named %q on main", commonconsts.DynamoContainerPortName)
+		return nil
 	}
-	return port.ContainerPort, nil
+	return port
+}
+
+// PrepareVLLMSidecarCapture keeps the restored process compatible with the fresh
+// runtime. Check the merged job overrides before adding capture-only arguments.
+func PrepareVLLMSidecarCapture(engine, serving *corev1.Container) error {
+	if !IsVLLMServe(engine) || serving == nil || engine.Image != serving.Image ||
+		!slices.Equal(slices.Concat(engine.Command, engine.Args), slices.Concat(serving.Command, serving.Args)) {
+		return fmt.Errorf("native vLLM capture must preserve the serving image, command and args")
+	}
+	capturePort, servingPort := vllmCheckpointPort(engine), vllmCheckpointPort(serving)
+	if capturePort == nil || servingPort == nil || capturePort.ContainerPort != servingPort.ContainerPort {
+		return fmt.Errorf("native vLLM capture must preserve the serving HTTP port")
+	}
+	engine.StartupProbe, engine.LivenessProbe, engine.ReadinessProbe = nil, nil, nil
+	if !slices.Contains(normalizeVLLMFlags(slices.Concat(engine.Command, engine.Args)), enableSleepModeFlag) {
+		engine.Args = append(engine.Args, enableSleepModeFlag)
+	}
+	engine.Args = append(engine.Args, checkpointPrepareFlag)
+	return nil
 }
 
 // dynamoSidecarBaseContainer configures the runtime independently of engine health,

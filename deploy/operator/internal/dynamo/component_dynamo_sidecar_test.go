@@ -908,7 +908,7 @@ func TestMultinodeSidecarRequiresBothRoleTemplates(t *testing.T) {
 			t.Log("Require both role templates directly in sidecar validation and when rendering without webhook admission")
 			complete := tc.omitRole == "" && tc.omitTemplate == ""
 			require.Equal(t, complete, HasCompleteMultinodeRolePodTemplates(component))
-			errs := ValidateComponentSidecarConfiguration(component, BackendFrameworkVLLM, field.NewPath("spec"))
+			errs := ValidateComponentSidecarConfiguration(component, field.NewPath("spec"))
 			if complete {
 				require.Empty(t, errs)
 			} else {
@@ -1053,6 +1053,14 @@ func TestNativeSidecarCheckpointConfiguration(t *testing.T) {
 			engine := GetMainContainer(c)
 			engine.Args = append(engine.Args, "--checkpoint-prepare-on-startup")
 		}, wantErr: "belongs only on the operator-generated capture Pod"},
+		{name: "underscored prepare in command", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) {
+			engine := GetMainContainer(c)
+			engine.Command = append(engine.Command, "--checkpoint_prepare_on_startup")
+		}, wantErr: "spec.podTemplate.spec.containers[0].command: Forbidden"},
+		{name: "mixed separators in args", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) {
+			engine := GetMainContainer(c)
+			engine.Args = append(engine.Args, "--checkpoint-prepare_on-startup")
+		}, wantErr: "spec.podTemplate.spec.containers[0].args: Forbidden"},
 		{name: "missing HTTP port", backend: BackendFrameworkVLLM, change: func(c *v1beta1.DynamoComponentDeploymentSharedSpec) { GetMainContainer(c).Ports = nil }, wantErr: "TCP container port"},
 	}
 	for _, tc := range tests {
@@ -1061,7 +1069,7 @@ func TestNativeSidecarCheckpointConfiguration(t *testing.T) {
 			if tc.change != nil {
 				tc.change(component)
 			}
-			err := ValidateComponentSidecarConfiguration(component, tc.backend, field.NewPath("spec")).ToAggregate()
+			err := ValidateSidecarForRender(component, tc.backend, field.NewPath("spec")).ToAggregate()
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {

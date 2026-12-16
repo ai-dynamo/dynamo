@@ -28,6 +28,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	internalwebhook "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook"
 )
@@ -304,7 +305,8 @@ func (h *PodCheckpointRestoreMutator) shapeNativeRestorePod(
 	sidecar := common.FindContainerByName(pod.Spec.InitContainers, consts.RuntimeContainerName)
 	enginePrimary := sidecar != nil && sidecar.RestartPolicy != nil && *sidecar.RestartPolicy == corev1.ContainerRestartPolicyAlways &&
 		pod.Annotations[consts.RestoreCandidateSourceKindAnnotation] == consts.RestoreCandidateSourceSnapshotJob &&
-		resolved.SourceContainer == consts.MainContainerName && len(targets) == 1 && targets[0] == consts.MainContainerName
+		resolved.SourceContainer == consts.MainContainerName && len(targets) == 1 && targets[0] == consts.MainContainerName &&
+		dynamo.IsVLLMServe(dynamo.GetMainContainerFromPodSpec(&pod.Spec))
 	options := podcontract.Options{
 		SeccompProfile:    h.config.Checkpoint.EffectiveSeccompProfile(),
 		EnableStartupGate: enginePrimary,

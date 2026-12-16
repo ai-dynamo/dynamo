@@ -592,7 +592,7 @@ func TestDGDCheckpointsReconciler_SnapshotJobForNativeVLLMSidecar(t *testing.T) 
 		Name: "test-dgd", Namespace: "default", UID: "dgd-uid",
 		Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: "vllm"},
 	}
-	servingProbe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 30001}}}
+	servingProbe := &corev1.Probe{GRPC: &corev1.GRPCAction{Port: 30001, Service: new("readiness")}}
 	dgd.Spec.Components = []v1beta1.DynamoComponentDeploymentSharedSpec{{
 		ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker,
 		Experimental: &v1beta1.ExperimentalSpec{Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true}},
@@ -612,16 +612,43 @@ func TestDGDCheckpointsReconciler_SnapshotJobForNativeVLLMSidecar(t *testing.T) 
 	}}
 	component := &dgd.Spec.Components[0]
 	serving := component.DeepCopy()
-	t.Run("job override must preserve the engine HTTP port", func(t *testing.T) {
-		source := component.DeepCopy()
-		source.Experimental.Checkpoint.Job = &v1beta1.ComponentCheckpointJobConfig{
-			PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-				Name: "main", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8200}},
-			}}}},
-		}
-		_, err := newTestDGDCheckpointsReconciler(reconciler).buildCheckpointJobPodTemplate(dgd, source, "worker", dynamo.BackendFrameworkVLLM)
-		require.ErrorContains(t, err, "capture HTTP port 8200 must match serving HTTP port 8100")
+	r := newTestDGDCheckpointsReconciler(reconciler)
+	t.Run("stored DGD cannot select an explicit snapshot", func(t *testing.T) {
+		stored := dgd.DeepCopy()
+		stored.Spec.Components[0].Experimental.Checkpoint.CheckpointRef = new("existing")
+		_, err := r.Reconcile(t.Context(), stored)
+		require.ErrorContains(t, err, "requires a DGD-managed automatic checkpoint")
 	})
+	t.Run("stored DGD must use a supported backend", func(t *testing.T) {
+		_, err := r.buildCheckpointJobPodTemplate(dgd, component, "worker", dynamo.BackendFrameworkSGLang)
+		require.ErrorContains(t, err, "single-node vLLM worker")
+	})
+	t.Run("sleep mode alias is preserved once", func(t *testing.T) {
+		source := component.DeepCopy()
+		engine := dynamo.GetMainContainer(source)
+		engine.Args = append(engine.Args, "--enable_sleep_mode")
+		template, err := r.buildCheckpointJobPodTemplate(dgd, source, "worker", dynamo.BackendFrameworkVLLM)
+		require.NoError(t, err)
+		assert.Equal(t, append(engine.Args, "--checkpoint-prepare-on-startup"), template.Spec.Containers[0].Args)
+	})
+	for _, tc := range []struct {
+		name     string
+		override corev1.Container
+		wantErr  string
+	}{
+		{"HTTP port", corev1.Container{Name: "main", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8200}}}, "preserve the serving HTTP port"},
+		{"gRPC port", corev1.Container{Name: "main", Args: []string{"--host", "0.0.0.0", "--port", "8100", "--grpc-port", "30002"}}, "preserve the serving image, command and args"},
+		{"image", corev1.Container{Name: "main", Image: "other:latest"}, "preserve the serving image, command and args"},
+	} {
+		t.Run("job override must preserve the engine "+tc.name, func(t *testing.T) {
+			source := component.DeepCopy()
+			source.Experimental.Checkpoint.Job = &v1beta1.ComponentCheckpointJobConfig{
+				PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{tc.override}}},
+			}
+			_, err := r.buildCheckpointJobPodTemplate(dgd, source, "worker", dynamo.BackendFrameworkVLLM)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 	job := reconcileAutomaticSnapshotJobForTest(t, reconciler, dgd, component)
 	require.Equal(t, serving, component, "capture changes must leave the serving worker intact")
 

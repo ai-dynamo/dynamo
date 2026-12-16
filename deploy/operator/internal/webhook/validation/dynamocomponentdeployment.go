@@ -128,10 +128,10 @@ func (v *dynamoComponentDeploymentValidation) validateWorkerClassCheckpointOwner
 		return nil
 	}
 	component := &dcd.Spec.DynamoComponentDeploymentSharedSpec
-	cfg := dynamo.GetCheckpoint(component)
-	if cfg == nil || dcd.GetGraphDeploymentController() != nil {
+	if component.Experimental == nil || component.Experimental.Checkpoint == nil || dcd.GetGraphDeploymentController() != nil {
 		return nil
 	}
+	cfg := component.Experimental.Checkpoint
 	checkpointPath := field.NewPath("spec", "experimental", "checkpoint")
 	if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
 		checkpointPath = field.NewPath("spec", "checkpoint")
