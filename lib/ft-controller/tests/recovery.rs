@@ -7,6 +7,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -1207,6 +1208,90 @@ async fn a_restart_after_a_recovered_removal_sends_rounds_as_usual() {
     assert!(second.escalator.calls.lock().unwrap().is_empty());
     assert_clean(&fake);
     assert_eq!(second.stop().await, Outcome::Stopped);
+}
+
+#[derive(Default)]
+struct FlakyConfirmationStore {
+    records: MemoryRoundStore,
+    fail_read: AtomicBool,
+    block_confirmation: AtomicBool,
+    confirmation_write_failed: AtomicBool,
+}
+
+impl RoundStore for FlakyConfirmationStore {
+    fn begin_epoch(&self) -> Result<u64> {
+        let epoch = self.records.begin_epoch()?;
+        // Arm the read failure after the controller has loaded its startup record.
+        self.fail_read.store(true, Ordering::Relaxed);
+        Ok(epoch)
+    }
+
+    fn save(&self, record: &RoundRecord) -> Result<()> {
+        if record.recovered && self.block_confirmation.load(Ordering::Relaxed) {
+            self.confirmation_write_failed
+                .store(true, Ordering::Relaxed);
+            return Err(anyhow!("temporary round write failure"));
+        }
+        self.records.save(record)
+    }
+
+    fn last(&self) -> Result<Option<RoundRecord>> {
+        if self.fail_read.swap(false, Ordering::Relaxed) {
+            return Err(anyhow!("temporary round read failure"));
+        }
+        self.records.last()
+    }
+}
+
+async fn start_with_confirmation_blocked(
+    fake: &FakeWorld,
+) -> (Running, Arc<FlakyConfirmationStore>, RoundRecord) {
+    let record = removed_rank_2("w-confirm-retry");
+    let store = Arc::new(FlakyConfirmationStore::default());
+    store.block_confirmation.store(true, Ordering::Relaxed);
+    store.save(&record).unwrap();
+    let controller = Running::start(fake, settings(&record.world), store.clone());
+    wait_until(|| store.confirmation_write_failed.load(Ordering::Relaxed)).await;
+    (controller, store, record)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_controller_retries_failed_round_confirmation() {
+    let fake = FakeWorld::start(2, Timing::default()).await;
+    let (controller, store, record) = start_with_confirmation_blocked(&fake).await;
+
+    store.block_confirmation.store(false, Ordering::Relaxed);
+    wait_until(|| store.records.last().unwrap().unwrap().recovered).await;
+
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+    assert_eq!(
+        store.last().unwrap(),
+        Some(RoundRecord {
+            recovered: true,
+            ..record
+        })
+    );
+    assert!(fake.orders().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_controller_can_recover_while_confirmation_storage_is_blocked() {
+    let fake = FakeWorld::start(2, Timing::default()).await;
+    let (mut controller, store, previous) = start_with_confirmation_blocked(&fake).await;
+    assert_eq!(store.records.last().unwrap(), Some(previous.clone()));
+
+    fake.transient_fault();
+    let (rounds, recovery) = controller.recovered().await;
+
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].instruction, Instruction::Retry);
+    assert_ne!(recovery.request_id, previous.request_id);
+    assert_eq!(
+        store.records.last().unwrap().unwrap().request_id,
+        recovery.request_id
+    );
+    assert_clean(&fake);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

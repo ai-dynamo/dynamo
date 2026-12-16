@@ -246,12 +246,14 @@ impl Controller {
         // The record is written before the orders go out, so a removal no
         // controller saw recover may not have been applied: the engines may
         // still count the removed ranks as members.
-        let unconfirmed = last
+        let pending_confirmation = last
             .as_ref()
             .filter(|record| !record.escalated && !record.recovered && !record.removed.is_empty())
-            .map(|record| Unconfirmed {
+            .map(|record| RoundConfirmation {
                 request_id: record.request_id.clone(),
                 removed: record.removed.clone(),
+                observed_healthy: false,
+                confirmation_reminder: Reminder::immediate(self.settings.remind_every),
             });
         let epoch = if self.settings.dry_run {
             // A dry run sends no request ids, so its epoch is only a label.
@@ -268,7 +270,7 @@ impl Controller {
             dry_run = self.settings.dry_run,
             "controller started"
         );
-        if let Some(round) = &unconfirmed {
+        if let Some(round) = &pending_confirmation {
             warn!(
                 request_id = %round.request_id,
                 removed = ?round.removed,
@@ -288,7 +290,7 @@ impl Controller {
             epoch,
             seq: 0,
             store,
-            unconfirmed,
+            pending_confirmation,
             observations: BTreeMap::new(),
             answered: BTreeSet::new(),
             phase: Phase::Forming,
@@ -498,11 +500,13 @@ impl Episode {
     }
 }
 
-/// The last round of an earlier controller removed ranks, but no controller
-/// saw it recover the world.
-struct Unconfirmed {
+/// A removal from an earlier controller whose recovery has yet to be recorded.
+struct RoundConfirmation {
     request_id: String,
     removed: Vec<u32>,
+    /// Once true, only the durable record still needs confirmation.
+    observed_healthy: bool,
+    confirmation_reminder: Reminder,
 }
 
 /// A round being judged.
@@ -524,9 +528,7 @@ struct Runner {
     epoch: u64,
     seq: u64,
     store: StoreState,
-    /// Set until every member is healthy: the engines may still count the
-    /// ranks that round removed as members, so no round can safely follow.
-    unconfirmed: Option<Unconfirmed>,
+    pending_confirmation: Option<RoundConfirmation>,
     /// Latest observation of every member polled so far.
     observations: BTreeMap<u32, Observation>,
     /// Members that answered at least one status poll.
@@ -644,7 +646,7 @@ impl Runner {
 
     async fn watching(&mut self, now: Instant) -> ControlFlow<Outcome, Phase> {
         if decision::all_healthy(self.observations.values()) {
-            self.confirm_last_round();
+            self.confirm_last_round(now);
             return ControlFlow::Continue(Phase::Watching);
         }
         let faults: Vec<String> = self
@@ -685,8 +687,10 @@ impl Runner {
         // members. A round without them cannot pass vLLM's check-in, and
         // they are no longer polled, so no `dead` answer can remove them
         // again: only a full restart can recover the world.
-        let next = match (next, &self.unconfirmed) {
-            (Decision::Retry { .. } | Decision::ScaleDown { .. }, Some(last)) => {
+        let next = match (next, &self.pending_confirmation) {
+            (Decision::Retry { .. } | Decision::ScaleDown { .. }, Some(last))
+                if !last.observed_healthy =>
+            {
                 Decision::Escalate(format!(
                     "the last round {} removed ranks {:?}, but no controller saw it recover the world; it may not have been applied, so no round can safely follow",
                     last.request_id, last.removed
@@ -726,7 +730,7 @@ impl Runner {
                     elapsed = %episode.elapsed(now),
                     "fault cleared before any round; watching the world again"
                 );
-                self.confirm_last_round();
+                self.confirm_last_round(now);
                 self.emit(Event::Cleared);
                 ControlFlow::Continue(Phase::Watching)
             }
@@ -865,6 +869,8 @@ impl Runner {
             let reason = format!("cannot record round {request_id}, so it was not sent: {error:#}");
             return self.escalate(reason).await;
         }
+        // This record supersedes any earlier pending confirmation.
+        self.pending_confirmation = None;
         // The round is timed from here, once it is recorded, and no order
         // goes out after its end.
         let dispatched = Instant::now();
@@ -1064,40 +1070,48 @@ impl Runner {
 
     /// Every member is healthy, so the last round of an earlier controller
     /// took effect (or the world was restarted): rounds may follow again.
-    /// The round record says so too, as after a recovery this controller saw,
-    /// so a controller restarted during a later fault sends rounds instead of
-    /// escalating. A dry run writes nothing.
-    fn confirm_last_round(&mut self) {
-        let Some(last) = self.unconfirmed.take() else {
+    /// Persist that observation so a later restart can trust the record.
+    fn confirm_last_round(&mut self, now: Instant) {
+        let Some(last) = self.pending_confirmation.as_mut() else {
             return;
         };
-        info!(
-            phase = "watch",
-            request_id = %last.request_id,
-            removed = ?last.removed,
-            "every rank is healthy, so the last round took effect"
-        );
+        if !last.observed_healthy {
+            info!(
+                phase = "watch",
+                request_id = %last.request_id,
+                removed = ?last.removed,
+                "every rank is healthy, so the last round took effect"
+            );
+            last.observed_healthy = true;
+        }
         if self.settings.dry_run {
+            self.pending_confirmation = None;
             return;
         }
         let marked = match self.rounds.last() {
-            Ok(Some(record)) if record.request_id == last.request_id && !record.recovered => {
+            Ok(Some(record))
+                if record.request_id == last.request_id
+                    && !record.recovered
+                    && !record.escalated =>
+            {
                 self.rounds.save(&RoundRecord {
                     recovered: true,
                     ..record
                 })
             }
-            // Already marked, or another round's record: leave it alone.
+            // The record is gone, finalized, or superseded.
             Ok(_) => Ok(()),
             Err(error) => Err(error),
         };
-        if let Err(error) = marked {
-            error!(
+        match marked {
+            Ok(()) => self.pending_confirmation = None,
+            Err(error) if last.confirmation_reminder.due(now) => error!(
                 phase = "watch",
                 request_id = %last.request_id,
-                error = %format!("{error:#}"),
-                "cannot mark the round record as recovered; a restarted controller escalates instead of sending a round until it sees every rank healthy"
-            );
+                error = %format_args!("{error:#}"),
+                "cannot mark the round record as recovered; will retry after a healthy poll"
+            ),
+            Err(_) => {}
         }
     }
 
