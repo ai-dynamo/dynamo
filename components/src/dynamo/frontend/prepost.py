@@ -843,6 +843,14 @@ def _resolve_vllm_chat_template(
     *,
     model_config: ModelConfig | None,
 ) -> str | None:
+    """Resolve vLLM's Jinja chat template, or None for a native renderer.
+
+    Tokenizers without a ``chat_template`` attribute (Mistral, Ergo) render
+    messages themselves and have no Jinja template; ``resolve_chat_template``
+    expects a Hugging Face tokenizer.
+    """
+    if not hasattr(tokenizer, "chat_template"):
+        return None
     if model_config is None and chat_template is None:
         try:
             return tokenizer.get_chat_template(None, tools=tools)
