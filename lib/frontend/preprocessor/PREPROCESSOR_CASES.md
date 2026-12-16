@@ -121,6 +121,10 @@ With only the reasoning selector `kimi_k25`, required and named choices keep
 the guided JSON fallback. Selecting its `kimi_k2` family must not remove that
 existing constraint. A configured tool parser keeps its own guidance policy.
 
+When the selected V2 registration requires a structural tag for a forced choice,
+reject a missing V2 builder or a reasoning-only selector that cannot supply it.
+A V1 builder with the same name must not supply a different wire format.
+
 **Wrong value silently produces:** bare JSON consumed as reasoning, or valid
 reasoning omitted from `reasoning_content`.
 

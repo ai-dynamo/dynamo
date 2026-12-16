@@ -1098,6 +1098,23 @@ fn first_unquoted_markers_position_after(
     markers: &[&str],
     minimum: usize,
 ) -> Option<usize> {
+    scan_unquoted_markers(content, markers, |offset| {
+        (offset >= minimum
+            && markers
+                .iter()
+                .any(|marker| content[offset..].starts_with(marker)))
+        .then_some(offset)
+    })
+}
+
+fn scan_unquoted_markers(
+    content: &str,
+    markers: &[&str],
+    mut inspect: impl FnMut(usize) -> Option<usize>,
+) -> Option<usize> {
+    if !markers.iter().any(|marker| content.contains(marker)) {
+        return None;
+    }
     let chars: Vec<(usize, char)> = content.char_indices().collect();
     // Whether an unescaped `"`, `'`, or `` ` `` appears anywhere at or after each
     // position, precomputed once in O(n) so the scan below doesn't rescan the
@@ -1138,12 +1155,8 @@ fn first_unquoted_markers_position_after(
             quote = Some(character);
             continue;
         }
-        if offset >= minimum
-            && markers.iter().any(|marker| {
-                marker.starts_with(character) && content[offset..].starts_with(marker)
-            })
-        {
-            return Some(offset);
+        if let Some(position) = inspect(offset) {
+            return Some(position);
         }
     }
     None
@@ -1154,10 +1167,9 @@ fn first_unquoted_markers_position_after(
 /// Native markers quoted as prose remain visible text in both streaming and
 /// aggregated responses.
 pub fn first_unquoted_native_tool_call_marker(content: &str, parser: &str) -> Option<usize> {
-    native_tool_call_start_tokens(parser)?
-        .iter()
-        .filter_map(|marker| first_unquoted_marker_position(content, marker))
-        .min()
+    let markers = native_tool_call_start_tokens(parser)?;
+    let markers: Vec<_> = markers.iter().map(String::as_str).collect();
+    first_unquoted_markers_position_after(content, &markers, 0)
 }
 
 /// Like [`first_unquoted_native_tool_call_marker`], but only for markers that cannot be
@@ -1171,11 +1183,13 @@ pub(crate) fn first_unquoted_structural_tool_call_marker(
     content: &str,
     parser: &str,
 ) -> Option<usize> {
-    native_tool_call_start_tokens(parser)?
+    let markers = native_tool_call_start_tokens(parser)?;
+    let markers: Vec<_> = markers
         .iter()
         .filter(|marker| !marker.chars().all(char::is_alphanumeric))
-        .filter_map(|marker| first_unquoted_marker_position(content, marker))
-        .min()
+        .map(String::as_str)
+        .collect();
+    first_unquoted_markers_position_after(content, &markers, 0)
 }
 
 /// Return the start of an unquoted native marker, including an unquoted
@@ -1185,15 +1199,12 @@ pub fn unquoted_native_tool_call_marker_or_prefix_start(
     parser: &str,
 ) -> Option<usize> {
     let markers = native_tool_call_start_tokens(parser)?;
-    if let Some(marker_start) = markers
-        .iter()
-        .filter_map(|marker| first_unquoted_marker_position(content, marker))
-        .min()
-    {
+    let marker_refs: Vec<_> = markers.iter().map(String::as_str).collect();
+    if let Some(marker_start) = first_unquoted_markers_position_after(content, &marker_refs, 0) {
         return Some(marker_start);
     }
 
-    markers
+    let prefixes: Vec<_> = markers
         .iter()
         .flat_map(|marker| {
             marker
@@ -1201,16 +1212,20 @@ pub fn unquoted_native_tool_call_marker_or_prefix_start(
                 .skip(1)
                 .map(move |(end, _)| &marker[..end])
         })
-        .filter(|prefix| {
-            let before = content.strip_suffix(prefix).unwrap_or(content);
-            first_unquoted_marker_position(before, prefix).is_none()
-        })
-        .filter_map(|prefix| {
-            let before = content.strip_suffix(prefix)?;
-            let position = first_unquoted_marker_position(content, prefix)?;
-            (position == before.len()).then_some(position)
-        })
-        .min()
+        .filter(|prefix| content.ends_with(prefix))
+        .collect();
+    let mut seen = vec![false; prefixes.len()];
+    scan_unquoted_markers(content, &prefixes, |offset| {
+        for (index, prefix) in prefixes.iter().enumerate() {
+            if !seen[index] && content[offset..].starts_with(prefix) {
+                seen[index] = true;
+                if offset == content.len() - prefix.len() {
+                    return Some(offset);
+                }
+            }
+        }
+        None
+    })
 }
 
 fn native_tool_call_start_tokens(parser: &str) -> Option<Vec<String>> {

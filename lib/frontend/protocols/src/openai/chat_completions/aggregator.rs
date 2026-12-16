@@ -2863,9 +2863,7 @@ mod tests {
             "{\"draft<|end|><|start|>assistant<|channel|>final<|message|>",
             "{\"ok\":true}<|return|>"
         );
-        let constraint = crate::openai::GuidedToolConstraint::BeamTurnGrammar {
-            frames_answer: true,
-        };
+        let constraint = crate::openai::GuidedToolConstraint::None;
         for split in 0..=text.len() {
             let parsed = apply_stream_with_policy(
                 stream::iter([

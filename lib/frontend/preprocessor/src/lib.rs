@@ -7805,10 +7805,7 @@ impl OpenAIPreprocessor {
         if let Some(entry) = unified_family.and_then(
             dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration,
         ) {
-            use dynamo_parsers_v2::unified::{
-                ReasoningWhenOff, Thinking,
-                thinking::{DEEPSEEK_SWITCH_KEYS, KeyRead},
-            };
+            use dynamo_parsers_v2::unified::{ReasoningWhenOff, Thinking, thinking::KeyRead};
             let enabled = dynamo_renderer::thinking_bool_from_args(chat_template_args.as_ref());
             let descriptor = &entry.descriptor;
             let declared = descriptor.thinking.keys.iter().find_map(|key| {
@@ -7845,12 +7842,6 @@ impl OpenAIPreprocessor {
             });
             let thinking = if let Some(thinking) = declared {
                 thinking
-            } else if descriptor.thinking.keys == DEEPSEEK_SWITCH_KEYS {
-                if Self::deepseek_renderer_reasoning_enabled(chat_template_args.as_ref(), true) {
-                    Thinking::On
-                } else {
-                    Thinking::Off
-                }
             } else {
                 match enabled {
                     Some(true) => Thinking::On,

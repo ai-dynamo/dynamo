@@ -577,6 +577,30 @@ pub(crate) fn structural_tag_decision(
     let selected_builder =
         SelectedStructuralTagBuilder::for_unified_parser(parser_name, reasoning_parser)
             .map(|(_, builder)| builder);
+    if let Some(family) = unified_parser::selected_family(parser_name, reasoning_parser)
+        && forced_choice_is_named(tool_choice).is_some_and(|named| {
+            forced_tool_guidance(Some(family)).is_some_and(|guidance| guidance.requires_tag(named))
+        })
+    {
+        let problem = if parser_name.is_none()
+            && !registered_guidance(Some(family))
+                .is_some_and(|guidance| guidance.from_reasoning_selector)
+        {
+            Some("the parser does not support structural tags from the reasoning selector")
+        } else if selected_builder.is_none() {
+            Some("the parser has no structural-tag builder")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::InvalidArgument)
+                .message(format!(
+                    "cannot constrain native '{family}' tools: {problem}"
+                ))
+                .build());
+        }
+    }
     let parser_name = structural_tag_parser(parser_name, reasoning_parser);
 
     // A native Harmony handoff stops vLLM after the first call. Required parallel
@@ -1544,15 +1568,26 @@ mod tests {
         ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
             dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
         }
-        let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
-            .unwrap()
-            .descriptor;
-        descriptor.family = "missing_tag_builder_fixture".into();
-        descriptor.aliases.clear();
-        descriptor.deprecated_aliases.clear();
-        descriptor.legacy_configuration_selectors.clear();
-        descriptor.structural_tag_builder = None;
-        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
+        for (family, from_reasoning, has_builder) in [
+            ("missing_tag_builder_fixture", true, false),
+            ("qwen25", true, false),
+            ("no_reasoning_tag_fixture", false, true),
+            ("no_reasoning_missing_tag_fixture", false, false),
+        ] {
+            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("muse_spark")
+                .unwrap()
+                .descriptor;
+            descriptor.family = family.into();
+            descriptor.aliases.clear();
+            descriptor.deprecated_aliases.clear();
+            descriptor.legacy_configuration_selectors.clear();
+            descriptor.guidance.from_reasoning_selector = from_reasoning;
+            if !has_builder {
+                descriptor.structural_tag_builder = None;
+            }
+            dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
+                .unwrap();
+        }
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
@@ -1582,36 +1617,54 @@ mod tests {
             assert!(request.sampling_options.guided_decoding.is_none());
         }
         for supported in [true, false] {
-            let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
-            let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
-            card.runtime_config.tool_call_parser = Some("missing_tag_builder_fixture".into());
-            card.runtime_config
-                .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, supported)
-                .unwrap();
-            let missing_builder = OpenAIPreprocessor::new(card).unwrap();
-            for choice in [
-                serde_json::json!("required"),
-                serde_json::json!({"type":"function","function":{"name":"lookup"}}),
+            for (family, reasoning_only, problem) in [
+                (
+                    "missing_tag_builder_fixture",
+                    false,
+                    "the parser has no structural-tag builder",
+                ),
+                ("qwen25", false, "the parser has no structural-tag builder"),
+                (
+                    "no_reasoning_tag_fixture",
+                    true,
+                    "the parser does not support structural tags from the reasoning selector",
+                ),
+                (
+                    "no_reasoning_missing_tag_fixture",
+                    true,
+                    "the parser does not support structural tags from the reasoning selector",
+                ),
             ] {
-                let request = serde_json::from_value(serde_json::json!({
+                let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+                let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+                if reasoning_only {
+                    card.runtime_config.reasoning_parser = Some(family.into());
+                } else {
+                    card.runtime_config.tool_call_parser = Some(family.into());
+                }
+                card.runtime_config
+                    .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, supported)
+                    .unwrap();
+                let missing_builder = OpenAIPreprocessor::new(card).unwrap();
+                for choice in [
+                    serde_json::json!("required"),
+                    serde_json::json!({"type":"function","function":{"name":"lookup"}}),
+                ] {
+                    let request = serde_json::from_value(serde_json::json!({
                     "model":"test", "messages":[{"role":"user","content":"hi"}],
                     "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
                     "tool_choice":choice,
                 }))
                 .unwrap();
-                let mut output = preprocessed_request();
-                let error = missing_builder
-                    .apply_tool_choice_guided_decoding(&request, &mut output, false)
-                    .unwrap_err();
-                assert_eq!(error.error_type(), ErrorType::InvalidArgument);
-                assert!(
-                    error
-                        .to_string()
-                        .contains("the parser has no structural-tag builder"),
-                    "{error}"
-                );
-                assert!(output.sampling_options.guided_decoding.is_none());
+                    let mut output = preprocessed_request();
+                    let error = missing_builder
+                        .apply_tool_choice_guided_decoding(&request, &mut output, false)
+                        .unwrap_err();
+                    assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+                    assert!(error.to_string().contains(problem), "{error}");
+                    assert!(output.sampling_options.guided_decoding.is_none());
+                }
             }
         }
         // `auto` keeps prompting; the backend flag gates only tag-required choices.
