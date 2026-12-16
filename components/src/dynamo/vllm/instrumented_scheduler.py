@@ -3289,7 +3289,7 @@ class InstrumentedScheduler(AsyncScheduler):
     _BENCH_SYNTHETIC_CHAIN_CACHE_ENTRIES = 32
     _BENCH_SYNTHETIC_CHAIN_ENTRY_BYTES = 512 * 1024
     _bench_synthetic_chain_cache: OrderedDict[
-        int, tuple[array, int, array]
+        int, tuple[array[int], int, array[int]]
     ] | None = None
 
     def _bench_init(self, vllm_config: "VllmConfig") -> None:
@@ -6668,20 +6668,23 @@ class InstrumentedScheduler(AsyncScheduler):
         generations. Synthetic chains use a bounded cache for prefix reuse and
         rebuild from the same seed after eviction.
         """
-        if synthetic:
-            if depth == 0:
-                return []
-            synthetic_cache = self._bench_synthetic_chain_cache
-            if synthetic_cache is None:
-                synthetic_cache = OrderedDict()
-                self._bench_synthetic_chain_cache = synthetic_cache
-            tokens, cursor, order = synthetic_cache.pop(chain_index, ([], 0, None))
-        else:
+        if synthetic and depth == 0:
+            return []
+        synthetic_cache = self._bench_synthetic_chain_cache if synthetic else None
+        if synthetic and synthetic_cache is None:
+            synthetic_cache = OrderedDict()
+            self._bench_synthetic_chain_cache = synthetic_cache
+
+        tokens: list[int] | array[int]
+        order: list[int] | array[int] | None
+        if synthetic_cache is None:
             warmup_cache = getattr(self, "_kvwarm_token_cache", None)
             if warmup_cache is None:
                 warmup_cache = {}
                 self._kvwarm_token_cache = warmup_cache
             tokens, cursor, order = warmup_cache.get(chain_index, ([], 0, None))
+        else:
+            tokens, cursor, order = synthetic_cache.pop(chain_index, ([], 0, None))
         if order is None:
             texts = self._kvwarm_load_texts()
             seed = f"content-v1:{self._bench_content_seed}:{self._fpm_dp_rank}:{chain_index}"
@@ -6701,21 +6704,20 @@ class InstrumentedScheduler(AsyncScheduler):
                     f"KVWARM: dataset too small for chain depth {depth} "
                     f"(got {len(tokens)} tokens)"
                 )
-        if not synthetic:
-            warmup_cache[chain_index] = (tokens, cursor, order)
-            return tokens[:depth]
-
-        # Store compact copies so the bound includes both buffers, even when
-        # the tokenizer packs more tokens than the requested depth.
-        compact_tokens = tokens if isinstance(tokens, array) else array("I", tokens)
-        compact_order = order if isinstance(order, array) else array("I", order)
-        if (
-            sys.getsizeof(compact_tokens) + sys.getsizeof(compact_order)
-            <= self._BENCH_SYNTHETIC_CHAIN_ENTRY_BYTES
-        ):
-            synthetic_cache[chain_index] = (compact_tokens, cursor, compact_order)
-            if len(synthetic_cache) > self._BENCH_SYNTHETIC_CHAIN_CACHE_ENTRIES:
-                synthetic_cache.popitem(last=False)
+        if synthetic_cache is None:
+            self._kvwarm_token_cache[chain_index] = (tokens, cursor, order)
+        else:
+            # Store compact copies so the bound includes both buffers, even when
+            # the tokenizer packs more tokens than the requested depth.
+            compact_tokens = tokens if isinstance(tokens, array) else array("I", tokens)
+            compact_order = order if isinstance(order, array) else array("I", order)
+            if (
+                sys.getsizeof(compact_tokens) + sys.getsizeof(compact_order)
+                <= self._BENCH_SYNTHETIC_CHAIN_ENTRY_BYTES
+            ):
+                synthetic_cache[chain_index] = (compact_tokens, cursor, compact_order)
+                if len(synthetic_cache) > self._BENCH_SYNTHETIC_CHAIN_CACHE_ENTRIES:
+                    synthetic_cache.popitem(last=False)
         return list(tokens[:depth]) if isinstance(tokens, array) else tokens[:depth]
 
     # ------- Ladder plan: derived entirely from the grid + the pool -------
