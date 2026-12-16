@@ -4615,7 +4615,6 @@ name = "dynamo-worker-selection"
 version = "1.9.0"
 dependencies = [
  "async-trait",
- "criterion",
  "crossbeam-queue",
  "dynamo-router-protocol",
  "dynamo-session-affinity",

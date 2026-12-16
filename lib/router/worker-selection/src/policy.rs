@@ -814,6 +814,7 @@ impl ComposedPolicyState {
                 candidates,
                 scored_rows,
                 *scorer_inputs,
+                request.tracks_prefill_tokens(),
                 row,
                 info.pinned_worker().is_some(),
                 spec,
@@ -996,10 +997,13 @@ impl PreparedRows {
 /// `scored_rows` are the scorer rows in candidate order; a picker-only policy keeps none,
 /// and its trace rows carry no cache or load inputs. A row carries an input only when
 /// `scorer_inputs` holds it: the rows also hold the picker's inputs, which the trace omits.
+/// Prefill tokens are recorded only for a request that tracks them: without that (the
+/// decode pass of disaggregated serving), the default scorer reads decode load instead.
 fn build_selection_trace(
     candidates: &[ScoredWorkerCandidate],
     scored_rows: &[CandidateData],
     scorer_inputs: WorkerInputs,
+    tracks_prefill_tokens: bool,
     selected_row: usize,
     pinned: bool,
     spec: SelectionTraceSpec,
@@ -1007,14 +1011,15 @@ fn build_selection_trace(
     let candidate_count = candidates.len();
     let aligned = scored_rows.len() == candidate_count;
     let reads_cache = aligned && scorer_inputs.contains(WorkerInputs::CACHE);
-    let reads_load = aligned && scorer_inputs.contains(WorkerInputs::LOAD);
+    let reads_prefill =
+        aligned && tracks_prefill_tokens && scorer_inputs.contains(WorkerInputs::LOAD);
     let row_of = |index: usize| {
         let candidate = &candidates[index];
         SelectionTraceRow {
             worker: candidate.worker,
             cost: candidate.cost,
             overlap_blocks: reads_cache.then(|| scored_rows[index].cache.effective_overlap_blocks),
-            active_prefill_tokens: (reads_load && scored_rows[index].load.available)
+            active_prefill_tokens: (reads_prefill && scored_rows[index].load.available)
                 .then(|| scored_rows[index].load.active_prefill_tokens as u64),
         }
     };
@@ -1024,14 +1029,14 @@ fn build_selection_trace(
         let mut rows: Vec<SelectionTraceRow> = Vec::with_capacity(spec.top_k + 1);
         // Index into `rows` of the costliest retained row.
         let mut costliest = 0;
-        for (index, candidate) in candidates.iter().enumerate() {
+        for (candidate_index, candidate) in candidates.iter().enumerate() {
             if rows.len() < spec.top_k {
                 if rows.is_empty() || candidate.cost > rows[costliest].cost {
                     costliest = rows.len();
                 }
-                rows.push(row_of(index));
+                rows.push(row_of(candidate_index));
             } else if candidate.cost < rows[costliest].cost {
-                rows[costliest] = row_of(index);
+                rows[costliest] = row_of(candidate_index);
                 for (index, row) in rows.iter().enumerate() {
                     if row.cost > rows[costliest].cost {
                         costliest = index;
@@ -1100,7 +1105,15 @@ mod selection_trace_tests {
         top_k: usize,
     ) -> SelectionTrace {
         let spec = SelectionTraceSpec { top_k };
-        build_selection_trace(rows, &[], WorkerInputs::NONE, selected_row, pinned, spec)
+        build_selection_trace(
+            rows,
+            &[],
+            WorkerInputs::NONE,
+            true,
+            selected_row,
+            pinned,
+            spec,
+        )
     }
 
     fn worker_ids_by_cost(trace: &SelectionTrace) -> Vec<u64> {
@@ -1174,6 +1187,7 @@ mod selection_trace_tests {
             &rows,
             &scored,
             inputs,
+            true,
             0,
             false,
             SelectionTraceSpec { top_k: 1 },
@@ -1196,6 +1210,7 @@ mod selection_trace_tests {
             &rows,
             &scored,
             inputs,
+            true,
             1,
             false,
             SelectionTraceSpec { top_k: 0 },
@@ -1209,6 +1224,27 @@ mod selection_trace_tests {
         assert_eq!(
             (row_2.overlap_blocks, row_2.active_prefill_tokens),
             (Some(4.5), None)
+        );
+    }
+
+    #[test]
+    fn requests_without_prefill_tracking_omit_prefill_tokens() {
+        let rows = candidates(&[2.0, 1.0]);
+        let scored = [scored_row(0, 7.0, Some(100)), scored_row(1, 0.0, Some(0))];
+        let trace = build_selection_trace(
+            &rows,
+            &scored,
+            WorkerInputs::CACHE | WorkerInputs::LOAD,
+            false,
+            1,
+            false,
+            SelectionTraceSpec { top_k: 0 },
+        );
+        assert!(
+            trace
+                .rows
+                .iter()
+                .all(|row| row.overlap_blocks.is_some() && row.active_prefill_tokens.is_none())
         );
     }
 
