@@ -110,6 +110,8 @@ impl ServiceObserver {
         )
     }
 
+    /// Return the previous stage only if this call advanced the lifecycle.
+    /// Concurrent shutdown callers cannot restore readiness or admission.
     fn advance_to(&self, next: ServiceStage) -> Option<ServiceStage> {
         self.stage
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {

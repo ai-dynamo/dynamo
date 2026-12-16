@@ -10,10 +10,14 @@ logger = logging.getLogger(__name__)
 
 
 class ShutdownRuntime(Protocol):
+    """Runtime controls used by the frontend's signal handlers."""
+
     def shutdown(self) -> None:
+        """Start the graceful shutdown sequence."""
         ...
 
     def force_shutdown(self) -> None:
+        """Interrupt the propagation and drain waits after a second signal."""
         ...
 
 
@@ -21,7 +25,10 @@ def install_signal_handlers(
     loop: asyncio.AbstractEventLoop,
     runtime: ShutdownRuntime,
 ) -> None:
-    """Install staged HTTP shutdown with a force-stop on repeated signals."""
+    """Start a graceful shutdown on the first SIGTERM or SIGINT.
+
+    A second signal forces shutdown once, regardless of which signal arrives.
+    """
     shutdown_requested = False
     force_stop_requested = False
 
