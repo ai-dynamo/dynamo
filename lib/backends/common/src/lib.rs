@@ -28,6 +28,8 @@ pub mod engine;
 pub mod error;
 pub mod experimental;
 pub mod first_token;
+#[cfg(feature = "tonic-v14")]
+pub mod kv_events;
 pub mod kv_publisher;
 pub mod metrics;
 pub mod plugins;

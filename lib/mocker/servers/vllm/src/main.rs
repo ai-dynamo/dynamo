@@ -12,6 +12,7 @@ use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_mocker::common::protocols::MockerConfig;
 use dynamo_vllm::proto::control_server::ControlServer;
 use dynamo_vllm::proto::inference_server::InferenceServer;
+use dynamo_vllm::proto::kv_events_server::KvEventsServer;
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 
 #[derive(Parser, Debug)]
@@ -103,7 +104,8 @@ async fn main() -> anyhow::Result<()> {
                 .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
                 .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE),
         )
-        .add_service(ControlServer::new(service))
+        .add_service(ControlServer::new(service.clone()))
+        .add_service(KvEventsServer::new(service))
         .add_service(health_service)
         .serve_with_shutdown(args.listen, async {
             let _ = tokio::signal::ctrl_c().await;
