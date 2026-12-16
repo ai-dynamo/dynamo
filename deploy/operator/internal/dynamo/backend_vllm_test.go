@@ -878,7 +878,8 @@ func TestVLLMRayAuthRuntimeEnvironment(t *testing.T) {
 			t.Run(launch.name+"/"+auth.name, func(t *testing.T) {
 				t.Log("Render the real launcher without adding an env entry that overrides envFrom")
 				annotations := map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"}
-				container := &corev1.Container{Command: []string{"python3", "-m", "dynamo.vllm"}, Args: []string{"--model", "test", tensorParallelSizeFlag, "8"}, EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "ray-auth"}}}}}
+				container := &corev1.Container{Command: []string{"python3", "-m", "dynamo.vllm"}, Args: []string{"--model", "test", tensorParallelSizeFlag, "8"}, EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{}}}}
+				container.EnvFrom[0].SecretRef.Name = "ray-auth"
 				if launch.elastic {
 					container.Args = []string{"--model", "test", "--data-parallel-backend", "ray", enableElasticEPFlag}
 				} else {
