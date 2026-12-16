@@ -6,7 +6,7 @@ from __future__ import annotations
 import io
 import sys
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import case_runner
 import pytest
@@ -80,22 +80,63 @@ def test_fetch_mirror_propagates_failure_without_partial_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(case_runner, "_CACHE_ROOT", tmp_path / "cache")
+    calls = 0
+    sleeps = []
 
     def urlopen(_source: str, *, timeout: int):
+        nonlocal calls
+        calls += 1
         raise URLError("unavailable")
 
     monkeypatch.setattr(case_runner.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(case_runner.time, "sleep", sleeps.append)
 
     with pytest.raises(URLError, match="unavailable"):
         case_runner.fetch_mirror("https://example.invalid/revision/config.json")
 
+    assert calls == 3
+    assert sleeps == [1, 2]
     assert not list((tmp_path / "cache").glob("**/*"))
+
+
+def test_fetch_mirror_retries_transient_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(case_runner, "_CACHE_ROOT", tmp_path / "cache")
+    responses = iter(
+        [
+            HTTPError(
+                "https://example.invalid/revision/config.json",
+                503,
+                "unavailable",
+                None,
+                None,
+            ),
+            io.BytesIO(b'{"model_type": "fixture"}'),
+        ]
+    )
+    sleeps = []
+
+    def urlopen(_source: str, *, timeout: int):
+        response = next(responses)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+    monkeypatch.setattr(case_runner.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(case_runner.time, "sleep", sleeps.append)
+
+    mirror = case_runner.fetch_mirror("https://example.invalid/revision/config.json")
+
+    assert mirror.read_bytes() == b'{"model_type": "fixture"}'
+    assert sleeps == [1]
 
 
 def test_fetch_mirror_removes_partial_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(case_runner, "_CACHE_ROOT", tmp_path / "cache")
+    monkeypatch.setattr(case_runner.time, "sleep", lambda _seconds: None)
 
     class InterruptedResponse(io.BytesIO):
         def read(self, size: int = -1) -> bytes:

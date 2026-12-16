@@ -10,9 +10,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
 import yaml
@@ -29,6 +31,8 @@ _CACHE_ROOT = repository_root() / ".cache" / "aisimulate-golden-tests"
 _FIELDS = {"command", "diagnostic", "exit_code", "goldens", "mirrors"}
 _SUBSTITUTIONS = {"python", "output"}
 _PLACEHOLDER = re.compile(r"{([A-Za-z_][A-Za-z0-9_]*)}")
+_MIRROR_DOWNLOAD_ATTEMPTS = 3
+_RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 
 
 @dataclass(frozen=True)
@@ -160,6 +164,12 @@ def _cache_path(source: str) -> Path:
     return _CACHE_ROOT / digest / filename
 
 
+def _is_transient_download_error(error: BaseException) -> bool:
+    if isinstance(error, HTTPError):
+        return error.code in _RETRYABLE_HTTP_CODES
+    return isinstance(error, (URLError, TimeoutError, ConnectionError))
+
+
 def fetch_mirror(source: str) -> Path:
     """Return a URL-keyed immutable mirror published atomically in the shared cache."""
     cached = _cache_path(source)
@@ -167,26 +177,37 @@ def fetch_mirror(source: str) -> Path:
         return cached
 
     cached.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path: Path | None = None
     try:
-        with urllib.request.urlopen(source, timeout=60) as response:
-            with tempfile.NamedTemporaryFile(
-                dir=cached.parent, delete=False
-            ) as temporary:
-                temporary_path = Path(temporary.name)
-                shutil.copyfileobj(response, temporary)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-        os.replace(temporary_path, cached)
+        for attempt in range(_MIRROR_DOWNLOAD_ATTEMPTS):
+            temporary_path: Path | None = None
+            try:
+                with urllib.request.urlopen(source, timeout=60) as response:
+                    with tempfile.NamedTemporaryFile(
+                        dir=cached.parent, delete=False
+                    ) as temporary:
+                        temporary_path = Path(temporary.name)
+                        shutil.copyfileobj(response, temporary)
+                        temporary.flush()
+                        os.fsync(temporary.fileno())
+                os.replace(temporary_path, cached)
+                return cached
+            except (HTTPError, URLError, TimeoutError, ConnectionError) as error:
+                if (
+                    not _is_transient_download_error(error)
+                    or attempt == _MIRROR_DOWNLOAD_ATTEMPTS - 1
+                ):
+                    raise
+                time.sleep(2**attempt)
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
         if not cached.exists():
             try:
                 cached.parent.rmdir()
             except OSError:
                 pass
-    return cached
+    raise AssertionError("mirror download retry loop exited unexpectedly")
 
 
 def _ignore_staged_files(_directory: str, names: list[str]) -> set[str]:
@@ -224,7 +245,6 @@ def run_case(case: GoldenCase, tmp_path: Path) -> None:
     Reviewed expectations remain in the source case. Mismatch proposals are
     written beside them while all command inputs and outputs stay private.
     """
-    # Materialize writable inputs separately from reviewed source expectations.
     staged_case = stage_case(case, tmp_path / "workspace")
     output = tmp_path / "output"
     output.mkdir()
@@ -250,7 +270,6 @@ def run_case(case: GoldenCase, tmp_path: Path) -> None:
     except subprocess.TimeoutExpired as exc:
         raise AssertionError(f"{case.case_id}: command timed out: {command}") from exc
 
-    # Validate the process contract before inspecting any generated artifacts.
     expected_code = case.exit_code
     if expected_code == "nonzero":
         exit_matches = result.returncode > 0
@@ -272,7 +291,6 @@ def run_case(case: GoldenCase, tmp_path: Path) -> None:
             )
         return
 
-    # Compare every declared public artifact and report all mismatches together.
     missing = [str(path) for path in case.goldens if not (output / path).is_file()]
     if missing:
         raise AssertionError(
