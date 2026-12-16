@@ -98,17 +98,19 @@ func (r *componentWorkloadsReconciler) Reconcile(
 			return ReconcileResult{}, fmt.Errorf("failed to apply checkpoint startup policy for %s: %w", key, err)
 		}
 		logger.Info("Reconciling DynamoComponentDeployment", "key", key, "name", dcd.Name)
-		if err := r.preserveExistingDCDState(ctx, dcd); err != nil {
-			logger.Error(err, "failed to preserve existing DynamoComponentDeployment state", "name", dcd.Name)
-			return ReconcileResult{}, fmt.Errorf("failed to preserve existing DynamoComponentDeployment state: %w", err)
+		observedDCD, err := observeExistingDCD(ctx, &r.syncer, dcd)
+		if err != nil {
+			logger.Error(err, "failed to observe existing DynamoComponentDeployment", "name", dcd.Name)
+			return ReconcileResult{}, err
 		}
-		_, syncedDCD, err := commoncontroller.SyncResource(
+
+		preserveExistingDCDState(dcd, observedDCD, rolloutPhase)
+		_, syncedDCD, err := commoncontroller.SyncObservedResource(
 			ctx,
 			&r.syncer,
 			dgd,
-			func(context.Context) (*nvidiacomv1beta1.DynamoComponentDeployment, bool, error) {
-				return dcd, false, nil
-			},
+			observedDCD,
+			dcd,
 			commoncontroller.WithPreservedListOrder(compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations)),
 		)
 		if err != nil {
@@ -253,31 +255,58 @@ func applyRestoreCandidateMetadataToComponent(
 	return nil
 }
 
-// preserveExistingDCDState carries forward immutable server state that must not
-// be overwritten by a generated DCD.
-func (r *componentWorkloadsReconciler) preserveExistingDCDState(
-	ctx context.Context,
-	desired *nvidiacomv1beta1.DynamoComponentDeployment,
-) error {
-	return preserveExistingBackendFramework(ctx, r.syncer, desired)
+// preserveExistingDCDState carries forward the immutable backend and keeps workers
+// at their observed scale during failed rollouts. desired must be non-nil; observed
+// is nil when the DCD does not exist and a failed worker must start at zero.
+func preserveExistingDCDState(
+	desired, observed *nvidiacomv1beta1.DynamoComponentDeployment,
+	rolloutPhase nvidiacomv1beta1.RollingUpdatePhase,
+) {
+	if observed != nil {
+		desired.Spec.BackendFramework = observed.Spec.BackendFramework
+	}
+	if rolloutPhase != nvidiacomv1beta1.RollingUpdatePhaseFailed || !dynamo.IsWorkerComponent(string(desired.Spec.ComponentType)) {
+		return
+	}
+
+	switch {
+	case observed == nil:
+		desired.Spec.Replicas = new(int32(0))
+	case observed.Spec.Replicas != nil:
+		desired.Spec.Replicas = new(*observed.Spec.Replicas)
+	default:
+		desired.Spec.Replicas = nil
+	}
 }
 
+// preserveExistingBackendFramework keeps the stored backend on auxiliary DCDs.
+// reader and desired must be non-nil.
 func preserveExistingBackendFramework(
 	ctx context.Context,
 	reader client.Reader,
 	desired *nvidiacomv1beta1.DynamoComponentDeployment,
 ) error {
-	existing := &nvidiacomv1beta1.DynamoComponentDeployment{}
-	err := reader.Get(
-		ctx,
-		types.NamespacedName{Name: desired.Name, Namespace: desired.Namespace},
-		existing,
-	)
+	observed, err := observeExistingDCD(ctx, reader, desired)
+	if observed != nil {
+		desired.Spec.BackendFramework = observed.Spec.BackendFramework
+	}
+	return err
+}
+
+// observeExistingDCD reads the object at the desired DCD's key, returning nil
+// without an error when it does not exist. reader and desired must be non-nil.
+func observeExistingDCD(
+	ctx context.Context,
+	reader client.Reader,
+	desired *nvidiacomv1beta1.DynamoComponentDeployment,
+) (*nvidiacomv1beta1.DynamoComponentDeployment, error) {
+	observed := &nvidiacomv1beta1.DynamoComponentDeployment{}
+	err := reader.Get(ctx, client.ObjectKeyFromObject(desired), observed)
 	if apierrors.IsNotFound(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"failed to get existing DynamoComponentDeployment %s/%s: %w",
 			desired.Namespace,
 			desired.Name,
@@ -285,6 +314,5 @@ func preserveExistingBackendFramework(
 		)
 	}
 
-	desired.Spec.BackendFramework = existing.Spec.BackendFramework
-	return nil
+	return observed, nil
 }

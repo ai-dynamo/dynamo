@@ -41,7 +41,6 @@ func rollingUpdateDeadlineDGDAdmissionCases() []dgdAdmissionTestCase {
 		{name: "overflow", value: new("2147483648"), invalid: true},
 	} {
 		for _, operation := range []string{"create", "update"} {
-			// Only empty has distinct update coverage among the invalid values.
 			if operation == "update" && test.invalid && test.name != "empty" {
 				continue
 			}
