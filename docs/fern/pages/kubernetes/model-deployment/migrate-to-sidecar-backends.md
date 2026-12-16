@@ -114,10 +114,12 @@ For vLLM, the example manifests already bind `0.0.0.0`; declare port `8000` and 
 
 ## Model Files
 
-The sidecar loads the tokenizer and chat template itself. With a Hugging Face model ID, `runtime` downloads them with the `hf-token-secret` it already mounts. With a local path, such as a PVC or a custom tokenizer path, mount the volume into `runtime` too:
+The sidecar loads the tokenizer and chat template itself. With a Hugging Face model ID, `runtime` downloads them with the `hf-token-secret` it already mounts. With a local path, such as a PVC or a custom tokenizer path, mount the volume into `runtime` too.
 
-- vLLM and SGLang: the sidecar opens the paths the engine reports, so mount the volume at the same path in both containers.
-- TensorRT-LLM: when the engine advertises model metadata sources, the sidecar discovers its resolved model and tokenizer directories and default chat template. Mount both reported directories into `runtime` at the same paths; pinned revisions can resolve to Hugging Face snapshot directories. With an older engine, or when the containers use different paths, set the sidecar's `--model-path` to matching model and tokenizer artifacts and mount any local path it uses into `runtime`. The deployment examples keep this explicit argument for compatibility with older engine images.
+For vLLM, SGLang, and TensorRT-LLM engines that advertise metadata sources, the sidecar opens the model and tokenizer paths the engine reports. Mount the reported directories at the same paths in both containers. Pinned revisions can resolve to Hugging Face snapshot directories.
+
+> [!NOTE]
+> TensorRT-LLM engines that do not advertise metadata sources still require the sidecar's `--model-path`. Use this override when the containers use different paths, too. Point it to matching model and tokenizer artifacts, and mount any local path it uses into `runtime`. The deployment examples keep this argument for compatibility with older engine images.
 
 See [Shared Files Between Engine and Sidecar](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#shared-files-between-engine-and-sidecar).
 
