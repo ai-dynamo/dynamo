@@ -6177,15 +6177,15 @@ pub(crate) fn check_ready(state: &Arc<service_v2::State>) -> Result<(), ErrorRes
     Ok(())
 }
 
-/// Returns an OpenAI-compatible JSON `404` error response for an
-/// unmatched route.
-pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+/// Builds an OpenAI-compatible JSON `404` error response and records the
+/// not-found failure.
+fn not_found_response(message: String) -> ErrorResponse {
     let code = StatusCode::NOT_FOUND;
     record_local_failure(ErrorClass::NotFound);
     (
         code,
         Json(ErrorMessage {
-            message: format!("Route not found: {} {}", method, uri.path()),
+            message,
             error_type: not_found_error_type(),
             code: code.as_u16(),
             details: None,
@@ -6195,27 +6195,21 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
     )
 }
 
+/// Returns an OpenAI-compatible JSON `404` error response for an
+/// unmatched route.
+pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+    not_found_response(format!("Route not found: {} {}", method, uri.path()))
+}
+
 /// Returns an OpenAI-compatible JSON `404` error response for a mounted
 /// inference route whose endpoint type is switched off.
 pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
-    let code = StatusCode::NOT_FOUND;
-    record_local_failure(ErrorClass::NotFound);
-    (
-        code,
-        Json(ErrorMessage {
-            message: format!(
-                "The `{}` endpoint is disabled on this frontend. \
-                 If no registered model serves it, \
-                 its workers may be stopped or still starting.",
-                uri.path()
-            ),
-            error_type: not_found_error_type(),
-            code: code.as_u16(),
-            details: None,
-            context_length: None,
-            metric_error_type: None,
-        }),
-    )
+    not_found_response(format!(
+        "The `{}` endpoint is disabled on this frontend. \
+         If no registered model serves it, \
+         its workers may be stopped or still starting.",
+        uri.path()
+    ))
 }
 
 /// Canonical, customer-facing message for "model is registered but not yet

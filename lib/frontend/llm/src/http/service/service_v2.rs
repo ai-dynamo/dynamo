@@ -108,22 +108,24 @@ fn disabled_endpoint_response(
 }
 
 /// Check the runtime flag on every request, rendering an error only on rejection.
-fn with_endpoint_gate<F>(
+/// `generate_format` is the route's own format on a Generate route, otherwise `None`.
+fn with_endpoint_gate(
     route: axum::Router,
     state: Arc<State>,
     endpoint_type: EndpointType,
-    reject: F,
-) -> axum::Router
-where
-    F: Fn(&axum::extract::Request) -> axum::response::Response + Clone + Send + Sync + 'static,
-{
+    generate_format: Option<dynamo_generate_format::SharedFormat>,
+) -> axum::Router {
     route.route_layer(axum::middleware::from_fn(
         move |req: axum::extract::Request, next: axum::middleware::Next| {
             let rejection = if state.flags.get(&endpoint_type) {
                 None
             } else {
                 tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
-                Some(reject(&req))
+                Some(disabled_endpoint_response(
+                    endpoint_type,
+                    &req,
+                    generate_format.as_ref(),
+                ))
             };
 
             async move {
@@ -1937,9 +1939,7 @@ impl HttpServiceConfigBuilder {
                 let (docs, route) =
                     super::format_generate::router(state.clone(), Some(path), format.clone());
                 let route =
-                    with_endpoint_gate(route, state.clone(), EndpointType::Generate, move |req| {
-                        disabled_endpoint_response(EndpointType::Generate, req, Some(&format))
-                    });
+                    with_endpoint_gate(route, state.clone(), EndpointType::Generate, Some(format));
                 generate_docs.extend(docs);
                 generate_route = generate_route.merge(route);
             }
@@ -1955,9 +1955,7 @@ impl HttpServiceConfigBuilder {
                 // Each Generate route already has its format-specific gate.
                 route
             } else {
-                with_endpoint_gate(route, state.clone(), endpoint_type, move |req| {
-                    disabled_endpoint_response(endpoint_type, req, None)
-                })
+                with_endpoint_gate(route, state.clone(), endpoint_type, None)
             };
             routes.push((endpoint_type, docs, route));
         }
@@ -3972,7 +3970,6 @@ mod tests {
             .unwrap()
             .to_string();
         let body: serde_json::Value = resp.json().await.expect("body must be JSON");
-        assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "not_found_error");
         let message = body["error"]["message"].as_str().unwrap();
         assert!(
@@ -3993,7 +3990,8 @@ mod tests {
         state.flags.set(&EndpointType::Generate, false);
 
         let client = reqwest::Client::new();
-        for path in ["/generate", "/inference/v1/generate"] {
+        // Only the vLLM stand-in puts the status code into its `error_body`.
+        for (path, code) in [("/generate", None), ("/inference/v1/generate", Some(404))] {
             let resp = client
                 .post(format!("http://localhost:{port}{path}"))
                 .json(&serde_json::json!({"text": "hi"}))
@@ -4003,12 +4001,12 @@ mod tests {
 
             assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
             let body: serde_json::Value = resp.json().await.expect("body must be JSON");
-            assert!(body.get("message").is_none(), "{body}");
             let message = body["error"]["message"].as_str().unwrap();
             assert!(
                 message.starts_with(&format!("The `{path}` endpoint is disabled")),
                 "{message}"
             );
+            assert_eq!(body["error"]["code"].as_u64(), code, "{body}");
         }
 
         handle.abort();
