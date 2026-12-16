@@ -5125,10 +5125,9 @@ where
                         let choice_prefill = if records
                             .get(&original.index)
                             .is_some_and(|record| record.detoured)
+                            || policy.bare_json_answer(family, &guided_tool_constraint)
+                                && original.delta.content.as_ref().is_some_and(|content| matches!(content, ChatCompletionMessageContent::Text(text) if starts_bare_json(text)))
                         {
-                            UnifiedParserStartingState::Response
-                        } else if policy.bare_json_answer(family, &guided_tool_constraint)
-                            && original.delta.content.as_ref().is_some_and(|content| matches!(content, ChatCompletionMessageContent::Text(text) if starts_bare_json(text))) {
                             UnifiedParserStartingState::Response
                         } else if prefill == UnifiedParserStartingState::Reasoning
                             && policy.inspects_json_prefill(family, &guided_tool_constraint)
