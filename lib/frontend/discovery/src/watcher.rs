@@ -3551,6 +3551,7 @@ mod tests {
             "needs",
             "kv-block-size",
             "decision-profile",
+            "decode-first",
         ] {
             let endpoint = drt
                 .namespace(difference)
@@ -3575,6 +3576,7 @@ mod tests {
                     });
                 }
                 "needs" => newcomer.needs = vec![vec![WorkerType::Encode]],
+                "decode-first" => newcomer.runtime_config.decode_first = true,
                 "kv-block-size" => {
                     incumbent.kv_cache_block_size = 16;
                     newcomer.kv_cache_block_size = 32;
