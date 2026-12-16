@@ -24,6 +24,7 @@ from dynamo.profiler.aic.cli_utils import (
     merge_experiment_results_by_mode,
     process_experiment_result,
 )
+from dynamo.profiler.aic.picking import _extract_best_latencies
 from dynamo.profiler.aic.task_v2 import Task, _warn_large_ep_flag
 
 logger = logging.getLogger(__name__)
@@ -702,7 +703,7 @@ def _execute_tasks(
         )
 
         best_latencies = {
-            name: best_latencies[df.iloc[0]["_task_key"]]
+            name: _extract_best_latencies(df)
             for name, df in best_configs.items()
             if not df.empty
         }

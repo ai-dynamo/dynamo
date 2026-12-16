@@ -70,11 +70,12 @@ def test_full_fit_beats_capped_deployment() -> None:
 def test_all_capped_compare_effective_throughput() -> None:
     # Six GPUs at 100 tokens/s/GPU serve more than eight at 70.
     tasks = {"agg": _task("agg", 1, 70), "disagg": _task("disagg", 3, 100)}
-    chosen, _, _, throughputs, *_ = _execute_tasks(
+    chosen, _, _, throughputs, latencies, _ = _execute_tasks(
         tasks, mode="default", max_total_gpus=8, target_request_rate=100
     )
     assert chosen == "disagg"
     assert throughputs == {"agg": 70, "disagg": 75}
+    assert latencies[chosen]["load_served_pct"] == pytest.approx(50.0)
 
 
 def test_merge_ranks_before_truncating_and_preserves_winning_backend() -> None:
@@ -99,11 +100,37 @@ def test_merge_prefers_full_fit_when_only_one_backend_is_capped() -> None:
     }
     # At concurrency 75 the three-GPU replica would need nine GPUs. The two
     # remaining options both need eight, so throughput breaks the tie.
-    chosen, configs, *_ = _execute_tasks(
+    chosen, configs, _, _, latencies, _ = _execute_tasks(
         tasks, mode="default", max_total_gpus=8, target_concurrency=75
     )
     assert chosen == "agg"
     assert configs[chosen].iloc[0]["_task_key"] == "agg_sglang"
+    assert latencies[chosen]["replicas_needed"] == 4
+    assert "load_served_pct" not in latencies[chosen]
+
+
+def test_merged_latencies_follow_the_winning_row_within_a_backend() -> None:
+    # Both rows miss the TPOT limit. The backend ranks the closest first,
+    # but the throughput merge promotes the faster configuration.
+    agg = _task("agg", 1, 100, tpot=21)
+    agg.run.return_value = pd.concat(
+        [
+            agg.run.return_value.assign(parallel="tp1", ttft=44, request_latency=233),
+            _task("agg", 2, 200, tpot=30).run.return_value.assign(
+                parallel="tp2", ttft=55, request_latency=325
+            ),
+        ],
+        ignore_index=True,
+    )
+    tasks = {
+        "agg_vllm": agg,
+        "agg_sglang": _task("agg", 1, 45, backend="sglang", tpot=26),
+        "disagg_vllm": _task("disagg", 2, 50, tpot=25),
+    }
+    chosen, configs, _, _, latencies, _ = _execute_tasks(tasks, mode="default")
+    assert chosen == "agg"
+    assert configs[chosen].iloc[0]["parallel"] == "tp2"
+    assert latencies[chosen] == {"ttft": 55, "tpot": 30, "request_latency": 325}
 
 
 def test_sla_fallback_cannot_displace_feasible_result() -> None:

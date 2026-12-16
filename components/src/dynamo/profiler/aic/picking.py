@@ -239,7 +239,8 @@ def _extract_best_latencies(df: pd.DataFrame) -> dict[str, float]:
     """Extract latency info from the rank-1 row of a result DataFrame."""
     if df is None or df.empty:
         return {"ttft": 0.0, "tpot": 0.0, "request_latency": 0.0}
-    row = df.iloc[0]
+    # Merging backends fills missing fields such as load_served_pct with NaN.
+    row = df.iloc[0].dropna()
     result: dict[str, float] = {
         "ttft": float(row["ttft"]) if "ttft" in row.index else 0.0,
         "tpot": float(row["tpot"]) if "tpot" in row.index else 0.0,
