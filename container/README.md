@@ -18,12 +18,6 @@ The NVIDIA Dynamo project uses containerized development and deployment to maint
 
 ### Stage Summary for Frameworks
 
-Each framework runtime image includes its native sidecar in `/usr/local/bin`.
-In a sidecar deployment, you can replace `dynamo-sidecar` with the matching
-runtime image and keep the same `command` and `args`. For example, both
-`dynamo-sidecar` and `tensorrtllm-runtime` accept `command: ["dynamo-trtllm-sidecar"]`.
-The engine still runs in its own container.
-
 <details>
 <summary>Show Stage Summary Table</summary>
 Dockerfile General Structure
