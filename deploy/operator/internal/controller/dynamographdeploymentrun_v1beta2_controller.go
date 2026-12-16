@@ -222,12 +222,9 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) finishPermanentFailure(
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	completed, err := r.stopAndCompleteRun(ctx, run, jobs, "after permanent failure", reason, cause.Error())
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !completed {
-		return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
+	result, err := r.stopAndCompleteRun(ctx, run, jobs, "after permanent failure", reason, cause.Error())
+	if err != nil || !result.IsZero() {
+		return result, err
 	}
 	return ctrl.Result{}, reconcile.TerminalError(cause)
 }
@@ -250,17 +247,13 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRun(
 		job = &jobs[0]
 	}
 	if supersedingGeneration, cancelRequested := dgdrRunSupersedingGeneration(run); cancelRequested {
-		completed, err := r.stopAndCompleteRun(ctx, run, jobs, "for supersession", dgdrRunReasonSuperseded,
+		return r.stopAndCompleteRun(ctx, run, jobs, "for supersession", dgdrRunReasonSuperseded,
 			fmt.Sprintf("Run was superseded by Request generation %s", supersedingGeneration))
-		if err != nil || completed {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
 	}
 	condition := meta.FindStatusCondition(run.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
 	creationRecorded := run.Status.JobRef != nil || condition != nil && condition.Reason == dgdrRunReasonJobCreating
 	if ref := run.Status.JobRef; job != nil && ref != nil && (ref.Name != job.Name || ref.UID != "" && ref.UID != job.UID) {
-		return ctrl.Result{}, r.completeRun(ctx, run, dgdrRunReasonJobMissing, "The original Run Job was replaced")
+		return r.stopAndCompleteRun(ctx, run, jobs, "after Job replacement", dgdrRunReasonJobMissing, "The original Run Job was replaced")
 	}
 
 	// The trace claim decides whether the Run may execute, before anything is created for it.
@@ -426,24 +419,23 @@ func dgdrRunSupersedingGeneration(run *nvidiacomv1beta2.DynamoGraphDeploymentRun
 	return cancelGenerationValue, err == nil && cancelGeneration > runGeneration
 }
 
-// stopAndCompleteRun stops every execution of run and, once the API server confirms that none is
-// left, completes run as Failed with reason and message. It reports whether run was completed;
-// otherwise the caller retries after the stop. jobs are the Jobs of run the cache shows. run must
-// not be nil.
+// stopAndCompleteRun requeues while Jobs are stopping. Once the API server confirms their absence,
+// it completes run as Failed with reason and message. jobs are the Jobs of run the cache shows.
+// run must not be nil.
 func (r *DynamoGraphDeploymentRunV1beta2Reconciler) stopAndCompleteRun(
 	ctx context.Context,
 	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
 	jobs []batchv1.Job,
 	action, reason, message string,
-) (bool, error) {
+) (ctrl.Result, error) {
 	stopped, err := r.stopOwnedJobs(ctx, run, jobs, action)
-	if err != nil || !stopped {
-		return false, err
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	if err := r.completeRun(ctx, run, reason, message); err != nil {
-		return false, err
+	if !stopped {
+		return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
 	}
-	return true, nil
+	return ctrl.Result{}, r.completeRun(ctx, run, reason, message)
 }
 
 // stopOwnedJobs stops every execution visible through either the informer cache or the API
@@ -673,11 +665,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) cancelForDeletedTraceClaim(
 		jobs = live
 	}
 
-	completed, err := r.stopAndCompleteRun(ctx, run, jobs, "for its deleted trace claim", dgdrRunReasonTraceSourceDeleted, message)
-	if err != nil || completed {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
+	return r.stopAndCompleteRun(ctx, run, jobs, "for its deleted trace claim", dgdrRunReasonTraceSourceDeleted, message)
 }
 
 // retireCompletedRun keeps a completed Run free of live executions and then releases its trace

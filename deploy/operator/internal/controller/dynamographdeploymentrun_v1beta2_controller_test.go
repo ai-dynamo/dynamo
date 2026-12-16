@@ -744,6 +744,61 @@ func TestV1beta2RunControllerWaitsForPublisherImageBeforeFreezingExecution(t *te
 	}
 }
 
+func TestV1beta2RunControllerWaitsForReplacementJobToStop(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	jobName := dgdrRunResourceName(run.Name)
+	run.Status.JobRef = &nvidiacomv1beta2.ResourceReference{Name: jobName, UID: "original-job"}
+	run.Status.Phase = nvidiacomv1beta2.DGDRRunPhaseRunning
+	job := &batchv1.Job{
+		Name:            jobName,
+		Namespace:       run.Namespace,
+		UID:             "replacement-job",
+		Finalizers:      []string{"example.com/pods-terminating"},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(run, nvidiacomv1beta2.GroupVersion.WithKind("DynamoGraphDeploymentRun"))},
+		Status:          batchv1.JobStatus{Active: 1},
+	}
+	f := newDGDRRunFixture(t, run, job)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+
+	t.Log("Stop the replacement Job and keep the Run open while deletion is in progress")
+	result, err := f.reconciler.Reconcile(t.Context(), request)
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want cleanup retry", result, err)
+	}
+	if stopped := f.job(); stopped.DeletionTimestamp.IsZero() {
+		t.Fatal("replacement Job was not stopped")
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("Run completed while its replacement Job was terminating")
+	}
+
+	t.Log("Keep waiting if the informer misses the terminating Job")
+	f.reconciler.Client = &staleJobListOnceClient{Client: f.client, hide: true}
+	result, err = f.reconciler.Reconcile(t.Context(), request)
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want cache retry", result, err)
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("Run completed while its replacement Job was still visible to the API server")
+	}
+
+	t.Log("Complete with JobMissing once the replacement Job is gone")
+	job = f.job()
+	job.Finalizers = nil
+	if err := f.client.Update(t.Context(), job); err != nil {
+		t.Fatalf("finish deleting replacement Job: %v", err)
+	}
+	f.reconcile()
+	stored := f.run()
+	condition := meta.FindStatusCondition(stored.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+		t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
+	}
+	if stored.Status.JobRef == nil || stored.Status.JobRef.UID != run.Status.JobRef.UID {
+		t.Fatalf("jobRef = %+v, want original Job identity %q", stored.Status.JobRef, run.Status.JobRef.UID)
+	}
+}
+
 func TestV1beta2RunControllerRetriesRejectedJobCreate(t *testing.T) {
 	for _, test := range []struct {
 		name string
