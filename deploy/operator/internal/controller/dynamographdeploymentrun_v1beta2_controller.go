@@ -79,6 +79,8 @@ const (
 	dgdrRunTraceGroup              = int64(65532)
 	dgdrRunLegacyFSGroup           = int64(65532)
 	dgdrRunReasonPending           = "JobPending"
+	dgdrRunReasonJobCreating       = "JobCreating"
+	dgdrRunReasonJobMissing        = "JobMissing"
 	dgdrRunReasonRunning           = "JobRunning"
 	dgdrRunReasonSucceeded         = "SearchSucceeded"
 	dgdrRunReasonSearchFailed      = "SearchFailed"
@@ -253,6 +255,11 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRun(
 		}
 		return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
 	}
+	condition := meta.FindStatusCondition(run.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	creationRecorded := run.Status.JobRef != nil || condition != nil && condition.Reason == dgdrRunReasonJobCreating
+	if ref := run.Status.JobRef; job != nil && ref != nil && (ref.Name != job.Name || ref.UID != "" && ref.UID != job.UID) {
+		return ctrl.Result{}, r.completeRun(ctx, run, dgdrRunReasonJobMissing, "The original Run Job was replaced")
+	}
 
 	// The trace claim decides whether the Run may execute, before anything is created for it.
 	var claim *corev1.PersistentVolumeClaim
@@ -268,7 +275,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRun(
 		// deletion removes, and a started cancellation must end as one. A claim that is gone after the Run
 		// created its Job was protected by the Run, so it was deleted, too. Before the first Job, a
 		// missing claim keeps the Run open, and only a claim no Job could ever mount fails it.
-		executed := job != nil || run.Status.JobRef != nil
+		executed := job != nil || creationRecorded
 		switch {
 		case (claim != nil && claim.DeletionTimestamp != nil) || (claim == nil && executed):
 			if job == nil || !dgdrRunJobFinishedOnItsOwn(job) {
@@ -284,38 +291,112 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRun(
 		}
 	}
 
-	resourceName := dgdrRunResourceName(run.Name)
-	if err := r.reconcilePublisherAccess(ctx, run, resourceName); err != nil {
-		return ctrl.Result{}, err
+	if job != nil {
+		return r.observeRunJob(ctx, run, job, claim)
 	}
-	execution, err := r.reconcileInput(ctx, run, job, resourceName)
-	if err != nil {
-		if errors.Is(err, errDGDRRunExecutionPending) {
+	if creationRecorded {
+		// Confirm absence directly before ending a Run whose Job might still be missing from the cache.
+		live, err := r.uncachedOwnedJobs(ctx, run)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(live) > 0 {
 			return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.completeRun(ctx, run, dgdrRunReasonJobMissing, "The Run Job is missing. Start a new Run to retry the search.")
+	}
+	return ctrl.Result{}, r.startRunJob(ctx, run, claim)
+}
+
+func (r *DynamoGraphDeploymentRunV1beta2Reconciler) observeRunJob(
+	ctx context.Context,
+	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
+	job *batchv1.Job,
+	claim *corev1.PersistentVolumeClaim,
+) (ctrl.Result, error) {
+	resourceName := dgdrRunResourceName(run.Name)
+	if err := r.reconcilePublisherAccess(ctx, run, resourceName); err != nil {
+		if !dgdrRunIsPermanentError(err) {
+			return ctrl.Result{}, err
+		}
+		log.FromContext(ctx).Error(err, "Could not reconcile publisher access for existing Run Job", "job", job.Name)
 	}
 
-	// The Run protects its trace claim before it creates the Job and while the Job runs. claim is
-	// nil here for a Run without a trace, or for one whose claim is gone after its Job finished.
+	// Recover the input if the controller created the Job before it could record the input in status.
+	var input *runtime.RawExtension
+	if run.Status.AISim == nil || run.Status.AISim.Input == nil {
+		execution, err := r.reconcileInput(ctx, run, job, resourceName)
+		if err != nil {
+			if errors.Is(err, errDGDRRunExecutionPending) {
+				return ctrl.Result{RequeueAfter: dgdrRunExecutionCacheRetry}, nil
+			}
+			if !dgdrRunIsPermanentError(err) {
+				return ctrl.Result{}, err
+			}
+			log.FromContext(ctx).Error(err, "Could not recover execution input for existing Run Job", "job", job.Name)
+		}
+		input = execution.Input
+	}
+
 	if claim != nil {
 		if err := r.protectTraceClaim(ctx, run, claim, job); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if job == nil {
-		job = r.buildJob(run, resourceName, execution)
-		if err := controllerutil.SetControllerReference(run, job, r.Scheme()); err != nil {
-			return ctrl.Result{}, fmt.Errorf("set Job owner: %w", err)
-		}
-		if err := r.Create(ctx, job); err != nil {
-			// A cache miss followed by AlreadyExists is expected to heal on the next
-			// reconciliation once the informer observes the Job. Never bypass the cache.
-			return ctrl.Result{}, fmt.Errorf("create Job %q: %w", job.Name, err)
+	return ctrl.Result{}, r.reconcileRunStatus(ctx, run, job, input)
+}
+
+func (r *DynamoGraphDeploymentRunV1beta2Reconciler) startRunJob(
+	ctx context.Context,
+	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
+	claim *corev1.PersistentVolumeClaim,
+) error {
+	resourceName := dgdrRunResourceName(run.Name)
+	if err := r.reconcilePublisherAccess(ctx, run, resourceName); err != nil {
+		return err
+	}
+	execution, err := r.reconcileInput(ctx, run, nil, resourceName)
+	if err != nil {
+		return err
+	}
+	if claim != nil {
+		if err := r.protectTraceClaim(ctx, run, claim, nil); err != nil {
+			return err
 		}
 	}
 
-	return ctrl.Result{}, r.reconcileRunStatus(ctx, run, job, execution)
+	job := r.buildJob(run, resourceName, execution)
+	if err := controllerutil.SetControllerReference(run, job, r.Scheme()); err != nil {
+		return fmt.Errorf("set Job owner: %w", err)
+	}
+	if err := validateDGDRRunJobExecution(job, run, resourceName, execution); err != nil {
+		return &dgdrRunPermanentExecutionError{cause: fmt.Errorf("validate new Job %q: %w", job.Name, err)}
+	}
+	if err := r.reserveRunJob(ctx, run); err != nil {
+		return err
+	}
+	if err := r.Create(ctx, job); err != nil {
+		// Reconciliation observes the creation outcome without issuing a second create.
+		return fmt.Errorf("create Job %q: %w", job.Name, err)
+	}
+	return r.reconcileRunStatus(ctx, run, job, execution.Input)
+}
+
+// reserveRunJob grants one create attempt through an optimistic status write.
+// run must not be nil and must have no previous Job or creation reservation.
+func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reserveRunJob(ctx context.Context, run *nvidiacomv1beta2.DynamoGraphDeploymentRun) error {
+	original := run.DeepCopy()
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               nvidiacomv1beta2.DGDRRunConditionCompleted,
+		Status:             metav1.ConditionFalse,
+		Reason:             dgdrRunReasonJobCreating,
+		Message:            "Preparing the Run Job",
+		ObservedGeneration: run.Generation,
+	})
+	if err := r.Status().Patch(ctx, run, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+		return &dgdrRunRetryableError{cause: fmt.Errorf("reserve Job for Run %q: %w", run.Name, err)}
+	}
+	return nil
 }
 
 func dgdrRunSupersedingGeneration(run *nvidiacomv1beta2.DynamoGraphDeploymentRun) (string, bool) {
@@ -891,7 +972,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileInput(
 	key := types.NamespacedName{Namespace: run.Namespace, Name: name}
 	err := r.Get(ctx, key, configMap)
 	if err == nil {
-		return r.existingRunExecution(configMap, run, job)
+		return r.existingRunExecution(configMap, run)
 	}
 	if !apierrors.IsNotFound(err) {
 		return dgdrRunExecution{}, fmt.Errorf("get ConfigMap %q: %w", name, err)
@@ -1002,7 +1083,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileInput(
 		return dgdrRunExecution{}, fmt.Errorf("reconcile ConfigMap %q: %w", name, err)
 	}
 	if operation != controllerutil.OperationResultCreated {
-		return r.existingRunExecution(configMap, run, job)
+		return r.existingRunExecution(configMap, run)
 	}
 	return execution, nil
 }
@@ -1010,7 +1091,6 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileInput(
 func (r *DynamoGraphDeploymentRunV1beta2Reconciler) existingRunExecution(
 	configMap *corev1.ConfigMap,
 	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
-	job *batchv1.Job,
 ) (dgdrRunExecution, error) {
 	if err := commoncontroller.CheckControllerOwnership(configMap, run, r.Scheme()); err != nil {
 		return dgdrRunExecution{}, err
@@ -1022,12 +1102,6 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) existingRunExecution(
 	execution, err := dgdrRunExecutionFromConfigMap(configMap)
 	if err != nil {
 		return dgdrRunExecution{}, &dgdrRunPermanentExecutionError{cause: fmt.Errorf("read ConfigMap %q: %w", configMap.Name, err)}
-	}
-	if job != nil {
-		if err := validateDGDRRunJobExecution(job, run, configMap.Name, execution); err != nil {
-			return dgdrRunExecution{}, &dgdrRunPermanentExecutionError{cause: fmt.Errorf(
-				"Job %q and ConfigMap %q disagree: %w", job.Name, configMap.Name, err)}
-		}
 	}
 	return execution, nil
 }
@@ -1732,14 +1806,12 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileRunStatus(
 	ctx context.Context,
 	run *nvidiacomv1beta2.DynamoGraphDeploymentRun,
 	job *batchv1.Job,
-	execution dgdrRunExecution,
+	input *runtime.RawExtension,
 ) error {
-	if execution.Input == nil {
-		return &dgdrRunPermanentExecutionError{cause: errors.New(
-			"update Run status: effective AISimulate input is missing")}
-	}
 	original := run.DeepCopy()
-	run.Status.AISim = &nvidiacomv1beta2.AISimRunStatus{Input: execution.Input.DeepCopy()}
+	if input != nil {
+		run.Status.AISim = &nvidiacomv1beta2.AISimRunStatus{Input: input.DeepCopy()}
+	}
 	run.Status.JobRef = &nvidiacomv1beta2.ResourceReference{Name: job.Name, UID: job.UID}
 	run.Status.Phase = nvidiacomv1beta2.DGDRRunPhasePending
 	reason, message := dgdrRunReasonPending, dgdrRunMessagePending

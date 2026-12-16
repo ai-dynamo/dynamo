@@ -711,15 +711,85 @@ func TestV1beta2RunControllerWaitsForPublisherImageBeforeFreezingExecution(t *te
 		t.Fatalf("publisher image = %q, want %q", got, publisherImage)
 	}
 
-	t.Log("Observation and Job recreation use the frozen image even if the current setting is empty")
+	t.Log("The Run keeps observing the existing Job when the operator image setting is removed")
 	f.reconciler.OperatorImage = ""
 	f.reconcile()
+	if got := f.job(); got.ResourceVersion != job.ResourceVersion {
+		t.Fatalf("Job resourceVersion = %q, want unchanged %q", got.ResourceVersion, job.ResourceVersion)
+	}
+
+	t.Log("A stale informer list cannot end a Run whose Job still exists")
+	f.reconciler.Client = &staleJobListOnceClient{Client: f.client, hide: true}
+	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)})
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want cache retry", result, err)
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("the Run completed while the Job was missing from the cache")
+	}
+	f.reconciler.Client = f.client
+
+	t.Log("A missing Job ends the Run without starting another execution")
 	if err := f.client.Delete(t.Context(), job); err != nil {
 		t.Fatalf("delete Job: %v", err)
 	}
 	f.reconcile()
-	if got := containerNamed(t, f.job().Spec.Template.Spec.Containers, dgdrRunPublisherContainer).Image; got != publisherImage {
-		t.Fatalf("recreated publisher image = %q, want frozen %q", got, publisherImage)
+	f.reconcile()
+	if jobs := f.jobs(); len(jobs) != 0 {
+		t.Fatalf("Jobs = %d, want no replacement Job", len(jobs))
+	}
+	condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+		t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
+	}
+}
+
+func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		persisted bool
+	}{
+		{name: "the API server created the Job", persisted: true},
+		{name: "the Job is absent"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempts := 0
+			f := newDGDRRunFixtureWithInterceptor(t, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); !ok {
+						return c.Create(ctx, obj, opts...)
+					}
+					attempts++
+					if test.persisted {
+						if err := c.Create(ctx, obj, opts...); err != nil {
+							return err
+						}
+					}
+					return errors.New("Job create response lost")
+				},
+			}, dgdrRunForTest(t, map[string]any{}))
+
+			t.Log("Lose the first create response after recording the attempt")
+			_, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
+			if err == nil || !strings.Contains(err.Error(), "Job create response lost") {
+				t.Fatalf("reconcile error = %v, want the lost create response", err)
+			}
+
+			t.Log("Observe the outcome without a second create request")
+			f.reconcile()
+			f.reconcile()
+			if attempts != 1 {
+				t.Fatalf("Job create attempts = %d, want 1", attempts)
+			}
+			if test.persisted {
+				assertDGDRRunPendingStatus(t, f.run(), f.job().Name)
+				return
+			}
+			condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+			if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+				t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
+			}
+		})
 	}
 }
 
@@ -762,7 +832,7 @@ func TestV1beta2RunControllerFreezesExecutionBeforeCreatingTheJob(t *testing.T) 
 	}
 }
 
-func TestV1beta2RunControllerFailsClosedWithoutExecutionConfig(t *testing.T) {
+func TestV1beta2RunControllerObservesExistingJobWithoutExecutionConfig(t *testing.T) {
 	f := newDGDRRunFixture(t, dgdrRunForTest(t, map[string]any{}))
 	f.reconcile()
 
@@ -776,32 +846,17 @@ func TestV1beta2RunControllerFailsClosedWithoutExecutionConfig(t *testing.T) {
 		t.Fatalf("delete ConfigMap: %v", err)
 	}
 
-	t.Log("Persist the permanent failure marker before taking cleanup action")
-	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("marker result/error = %+v/%v, want durable state retry", result, err)
+	t.Log("Continue to report the original Job and its previously published input")
+	before := f.run().Status.AISim
+	f.reconcile()
+	f.reconcile()
+	if got := f.job(); got.ResourceVersion != job.ResourceVersion {
+		t.Fatalf("Job resourceVersion = %q, want unchanged %q", got.ResourceVersion, job.ResourceVersion)
 	}
-	if jobs := f.jobs(); len(jobs) != 1 {
-		t.Fatalf("Jobs = %d, want no deletion in the marker-writing reconciliation", len(jobs))
-	}
-	condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonInvalidExecution {
-		t.Fatalf("cleanup condition = %+v, want False/%s", condition, dgdrRunReasonInvalidExecution)
-	}
-
-	t.Log("A later reconciliation observes the marker and stops the Job")
-	result, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("cleanup result/error = %+v/%v, want deletion-observation retry", result, err)
-	}
-	if jobs := f.jobs(); len(jobs) != 0 {
-		t.Fatalf("Jobs = %d, want the invalid execution stopped", len(jobs))
-	}
-
-	t.Log("Publish Completed only after Job absence is observed")
-	_, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err == nil || !strings.Contains(err.Error(), "immutable execution ConfigMap") {
-		t.Fatalf("reconcile error = %v, want missing immutable execution ConfigMap", err)
+	stored := f.run()
+	assertDGDRRunPendingStatus(t, stored, job.Name)
+	if !apiequality.Semantic.DeepEqual(stored.Status.AISim, before) {
+		t.Fatalf("AISim status = %+v, want the original input %+v", stored.Status.AISim, before)
 	}
 }
 
@@ -819,6 +874,11 @@ func TestV1beta2RunControllerWaitsForExecutionConfigCacheLag(t *testing.T) {
 		t.Fatalf("remove ConfigMap from simulated cache: %v", err)
 	}
 	f.reconciler.APIReader = directReader
+	stored := f.run()
+	stored.Status.AISim = nil
+	if err := f.client.Status().Update(t.Context(), stored); err != nil {
+		t.Fatalf("clear previously published input: %v", err)
+	}
 
 	t.Log("Wait only when the uncached API confirms that the immutable artifact still exists")
 	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
@@ -838,46 +898,34 @@ func TestV1beta2RunControllerRejectsMutableExecutionConfig(t *testing.T) {
 	}
 	configMap.Immutable = new(false)
 
-	_, err := f.reconciler.existingRunExecution(configMap, run, job)
+	_, err := f.reconciler.existingRunExecution(configMap, run)
 	if err == nil || !strings.Contains(err.Error(), "must be immutable") {
 		t.Fatalf("existing execution error = %v, want mutable ConfigMap rejection", err)
 	}
 }
 
-func TestV1beta2RunControllerRejectsJobExecutionSkew(t *testing.T) {
+func TestV1beta2RunControllerObservesJobWithDifferentEnvironment(t *testing.T) {
 	f := newDGDRRunFixture(t, dgdrRunForTest(t, map[string]any{}))
 	f.reconcile()
 
-	t.Log("Mutate the observed Job away from the immutable execution identity")
+	t.Log("Simulate a Job created by an operator with different defaults")
 	job := f.job()
-	container := &job.Spec.Template.Spec.Containers[0]
-	container.Image = "example.com/dynamo-planner:other"
+	job.Spec.Template.Spec.Containers[0].Env = nil
 	if err := f.client.Update(t.Context(), job); err != nil {
-		t.Fatalf("update Job: %v", err)
+		t.Fatalf("seed Job: %v", err)
+	}
+	job.Status.Active = 1
+	if err := f.client.Status().Update(t.Context(), job); err != nil {
+		t.Fatalf("seed Job status: %v", err)
 	}
 
-	t.Log("Persist the failure marker without deleting the skewed Job")
-	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("marker result/error = %+v/%v, want durable state retry", result, err)
+	t.Log("Observe the same Job without reconciling its environment")
+	f.reconcile()
+	f.reconcile()
+	if got := f.job(); got.ResourceVersion != job.ResourceVersion {
+		t.Fatalf("Job resourceVersion = %q, want unchanged %q", got.ResourceVersion, job.ResourceVersion)
 	}
-	if jobs := f.jobs(); len(jobs) != 1 {
-		t.Fatalf("Jobs = %d, want no deletion in the marker-writing reconciliation", len(jobs))
-	}
-
-	t.Log("Observe the marker and stop the skewed Job")
-	result, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("cleanup result/error = %+v/%v, want deletion-observation retry", result, err)
-	}
-	if jobs := f.jobs(); len(jobs) != 0 {
-		t.Fatalf("Jobs = %d, want the skewed execution stopped", len(jobs))
-	}
-
-	_, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err == nil || !strings.Contains(err.Error(), "planner image identities differ") {
-		t.Fatalf("terminal reconcile error = %v, want planner identity mismatch", err)
-	}
+	assertDGDRRunRunningStatus(t, f.run(), job.Name)
 }
 
 func TestDGDRRunJobPreservesExecutionWithoutDefaultHuggingFaceToken(t *testing.T) {
@@ -3149,8 +3197,7 @@ func TestV1beta2RunControllerNeverRecreatesACanceledJobWhileItsOutcomeIsUnrecord
 func TestV1beta2RunControllerDoesNotLetAStaleRunUndoATraceCancellation(t *testing.T) {
 	tests := []struct {
 		name string
-		// recreateClaim replaces the deleted claim with a new one under the same name before the stale
-		// pass, so the stale pass protects it and creates a Job for the completed Run.
+		// recreateClaim replaces the deleted claim with a new one under the same name before the stale pass.
 		recreateClaim bool
 	}{
 		{name: "the claim is still being deleted"},
@@ -3213,15 +3260,11 @@ func TestV1beta2RunControllerDoesNotLetAStaleRunUndoATraceCancellation(t *testin
 			if got := f.run(); !reflect.DeepEqual(got.Status, canceled.Status) {
 				t.Fatalf("status = %+v, want the recorded cancellation %+v", got.Status, canceled.Status)
 			}
-			wantStaleJobs := 0
-			if tt.recreateClaim {
-				wantStaleJobs = 1
-			}
-			if jobs := f.jobs(); len(jobs) != wantStaleJobs {
-				t.Fatalf("Jobs = %d after the stale pass, want %d", len(jobs), wantStaleJobs)
+			if jobs := f.jobs(); len(jobs) != 0 {
+				t.Fatalf("Jobs = %d after the stale pass, want no replacement Job", len(jobs))
 			}
 
-			t.Log("The completed Run stops any Job the stale pass created, then releases the claim")
+			t.Log("The completed Run releases its claim without creating a Job")
 			f.reconcile()
 			f.reconcile()
 			if jobs := f.jobs(); len(jobs) != 0 {
@@ -3434,8 +3477,11 @@ func TestV1beta2RunControllerCancelsAJobWhoseJobRefWasNeverRecorded(t *testing.T
 
 	t.Log("Create the Job but fail the status patch that would record its jobRef")
 	f.reconciler.Client = interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{
-		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
-			return errors.New("injected status patch failure")
+		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if run, ok := obj.(*nvidiacomv1beta2.DynamoGraphDeploymentRun); ok && run.Status.JobRef != nil {
+				return errors.New("injected status patch failure")
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
 		},
 	})
 	if _, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())}); err == nil {
@@ -3471,8 +3517,8 @@ func TestV1beta2RunControllerCancelsAJobWhoseJobRefWasNeverRecorded(t *testing.T
 	if jobs := f.jobs(); len(jobs) != 0 {
 		t.Fatalf("Jobs = %d, want the Job stopped", len(jobs))
 	}
-	if condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted); condition != nil {
-		t.Fatalf("Completed condition = %+v, want none until the stop is confirmed", condition)
+	if condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonJobCreating {
+		t.Fatalf("Completed condition = %+v, want the Job creation marker until the stop is confirmed", condition)
 	}
 
 	t.Log("Once the API server confirms the Job is gone, the Run is canceled without a second uncached Job list")
