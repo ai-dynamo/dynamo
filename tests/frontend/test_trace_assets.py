@@ -99,6 +99,45 @@ def remote(monkeypatch: pytest.MonkeyPatch) -> Remote:
     return state
 
 
+def test_harmony_verifies_template_before_and_after_freezing_and_pins_vocabulary(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf-test")
+    template = b'{{ strftime_now("%Y-%m-%d") }}'
+    frozen = b'{{ "2026-01-01" }}'
+    monkeypatch.setattr(
+        assets, "HARMONY_TEMPLATE_SHA256", hashlib.sha256(template).hexdigest()
+    )
+    remote.profile["runtime_config"].update(
+        tool_call_parser="harmony", reasoning_parser="gpt_oss"
+    )
+    remote.payloads.update(
+        {"generation_config.json": b"{}", "chat_template.jinja": template}
+    )
+    checksums = remote.profile["model"]["assets"]
+    checksums["generation_config.json"] = hashlib.sha256(b"{}").hexdigest()
+    checksums["chat_template.jinja"] = hashlib.sha256(frozen).hexdigest()
+    checksums["o200k_base.tiktoken"] = hashlib.sha256(b"vocab").hexdigest()
+    vocab = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
+    remote.routes[vocab] = (200, b"vocab", {})
+    assets.ensure_assets(remote.profile, tmp_path)
+    assert (tmp_path / "chat_template.jinja").read_bytes() == frozen
+    assert [
+        r["headers"].get("Authorization") for r in remote.seen if r["url"] == vocab
+    ] == [None]
+    remote.payloads["chat_template.jinja"] = frozen
+    with pytest.raises(ReplayError, match="upstream Harmony"):
+        assets.ensure_assets(remote.profile, tmp_path / "bad-source")
+    remote.payloads["chat_template.jinja"] = template
+    checksums["chat_template.jinja"] = "0" * 64
+    with pytest.raises(ReplayError, match="downloaded model asset"):
+        assets.ensure_assets(remote.profile, tmp_path / "bad-staged")
+    checksums["chat_template.jinja"] = hashlib.sha256(frozen).hexdigest()
+    (tmp_path / "o200k_base.tiktoken").write_bytes(b"corrupt")
+    with pytest.raises(ReplayError, match="wrong hash: o200k_base"):
+        assets.ensure_assets(remote.profile, tmp_path)
+
+
 def test_cold_download_then_readonly_warm_cache_reuses_all_verified_bytes(
     remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

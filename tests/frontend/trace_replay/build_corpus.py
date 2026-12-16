@@ -106,7 +106,7 @@ def build_corpus(
             profile, reference = prepare.load_profile(profile_snapshot)
             seeds = prepare.read_seeds(request_data, profile)
             capture._seeds(request_data, profile["model_name"])
-            prepare.validate_seeds(seeds, captured=True)
+            prepare.validate_seeds(seeds, profile, captured=True)
             reviewed_identity = _reviewed_identity(reviewed_corpus, profile, reference)
             prepare.validate_tokenizers_version(reference["tokenizers_version"])
 

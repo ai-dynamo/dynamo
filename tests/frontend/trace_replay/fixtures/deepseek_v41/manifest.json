@@ -21,8 +21,8 @@
   "traces": [
     {
       "path": "cases.jsonl",
-      "sha256": "f8b82d961ed3a9672ab24e1883639a0d1d965d093e34ce7320bfb4cde7bf3486",
-      "count": 5
+      "sha256": "f0dd41d227df51f9251d1f248ea445694cc7e938332e46369e33e9a51adc46a8",
+      "count": 7
     }
   ],
   "provenance": {
@@ -30,7 +30,7 @@
       "name": "Berkeley Function Calling Leaderboard",
       "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
       "license": "Apache-2.0",
-      "selection": "first BFCL turn of the five selected cases; original captured thinking settings preserved"
+      "selection": "first BFCL turn of the seven selected cases; original captured thinking settings preserved"
     },
     "capture": {
       "engine": "vLLM 0.30.1rc1.dev493+gac9126e58",
@@ -51,8 +51,8 @@
       ],
       "worker_schedule": "synthetic rechunking of captured output IDs; original streaming timing is not asserted",
       "date_utc": "2026-11-10",
-      "count": 5,
-      "terminal_normalization": "All five outputs retain EOS token 1 and null stop reason; API stop/tool_calls maps to worker stop using that EOS evidence; frontend derives API tool_calls independently"
+      "count": 7,
+      "terminal_normalization": "All seven outputs retain EOS token 1 and null stop reason; API stop/tool_calls maps to worker stop using that EOS evidence; frontend derives API tool_calls independently"
     },
     "prompt_audit": {
       "schema": "dynamo-frontend-replay-prompt-audit/v1",
@@ -65,11 +65,11 @@
       "method": "pinned official vendor encode_messages plus pinned native tokenizer; exact ID comparison against independently captured stock-engine prompt IDs",
       "tokenizers_version": "0.21.4",
       "requests_sha256": "035fdceaafc82b96ab3cd8e9ff96433f711f577c529a932ca37f634108b30f7d",
-      "count": 5,
+      "count": 7,
       "request_set_scope": {
         "kind": "full_upstream_capture",
         "count": 9392,
-        "note": "requests_sha256 identifies the complete upstream capture request set, not a five-request document"
+        "note": "requests_sha256 identifies the complete upstream capture request set"
       }
     },
     "golden_review": {
@@ -78,7 +78,9 @@
         "bfcl.multiple_2.thinking-enabled",
         "bfcl.parallel_82.thinking-enabled",
         "bfcl.parallel_multiple_48.thinking-disabled",
-        "bfcl.irrelevance_28.thinking-disabled"
+        "bfcl.irrelevance_28.thinking-disabled",
+        "bfcl.live_irrelevance_123-9-3.thinking-enabled",
+        "bfcl.live_irrelevance_456-123-0.thinking-enabled"
       ],
       "approved_capture_identities": {
         "source": {
@@ -112,6 +114,16 @@
             "request_bytes_sha256": "6a7a2a5f81dc2eef17d3fcd66c93d9b660307152a9bce4b2f0417e4a0c058e89",
             "prompt_token_ids_sha256": "f38bb6b6c433f6864a0e8017e1e12c2b0a412bbe13dcba9f07a5c4e3682b6ea2",
             "output_token_ids_sha256": "9c4fd48c293b9fd6c7a5e4e709882a0c65cd878a7d9fdc16b9dfbb0d2a91153d"
+          },
+          "bfcl.live_irrelevance_123-9-3.thinking-enabled": {
+            "request_bytes_sha256": "18a04fde0d6b3dafb6bd27f4dc07be5f001d14072c0c9e6ba605ad8697ba6176",
+            "prompt_token_ids_sha256": "51e8fe1a9e179d89353ddb194cb65ed68a568ff2dc9246206cc27f26f282cb6b",
+            "output_token_ids_sha256": "516a87c45270d6c0e823080e1f6c1037b21b8a6a4aec164cfbb8e49418ba89e9"
+          },
+          "bfcl.live_irrelevance_456-123-0.thinking-enabled": {
+            "request_bytes_sha256": "d8323f8bd84ca5b4cb7d0bc7f19a4ca8d94453ed7bf486adffb742626fd6e2fa",
+            "prompt_token_ids_sha256": "e50baf3f30b2640951c7c37aa048bf120b387278b39bcee8672e94cbb3335fe4",
+            "output_token_ids_sha256": "0fb05b8912c57e48cc7631034fd2025ba38c48d2c9f765fd00fd7175954b8638"
           }
         }
       },
@@ -123,12 +135,12 @@
         "sha256": "502bdaec8a3fd88ebc24c4721a7038fbe42f2063c664638127056107920035c1"
       },
       "tokenizers_version": "0.21.4",
-      "prompt_check": "All five selected prompt arrays match the pinned offline vendor audit recorded inline in provenance.prompt_audit; the complete source audit covers 9392 requests",
-      "response_check": "all five fresh V4.1 completion parse/render byte roundtrips include EOS; render at continuation index with captured reasoning effort; consume structural two-newline DSML separator; project empty channels to null",
-      "reference_policy": "Peer parsed messages remain diagnostic; these five response expectations were independently reviewed against the pinned vendor reference"
+      "prompt_check": "All seven selected prompt arrays match the pinned offline vendor audit recorded inline in provenance.prompt_audit; the complete source audit covers 9392 requests",
+      "response_check": "all seven fresh V4.1 completion parse/render byte roundtrips include EOS; render at continuation index with captured reasoning effort; consume structural two-newline DSML separator; project empty channels to null",
+      "reference_policy": "Peer parsed messages remain diagnostic; these seven response expectations were independently reviewed against the pinned vendor reference"
     },
     "source_selection": {
-      "method": "original JSONL record bytes selected verbatim, including original number spelling and whitespace",
+      "method": "Original five records retained verbatim. Two live irrelevance cases retain the captured requests and tokens with independently reviewed responses.",
       "source_commit": "08ad3b8c44967d8bd36f3cd5d9bb4a59dbe22e66",
       "source_manifest_sha256": "4bf6599f7a888fc66cb491ef410a6c3aef7dd895c11886ae412a3376a0241f18",
       "source_prompt_audit_sha256": "7680afb9c820addbadf5d34e32c8f5c53b4cdf9fee635f8f60d52360f313cfe8",
@@ -138,7 +150,9 @@
         "bfcl.multiple_2.thinking-enabled",
         "bfcl.parallel_82.thinking-enabled",
         "bfcl.parallel_multiple_48.thinking-disabled",
-        "bfcl.irrelevance_28.thinking-disabled"
+        "bfcl.irrelevance_28.thinking-disabled",
+        "bfcl.live_irrelevance_123-9-3.thinking-enabled",
+        "bfcl.live_irrelevance_456-123-0.thinking-enabled"
       ]
     }
   }

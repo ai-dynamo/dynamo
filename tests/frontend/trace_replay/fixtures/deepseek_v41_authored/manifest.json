@@ -1,0 +1,53 @@
+{
+  "schema": "dynamo-frontend-replay/v1",
+  "profile": {
+    "name": "deepseek-v41-flash-authored",
+    "model_name": "deepseek-v41-flash",
+    "model": {
+      "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "revision": "314113f8a7dadb388215396ba5fbee2c610a04d6",
+      "assets": {
+        "config.json": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+        "tokenizer.json": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+        "tokenizer_config.json": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547"
+      }
+    },
+    "runtime_config": {
+      "tool_call_parser": "deepseek_v41",
+      "reasoning_parser": "deepseek_v41",
+      "context_length": 32768
+    }
+  },
+  "reference": {
+    "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "revision": "314113f8a7dadb388215396ba5fbee2c610a04d6",
+    "path": "encoding/encoding.py",
+    "sha256": "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2",
+    "tokenizers_version": "0.21.4"
+  },
+  "traces": [
+    {
+      "path": "cases.jsonl",
+      "sha256": "da46ae3ae22332c57a15c3b455d301628db81fa089b8bb67f039ca18e0ba849e",
+      "count": 7
+    }
+  ],
+  "provenance": {
+    "golden_review": {
+      "ids": [
+        "v41.thinking.enabled",
+        "v41.thinking.disabled",
+        "v41.thinking.omitted",
+        "v41.history.tool_result",
+        "v41.history.new_user",
+        "v41.continuation",
+        "v41.parallel_82.length"
+      ],
+      "method": "Prompts use the pinned vendor encoder. Six cases use authored raw IDs checked by independent decoding. The seventh trims a reviewed BFCL completion. All expectations are independent of Dynamo responses.",
+      "thinking": "The same three tokens decode to Hello world! in every mode. The final prompt delimiter selects the channel.",
+      "history": "Only the prompt with no subsequent user turn retains Use add. after the tool result.",
+      "continuation": "The vendor adapter sets wo_eos on a copy of the final assistant message. The output contains only the visible suffix and EOS.",
+      "parallel": "BFCL parallel_82 reuses the reviewed calls and exact prompt. The cap ends after the complete DSML block, before EOS."
+    }
+  }
+}

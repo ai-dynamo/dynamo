@@ -46,6 +46,10 @@ def render_message(index, messages, thinking_mode, reasoning_effort=None):
 
 
 class TinyTokenizer:
+    def decode(self, ids: list[int], *, skip_special_tokens: bool) -> str:
+        assert not skip_special_tokens
+        return "completion:chat" if ids == [9, 1] else "different"
+
     def token_to_id(self, token: str) -> int | None:
         return 1 if token == "<eos>" else None
 
@@ -260,6 +264,68 @@ def test_case_publication_is_exclusive_and_private(
     run(setup, private, requests=setup["seeds"])
     if os.name == "posix":
         assert stat.S_IMODE((private / "cases.jsonl").stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("token,qualified", [(9, False), (8, False), (9, True)])
+def test_only_lossless_vendor_candidates_are_retained_without_approval(
+    setup: dict[str, Any], tmp_path: Path, token: int, qualified: bool
+) -> None:
+    vendor = (
+        VENDOR
+        + b"""
+def parse_message_from_completion_text(text, mode):
+    return {"role": "assistant", "content": "OK", "reasoning_content": "", "tool_calls": calls}
+"""
+    )
+    calls = (
+        [{"namespace": "crm", "function": {"name": "get", "arguments": "{}"}}]
+        if qualified
+        else []
+    )
+    vendor += f"calls = {calls!r}\n".encode()
+    (setup["model"] / "encoding.py").write_bytes(vendor)
+    setup["reference"]["sha256"] = sha(vendor)
+    write_json(
+        setup["path"],
+        {
+            "schema": prepare.SCHEMA,
+            "profile": setup["profile"],
+            "reference": setup["reference"],
+        },
+    )
+    root = capture(setup, tmp_path / "capture", output=[token, 1])
+    run(setup, tmp_path / "out", captures=root)
+    case = load_corpus(tmp_path / "out").cases[0]
+    assert case.expected_response is None
+    candidate = case.reference["preparation"].get("candidate_response")
+    if token == 9 and not qualified:
+        assert candidate["message"]["content"] == "OK"
+        assert candidate["message"]["reasoning_content"] is None
+        assert candidate["finish_reason"] == "stop"
+        assert candidate["usage"]["completion_tokens"] == 2
+    else:
+        assert candidate is None
+
+
+def test_v41_default_and_assistant_continuation_only_adapt_the_reference(
+    setup: dict[str, Any],
+) -> None:
+    request = setup["seed"]["request"]
+    del request["chat_template_kwargs"]
+    assert prepare.rendering_input(request, captured=False, v41=True)[1] == "thinking"
+    with pytest.raises(ReplayError, match="explicit thinking"):
+        prepare.rendering_input(request, captured=False)
+    request.update(continue_final_message=True, add_generation_prompt=False)
+    with pytest.raises(ReplayError, match="continuation"):
+        prepare.rendering_input(request, captured=False, v41=True)
+    request["messages"].append({"role": "assistant", "content": "The answer is"})
+    original = copy.deepcopy(request)
+    messages, _, _, changes = prepare.rendering_input(request, captured=False, v41=True)
+    assert messages[-1]["wo_eos"] is True and changes
+    assert request == original
+    request["add_generation_prompt"] = True
+    with pytest.raises(ReplayError, match="continuation"):
+        prepare.rendering_input(request, captured=False, v41=True)
 
 
 def test_captured_response_stays_diagnostic_and_controls_are_explicit(

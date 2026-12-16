@@ -26,20 +26,33 @@ pytestmark = [
 
 
 @pytest.mark.timeout(300)
-def test_deepseek_v41_five_captures_through_real_frontend(tmp_path: Path) -> None:
-    configured = os.environ.get("DYN_REPLAY_MODEL_DIR")
+@pytest.mark.parametrize(
+    "name,count,variable",
+    [
+        ("deepseek_v41", 7, "DYN_REPLAY_MODEL_DIR"),
+        ("deepseek_v41_authored", 7, "DYN_REPLAY_MODEL_DIR"),
+        ("gpt_oss", 3, "DYN_REPLAY_GPT_OSS_MODEL_DIR"),
+    ],
+)
+def test_public_corpus_through_real_frontend(
+    tmp_path: Path, name: str, count: int, variable: str
+) -> None:
+    configured = os.environ.get(variable)
     if configured is None:
         pytest.fail(
-            "set DYN_REPLAY_MODEL_DIR to the hash-verified native model bundle; see trace_replay/README.md"
+            f"set {variable} to the hash-verified native model bundle; see trace_replay/README.md"
         )
-    corpus = Path(__file__).parent / "trace_replay" / "fixtures" / "deepseek_v41"
+    corpus = Path(__file__).parent / "trace_replay" / "fixtures" / name
     code, summary = run(
         RunOptions(
-            corpus=corpus, model_dir=Path(configured), output_dir=tmp_path / "replay"
+            corpus=corpus,
+            model_dir=Path(configured),
+            output_dir=tmp_path / "replay",
+            concurrency=1,
         )
     )
-    expected_executions = 5 * len(RunOptions.modes) * len(RunOptions.schedules)
-    assert summary["coverage"]["selected_cases"] == 5
+    expected_executions = count * len(RunOptions.modes) * len(RunOptions.schedules)
+    assert summary["coverage"]["selected_cases"] == count
     assert summary["coverage"]["executions_completed"] == expected_executions
     assert code == 0, summary
     assert summary["counts"]["pass"] == expected_executions
