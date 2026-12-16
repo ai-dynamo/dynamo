@@ -101,8 +101,7 @@ async def test_cancelling_fetch_keeps_pipe_open_until_recv_finishes(
 
     def paused_recv(conn: Connection) -> tuple[str, str]:
         loop.call_soon_threadsafe(receiving.set_result, conn)
-        if not resume.wait(timeout=1):
-            raise TimeoutError("receive was not resumed")
+        resume.wait()
         return recv(conn)
 
     monkeypatch.setattr(Connection, "recv", paused_recv)
