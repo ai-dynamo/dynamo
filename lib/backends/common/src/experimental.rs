@@ -9,8 +9,10 @@
 //!
 //! ```
 //! use dynamo_backend_common::experimental::actions::ActionEngine;
+//! use dynamo_backend_common::experimental::connection::EnginePlugin;
 //! ```
 //!
 //! An experimental engine kind joins [`crate::engine`] when it is ready.
 
 pub mod actions;
+pub mod connection;
