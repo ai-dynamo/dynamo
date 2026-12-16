@@ -113,12 +113,17 @@ memfile = { version = "0.3.2", optional = true }
 tokio-rayon = { version = "2" }
 ndarray = { version = "0.16" }
 
-# Shared multimodal code: the image and video planners of mm_routing, and
-# helpers that the media path uses with or without the mm-routing feature.
+# Shared multimodal code: the image and video planners of mm_routing, the image
+# decoder of the media path, and helpers that the media path uses with or
+# without the mm-routing feature.
 # Default features stay off: nothing here needs parallel pixel processing.
-# Pinned exactly: token counts can change between releases, so re-check a bump
-# against the engines.
-dynamo-multimodal = { version = "=0.2.51", default-features = false }
+# image-extra-formats builds the `image` decoders of the formats past JPEG,
+# PNG, WebP, GIF and BMP, which the frontend has always decoded.
+# Pinned exactly: token counts and decoded pixels can change between releases,
+# so re-check a bump against the engines.
+dynamo-multimodal = { version = "=0.2.51", default-features = false, features = [
+    "image-extra-formats",
+] }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }
