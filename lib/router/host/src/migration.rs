@@ -2972,16 +2972,37 @@ mod tests {
             expanded_prompt_len: 6,
             block_mm_infos: vec![None, None],
         });
-        assert_eq!(request.logical_routing_len(), 6);
+        assert_eq!(
+            request
+                .mm_routing_info
+                .as_ref()
+                .unwrap()
+                .expanded_prompt_len,
+            6
+        );
         for token in [7, 8, 9] {
             Arc::make_mut(&mut request.token_ids).push(token);
             let attempt = replay_request(&request, Some(prompt_len));
-            assert_eq!(attempt.logical_routing_len(), token as usize);
+            assert_eq!(
+                attempt
+                    .mm_routing_info
+                    .as_ref()
+                    .unwrap()
+                    .expanded_prompt_len,
+                token as usize
+            );
             let (tokens, infos) = attempt.block_mm_routing_info();
             assert_eq!(tokens, (1..=token).collect::<Vec<_>>());
             assert_eq!(infos.unwrap().len(), 2);
         }
-        assert_eq!(request.logical_routing_len(), 6);
+        assert_eq!(
+            request
+                .mm_routing_info
+                .as_ref()
+                .unwrap()
+                .expanded_prompt_len,
+            6
+        );
     }
 
     /// Test case 3: Ongoing request migration
