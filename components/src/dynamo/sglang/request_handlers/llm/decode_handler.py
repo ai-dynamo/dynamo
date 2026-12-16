@@ -121,7 +121,7 @@ def _raise_if_sglang_error(finish_reason: dict[str, Any], context: Context) -> N
         logging.warning(
             "Request %s: SGLang rejected structured-output constraint: %s",
             context.id(),
-            message,
+            message[:_MAX_ABORT_MESSAGE_LENGTH],
         )
         raise InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
 

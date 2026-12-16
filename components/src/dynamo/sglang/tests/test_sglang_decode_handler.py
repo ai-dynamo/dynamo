@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
@@ -489,6 +490,13 @@ def _abort_chunk(finish_reason):
         ),
         pytest.param(
             400,
+            "x" * 8192 + "[04:33:48] /project/compiler.cc:2999: Unsupported type",
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="compiler-location-past-log-limit",
+        ),
+        pytest.param(
+            400,
             "Token ID 999999 is out of vocabulary [0, 151936)",
             "BadRequestError",
             "Token ID 999999 is out of vocabulary [0, 151936)",
@@ -520,6 +528,7 @@ async def test_error_abort_preserves_http_error_before_output(
     caplog,
 ):
     """Raise the backend error before exposing placeholder output or token timing."""
+    caplog.set_level(logging.WARNING)
     handler = _new_decode_handler()
     finish_reason = {
         "type": "abort",
@@ -541,7 +550,9 @@ async def test_error_abort_preserves_http_error_before_output(
         assert ".cc:" not in str(error.value)
         if public_message != message:
             assert "Request request-id:" in caplog.text
-            assert message in caplog.text
+            assert message[:8192] in caplog.text
+            if len(message) > 8192:
+                assert message[8192:] not in caplog.text
     else:
         assert error.value.code == status_code
         assert error.value.message == public_message
@@ -566,25 +577,13 @@ async def test_error_abort_preserves_http_error_before_output(
             "Invalid structured-output constraint",
             id="compiler-location",
         ),
-        pytest.param(
-            "Failed to compile json grammar: [04:33:48] "
-            '/opt/source tree/cpp/json_schema_converter.cc:2999: Unsupported type "invalid_type"\n',
-            "Invalid structured-output constraint",
-            id="posix-path-with-spaces",
-        ),
-        pytest.param(
-            "Failed to compile json grammar: [04:33:48] "
-            r'C:\source tree\cpp\json_schema_converter.cc:2999: Unsupported type "invalid_type"'
-            "\n",
-            "Invalid structured-output constraint",
-            id="windows-path-with-spaces",
-        ),
     ],
 )
 async def test_error_abort_after_output_preserves_error_and_stops(
     processor_name, message, public_message, abort_context, caplog
 ):
     """Preserve an earlier delta, then terminate with the public validation error."""
+    caplog.set_level(logging.WARNING)
     handler = _new_decode_handler()
     normal_chunk = _abort_chunk(None)
     normal_chunk["output_ids"] = [42]

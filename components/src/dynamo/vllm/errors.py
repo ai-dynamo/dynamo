@@ -20,7 +20,8 @@ from vllm.v1.engine.exceptions import EngineGenerateError
 from dynamo.common.constants import UUID_ONLY_VARIANT_KEY
 from dynamo.common.utils.structured_output_errors import (
     INVALID_STRUCTURED_OUTPUT_MESSAGE,
-    XGRAMMAR_LOG_PREFIX,
+    has_xgrammar_compiler_location,
+    strip_xgrammar_compiler_locations,
 )
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 
@@ -54,7 +55,7 @@ def _from_structured_output_validation(exc: VLLMValidationError) -> bool:
 def _structured_output_message(exc: VLLMValidationError) -> str | None:
     # Removing this known log format is defense in depth, never permission to
     # publish the remaining arbitrary diagnostic.
-    diagnostic = XGRAMMAR_LOG_PREFIX.sub("", str(exc)).strip()
+    diagnostic = strip_xgrammar_compiler_locations(str(exc)).strip()
     structured = _from_structured_output_validation(exc)
     if (
         structured
@@ -169,7 +170,7 @@ def vllm_client_error_to_public_error(
         return error
     if error.code == 400:
         # HttpError caps its message and can cut a compiler location in half.
-        if XGRAMMAR_LOG_PREFIX.search(str(exc)):
+        if has_xgrammar_compiler_location(str(exc)):
             return InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
         return InvalidArgument(error.message)
     return error
