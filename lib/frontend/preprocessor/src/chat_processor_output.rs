@@ -289,6 +289,9 @@ impl ChatResponseStage {
                         )
                     }
                 });
+                if output.is_error() {
+                    context.stop_generating();
+                }
                 *pending.lock().unwrap() = parts;
                 output
             })
@@ -298,7 +301,7 @@ impl ChatResponseStage {
         let outputs = async_stream::stream! {
             futures::pin_mut!(outputs);
             while let Some(output) = outputs.next().await {
-                let failed = matches!(
+                let failed = output.is_error() || matches!(
                     output.data.as_ref().and_then(|data| data.finish_reason.as_ref()),
                     Some(FinishReason::Error(_))
                 );
@@ -345,6 +348,7 @@ mod tests {
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
+    use dynamo_runtime::protocols::maybe_error::MaybeError;
     use std::time::Duration;
 
     fn step(value: serde_json::Value) -> Annotated<ChatProcessorItem> {
@@ -595,26 +599,35 @@ mod tests {
         assert!(context.is_stopped());
     }
 
-    /// A parsed step with an error finish reason ends the response at its error, even when
-    /// the processor then stays pending.
+    /// An error finish reason or envelope ends the parsed response even when the processor
+    /// then stays pending.
     #[tokio::test(start_paused = true)]
     async fn a_failed_step_ends_the_response() {
-        let items = futures::stream::iter(vec![
-            step(serde_json::json!({"delta": {"content": "x"}, "token_ids": [10]})),
+        let errors = [
             step(serde_json::json!({"token_ids": [11], "finish_reason": {"error": "boom"}})),
-        ])
-        .chain(futures::stream::pending());
+            serde_json::from_value(serde_json::json!({
+                "_dynamo_annotated": true, "event": "error", "comment": ["boom"]
+            }))
+            .unwrap(),
+        ];
+        for error in errors {
+            let items = futures::stream::iter(vec![
+                step(serde_json::json!({"delta": {"content": "x"}, "token_ids": [10]})),
+                error,
+            ])
+            .chain(futures::stream::pending());
 
-        let (chunks, context) = tokio::time::timeout(
-            Duration::from_secs(5),
-            respond_annotated(serde_json::json!({"stream": true}), items),
-        )
-        .await
-        .expect("the response ends at the error");
-        assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
-        assert!(chunks[1].data.is_none());
-        assert!(chunks[1].error.as_ref().unwrap().message().contains("boom"));
-        assert!(chunks[2..].iter().all(|chunk| chunk.error.is_none()));
-        assert!(context.is_stopped());
+            let (chunks, context) = tokio::time::timeout(
+                Duration::from_secs(5),
+                respond_annotated(serde_json::json!({"stream": true}), items),
+            )
+            .await
+            .expect("the response ends at the error");
+            assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
+            assert!(chunks[1].data.is_none());
+            assert!(chunks[1].err().unwrap().message().contains("boom"));
+            assert!(chunks[2..].iter().all(|chunk| !chunk.is_error()));
+            assert!(context.is_stopped());
+        }
     }
 }
