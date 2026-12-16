@@ -18,8 +18,12 @@ from dynamo.common.snapshot.restore_context import (
 )
 from dynamo.common.utils.runtime import create_runtime
 from dynamo.runtime.logging import configure_dynamo_logging
-from dynamo.sglang._compat import keep_dynamo_root_logging, override_server_args
-from dynamo.sglang.args import parse_args
+from dynamo.sglang._compat import (
+    keep_dynamo_root_logging,
+    override_server_args,
+    resolved_server_args,
+)
+from dynamo.sglang.args import Config, parse_args
 from dynamo.sglang.gateway import (
     build_gateway_engine,
     effective_gateway_workers,
@@ -47,6 +51,44 @@ from dynamo.sglang.snapshot import prepare_snapshot_engine
 
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
+
+
+def _configure_forward_pass_metrics(config: Config) -> None:
+    server_args = config.server_args
+    if not getattr(server_args, "enable_forward_pass_metrics", False):
+        return
+
+    # The engine normally loads plugins before resolving the model's CP defaults.
+    if hasattr(server_args, "resolve_once"):
+        load_plugins()
+        server_args.resolve_once()
+
+    effective = resolved_server_args(server_args)
+    cp_size = getattr(effective, "attn_cp_size", None) or 1
+    if not effective.enable_forward_pass_metrics or cp_size <= 1:
+        return
+
+    # Remove when supported SGLang versions include the CP-rank gate in sglang#29879.
+    reason = (
+        "the installed SGLang starts a forward-pass metrics publisher on "
+        "every attention context-parallel rank, and those ranks race to bind "
+        "the same socket (effective attention CP size > 1)"
+    )
+    if config.auto_fpm_source is None:
+        raise ValueError(
+            f"--enable-forward-pass-metrics is not supported here: {reason}. "
+            "Remove --enable-forward-pass-metrics or run without attention "
+            "context parallelism."
+        )
+    override_server_args(
+        server_args, "dynamo.fpm_attention_cp", enable_forward_pass_metrics=False
+    )
+    logger.warning(
+        "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
+        "not receive forward-pass metrics from this worker.",
+        config.auto_fpm_source,
+        reason,
+    )
 
 
 async def worker(argv: list[str] | None = None):
@@ -78,6 +120,7 @@ async def worker(argv: list[str] | None = None):
             load_format=setup_gms(config.server_args),
         )
 
+    _configure_forward_pass_metrics(config)
     gateway_count = effective_gateway_workers(config.server_args, config.dynamo_args)
     validate_gateway_mode(config.server_args, config.dynamo_args, gateway_count)
     if gateway_worker_count(config.server_args, config.dynamo_args) > 1:

@@ -37,7 +37,6 @@ from dynamo.sglang._compat import (
     ConfigArgumentMerger,
     add_sglang_cli_compat,
     kv_events_config_with_dynamo_format,
-    override_server_args,
     resolved_server_args,
     sglang_default_mla_attention_backend,
     sglang_dsa_supports_decode_context_parallel,
@@ -101,9 +100,11 @@ class Config:
         dynamo_args: DynamoConfig,
         *,
         attention_backend_from_cli: bool = False,
+        auto_fpm_source: str | None = None,
     ) -> None:
         self.server_args = server_args
         self.dynamo_args = dynamo_args
+        self.auto_fpm_source = auto_fpm_source
         # Whether the launch named an attention backend itself. Only the CLI
         # knows this; the resolved configuration reports the same field whether
         # SGLang chose the value or the user did.
@@ -868,11 +869,12 @@ async def parse_args(args: list[str]) -> Config:
             )
         parsed_args.enable_memory_saver = True
 
-    fpm_source = _forward_pass_metrics_source(dynamo_config)
-    fpm_explicit = getattr(parsed_args, "enable_forward_pass_metrics", False)
-    if not snapshot_enabled and fpm_source and not fpm_explicit:
+    auto_fpm_source = _forward_pass_metrics_source(dynamo_config)
+    if snapshot_enabled or getattr(parsed_args, "enable_forward_pass_metrics", False):
+        auto_fpm_source = None
+    elif auto_fpm_source:
         parsed_args.enable_forward_pass_metrics = True
-        logging.info("Enabled forward_pass_metrics from %s", fpm_source)
+        logging.info("Enabled forward_pass_metrics from %s", auto_fpm_source)
 
     if (
         parsed_args.dllm_algorithm
@@ -934,41 +936,6 @@ async def parse_args(args: list[str]) -> Config:
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
 
-        if getattr(server_args, "enable_forward_pass_metrics", False):
-            # Newer SGLang defers model-specific CP defaults until engine startup.
-            resolve_once = getattr(server_args, "resolve_once", None)
-            if resolve_once is not None:
-                resolve_once()
-        effective_args = resolved_server_args(server_args)
-        # SGLang 0.5.23 and 1.0.0 bind one socket from every CP rank.
-        # Remove when supported SGLang versions include the CP-rank gate in sglang#29879.
-        if (
-            getattr(effective_args, "enable_forward_pass_metrics", False)
-            and (getattr(effective_args, "attn_cp_size", None) or 1) > 1
-        ):
-            reason = (
-                "the installed SGLang starts a forward-pass metrics publisher on "
-                "every attention context-parallel rank, and those ranks race to bind "
-                "the same socket (effective attention CP size > 1)"
-            )
-            if fpm_explicit:
-                raise ValueError(
-                    f"--enable-forward-pass-metrics is not supported here: {reason}. "
-                    "Remove --enable-forward-pass-metrics or run without attention "
-                    "context parallelism."
-                )
-            override_server_args(
-                server_args,
-                "dynamo.fpm_attention_cp",
-                enable_forward_pass_metrics=False,
-            )
-            logging.warning(
-                "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
-                "not receive forward-pass metrics from this worker.",
-                fpm_source,
-                reason,
-            )
-
     if getattr(server_args, "schedule_low_priority_values_first", False):
         raise ValueError(
             "--schedule-low-priority-values-first is not supported in Dynamo's "
@@ -1028,7 +995,10 @@ async def parse_args(args: list[str]) -> Config:
     _export_output_token_limit(dynamo_config.max_output_tokens)
 
     return Config(
-        server_args, dynamo_config, attention_backend_from_cli=backend_from_cli
+        server_args,
+        dynamo_config,
+        attention_backend_from_cli=backend_from_cli,
+        auto_fpm_source=auto_fpm_source,
     )
 
 

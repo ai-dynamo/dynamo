@@ -2168,6 +2168,8 @@ async def test_forward_pass_metrics_with_attention_cp(
     legacy,
 ):
     """Use the resolved CP width, including changes from the prefill CP flag."""
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
     if explicit:
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         cp_args = [*cp_args, "--enable-forward-pass-metrics"]
@@ -2208,13 +2210,14 @@ async def test_forward_pass_metrics_with_attention_cp(
         sglang_compat, "declare_resolution", None if legacy else declare
     )
     mock_sglang_cli("--model", str(tmp_path), *cp_args)
+    config = await parse_args(sys.argv[1:])
 
     if explicit and effective_cp_size > 1:
         with pytest.raises(ValueError, match="attention context-parallel rank"):
-            await parse_args(sys.argv[1:])
+            main_mod._configure_forward_pass_metrics(config)
         return
     with caplog.at_level(logging.WARNING):
-        config = await parse_args(sys.argv[1:])
+        main_mod._configure_forward_pass_metrics(config)
     final_args = resolved_server_args(raw_args)
     assert final_args.attn_cp_size == effective_cp_size
     assert final_args.enable_forward_pass_metrics is (effective_cp_size == 1)
@@ -3883,6 +3886,50 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
     sglang_main.configure_dynamo_logging = configure_dynamo_logging
     return sglang_main
+
+
+@pytest.mark.asyncio
+async def test_fpm_resolution_runs_after_dump_plugins_and_gms(monkeypatch, tmp_path):
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
+    monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
+    monkeypatch.setattr(main_mod, "dump_config", Mock())
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
+    monkeypatch.setattr(main_mod, "install_scheduler_process_wrapper", Mock())
+    monkeypatch.setattr(main_mod, "keep_dynamo_root_logging", Mock())
+
+    def setup_gms(server_args):
+        override_server_args(server_args, "dynamo.gms", enable_memory_saver=True)
+        return "test_loader"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "gpu_memory_service.integrations.sglang",
+        SimpleNamespace(setup_gms=setup_gms),
+    )
+
+    def resolve_once(server_args):
+        main_mod.dump_config.assert_called_once()
+        main_mod.load_plugins.assert_called_once()
+        effective = resolved_server_args(server_args)
+        assert effective.enable_memory_saver
+        assert effective.load_format == "test_loader"
+        override_server_args(server_args, "test.prefill_cp", attn_cp_size=4)
+
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    # Explicit FPM must fail on the resolved CP size before gateway validation.
+    with pytest.raises(ValueError, match="attention context-parallel rank"):
+        await main_mod.worker(
+            [
+                "--model",
+                str(tmp_path),
+                "--load-format",
+                "gms",
+                "--gateway-workers",
+                "2",
+                "--enable-forward-pass-metrics",
+            ]
+        )
 
 
 @pytest.mark.timeout(5)
