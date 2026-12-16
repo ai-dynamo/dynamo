@@ -23,11 +23,19 @@ const FRAME_TIME_BUFFER_SECS: f64 = 0.001;
 /// and H.265 are refused; the backends decode them in hardware.
 const ACCEPTED_CODECS: VideoCodecs = VideoCodecs::only(&[VideoCodec::Vp8, VideoCodec::Vp9]);
 
-/// How decoded YUV becomes RGB: the crate's default, the BT.601 or BT.709
-/// equations (by the bitstream's tags) in `f32`. The FFmpeg decoder this
-/// replaced converted with swscale, whose bytes differ from these by up to 3
-/// levels per channel (measured against FFmpeg 6.1 on x86-64).
-const RGB_CONVERSION: RgbConversion = RgbConversion::Float;
+/// How decoded YUV becomes RGB: as swscale converted it in the FFmpeg decoder
+/// this replaced (`RgbConversion::Swscale`: the bytes of FFmpeg 6.1 on
+/// x86-64, by the bitstream's BT.601 or BT.709 tag). The crate does not
+/// reproduce swscale for frames of odd height and refuses them, so those
+/// take its default conversion, which differs from swscale by up to 3 levels
+/// per channel.
+fn rgb_conversion(height: u32) -> RgbConversion {
+    if height.is_multiple_of(2) {
+        RgbConversion::Swscale
+    } else {
+        RgbConversion::Float
+    }
+}
 
 /// The names `dynamo_multimodal::video_decode` loads libvpx by.
 const LIBVPX_NAMES: [&str; 4] = ["libvpx.so.9", "libvpx.so.8", "libvpx.so.7", "libvpx.so"];
@@ -294,16 +302,17 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
         "Failed to decode any frames, check for video corruption"
     );
 
+    let conversion = rgb_conversion(height);
     let (frames, indices) = if config.strict {
         let frames = video
-            .decode_with(&indices, None, &limits, RGB_CONVERSION)
+            .decode_with(&indices, None, &limits, conversion)
             .map_err(|error| video_decode_error(error, libvpx_available()))?;
         (frames, indices)
     } else {
         // Keeps the frames that decoded. A frame that fails takes the
         // requested frames after it with it, up to the next key frame.
         let kept = video
-            .decode_lenient(&indices, None, &limits, RGB_CONVERSION)
+            .decode_lenient(&indices, None, &limits, conversion)
             .map_err(|error| video_decode_error(error, libvpx_available()))?;
         if let Some(error) = &kept.first_failure {
             tracing::debug!(
@@ -949,6 +958,42 @@ mod tests {
                 let error = format!("{error:#}");
                 assert!(error.contains("8-bit 4:2:0"), "{filename}: {error}");
             }
+        }
+    }
+
+    /// Frames are the bytes FFmpeg's swscale gives. Each value is the XXH3-64
+    /// of every frame of the clip as the `ffmpeg` command of FFmpeg 6.1.1
+    /// (Ubuntu 24.04, x86-64) writes them:
+    /// `ffmpeg -i <clip> -vf scale=flags=area -pix_fmt rgb24 -f rawvideo`,
+    /// hashed with python-xxhash. `flags=area` is the scaler flag the FFmpeg
+    /// decoder used.
+    #[rstest]
+    #[case("240p_10.mp4", 0x69e1_7f4c_04ac_cbb8)]
+    #[case("triangle_240p_10.mp4", 0x63b8_39e9_e027_4d6f)]
+    #[case("webm_nonzero_start_6.webm", 0xf001_4d5c_5130_5a00)]
+    #[case("vp9_gop4_faststart_8.mp4", 0x8709_b81d_9e42_e4ec)]
+    #[case("2p_10.mp4", 0xdc5a_611f_74d2_9e9e)]
+    fn test_pixels_are_those_of_ffmpeg_swscale(#[case] filename: &str, #[case] hash: u64) {
+        let decoded = decode_all(read_media(filename), true).unwrap();
+        assert_eq!(
+            xxhash_rust::xxh3::xxh3_64(&rgb(&decoded)),
+            hash,
+            "{filename}"
+        );
+    }
+
+    /// A video of odd height decodes, with the crate's default conversion:
+    /// the swscale conversion refuses it. Fixture (FFmpeg 6.1.1):
+    /// `ffmpeg -f lavfi -i testsrc2=size=32x32:rate=2 -vf scale=16:17
+    /// -frames:v 2 -c:v libvpx-vp9 -g 1 -pix_fmt yuv420p -an -fflags +bitexact
+    /// -strict -2 vp9_odd_height_2.mp4`.
+    #[test]
+    fn test_odd_height_video_decodes() {
+        assert_eq!(rgb_conversion(17), RgbConversion::Float);
+        assert_eq!(rgb_conversion(16), RgbConversion::Swscale);
+        for strict in [false, true] {
+            let decoded = decode_all(read_media("vp9_odd_height_2.mp4"), strict).unwrap();
+            assert_eq!(decoded.tensor_info.shape, vec![2, 17, 16, 3]);
         }
     }
 
