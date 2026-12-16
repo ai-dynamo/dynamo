@@ -275,6 +275,13 @@ repos:
       additional_dependencies: [pytest, pyyaml]
       pass_filenames: false
       always_run: true
+    - id: dynamo-runtime-layer-order
+      name: Check Dynamo runtime APT cache layer order
+      entry: python3 tests/dependencies/test_dynamo_runtime_layer_order.py
+      language: python
+      additional_dependencies: [pytest]
+      pass_filenames: false
+      files: ^(container/templates/dynamo_runtime\.Dockerfile|tests/dependencies/test_dynamo_runtime_layer_order\.py|\.pre-commit-config\.yaml)$
     - id: os-upgrade-list
       name: Check the OS package refresh lists carry the required packages
       entry: python3 tests/dependencies/test_os_upgrade_list.py
