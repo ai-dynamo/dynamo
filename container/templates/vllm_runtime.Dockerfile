@@ -101,6 +101,11 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         apt \
         apt-utils \
+        dbus \
+        dbus-bin \
+        dbus-daemon \
+        dbus-session-bus-common \
+        dbus-system-bus-common \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -113,10 +118,16 @@ RUN apt-get update && \
         keyboxd \
         libapt-pkg6.0t64 \
         libbrotli1 \
+        libc-bin \
+        libc-dev-bin \
+        libc6 \
+        libc6-dev \
+        libdbus-1-3 \
         libglib2.0-0t64 \
         libgnutls30t64 \
         libperl5.38t64 \
         libssl3t64 \
+        locales \
         openssh-client \
         openssh-server \
         openssh-sftp-server \
@@ -580,6 +591,16 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
 # collection conflicts (duplicate conftest plugin registration) and stale
 # tool scripts referencing files not present in Dynamo's build context.
 RUN rm -rf /workspace/vllm
+
+{% if target == "runtime" %}
+# The release image ships AISim with --no-deps. Resolve the packages used by
+# Mocker and offline prediction without installing the full search stack.
+RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    uv pip install {{ pip_target }} \
+        "pandas==2.3.3" "plotly==6.9.0" "kubernetes==32.0.1" && \
+    {{ python_executable }} -c 'import aisim_core.sdk.backends.base_backend, aisim.replay.dashboard, dynamo.replay.simulation'
+{% endif %}
 
 {% if device == "cuda" %}
 # Transitional: this exists only until no upstream brings these in.

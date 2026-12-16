@@ -523,7 +523,7 @@ language English<asr_text>Yet these thoughts affected Hester Prynne less with ho
 
 Strip the text up to and including `<asr_text>` to keep only the transcript. With `"stream": true`, the prefix arrives in the first chunks.
 
-Dynamo does not serve `/v1/audio/transcriptions`. Send audio through `/v1/chat/completions` or stream it through `/v1/realtime`.
+Dynamo serves `POST /v1/audio/transcriptions` through a dedicated vLLM worker started with `--transcription-worker` (see `launch/agg_transcription.sh`), which cannot be combined with `--enable-multimodal`. With the `--enable-multimodal` setup above, send audio through `/v1/chat/completions`. To stream audio through `/v1/realtime`, run a separate realtime worker as described in [Streaming Transcription](#streaming-transcription).
 
 #### Audio Sample Rates
 
@@ -553,11 +553,7 @@ python launch/realtime_audio_client.py --session-type transcription \
   --url ws://localhost:8000/v1/realtime --model Qwen/Qwen3-ASR-1.7B
 ```
 
-The session accepts 24 kHz PCM16 input, which the worker resamples to 16 kHz with `scipy`. The Dynamo vLLM runtime images do not include `scipy`, and without it the session returns an empty transcript while the worker log shows `ModuleNotFoundError: No module named 'scipy'`. For a local run, install it in the worker's environment:
-
-```bash
-pip install 'scipy>=1.14,<2'
-```
+The session accepts 24 kHz PCM16 input, which the worker resamples to 16 kHz with `scipy` (already included in the Dynamo vLLM runtime images).
 
 Each time another 5 seconds of audio arrives, and once more after the commit, the worker transcribes all of the turn's audio so far. Each delta extends the transcript, so a clip shorter than 5 seconds gets its first delta only after the commit. The transcript starts with one `language <Language><asr_text>` prefix.
 

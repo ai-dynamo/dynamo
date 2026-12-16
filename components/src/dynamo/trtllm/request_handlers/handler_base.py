@@ -52,7 +52,7 @@ from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.structural_tag import serialize_structural_tag
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.health_check import HEALTH_CHECK_KEY
-from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
+from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
 from dynamo.logits_processing.examples import HelloWorldLogitsProcessor
 from dynamo.nixl_connect import Connector
 from dynamo.runtime import DistributedRuntime
@@ -1387,6 +1387,8 @@ class HandlerBase(BaseGenerativeHandler):
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e
             except (ValueError, TypeError, NotImplementedError) as e:
+                if self.engine.get_health_check_fatal_error() is not None:
+                    raise
                 # TRT-LLM performs request validation and preprocessing synchronously in
                 # `generate_async()`, before executor submission. A TypeError can also mean
                 # Dynamo called an incompatible TRT-LLM API, so only treat it as request-local
@@ -1404,11 +1406,10 @@ class HandlerBase(BaseGenerativeHandler):
                     type(e).__name__,
                     error_msg,
                 )
-                yield {
-                    "finish_reason": {"error": error_msg},
-                    "token_ids": [],
-                }
-                return
+                # Surface as HTTP 400 while keeping arbitrary Python exception
+                # text private to server logs (unlike InvalidArgument, HttpError
+                # diagnostics are not echoed to clients unless allowlisted).
+                raise HttpError(400, error_msg) from e
 
             # Log the Dynamo-to-engine request-ID mapping exactly once per
             # request, immediately after submission. This is the only place the
@@ -1702,7 +1703,7 @@ class HandlerBase(BaseGenerativeHandler):
             }
 
         # 3. Typed errors - let the Rust bridge preserve their error codes
-        except (EngineShutdown, InvalidArgument):
+        except (EngineShutdown, HttpError, InvalidArgument):
             raise
 
         # 4. ALL OTHER ERRORS - graceful shutdown
