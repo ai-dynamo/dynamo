@@ -428,6 +428,15 @@ impl ResponseState {
         }
     }
 
+    /// A cached count can be measured against an expanded prompt, so it is
+    /// clamped to the prompt the client sent.
+    fn cached_prompt_details(&self, cached: Option<u32>) -> Option<PromptTokensDetails> {
+        cached.map(|cached| PromptTokensDetails {
+            cached_tokens: Some(cached.min(self.prompt_tokens)),
+            ..Default::default()
+        })
+    }
+
     fn convert_token(
         &mut self,
         token: pb::TokenOutput,
@@ -445,12 +454,8 @@ impl ResponseState {
         // the stream.
         let completion_usage =
             std::mem::take(&mut self.early_usage_pending).then(|| CompletionUsage {
-                prompt_tokens_details: self.handoff_cached_tokens.flatten().map(|cached| {
-                    PromptTokensDetails {
-                        cached_tokens: Some(cached.min(self.prompt_tokens)),
-                        ..Default::default()
-                    }
-                }),
+                prompt_tokens_details: self
+                    .cached_prompt_details(self.handoff_cached_tokens.flatten()),
                 ..usage(self.prompt_tokens, self.completion_tokens)
             });
         Ok(Some(LLMEngineOutput {
@@ -528,10 +533,7 @@ impl ResponseState {
                 pb::stop_match::Match::StopText(text) => StopReason::String(text),
             }),
             completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: cached_tokens.map(|cached| PromptTokensDetails {
-                    cached_tokens: Some(cached.min(self.prompt_tokens)),
-                    ..Default::default()
-                }),
+                prompt_tokens_details: self.cached_prompt_details(cached_tokens),
                 ..usage(self.prompt_tokens, self.completion_tokens)
             }),
             ..Default::default()
