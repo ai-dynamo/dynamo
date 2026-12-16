@@ -1193,6 +1193,11 @@ fn reasoning_marker_pair(family: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> Option<usize> {
+    kimi_channel_marker_span(content, prefix, channel).map(|(start, _)| start)
+}
+
+/// The first unquoted Kimi K3 channel marker, as its start and end offsets.
+fn kimi_channel_marker_span(content: &str, prefix: &str, channel: &str) -> Option<(usize, usize)> {
     content
         .match_indices(prefix)
         .filter_map(|(offset, _)| {
@@ -1215,7 +1220,7 @@ fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> O
                 return None;
             }
             let marker = &content[offset..end + suffix_len];
-            first_unquoted_marker_position(content, marker)
+            first_unquoted_marker_position(content, marker).map(|at| (at, at + marker.len()))
         })
         .min()
 }
@@ -1224,18 +1229,7 @@ fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> O
 /// in a printable marker.
 fn reasoning_closer_end(family: &str, text: &str) -> Option<usize> {
     match family {
-        "kimi_k3" => kimi_channel_marker_position(text, "<|close|>", "think").map(|at| {
-            let after = at + "<|close|>".len();
-            let end = after
-                + text[after..]
-                    .find(['<', '[', '{'])
-                    .unwrap_or(text[after..].len());
-            end + if text[end..].starts_with("<|sep|>") {
-                "<|sep|>".len()
-            } else {
-                0
-            }
-        }),
+        "kimi_k3" => kimi_channel_marker_span(text, "<|close|>", "think").map(|(_, end)| end),
         MISTRAL_UNIFIED_FAMILY => text.find("[/THINK]").map(|at| at + "[/THINK]".len()),
         _ => reasoning_marker_pair(family)
             .and_then(|(_, closer)| text.find(closer).map(|at| at + closer.len())),
