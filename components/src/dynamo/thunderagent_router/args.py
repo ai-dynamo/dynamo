@@ -54,6 +54,8 @@ class ThunderAgentRouterConfig(DynamoRouterConfig):
 
     def validate(self) -> None:  # type: ignore[override]
         super().validate()
+        if self.router_replica_budget is not None:
+            raise ValueError("ThunderAgent does not support --router-replica-budget")
         if not 0.0 <= self.pause_threshold <= 1.0:
             raise ValueError("--pause-threshold must be in [0, 1]")
         if not 0.0 <= self.pause_target <= self.pause_threshold:
