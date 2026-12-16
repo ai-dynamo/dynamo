@@ -227,6 +227,7 @@ impl KvRouterConfig {
                 .map_err(PyValueError::new_err)?,
             router_queue_threshold,
             router_policy_config,
+            disable_queueing: false,
             router_prefill_policy,
             router_decode_policy,
             policy_model_name: None,

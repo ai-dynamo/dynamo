@@ -13,6 +13,9 @@ from urllib.parse import unquote
 from tensorrt_llm.executor.utils import RequestError
 
 from dynamo.common.utils.guided_json import _decode_pointer_token
+from dynamo.common.utils.structured_output_errors import (
+    INVALID_STRUCTURED_OUTPUT_MESSAGE,
+)
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -66,10 +69,6 @@ _COMPILATION_REJECTION = re.compile(
     r"(?P<ebnf>EBNF (?:lexer|parser) error at line \d+, column \d+: "
     r'(?:Rule "[^"\n]+" is not defined|Expect " in string literal)))$'
 )
-
-# Matches the message vLLM returns for the same rejections. The diagnostic can
-# echo request data, so it stays in the worker log.
-INVALID_STRUCTURED_OUTPUT_MESSAGE = "Invalid structured-output constraint"
 
 _INTEGER_BOUNDS = frozenset(
     (

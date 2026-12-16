@@ -93,7 +93,7 @@ This example already dispatches requests concurrently. The profile's `asyncConcu
 
 ### Adjust inference concurrency
 
-Use `asyncConcurrency` to change how many requests each Async replica can dispatch. Include all replicas that share the same inference pool when choosing a limit. The model may run fewer requests because of its own limits, a dispatch gate or a lack of queued work.
+Use `asyncConcurrency` to change how many requests each Async replica can dispatch. Include all replicas that share the same inference pool when choosing a limit. The model may run fewer requests because of its own limits, a dispatch gate or a lack of queued work. Queued work can exceed this limit, and closing the readiness gate does not cancel requests already in flight.
 
 To compare `32` with the existing `64`, copy your storage-configured profile and render a new values file:
 
