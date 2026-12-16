@@ -41,7 +41,7 @@ The engine image is `lmsysorg/sglang`, v0.5.23 or later, which has the Rust gRPC
 </Tab>
 <Tab title="TensorRT-LLM">
 
-The engine image is `nvcr.io/nvidia/tensorrt-llm/release`; the manifests are validated with `1.4.0rc6.dev202612040007`. `agg.yaml` and `disagg.yaml` run the sidecar as `python3 -m dynamo.trtllm.sidecar`, so their `runtime` container uses `nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<tag>`. The KV router and multinode manifests use `dynamo-sidecar`.
+The engine image is `nvcr.io/nvidia/tensorrt-llm/release`; the manifests are validated with `1.4.0rc6.dev202612040007`.
 
 </Tab>
 </Tabs>

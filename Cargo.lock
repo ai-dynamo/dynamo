@@ -3595,9 +3595,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.11.2"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c18c9b5ec3c28999872b927ba9e0c53cc452a01960c0c75eb8f3c82d5b91412"
+checksum = "29230c058fa96d63f5d01e63e5aff604e800e23f8175fbe528bb401bce7079cd"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -10218,9 +10218,9 @@ dependencies = [
 
 [[package]]
 name = "sglang-api-types"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "445ae1031a16227c066c3e9dfb338407bed4d62994d0637c8b2fae05fa993344"
+checksum = "b462f263e6dba95ec71800833d934c474a77003b54c8c50461adfc8632bf6c68"
 dependencies = [
  "bytes",
  "prost 0.14.6",

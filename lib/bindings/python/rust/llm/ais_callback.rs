@@ -155,12 +155,20 @@ fn check_readiness(
 }
 
 #[cfg(feature = "ais-forward-pass")]
-fn build_model(py: Python<'_>, config: &serde_json::Value) -> PyResult<RustAisCallback> {
-    let config = py.import("dynamo._internal.ais")?.call_method1(
-        "resolve_config_systems_paths",
-        (pythonize::pythonize(py, config)?,),
-    )?;
-    let config: serde_json::Value = pythonize::depythonize(&config)?;
+fn build_model(
+    py: Python<'_>,
+    config: &serde_json::Value,
+    resolved: bool,
+) -> PyResult<RustAisCallback> {
+    let config: serde_json::Value = if resolved {
+        config.clone()
+    } else {
+        let config = py.import("dynamo._internal.ais")?.call_method1(
+            "resolve_config_systems_paths",
+            (pythonize::pythonize(py, config)?,),
+        )?;
+        pythonize::depythonize(&config)?
+    };
     let config: ForwardPassPerfModelConfig = serde_json::from_value(config).map_err(|e| {
         pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
     })?;
@@ -203,6 +211,8 @@ fn build_model(py: Python<'_>, config: &serde_json::Value) -> PyResult<RustAisCa
     })
 }
 
+/// `config` must already be resolved by `mocker_config_from_json`, so a replay
+/// verifies its dataset once.
 #[cfg_attr(not(feature = "ais-forward-pass"), allow(unused_variables))]
 pub(super) fn create_ais_callback(
     _py: Python<'_>,
@@ -210,7 +220,7 @@ pub(super) fn create_ais_callback(
 ) -> PyResult<Arc<dyn AisCallback>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(_py, config)?))
+        Ok(Arc::new(build_model(_py, config, true)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -225,7 +235,7 @@ pub(super) fn create_ais_prefill_load_estimator(
 ) -> PyResult<Arc<dyn PrefillLoadEstimator>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(_py, config)?))
+        Ok(Arc::new(build_model(_py, config, false)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
