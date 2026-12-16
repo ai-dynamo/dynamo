@@ -5,6 +5,21 @@ This component performs media download, base64 decoding, media decoding and NIXL
 
 Media that cannot be fetched or decoded (an unreachable URL, a timeout, bad base64, an empty `data:` URL, or bytes that are not a valid image or video) is rejected with HTTP 400 and a short reason. The full cause is logged at debug level. A NIXL registration failure is a server fault and returns 500. So are local file-descriptor or memory exhaustion failures from the HTTP client, and host faults during decoding: failing to create the in-memory file the video decoder reads from, FFmpeg running out of memory or file descriptors or reporting an internal bug, and failing to reserve memory for a decoded JPEG within the configured limits. FFmpeg's `EIO` alone does not identify a host fault because the Matroska demuxer also uses it for truncated WebM input.
 
+## URL policy
+
+Media is fetched by `dynamo_multimodal::fetch::MediaFetcher`, from the `fetch` feature of the [`dynamo-multimodal`](https://github.com/ai-dynamo/frontend-crates/tree/main/multimodal) crate. The crate owns the URL policy, the blocked names and address ranges, the DNS filter and the HTTP client. `MediaFetchClient` in `loader.rs` builds that fetcher from the `MediaFetcher` settings and adds Dynamo's own rules. A URL that the policy refuses fails the request with HTTP 400.
+
+- Only `http`, `https` and `data:` URLs are fetched. A `data:` URL must be base64 (`data:image/png;base64,...`).
+- A host given as an IP address and an explicit port are refused unless `allow_direct_ip` and `allow_direct_port` are set.
+- A URL with embedded credentials (`https://user:password@host/`) and an `http(s)` URL longer than 16 KiB are refused.
+- Internal destinations are refused unless `allow_private_ips` is set: a blocked name (`localhost`, `metadata.google.internal`, a name that ends in `.local`, `.internal`, `.localhost` or `.localdomain`, and others), an address in a private, loopback, link-local or other reserved range, and a hostname that resolves to such an address. The lists are in the crate.
+- `allowed_media_domains`, when set, names the only hosts that may be fetched. The match ignores letter case and a trailing dot.
+- At most three redirects are followed. Each target is checked against the policy again, and gets no `Referer` header.
+- The timeout covers the whole fetch, the DNS lookup included.
+- `DYN_MM_ALLOW_INTERNAL=1` sets `allow_direct_ip`, `allow_direct_port` and `allow_private_ips`. `DYN_MM_ALLOW_REMOTE_URLS=0` refuses every `http(s)` URL.
+- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are honored. A proxy resolves the destination of the requests it carries, so it must enforce its own destination policy. Unless `allow_private_ips` is set, the frontend still resolves the destination itself first, so a name that only the proxy can resolve fails.
+- A download has no size limit. `DYN_MM_MAX_DATA_URL_MB` limits a `data:` URL.
+
 ## Usage
 
 Media decoding is enabled when registering the MDC:

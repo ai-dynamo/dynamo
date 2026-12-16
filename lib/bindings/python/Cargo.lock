@@ -2848,14 +2848,19 @@ dependencies = [
 name = "dynamo-multimodal"
 version = "0.2.51"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "gif",
  "image",
+ "ipnet",
  "libwebp-sys",
  "png",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tokio",
  "turbojpeg",
+ "url",
  "xxhash-rust",
 ]
 
