@@ -605,10 +605,13 @@ mod tests {
     async fn a_failed_step_ends_the_response() {
         let errors = [
             step(serde_json::json!({"token_ids": [11], "finish_reason": {"error": "boom"}})),
-            serde_json::from_value(serde_json::json!({
-                "_dynamo_annotated": true, "event": "error", "comment": ["boom"]
-            }))
-            .unwrap(),
+            Annotated {
+                data: None,
+                id: None,
+                event: Some("error".to_string()),
+                comment: Some(vec!["boom".to_string()]),
+                error: None,
+            },
         ];
         for error in errors {
             let items = futures::stream::iter(vec![
