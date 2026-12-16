@@ -47,7 +47,6 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 velo.workspace = true
-zmq = { workspace = true }
 
 [dev-dependencies]
 dynamo-transports = { workspace = true, features = ["testing"] }

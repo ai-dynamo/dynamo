@@ -3668,7 +3668,6 @@ dependencies = [
  "tracing",
  "uuid",
  "velo",
- "zmq",
 ]
 
 [[package]]
@@ -3989,7 +3988,6 @@ dependencies = [
  "async-trait",
  "axum 0.8.4",
  "base64 0.22.1",
- "blake3",
  "bytes",
  "chrono",
  "console-subscriber",
@@ -4059,7 +4057,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "url",
  "uuid",
  "validator",
  "velo",

@@ -51,7 +51,6 @@ async-stream = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { version = "0.22" }
-blake3 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
@@ -94,7 +93,6 @@ opentelemetry-proto = { workspace = true }
 tonic = { version = "0.14", default-features = false, features = ["transport"] }
 thiserror = { workspace = true }
 uuid = { workspace = true }
-url = { workspace = true }
 validator = { workspace = true }
 xxhash-rust = { workspace = true }
 
