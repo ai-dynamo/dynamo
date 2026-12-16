@@ -816,6 +816,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             Response dicts with token_ids or OpenAI-formatted chunks.
 
         Raises:
+            DecodeRejectedBeforeKvReceiver: If parallel sampling or sampling
+                parameters are invalid before disaggregated decode submission.
             RuntimeError: If no bootstrap info received from prefill worker.
         """
         nvtx_stages = _nvtx.handler_stages(

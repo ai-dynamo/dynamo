@@ -1699,9 +1699,10 @@ where
     Ok(Some(attr.extract::<T>().map_err(Into::into)?))
 }
 
-/// Map a Python exception to a `BackendError` variant. `DynamoException`
-/// subclasses go through the shared mapping table; built-in Python
-/// exceptions fall back to the closest category.
+/// Classify a Python worker exception for transport to its caller.
+///
+/// Preserve an explicit pre-KV-receiver rejection from the worker. Built-in
+/// Python exceptions use the closest backend category without that marker.
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
     Python::attach(|py| {
         if let Some(error) = dynamo_exception_to_error(py, &err) {
