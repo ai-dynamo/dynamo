@@ -85,12 +85,66 @@ pub const fn default_disk_cache_hit_weight() -> f64 {
     0.25
 }
 
+/// Keep these equal to `experimental/sgl-router`'s `cache_aware_zmq` defaults, so an instance
+/// uses the same load gates and cache threshold.
+const DEFAULT_CACHE_THRESHOLD: f64 = 0.5;
+const DEFAULT_BALANCE_ABS_THRESHOLD: f64 = 32.0;
+const DEFAULT_BALANCE_REL_THRESHOLD: f64 = 1.1;
+
+/// Tunables for the two-tier policy, named after their `sgl-router` counterparts.
+///
+/// Every field is optional. Unknown keys are rejected at startup rather than ignored,
+/// so a misremembered name fails loudly.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct TwoTierThresholds {
+    /// Minimum effective cache overlap on the best worker, as a fraction of request blocks,
+    /// before the cache tier applies. Compared strictly.
+    pub cache_threshold: f64,
+    /// Minimum active-request spread before the load tier applies.
+    pub balance_abs_threshold: f64,
+    /// Minimum ratio of largest to smallest active-request count before the load tier applies.
+    pub balance_rel_threshold: f64,
+}
+
+impl Default for TwoTierThresholds {
+    /// Use the upstream load gates and cache threshold.
+    fn default() -> Self {
+        Self {
+            cache_threshold: DEFAULT_CACHE_THRESHOLD,
+            balance_abs_threshold: DEFAULT_BALANCE_ABS_THRESHOLD,
+            balance_rel_threshold: DEFAULT_BALANCE_REL_THRESHOLD,
+        }
+    }
+}
+
+impl TwoTierThresholds {
+    /// Reject invalid thresholds before constructing the policy.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.cache_threshold.is_finite() || !(0.0..=1.0).contains(&self.cache_threshold) {
+            return Err(String::from(
+                "cache_threshold must be a finite number between 0.0 and 1.0",
+            ));
+        }
+        if !self.balance_rel_threshold.is_finite() || self.balance_rel_threshold < 1.0 {
+            return Err(String::from(
+                "balance_rel_threshold must be a finite number greater than or equal to 1.0",
+            ));
+        }
+        if self.balance_abs_threshold < 0.0 || self.balance_abs_threshold.fract() != 0.0 {
+            return Err("balance_abs_threshold must be a non-negative integer".into());
+        }
+        Ok(())
+    }
+}
+
 /// Scoring and sampling parameters every worker-selection policy may read. Field names
 /// match the flat router configuration they come from. A plugin reads each value through
 /// the accessor of the same name; a host sets one through
 /// [`SelectionConfigHostExt`](crate::host::SelectionConfigHostExt).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectionConfig {
+    two_tier: TwoTierThresholds,
     overlap_score_credit: f64,
     overlap_score_credit_decay: f64,
     prefill_load_scale: f64,
@@ -106,6 +160,7 @@ pub struct SelectionConfig {
 impl Default for SelectionConfig {
     fn default() -> Self {
         Self {
+            two_tier: TwoTierThresholds::default(),
             overlap_score_credit: 1.0,
             overlap_score_credit_decay: default_overlap_score_credit_decay(),
             prefill_load_scale: default_prefill_load_scale(),
@@ -121,6 +176,11 @@ impl Default for SelectionConfig {
 }
 
 impl SelectionConfig {
+    /// Validated startup thresholds for the two-tier selector.
+    pub fn two_tier(&self) -> TwoTierThresholds {
+        self.two_tier
+    }
+
     /// Credit per cached device block in the default cost function.
     #[inline]
     pub fn overlap_score_credit(&self) -> f64 {
@@ -185,6 +245,7 @@ impl SelectionConfig {
     /// Rejects non-finite or negative weights and an out-of-range shared-cache multiplier,
     /// with the same messages the flat configuration reports.
     pub fn validate(&self) -> Result<(), String> {
+        self.two_tier.validate()?;
         validate_overlap_score_credit(self.overlap_score_credit)?;
         validate_finite_non_negative(
             "overlap_score_credit_decay",
@@ -207,6 +268,10 @@ impl SelectionConfig {
 
 impl crate::host::SelectionConfigHostExt for SelectionConfig {
     #[inline]
+    fn with_two_tier(mut self, thresholds: TwoTierThresholds) -> Self {
+        self.two_tier = thresholds;
+        self
+    }
     fn with_overlap_score_credit(mut self, overlap_score_credit: f64) -> Self {
         self.overlap_score_credit = overlap_score_credit;
         self
@@ -291,6 +356,7 @@ mod tests {
         assert_eq!(
             config,
             SelectionConfig {
+                two_tier: TwoTierThresholds::default(),
                 overlap_score_credit: 2.0,
                 overlap_score_credit_decay: 0.5,
                 prefill_load_scale: 3.0,

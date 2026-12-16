@@ -4,14 +4,13 @@
 //! Synchronous adapter for direct selection and deterministic replay.
 
 use dynamo_kv_router::plugins::worker_selection::*;
-use dynamo_router_policies::default_policy_with_rng;
 use dynamo_scheduler::host::WorkerSelectionInput;
 use dynamo_scheduler::host::WorkerSelector;
 use dynamo_scheduler::host::{KvSchedulerError, WorkerConfigLike, WorkerSelectionResult};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-/// Synchronous adapter for direct callers and replay. Scheduler actors use `default_policy`
+/// Synchronous adapter for direct callers and replay. Scheduler actors use `default_factory`
 /// directly and do not acquire this adapter's mutex.
 ///
 /// The policy accepts runtime parameter updates through a [`DefaultWorkerSelectorControl`] from
@@ -19,50 +18,13 @@ use std::sync::Arc;
 /// stream.
 pub struct DefaultWorkerSelector {
     kv_router_config: SelectionConfig,
-    worker_type: &'static str,
     policy: Arc<Mutex<WorkerSelectionPolicy>>,
-    rng: Option<Arc<Mutex<fastrand::Rng>>>,
-    /// Factory and worker role of a configured policy; `None` runs Dynamo's default.
-    configured: Option<(WorkerSelectionPolicyFactory, WorkerType)>,
+    factory: WorkerSelectionPolicyFactory,
+    role: WorkerType,
 }
 impl DefaultWorkerSelector {
-    pub fn new(config: Option<SelectionConfig>, worker_type: &'static str) -> Self {
-        Self::with_rng(config.unwrap_or_default(), worker_type, None)
-    }
-    /// Construct a reproducible selector. Clones share its random stream.
-    pub fn new_seeded(
-        config: Option<SelectionConfig>,
-        worker_type: &'static str,
-        seed: u64,
-    ) -> Self {
-        Self::with_rng(
-            config.unwrap_or_default(),
-            worker_type,
-            Some(Arc::new(Mutex::new(fastrand::Rng::with_seed(seed)))),
-        )
-    }
-    fn with_rng(
-        config: SelectionConfig,
-        worker_type: &'static str,
-        rng: Option<Arc<Mutex<fastrand::Rng>>>,
-    ) -> Self {
-        Self {
-            policy: Arc::new(Mutex::new(default_policy_with_rng(
-                config.clone(),
-                worker_type,
-                rng.clone(),
-            ))),
-            kv_router_config: config,
-            worker_type,
-            rng,
-            configured: None,
-        }
-    }
-    /// Run the policy `factory` builds for the `role` pool instead of Dynamo's default. The
-    /// factory builds it as it does for a live router, so no replay seed reaches it.
     pub fn with_policy_factory(
         config: SelectionConfig,
-        worker_type: &'static str,
         factory: WorkerSelectionPolicyFactory,
         role: WorkerType,
     ) -> Self {
@@ -72,13 +34,10 @@ impl DefaultWorkerSelector {
                 &config, role, partition,
             )))),
             kv_router_config: config,
-            worker_type,
-            rng: None,
-            configured: Some((factory, role)),
+            factory,
+            role,
         }
     }
-    /// Handle that reads and updates this selector's runtime parameters from another owner.
-    ///
     /// The worker inputs whose resources a router starts for `role`: this selector's, plus
     /// those of the role's configured hint policies. Rejects what the live router's setup
     /// rejects ([`dynamo_kv_router::plugins::host::check_role`]).
@@ -108,26 +67,18 @@ impl DefaultWorkerSelector {
 /// the random stream of the original.
 impl Clone for DefaultWorkerSelector {
     fn clone(&self) -> Self {
-        match &self.configured {
-            Some((factory, role)) => Self::with_policy_factory(
-                self.kv_router_config.clone(),
-                self.worker_type,
-                factory.clone(),
-                *role,
-            ),
-            None => Self::with_rng(
-                self.kv_router_config.clone(),
-                self.worker_type,
-                self.rng.clone(),
-            ),
-        }
+        Self::with_policy_factory(
+            self.kv_router_config.clone(),
+            self.factory.clone(),
+            self.role,
+        )
     }
 }
 impl std::fmt::Debug for DefaultWorkerSelector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DefaultWorkerSelector")
             .field("kv_router_config", &self.kv_router_config)
-            .field("worker_type", &self.worker_type)
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }

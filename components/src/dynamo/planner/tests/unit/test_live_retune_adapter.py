@@ -93,7 +93,7 @@ def _adapter(*, inputs=None, hooks=None, clock=None, **overrides):
 
 
 def _decision() -> RetuneDecision:
-    point = RetuneParams(router={"router_temperature": 0.5})
+    point = RetuneParams(router={"balance_abs_threshold": 5.0})
     return RetuneDecision(
         decision_id="retune-w60000",
         outcome="kept",
@@ -312,7 +312,7 @@ async def test_rebuilt_real_controllers_never_sweep_at_once():
         await engine.shutdown()
 
     assert overlaps == []
-    ((_, k0), (_, k1)) = order
+    (_, k0), (_, k1) = order
     assert [g for g, _ in order] == [0, 1] and k0 == k1
     (decision,) = effects.retune_decisions
     assert decision.window_index == k0
@@ -393,7 +393,7 @@ def _live_config(executor: str = "dgdr") -> PlannerConfig:
         "interval_seconds": 21600,
         "grace_seconds": 120,
         "timeout_seconds": 20400,
-        "router": {"overlap_score_credit": {"choices": [0.0, 1.0]}},
+        "router": {"cache_threshold": {"choices": [0.0, 1.0]}},
         "executor": executor,
     }
     if executor == "dgdr":

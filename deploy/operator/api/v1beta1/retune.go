@@ -26,30 +26,32 @@ type RetuneSpec struct {
 	// operator injects these through existing frontend environment variables.
 	// Explicit CLI arguments and router-policy configuration retain their normal
 	// precedence; effective runtime validation is not provided by this setting.
-	// Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0.
+	// Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
 	// +optional
 	Router *RetuneRouterSpec `json:"router,omitempty"`
 }
 
 // RetuneRouterSpec supplies the supported startup settings for Retune.
 type RetuneRouterSpec struct {
-	// overlapScoreCredit is the initial KV overlap credit. Defaults to 1.
+	// cacheThreshold is the minimum fraction of cached request blocks.
 	// +optional
-	// +kubebuilder:default=1
+	// +kubebuilder:default=0.5
 	// +kubebuilder:validation:Minimum=0
-	OverlapScoreCredit *float64 `json:"overlapScoreCredit,omitempty"`
+	// +kubebuilder:validation:Maximum=1
+	CacheThreshold *float64 `json:"cacheThreshold,omitempty"`
 
-	// prefillLoadScale is the initial prefill-load weight. Defaults to 1.
+	// balanceAbsThreshold is the active request spread gate.
 	// +optional
-	// +kubebuilder:default=1
+	// +kubebuilder:default=32
 	// +kubebuilder:validation:Minimum=0
-	PrefillLoadScale *float64 `json:"prefillLoadScale,omitempty"`
+	// +kubebuilder:validation:MultipleOf=1
+	BalanceAbsThreshold *float64 `json:"balanceAbsThreshold,omitempty"`
 
-	// temperature is the initial router sampling temperature. Defaults to 0.
+	// balanceRelThreshold is the active request ratio gate.
 	// +optional
-	// +kubebuilder:default=0
-	// +kubebuilder:validation:Minimum=0
-	Temperature *float64 `json:"temperature,omitempty"`
+	// +kubebuilder:default=1.1
+	// +kubebuilder:validation:Minimum=1
+	BalanceRelThreshold *float64 `json:"balanceRelThreshold,omitempty"`
 }
 
 // RetuneTraceStorageSpec references storage shared by the frontend and Planner.

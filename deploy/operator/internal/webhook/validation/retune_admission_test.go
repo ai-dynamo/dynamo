@@ -38,11 +38,11 @@ func retuneDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 		rows := []dgdAdmissionTestCase{
 			{name: "enabled with renamed frontend and no existing PVC", deployment: retuneDGDForAdmission(nil)},
 			{name: "router accepts zero startup values", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{OverlapScoreCredit: new(float64(0)), PrefillLoadScale: new(float64(0)), Temperature: new(float64(0))}
+				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(0)), BalanceAbsThreshold: new(float64(0)), BalanceRelThreshold: new(float64(1))}
 			})},
 			{name: "negative router startup value", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{Temperature: new(float64(-1))}
-			}), wantSchemaErr: "spec.components[1].retune.router.temperature: Invalid value: -1: spec.components[1].retune.router.temperature in body should be greater than or equal to 0"},
+				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(-1))}
+			}), wantSchemaErr: "spec.components[1].retune.router.balanceRelThreshold: Invalid value: -1: spec.components[1].retune.router.balanceRelThreshold in body should be greater than or equal to 1"},
 			{name: "disabled without frontend or storage", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[1].Retune = &v1beta1.RetuneSpec{}
 				dgd.Spec.Components = dgd.Spec.Components[1:]

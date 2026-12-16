@@ -39,16 +39,16 @@ pytestmark = [
 ]
 
 # AISimulate recommend syntax. An omitted AISimulate knob searches its default
-# domain, so temperature is pinned with a scalar: a 2 x 2 grid.
+# domain, so balance_abs_threshold is pinned with a scalar: a 2 x 2 grid.
 ROUTER = {
-    "overlap_score_credit": {"choices": [0.0, 1.0]},
-    "prefill_load_scale": {"choices": [0.5, 1.0]},
-    "temperature": 0.0,
+    "cache_threshold": {"choices": [0.0, 1.0]},
+    "balance_rel_threshold": {"choices": [1.0, 1.5]},
+    "balance_abs_threshold": 0.0,
 }
 ROUTER_GRID = {
-    "overlap_score_credit": [0.0, 1.0],
-    "prefill_load_scale": [0.5, 1.0],
-    "router_temperature": [0.0],
+    "cache_threshold": [0.0, 1.0],
+    "balance_rel_threshold": [1.0, 1.5],
+    "balance_abs_threshold": [0.0],
 }
 LSD = "load_scaling_down_sensitivity"
 SENSITIVITY_OFF = {"load_sensitivity": {"preset": False}}
@@ -79,25 +79,20 @@ def _config(mode="disagg", retune=None, **overrides):
     [
         # Without retune, the dump has no retune key.
         ({}, None, {"max_gpu_budget": 24}, None, None),
-        # Router knobs expand to live names and floats; an extension knob is
-        # a dimension only when written.
+        # Omitted thresholds expand to their recommendation domains.
         (
             RETUNE_ONLY,
             _retune(
                 router={
-                    "temperature": {"choices": [0, 1]},
-                    "prefill_load_scale": 1,
-                    "decode_active_request_weight": {
-                        "range": {"min": 0.5, "max": 1.0, "step": 0.25}
-                    },
+                    "balance_abs_threshold": {"choices": [0, 1]},
+                    "balance_rel_threshold": 1,
                 }
             ),
             {"max_gpu_budget": 24},
             {
-                "overlap_score_credit": [0.0, 0.5, 1.0],
-                "prefill_load_scale": [1.0],
-                "router_temperature": [0.0, 1.0],
-                "decode_active_request_weight": [0.5, 0.75, 1.0],
+                "cache_threshold": [0.25, 0.5, 0.75],
+                "balance_rel_threshold": [1.0],
+                "balance_abs_threshold": [0.0, 1.0],
             },
             {},
         ),
@@ -235,12 +230,12 @@ def test_user_constraints_are_never_searched(name, public):
         (
             {},
             _retune(
-                router={**ROUTER, "overlap_score_credit": {"choices": [0.0, 0.5, 1.0]}},
+                router={**ROUTER, "cache_threshold": {"choices": [0.0, 0.5, 1.0]}},
                 planner={**SENSITIVITY_OFF, LSD: {"choices": [70, 80, 90]}},
                 max_candidates=17,
             ),
             r"18 candidates, exceeding retune.max_candidates=17 \(router "
-            "overlap_score_credit 3 x prefill_load_scale 2 x temperature 1; "
+            "cache_threshold 3 x balance_abs_threshold 1 x balance_rel_threshold 2; "
             r"planner load_scaling_down_sensitivity 3\)",
         ),
         # One dimension, sized before a value is built.
@@ -248,10 +243,12 @@ def test_user_constraints_are_never_searched(name, public):
             RETUNE_ONLY,
             _retune(
                 router={
-                    "temperature": {"range": {"min": 0.0, "max": 1e3, "step": 1e-6}}
+                    "balance_abs_threshold": {
+                        "range": {"min": 0.0, "max": 1e9, "step": 1}
+                    }
                 }
             ),
-            "temperature expands to 1000000001 values, more than the limit of 512",
+            "balance_abs_threshold expands to 1000000001 values, more than the limit of 512",
         ),
         # preset: false is 256 combinations of 40 distinct predictors.
         (
@@ -379,8 +376,8 @@ INCOMPLETE_KALMAN = {
     [
         (
             "router",
-            {"temperature": [0.5, 1.0]},
-            "retune.router.temperature: write a scalar, {choices: [...]} or "
+            {"balance_abs_threshold": [5.0, 1.0]},
+            "retune.router.balance_abs_threshold: write a scalar, {choices: [...]} or "
             "{range: {min, max, step}}",
         ),
         (

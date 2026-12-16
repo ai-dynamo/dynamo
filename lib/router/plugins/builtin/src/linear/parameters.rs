@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Startup parameters and provider registration for the default policy.
+//! Startup parameters and provider registration for the linear policy.
 
 use dynamo_kv_router::plugins::worker_selection::*;
 use std::sync::{Arc, Once};
@@ -27,7 +27,7 @@ struct Parameters {
     router_temperature: Option<f64>,
 }
 
-/// Only the startup values consumed by the default scorer and picker.
+/// Only the startup values consumed by the linear scorer and picker.
 #[derive(Clone, Copy, serde::Serialize)]
 pub(super) struct PolicyParameters {
     pub(super) overlap_score_credit: f64,
@@ -149,8 +149,8 @@ pub(crate) fn register(
     registry: &mut RouterPluginRegistry,
 ) -> Result<(), WorkerSelectionPolicyRegistryError> {
     for (policy_type, preset) in [
-        (LINEAR_POLICY_TYPE, Preset::Default),
-        (LEGACY_LINEAR_POLICY_TYPE, Preset::Default),
+        (LINEAR_POLICY_TYPE, Preset::Linear),
+        (LEGACY_LINEAR_POLICY_TYPE, Preset::Linear),
         (KVCR_POLICY_TYPE, Preset::Kvcr),
     ] {
         registry.register_worker_selection(

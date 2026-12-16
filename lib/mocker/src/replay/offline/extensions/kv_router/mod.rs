@@ -4234,7 +4234,11 @@ policy_classes:
                 Some(if kv_fetch {
                     with_kv_fetch_hints(router_config())
                 } else {
-                    router_config()
+                    // Place the initial load by its one cached block, then favor the idle target.
+                    let mut config = router_config();
+                    config.two_tier.cache_threshold = 0.0;
+                    config.two_tier.balance_abs_threshold = 0.0;
+                    config
                 }),
                 None,
                 &topology,

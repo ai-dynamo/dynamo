@@ -3332,10 +3332,9 @@ mod tests {
         let registered = manager.router_policies.list(Some("test-model"));
         assert_eq!(registered.len(), 1);
         assert!(Arc::ptr_eq(&registered[0].1, router.policy_control()));
-        assert!(matches!(
-            registered[0].1.get().await,
-            Err(dynamo_worker_selection::host::RuntimePolicyError::Unsupported)
-        ));
+        let initial = registered[0].1.get().await.unwrap();
+        assert_eq!(initial.revision(), 0);
+        assert_eq!(initial.parameters()["cache_threshold"], 0.5);
         drop(router);
         distributed.shutdown();
     }

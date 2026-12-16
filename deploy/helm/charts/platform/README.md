@@ -375,9 +375,9 @@ spec:
         traceStorage:
           claimName: request-traces
         router: # Optional startup values, not Planner search domains.
-          overlapScoreCredit: 1.0
-          prefillLoadScale: 1.0
-          temperature: 0.0
+          cacheThreshold: 0.5
+          balanceAbsThreshold: 32
+          balanceRelThreshold: 1.1
 ```
 
 **Required action for Live Retune users:** First finish router rollback and Retune cleanup with

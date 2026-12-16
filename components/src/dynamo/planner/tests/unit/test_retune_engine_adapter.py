@@ -55,7 +55,7 @@ def _engine(**overrides) -> OrchestratorEngineAdapter:
 
 
 def _decision() -> RetuneDecision:
-    point = RetuneParams(router={"router_temperature": 0.5})
+    point = RetuneParams(router={"balance_abs_threshold": 5.0})
     return RetuneDecision(
         decision_id="retune-0-w0",
         outcome="kept",

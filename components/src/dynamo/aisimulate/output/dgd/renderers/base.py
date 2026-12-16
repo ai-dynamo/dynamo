@@ -12,6 +12,8 @@ from typing import Any, Protocol
 
 import yaml
 
+from dynamo.router.thresholds import DEFAULT_THRESHOLDS
+
 _SUPPORTED_BACKENDS = frozenset({"sglang", "trtllm", "vllm"})
 _EVALUATION_CONTEXT_ANNOTATION = "nvidia.com/sweeper-evaluation-context"
 _CONTEXT_LENGTH_ARG = {
@@ -147,6 +149,22 @@ def _apply_router_config(dgd: dict[str, Any], candidate: CandidateLike) -> None:
 
     env_values = {"DYN_ROUTER_MODE": router_mode}
     if policy == "kv_router":
+        thresholds = DEFAULT_THRESHOLDS.keys() & router.keys()
+        legacy = {
+            "temperature",
+            "router_temperature",
+            "overlap_score_credit",
+            "prefill_load_scale",
+        } & router.keys()
+        if thresholds and legacy:
+            raise CandidateMaterializationError(
+                "candidate mixes linear and two-tier router parameters"
+            )
+        if legacy:
+            env_values["DYN_ROUTER_WORKER_SELECTION_POLICY"] = "dynamo-linear-cost-fn"
+        for name in DEFAULT_THRESHOLDS:
+            if name in thresholds:
+                env_values[f"DYN_ROUTER_{name.upper()}"] = str(router[name])
         for field, env_name in (
             ("overlap_score_credit", "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"),
             ("prefill_load_scale", "DYN_ROUTER_PREFILL_LOAD_SCALE"),

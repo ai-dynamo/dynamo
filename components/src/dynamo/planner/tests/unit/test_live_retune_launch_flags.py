@@ -108,9 +108,9 @@ def test_injected_flags_are_not_settings_sources_or_reparsed():
                     "name": "main",
                     "args": [
                         "--router-mode=unknown",
-                        "--router-kv-overlap-score-credit=not-a-number",
-                        "--router-prefill-load-scale=$(SCALE)",
-                        "--router-temperature=99",
+                        "--router-balance-abs-threshold=not-a-number",
+                        "--router-balance-rel-threshold=$(SCALE)",
+                        "--router-cache-threshold=0.8",
                     ],
                 }
             ]

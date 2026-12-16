@@ -16,8 +16,7 @@ config validation and the retune controller size and enumerate the same grid.
   pins it. ``default`` omits every knob.
 - Knobs fixed at startup keep their running value; worker minimums and GPU
   budgets are user constraints and are never searched.
-- Retune extension knobs (no AISimulate default domain) and the
-  ``scaling_policy`` group keep their current value when omitted.
+- The ``scaling_policy`` group keeps its current value when omitted.
 - The load predictor is never a grid dimension: its candidates go to the
   pre-sweep, and every non-baseline candidate uses the winner of its
   throughput interval.
@@ -59,7 +58,6 @@ Section = Literal["router", "planner"]
 # The sweep request carries the same pairs.
 PredictorCandidate = tuple[str, dict[str, Any]]
 
-OVERLAP_SCORE_CREDIT = "overlap_score_credit"
 LOAD_SCALING_DOWN_SENSITIVITY = "load_scaling_down_sensitivity"
 ENABLE_THROUGHPUT = "enable_throughput_scaling"
 ENABLE_LOAD = "enable_load_scaling"
@@ -317,23 +315,10 @@ def expand_router_domain(
     retune: RetuneConfig,
     *,
     startup_load_model: str | None = None,
-    zero_startup_credit: bool = False,
 ) -> dict[str, list[float]]:
     """Return the router search domain keyed by PATCH ``/router_policy`` names.
 
-    An omitted AISimulate knob (``overlap_score_credit``,
-    ``prefill_load_scale``, ``temperature``) takes its AISimulate default
-    domain; ``router: default`` is all three (3 x 9 x 4 = 108 points). An
-    extension knob is a dimension only when written. Each dimension may hold
-    at most ``retune.max_candidates`` values.
-
-    ``startup_load_model`` and ``zero_startup_credit`` need the startup
-    ``KvRouterConfig``, so the retune controller passes them:
-    a written ``prefill_load_model.type`` must equal the startup model (the
-    older serde form ``"aic"`` reads as ``"ais"``), and a zero startup credit
-    collapses an omitted ``overlap_score_credit`` to ``[0.0]``, since a live
-    router rejects a positive credit then. A written positive credit is left
-    for the caller to reject per candidate.
+    Omitted thresholds use the AISimulate grid. The prefill load model stays fixed.
     """
 
     spec = retune.router
@@ -343,7 +328,6 @@ def expand_router_domain(
     from dynamo.router.simulation.config import (
         ROUTER_KNOB_DEFAULTS,
         ROUTER_PUBLIC_TO_LIVE,
-        ROUTER_RETUNE_EXTENSIONS,
     )
 
     public = parse_retune_section("router", spec)
@@ -354,17 +338,8 @@ def expand_router_domain(
     for name, defaults in ROUTER_KNOB_DEFAULTS.items():
         value = getattr(public, name)
         live = ROUTER_PUBLIC_TO_LIVE[name]
-        if name == OVERLAP_SCORE_CREDIT and value is None and zero_startup_credit:
-            domain[live] = [0.0]
-            continue
         values = finite_values(f"retune.router.{name}", value, defaults, limit=limit)
         domain[live] = [float(item) for item in values]
-    for name in ROUTER_RETUNE_EXTENSIONS:
-        if name in public.model_fields_set:
-            values = finite_values(
-                f"retune.router.{name}", getattr(public, name), None, limit=limit
-            )
-            domain[name] = [float(item) for item in values]
     return domain
 
 
@@ -710,9 +685,11 @@ def _predictor_candidates(
 
 
 def _preset_entries(
-    search: type[ScalingPolicySearch]
-    | type[LoadSensitivitySearch]
-    | type[LoadPredictorSearch],
+    search: (
+        type[ScalingPolicySearch]
+        | type[LoadSensitivitySearch]
+        | type[LoadPredictorSearch]
+    ),
     group: str,
     control: Any,
 ) -> list[str | dict[str, Any]]:
@@ -739,9 +716,11 @@ def _preset_entries(
     try:
         entries = search.model_validate({"preset": control.preset}).preset
         return [
-            mapping_model.model_validate(entry).model_dump()
-            if isinstance(entry, dict)
-            else entry
+            (
+                mapping_model.model_validate(entry).model_dump()
+                if isinstance(entry, dict)
+                else entry
+            )
             for entry in entries
         ]
     except ValidationError as error:

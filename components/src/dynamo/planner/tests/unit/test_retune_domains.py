@@ -42,9 +42,9 @@ LSD = "load_scaling_down_sensitivity"
 
 # One router point, so the planner grid alone sizes the search.
 PINNED_ROUTER = {
-    "overlap_score_credit": 1.0,
-    "prefill_load_scale": 1.0,
-    "temperature": 0.0,
+    "cache_threshold": 1.0,
+    "balance_rel_threshold": 1.0,
+    "balance_abs_threshold": 0.0,
 }
 
 
@@ -62,13 +62,13 @@ def _config(planner="default", router="default", **overrides):
     ("overrides", "grid", "presets", "size"),
     [
         # Easy mode forces load scaling on.
-        ({}, {LSD: [70, 80, 90]}, False, 324),
-        (SLA_THROUGHPUT, {}, True, 108),
+        ({}, {LSD: [70, 80, 90]}, False, 81),
+        (SLA_THROUGHPUT, {}, True, 27),
         (
             {"enable_load_scaling": True, **SLA_THROUGHPUT},
             {LSD: [70, 80, 90]},
             True,
-            324,
+            81,
         ),
     ],
     ids=["load", "sla-throughput", "hybrid"],
@@ -79,11 +79,11 @@ def test_default_domains_follow_the_scaling_mode(overrides, grid, presets, size)
     router = expand_router_domain(config.retune)
     planner = expand_planner_domain(config)
 
-    # router: default is the AISimulate domain, 3 x 9 x 4 = 108 points.
+    # router: default is the AISimulate domain, 3 x 3 x 3 = 27 points.
     assert list(router) == [
-        "overlap_score_credit",
-        "prefill_load_scale",
-        "router_temperature",
+        "cache_threshold",
+        "balance_abs_threshold",
+        "balance_rel_threshold",
     ]
     assert planner.grid == grid
     labels = [label for label, _ in planner.predictor_candidates or ()]

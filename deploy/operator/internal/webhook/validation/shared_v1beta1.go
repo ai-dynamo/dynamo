@@ -450,13 +450,22 @@ func (v *sharedValidation) validateRetuneSpec(spec *nvidiacomv1beta1.RetuneSpec,
 
 	// Validate numeric inputs even when this optional feature is disabled.
 	if router := spec.Router; router != nil {
+		if v := router.CacheThreshold; v != nil && *v > 1 {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("router", "cacheThreshold"), *v, "must be at most 1"))
+		}
+		if v := router.BalanceAbsThreshold; v != nil && math.Trunc(*v) != *v {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("router", "balanceAbsThreshold"), *v, "must be an integer"))
+		}
+		if v := router.BalanceRelThreshold; v != nil && *v < 1 {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("router", "balanceRelThreshold"), *v, "must be at least 1"))
+		}
 		for _, setting := range []struct {
 			name  string
 			value *float64
 		}{
-			{"overlapScoreCredit", router.OverlapScoreCredit},
-			{"prefillLoadScale", router.PrefillLoadScale},
-			{"temperature", router.Temperature},
+			{"cacheThreshold", router.CacheThreshold},
+			{"balanceAbsThreshold", router.BalanceAbsThreshold},
+			{"balanceRelThreshold", router.BalanceRelThreshold},
 		} {
 			if setting.value != nil && (math.IsNaN(*setting.value) || math.IsInf(*setting.value, 0) || *setting.value < 0) {
 				allErrs = append(allErrs, field.Invalid(fldPath.Child("router", setting.name), *setting.value, "must be finite and non-negative"))

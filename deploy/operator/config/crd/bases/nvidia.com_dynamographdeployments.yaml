@@ -12382,21 +12382,23 @@ spec:
                               operator injects these through existing frontend environment variables.
                               Explicit CLI arguments and router-policy configuration retain their normal
                               precedence; effective runtime validation is not provided by this setting.
-                              Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0.
+                              Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
                             properties:
-                              overlapScoreCredit:
-                                default: 1
-                                description: overlapScoreCredit is the initial KV overlap credit. Defaults to 1.
+                              balanceAbsThreshold:
+                                default: 32
+                                description: balanceAbsThreshold is the active request spread gate.
                                 minimum: 0
+                                multipleOf: 1
                                 type: number
-                              prefillLoadScale:
-                                default: 1
-                                description: prefillLoadScale is the initial prefill-load weight. Defaults to 1.
-                                minimum: 0
+                              balanceRelThreshold:
+                                default: 1.1
+                                description: balanceRelThreshold is the active request ratio gate.
+                                minimum: 1
                                 type: number
-                              temperature:
-                                default: 0
-                                description: temperature is the initial router sampling temperature. Defaults to 0.
+                              cacheThreshold:
+                                default: 0.5
+                                description: cacheThreshold is the minimum fraction of cached request blocks.
+                                maximum: 1
                                 minimum: 0
                                 type: number
                             type: object
@@ -30739,21 +30741,23 @@ spec:
                               operator injects these through existing frontend environment variables.
                               Explicit CLI arguments and router-policy configuration retain their normal
                               precedence; effective runtime validation is not provided by this setting.
-                              Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0.
+                              Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
                             properties:
-                              overlapScoreCredit:
-                                default: 1
-                                description: overlapScoreCredit is the initial KV overlap credit. Defaults to 1.
+                              balanceAbsThreshold:
+                                default: 32
+                                description: balanceAbsThreshold is the active request spread gate.
                                 minimum: 0
+                                multipleOf: 1
                                 type: number
-                              prefillLoadScale:
-                                default: 1
-                                description: prefillLoadScale is the initial prefill-load weight. Defaults to 1.
-                                minimum: 0
+                              balanceRelThreshold:
+                                default: 1.1
+                                description: balanceRelThreshold is the active request ratio gate.
+                                minimum: 1
                                 type: number
-                              temperature:
-                                default: 0
-                                description: temperature is the initial router sampling temperature. Defaults to 0.
+                              cacheThreshold:
+                                default: 0.5
+                                description: cacheThreshold is the minimum fraction of cached request blocks.
+                                maximum: 1
                                 minimum: 0
                                 type: number
                             type: object

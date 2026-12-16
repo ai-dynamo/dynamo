@@ -339,9 +339,9 @@ def test_patch_manifest_router_configuration_round_trips_through_frontend(
             "dynamo.router": {
                 "policy": "kv_router",
                 "prefill_load_model": {"type": "none"},
-                "overlap_score_credit": 0.5,
-                "prefill_load_scale": 0.25,
-                "temperature": 0.2,
+                "cache_threshold": 0.7,
+                "balance_abs_threshold": 16.0,
+                "balance_rel_threshold": 1.5,
             }
         }
     )
@@ -374,24 +374,23 @@ spec:
     }
     assert env == {
         "DYN_ROUTER_MODE": "kv",
-        "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0.5",
-        "DYN_ROUTER_PREFILL_LOAD_SCALE": "0.25",
-        "DYN_ROUTER_TEMPERATURE": "0.2",
+        "DYN_ROUTER_CACHE_THRESHOLD": "0.7",
+        "DYN_ROUTER_BALANCE_ABS_THRESHOLD": "16.0",
+        "DYN_ROUTER_BALANCE_REL_THRESHOLD": "1.5",
         "DYN_ROUTER_PREFILL_LOAD_MODEL": "none",
     }
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
     parser = argparse.ArgumentParser()
-    with pytest.warns(FutureWarning, match="router-policy-config"):
-        FrontendArgGroup().add_arguments(parser)
+    FrontendArgGroup().add_arguments(parser)
     config = FrontendConfig.from_cli_args(parser.parse_args([]))
     config.validate()
 
     assert config.router_mode == "kv"
-    assert config.overlap_score_credit == 0.5
-    assert config.prefill_load_scale == 0.25
-    assert config.router_temperature == 0.2
+    assert config.cache_threshold == 0.7
+    assert config.balance_abs_threshold == 16
+    assert config.balance_rel_threshold == 1.5
     assert config.router_prefill_load_model == "none"
 
 
@@ -440,7 +439,24 @@ spec:
         item["name"]: item["value"]
         for item in frontend["podTemplate"]["spec"]["containers"][0]["env"]
     }
+    assert env["DYN_ROUTER_WORKER_SELECTION_POLICY"] == "dynamo-linear-cost-fn"
     assert env["DYN_ROUTER_TEMPERATURE"] == expected_temperature
+
+
+def test_router_export_rejects_mixed_cost_models():
+    candidate = _candidate(
+        adapters={
+            "dynamo.router": {
+                "policy": "kv_router",
+                "temperature": 0.0,
+                "cache_threshold": 0.5,
+            }
+        }
+    )
+    with pytest.raises(
+        CandidateMaterializationError, match="mixes linear and two-tier"
+    ):
+        base_module._apply_router_config({}, candidate)
 
 
 def test_patch_manifest_rejects_router_runtime_model_without_configuration(

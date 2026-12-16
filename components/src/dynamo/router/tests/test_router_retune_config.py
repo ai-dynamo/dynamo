@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-import re
-
 import pytest
 from pydantic import ValidationError
 
@@ -20,11 +18,10 @@ pytest.importorskip(
 from dynamo.llm import KvRouterConfig
 from dynamo.router.simulation.config import (
     ROUTER_KNOB_DEFAULTS,
-    ROUTER_NOT_RETUNABLE,
     ROUTER_PUBLIC_TO_LIVE,
-    ROUTER_RETUNE_EXTENSIONS,
     RouterRetuneConfig,
 )
+from dynamo.router.thresholds import DEFAULT_THRESHOLDS
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -34,23 +31,27 @@ pytestmark = [
 ]
 
 
-def test_every_policy_parameter_is_public_an_extension_or_not_retunable() -> None:
-    # A new PolicyParameters field must be classified before retune can see it.
-    policy_parameters = set(KvRouterConfig().policy_parameters("aggregated"))
-    public = set(ROUTER_PUBLIC_TO_LIVE.values())
-    extensions = set(ROUTER_RETUNE_EXTENSIONS)
-    not_retunable = set(ROUTER_NOT_RETUNABLE)
-    assert len(policy_parameters) == 8
-    assert public | extensions | not_retunable == policy_parameters
-    assert len(public) + len(extensions) + len(not_retunable) == 8
-    assert list(ROUTER_KNOB_DEFAULTS) == list(ROUTER_PUBLIC_TO_LIVE)
-    # The retune schema has no field for them; writing one names the reason.
-    assert not not_retunable & set(RouterRetuneConfig.model_fields)
-    for name, reason in ROUTER_NOT_RETUNABLE.items():
-        with pytest.raises(
-            ValidationError, match=re.escape(f"{name} is not retunable: {reason}")
-        ):
-            RouterRetuneConfig.model_validate({name: 1.0})
+def test_retune_domain_matches_live_policy() -> None:
+    parameters = KvRouterConfig().policy_parameters("aggregated")
+    assert parameters == DEFAULT_THRESHOLDS
+    assert set(parameters) == set(ROUTER_PUBLIC_TO_LIVE.values())
+    assert ROUTER_KNOB_DEFAULTS.keys() == ROUTER_PUBLIC_TO_LIVE.keys()
+    for key, value in parameters.items():
+        assert value in ROUTER_KNOB_DEFAULTS[key]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"cache_threshold": 1.1},
+        {"balance_rel_threshold": 0.9},
+        {"balance_abs_threshold": 0.5},
+        {"overlap_score_credit": 1.0},
+    ],
+)
+def test_reject_invalid_threshold(invalid):
+    with pytest.raises(ValidationError):
+        RouterRetuneConfig.model_validate(invalid)
 
 
 def test_retune_router_section_rejects_key() -> None:

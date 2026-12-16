@@ -4,22 +4,38 @@
 //! Router plugins Dynamo ships.
 //!
 //! Routing hosts always link the default through `default_registry`. The optional custom catalog
-//! adds the named default, `kvcr`, two-tier, and ThunderAgent
+//! adds the named linear policy, `kvcr`, two-tier, and ThunderAgent
 //! providers through `register`. The default itself uses the same public candidate inputs and scorer/picker
 //! dispatch as external policies. Sequence tracking, eligibility, and admission remain in
 //! dynamo-kv-router.
 
-mod default;
+mod linear;
 mod output_length;
 pub mod router_modes;
 mod sticky_min_load;
 mod thunderagent;
 mod two_tier_cost_fn;
-pub use default::{
-    KVCR_POLICY_TYPE, default_factory, default_policy, default_policy_with_rng, kvcr_policy,
-    startup_policy_parameters,
+pub use linear::{
+    KVCR_POLICY_TYPE, kvcr_policy, linear_factory, linear_policy, linear_policy_with_rng,
 };
-pub use two_tier_cost_fn::default_factory as two_tier_cost_fn_factory;
+pub use two_tier_cost_fn::{default_factory, default_factory_with_rng};
+
+/// The startup map comes from the same factory as live selection and replay.
+pub fn startup_policy_parameters(
+    config: &worker_selection::SelectionConfig,
+    role: worker_selection::WorkerType,
+) -> serde_json::Map<String, serde_json::Value> {
+    use worker_selection::*;
+    default_factory()(WorkerSelectionPolicyContext::new(
+        config,
+        role,
+        RoutingPartitionRef::new("startup", "default"),
+    ))
+    .runtime_config()
+    .expect("the default policy must support retuning")
+    .parameters()
+    .clone()
+}
 
 /// Registry every host links: the required default plus the routing modes
 /// ([`router_modes`]), without an optional policy catalog.
@@ -31,7 +47,7 @@ pub fn default_registry() -> RouterPluginRegistry {
 /// doesn't already provide. A host applies this to the catalog it installs, so `--router-mode`
 /// resolves however that catalog was built.
 pub fn with_defaults(registry: RouterPluginRegistry) -> RouterPluginRegistry {
-    let mut registry = registry.with_default_factory(two_tier_cost_fn_factory());
+    let mut registry = registry.with_default_factory(default_factory());
     router_modes::register_missing(&mut registry);
     registry
 }
@@ -47,7 +63,7 @@ use dynamo_kv_router::plugins::*;
 /// can shadow it. A later catalog that reuses one of these type names fails registration rather
 /// than overriding it.
 pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginRegistryError> {
-    default::register(registry)?;
+    linear::register(registry)?;
     // The router's built-in hints run under kvcr by default, so they register with it.
     registry.register_builtin_hint_policies()?;
     sticky_min_load::register(registry)?;

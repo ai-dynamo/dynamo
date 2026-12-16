@@ -3731,7 +3731,7 @@ mod tests {
     async fn selection_matches_frozen_frontend_trace() {
         let router = tracked_router_with_policy(
             "golden",
-            SelectionPolicySource::Factory(dynamo_router_policies::default_factory()),
+            SelectionPolicySource::Factory(dynamo_router_policies::linear_factory()),
         )
         .await;
         seed_golden_prefixes(&router).await;
@@ -4171,7 +4171,7 @@ mod tests {
             let constructions = Arc::clone(&constructions);
             Arc::new(move |context| {
                 constructions.fetch_add(1, Ordering::SeqCst);
-                dynamo_router_policies::default_policy(context.selection_config().clone(), "decode")
+                dynamo_router_policies::linear_policy(context.selection_config().clone(), "decode")
             })
         };
         let config = KvRouterConfig::default();

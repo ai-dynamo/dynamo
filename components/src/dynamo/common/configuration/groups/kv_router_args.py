@@ -30,6 +30,7 @@ from dynamo.common.configuration.utils import (
     add_negatable_bool_argument,
     nullable_float,
 )
+from dynamo.router.thresholds import DEFAULT_THRESHOLDS
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ _ROUTER_SETTINGS = (
 # Authoritative field list — used by kv_router_kwargs() to extract values.
 _KV_ROUTER_FIELDS: tuple[str, ...] = (
     *_ROUTER_SETTINGS,
+    *DEFAULT_THRESHOLDS,
     "overlap_score_weight",
     "overlap_score_credit",
     "overlap_score_credit_decay",
@@ -175,6 +177,9 @@ def _conditional_disagg_config_arg(value: str) -> dict[str, Any]:
 class KvRouterConfigBase(ConfigBase):
     """Mixin carrying the shared KvRouterConfig fields."""
 
+    cache_threshold: float = DEFAULT_THRESHOLDS["cache_threshold"]
+    balance_abs_threshold: float = DEFAULT_THRESHOLDS["balance_abs_threshold"]
+    balance_rel_threshold: float = DEFAULT_THRESHOLDS["balance_rel_threshold"]
     overlap_score_weight: Optional[float] = None
     overlap_score_credit: float
     overlap_score_credit_decay: float
@@ -353,6 +358,17 @@ class KvRouterArgGroup(ArgGroup):
             ),
             env=self.env,
         )
+        for name, default in DEFAULT_THRESHOLDS.items():
+            add_argument(
+                g,
+                flag_name=f"--router-{name.replace('_', '-')}",
+                env_var=f"DYN_ROUTER_{name.upper()}",
+                default=default,
+                help=f"Two-tier KV selection {name.replace('_', ' ')}.",
+                arg_type=float,
+                dest=name,
+                env=self.env,
+            )
         add_argument(
             g,
             flag_name="--router-kv-overlap-score-credit",

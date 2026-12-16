@@ -119,7 +119,7 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
         Ok(prepared)
     }
 
-    /// `copyable` counts toward the shared-cache credit; the default passes zero.
+    /// `copyable` counts toward the shared-cache credit; the linear preset passes zero.
     pub(super) fn score_worker(
         &self,
         prepared: &PreparedRequest,

@@ -19,7 +19,7 @@ Every replica admitted to a worker set must have the same model deployment card 
 
 When a worker set advertises `--router-mode kv`, restate every non-default setting that it needs. An omitted worker flag selects the shared default, not the Frontend's tuned value. This distinction matters most when the Frontend and workers receive different environment variables, such as separate Kubernetes services.
 
-For example, if the Frontend sets `--router-kv-overlap-score-credit 2.5` but a worker set advertises only `--router-mode kv`, the worker set uses the default overlap credit of `1.0`. If both processes inherit the same environment variable, they resolve to the same value. The Frontend logs the resolved configuration of each worker role when it activates the role's router: check the `Activating router` line for an aggregated or decode worker set and the `Activating prefill router` line for the prefill hop.
+For example, if the Frontend sets `--router-cache-threshold 0.75` but a worker set advertises only `--router-mode kv`, the worker set uses the default cache threshold of `0.5`. If both processes inherit the same environment variable, they resolve to the same value. The Frontend logs the resolved configuration of each worker role when it activates the role's router: check the `Activating router` line for an aggregated or decode worker set and the `Activating prefill router` line for the prefill hop.
 
 ### Worker-Set Admission and Succession
 
@@ -139,7 +139,7 @@ worker_selection:
 can run different policies. An omitted role falls back to the built-in selector; one role never
 inherits another role's selection. A bare string is a policy type from the table above with its
 default parameters. To tune a policy, write a mapping with `type` and `parameters` instead (see
-[Configure the Default Policy](#configure-the-default-policy)).
+[Configure the Linear Policy](#configure-the-linear-policy)).
 
 > [!NOTE]
 > Before v1.7, the YAML listed `instances` (each with a `name`, a `type`, and `parameters`) and each
@@ -155,14 +155,14 @@ The file selects each role's policy, so the frontend takes no `--router-mode`. T
 rejects a policy file passed with any `--router-mode` other than `kv`; `--router-mode kv` may
 still accompany one.
 
-#### Configure the Default Policy
+#### Configure the Linear Policy
 
-Set the default policy’s scoring parameters in the YAML passed to `--router-policy-config`:
+Set the linear policy’s scoring parameters in the YAML passed to `--router-policy-config`:
 
 ```yaml
 worker_selection:
   aggregated:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     parameters:
       overlap_score_credit: 1.0
       overlap_score_credit_decay: 0.0
@@ -175,7 +175,7 @@ worker_selection:
 Give `prefill` and `decode` their own `type` and `parameters` the same way when those pools need
 tuning; a role without a selection keeps the default selector with its flag-derived parameters.
 
-Explicit parameters take precedence over router flags and environment variables. Omitted parameters inherit their existing values or defaults. The default policy uses `shared_cache_multiplier: 0.5` when shared cache is enabled; an explicit `0` disables shared-cache credit. The default policy does not credit the blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints); select `kvcr`, which applies the same multiplier to them. Without shared cache the multiplier defaults to `0`, so set it to enable that credit. Roles omitted from `worker_selection` keep the default selector.
+Explicit parameters take precedence over router flags and environment variables. Omitted parameters inherit their existing values or defaults. The linear policy uses `shared_cache_multiplier: 0.5` when shared cache is enabled; an explicit `0` disables shared-cache credit. The linear policy does not credit the blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints); select `kvcr`, which applies the same multiplier to them. Without shared cache the multiplier defaults to `0`, so set it to enable that credit. Roles omitted from `worker_selection` keep the default selector.
 
 > [!WARNING]
 > The flags below and their environment variables are deprecated for removal in v1.7. They still work and emit a warning. Move their values into the policy’s `parameters` mapping.
@@ -189,7 +189,7 @@ Explicit parameters take precedence over router flags and environment variables.
 | `--shared-cache-multiplier` | `shared_cache_multiplier` |
 | `--router-temperature` | `router_temperature` |
 
-The host and disk cache-weight settings also affect cached-token estimates used for prefill load tracking and queue ordering, even with a custom selector. Configure these in the shared `router` section or with their existing flags. Set the same names in a default policy's `parameters` to change only that policy's scoring weights.
+The host and disk cache-weight settings also affect cached-token estimates used for prefill load tracking and queue ordering, even with a custom selector. Configure these in the shared `router` section or with their existing flags. Set the same names in the linear policy's `parameters` to change only that policy's scoring weights.
 
 #### Shared Router Settings
 
@@ -207,7 +207,7 @@ Values and defaults match the corresponding [frontend options](../../../../refer
 
 ##### Replace the Load-Aware Preset
 
-`--load-aware` and `DYN_ROUTER_LOAD_AWARE` are also deprecated for removal in v1.7. In the default-policy example above, set `overlap_score_credit: 0` and `shared_cache_multiplier: 0` under `parameters`. Both control only that policy's scoring. Add this section to the same file to preserve the old preset's tracking settings:
+`--load-aware` and `DYN_ROUTER_LOAD_AWARE` are also deprecated for removal in v1.7. In the linear policy example above, set `overlap_score_credit: 0` and `shared_cache_multiplier: 0` under `parameters`. Both control only that policy's scoring. Add this section to the same file to preserve the old preset's tracking settings:
 
 ```yaml
 router:
@@ -221,9 +221,17 @@ router:
   router_predicted_ttl_secs: null
 ```
 
-Start with `--router-mode kv --router-policy-config worker-selection.yaml`. The default policy then routes by load without requesting cache inputs.
+Start with `--router-mode kv --router-policy-config worker-selection.yaml`. The linear policy then routes by load without requesting cache inputs.
 
 #### Tune a Policy
+
+To tune the default selector at startup, use the following flags or environment variables on the process that supplies the router configuration.
+
+| Flag | Environment variable |
+|---|---|
+| `--router-cache-threshold` | `DYN_ROUTER_CACHE_THRESHOLD` |
+| `--router-balance-abs-threshold` | `DYN_ROUTER_BALANCE_ABS_THRESHOLD` |
+| `--router-balance-rel-threshold` | `DYN_ROUTER_BALANCE_REL_THRESHOLD` |
 
 A role's policy may carry a `parameters` mapping that the policy itself validates at startup.
 Omitting it keeps every default. Add any subset to tune it:
@@ -241,7 +249,7 @@ worker_selection:
 | Parameter | Default | Meaning |
 |---|---|---|
 | `cache_threshold` | `0.5` | Fraction of the request's blocks that must be cached, as weighted overlap, on the best worker before the cache tier applies. Compared strictly. Must be in `[0.0, 1.0]`. |
-| `balance_abs_threshold` | `32` | Minimum active-request spread before the load tier applies. |
+| `balance_abs_threshold` | `32` | Non-negative integer. The active-request spread must exceed this value. |
 | `balance_rel_threshold` | `1.1` | Minimum ratio of largest to smallest active-request count before the load tier applies. Must be at least `1.0`. |
 
 Both load gates must hold before the load tier displaces the cache tier. Parameters are validated at
@@ -249,6 +257,8 @@ startup, so an out-of-range value or an unknown key fails the process immediatel
 rather than being silently ignored. It selects the least-loaded worker once the active-request spread is greater than 32 and the
 largest count is more than 1.1 times the smallest; otherwise it prefers the worker holding the
 largest weighted overlap when that overlap covers more than 50% of the request's blocks.
+
+The load gates compare raw active-request counts. When choosing the least-loaded worker, the selector multiplies the projected count (active requests plus the incoming request) by the preferred-taint multiplier. This lets a preference distinguish idle workers. Plain disaggregated decode skips the cache tier.
 
 `dynamo-sticky-min-load` accepts two parameters:
 
@@ -761,7 +771,9 @@ For details on per-request agent hints (`priority`, `osl`, `speculative_prefill`
 
 ## Tuning Guidelines
 
-The default policy’s `overlap_score_credit` is the primary knob for cache reuse. It credits device-local prefix overlap against the prefill load and must be finite and nonnegative. Higher values steer requests toward workers with better cache overlap and reduce TTFT. Values above `1.0` can saturate the adjusted prefill contribution at zero, so use them deliberately: additional credit cannot make that contribution negative. Lower values distribute load more evenly and reduce ITL. The default of `1.0` is a reasonable starting point.
+For the default selector, [tune the cache and load thresholds](#tune-a-policy). Lower `cache_threshold` to favor smaller prefix matches, or lower both balance thresholds to divert traffic from busy workers sooner.
+
+For `dynamo-linear-cost-fn`, `overlap_score_credit` is the primary knob for cache reuse. It credits device-local prefix overlap against the prefill load and must be finite and nonnegative. Higher values steer requests toward workers with better cache overlap and reduce TTFT. Values above `1.0` can saturate the adjusted prefill contribution at zero, so use them deliberately: additional credit cannot make that contribution negative. Lower values distribute load more evenly and reduce ITL. The default of `1.0` is a reasonable starting point.
 
 Use `overlap_score_credit_decay` to reduce that device-local credit when a worker has more active prefill work than the least-loaded eligible worker. This helps prevent busy, cache-rich workers from repeatedly winning while newly autoscaled or lightly loaded workers receive too little traffic. The router normalizes the excess active prefill blocks by the incoming request size and multiplies the configured overlap credit by `1 / (1 + decay * normalized_excess)`. For example, a decay of `1` halves device credit at one request-equivalent of excess prefill load. Host, disk, and shared-cache credits are unchanged. This setting requires prefill-token tracking to have an effect and defaults to `0`.
 
@@ -815,9 +827,7 @@ off unless `DYN_ENABLE_FRONTEND_ADMIN_API=1` is set.
 
 ### Worker Selection
 
-The frontend admin API can update `dynamo-linear-cost-fn` scoring parameters without replacing the
-router's queue, KV index, or active request bookings. The two-tier default
-(`dynamo-two-tier-cost-fn`) does not support runtime scoring updates.
+The frontend admin API can update the three [two-tier thresholds](#tune-a-policy) or the linear policy's scoring parameters without replacing the queue, KV index, or active request bookings.
 The update replaces the scorer and picker between routing decisions. Requests that already
 have a selected worker keep that worker; subsequent selections, including queued requests,
 use the new parameters.
@@ -841,14 +851,14 @@ Use a returned `router_id` and revision in `PATCH /router_policy`:
   "router_id": "<router_id from GET>",
   "expected_revision": 0,
   "parameters": {
-    "overlap_score_credit": 1.5,
-    "prefill_load_scale": 2.0,
-    "router_temperature": 0.1
+    "cache_threshold": 0.75,
+    "balance_abs_threshold": 16,
+    "balance_rel_threshold": 1.5
   }
 }
 ```
 
-The default policy accepts the following finite, non-negative parameters:
+The linear policy accepts the following finite, non-negative parameters:
 `overlap_score_credit`, `overlap_score_credit_decay`, `prefill_load_scale`,
 `decode_active_request_weight`, `host_cache_hit_weight`, `disk_cache_hit_weight`,
 `shared_cache_multiplier`, and `router_temperature`. These change policy scoring only;
@@ -864,7 +874,7 @@ example, a policy initialized without cache inputs cannot enable cache-dependent
 runtime. Rebuild that router with cache inputs enabled first. Temporarily disabling a scoring
 term does not prevent restoring its startup value later.
 
-Any nonzero device, host, disk, or shared-cache scoring weight requires cache inputs. A
+For the linear policy, any nonzero device, host, disk, or shared-cache scoring weight requires cache inputs. A
 router that started with those inputs can set device credit to zero while keeping another
 cache tier's scoring weight active. A cache-free router rejects attempts to enable any of
 these weights, without advancing its revision. Under `kvcr`, a nonzero shared-cache multiplier

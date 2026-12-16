@@ -241,7 +241,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
 
 ### KV scoring and cache locality
 
-KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device and weighted host-pinned KV overlap). Tune its thresholds in [Tune a Policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy) or `--router-host-cache-hit-weight`. For the additive scoring weights below, select `dynamo-linear-cost-fn` via [policy parameters](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-default-policy) in `--router-policy-config`. Deprecated flags and their environment variables remain accepted until removal in v1.7.
+KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device and weighted host-pinned KV overlap). Tune its thresholds in [Tune a Policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy) or `--router-host-cache-hit-weight`. For the additive scoring weights below, select `dynamo-linear-cost-fn` via [policy parameters](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-linear-policy) in `--router-policy-config`. Deprecated flags and their environment variables remain accepted until removal in v1.7.
 
 <ParamField path="--load-aware / --no-load-aware" type="boolean" default="false">
   **Deprecated.** Use [policy parameters and explicit tracking settings](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#replace-the-load-aware-preset).
@@ -252,9 +252,9 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 </ParamField>
 
 <ParamField path="--router-kv-overlap-score-credit" type="float" default="1.0">
-  **Deprecated.** Set `overlap_score_credit` in the default policy parameters.
+  **Deprecated.** Set `overlap_score_credit` in the linear policy parameters.
 
-  Credit multiplier for device-local prefix overlap. The value must be finite and nonnegative. Cache setup follows the policy’s input requirements; the default policy skips cache inputs at zero overlap credit.
+  Credit multiplier for device-local prefix overlap. The value must be finite and nonnegative. Cache setup follows the policy’s input requirements; the linear policy skips cache inputs at zero overlap credit.
   Values greater than `1.0` give device overlap extra credit, but adjusted prefill cost is
   clamped at zero. See [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tuning-guidelines).
 
@@ -262,7 +262,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 </ParamField>
 
 <ParamField path="--router-kv-overlap-score-credit-decay" type="float" default="0.0">
-  **Deprecated.** Set `overlap_score_credit_decay` in the default policy parameters.
+  **Deprecated.** Set `overlap_score_credit_decay` in the linear policy parameters.
 
   Decay rate for device-local overlap credit as active prefill load rises above the least-loaded
   eligible worker. `0` disables decay; `1` halves the credit at one request-equivalent of excess
@@ -272,7 +272,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 </ParamField>
 
 <ParamField path="--router-prefill-load-scale" type="float" default="1.0">
-  **Deprecated.** Set `prefill_load_scale` in the default policy parameters.
+  **Deprecated.** Set `prefill_load_scale` in the linear policy parameters.
 
   Scale applied to adjusted prompt-side prefill load after overlap and lower-tier cache-hit credits
   are subtracted. The minimum is `0.0`; there is no hard maximum.
@@ -293,7 +293,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 </ParamField>
 
 <ParamField path="--shared-cache-multiplier" type="float">
-  **Deprecated.** Set `shared_cache_multiplier` in the default policy parameters. The policy defaults to `0.5` when shared cache is enabled.
+  **Deprecated.** Set `shared_cache_multiplier` in the linear policy parameters. The policy defaults to `0.5` when shared cache is enabled.
 
   **Experimental.** Credit multiplier from `0.0` through `1.0` for external shared-cache hits.
 
@@ -309,7 +309,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 </ParamField>
 
 <ParamField path="--router-temperature" type="float" default="0.0">
-  **Deprecated.** Set `router_temperature` in the default policy parameters.
+  **Deprecated.** Set `router_temperature` in the linear policy parameters.
 
   Softmax temperature for normalized worker sampling. `0` selects the lowest-cost worker
   deterministically; higher values add randomness.
@@ -409,7 +409,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 </ParamField>
 
 <ParamField path="--router-decode-active-request-weight" type="float" default="0.0">
-  **Deprecated.** Set `decode_active_request_weight` in the default policy parameters.
+  **Deprecated.** Set `decode_active_request_weight` in the linear policy parameters.
 
   **Experimental.** Finite, nonnegative block-equivalent decode cost added for each active request on
   a candidate worker. Tune this value only when decode step latency depends materially on active batch
