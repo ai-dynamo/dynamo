@@ -178,7 +178,6 @@ impl StickyMinLoadPicker {
         }
     }
 
-    /// Bind `key` to `worker` as of `now`, replacing its previous binding.
     fn bind(&mut self, key: u64, worker: WorkerWithDpRank, now: Instant) {
         let previous = self.bindings.insert(
             key,
