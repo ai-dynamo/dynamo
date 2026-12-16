@@ -15,6 +15,7 @@ use dynamo_global_router::affinity::{
     InMemoryAffinityStore, SessionAffinity, StoreBackedSessionAffinity,
 };
 use dynamo_global_router_store_dynamodb::DynamoDbAffinityStore;
+use dynamo_global_router_store_redis::RedisAffinityStore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -23,6 +24,7 @@ enum Store {
     #[default]
     Memory,
     Dynamodb,
+    Redis,
 }
 
 #[derive(Args)]
@@ -35,11 +37,11 @@ pub(crate) struct AffinityArgs {
         default_value = "memory"
     )]
     store: Store,
-    /// Shared deployment/tenant scope; required for DynamoDB. Never derived from client headers.
+    /// Shared deployment/tenant scope; required for a remote store. Never derived from client headers.
     #[arg(
         long = "affinity-scope",
         env = "DYN_GLOBAL_AFFINITY_SCOPE",
-        required_if_eq("store", "dynamodb")
+        required_if_eq_any([("store", "dynamodb"), ("store", "redis")])
     )]
     scope: Option<String>,
     /// Stable namespace for compatible affinity policies, shared across router replicas.
@@ -88,11 +90,28 @@ pub(crate) struct AffinityArgs {
     /// Strong reads within the contacted region; does not provide global consistency on MREC.
     #[arg(long = "affinity-consistent-reads", env = "DYN_GLOBAL_AFFINITY_CONSISTENT_READS", default_value_t = true, action = clap::ArgAction::Set)]
     consistent_reads: bool,
+    /// Redis primary URL (redis:// or rediss://).
+    #[arg(
+        long = "affinity-redis-url",
+        env = "DYN_GLOBAL_AFFINITY_REDIS_URL",
+        hide_env_values = true,
+        required_if_eq("store", "redis")
+    )]
+    redis_url: Option<String>,
 }
 
 impl AffinityArgs {
-    pub(crate) fn uses_dynamodb(&self) -> bool {
-        self.store == Store::Dynamodb
+    pub(crate) fn validate(&self, affinity_enabled: bool) -> Result<()> {
+        if !affinity_enabled && self.store != Store::Memory {
+            bail!(
+                "--affinity-store {} requires --router-policy affinity",
+                self.store.to_possible_value().unwrap().get_name()
+            );
+        }
+        if self.store != Store::Redis && self.redis_url.is_some() {
+            bail!("--affinity-redis-url requires --affinity-store redis");
+        }
+        Ok(())
     }
 
     /// The configured affinity mechanism, its selector configuration, and the
@@ -119,7 +138,7 @@ impl AffinityArgs {
         let store: Arc<dyn AffinityStore> = match self.store {
             Store::Memory => {
                 let store = Arc::new(InMemoryAffinityStore::default());
-                tokio::spawn(sweep_pins(store.clone(), shutdown));
+                tokio::spawn(sweep_pins(store.clone(), shutdown.clone()));
                 store
             }
             Store::Dynamodb => {
@@ -157,29 +176,35 @@ impl AffinityArgs {
                     }
                     client = client.endpoint_url(endpoint.as_str());
                 }
-                let store: Arc<dyn AffinityStore> = Arc::new(DynamoDbAffinityStore::new(
+                Arc::new(DynamoDbAffinityStore::new(
                     aws_sdk_dynamodb::Client::from_conf(client.build()),
                     table,
                     self.consistent_reads,
-                )?);
-                // The memory store is already memory, so only a remote store
-                // is worth a cache. A hit skips the network round trip
-                // entirely; a stale entry costs one conditional-write
-                // conflict, which the selector's retry reads through.
-                match self.cache_ttl_ms {
-                    0 => store,
-                    ttl_ms => {
-                        let cache = Arc::new(CachedAffinityStore::with_stats(
-                            store,
-                            Duration::from_millis(ttl_ms),
-                            self.cache_entries,
-                            metrics.cache.clone(),
-                        )?);
-                        tokio::spawn(sweep_cache(cache.clone(), shutdown));
-                        cache
-                    }
-                }
+                )?)
             }
+            Store::Redis => {
+                self.scope
+                    .as_ref()
+                    .context("--affinity-scope is required for Redis")?;
+                let url = self
+                    .redis_url
+                    .as_deref()
+                    .context("--affinity-redis-url is required")?;
+                Arc::new(RedisAffinityStore::new(url, config.timeout)?)
+            }
+        };
+        // Remote stores share the same read-through cache and conflict handling.
+        let store = if self.store != Store::Memory && self.cache_ttl_ms > 0 {
+            let cache = Arc::new(CachedAffinityStore::with_stats(
+                store,
+                Duration::from_millis(self.cache_ttl_ms),
+                self.cache_entries,
+                metrics.cache.clone(),
+            )?);
+            tokio::spawn(sweep_cache(cache.clone(), shutdown));
+            cache
+        } else {
+            store
         };
         Ok((
             Arc::new(StoreBackedSessionAffinity::with_stats(

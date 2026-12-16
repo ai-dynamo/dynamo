@@ -26,10 +26,13 @@ aws-config = { workspace = true }
 aws-sdk-dynamodb = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
-clap = { version = "4.5.49", features = ["derive"] }
+clap = { version = "4.5.49", features = ["derive", "env"] }
 futures = { workspace = true }
 k8s-openapi = { workspace = true }
 kube = { workspace = true }
+redis = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -42,3 +45,4 @@ dynamo-global-discovery-client = { path = "../discovery-client" }
 
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+uuid = { workspace = true }

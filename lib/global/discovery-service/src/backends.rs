@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Implementations of [`crate::pool_discovery`], one module per
-//! backend: registrations kept in memory or in DynamoDB, and the
+//! backend: registrations kept in memory, DynamoDB, or Redis, and the
 //! EndpointSlices that MCS imports. [`clock`] is the wall clock that the
 //! DynamoDB backend decides leases on.
 
@@ -10,6 +10,7 @@ pub mod clock;
 pub mod dynamodb;
 pub mod kubernetes;
 pub mod memory;
+pub mod redis;
 pub mod registered;
 pub mod routers;
 mod stream;

@@ -67,9 +67,31 @@ clients ignore the field. New clients accept older services that omit it as comp
 - `dynamodb`: in a DynamoDB table, so any number of replicas serve the same pools, and a restart loses
   nothing. As with `memory`, `complete` is `false` for one lease after a replica starts. A Global
   Table extends it across regions.
+- `redis`: in a shared Redis 7.4+ primary. Redis expires each registration when its lease ends.
+  All service replicas for one deployment use the same Redis database and namespace.
 
 The DynamoDB design (item layout, leases, multi-region behavior, errors) is in
 [`docs/dynamodb-store.md`](docs/dynamodb-store.md).
+
+### Redis
+
+Set `DYN_GLOBAL_DISCOVERY_REDIS_URL` to a `redis://` or `rediss://` primary URL.
+The URL can include Redis ACL credentials and a database number. Run the service with:
+
+```bash
+global-discovery-service --registration-storage redis --redis-namespace production \
+  --router-discovery registrations
+```
+
+`--redis-url` also accepts the URL. `--redis-namespace` defaults to `default`. Give each
+deployment a distinct namespace if it uses the same Redis database. Omit
+`--router-discovery registrations` when using static routers or Kubernetes discovery.
+In MCS and Karmada modes, Redis stores pool registrations and Kubernetes supplies endpoints.
+
+Discovery watches poll Redis every `--redis-poll-interval-secs` (default 1). New replicas and
+replicas recovering from a Redis error report incomplete lists for one lease. Redis retains
+a router incarnation's endpoint for seven days after its last heartbeat to prevent the same
+ID from registering a different endpoint. Use an endpoint that routes to the Redis primary.
 
 ## Build and test
 
@@ -87,6 +109,14 @@ accepts with any value:
 export GDS_TEST_DYNAMODB_ENDPOINT=http://localhost:8000
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
 cargo test -p dynamo-global-discovery-service
+```
+
+To exercise Redis leases, cross-replica visibility, and endpoint fencing, run against a local
+Redis 7.4+ instance:
+
+```bash
+GLOBAL_ROUTER_TEST_REDIS_URL=redis://127.0.0.1:6379 \
+  cargo test -p dynamo-global-discovery-service --lib backends::redis:: -- --ignored
 ```
 
 Run the service against the memory store with one router replica:
