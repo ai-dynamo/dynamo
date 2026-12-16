@@ -1175,7 +1175,10 @@ fn first_reasoning_marker_outside_call(
     framing: ArgumentFraming,
 ) -> anyhow::Result<Option<usize>> {
     let mut parser = entry.create(tools)?;
-    parser.initialize_request(UnifiedParserInit::default())?;
+    parser.initialize_request(UnifiedParserInit {
+        starting_state: UnifiedParserStartingState::Reasoning,
+        ..Default::default()
+    })?;
     apply_argument_framing(entry, parser.as_mut(), framing)?;
     let markers: Vec<_> = [opener, closer]
         .into_iter()
@@ -1185,18 +1188,18 @@ fn first_reasoning_marker_outside_call(
     let mut output = UnifiedParserOutput::default();
     let mut error = None;
     let mut inspect = |at| {
-        if error.is_some()
-            || !markers
-                .iter()
-                .any(|marker| content[at..].starts_with(marker))
-        {
+        if error.is_some() || at < cursor {
             return None;
         }
-        if let Err(failure) = parser.parse_into(&content[cursor..at], &mut output) {
+        let marker = markers
+            .iter()
+            .find(|marker| content[at..].starts_with(*marker))?;
+        let end = at + marker.len();
+        if let Err(failure) = parser.parse_into(&content[cursor..end], &mut output) {
             error = Some(failure);
             return None;
         }
-        cursor = at;
+        cursor = end;
         output.events.clear();
         (!parser.has_pending_native_tool_call()).then_some(at)
     };
@@ -5134,7 +5137,12 @@ where
                     };
                     let mut probe = undecided_guided_prefix.remove(&original.index).unwrap_or_default();
                     probe.push(text);
-                    let probe_decision = if prefill == UnifiedParserStartingState::None {
+                    let probe_decision = if original.finish_reason.is_some()
+                        && policy.bare_json_answer(family, &guided_tool_constraint)
+                        && matches!(StructuredJsonDocument::default().scan(&probe.text), JsonDocumentScan::Open)
+                    {
+                        Some(UnifiedParserStartingState::Response)
+                    } else if prefill == UnifiedParserStartingState::None {
                         // Without a prompt-opened channel, non-JSON may contain an explicit
                         // reasoning opener. Let the native parser recognize it.
                         probe.unopened_channel_decision(family, original.finish_reason.is_some())
@@ -7663,7 +7671,7 @@ pub(crate) mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&parsed.tool_calls[0].function.arguments)
                 .unwrap(),
-            serde_json::json!({"city":"<|think:end|>"})
+            serde_json::json!({"city":"\"<|think:end|>\""})
         );
 
         for family in ["solar_empty_opener", "solar_empty_marker_pair"] {
