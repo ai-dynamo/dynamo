@@ -884,6 +884,10 @@ async fn prefill_sends_neutral_sampling_explicitly() {
     for prefill in &shared.prefill_requests {
         assert_eq!(prefill.sampling.as_ref().unwrap().min_p, Some(0.0));
         assert_eq!(
+            prefill.decoding.as_ref().unwrap().presence_penalty,
+            Some(0.0)
+        );
+        assert_eq!(
             prefill.decoding.as_ref().unwrap().repetition_penalty,
             Some(1.0)
         );

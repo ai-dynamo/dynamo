@@ -82,7 +82,7 @@ pub(crate) fn build_request(request: PrefillRequest) -> Result<pb::GenerateReque
             seed: request.seed,
         }),
         decoding: Some(pb::DecodingParameters {
-            presence_penalty: request.presence_penalty,
+            presence_penalty: Some(request.presence_penalty.unwrap_or(0.0)),
             repetition_penalty: Some(request.repetition_penalty.unwrap_or(1.0)),
             ..Default::default()
         }),
