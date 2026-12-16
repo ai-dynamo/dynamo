@@ -11,8 +11,9 @@
 //! the lower-tier continuation index with its per-tier registry, the ingest backend
 //! (`backend`, `lookup`, `recording`, `session_updates`), the session prefix index, the
 //! request-plane DTOs (`api`), explicit identity material (`identity`), and its configuration
-//! slice (`config`). `lib/router/kv-router` re-exports every item here at its old path and keeps the
-//! HTTP, ZMQ, peer-recovery, and Prometheus adapters.
+//! slice (`config`). `lib/router/kv-router` re-exports retained paths in the supported public 1.7 Rust API
+//! and keeps the HTTP, ZMQ, peer-recovery, and Prometheus adapters. The release notes' **Removed**
+//! table lists the old paths that no longer resolve; the README describes the `HashInput` exception.
 //!
 //! Depends only on `dynamo-router-protocol`, `dynamo-kv-events`, `dynamo-kv-hashing`, and
 //! `dynamo-tokens`. It
