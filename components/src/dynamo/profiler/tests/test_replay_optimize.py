@@ -1199,6 +1199,51 @@ def test_evaluate_agg_state_prefers_normalized_metrics_over_report_payload() -> 
     assert record["violation_penalty"] == 0.0
 
 
+def _policy_config_path(router_config: KvRouterConfig) -> str | None:
+    return json.loads(router_config.to_json())["router_policy_config"]
+
+
+@pytest.mark.parametrize(
+    "base_router_config",
+    [None, {}, {"router_policy_config": None}],
+    ids=["no-base-config", "absent-key", "null-path"],
+)
+def test_build_router_config_pins_linear_policy_without_a_policy_path(
+    base_router_config,
+) -> None:
+    router_config = replay_optimize._build_router_config(base_router_config, 0.5, 2.0)
+
+    assert _policy_config_path(router_config) == str(
+        Path(replay_optimize.engine_args.__file__).with_name("linear.yaml")
+    )
+    assert router_config.overlap_score_credit == 0.5
+    assert router_config.prefill_load_scale == 2.0
+
+
+def test_build_router_config_pins_linear_policy_after_a_to_json_round_trip() -> None:
+    base_router_config = json.loads(KvRouterConfig().to_json())
+    assert base_router_config["router_policy_config"] is None
+
+    router_config = replay_optimize._build_router_config(base_router_config, 0.5, 2.0)
+
+    assert _policy_config_path(router_config) == str(
+        Path(replay_optimize.engine_args.__file__).with_name("linear.yaml")
+    )
+
+
+def test_build_router_config_keeps_an_explicit_policy_path(tmp_path) -> None:
+    user_policy = tmp_path / "policy.yaml"
+    user_policy.write_text("worker_selection:\n  aggregated: default\n")
+
+    router_config = replay_optimize._build_router_config(
+        {"router_policy_config": str(user_policy)}, 0.5, 2.0
+    )
+
+    assert _policy_config_path(router_config) == str(user_policy)
+    assert router_config.overlap_score_credit == 0.5
+    assert router_config.prefill_load_scale == 2.0
+
+
 def test_kv_router_config_validates_amplified_overlap_credit() -> None:
     config = KvRouterConfig(overlap_score_credit=1.1)
 

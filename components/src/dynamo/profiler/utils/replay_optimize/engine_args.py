@@ -69,9 +69,10 @@ def _build_router_config(
 ) -> KvRouterConfig:
     # This optimizer explicitly sweeps the linear policy's two coefficients.
     config = dict(base_router_config or {})
-    config.setdefault(
-        "router_policy_config", str(Path(__file__).with_name("linear.yaml"))
-    )
+    # KvRouterConfig.to_json() writes the unset path as null, so an absent key
+    # and a null one both mean that the caller selected no policy file.
+    if config.get("router_policy_config") is None:
+        config["router_policy_config"] = str(Path(__file__).with_name("linear.yaml"))
     router_config = KvRouterConfig.from_json(json.dumps(config))
     router_config.overlap_score_credit = overlap_score_credit
     router_config.prefill_load_scale = prefill_load_scale
