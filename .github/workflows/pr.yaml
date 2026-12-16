@@ -277,7 +277,8 @@ jobs:
       needs.changed-files.outputs.snapshot_sglang == 'true' ||
       needs.changed-files.outputs.snapshot_trtllm == 'true'
     name: Operator
-    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && 'stg-builder-untrusted-v1' || 'dynamo-cpu-4gi-amd64' }}
+    # TEST ONLY: the untrusted case runs on the staging trusted runner, to check that it is rejected.
+    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && 'stg-tester-trusted-amd-v2' || 'dynamo-cpu-4gi-amd64' }}
     env:
       BUILDKIT_NAMESPACE: ${{ needs.changed-files.outputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
       ECR_REPOSITORY: ${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}
@@ -352,7 +353,8 @@ jobs:
     needs: changed-files
     if: needs.changed-files.outputs.power_agent == 'true'
     name: Power Agent
-    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && 'stg-builder-untrusted-v1' || 'dynamo-cpu-4gi-amd64' }}
+    # TEST ONLY: the untrusted case runs on the staging trusted runner, to check that it is rejected.
+    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && 'stg-tester-trusted-amd-v2' || 'dynamo-cpu-4gi-amd64' }}
     env:
       BUILDKIT_NAMESPACE: ${{ needs.changed-files.outputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
       ECR_REPOSITORY: ${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}
@@ -1123,7 +1125,8 @@ jobs:
       fail-fast: false
       matrix:
         platform: [amd64, arm64]
-    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && (matrix.platform == 'amd64' && 'stg-tester-untrusted-amd-v2' || 'stg-tester-untrusted-arm-v2') || (matrix.platform == 'amd64' && 'prod-tester-amd-v2' || 'prod-tester-arm-v2') }}
+    # TEST ONLY: the untrusted case runs on the staging trusted runner, to check that it is rejected.
+    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && 'stg-tester-trusted-amd-v2' || (matrix.platform == 'amd64' && 'prod-tester-amd-v2' || 'prod-tester-arm-v2') }}
     container:
       image: 210086341041.dkr.ecr.us-west-2.amazonaws.com/${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}:${{ github.sha }}-${{ needs.frontend-build.outputs.target_tag_plain }}
       env:

@@ -195,7 +195,8 @@ jobs:
     name: ${{ inputs.test_type }} ${{ matrix.cuda_version == '' && 'cpu' || format('cuda{0}', matrix.cuda_version) }}, ${{ matrix.platform }}
     # Untrusted runs select a runner by scale set name: GPU when the caller asks for
     # GPU labels, CPU otherwise.
-    runs-on: ${{ inputs.untrusted == 'true' && (matrix.platform == 'amd64' && (inputs.amd_runner_labels != '' && (contains(inputs.amd_runner_labels, 'gpu-2') && 'stg-tester-untrusted-amd-gpu-2-v2' || 'stg-tester-untrusted-amd-gpu-v2') || 'stg-tester-untrusted-amd-v2') || 'stg-tester-untrusted-arm-v2') || (matrix.platform == 'amd64' && (inputs.amd_runner_labels != '' && fromJson(inputs.amd_runner_labels) || inputs.amd_runner) || 'prod-tester-arm-v2') }}
+    # TEST ONLY: the untrusted case runs on the staging trusted runner, to check that it is rejected.
+    runs-on: ${{ inputs.untrusted == 'true' && 'stg-tester-trusted-amd-v2' || (matrix.platform == 'amd64' && (inputs.amd_runner_labels != '' && fromJson(inputs.amd_runner_labels) || inputs.amd_runner) || 'prod-tester-arm-v2') }}
     container:
       image: ${{ inputs.untrusted == 'true' && '210086341041.dkr.ecr.us-west-2.amazonaws.com/ai-dynamo/dynamo-untrusted' || '210086341041.dkr.ecr.us-west-2.amazonaws.com/ai-dynamo/dynamo' }}:${{ inputs.source_ref != '' && inputs.source_ref || github.sha }}-${{ inputs.target_tag_plain }}${{ (matrix.cuda_version != '' && !startsWith(matrix.cuda_version, '13.')) && format('-cuda{0}', startsWith(matrix.cuda_version, '12.') && '12' || matrix.cuda_version) || '' }}${{ inputs.image_tag_suffix }}-test
       env:

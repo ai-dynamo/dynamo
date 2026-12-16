@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# TEST ONLY. Delete before merging.
+#
+# Checks that the staging trusted runner pool admits a pull request run only
+# when the trusted environment was approved. The runner job starts after both
+# gates finish and always targets the trusted pool.
+#   - trusted approved:   the job runs.
+#   - untrusted approved: admission rejects the job during set up.
+name: Trusted pool admission (test)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  trust-gate-trusted:
+    runs-on: ubuntu-24.04
+    environment: trusted
+    continue-on-error: true
+    steps:
+      - run: echo "trusted gate finished"
+  trust-gate-untrusted:
+    runs-on: ubuntu-24.04
+    environment: untrusted
+    continue-on-error: true
+    steps:
+      - run: echo "untrusted gate finished"
+  trusted-runner:
+    needs: [trust-gate-trusted, trust-gate-untrusted]
+    if: ${{ !cancelled() }}
+    runs-on: stg-tester-trusted-amd-v2
+    timeout-minutes: 10
+    steps:
+      - run: echo "ran on the trusted pool"
