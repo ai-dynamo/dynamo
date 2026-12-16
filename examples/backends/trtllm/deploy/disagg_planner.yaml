@@ -22,8 +22,6 @@ spec:
           - kv
           - --router-kv-overlap-score-credit
           - "0.0"
-          - --router-temperature
-          - "0.0"
           - --no-kv-events
           command:
           - python3

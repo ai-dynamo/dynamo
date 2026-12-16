@@ -275,12 +275,42 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
 
 ### KV scoring and cache locality
 
-KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device and weighted host-pinned KV overlap). Tune its thresholds in [Tune a Policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy) or `--router-host-cache-hit-weight`. For the additive scoring weights below, select `dynamo-linear-cost-fn` via [policy parameters](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-linear-policy) in `--router-policy-config`. Deprecated flags and their environment variables remain accepted until removal in v1.7.
+KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device and weighted host-pinned KV overlap). Tune it with the three threshold flags below and `--router-host-cache-hit-weight`; see [Tune a Policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy). The additive scoring weights below change worker selection only under `dynamo-linear-cost-fn` or `kvcr`, selected in `--router-policy-config`; set them as [policy parameters](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-linear-policy). The default policy ignores them, except that an overlap credit of `0` turns its cache inputs off. Deprecated flags and their environment variables are still accepted and will be removed in a future release.
+
+<ParamField path="--router-cache-threshold" type="float" default="0.5">
+  Cache gate of the default policy. Unless both load gates are exceeded, the request goes to the
+  least-loaded of the workers with the largest weighted KV overlap, provided that overlap is strictly
+  greater than this fraction of the request's blocks. The value is from `0.0` through `1.0`. A role
+  that names `dynamo-two-tier-cost-fn` in the policy file uses this value when its `parameters` omit
+  `cache_threshold`. See [Default policy parameters](#default-policy-parameters).
+
+  Environment variable: `DYN_ROUTER_CACHE_THRESHOLD`
+</ParamField>
+
+<ParamField path="--router-balance-abs-threshold" type="integer" default="32">
+  Absolute load gate of the default policy. The request goes to the least-loaded worker, whatever
+  the KV overlap, only when the active-request spread between the busiest and the least busy worker
+  is greater than this value and `--router-balance-rel-threshold` is exceeded too. The value is a
+  non-negative integer. A role that names `dynamo-two-tier-cost-fn` in the policy file uses this
+  value when its `parameters` omit `balance_abs_threshold`.
+
+  Environment variable: `DYN_ROUTER_BALANCE_ABS_THRESHOLD`
+</ParamField>
+
+<ParamField path="--router-balance-rel-threshold" type="float" default="1.1">
+  Relative load gate of the default policy. The request goes to the least-loaded worker, whatever
+  the KV overlap, only when the largest active-request count is greater than this multiple of the
+  smallest and `--router-balance-abs-threshold` is exceeded too. The value is at least `1.0`. A role
+  that names `dynamo-two-tier-cost-fn` in the policy file uses this value when its `parameters` omit
+  `balance_rel_threshold`.
+
+  Environment variable: `DYN_ROUTER_BALANCE_REL_THRESHOLD`
+</ParamField>
 
 <ParamField path="--load-aware / --no-load-aware" type="boolean" default="false">
   **Deprecated.** Use [policy parameters and explicit tracking settings](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#replace-the-load-aware-preset).
 
-  Preset for KV load-aware routing; implies `--router-mode kv`. Disables device-cache credit, KV event consumption, and remote/shared cache indexers. The worker-selection policy's `CACHE` declaration still controls local approximate indexing.
+  Preset for KV load-aware routing; implies `--router-mode kv`. Disables device-cache credit, KV event consumption, and remote/shared cache indexers. The worker-selection policy's `CACHE` declaration still controls local approximate indexing. With device-cache credit at `0`, the default policy takes no cache inputs and routes on active requests only.
 
   Environment variable: `DYN_ROUTER_LOAD_AWARE`
 </ParamField>
@@ -288,9 +318,11 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 <ParamField path="--router-kv-overlap-score-credit" type="float" default="1.0">
   **Deprecated.** Set `overlap_score_credit` in the linear policy parameters.
 
-  Credit multiplier for device-local prefix overlap. The value must be finite and nonnegative. Cache setup follows the policy’s input requirements; the linear policy skips cache inputs at zero overlap credit.
+  Credit multiplier for device-local prefix overlap under `dynamo-linear-cost-fn` and `kvcr`. The value must be finite and nonnegative.
   Values greater than `1.0` give device overlap extra credit, but adjusted prefill cost is
-  clamped at zero. See [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tuning-guidelines).
+  clamped at zero. The default policy ignores the value, except at `0`: it then takes no cache inputs
+  and routes on active requests only. Cache setup follows the policy’s input requirements; the linear
+  policy also skips cache inputs at zero overlap credit. See [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tuning-guidelines).
 
   Environment variable: `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT`
 </ParamField>
@@ -298,6 +330,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 <ParamField path="--router-kv-overlap-score-credit-decay" type="float" default="0.0">
   **Deprecated.** Set `overlap_score_credit_decay` in the linear policy parameters.
 
+  Applies only under `dynamo-linear-cost-fn` and `kvcr`; the default policy ignores it.
   Decay rate for device-local overlap credit as active prefill load rises above the least-loaded
   eligible worker. Device credit is multiplied by `1 / (1 + decay * normalized_excess)`, where the
   excess is per request size. `0` disables decay; `1` halves the credit at one request-equivalent of
@@ -310,6 +343,7 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 <ParamField path="--router-prefill-load-scale" type="float" default="1.0">
   **Deprecated.** Set `prefill_load_scale` in the linear policy parameters.
 
+  Applies only under `dynamo-linear-cost-fn` and `kvcr`; the default policy ignores it.
   Scale applied to adjusted prompt-side prefill load after overlap and lower-tier cache-hit credits
   are subtracted. The minimum is `0.0`; there is no hard maximum. The older
   `--router-kv-overlap-score-weight` and `--kv-overlap-score-weight` aliases (`DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT`
@@ -322,7 +356,8 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 <ParamField path="--router-host-cache-hit-weight" type="float" default="0.75">
   Credit multiplier from `0.0` through `1.0` for host-pinned, CPU-tier prefix-cache hits, for
   backends with a lower tier through a KV connector, such as vLLM's `OffloadingConnector`. A full
-  prefix in CPU memory earns `host_cache_hit_weight * matched_blocks`. This weight and the disk weight
+  prefix in CPU memory earns `host_cache_hit_weight * matched_blocks`. The default policy and the
+  linear policies both read this weight. This weight and the disk weight
   also feed the cached-token estimates used for prefill load and queue order, even with a custom
   selector.
 
@@ -330,7 +365,10 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 </ParamField>
 
 <ParamField path="--router-disk-cache-hit-weight" type="float" default="0.25">
-  Credit multiplier from `0.0` through `1.0` for disk or other lower-tier prefix-cache hits.
+  Credit multiplier from `0.0` through `1.0` for disk or other lower-tier prefix-cache hits. It
+  changes worker selection only under `dynamo-linear-cost-fn` and `kvcr`: the default policy counts
+  no disk blocks when it picks a worker. It still feeds the cached-token estimates described under
+  `--router-host-cache-hit-weight`.
 
   Environment variable: `DYN_ROUTER_DISK_CACHE_HIT_WEIGHT`
 </ParamField>
@@ -340,13 +378,15 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
 
   **Experimental.** Credit multiplier from `0.0` through `1.0` for external shared-cache hits. An explicit `0` turns
   shared-cache credit off. The linear policy does not credit blocks a worker could fetch from a
-  peer; select `kvcr` for that.
+  peer; select `kvcr` for that. Applies only under `dynamo-linear-cost-fn` and `kvcr`; the default
+  policy gives shared-cache hits no credit and ignores it.
 
   Environment variable: `DYN_SHARED_CACHE_MULTIPLIER`
 </ParamField>
 
 <ParamField path="--shared-cache-type" type="string" default="none">
-  **Experimental.** External shared KV-cache implementation.
+  **Experimental.** External shared KV-cache implementation. Shared-cache hits earn routing credit
+  only under `dynamo-linear-cost-fn` and `kvcr`; the default policy gives them none.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>none</Badge> <Badge intent="note" minimal>hicache</Badge></span>
 
@@ -357,7 +397,8 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
   **Deprecated.** Set `router_temperature` in the linear policy parameters.
 
   Softmax temperature for normalized worker sampling. `0` selects the lowest-cost worker
-  deterministically; higher values add randomness.
+  deterministically; higher values add randomness. Applies only under `dynamo-linear-cost-fn` and
+  `kvcr`; the default policy ignores it and samples uniformly among tied workers.
 
   Environment variable: `DYN_ROUTER_TEMPERATURE`
 </ParamField>
@@ -489,7 +530,8 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
   **Experimental.** Finite, nonnegative block-equivalent decode cost added for each active request on
   a candidate worker; `32` makes four requests cost as much as 128 decode blocks. Tune this value only
   when decode step latency depends materially on active batch size, such as near a compute-bound
-  roofline in some MLA or MTP setups; it can hurt when decode is memory-bound. Start small.
+  roofline in some MLA or MTP setups; it can hurt when decode is memory-bound. Start small. Applies
+  only under `dynamo-linear-cost-fn` and `kvcr`; the default policy ignores it.
 
   Environment variable: `DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT`
 </ParamField>
@@ -669,6 +711,8 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | `balance_abs_threshold` | `32` | `--router-balance-abs-threshold` | `DYN_ROUTER_BALANCE_ABS_THRESHOLD` |
 | `balance_rel_threshold` | `1.1` | `--router-balance-rel-threshold` | `DYN_ROUTER_BALANCE_REL_THRESHOLD` |
 
+The flags and environment variables, and the Python `KvRouterConfig` arguments with the parameter names, set the thresholds for every role that runs the default policy. A role that names `dynamo-two-tier-cost-fn` runs the same policy: a key its `parameters` omit takes the value set here, and a key it sets wins. Meanings and bounds are in [Two-tier and sticky parameters](#two-tier-and-sticky-parameters). To change the thresholds without a restart, see [Router policy updates](#router-policy-updates).
+
 #### Linear policy parameters
 
 `dynamo-linear-cost-fn` and `kvcr` take these parameters. Values must be finite and non-negative. Explicit parameters win over flags and environment variables.
@@ -694,12 +738,12 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | Policy | Parameter | Default | Meaning |
 |---|---|---|---|
 | `dynamo-two-tier-cost-fn` | `cache_threshold` | `0.5` | Fraction, `[0.0, 1.0]`, of the request's blocks that must be cached, as weighted overlap, on the best worker before the cache tier applies. Compared strictly. |
-| `dynamo-two-tier-cost-fn` | `balance_abs_threshold` | `32` | The load tier applies only when the spread in active requests is greater than this. |
+| `dynamo-two-tier-cost-fn` | `balance_abs_threshold` | `32` | The load tier applies only when the spread in active requests is greater than this. A non-negative integer. |
 | `dynamo-two-tier-cost-fn` | `balance_rel_threshold` | `1.1` | The load tier also needs the largest active-request count to be greater than this ratio, at least `1.0`, times the smallest. |
 | `dynamo-sticky-min-load` | `max_idle_secs` | `14400` | Seconds, greater than `0`, a binding can go unused before it is dropped. |
 | `dynamo-sticky-min-load` | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
 
-Both two-tier load gates must hold before load wins over cache. The sticky policy keeps separate bindings per worker pool, so prefill and decode bind sessions separately. Its table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes; requests it cannot bind go to the least-loaded worker.
+An omitted two-tier parameter takes the router's value from [Default policy parameters](#default-policy-parameters), which defaults to the value shown. Both two-tier load gates must hold before load wins over cache. The sticky policy keeps separate bindings per worker pool, so prefill and decode bind sessions separately. Its table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes; requests it cannot bind go to the least-loaded worker.
 
 ### Shared router settings
 
