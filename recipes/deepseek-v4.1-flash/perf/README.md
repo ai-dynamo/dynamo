@@ -24,7 +24,7 @@ Set `ENDPOINT` and `CONCURRENCY` in [`perf.yaml`](perf.yaml):
 Run one target per namespace. The benchmark Job is scheduled on the same node
 as the frontend.
 
-### GB300 sidecar recipes
+### GB300 Sidecar Recipes
 
 The [vLLM](../vllm/disagg-gb300-agentic-sidecar/) and
 [SGLang](../sglang/disagg-gb300-agentic-sidecar/) GB300 sidecar recipes

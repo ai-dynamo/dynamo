@@ -134,7 +134,6 @@ data:
     enable-metrics: true
     weight-loader-prefetch-checkpoints: true
     model-loader-extra-config: {enable_multithread_load: true}
-    # Decode ranks read Engram rows from peer shards.
     engram-config: {lookup: peer_read}
 ---
 apiVersion: resource.nvidia.com/v1beta1
@@ -194,7 +193,6 @@ spec:
           resources:
             requests: {cpu: "16", memory: 128Gi}
 
-  # Seven DEP2 engines, one per Pod.
   - name: PrefillWorker
     type: prefill
     replicas: 7
@@ -285,7 +283,8 @@ spec:
           - name: MC_TCP_BIND_ADDRESS
             valueFrom: {fieldRef: {fieldPath: status.podIP}}
           # For a throughput benchmark at InferenceX's acceptance length, uncomment
-          # these on both workers: see ../../../../perf/README.md.
+          # these on both prefill and decode workers: see
+          # recipes/deepseek-v4.1-flash/perf/README.md.
           # - {name: SGLANG_SIMULATE_ACC_LEN, value: "3.51"}
           # - {name: SGLANG_SIMULATE_ACC_METHOD, value: match-expected}
           # - {name: SGLANG_SIMULATE_ACC_TOKEN_MODE, value: real-draft-token}

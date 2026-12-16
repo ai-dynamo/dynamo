@@ -90,7 +90,6 @@ data:
     enable-metrics: true
     weight-loader-prefetch-checkpoints: true
     model-loader-extra-config: {enable_multithread_load: true}
-    # Decode ranks read Engram rows from peer shards.
     engram-config: {lookup: peer_read}
   prefill.yaml: |-
     model-path: deepseek-ai/DeepSeek-V4.1-Flash
@@ -209,7 +208,6 @@ spec:
               memory: 128Gi
     replicas: 1
     type: frontend
-  # Seven DEP2 engines, one per Pod.
   - name: PrefillWorker
     podTemplate:
       spec:
