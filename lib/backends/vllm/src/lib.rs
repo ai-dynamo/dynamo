@@ -13,6 +13,7 @@
 //! `POST /inference/v1/generate` format.
 
 mod client;
+mod connectors;
 mod convert;
 mod engine;
 pub mod generate_format;
@@ -27,7 +28,7 @@ pub use vllm_proto as proto;
 
 /// The transport types of [`VllmEngineOptions`].
 pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
-pub use engine::{VllmEngine, VllmEngineOptions};
+pub use engine::{DEFAULT_MOONCAKE_BOOTSTRAP_PORT, VllmEngine, VllmEngineOptions};
 
 #[cfg(test)]
 mod tests;

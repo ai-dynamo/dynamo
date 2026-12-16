@@ -23,9 +23,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{self, CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
+use crate::connectors::{
+    KvConnectorProtocol, NixlConnectorProtocol, RequestHandoff, ResolvedConnector,
+    make_kv_connector,
+};
 use crate::convert::{
-    ResponseState, build_generate_request, consume_reasoning_parser_args, data_parallel_rank,
-    request_has_multimodal_input, require_proto_0_6_controls,
+    ResponseState, build_generate_request_with_handoff, consume_reasoning_parser_args,
+    data_parallel_rank, request_has_multimodal_input, require_proto_0_6_controls,
 };
 use crate::lora::{self, build_downloader, parse_load_lora, parse_lora_name, resolve_source_path};
 use crate::model::DiscoveredModel;
@@ -53,6 +57,10 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    /// The engine's KV-connector PD strategy, chosen by `--kv-connector`.
+    connector: Arc<dyn KvConnectorProtocol>,
+    /// The connector identity resolved in `start`.
+    resolved: OnceCell<ResolvedConnector>,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -75,6 +83,18 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// The engine's KV-transfer connector (`--kv-transfer-config`'s
+    /// `kv_connector`). Only prefill workers behave differently:
+    /// MooncakeConnector needs the engine to drive the PD handoff because
+    /// vLLM never returns kv_transfer_params. Unknown names are rejected.
+    pub kv_connector: String,
+    /// Host the decode worker uses to reach this pod's Mooncake bootstrap
+    /// server, typically injected from `status.podIP`. Required when a prefill
+    /// worker runs `MooncakeConnector`.
+    pub mooncake_bootstrap_host: Option<String>,
+    /// Mooncake bootstrap server port, shared with the engine's
+    /// VLLM_MOONCAKE_BOOTSTRAP_PORT.
+    pub mooncake_bootstrap_port: u16,
     /// The caller's worker settings, including its disaggregation role, which
     /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
@@ -84,6 +104,9 @@ pub struct VllmEngineOptions {
     /// the option above, not from this field.
     pub worker: WorkerConfig,
 }
+
+/// vLLM's default VLLM_MOONCAKE_BOOTSTRAP_PORT.
+pub const DEFAULT_MOONCAKE_BOOTSTRAP_PORT: u16 = 8998;
 
 impl VllmEngineOptions {
     /// Options for vLLM's gRPC server at `endpoint`, with default transport and
@@ -95,6 +118,9 @@ impl VllmEngineOptions {
             http_endpoint: None,
             rl_world_size: None,
             structural_tag: None,
+            kv_connector: "NixlConnector".to_string(),
+            mooncake_bootstrap_host: None,
+            mooncake_bootstrap_port: DEFAULT_MOONCAKE_BOOTSTRAP_PORT,
             worker: WorkerConfig::default(),
         }
     }
@@ -146,6 +172,8 @@ impl VllmEngine {
             lost_reason: Arc::default(),
             readiness: std::sync::OnceLock::new(),
             engine_gates_reasoning: false,
+            connector: Arc::new(NixlConnectorProtocol),
+            resolved: OnceCell::new(),
         }
     }
 
@@ -174,6 +202,9 @@ impl VllmEngine {
             http_endpoint: _,
             rl_world_size,
             structural_tag,
+            kv_connector,
+            mooncake_bootstrap_host,
+            mooncake_bootstrap_port,
             worker,
         } = options;
         let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
@@ -229,6 +260,13 @@ impl VllmEngine {
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
+        engine.connector = make_kv_connector(
+            &kv_connector,
+            mode,
+            mooncake_bootstrap_host,
+            mooncake_bootstrap_port,
+        )?
+        .into();
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
@@ -273,6 +311,25 @@ impl VllmEngine {
     pub(crate) fn with_hot_swap_requested(mut self, requested: bool) -> Self {
         self.is_hot_swap_requested = requested;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_connector(mut self, connector: Arc<dyn KvConnectorProtocol>) -> Self {
+        self.connector = connector;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_resolved_connector(
+        mut self,
+        connector: Arc<dyn KvConnectorProtocol>,
+        resolved: ResolvedConnector,
+    ) -> Result<Self, DynamoError> {
+        self.connector = connector;
+        self.resolved
+            .set(resolved)
+            .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
+        Ok(self)
     }
 
     async fn native_inventory(&self) -> Result<Vec<pb::LoraAdapter>, DynamoError> {
@@ -798,6 +855,21 @@ impl LLMEngine for VllmEngine {
         self.client
             .set(client)
             .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
+        // Tests may inject an already-resolved identity to skip the network
+        // query against a fake bootstrap server.
+        if self.resolved.get().is_none() {
+            let resolved = self.connector.resolve(startup_deadline).await?;
+            if !matches!(resolved, ResolvedConnector::None) {
+                tracing::info!(
+                    connector = self.connector.name(),
+                    ?resolved,
+                    "Resolved the engine's KV connector identity"
+                );
+            }
+            self.resolved
+                .set(resolved)
+                .map_err(|_| client::engine_shutdown("vLLM sidecar has already started"))?;
+        }
         tracing::info!(
             endpoint = %self.endpoint,
             connections = connection_count,
@@ -878,9 +950,25 @@ impl LLMEngine for VllmEngine {
                 "max_thinking_tokens requires vLLM to run a reasoning parser",
             ));
         }
-        let mut state = ResponseState::new(&request, self.mode);
+
+        let handoff = if self.mode.is_prefill() {
+            match self.resolved.get() {
+                Some(resolved) => self.connector.new_request(resolved),
+                None => RequestHandoff::None,
+            }
+        } else {
+            RequestHandoff::None
+        };
+        let mut state = ResponseState::new(&request, self.mode)
+            .with_handoff(self.connector.clone(), handoff.clone());
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
-        let mut proto_request = build_generate_request(request, request_id, self.mode)?;
+        let mut proto_request = build_generate_request_with_handoff(
+            request,
+            request_id,
+            self.mode,
+            self.connector.as_ref(),
+            &handoff,
+        )?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
         }
@@ -1740,6 +1828,51 @@ mod tests {
         let (engine, config) = VllmEngine::from_discovered(options, model).unwrap();
         assert!(!engine.engine_gates_reasoning);
         assert_eq!(config.reasoning_parser.as_deref(), Some("qwen3"));
+    }
+
+    #[test]
+    fn mooncake_prefill_requires_a_bootstrap_host() {
+        let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
+        let mut missing = options("prefill");
+        missing.kv_connector = "MooncakeConnector".to_string();
+        let error = VllmEngine::from_discovered(missing, model.clone())
+            .err()
+            .expect("Mooncake prefill without a bootstrap host must fail");
+        assert!(
+            error.to_string().contains("--mooncake-bootstrap-host"),
+            "{error}"
+        );
+
+        let mut with_host = options("prefill");
+        with_host.kv_connector = "MooncakeConnector".to_string();
+        with_host.mooncake_bootstrap_host = Some("10.0.0.1".to_string());
+        let (engine, _) = VllmEngine::from_discovered(with_host, model).unwrap();
+        assert_eq!(engine.connector.name(), "MooncakeConnector");
+    }
+
+    #[test]
+    fn unknown_kv_connector_is_rejected() {
+        let mut opts = options("prefill");
+        opts.kv_connector = "NotAConnector".to_string();
+        let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
+        let error = VllmEngine::from_discovered(opts, model)
+            .err()
+            .expect("an unknown connector must fail");
+        assert!(
+            error.to_string().contains("unsupported --kv-connector"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mooncake_connector_is_ignored_outside_prefill_mode() {
+        for mode in ["aggregated", "decode"] {
+            let mut opts = options(mode);
+            opts.kv_connector = "MooncakeConnector".to_string();
+            let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
+            let (engine, _) = VllmEngine::from_discovered(opts, model).unwrap();
+            assert_eq!(engine.connector.name(), "NixlConnector", "{mode}");
+        }
     }
 
     #[test]

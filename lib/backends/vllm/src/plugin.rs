@@ -31,6 +31,15 @@ pub struct VllmParameters {
     pub http_endpoint: Option<String>,
     pub rl_world_size: Option<NonZeroU32>,
     pub structural_tag: Option<StructuralTagFlag>,
+    /// The engine's KV-transfer connector; unset keeps `"NixlConnector"`.
+    #[serde(default)]
+    pub kv_connector: Option<String>,
+    /// Host the decode worker uses to reach this pod's Mooncake bootstrap server.
+    #[serde(default)]
+    pub mooncake_bootstrap_host: Option<String>,
+    /// Mooncake bootstrap server port; unset keeps 8998.
+    #[serde(default)]
+    pub mooncake_bootstrap_port: Option<u16>,
 }
 
 impl VllmParameters {
@@ -44,6 +53,9 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            kv_connector,
+            mooncake_bootstrap_host,
+            mooncake_bootstrap_port,
             worker: _,
         } = options;
         Self {
@@ -53,6 +65,11 @@ impl VllmParameters {
                 .map(|endpoint| endpoint.as_str().to_string()),
             rl_world_size: *rl_world_size,
             structural_tag: structural_tag.clone(),
+            kv_connector: (*kv_connector != "NixlConnector").then_some(kv_connector.clone()),
+            mooncake_bootstrap_host: mooncake_bootstrap_host.clone(),
+            mooncake_bootstrap_port: (*mooncake_bootstrap_port
+                != crate::engine::DEFAULT_MOONCAKE_BOOTSTRAP_PORT)
+                .then_some(*mooncake_bootstrap_port),
         }
     }
 
@@ -63,6 +80,9 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            kv_connector,
+            mooncake_bootstrap_host,
+            mooncake_bootstrap_port,
         } = self;
         options.transport = transport;
         options.http_endpoint = http_endpoint
@@ -70,6 +90,13 @@ impl VllmParameters {
             .transpose()?;
         options.rl_world_size = rl_world_size;
         options.structural_tag = structural_tag;
+        if let Some(kv_connector) = kv_connector {
+            options.kv_connector = kv_connector;
+        }
+        options.mooncake_bootstrap_host = mooncake_bootstrap_host;
+        if let Some(port) = mooncake_bootstrap_port {
+            options.mooncake_bootstrap_port = port;
+        }
         Ok(())
     }
 
@@ -143,6 +170,9 @@ mod tests {
         );
         options.rl_world_size = NonZeroU32::new(8);
         options.structural_tag = Some(StructuralTagFlag(None));
+        options.kv_connector = "MooncakeConnector".to_string();
+        options.mooncake_bootstrap_host = Some("10.0.0.1".to_string());
+        options.mooncake_bootstrap_port = 8999;
         options
     }
 
@@ -157,6 +187,15 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, expected.http_endpoint);
         assert_eq!(rebuilt.rl_world_size, expected.rl_world_size);
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+        assert_eq!(rebuilt.kv_connector, expected.kv_connector);
+        assert_eq!(
+            rebuilt.mooncake_bootstrap_host,
+            expected.mooncake_bootstrap_host
+        );
+        assert_eq!(
+            rebuilt.mooncake_bootstrap_port,
+            expected.mooncake_bootstrap_port
+        );
     }
 
     #[test]
@@ -170,6 +209,9 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
         assert_eq!(rebuilt.structural_tag, None);
+        assert_eq!(rebuilt.kv_connector, "NixlConnector");
+        assert_eq!(rebuilt.mooncake_bootstrap_host, None);
+        assert_eq!(rebuilt.mooncake_bootstrap_port, 8998);
     }
 
     #[test]
