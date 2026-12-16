@@ -567,6 +567,50 @@ fn decode_reports_prefill_cached_tokens_instead_of_transferred_kv() {
 }
 
 #[test]
+fn decode_reports_prefill_cached_tokens_on_the_first_token_chunk() {
+    for prefill_cached in [None, Some(0), Some(2)] {
+        let mut request = minimal_request();
+        request.prefill_result = Some(PrefillResult {
+            prompt_tokens_details: prefill_cached.map(|cached_tokens| PromptTokensDetails {
+                cached_tokens: Some(cached_tokens),
+                ..Default::default()
+            }),
+            ..decode_request().prefill_result.unwrap()
+        });
+        let mut state = ResponseState::new(&request, DisaggregationMode::Decode);
+        let first = state
+            .convert(sequence_response(false, false, None))
+            .unwrap()
+            .unwrap();
+        let usage = first.completion_usage.as_ref();
+        assert_eq!(
+            usage.map(|usage| (usage.prompt_tokens, usage.completion_tokens)),
+            prefill_cached.map(|_| (3, 1))
+        );
+        assert_eq!(
+            usage
+                .and_then(|usage| usage.prompt_tokens_details.as_ref())
+                .and_then(|details| details.cached_tokens),
+            prefill_cached
+        );
+        let second = state
+            .convert(sequence_response(false, false, None))
+            .unwrap()
+            .unwrap();
+        assert!(second.completion_usage.is_none());
+    }
+
+    // Aggregated vLLM reports its cached count only in the terminal.
+    let mut request = minimal_request();
+    request.prefill_result = decode_request().prefill_result;
+    let first = ResponseState::new(&request, DisaggregationMode::Aggregated)
+        .convert(sequence_response(false, false, None))
+        .unwrap()
+        .unwrap();
+    assert!(first.completion_usage.is_none());
+}
+
+#[test]
 fn output_logprobs_preserve_opt_in_alignment_and_values() {
     for requested in [None, Some(0), Some(2)] {
         let mut request = minimal_request();
