@@ -294,6 +294,8 @@ These fields are shared between a standalone DCD and each entry of a DGD `spec.c
 
 <ParamField path="modelRef" type="ModelReference">
   References a model served by this component. When set, a headless service is created for endpoint discovery.
+
+  For LPX components, DynamoModel endpoints include only index `0` of a serving Agent clique and every serving conductor Pod. Each endpoint uses the serving Pod's `system` port, or its literal `DYN_SYSTEM_PORT` with host networking when no named port is declared. Components from other backends can share the model Service.
 </ParamField>
 
 <Indent>

@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
 )
 
@@ -40,6 +41,7 @@ func TestProjectConsumerContract(t *testing.T) {
 		ManagedFields:     []metav1.ManagedFieldsEntry{{Manager: "large-manager"}},
 		Spec: corev1.PodSpec{
 			NodeName:        "node-a",
+			HostNetwork:     true,
 			SchedulerName:   "lpx-scheduler",
 			SchedulingGates: []corev1.PodSchedulingGate{{Name: "grove.io/podgang-pending-creation"}, {Name: "lpx.nvidia.com/fabric-pod-pending"}},
 			ResourceClaims: []corev1.PodResourceClaim{{
@@ -68,6 +70,11 @@ func TestProjectConsumerContract(t *testing.T) {
 					Image:         "large-init",
 					RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
 					Env:           []corev1.EnvVar{{Name: "LARGE", Value: "discard-me"}},
+				},
+				{
+					Name: consts.RuntimeContainerName, Image: "large-runtime",
+					Ports: []corev1.ContainerPort{{Name: consts.DynamoSystemPortName, ContainerPort: 19091}, {Name: "unused", ContainerPort: 19092}},
+					Env:   []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "18090"}, {Name: "LARGE", Value: "discard-me"}, {Name: "DYN_SYSTEM_PORT", Value: "19091"}},
 				},
 			},
 			Volumes: []corev1.Volume{
@@ -198,10 +205,20 @@ func TestProjectConsumerContract(t *testing.T) {
 		assert.Equal(t, int32(3), got.Status.InitContainerStatuses[0].RestartCount)
 	})
 	t.Run("GMS replacement retains only native init-sidecar identity", func(t *testing.T) {
-		assert.Equal(t, []corev1.Container{{
+		require.Len(t, got.Spec.InitContainers, 2)
+		assert.Equal(t, corev1.Container{
 			Name:          gms.ServerContainerName,
 			RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
-		}}, got.Spec.InitContainers)
+		}, got.Spec.InitContainers[0])
+	})
+	t.Run("model discovery retains only system port configuration", func(t *testing.T) {
+		assert.True(t, got.Spec.HostNetwork)
+		require.Len(t, got.Spec.InitContainers, 2)
+		assert.Equal(t, corev1.Container{
+			Name:  consts.RuntimeContainerName,
+			Ports: []corev1.ContainerPort{{Name: consts.DynamoSystemPortName, ContainerPort: 19091}},
+			Env:   []corev1.EnvVar{{Name: "DYN_SYSTEM_PORT", Value: "19091"}},
+		}, got.Spec.InitContainers[1])
 	})
 	t.Run("LPX Cyborg placement retains the scheduling gates", func(t *testing.T) {
 		assert.Equal(t, []corev1.PodSchedulingGate{

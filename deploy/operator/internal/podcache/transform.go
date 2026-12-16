@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
 )
 
@@ -83,12 +84,14 @@ func projectSpec(in corev1.PodSpec) corev1.PodSpec {
 	return corev1.PodSpec{
 		// Topology and snapshot controllers require the assigned node.
 		NodeName: in.NodeName,
+		// Model discovery resolves literal runtime ports on host-network Pods.
+		HostNetwork: in.HostNetwork,
 		// LPX Cyborg placement pins a Pod after Grove has removed its scheduling gate.
 		SchedulingGates: in.SchedulingGates,
 		// Model endpoint classification requires the main container's command
 		// and arguments.
 		Containers: projectContainers(in.Containers),
-		// GMS Pod replacement requires native init-sidecar identity.
+		// GMS replacement needs sidecar identity; model discovery needs runtime ports.
 		InitContainers: projectInitContainers(in.InitContainers),
 		// Topology label discovery inspects DownwardAPI label field paths.
 		Volumes: projectTopologyVolumes(in.Volumes),
@@ -111,16 +114,29 @@ func projectContainers(in []corev1.Container) []corev1.Container {
 }
 
 func projectInitContainers(in []corev1.Container) []corev1.Container {
+	var out []corev1.Container
 	for i := range in {
-		if in[i].Name != gms.ServerContainerName {
-			continue
+		switch in[i].Name {
+		case gms.ServerContainerName:
+			out = append(out, corev1.Container{Name: in[i].Name, RestartPolicy: in[i].RestartPolicy})
+		case consts.RuntimeContainerName:
+			// Keep only the fields needed to resolve a serving runtime's system port.
+			runtime := corev1.Container{Name: in[i].Name}
+			for _, port := range in[i].Ports {
+				if port.Name == consts.DynamoSystemPortName {
+					runtime.Ports = append(runtime.Ports, corev1.ContainerPort{Name: port.Name, ContainerPort: port.ContainerPort})
+				}
+			}
+			for j := len(in[i].Env) - 1; j >= 0; j-- {
+				if in[i].Env[j].Name == "DYN_SYSTEM_PORT" {
+					runtime.Env = []corev1.EnvVar{*in[i].Env[j].DeepCopy()}
+					break
+				}
+			}
+			out = append(out, runtime)
 		}
-		return []corev1.Container{{
-			Name:          in[i].Name,
-			RestartPolicy: in[i].RestartPolicy,
-		}}
 	}
-	return nil
+	return out
 }
 
 func projectTopologyVolumes(in []corev1.Volume) []corev1.Volume {

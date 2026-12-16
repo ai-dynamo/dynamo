@@ -20,6 +20,9 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +43,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	lpxcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/lpx"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/modelendpoint"
@@ -339,36 +343,39 @@ func (r *DynamoModelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// Watch EndpointSlices - reconcile when endpoints change (Service changes trigger EndpointSlice updates)
 		Watches(
 			&discoveryv1.EndpointSlice{},
-			handler.EnqueueRequestsFromMapFunc(r.findModelsForEndpointSlice),
+			handler.EnqueueRequestsFromMapFunc(r.findModelsForDiscoveryResource),
 			builder.WithPredicates(predicate.Funcs{
 				GenericFunc: func(e event.GenericEvent) bool { return false },
 			}),
 		).
+		// LPX rank and port changes can affect candidates without changing a shared EndpointSlice.
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.findModelsForDiscoveryResource)).
 		WithEventFilter(commoncontroller.EphemeralDeploymentEventFilter(r.Config, r.RuntimeConfig)). // set the event filter to ignore resources handled by other controllers in namespace-restricted mode
 		Complete(r)
 }
 
-// findModelsForEndpointSlice maps an EndpointSlice to DynamoModels
-func (r *DynamoModelReconciler) findModelsForEndpointSlice(ctx context.Context, obj client.Object) []reconcile.Request {
-	slice := obj.(*discoveryv1.EndpointSlice)
-	logs := log.FromContext(ctx).WithValues("endpointSlice", slice.Name, "namespace", slice.Namespace)
+// findModelsForDiscoveryResource maps EndpointSlices and LPX serving Pods to DynamoModels.
+func (r *DynamoModelReconciler) findModelsForDiscoveryResource(ctx context.Context, obj client.Object) []reconcile.Request {
+	if _, isPod := obj.(*corev1.Pod); isPod && obj.GetLabels()[dynamo.LPXServingLabel] != consts.KubeLabelValueTrue {
+		return nil
+	}
+	logs := log.FromContext(ctx).WithValues("resource", obj.GetName(), "namespace", obj.GetNamespace())
 
-	// Get the base model hash from the EndpointSlice label
-	// This hash is set when the Service is created and matches our index
-	baseModelHash, ok := slice.Labels[consts.KubeLabelDynamoBaseModelHash]
+	// Match the model index using the discovery resource's base-model hash.
+	baseModelHash, ok := obj.GetLabels()[consts.KubeLabelDynamoBaseModelHash]
 	if !ok {
 		return nil
 	}
 
 	// Find all DynamoModels with this base model hash using field indexer
 	// The indexer hashes each model's BaseModelName and we query by that hash
-	requests, err := modelendpoint.FindModelsForBaseModel(ctx, r.Client, slice.Namespace, baseModelHash, dynamoModelBaseModelHashIndex)
+	requests, err := modelendpoint.FindModelsForBaseModel(ctx, r.Client, obj.GetNamespace(), baseModelHash, dynamoModelBaseModelHashIndex)
 	if err != nil {
 		return nil
 	}
 
 	if len(requests) > 0 {
-		logs.V(1).Info("EndpointSlice change triggered DynamoModel reconciliation",
+		logs.V(1).Info("Discovery resource change triggered DynamoModel reconciliation",
 			"modelCount", len(requests),
 			"baseModelHash", baseModelHash)
 	}
@@ -451,6 +458,10 @@ func (r *DynamoModelReconciler) getEndpointCandidates(
 
 	// Extract pod-ready endpoint candidates from all EndpointSlices
 	candidates, serviceNames := modelendpoint.ExtractCandidates(endpointSlices, int32(consts.DynamoSystemPort))
+	candidates, err := r.resolveLPXEndpointCandidates(ctx, model.Namespace, modelHash, candidates)
+	if err != nil {
+		return nil, nil, err
+	}
 	if model.IsLoRA() && len(candidates) > 0 {
 		for i := range candidates {
 			pod := &corev1.Pod{}
@@ -467,4 +478,41 @@ func (r *DynamoModelReconciler) getEndpointCandidates(
 	}
 
 	return candidates, serviceNames, nil
+}
+
+// resolveLPXEndpointCandidates preserves other backends and reads LPX rank and port from live Pods.
+func (r *DynamoModelReconciler) resolveLPXEndpointCandidates(
+	ctx context.Context, namespace, modelHash string, candidates []modelendpoint.Candidate,
+) ([]modelendpoint.Candidate, error) {
+	// The shared model Service must retain Pods from every component serving this model.
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels{
+		consts.KubeLabelDynamoBaseModelHash: modelHash,
+		dynamo.LPXServingLabel:              consts.KubeLabelValueTrue,
+	}); err != nil {
+		return nil, fmt.Errorf("list LPX serving Pods for model %s: %w", modelHash, err)
+	}
+	podsByName := make(map[string]*corev1.Pod, len(pods.Items))
+	for i := range pods.Items {
+		podsByName[pods.Items[i].Name] = &pods.Items[i]
+	}
+
+	// Filter standby Agents and resolve ports independently for each LPX serving Pod.
+	resolved := make([]modelendpoint.Candidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if pod, exists := podsByName[candidate.PodName]; exists {
+			port, serves := lpxcontroller.ServingPodSystemPort(pod)
+			if !serves {
+				continue
+			}
+			address, err := url.Parse(candidate.Address)
+			if err != nil {
+				return nil, fmt.Errorf("parse endpoint for LPX Pod %s: %w", pod.Name, err)
+			}
+			address.Host = net.JoinHostPort(address.Hostname(), strconv.Itoa(int(port)))
+			candidate.Address = address.String()
+		}
+		resolved = append(resolved, candidate)
+	}
+	return resolved, nil
 }

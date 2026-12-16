@@ -241,6 +241,39 @@ func hostNetworkSystemPort(podSpec *corev1.PodSpec) (int32, bool) {
 	return int32(port), true
 }
 
+// ServingPodSystemPort returns the port of a serving LPX Pod. pod must be non-nil.
+// Agent Pods serve only at index zero; every serving conductor Pod is retained.
+func ServingPodSystemPort(pod *corev1.Pod) (int32, bool) {
+	if pod.Labels[dynamo.LPXServingLabel] != consts.KubeLabelValueTrue {
+		return 0, false
+	}
+
+	// Apply the same rank selection as the workload's serving Service.
+	switch pod.Annotations[lpxv1alpha1.PodRoleAnnotation] {
+	case lpxv1alpha1.PodRoleAgent:
+		if pod.Labels[grovecommon.LabelPodCliquePodIndex] != "0" {
+			return 0, false
+		}
+	case lpxv1alpha1.PodRoleConductor:
+	default:
+		return 0, false
+	}
+
+	// A named target resolves against each live Pod, including during a rollout.
+	runtime := common.FindContainerByName(pod.Spec.InitContainers, consts.RuntimeContainerName)
+	if runtime != nil {
+		for _, port := range runtime.Ports {
+			if port.Name == consts.DynamoSystemPortName {
+				return port.ContainerPort, true
+			}
+		}
+	}
+	if port, ok := hostNetworkSystemPort(&pod.Spec); ok {
+		return port, true
+	}
+	return consts.DynamoSystemPort, true
+}
+
 func checkPodCliqueSetSize(pcs *grovev1alpha1.PodCliqueSet) error {
 	serialized, err := json.Marshal(pcs)
 	if err != nil {
