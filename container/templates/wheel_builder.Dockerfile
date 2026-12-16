@@ -445,6 +445,9 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     # them unsuffixed silently re-enables the grafting this exists to prevent.
 {% if device == "xpu" %}        ARCH_ALT=x86_64 && \
     MANYLINUX_POLICY=manylinux_2_39_x86_64 && \
+{% elif device == "rocm" %}        ARCH_ALT=x86_64 && \
+    GLIBC_TAG=$(ldd --version | head -n1 | grep -oE '[0-9]+\.[0-9]+$' | tr . _) && \
+    MANYLINUX_POLICY=manylinux_${GLIBC_TAG}_x86_64 && \
 {% else %}
         case "${TARGETARCH}" in \
             amd64) ARCH_ALT=x86_64 ;; \

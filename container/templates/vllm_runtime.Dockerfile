@@ -64,6 +64,7 @@ ENV TORCH_LIB_DIR=${SITE_PACKAGES}/torch/lib
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl
 ENV NIXL_LIB_DIR=${NIXL_PREFIX}/lib/x86_64-linux-gnu
 {% elif device == "rocm" %}
+ENV TORCH_LIB_DIR=${SITE_PACKAGES}/torch/lib
 ENV NIXL_PREFIX=/opt/amd/amd_nixl
 ENV NIXL_LIB_DIR=${NIXL_PREFIX}/lib/x86_64-linux-gnu
 {% endif %}
@@ -235,9 +236,9 @@ COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /o
 {# ROCm's vllm-openai-rocm base uses the system interpreter (no /opt/venv), so it
    targets --system like cuda; xpu/cpu bases carry a venv at /opt/venv. -#}
 {% set pip_target = "--system" if device in ("cuda", "rocm") else "--python /opt/venv/bin/python" %}
-{% set python_executable = "python3" if device == "cuda" else "/opt/venv/bin/python" %}
+{% set python_executable = "python3" if device in ("cuda", "rocm") else "/opt/venv/bin/python" %}
 {% if device != "cuda" %}
-{% set vllm_rs_link = "${VIRTUAL_ENV}/bin/vllm-rs" %}
+{% set vllm_rs_link = "/usr/local/bin/vllm-rs" if device == "rocm" else "${VIRTUAL_ENV}/bin/vllm-rs" %}
 {# vLLM <0.31 rejects the extra output fields added by Omni. #}
 {% set vllm_rs_allowlist = "1" if target not in ("dev", "local-dev") else "0" %}
 {% set vllm_rs_plugins = "modelexpress,dynamo_nixl_telemetry" if context.vllm.enable_modelexpress == "true" else "dynamo_nixl_telemetry" %}
@@ -256,8 +257,8 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
    NIXL pybind11 extensions in one interpreter, and whichever loads second dies
    with:
        ImportError: generic_type: type "nixl_thread_sync_t" is already registered!
-   vLLM reaches NIXL through `rixl` on ROCm (see the rixl re-export below), so
-   the meta package is not needed. -#}
+   The source-built `nixl` meta wheel below (>= v1.5.2) falls back to nixl_rocm
+   when no CUDA is found, so no CUDA backend is needed. -#}
 {% if device not in ("cuda", "rocm") %}
 # NIXL meta package always tries to find a cuda-backend
 # https://github.com/ai-dynamo/nixl/blob/v1.1.0/src/bindings/python/nixl-meta/nixl/__init__.py
@@ -279,35 +280,21 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 # Install device-specific NIXL wheels for non-CUDA devices.
 # These are custom-built in nixl_builder and required for dev builds to link against NIXL libraries.
 {% if device != "cuda" %}
-{# On rocm install ONLY the built bindings wheel. The wheelhouse also holds the
-   `nixl` meta wheel, whose loader hunts for a CUDA backend and raises
-   "No NIXL CUDA backend found"; depending on resolver ordering it can also land
-   on top of the real nixl_rocm package and break it. -#}
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/nixl/{{ "nixl_rocm-*.whl" if device == "rocm" else "nixl*.whl" }}
+    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/nixl/nixl*.whl
 {% endif %}
 
 {% if device == "rocm" -%}
-{# vllm/distributed/nixl_utils.py imports `rixl._api` when current_platform.is_rocm().
-   RIXL is not the implementation here: this is a name-only namespace that
-   re-exports the upstream nixl_rocm built in nixl_builder. Asserting the
-   re-export resolves keeps a silently-broken KV path from shipping. -#}
-RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" && \
-    mkdir -p "${SITE_PACKAGES}/rixl" && \
-    printf 'from nixl_rocm import *  # noqa: F401,F403\n' > "${SITE_PACKAGES}/rixl/__init__.py" && \
-    printf 'from nixl_rocm._api import *  # noqa: F401,F403\n' > "${SITE_PACKAGES}/rixl/_api.py" && \
-    printf 'from nixl_rocm._bindings import *  # noqa: F401,F403\n' > "${SITE_PACKAGES}/rixl/_bindings.py" && \
-    python3 -c "import importlib.util, sys; \
-spec = importlib.util.find_spec('nixl_rocm'); \
-sys.exit('nixl_rocm not importable -- check -Dwheel_variant=rocm in nixl_builder') if spec is None else None" && \
-    python3 -c "import importlib.util, sys; \
-sys.exit('nixl_cu12 must not be co-installed with nixl_rocm: two NIXL pybind11 \
-extensions in one interpreter abort with \'nixl_thread_sync_t is already registered\'') \
-if importlib.util.find_spec('nixl_cu12') is not None else None" && \
-    python3 -c "from rixl._api import nixl_agent; from nixl_rocm._api import nixl_agent as direct; \
-assert nixl_agent is direct, 'rixl shim does not resolve to nixl_rocm'; \
-print('rixl -> nixl_rocm re-export OK')"
+{# vLLM imports nixl_rocm directly on ROCm (vllm/distributed/nixl_utils.py,
+   _get_nixl_package_name); Dynamo's own code imports `nixl`, which the meta
+   wheel resolves to nixl_rocm. Assert both, and that no CUDA NIXL sneaked in:
+   two NIXL pybind11 extensions in one interpreter abort with
+   'nixl_thread_sync_t is already registered'. -#}
+RUN python3 -c "import importlib.util, sys; sys.exit('nixl_rocm not importable -- check -Dwheel_variant=rocm in nixl_builder') if importlib.util.find_spec('nixl_rocm') is None else None" && \
+    python3 -c "import importlib.util, sys; sys.exit('nixl_cu12/nixl_cu13 must not be co-installed with nixl_rocm') if any(importlib.util.find_spec(m) for m in ('nixl_cu12', 'nixl_cu13')) else None" && \
+    python3 -c "import inspect, sys, vllm.distributed.nixl_utils as u; src = inspect.getsource(u._get_nixl_package_name); sys.exit('this vLLM does not import nixl_rocm on ROCm: ' + src) if '\"nixl_rocm\"' not in src else print('vLLM imports nixl_rocm on ROCm: OK')" && \
+    python3 -c "from nixl._api import nixl_agent; from nixl_rocm._api import nixl_agent as direct; assert nixl_agent is direct, 'nixl meta does not resolve to nixl_rocm'; print('nixl -> nixl_rocm: OK')"
 
 {% endif -%}
 
@@ -598,8 +585,8 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     uv pip install {{ pip_target }} --reinstall-package imageio-ffmpeg --no-deps \
         --requirement /tmp/requirements.vllm.nonvidia.txt && \
     rm -f /tmp/requirements.vllm.nonvidia.txt && \
-    /opt/venv/bin/python -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_spec('PyNvVideoCodec') else 0)" && \
-    /opt/venv/bin/python -c "import importlib.metadata as m, re, sys; names={re.sub(r'[-_.]+', '-', n).lower() for d in m.distributions() if (n := (d.metadata or {}).get('Name'))}; sys.exit(1 if 'mooncake-transfer-engine-cuda13' in names else 0)" && \
+    {{ python_executable }} -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_spec('PyNvVideoCodec') else 0)" && \
+    {{ python_executable }} -c "import importlib.metadata as m, re, sys; names={re.sub(r'[-_.]+', '-', n).lower() for d in m.distributions() if (n := (d.metadata or {}).get('Name'))}; sys.exit(1 if 'mooncake-transfer-engine-cuda13' in names else 0)" && \
     rm -rf /opt/uv/cache
 {% endif %}
 

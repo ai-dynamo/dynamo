@@ -65,7 +65,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         --enable-optimizations      \
         --enable-cma                \
         --enable-devel-headers      \
-        --with-verbs {{ "--with-ze --with-dm --with-efa " if device == "xpu" else "--with-rocm=/opt/rocm --with-dm " if device == "rocm" else "" }}\
+        --with-verbs {{ "--with-ze --with-dm --with-efa " if device == "xpu" else "--with-rocm=\"${ROCM_PATH:-/opt/rocm}\" --with-dm " if device == "rocm" else "" }}\
         --without-cuda              \
         --enable-mt &&              \
     make -j &&                      \
