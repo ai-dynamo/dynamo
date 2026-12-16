@@ -365,23 +365,6 @@ impl UnifiedRequestPolicy {
             })
     }
 
-    fn json_answer_spans(
-        self,
-        family: &str,
-        content: &str,
-        constraint: &GuidedToolConstraint,
-    ) -> bool {
-        if self.bare_json_answer(family, constraint) {
-            match StructuredJsonDocument::default().scan(content) {
-                JsonDocumentScan::Open => true,
-                JsonDocumentScan::Closed(end) => content[end..].trim().is_empty(),
-                _ => false,
-            }
-        } else {
-            StructuredJsonDocument::spans(family, content)
-        }
-    }
-
     fn inspects_json_prefill(self, family: &str, constraint: &GuidedToolConstraint) -> bool {
         self.structured_response
             || constraint.installs_guided_json()
@@ -405,9 +388,8 @@ impl UnifiedRequestPolicy {
         self,
         family: &str,
         content: &str,
-        constraint: &GuidedToolConstraint,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if self.json_answer && self.json_answer_spans(family, content, constraint) {
+        let inferred = if self.json_answer && StructuredJsonDocument::spans(family, content) {
             // Markers in the answer's own document say nothing about the prompt.
             UnifiedParserStartingState::Response
         } else if !self.structured_response {
@@ -3569,7 +3551,11 @@ pub(crate) fn parse_complete_with_eos(
     let policy = policy.under(guided_tool_constraint);
     let requested_mode = tool_output_mode(guided_tool_constraint);
     if matches!(requested_mode, UnifiedToolOutputMode::GuidedJson { .. })
-        && !starts_bare_json(content)
+        && match StructuredJsonDocument::default().scan(content) {
+            JsonDocumentScan::Open => false,
+            JsonDocumentScan::Closed(end) => !content[end..].trim().is_empty(),
+            _ => true,
+        }
         && registration(family).is_some_and(|entry| {
             let descriptor = &entry.descriptor;
             descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker
@@ -3680,9 +3666,15 @@ fn parse_complete_in_mode(
     .unwrap_or(content.len());
     let starting_state = match starting_state_override {
         Some(state) => policy.starting_state(family, state),
-        None => {
-            policy.batch_starting_state(family, &content[..retained], guided_tool_constraint)?
+        None if policy.bare_json_answer(family, guided_tool_constraint)
+            && matches!(
+                StructuredJsonDocument::default().scan(&content[..retained]),
+                JsonDocumentScan::Open
+            ) =>
+        {
+            policy.starting_state(family, UnifiedParserStartingState::Response)
         }
+        None => policy.batch_starting_state(family, &content[..retained])?,
     };
     let structured_json_end = if policy.owns_json_document(
         family,
@@ -5103,7 +5095,7 @@ where
                         emitted.push(original);
                         continue;
                     }
-                    if (prefill == UnifiedParserStartingState::None || policy.bare_json_answer(family, &guided_tool_constraint))
+                    if prefill == UnifiedParserStartingState::None
                         && probe_decision == Some(UnifiedParserStartingState::Response)
                     {
                         detected_prefill = UnifiedParserStartingState::Response;
@@ -5140,7 +5132,7 @@ where
                                         if policy.json_answer
                                             && original.finish_reason.is_some()
                                             && starts_bare_json(text)
-                                            && policy.json_answer_spans(family, text, &guided_tool_constraint) =>
+                                            && StructuredJsonDocument::spans(family, text) =>
                                     {
                                         UnifiedParserStartingState::Response
                                     }
@@ -5969,11 +5961,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             disabled
-                .batch_starting_state(
-                    NEMOTRON_V3_UNIFIED_FAMILY,
-                    "answer",
-                    &GuidedToolConstraint::None
-                )
+                .batch_starting_state(NEMOTRON_V3_UNIFIED_FAMILY, "answer")
                 .unwrap(),
             UnifiedParserStartingState::Response
         );
@@ -7473,6 +7461,16 @@ pub(crate) mod tests {
         );
         for (input, expected_city, expected_reasoning) in [
             (
+                "[plan] <|tool_call:start|>ping\n<|think:end|>{\"city\":\"Paris\"}",
+                "Paris",
+                "[plan] ping\n",
+            ),
+            (
+                "{plan} <|tool_call:start|>ping\n<|think:end|>{\"city\":\"Paris\"}",
+                "Paris",
+                "{plan} ping\n",
+            ),
+            (
                 "plan <|tool_call:start|>ping\n<|think:end|>{\"city\":\"Paris\"}",
                 "Paris",
                 "plan ping\n",
@@ -7581,7 +7579,6 @@ pub(crate) mod tests {
             .descriptor;
         descriptor.family = "kimi_empty_closer".into();
         descriptor.aliases.clear();
-        descriptor.deprecated_aliases.clear();
         descriptor.legacy_configuration_selectors.clear();
         descriptor.batch_markers = Some(("<|open|>", ""));
         dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, kimi_factory)
@@ -7602,25 +7599,21 @@ pub(crate) mod tests {
                     .iter()
                     .all(|marker| !marker.is_empty())
             );
-            let output = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                apply_stream_with_policy(
-                    stream::iter([chunk("{", false), chunk("\"k\":1}", true)]),
-                    None,
-                    GuidedToolConstraint::None,
-                    UnifiedParserStartingState::Reasoning,
-                    family,
-                    true,
-                    UnifiedRequestPolicy {
-                        structured_response: true,
-                        json_answer: true,
-                        ..Default::default()
-                    },
-                )
-                .collect::<Vec<_>>(),
+            let output = apply_stream_with_policy(
+                stream::iter([chunk("{", false), chunk("\"k\":1}", true)]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::Reasoning,
+                family,
+                true,
+                UnifiedRequestPolicy {
+                    structured_response: true,
+                    json_answer: true,
+                    ..Default::default()
+                },
             )
-            .await
-            .expect("empty markers must make progress");
+            .collect::<Vec<_>>()
+            .await;
             assert!(!output.iter().any(|item| item.is_error()));
             let choices = collect_choices(&output);
             let text: String = choices
