@@ -8,6 +8,7 @@ import asyncio
 import pytest
 from vllm.v1.engine.exceptions import EngineGenerateError
 
+from dynamo.llm import exceptions as dynamo_exceptions
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.errors import (
     _translate_vllm_client_errors,
@@ -83,6 +84,48 @@ async def test_generator_preserves_other_failures(error_cls):
     assert await anext(stream) == {"token_ids": [1]}
     with pytest.raises(error_cls) as rejected:
         await anext(stream)
+    assert rejected.value is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("vllm_error", "dynamo_error"),
+    [
+        ("QueueOverflowError", "WorkerOverloaded"),
+        ("MaxQueuedTokensError", "WorkerOverloaded"),
+        ("EngineFaultedError", "WorkerUnavailable"),
+    ],
+)
+async def test_generator_busy_and_faulted_errors_are_worker_scoped(
+    vllm_error, dynamo_error
+):
+    from vllm import exceptions as vllm_exceptions
+
+    error = getattr(vllm_exceptions, vllm_error)()
+
+    async def engine_output():
+        raise error
+        yield
+
+    with pytest.raises(getattr(dynamo_exceptions, dynamo_error)) as rejected:
+        await anext(_translate_vllm_client_errors(engine_output()))
+
+    assert rejected.value.__cause__ is error
+    assert str(rejected.value) == error.message
+
+
+@pytest.mark.asyncio
+async def test_generator_preserves_other_graceful_http_errors():
+    from vllm.exceptions import ProfilerAlreadyActiveError
+
+    error = ProfilerAlreadyActiveError()
+
+    async def engine_output():
+        raise error
+        yield
+
+    with pytest.raises(ProfilerAlreadyActiveError) as rejected:
+        await anext(_translate_vllm_client_errors(engine_output()))
     assert rejected.value is error
 
 
