@@ -1157,21 +1157,58 @@ def test_deprecated_policy_flags_preserve_values_and_cli_precedence(
 ):
     monkeypatch.setenv(env, "2.5")
     parser = argparse.ArgumentParser()
-    with pytest.warns(
-        FutureWarning,
-        match=rf"{env} is deprecated.*{parameter}.*--router-policy-config",
-    ):
+    replacement = (
+        f"will be removed in a future release; use {parameter} in the parameters "
+        "of dynamo-linear-cost-fn or kvcr in --router-policy-config"
+    )
+    with pytest.warns(FutureWarning, match=rf"{env} is deprecated and {replacement}"):
         KvRouterArgGroup().add_arguments(parser)
     config = KvRouterConfigBase.from_cli_args(parser.parse_args([]))
     assert config.kv_router_kwargs()[parameter] == 2.5
 
     # An explicit zero must override the environment, not fall back to it.
-    with pytest.warns(
-        FutureWarning,
-        match=rf"{flag} is deprecated.*{parameter}.*--router-policy-config",
-    ):
+    with pytest.warns(FutureWarning, match=rf"{flag} is deprecated and {replacement}"):
         args = parser.parse_args([flag, "0"])
     assert KvRouterConfigBase.from_cli_args(args).kv_router_kwargs()[parameter] == 0.0
+
+
+def test_deprecated_policy_flag_warnings_say_what_the_default_policy_does() -> None:
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+
+    with pytest.warns(FutureWarning) as records:
+        args = parser.parse_args(
+            [
+                "--router-temperature",
+                "0.5",
+                "--router-kv-overlap-score-credit",
+                "0",
+                "--router-kv-overlap-score-weight",
+                "0",
+            ]
+        )
+
+    linear_only = (
+        "in the parameters of dynamo-linear-cost-fn or kvcr in "
+        "--router-policy-config, the only policies that apply it (the default "
+        "two-tier policy ignores it"
+    )
+    assert [str(record.message) for record in records] == [
+        "--router-temperature is deprecated and will be removed in a future "
+        f"release; use router_temperature {linear_only}).",
+        "--router-kv-overlap-score-credit is deprecated and will be removed in a "
+        f"future release; use overlap_score_credit {linear_only}, except that 0 "
+        "turns its cache inputs off).",
+        "--router-kv-overlap-score-weight is deprecated and will be removed in a "
+        f"future release; use prefill_load_scale {linear_only}, except that 0 "
+        "turns its cache inputs off).",
+    ]
+
+    # The exception is real: a weight of 0 reaches the router as a zero overlap credit.
+    from dynamo.llm import KvRouterConfig
+
+    config = KvRouterConfig(**KvRouterConfigBase.from_cli_args(args).kv_router_kwargs())
+    assert config.overlap_score_credit == 0.0
 
 
 @pytest.mark.parametrize("source", ["default", "cli", "env", "yaml"])

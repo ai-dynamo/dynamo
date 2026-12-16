@@ -348,7 +348,8 @@ KV mode defaults to `dynamo-two-tier-cost-fn` (active-request load plus device a
   are subtracted. The minimum is `0.0`; there is no hard maximum. The older
   `--router-kv-overlap-score-weight` and `--kv-overlap-score-weight` aliases (`DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT`
   or `DYN_OVERLAP_SCORE_WEIGHT`) also map to `prefill_load_scale`; a legacy value of `0` also needs
-  `overlap_score_credit: 0`.
+  `overlap_score_credit: 0`. An alias at `0` sets the overlap credit to `0`, so the default policy
+  then takes no cache inputs.
 
   Environment variable: `DYN_ROUTER_PREFILL_LOAD_SCALE`
 </ParamField>

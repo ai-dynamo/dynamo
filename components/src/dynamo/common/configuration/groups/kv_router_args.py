@@ -138,12 +138,20 @@ _LOAD_AWARE_KWARG_OVERRIDES = {
 }
 
 
-# TODO(v1.7): Remove these flags/env aliases after the v1.6 YAML migration
-# release. Keep wire/config compatibility fields until their own N-2 window ends.
-def _policy_parameter(parameter: str) -> Deprecated:
+# TODO: Remove these flags/env aliases. Their first target, v1.7, shipped with
+# them still accepted. Keep wire/config compatibility fields until their own
+# N-2 window ends.
+def _policy_parameter(parameter: str, *, default_policy_use: str = "") -> Deprecated:
+    """Deprecate a flag whose value only the linear policies apply.
+
+    ``default_policy_use`` names what the default two-tier policy still does
+    with the value, for a flag it does not ignore outright.
+    """
     return Deprecated(
-        f"{parameter} in the linear policy parameters in --router-policy-config",
-        remove_in="v1.7",
+        f"{parameter} in the parameters of dynamo-linear-cost-fn or kvcr in "
+        "--router-policy-config, the only policies that apply it (the default "
+        f"two-tier policy ignores it{default_policy_use})",
+        remove_in="a future release",
     )
 
 
@@ -397,7 +405,10 @@ class KvRouterArgGroup(ArgGroup):
         add_argument(
             g,
             flag_name="--router-kv-overlap-score-credit",
-            deprecated=_policy_parameter("overlap_score_credit"),
+            deprecated=_policy_parameter(
+                "overlap_score_credit",
+                default_policy_use=", except that 0 turns its cache inputs off",
+            ),
             env_var="DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT",
             default=1.0,
             help=(
@@ -436,7 +447,11 @@ class KvRouterArgGroup(ArgGroup):
             ),
             dest="overlap_score_weight",
             arg_type=float,
-            deprecated=_policy_parameter("prefill_load_scale"),
+            # A weight of 0 also zeroes the overlap credit.
+            deprecated=_policy_parameter(
+                "prefill_load_scale",
+                default_policy_use=", except that 0 turns its cache inputs off",
+            ),
             default=None,
             help=argparse.SUPPRESS,
             env=self.env,
