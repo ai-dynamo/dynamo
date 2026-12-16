@@ -67,6 +67,13 @@
 //! frontend sends no request with a salt to the adapter, and the adapter
 //! refuses such a request.
 //!
+//! The salt goes to the draft decoder with the tag `dynamo-cache-salt:`. The
+//! draft prefill server gives the salt to its engine, and the engine puts it
+//! in the KV events of the blocks that it stores. The router reads the cache
+//! namespace of a KV event only from a tagged salt. With no tag the router
+//! puts the blocks of all salts in one namespace, and no request with a salt
+//! then has a cached block on a draft prefill server.
+//!
 //! The descriptor goes out at "ready", thus the target decoder can have it
 //! before "prefilled". The descriptor names the relay of the adapter, where
 //! the target decoder waits for "prefilled".
@@ -108,6 +115,8 @@ pub(crate) const BLOCK_VERSION: u32 = 1;
 /// The key in the block of the card of an adapter: the draft side keeps the
 /// prefix caches of two cache salts apart.
 const CACHE_SALT_KEY: &str = "cache_salt";
+// Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
+const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
 
 type Frame = Result<LLMEngineOutput, DynamoError>;
 
@@ -390,6 +399,9 @@ impl Sessions {
                  caches of two salts apart",
             ));
         }
+        // The engine of the draft prefill server publishes the salt in its KV
+        // events. The router reads a cache namespace only from a tagged salt.
+        let cache_salt = cache_salt.map(|salt| format!("{DYNAMO_CACHE_SALT_PREFIX}{salt}"));
 
         // A full draft decoder refuses a session. Wait here until a session is
         // free: no session request then goes to a full draft decoder.
@@ -403,7 +415,7 @@ impl Sessions {
 
         let open = async {
             let socket = self.quasar.connect().await?;
-            Session::open(socket, &prompt, draft_prefill_url, cache_salt).await
+            Session::open(socket, &prompt, draft_prefill_url, cache_salt.as_deref()).await
         };
         let mut session = timeout(self.timeout, open).await.map_err(|_| {
             connection_timeout("the draft decoder did not open the session in time")
@@ -994,8 +1006,9 @@ mod tests {
     }
 
     /// With the capability, the adapter publishes it and sends the cache salt
-    /// of a request to the draft decoder. Without it, the adapter refuses a
-    /// request that has a cache salt and opens no session.
+    /// of a request to the draft decoder, with the tag that the KV event
+    /// parser of the router reads. Without it, the adapter refuses a request
+    /// that has a cache salt and opens no session.
     #[tokio::test]
     async fn cache_salt_goes_to_the_draft_decoder_only_with_the_capability() {
         let salted = |salt: &str| {
@@ -1026,7 +1039,10 @@ mod tests {
                 .await
                 .unwrap();
             let (_replies, _session, open) = accept_session(&quasar).await;
-            assert_eq!(open["cache_salt"], json!(salt));
+            assert_eq!(
+                open["cache_salt"],
+                json!(format!("dynamo-cache-salt:{salt}"))
+            );
             opens.push(open);
             ctx.stop_generating();
         }
