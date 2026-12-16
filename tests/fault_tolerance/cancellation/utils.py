@@ -730,7 +730,10 @@ def poll_for_pattern(
     while iteration < max_iterations:
         # Read the process log
         log_content = read_log_content(process.log_path)
-        new_content = log_content[current_offset:]
+        # Only whole lines: a line still being written is left for the next poll,
+        # or the part already read would be skipped and the pattern never match.
+        complete_end = log_content.rfind("\n") + 1
+        new_content = log_content[current_offset:complete_end]
 
         # Look for the pattern
         for line in new_content.split("\n"):
@@ -755,11 +758,11 @@ def poll_for_pattern(
                 if match_type == "contains":
                     logger.info(f"Content after pattern: '{result}'")
                 # Update offset to current position
-                current_offset = len(log_content)
+                current_offset = max(current_offset, complete_end)
                 return result, current_offset
 
         # Update offset for next poll
-        current_offset = len(log_content)
+        current_offset = max(current_offset, complete_end)
 
         if cancellable_request is not None:
             cancellable_request.raise_for_early_failure()
