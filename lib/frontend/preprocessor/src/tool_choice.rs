@@ -1586,9 +1586,10 @@ mod tests {
         }
         let descriptor = crate::fixture_descriptor("muse_spark", "gpt_oss");
         dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
-        let mut runtime =
-            dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig::default();
-        runtime.tool_call_parser = Some("gpt_oss".into());
+        let mut runtime = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
+            tool_call_parser: Some("gpt_oss".into()),
+            ..Default::default()
+        };
         runtime.set_engine_specific(dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY, true).unwrap();
         assert!(
             crate::structural_tag::validate_runtime_config(&runtime)
