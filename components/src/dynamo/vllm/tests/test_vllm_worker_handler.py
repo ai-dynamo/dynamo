@@ -148,6 +148,7 @@ def _make_handler(
     )
     handler._weight_version = mod._WEIGHT_VERSION_UNDECLARED
     handler.shutdown_event = None
+    handler._admin_aborts_before_first_output = {}
     return handler
 
 
@@ -875,6 +876,7 @@ def _make_decode_handler(
     # aggregated branch in _generate_token_mode reads it, so mirror the default.
     handler._custom_encoder = None
     handler.shutdown_event = None
+    handler._admin_aborts_before_first_output = {}
     return handler
 
 

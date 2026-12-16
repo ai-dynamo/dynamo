@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, nullcontext
+from contextlib import aclosing, asynccontextmanager, closing, nullcontext
 from dataclasses import replace
 from typing import (
     Any,
@@ -1208,6 +1208,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self._lora_capacity_guard = asyncio.Lock()
         self._paused: bool = False
         self._weight_version: Any = _modelexpress_startup_weight_version(config)
+        # Requests still awaiting their first engine output, mapped to whether
+        # the admin abort_request route asked to abort them. vLLM ignores an
+        # abort for a request ID it has not registered yet, so the request
+        # repeats a recorded abort at its first output.
+        self._admin_aborts_before_first_output: dict[str, bool] = {}
 
         embedding_loader = self.init_embedding_loader(config, encode_worker_client)
 
@@ -1999,6 +2004,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         if not request_id:
             return {"status": "error", "message": "Missing 'request_id' in body"}
         try:
+            if request_id in self._admin_aborts_before_first_output:
+                # vLLM may not know this request ID yet, in which case the abort
+                # below is a no-op. Record it so the request repeats it at first
+                # output.
+                self._admin_aborts_before_first_output[request_id] = True
             await self.engine_client.abort(request_id)
             logger.debug(f"[RL] Aborted request {request_id}")
             return {"status": "ok", "request_id": request_id}
@@ -4254,7 +4264,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
-                    async for tok in self.generate_tokens(
+                    token_stream = self.generate_tokens(
                         prompt,
                         sampling_params,
                         request_id,
@@ -4277,42 +4287,77 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or want_engine_data
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
-                    ):
-                        if artifact_forced_logprobs:
-                            if client_logprob_width is None:
-                                tok = {
-                                    key: value
-                                    for key, value in tok.items()
-                                    if key not in ("log_probs", "top_logprobs")
-                                }
-                            elif client_logprob_width == 0 and "top_logprobs" in tok:
-                                tok = {
-                                    **tok,
-                                    "top_logprobs": [[] for _ in tok["token_ids"]],
-                                }
-                        if prefill_result is not None and "completion_usage" in tok:
-                            tok["completion_usage"][
-                                "prompt_tokens_details"
-                            ] = prefill_prompt_tokens_details
+                    )
+                    async with aclosing(token_stream) as responses:
+                        tok = await self._first_output_after_admission(
+                            responses, context, request_id
+                        )
+                        while tok is not None:
+                            if artifact_forced_logprobs:
+                                if client_logprob_width is None:
+                                    tok = {
+                                        key: value
+                                        for key, value in tok.items()
+                                        if key not in ("log_probs", "top_logprobs")
+                                    }
+                                elif (
+                                    client_logprob_width == 0 and "top_logprobs" in tok
+                                ):
+                                    tok = {
+                                        **tok,
+                                        "top_logprobs": [[] for _ in tok["token_ids"]],
+                                    }
+                            if prefill_result is not None and "completion_usage" in tok:
+                                tok["completion_usage"][
+                                    "prompt_tokens_details"
+                                ] = prefill_prompt_tokens_details
 
-                        if want_engine_data:
-                            _accumulate_engine_data(
-                                tok,
-                                request_prompt_token_ids,
-                                accumulated_token_ids,
-                                accumulated_log_probs,
-                            )
-                        if response_placeholders is not None:
-                            tok.setdefault("engine_data", {})[
-                                "mm_placeholders"
-                            ] = response_placeholders
-                            response_placeholders = None
-                        yield tok
+                            if want_engine_data:
+                                _accumulate_engine_data(
+                                    tok,
+                                    request_prompt_token_ids,
+                                    accumulated_token_ids,
+                                    accumulated_log_probs,
+                                )
+                            if response_placeholders is not None:
+                                tok.setdefault("engine_data", {})[
+                                    "mm_placeholders"
+                                ] = response_placeholders
+                                response_placeholders = None
+                            yield tok
+                            tok = await anext(responses, None)
                 except EngineDeadError as e:
                     self._shutdown_on_engine_dead(e, request_id)
                 finally:
                     if artifact_session is not None:
                         artifact_session.close()
+
+    async def _first_output_after_admission(
+        self,
+        generator: AsyncIterator[ResponseT],
+        context: Context,
+        request_id: str,
+    ) -> ResponseT | None:
+        """Await the first output, then repeat any abort that vLLM missed.
+
+        vLLM registers a request ID inside the first iteration of its stream,
+        after input processing. An abort arriving before registration is a
+        no-op, and both the abort monitor and admin abort_request route send
+        only one. By the first output vLLM knows the request, so repeating the
+        abort there stops it instead of letting it run on. The repeat is a
+        no-op if the first abort already took effect.
+        """
+        self._admin_aborts_before_first_output[request_id] = False
+        try:
+            chunk = await anext(generator, None)
+        finally:
+            admin_abort = self._admin_aborts_before_first_output.pop(request_id, False)
+        shutting_down = self.shutdown_event is not None and self.shutdown_event.is_set()
+        if chunk is not None and (
+            admin_abort or shutting_down or context.is_stopped() or context.is_killed()
+        ):
+            await asyncio.shield(self.engine_client.abort(request_id))
+        return chunk
 
     async def _generate_text_mode(
         self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
