@@ -1694,8 +1694,9 @@ uses the optional `HF_TOKEN` reference and has no persistent AISimulate data cac
 | `dataCache.persistentVolumeClaim.readOnly` | The claim is mounted read-only and `AISIM_DATA_OFFLINE=1` is set, so AISimulate downloads no operation data and fails when the cache lacks it. Defaults to `false`. |
 
 The operator does not create, seed, or protect the cache claim. When the claim does not exist or
-cannot be mounted, the Run's pod stays `Pending` and its events describe the cause. The operator
-checks the token and cache configuration when it creates the Job from the immutable Run. See
+cannot be mounted, the Run's pod stays `Pending` and the Run does not finish; the pod's events say
+why. The Run Job validates both fields like its other immutable bindings: a Job whose token,
+cache volume, or cache mount differs from the Run is rejected. See
 [Run a Search in a Restricted Network](../../kubernetes/auto-deployment/dgdr-v1beta2.md#run-a-search-in-a-restricted-network)
 for what the cache holds and how to seed it.
 
