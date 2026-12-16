@@ -1192,11 +1192,8 @@ sglang_configs = {
         name="diffusion_llada",
         directory=sglang_dir,
         script_name="diffusion_llada.sh",
-        # diffusion_llada.sh forwards "$@"; 0.4 OOMs the sglang scheduler. At 0.7
-        # on an idle 80 GiB card, 30.3 GiB of weights leave a 24.8 GiB KV pool.
-        # SGLang counts whole-device free memory, so other tests' allocations
-        # during weight load shrink that pool; profiled_vram_gib below is what
-        # limits how much the scheduler lets other tests on the card allocate.
+        # "$@" is forwarded; 0.4 OOMs the scheduler. SGLang counts whole-device free
+        # memory, so co-tenants shrink the KV pool; profiled_vram_gib bounds them.
         script_args=["--mem-fraction-static", "0.7"],
         marks=[
             # Text diffusion LM (not image/video), so component marker is core.
