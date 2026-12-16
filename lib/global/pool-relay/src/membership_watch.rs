@@ -184,7 +184,11 @@ impl NamespaceMembership {
         cancel: &CancellationToken,
     ) -> anyhow::Result<usize> {
         tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("sources update cancelled"),
+            biased;
+            _ = cancel.cancelled() => {
+                Err(anyhow::Error::new(super::host::PoolRelayStartupCancelled)
+                    .context("sources update cancelled"))
+            }
             result = tokio::time::timeout(SETUP_TIMEOUT, self.apply(selection, cancel)) => {
                 result.map_err(|_| anyhow::anyhow!("sources discovery setup timed out"))?
             }
@@ -316,10 +320,21 @@ impl DcMembershipWatch {
         let guard = cancel.clone().drop_guard();
         let mut updates = source.updates(cancel.clone());
         let selection = tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("sources startup cancelled"),
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(anyhow::Error::new(super::host::PoolRelayStartupCancelled)
+                    .context("sources startup cancelled"));
+            }
             result = tokio::time::timeout(SETUP_TIMEOUT, updates.next()) => {
-                result.map_err(|_| anyhow::anyhow!("sources startup timed out"))?
-                    .ok_or_else(|| anyhow::anyhow!("namespace source closed during startup"))??
+                match result.map_err(|_| anyhow::anyhow!("sources startup timed out"))? {
+                    Some(Ok(selection)) => selection,
+                    Some(Err(error)) => return Err(error),
+                    None if cancel.is_cancelled() => {
+                        return Err(anyhow::Error::new(super::host::PoolRelayStartupCancelled)
+                            .context("sources startup cancelled"));
+                    }
+                    None => anyhow::bail!("namespace source closed during startup"),
+                }
             }
         };
         let revision = selection.revision.clone();
@@ -824,5 +839,139 @@ mod tests {
         wait_for_count(&membership, 0).await;
         assert!(membership.receiver.borrow().endpoints.is_empty());
         membership.shutdown().await;
+    }
+
+    struct CancelThenCloseSource(CancellationToken);
+
+    impl NamespaceSource for CancelThenCloseSource {
+        fn updates(self: Box<Self>, _cancel: CancellationToken) -> NamespaceUpdates {
+            Box::pin(futures::stream::poll_fn(move |_cx| {
+                self.0.cancel();
+                std::task::Poll::Ready(None)
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_cancellation_returns_typed_error_distinct_from_source_failures() {
+        let discovery: Arc<dyn Discovery> =
+            Arc::new(MockDiscovery::new(Some(1), SharedMockRegistry::new()));
+
+        // 1. Pre-cancelled token with a channel source and a real file source.
+        let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancelled = match DcMembershipWatch::start_namespace_source(
+            discovery.clone(),
+            Box::new(TestSource(receiver)),
+            DcDiscoveryFilter::default(),
+            cancel,
+        )
+        .await
+        {
+            Ok(_) => panic!("cancelled startup must not succeed"),
+            Err(error) => error,
+        };
+        assert!(
+            cancelled
+                .downcast_ref::<crate::host::PoolRelayStartupCancelled>()
+                .is_some(),
+            "expected PoolRelayStartupCancelled, got: {cancelled:#}"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let file_cancel = CancellationToken::new();
+        file_cancel.cancel();
+        let file_cancelled = match DcMembershipWatch::start_namespace_source(
+            discovery.clone(),
+            Box::new(PoolRelaySourcesFile {
+                path: directory.path().join("missing-sources.json"),
+                connection_revision: Some("connection".into()),
+            }),
+            DcDiscoveryFilter::default(),
+            file_cancel,
+        )
+        .await
+        {
+            Ok(_) => panic!("cancelled file-source startup must not succeed"),
+            Err(error) => error,
+        };
+        assert!(
+            file_cancelled
+                .downcast_ref::<crate::host::PoolRelayStartupCancelled>()
+                .is_some(),
+            "expected PoolRelayStartupCancelled for cancelled file source, got: {file_cancelled:#}"
+        );
+
+        // 2. Source stream returns None as cancellation fires (deterministically exercises
+        // the `updates.next() -> None` branch with a cancelled token).
+        let cancel = CancellationToken::new();
+        let cancelled_on_eof = match DcMembershipWatch::start_namespace_source(
+            discovery.clone(),
+            Box::new(CancelThenCloseSource(cancel.clone())),
+            DcDiscoveryFilter::default(),
+            cancel,
+        )
+        .await
+        {
+            Ok(_) => panic!("cancelled EOF startup must not succeed"),
+            Err(error) => error,
+        };
+        assert!(
+            cancelled_on_eof
+                .downcast_ref::<crate::host::PoolRelayStartupCancelled>()
+                .is_some(),
+            "expected PoolRelayStartupCancelled on cancelled EOF, got: {cancelled_on_eof:#}"
+        );
+
+        // 3. Unexpected EOF without cancellation must remain a genuine startup failure.
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(sender);
+        let unexpected_eof = match DcMembershipWatch::start_namespace_source(
+            discovery.clone(),
+            Box::new(TestSource(receiver)),
+            DcDiscoveryFilter::default(),
+            CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("unexpected EOF must not succeed"),
+            Err(error) => error,
+        };
+        assert!(
+            unexpected_eof
+                .downcast_ref::<crate::host::PoolRelayStartupCancelled>()
+                .is_none(),
+            "unexpected EOF must not be classified as PoolRelayStartupCancelled: {unexpected_eof:#}"
+        );
+        assert!(
+            unexpected_eof
+                .to_string()
+                .contains("namespace source closed during startup"),
+            "unexpected EOF error message changed: {unexpected_eof:#}"
+        );
+
+        // 4. Genuine source error without cancellation must not be classified as cancelled.
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender
+            .send(Err(anyhow::anyhow!("invalid sources JSON")))
+            .unwrap();
+        let failed = match DcMembershipWatch::start_namespace_source(
+            discovery,
+            Box::new(TestSource(receiver)),
+            DcDiscoveryFilter::default(),
+            CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("invalid source must not succeed"),
+            Err(error) => error,
+        };
+        assert!(
+            failed
+                .downcast_ref::<crate::host::PoolRelayStartupCancelled>()
+                .is_none(),
+            "source error must not be classified as PoolRelayStartupCancelled: {failed:#}"
+        );
     }
 }
