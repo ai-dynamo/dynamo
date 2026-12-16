@@ -34,7 +34,9 @@ use crate::{
 /// One kind of KV action a selection can send to the booked worker.
 ///
 /// A value of the type is one decided hint: an attached rule returns it, and the router builds
-/// its payload after booking.
+/// its payload after booking. A `/select` preview keeps its hints until a reservation replays it,
+/// and the pending-selection byte budget does not count them, so a hint value holds only its
+/// decision, never a buffer.
 pub trait SelectionHint: Send + Sync + 'static {
     /// The action type the engine dispatches on, for example `kv.fetch`.
     const TYPE: &'static str;
@@ -195,6 +197,11 @@ pub trait AttachHint: WorkerPicker + Sized {
     /// them together with `self`'s, so the rows carry both. As for any picker,
     /// [`WorkerInputs::KV_COPY`] is not available to the rows a rule reads; the booked worker's
     /// copy reaches the payload through [`BookedWorkerHintContext::kv_copy_locations`].
+    ///
+    /// The wrapped picker and its rules read one view of the rows, which carries the inputs all of
+    /// them declare. So, unlike other components, each can read a group that only another one
+    /// declared. Declare every group a component reads anyway: a group that only another rule
+    /// declares is gone when that rule is removed.
     ///
     /// A rule runs for previews too, but the router builds payloads only for bookings. It runs on
     /// shared router tasks, so it must be bounded: no I/O, no awaits.
