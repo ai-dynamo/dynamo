@@ -472,8 +472,11 @@ RUN --mount=type=bind,source=./container/launch_message/runtime.txt,target=/opt/
 {# oneAPI and /opt/venv come through Docker ENV (SETVARS_COMPLETED=1), which every
    process inherits -- do not move this into a bashrc, which only interactive
    shells read. #}
+# Shipped images must not contain .git (base-image source checkouts, uv's sdist cache).
 RUN chmod 755 /opt/dynamo/.launch_screen && \
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc && \
+    find / -xdev -name .git -prune -exec rm -rf {} + && \
+    [ -z "$(find / -xdev -name .git -print -quit)" ] && \
 {%- if device == "xpu" %}
     ln -sf /workspace /sgl-workspace/dynamo
 {%- else %}
@@ -524,11 +527,6 @@ RUN set -eux; \
     fi; \
     python3 -c 'import soundfile, torchaudio; from PIL import Image'
 {% endif %}
-
-# Remove git metadata inherited from the base image (source checkouts under
-# /sgl-workspace, uv's sdist cache); shipped images must not contain .git.
-RUN find / -xdev -name .git -prune -exec rm -rf {} + && \
-    [ -z "$(find / -xdev -name .git -print -quit)" ]
 
 USER dynamo
 ARG DYNAMO_COMMIT_SHA
