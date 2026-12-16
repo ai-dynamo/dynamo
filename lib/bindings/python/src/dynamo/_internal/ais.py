@@ -365,14 +365,15 @@ def estimate_canonical_num_gpu_blocks(
         else dict(config)
     )
     prepared: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
-    if resolved:
+    if not resolved:
+        payload = resolve_config_systems_paths(payload)
+    elif _has_dataset_pin():
         # The lowering builds its model through best_available, which verifies
         # the environment pin again unless the config is marked as prepared.
+        # Without that pin, best_available still applies the saved source.
         from aisim_core.data.ensure import _guard
 
         prepared = _guard()
-    else:
-        payload = resolve_config_systems_paths(payload)
     payload.setdefault("estimation_mode", "auto")
     payload.setdefault("fallback_policy", "deny")
     with prepared:
