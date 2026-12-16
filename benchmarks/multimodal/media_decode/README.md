@@ -6,13 +6,14 @@ the comparison environment and invoke the relevant benchmark target.
 
 ## Image
 
-`run_image.sh` compares Rust `image::ImageReader` with the default
-libjpeg-turbo decoder. It runs:
+`run_image.sh` measures the frontend's JPEG decoder, libjpeg-turbo. It runs:
 
 - A synthetic 2400x1080 RGB JPEG latency benchmark.
 - A 3840x2160 RGB JPEG sweep with 100 images at C1, C8, and C32.
 
-Install the `libturbojpeg` runtime package, then run from any directory:
+The decoder is compiled into the benchmark, so no `libturbojpeg` package is
+needed. On x86-64, a build host without `nasm` or `yasm` builds libjpeg-turbo
+without its SIMD code, which decodes more slowly. Run from any directory:
 
 ```bash
 ./benchmarks/multimodal/media_decode/run_image.sh
@@ -28,9 +29,7 @@ baseline:
 ./benchmarks/multimodal/media_decode/run_image.sh --save-baseline before
 ```
 
-Results are written under `target/criterion/`. The script requires
-libjpeg-turbo instead of allowing the configured decoder to fall back to
-`image::ImageReader`.
+Results are written under `target/criterion/`.
 
 The implementation is in
 [`lib/frontend/preprocessor/benches/image_decode.rs`](../../../lib/frontend/preprocessor/benches/image_decode.rs).

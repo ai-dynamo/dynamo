@@ -1,29 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::Cursor;
 use std::sync::Once;
 
-use anyhow::{Context as _, Result};
-use image::metadata::Orientation;
-use image::{ColorType, DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
+use anyhow::Result;
+use dynamo_multimodal::MmError;
+use dynamo_multimodal::image::decode::{
+    DecodeOptions, DecodedImage, ExifOptions, ExifSources, PixelFormat, SourceFormat,
+    decode_channels,
+};
+use dynamo_runtime::error::{DynamoError, ErrorType};
+use image::{ColorType, ImageFormat};
 use ndarray::Array3;
 use serde::{Deserialize, Serialize};
 
 use super::super::common::EncodedMediaData;
 use super::super::rdma::DecodedMediaData;
 use super::{DecodedMediaMetadata, Decoder};
-use backends::{
-    BackendAvailability, BackendDecline, DecodedImage, ImageDecodeBackend, ImageDecodeOutcome,
-    ImageDecodeRequest, PixelFormat, image_reader_backend, turbojpeg_backend,
-};
-use dynamo_model_card::media_config::{ImageDecoder, ImageDecoderLimits};
+use dynamo_model_card::media_config::ImageDecoder;
 
-mod backends;
-
-// CI-only guard: an enabled JPEG test must exercise TurboJPEG, never its fallback.
-const REQUIRE_LIBJPEG_TURBO_TEST_ENV: &str = "DYNAMO_REQUIRE_LIBJPEG_TURBO_TEST";
-static LIBJPEG_TURBO_UNAVAILABLE_WARNING: Once = Once::new();
+/// Chose the JPEG decoder while the frontend had two: the system's libturbojpeg (the
+/// default) or the `image` crate (`0`). Every JPEG now decodes with the libjpeg-turbo that
+/// `dynamo-multimodal` links, so the variable is accepted and selects nothing.
+const ENABLE_LIBJPEG_ENV: &str = "DYN_MM_ENABLE_LIBJPEG";
+static ENABLE_LIBJPEG_WARNING: Once = Once::new();
 
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -44,7 +44,6 @@ impl Decoder for ImageDecoder {
             Some(r) => {
                 let mut d = r.clone();
                 d.limits.clone_from(&self.limits);
-                d.enable_libjpeg = self.enable_libjpeg;
                 d.apply_exif_orientation = self.apply_exif_orientation;
                 d
             }
@@ -52,94 +51,122 @@ impl Decoder for ImageDecoder {
         }
     }
 
+    /// Decodes with `dynamo-multimodal`: 8-bit samples in the channels the file stores, rows
+    /// from the top (HWC). The error of a host fault is a [`DynamoError`] of type `Internal`.
+    /// Every other error is about the input and carries no class, so that the media loader
+    /// answers it as a bad request.
     fn decode(&self, data: EncodedMediaData) -> Result<DecodedMediaData> {
         let bytes = data.into_bytes()?;
-        warn_if_libjpeg_unavailable(self);
-
-        let format = image::guess_format(&bytes)?;
-        let request = ImageDecodeRequest {
-            bytes: &bytes,
-            format,
-            limits: &self.limits,
-        };
-        let turbojpeg = turbojpeg_backend();
-        let image_reader = image_reader_backend();
-        let image = if self.enable_libjpeg && turbojpeg.supports(format) {
-            match turbojpeg.try_decode(request)? {
-                ImageDecodeOutcome::Decoded(image) => image,
-                ImageDecodeOutcome::NotHandled(reason) => {
-                    ensure_fallback_allowed(
-                        turbojpeg.name(),
-                        reason,
-                        std::env::var_os(REQUIRE_LIBJPEG_TURBO_TEST_ENV).is_some(),
-                    )?;
-                    decode_required_backend(image_reader, request)?
-                }
-            }
-        } else {
-            decode_required_backend(image_reader, request)?
-        };
-
-        let image = if self.apply_exif_orientation {
-            oriented(image, &bytes, &self.limits)?
-        } else {
-            image
-        };
+        let image = decode_channels(&bytes, &decode_options(self)).map_err(decode_error)?;
         decoded_image_to_media_data(image)
     }
 }
 
-fn oriented(
-    image: DecodedImage,
-    bytes: &[u8],
-    limits: &ImageDecoderLimits,
-) -> Result<DecodedImage> {
-    let orientation =
-        exif_orientation(bytes, image.source_format).unwrap_or(Orientation::NoTransforms);
-    if orientation == Orientation::NoTransforms {
-        return Ok(image);
+/// The settings of `decoder` as `dynamo-multimodal` takes them.
+fn decode_options(decoder: &ImageDecoder) -> DecodeOptions {
+    let limits = &decoder.limits;
+    let mut options = DecodeOptions::default();
+    // With an EXIF turn, the size limits apply to the turned image.
+    options.limits.max_width = limits.max_image_width.map(|width| width as usize);
+    options.limits.max_height = limits.max_image_height.map(|height| height as usize);
+    // `max_alloc` bounds both the buffer that goes to the worker and the pixel memory of the
+    // decode. The crate counts three RGBA canvases for an animated WebP and four bytes per
+    // pixel for a CMYK JPEG.
+    options.max_output_bytes = limits.max_alloc;
+    options.decode_budget = limits.max_alloc;
+    // Every format that the `image` crate reads, not only JPEG, PNG, WebP, GIF and BMP. The
+    // `image-extra-formats` feature of the crate builds their decoders.
+    options.other_formats = true;
+    // `options.jpeg_scan_limit` keeps its default, the 500 scans of libjpeg-turbo.
+    if decoder.apply_exif_orientation {
+        let mut exif = ExifOptions::default();
+        // What the `image` crate reads, which is what vllm-rs reads.
+        exif.sources = ExifSources::ImageCrate;
+        // EXIF that cannot be read turns nothing.
+        exif.ignore_unreadable = true;
+        options.exif = Some(exif);
     }
-    let DecodedImage {
-        source_format,
-        width,
-        height,
-        pixel_format,
-        pixels,
-    } = image;
-    let mut image = match pixel_format {
-        PixelFormat::L8 => {
-            image::GrayImage::from_raw(width, height, pixels).map(DynamicImage::from)
-        }
-        PixelFormat::La8 => {
-            image::GrayAlphaImage::from_raw(width, height, pixels).map(DynamicImage::from)
-        }
-        PixelFormat::Rgb8 => {
-            image::RgbImage::from_raw(width, height, pixels).map(DynamicImage::from)
-        }
-        PixelFormat::Rgba8 => {
-            image::RgbaImage::from_raw(width, height, pixels).map(DynamicImage::from)
-        }
+    options
+}
+
+/// `Internal` means a fault of the frontend, such as a pixel buffer within the limits that the
+/// host could not allocate, so it stays a 500. The other kinds blame the input and stay
+/// unclassified: the media loader turns them into a 400 with its fixed public message.
+fn decode_error(error: MmError) -> anyhow::Error {
+    if !matches!(error, MmError::Internal { .. }) {
+        return error.into();
     }
-    .context("decoded pixels do not fit their dimensions")?;
-    image.apply_orientation(orientation);
-    DecodedImage::new(
-        source_format,
-        image.width(),
-        image.height(),
-        pixel_format,
-        image.into_bytes(),
-        limits,
-    )
+    let error = anyhow::Error::new(error);
+    DynamoError::builder()
+        .error_type(ErrorType::Internal)
+        .message(format!("Image decode failed in the frontend: {error:#}"))
+        .build()
+        .into()
+}
+
+fn decoded_image_to_media_data(image: DecodedImage) -> Result<DecodedMediaData> {
+    let shape = (image.height, image.width, image.pixel_format.channels());
+    let metadata = ImageMetadata {
+        format: image_format(image.source_format),
+        color_type: color_type(image.pixel_format),
+        layout: ImageLayout::HWC,
+    };
+    let array = Array3::from_shape_vec(shape, image.pixels)?;
+    let mut decoded: DecodedMediaData = array.try_into()?;
+    decoded.tensor_info.metadata = Some(DecodedMediaMetadata::Image(metadata));
+    Ok(decoded)
+}
+
+/// The `image` crate's name of the container, which the descriptor carries to the worker.
+fn image_format(source: SourceFormat) -> Option<ImageFormat> {
+    Some(match source {
+        SourceFormat::Jpeg => ImageFormat::Jpeg,
+        SourceFormat::Png => ImageFormat::Png,
+        SourceFormat::WebP => ImageFormat::WebP,
+        SourceFormat::Gif => ImageFormat::Gif,
+        SourceFormat::Bmp => ImageFormat::Bmp,
+        SourceFormat::Tiff => ImageFormat::Tiff,
+        SourceFormat::Ico => ImageFormat::Ico,
+        SourceFormat::Pnm => ImageFormat::Pnm,
+        SourceFormat::Qoi => ImageFormat::Qoi,
+        SourceFormat::Dds => ImageFormat::Dds,
+        SourceFormat::Hdr => ImageFormat::Hdr,
+        SourceFormat::OpenExr => ImageFormat::OpenExr,
+        SourceFormat::Farbfeld => ImageFormat::Farbfeld,
+        // `SourceFormat` is non-exhaustive. A format that a later crate release adds has no
+        // name here until this match gets it; the pixels still go to the worker.
+        _ => return None,
+    })
+}
+
+/// The `image` crate's name of the channels, which the descriptor carries to the worker.
+fn color_type(pixel_format: PixelFormat) -> ColorType {
+    match pixel_format {
+        PixelFormat::L8 => ColorType::L8,
+        PixelFormat::La8 => ColorType::La8,
+        PixelFormat::Rgb8 => ColorType::Rgb8,
+        PixelFormat::Rgba8 => ColorType::Rgba8,
+    }
 }
 
 /// The orientation that `bytes` declare in EXIF, `NoTransforms` without one. Errs when the EXIF
 /// data can't be read, as when `bytes` are a prefix that ends inside it.
-pub(crate) fn exif_orientation(bytes: &[u8], format: ImageFormat) -> Result<Orientation> {
+///
+/// Only the routing code reads this. The decode asks `dynamo-multimodal`, which reads the same
+/// EXIF data (`ExifSources::ImageCrate`).
+#[cfg(feature = "mm-routing")]
+pub(crate) fn exif_orientation(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<image::metadata::Orientation> {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+
     Ok(match format {
         ImageFormat::WebP => webp_exif(bytes)?
             .and_then(Orientation::from_exif_chunk)
             .unwrap_or(Orientation::NoTransforms),
-        format => ImageReader::with_format(Cursor::new(bytes), format)
+        format => image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
             .into_decoder()?
             .orientation()?,
     })
@@ -148,7 +175,10 @@ pub(crate) fn exif_orientation(bytes: &[u8], format: ImageFormat) -> Result<Orie
 // The EXIF chunk that image-webp records, read without its allocation of the declared size (up to
 // 4 GiB). The scan bound is image-webp's: the end of the VP8X chunk plus the RIFF size minus 12.
 // Errs when `bytes` end inside that chunk.
+#[cfg(any(feature = "mm-routing", test))]
 fn webp_exif(bytes: &[u8]) -> Result<Option<&[u8]>> {
+    use anyhow::Context as _;
+
     let le32 = |at: usize| {
         let b = bytes.get(at..at + 4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
@@ -176,63 +206,15 @@ fn webp_exif(bytes: &[u8]) -> Result<Option<&[u8]>> {
     Ok(None)
 }
 
-fn ensure_fallback_allowed(
-    backend: &str,
-    reason: BackendDecline,
-    backend_required: bool,
-) -> Result<()> {
-    if backend_required {
-        anyhow::bail!(
-            "{backend} was required by {REQUIRE_LIBJPEG_TURBO_TEST_ENV}, but the input would have \
-             fallen back to image::ImageReader: {reason}"
-        );
-    }
-    Ok(())
-}
-
-fn decode_required_backend(
-    backend: &dyn ImageDecodeBackend,
-    request: ImageDecodeRequest<'_>,
-) -> Result<DecodedImage> {
-    match backend.try_decode(request)? {
-        ImageDecodeOutcome::Decoded(image) => Ok(image),
-        ImageDecodeOutcome::NotHandled(reason) => {
-            anyhow::bail!("{} did not handle the input: {reason}", backend.name())
-        }
-    }
-}
-
-fn decoded_image_to_media_data(image: DecodedImage) -> Result<DecodedMediaData> {
-    let channels = image.pixel_format.channels();
-    let color_type = image.pixel_format.color_type();
-    let shape = (image.height as usize, image.width as usize, channels);
-    let array = Array3::from_shape_vec(shape, image.pixels)?;
-    let mut decoded: DecodedMediaData = array.try_into()?;
-    decoded.tensor_info.metadata = Some(DecodedMediaMetadata::Image(ImageMetadata {
-        format: Some(image.source_format),
-        color_type,
-        layout: ImageLayout::HWC,
-    }));
-    Ok(decoded)
-}
-
-pub(crate) fn warn_if_libjpeg_unavailable(decoder: &ImageDecoder) {
-    if decoder.enable_libjpeg
-        && turbojpeg_backend().availability() == BackendAvailability::Unavailable
-    {
-        LIBJPEG_TURBO_UNAVAILABLE_WARNING.call_once(|| {
-            if std::env::var_os(REQUIRE_LIBJPEG_TURBO_TEST_ENV).is_some() {
-                tracing::warn!(
-                    "libjpeg-turbo image decoding is required by \
-                     {REQUIRE_LIBJPEG_TURBO_TEST_ENV}, but libturbojpeg could not be loaded; \
-                     JPEG requests will fail"
-                );
-            } else {
-                tracing::warn!(
-                    "libjpeg-turbo image decoding is enabled, but libturbojpeg could not be \
-                     loaded; falling back to image::ImageReader for JPEG inputs"
-                );
-            }
+/// Logs one warning for the life of the process when `DYN_MM_ENABLE_LIBJPEG` is set, to any
+/// value: the variable no longer selects a JPEG decoder.
+pub(crate) fn warn_if_libjpeg_setting_is_ignored() {
+    if std::env::var_os(ENABLE_LIBJPEG_ENV).is_some() {
+        ENABLE_LIBJPEG_WARNING.call_once(|| {
+            tracing::warn!(
+                "{ENABLE_LIBJPEG_ENV} is set but has no effect: the frontend decodes every \
+                 JPEG with its built-in libjpeg-turbo. Remove the variable."
+            );
         });
     }
 }
@@ -241,11 +223,25 @@ pub(crate) fn warn_if_libjpeg_unavailable(decoder: &ImageDecoder) {
 mod tests {
     use super::super::super::rdma::DataType;
     use super::*;
-    use crate::media::jpeg_turbo;
-    use dynamo_model_card::media_config::DEFAULT_IMAGE_MAX_ALLOC as DEFAULT_MAX_ALLOC;
+    use dynamo_model_card::media_config::{
+        DEFAULT_IMAGE_MAX_ALLOC as DEFAULT_MAX_ALLOC, ImageDecoderLimits,
+    };
     use image::{DynamicImage, ImageBuffer};
     use rstest::rstest;
     use std::io::Cursor;
+
+    /// A file of `lib/frontend/llm/tests/data/media`, which holds its bytes as base64.
+    macro_rules! media_fixture {
+        ($name:literal) => {{
+            use base64::{Engine as _, engine::general_purpose};
+            const B64: &str = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../llm/tests/data/media/",
+                $name
+            ));
+            general_purpose::STANDARD.decode(B64.trim()).unwrap()
+        }};
+    }
 
     fn create_encoded_media_data(bytes: Vec<u8>) -> EncodedMediaData {
         EncodedMediaData {
@@ -372,15 +368,84 @@ mod tests {
                 ..Default::default()
             },
             apply_exif_orientation: true,
-            ..Default::default()
         };
         let error = decoder
             .decode(create_encoded_media_data(bytes))
             .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Image dimensions exceed configured limits: 2x3"
-        );
+        // The error names the turned size: 2 wide, 3 tall.
+        assert!(is_limit_exceeded(&error), "{error:#}");
+        assert!(error.to_string().contains("2x3"), "{error:#}");
+    }
+
+    /// The size limits apply to the turned image only. The decoder that this crate had before
+    /// checked the stored size as well, so this image failed a width limit of 2.
+    #[test]
+    fn test_size_limits_apply_to_the_turned_image() {
+        let mut bytes = Vec::new();
+        let source = image::RgbImage::new(3, 2);
+        encode_with_exif(image::codecs::png::PngEncoder::new(&mut bytes), &source);
+        let decoder = |max_image_width, apply_exif_orientation| ImageDecoder {
+            limits: ImageDecoderLimits {
+                max_image_width: Some(max_image_width),
+                ..Default::default()
+            },
+            apply_exif_orientation,
+        };
+        // Stored 3 wide and 2 tall; turned 2 wide and 3 tall.
+        let turned = decoder(2, true)
+            .decode(create_encoded_media_data(bytes.clone()))
+            .unwrap();
+        assert_eq!(turned.tensor_info.shape, vec![3, 2, 3]);
+        // Without the turn, the stored width counts.
+        let error = decoder(2, false)
+            .decode(create_encoded_media_data(bytes))
+            .unwrap_err();
+        assert!(is_limit_exceeded(&error), "{error:#}");
+    }
+
+    /// A TIFF turns by its Orientation tag, which the `image` crate reads as EXIF.
+    #[test]
+    fn test_tiff_orientation_tag_turns_the_image() {
+        use dynamo_memory::actions::Slice as _;
+
+        // A 2x1 grey TIFF with the pixels 10 and 20 and Orientation 6 (rotate 90 degrees
+        // clockwise). Each entry is a tag, a type (3 is SHORT, 4 is LONG), a count of one and
+        // a value: the size, 8 bits, no compression, black is zero, one strip of 2 bytes at
+        // offset 134, the orientation, one sample per pixel, one row per strip.
+        let mut tiff = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+        let entries: [(u16, u16, u32); 10] = [
+            (256, 3, 2),
+            (257, 3, 1),
+            (258, 3, 8),
+            (259, 3, 1),
+            (262, 3, 1),
+            (273, 4, 134),
+            (274, 3, 6),
+            (277, 3, 1),
+            (278, 3, 1),
+            (279, 4, 2),
+        ];
+        for (tag, kind, value) in entries {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(kind.to_le_bytes());
+            tiff.extend(1u32.to_le_bytes());
+            tiff.extend(value.to_le_bytes());
+        }
+        tiff.extend([0, 0, 0, 0, 10, 20]);
+
+        for (apply_exif_orientation, shape) in [(false, vec![1, 2, 1]), (true, vec![2, 1, 1])] {
+            let decoded = ImageDecoder {
+                apply_exif_orientation,
+                ..Default::default()
+            }
+            .decode(create_encoded_media_data(tiff.clone()))
+            .unwrap();
+            assert_eq!(decoded.tensor_info.shape, shape);
+            assert_eq!(image_metadata(&decoded).format, Some(ImageFormat::Tiff));
+            // SAFETY: nothing else holds the storage.
+            let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+            assert_eq!(pixels, [10, 20]);
+        }
     }
 
     #[rstest]
@@ -538,9 +603,7 @@ mod tests {
         let server_config = ImageDecoder {
             limits: server_limits.clone(),
             apply_exif_orientation: true,
-            ..Default::default()
-        }
-        .with_libjpeg_for_benchmark(false);
+        };
 
         // Runtime config tries to override limits (should be ignored)
         let runtime_limits = ImageDecoderLimits {
@@ -551,8 +614,7 @@ mod tests {
         let runtime_config = ImageDecoder {
             limits: runtime_limits,
             ..Default::default()
-        }
-        .with_libjpeg_for_benchmark(true);
+        };
 
         let merged = server_config.with_runtime(Some(&runtime_config));
 
@@ -560,36 +622,11 @@ mod tests {
         assert_eq!(merged.limits.max_image_width, Some(100));
         assert_eq!(merged.limits.max_image_height, Some(100));
         assert_eq!(merged.limits.max_alloc, Some(1024));
-        assert!(!merged.enable_libjpeg);
         assert!(merged.apply_exif_orientation);
     }
 
     #[test]
-    fn test_required_libjpeg_rejects_fallback() {
-        let error = ensure_fallback_allowed(
-            turbojpeg_backend().name(),
-            BackendDecline::DecodeFailed,
-            true,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains(REQUIRE_LIBJPEG_TURBO_TEST_ENV));
-        assert!(
-            ensure_fallback_allowed(
-                turbojpeg_backend().name(),
-                BackendDecline::DecodeFailed,
-                false,
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn test_libjpeg_enforces_configured_limits() {
-        if !jpeg_turbo::available() {
-            eprintln!("skipping libjpeg-turbo limit test: libturbojpeg not available");
-            return;
-        }
-
+    fn test_jpeg_enforces_configured_limits() {
         let decoder = ImageDecoder {
             limits: ImageDecoderLimits {
                 max_image_width: Some(4),
@@ -597,48 +634,37 @@ mod tests {
                 max_alloc: Some(DEFAULT_MAX_ALLOC),
             },
             ..Default::default()
-        }
-        .with_libjpeg_for_benchmark(true);
+        };
         let image_bytes = create_test_image(8, 8, 3, ImageFormat::Jpeg);
         let error = decoder
             .decode(create_encoded_media_data(image_bytes))
-            .expect_err("width limit must reject before fallback");
+            .expect_err("width limit must reject the JPEG");
         let error_msg = error.to_string();
         assert!(
             error_msg.contains("dimensions") || error_msg.contains("limit"),
             "Error should mention dimension limits, got: {error_msg}"
         );
+        assert!(is_limit_exceeded(&error), "{error:#}");
     }
 
+    /// libjpeg-turbo is part of the build, so this runs on every host. Before, the test
+    /// skipped where the system had no libturbojpeg.
     #[test]
-    fn test_libjpeg_turbo_pixels_match_pil_vllm_decode_when_available() {
-        let require = std::env::var_os(REQUIRE_LIBJPEG_TURBO_TEST_ENV).is_some();
-        if !jpeg_turbo::available() {
-            if require {
-                panic!("{REQUIRE_LIBJPEG_TURBO_TEST_ENV} is set but libturbojpeg is unavailable");
-            }
-            eprintln!("skipping PIL parity test: libturbojpeg not available");
-            return;
-        }
+    fn test_jpeg_pixels_match_pil_vllm_decode() {
+        use dynamo_memory::actions::Slice as _;
 
         let (jpeg_bytes, expected_rgb, width, height) = pil_parity_fixture();
 
-        let decoded = jpeg_turbo::decode_jpeg(&jpeg_bytes, None, None, Some(DEFAULT_MAX_ALLOC))
-            .unwrap()
-            .expect("libjpeg-turbo should decode the generated JPEG");
-
-        assert_eq!((decoded.width, decoded.height), (width, height));
-        assert_eq!(decoded.channels, 3);
-        assert_eq!(decoded.data, expected_rgb);
-
-        let decoder = ImageDecoder::default().with_libjpeg_for_benchmark(true);
-        let decoded_media = decoder
+        let decoded_media = ImageDecoder::default()
             .decode(create_encoded_media_data(jpeg_bytes))
             .unwrap();
         assert_eq!(
             decoded_media.tensor_info.shape,
             vec![height as usize, width as usize, 3]
         );
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded_media.data.as_slice() }.unwrap();
+        assert_eq!(pixels, expected_rgb);
         match decoded_media.tensor_info.metadata {
             Some(DecodedMediaMetadata::Image(metadata)) => {
                 assert_eq!(metadata.format, Some(ImageFormat::Jpeg));
@@ -648,35 +674,44 @@ mod tests {
         }
     }
 
+    /// A CMYK JPEG converts to RGB as Pillow converts it. The expected bytes are Pillow 10.2.0
+    /// `Image.open(jpeg).convert("RGB")`. Before, libjpeg-turbo declined the file and the
+    /// `image` crate converted it.
     #[test]
-    fn test_libjpeg_turbo_declines_cmyk_before_output_allocation() {
-        let require = std::env::var_os(REQUIRE_LIBJPEG_TURBO_TEST_ENV).is_some();
-        if !jpeg_turbo::available() {
-            if require {
-                panic!("{REQUIRE_LIBJPEG_TURBO_TEST_ENV} is set but libturbojpeg is unavailable");
-            }
-            eprintln!("skipping CMYK JPEG test: libturbojpeg not available");
-            return;
-        }
+    fn test_cmyk_jpeg_converts_as_pillow_does() {
+        use dynamo_memory::actions::Slice as _;
 
-        let jpeg_bytes = cmyk_jpeg_fixture();
-        let decoded = jpeg_turbo::decode_jpeg(&jpeg_bytes, None, None, Some(0))
-            .expect("CMYK JPEG should decline before applying the RGB output allocation limit");
-        assert!(decoded.is_none());
+        let decoded = ImageDecoder::default()
+            .decode(create_encoded_media_data(cmyk_jpeg_fixture()))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![2, 2, 3]);
+        let metadata = image_metadata(&decoded);
+        assert_eq!(metadata.format, Some(ImageFormat::Jpeg));
+        assert_eq!(metadata.color_type, ColorType::Rgb8);
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        assert_eq!(pixels, [255u8, 0, 0].repeat(4));
+
+        // libjpeg-turbo decodes the four CMYK bytes of each pixel, and `max_alloc` counts them.
+        let with_max_alloc = |max_alloc| ImageDecoder {
+            limits: ImageDecoderLimits {
+                max_alloc: Some(max_alloc),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = with_max_alloc(15)
+            .decode(create_encoded_media_data(cmyk_jpeg_fixture()))
+            .unwrap_err();
+        assert!(is_limit_exceeded(&error), "{error:#}");
+        with_max_alloc(16)
+            .decode(create_encoded_media_data(cmyk_jpeg_fixture()))
+            .unwrap();
     }
 
     #[test]
-    fn test_libjpeg_turbo_gray_jpeg_shape() {
-        let require = std::env::var_os(REQUIRE_LIBJPEG_TURBO_TEST_ENV).is_some();
-        if !jpeg_turbo::available() {
-            if require {
-                panic!("{REQUIRE_LIBJPEG_TURBO_TEST_ENV} is set but libturbojpeg is unavailable");
-            }
-            eprintln!("skipping grayscale JPEG test: libturbojpeg not available");
-            return;
-        }
-
-        let decoder = ImageDecoder::default().with_libjpeg_for_benchmark(true);
+    fn test_gray_jpeg_keeps_one_channel() {
+        let decoder = ImageDecoder::default();
         let image_bytes = create_test_image(8, 9, 1, ImageFormat::Jpeg);
         let decoded = decoder
             .decode(create_encoded_media_data(image_bytes))
@@ -688,6 +723,281 @@ mod tests {
                 assert_eq!(metadata.color_type, ColorType::L8);
             }
             other => panic!("expected image metadata, got {other:?}"),
+        }
+    }
+
+    /// A JPEG that makes libjpeg-turbo warn is refused: there is no second JPEG decoder to
+    /// fall back to. Here the file ends inside its pixel data.
+    #[test]
+    fn test_jpeg_with_a_libjpeg_warning_is_refused() {
+        let (mut jpeg_bytes, ..) = pil_parity_fixture();
+        jpeg_bytes.truncate(jpeg_bytes.len() - 100);
+        let error = ImageDecoder::default()
+            .decode(create_encoded_media_data(jpeg_bytes))
+            .unwrap_err();
+        assert!(is_invalid_input(&error), "{error:#}");
+    }
+
+    /// A progressive JPEG decodes to Pillow's pixels up to 500 scans, the limit of
+    /// libjpeg-turbo, and is refused over it with no fallback. The JPEG is Pillow 10.2.0
+    /// `save(f, "JPEG", quality=85, progressive=True)` of a 16x12 gradient; the RGB fixture is
+    /// its `Image.open(f).convert("RGB")`.
+    #[test]
+    fn test_jpeg_over_the_scan_limit_is_refused() {
+        use dynamo_memory::actions::Slice as _;
+
+        let jpeg = media_fixture!("progressive_16x12.jpg.b64");
+        let scans = jpeg.windows(2).filter(|marker| *marker == [0xff, 0xda]);
+        assert_eq!(scans.count(), 10);
+        let decoded = ImageDecoder::default()
+            .decode(create_encoded_media_data(jpeg.clone()))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![12, 16, 3]);
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        assert_eq!(pixels, media_fixture!("progressive_16x12.rgb.b64"));
+
+        // The same file with its last scan 500 more times.
+        let last_scan = jpeg
+            .windows(2)
+            .rposition(|marker| marker == [0xff, 0xda])
+            .unwrap();
+        let (body, end_of_image) = jpeg.split_at(jpeg.len() - 2);
+        assert_eq!(end_of_image, [0xff, 0xd9]);
+        let mut many_scans = body.to_vec();
+        for _ in 0..500 {
+            many_scans.extend(&body[last_scan..]);
+        }
+        many_scans.extend(end_of_image);
+        let error = ImageDecoder::default()
+            .decode(create_encoded_media_data(many_scans))
+            .unwrap_err();
+        assert!(is_limit_exceeded(&error), "{error:#}");
+    }
+
+    /// WebP decodes with libwebp, as Pillow decodes it. The file is Pillow 10.2.0
+    /// `save(f, "WEBP", quality=80)` of an 8x6 RGBA gradient (VP8X, ALPH and VP8 chunks); the
+    /// RGBA fixture is its `Image.open(f).convert("RGBA")`, on libwebp 1.3.2.
+    #[test]
+    fn test_webp_decodes_as_libwebp_does() {
+        use dynamo_memory::actions::Slice as _;
+
+        let webp = media_fixture!("lossy_alpha_8x6.webp.b64");
+        let rgba = media_fixture!("lossy_alpha_8x6.rgba.b64");
+        // The second file has an ALPH chunk that its VP8X header does not flag. libwebp, and
+        // so Pillow, gives RGBA with every alpha at 255. image-webp, which decoded WebP here
+        // before, gave RGB.
+        let mut unflagged = webp.clone();
+        assert_eq!(&unflagged[12..16], b"VP8X");
+        assert_eq!(unflagged[20] & 0x10, 0x10);
+        unflagged[20] &= !0x10;
+        let mut opaque = rgba.clone();
+        opaque.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+
+        for (bytes, expected) in [(webp, rgba), (unflagged, opaque)] {
+            let decoded = ImageDecoder::default()
+                .decode(create_encoded_media_data(bytes))
+                .unwrap();
+            assert_eq!(decoded.tensor_info.shape, vec![6, 8, 4]);
+            let metadata = image_metadata(&decoded);
+            assert_eq!(metadata.format, Some(ImageFormat::WebP));
+            assert_eq!(metadata.color_type, ColorType::Rgba8);
+            // SAFETY: nothing else holds the storage.
+            let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+            assert_eq!(pixels, expected);
+        }
+    }
+
+    /// The first frame of an animated WebP, as Pillow decodes it. libwebp's animation decoder
+    /// holds three RGBA canvases, and `max_alloc` counts them: 192 bytes for a 4x4 animation
+    /// whose output is 48 bytes. The file is Pillow 10.2.0 `save(f, "WEBP", save_all=True,
+    /// append_images=[...], lossless=True)` of two 4x4 RGB frames; the RGB fixture is its
+    /// `Image.open(f).convert("RGB")`.
+    #[test]
+    fn test_animated_webp_counts_three_canvases() {
+        use dynamo_memory::actions::Slice as _;
+
+        let webp = media_fixture!("animated_4x4.webp.b64");
+        let with_max_alloc = |max_alloc| ImageDecoder {
+            limits: ImageDecoderLimits {
+                max_alloc: Some(max_alloc),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let decoded = with_max_alloc(192)
+            .decode(create_encoded_media_data(webp.clone()))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![4, 4, 3]);
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        assert_eq!(pixels, media_fixture!("animated_4x4.rgb.b64"));
+
+        let error = with_max_alloc(191)
+            .decode(create_encoded_media_data(webp))
+            .unwrap_err();
+        assert!(is_limit_exceeded(&error), "{error:#}");
+    }
+
+    /// A GIF takes Pillow's canvas. The expected pixels are Pillow 10.2.0
+    /// `Image.open(gif).convert("RGBA")`. The `image` crate's GIF reader, which decoded GIFs
+    /// here before, kept the screen size and filled it with transparent black.
+    #[test]
+    fn test_gif_canvas_follows_pillow() {
+        use dynamo_memory::actions::Slice as _;
+
+        const FILL: [u8; 4] = [200, 100, 50, 255];
+        const FRAME: [u8; 4] = [10, 20, 30, 255];
+
+        // A 2x2 frame at (1, 1) of a 4x4 screen: palette index 0, opaque, around the frame.
+        let decoded = ImageDecoder::default()
+            .decode(create_encoded_media_data(gif(
+                (4, 4),
+                (2, 2),
+                (1, 1),
+                &[1, 1, 1, 1],
+            )))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![4, 4, 4]);
+        let metadata = image_metadata(&decoded);
+        assert_eq!(metadata.format, Some(ImageFormat::Gif));
+        assert_eq!(metadata.color_type, ColorType::Rgba8);
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        let expected: Vec<u8> = (0..16)
+            .flat_map(|at| match (at % 4, at / 4) {
+                (1 | 2, 1 | 2) => FRAME,
+                _ => FILL,
+            })
+            .collect();
+        assert_eq!(pixels, expected);
+
+        // A 2x2 frame on a 1x1 screen: the canvas grows to hold the frame.
+        let decoded = ImageDecoder::default()
+            .decode(create_encoded_media_data(gif(
+                (1, 1),
+                (2, 2),
+                (0, 0),
+                &[1, 0, 0, 1],
+            )))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![2, 2, 4]);
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        assert_eq!(pixels, [FRAME, FILL, FILL, FRAME].concat());
+    }
+
+    /// A GIF pixel whose index is past the color table is refused.
+    #[test]
+    fn test_gif_index_past_the_color_table_is_refused() {
+        let error = ImageDecoder::default()
+            .decode(create_encoded_media_data(gif(
+                (2, 2),
+                (2, 2),
+                (0, 0),
+                &[1, 3, 1, 1],
+            )))
+            .unwrap_err();
+        assert!(is_invalid_input(&error), "{error:#}");
+    }
+
+    /// The formats past JPEG, PNG, WebP, GIF and BMP that the `image` crate reads still decode.
+    #[rstest]
+    #[case(ImageFormat::Tiff, 3, ColorType::Rgb8)]
+    #[case(ImageFormat::Pnm, 3, ColorType::Rgb8)]
+    #[case(ImageFormat::Qoi, 3, ColorType::Rgb8)]
+    // farbfeld stores 16-bit RGBA, which narrows to the high byte.
+    #[case(ImageFormat::Farbfeld, 4, ColorType::Rgba8)]
+    fn test_other_formats_decode(
+        #[case] format: ImageFormat,
+        #[case] channels: usize,
+        #[case] color_type: ColorType,
+    ) {
+        use dynamo_memory::actions::Slice as _;
+
+        let bytes = if format == ImageFormat::Farbfeld {
+            // The magic, the width and the height, then 20 pixels of four big-endian samples.
+            let mut bytes = b"farbfeld\0\0\0\x05\0\0\0\x04".to_vec();
+            bytes.extend([128, 7].repeat(4 * 20));
+            bytes
+        } else {
+            create_test_image(5, 4, 3, format)
+        };
+        let decoded = ImageDecoder::default()
+            .decode(create_encoded_media_data(bytes))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![4, 5, channels]);
+        let metadata = image_metadata(&decoded);
+        assert_eq!(metadata.format, Some(format));
+        assert_eq!(metadata.color_type, color_type);
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        assert!(pixels.iter().all(|&sample| sample == 128));
+    }
+
+    /// The descriptor names the container and the channels by the `image` crate's variant
+    /// names. `dynamo-multimodal` uses the same names for its own enums.
+    #[test]
+    fn test_metadata_keeps_the_image_crate_names() {
+        for source in [
+            SourceFormat::Jpeg,
+            SourceFormat::Png,
+            SourceFormat::WebP,
+            SourceFormat::Gif,
+            SourceFormat::Bmp,
+            SourceFormat::Tiff,
+            SourceFormat::Ico,
+            SourceFormat::Pnm,
+            SourceFormat::Qoi,
+            SourceFormat::Dds,
+            SourceFormat::Hdr,
+            SourceFormat::OpenExr,
+            SourceFormat::Farbfeld,
+        ] {
+            let format = image_format(source).unwrap();
+            assert_eq!(format!("{format:?}"), format!("{source:?}"));
+        }
+        for pixel_format in [
+            PixelFormat::L8,
+            PixelFormat::La8,
+            PixelFormat::Rgb8,
+            PixelFormat::Rgba8,
+        ] {
+            let named = color_type(pixel_format);
+            assert_eq!(format!("{named:?}"), format!("{pixel_format:?}"));
+            assert_eq!(usize::from(named.channel_count()), pixel_format.channels());
+        }
+    }
+
+    /// A host fault is a 500. Every other failure carries no class, and the media loader
+    /// answers it with 400 and its fixed message.
+    #[test]
+    fn test_only_a_host_fault_is_an_internal_error() {
+        let error = decode_error(MmError::internal("jpeg: cannot allocate the pixel buffer"));
+        let dynamo_error = error
+            .downcast_ref::<DynamoError>()
+            .expect("a host fault is classified");
+        assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
+
+        for error in [
+            MmError::invalid_input("broken"),
+            MmError::unsupported("no decoder"),
+            MmError::limit_exceeded("too large"),
+        ] {
+            let error = decode_error(error);
+            assert!(
+                error
+                    .chain()
+                    .all(|cause| cause.downcast_ref::<DynamoError>().is_none())
+            );
+        }
+
+        // Bytes that are no image, and an image format with no decoder (AVIF).
+        for bytes in [&b"not an image"[..], &b"\0\0\0\x1cftypavif\0\0\0\0"[..]] {
+            let error = ImageDecoder::default()
+                .decode(create_encoded_media_data(bytes.to_vec()))
+                .unwrap_err();
+            assert!(error.downcast_ref::<MmError>().is_some(), "{error:#}");
         }
     }
 
@@ -762,6 +1072,63 @@ mod tests {
         // SAFETY: nothing else holds the storage.
         let pixels = unsafe { decoded.data.as_slice() }.unwrap();
         assert_eq!(pixels, [100, 255, 0, 0]);
+    }
+
+    fn is_limit_exceeded(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<MmError>(),
+            Some(MmError::LimitExceeded { .. })
+        )
+    }
+
+    fn is_invalid_input(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<MmError>(),
+            Some(MmError::InvalidInput { .. })
+        )
+    }
+
+    fn image_metadata(decoded: &DecodedMediaData) -> ImageMetadata {
+        match decoded.tensor_info.metadata {
+            Some(DecodedMediaMetadata::Image(metadata)) => metadata,
+            ref other => panic!("expected image metadata, got {other:?}"),
+        }
+    }
+
+    /// A GIF of one frame with a global table of two colors, (200, 100, 50) and (10, 20, 30).
+    /// `indices` are the pixels of the frame. Written by hand, because the frame can then sit
+    /// anywhere on the screen and name any index.
+    fn gif(screen: (u16, u16), frame: (u16, u16), offset: (u16, u16), indices: &[u8]) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend(screen.0.to_le_bytes());
+        gif.extend(screen.1.to_le_bytes());
+        gif.extend([0x80, 0, 0]); // A global color table of two entries.
+        gif.extend([200, 100, 50, 10, 20, 30]);
+        gif.push(0x2c);
+        for value in [offset.0, offset.1, frame.0, frame.1] {
+            gif.extend(value.to_le_bytes());
+        }
+        gif.extend([0, 2]); // No local color table; LZW codes start at 3 bits.
+        // Code 4 clears the LZW table and code 5 ends the data. A clear before each pixel
+        // keeps every code 3 bits wide.
+        let codes = indices.iter().flat_map(|&index| [4, index]).chain([5]);
+        let (mut bits, mut count, mut data) = (0u32, 0, Vec::new());
+        for code in codes {
+            bits |= u32::from(code) << count;
+            count += 3;
+            while count >= 8 {
+                data.push(bits as u8);
+                bits >>= 8;
+                count -= 8;
+            }
+        }
+        if count > 0 {
+            data.push(bits as u8);
+        }
+        gif.push(data.len() as u8);
+        gif.extend(data);
+        gif.extend([0, 0x3b]);
+        gif
     }
 
     fn pil_parity_fixture() -> (Vec<u8>, Vec<u8>, u32, u32) {
