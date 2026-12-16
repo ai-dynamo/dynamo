@@ -969,7 +969,10 @@ pub(crate) fn guided_tool_constraint_for_model(
     uses_structural_tag: bool,
 ) -> Result<GuidedToolConstraint, DynamoError> {
     if uses_structural_tag {
-        return Ok(GuidedToolConstraint::StructuralTag);
+        return Ok(
+            registered_whole_turn_constraint(request, tool_call_parser, reasoning_parser)
+                .unwrap_or(GuidedToolConstraint::StructuralTag),
+        );
     }
     let tools = request
         .validated_effective_tools()
@@ -994,7 +997,10 @@ pub(crate) fn guided_tool_constraint_with_effective_tools(
     tools: &[ChatCompletionTool],
 ) -> Result<GuidedToolConstraint, DynamoError> {
     if uses_structural_tag {
-        return Ok(GuidedToolConstraint::StructuralTag);
+        return Ok(
+            registered_whole_turn_constraint(request, tool_call_parser, reasoning_parser)
+                .unwrap_or(GuidedToolConstraint::StructuralTag),
+        );
     }
     effective_tools_constraint(
         request,
@@ -1003,6 +1009,17 @@ pub(crate) fn guided_tool_constraint_with_effective_tools(
         unified_family,
         tools,
     )
+}
+
+fn registered_whole_turn_constraint(
+    request: &NvCreateChatCompletionRequest,
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+) -> Option<GuidedToolConstraint> {
+    unified_parser::configured_registration(tool_call_parser, reasoning_parser)
+        .filter(|entry| entry.descriptor.guidance.whole_turn)
+        .and_then(|entry| entry.descriptor.structural_tag_builder)
+        .map(|_| beam_turn_grammar_constraint(request))
 }
 
 fn effective_tools_constraint(
@@ -1022,8 +1039,10 @@ fn effective_tools_constraint(
     // Beam holds every turn with its grammar (`apply_tool_choice_guided_decoding`); a
     // reconstructing frontend reports the same so parsing frames the arguments and a
     // `response_format` answer the way that grammar shaped them.
-    if is_beam_parser(tool_call_parser) || is_beam_parser(reasoning_parser) {
-        return Ok(beam_turn_grammar_constraint(request));
+    if let Some(constraint) =
+        registered_whole_turn_constraint(request, tool_call_parser, reasoning_parser)
+    {
+        return Ok(constraint);
     }
     let is_forced_tool_choice = matches!(
         tool_choice,
