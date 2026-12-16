@@ -53,7 +53,6 @@ struct Parameters {
     max_idle_secs: u64,
     /// Minimum seconds between sweeps for idle bindings.
     eviction_interval_secs: u64,
-    /// What the policy counts to find the least-loaded worker.
     balance_by: BalanceBy,
 }
 
