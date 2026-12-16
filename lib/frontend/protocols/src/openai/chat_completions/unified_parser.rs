@@ -864,7 +864,6 @@ fn reasoning_marker_prefill(
         .transpose()
 }
 
-/// Whether `text`, after leading blanks, can begin a JSON value.
 fn opens_json_value(text: &str) -> bool {
     let text = text.trim_start().as_bytes();
     match text.first() {
