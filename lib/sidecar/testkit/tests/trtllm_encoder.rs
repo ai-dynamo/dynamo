@@ -926,32 +926,20 @@ async fn encoder_follower_cannot_start_direct_inference() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consumer_follower_validates_identity_and_cancels_initial_reconnect() {
-    bounded("follower reconnect shutdown", async {
-        let env = Environment::new().await;
-        let route = &["--route-to-encoder"][..];
-        let epd = &["--epd-decode"][..];
-        // `old` puts an untested release on an engine the follower accepts.
-        // `hold_after` 2 holds the first poll after the follower's own checks.
-        for (mode, args, invalid, old, hold_after) in [
-            (
-                DisaggregationMode::Aggregated,
-                route,
-                Some("role"),
-                false,
-                0,
-            ),
-            (
-                DisaggregationMode::Aggregated,
-                route,
-                Some("schema"),
-                true,
-                0,
-            ),
-            (DisaggregationMode::Aggregated, route, None, false, 1),
-            (DisaggregationMode::Decode, epd, Some("schema"), true, 0),
-            (DisaggregationMode::Decode, epd, None, false, 2),
-            (DisaggregationMode::Decode, &[][..], None, true, 2),
-        ] {
+    let env = bounded("follower environment", Environment::new()).await;
+    let route = &["--route-to-encoder"][..];
+    let epd = &["--epd-decode"][..];
+    // `old` puts an untested release on an engine the follower accepts.
+    // `hold_after` 2 holds the first poll after the follower's own checks.
+    for (mode, args, invalid, old, hold_after) in [
+        (DisaggregationMode::Aggregated, route, Some("role"), false, 0),
+        (DisaggregationMode::Aggregated, route, Some("schema"), true, 0),
+        (DisaggregationMode::Aggregated, route, None, false, 1),
+        (DisaggregationMode::Decode, epd, Some("schema"), true, 0),
+        (DisaggregationMode::Decode, epd, None, false, 2),
+        (DisaggregationMode::Decode, &[][..], None, true, 2),
+    ] {
+        bounded("follower reconnect shutdown", async {
             let (mut fixture, _) = fixture(mode).await;
             let mut info = node_info(false);
             if invalid != Some("role") {
@@ -986,7 +974,7 @@ async fn consumer_follower_validates_identity_and_cancels_initial_reconnect() {
             }
             assert!(env.cards().await.is_empty());
             fixture.shutdown().await;
-        }
-    })
-    .await;
+        })
+        .await;
+    }
 }

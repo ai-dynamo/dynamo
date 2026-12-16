@@ -55,7 +55,12 @@ pub struct Args {
     /// an engine whose OpenEngine schema release is not one of the tested
     /// releases. Leave it off for text-only P/D decode. Requires
     /// `--disaggregation-mode decode`.
-    #[arg(long, default_value_t = false, env = "DYN_TRTLLM_EPD_DECODE")]
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "DYN_TRTLLM_EPD_DECODE",
+        value_parser = dynamo_runtime::config::parse_bool
+    )]
     pub epd_decode: bool,
 }
 
