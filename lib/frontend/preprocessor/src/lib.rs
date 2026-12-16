@@ -4323,13 +4323,17 @@ impl OpenAIPreprocessor {
 
         // kimi_k3 emits reasoning inline, so a stop string quoted in reasoning must not
         // end generation: the decoder ignores user stop strings until the reasoning
-        // closer passes. This only works if decoding preserves the markers, so an
-        // explicit skip_special_tokens=true keeps normal matching.
+        // closer passes. Two prerequisites, else the exit marker never arrives and stop
+        // matching stays disabled for the whole answer: decoding must preserve the
+        // markers (no explicit skip_special_tokens=true), and thinking must be on --
+        // with thinking off the template opens the response channel in the prompt,
+        // so the generated stream has no markers at all.
         if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
         ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
             && output_options.skip_special_tokens != Some(true)
+            && dynamo_renderer::thinking_bool_from_args(request.chat_template_args()) != Some(false)
         {
             stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
         }
@@ -12366,6 +12370,71 @@ mod tests {
                 "skip_special_tokens={skip_special_tokens:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_skipped_when_thinking_off() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        let mut cases: Vec<(&str, NvCreateChatCompletionRequest)> = vec![
+            (
+                "thinking: false",
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "chat_template_args": {"thinking": false}
+                }))
+                .unwrap(),
+            ),
+            (
+                "enable_thinking: false",
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "chat_template_args": {"enable_thinking": false}
+                }))
+                .unwrap(),
+            ),
+            (
+                "named tool choice",
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "tools": [{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}],
+                    "tool_choice": {"type": "function", "function": {"name": "f"}}
+                }))
+                .unwrap(),
+            ),
+        ];
+        OpenAIPreprocessor::normalize_kimi_k3_named_tool_choice(&mut cases[2].1, Some("kimi_k3"));
+        for (label, request) in cases {
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until, None,
+                "{label}: exemption must not start when thinking is off"
+            );
+        }
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "answer"}],
+            "chat_template_args": {"thinking": true}
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(preprocessed.stop_conditions.stop_exempt_until.is_some());
     }
 
     #[tokio::test]
