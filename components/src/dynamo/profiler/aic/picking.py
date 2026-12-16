@@ -412,8 +412,7 @@ def pick_load_match(
         - ``best_config_df``: Top-N configurations DataFrame with
           ``replicas_needed``, ``total_gpus_needed``, ``load_served_pct``
           columns.
-        - ``best_throughput``: Comparison metric (``1/total_gpus_needed``
-          normally, ``tokens/s/gpu_cluster`` when GPU-capped).
+        - ``best_throughput``: ``tokens/s/gpu_cluster`` of the rank-1 config.
         - ``best_latencies``: Dict with latency + load-match fields.
         - ``pareto_frontier_df``: Pareto frontier DataFrame.
     """
@@ -454,14 +453,11 @@ def pick_load_match(
         group_by=group_by_key,
     )
 
-    best_throughput = 0.0
-    if not best_config_df.empty:
-        row = best_config_df.iloc[0]
-        if max_total_gpus and int(row.get("total_gpus_needed", 0)) >= max_total_gpus:
-            best_throughput = float(row.get("tokens/s/gpu_cluster", 0.0))
-        else:
-            gpus = row.get("total_gpus_needed", 1)
-            best_throughput = 1.0 / gpus if gpus > 0 else 0.0
+    best_throughput = (
+        float(best_config_df["tokens/s/gpu_cluster"].values[0])
+        if not best_config_df.empty
+        else 0.0
+    )
 
     return {
         "best_config_df": best_config_df,
