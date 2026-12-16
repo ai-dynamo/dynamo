@@ -226,6 +226,8 @@ pub struct AdmittedSchedulingResponse {
     pub attempt: AdmissionAttempt,
     /// Priority for the engine, including any override from the dispatch gate.
     pub backend_priority: Option<i32>,
+    /// Policy class resolved by the request classifier, when overridden.
+    pub policy_class: Option<String>,
 }
 
 /// Whether an admitted scheduling response owns tracked request state.

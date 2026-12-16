@@ -59,6 +59,15 @@ In a sidecar pod, `1/2` means one of the two containers is not ready yet, and `I
 A pod can also stay at `1/2` while the engine loads: the example manifests give the engine's startup probe up to 30 minutes (`failureThreshold: 180` at `periodSeconds: 10` for vLLM and SGLang, `360` at `5` for TensorRT-LLM). Watch the `main` log for model loading progress.
 
 </Accordion>
+<Accordion title="runtime container fails to start: executable file not found in $PATH">
+
+```text
+exec: "dynamo-sglang-sidecar": executable file not found in $PATH
+```
+
+`kubectl describe pod` shows this when the `runtime` container runs a native sidecar executable from an image that does not have it. The `dynamo-<engine>-sidecar` executables are only in the `dynamo-sidecar` image. The Dynamo runtime images (`vllm-runtime`, `sglang-runtime`, `tensorrtllm-runtime`) have the sidecar as a Python module, so either switch `runtime` to `dynamo-sidecar`, or keep the runtime image and set `command: [python3, -m, dynamo.<engine>.sidecar]` with the same arguments. See [Container Packaging](../../concepts/system-architecture/sidecar-backends.mdx#container-packaging).
+
+</Accordion>
 <Accordion title="spec.backendFramework: Invalid value: ... is immutable and cannot be changed after creation">
 
 ```text

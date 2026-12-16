@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use validator::Validate;
 
-#[doc(hidden)]
-pub mod env_config;
 /// The environment variable name registry, which lives in `dynamo-env-names`.
 pub use dynamo_env_names as environment_names;
+#[doc(hidden)]
+pub use dynamo_transports::config::env_config;
 
 /// Default system host for health and metrics endpoints
 const DEFAULT_SYSTEM_HOST: &str = "0.0.0.0";

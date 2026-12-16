@@ -199,7 +199,14 @@ kubectl get pods -n $NAMESPACE
 
 <Step title="Install Optional Components">
 
-The Dynamo install command above includes commented flags for each optional component. Install the component first, then uncomment the corresponding flag before running `helm install` in Step 2 (or run `helm upgrade --reuse-values` with the flag if you've already installed Dynamo).
+The Dynamo install command above includes commented flags for each optional component.
+Install the component first, then uncomment its flag for `helm install` in Step 2.
+To enable a component on an existing release, use `helm upgrade --reuse-values`
+with that flag and the same chart version.
+
+If you are also upgrading from Snapshot 0.2.0, follow the
+[Snapshot upgrade procedure](../model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020)
+before upgrading the platform.
 
 ### Multinode:
 
