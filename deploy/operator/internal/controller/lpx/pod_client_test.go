@@ -37,7 +37,8 @@ func TestGraphPodClientObservesAcknowledgedPatches(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, corev1.AddToScheme(scheme))
 			require.NoError(t, v1alpha1.AddToScheme(scheme))
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "test", UID: "original", ResourceVersion: "1"}}
+			pod := &corev1.Pod{}
+			pod.Name, pod.Namespace, pod.UID, pod.ResourceVersion = "a", "test", "original", "1"
 			old := pod.DeepCopy()
 			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).WithInterceptorFuncs(interceptor.Funcs{
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
@@ -63,7 +64,9 @@ func TestGraphPodClientObservesAcknowledgedPatches(t *testing.T) {
 				require.NoError(t, base.Delete(ctx, pod))
 			}
 			if test.replaced {
-				require.NoError(t, base.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, UID: "replacement"}}))
+				replacement := &corev1.Pod{}
+				replacement.Name, replacement.Namespace, replacement.UID = pod.Name, pod.Namespace, "replacement"
+				require.NoError(t, base.Create(ctx, replacement))
 			}
 
 			t.Log("LPX mapping and Node metadata reads do not wait for the Pod patch")
