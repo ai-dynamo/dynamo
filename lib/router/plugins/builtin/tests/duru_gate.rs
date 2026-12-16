@@ -58,9 +58,19 @@ fn scheduler_with_duru_workers(
     kv_blocks: u64,
     parameters_yaml: &str,
 ) -> (Arc<Scheduler>, CancellationToken, WorkerConfigs) {
-    let config = SimpleWorkerConfig {
+    scheduler_with_duru_capacities(&vec![kv_blocks; worker_count as usize], parameters_yaml)
+}
+
+/// One worker per entry, with that many KV blocks.
+fn scheduler_with_duru_capacities(
+    kv_blocks: &[u64],
+    parameters_yaml: &str,
+) -> (Arc<Scheduler>, CancellationToken, WorkerConfigs) {
+    let worker_count = kv_blocks.len() as u64;
+    let kv_blocks = kv_blocks.to_vec();
+    let config = |id: u64| SimpleWorkerConfig {
         max_num_batched_tokens: Some(10_000),
-        total_kv_blocks: Some(kv_blocks),
+        total_kv_blocks: Some(kv_blocks[id as usize]),
         ..Default::default()
     };
     let cancel = CancellationToken::new();
@@ -99,7 +109,7 @@ worker_selection:
         "test",
     );
     let (configs, workers) =
-        tokio::sync::watch::channel((0..worker_count).map(|id| (id, config.clone())).collect());
+        tokio::sync::watch::channel((0..worker_count).map(|id| (id, config(id))).collect());
     let scheduler = Arc::new(Scheduler::new(
         Arc::new(slots),
         workers,
@@ -122,7 +132,7 @@ worker_selection:
             .map(|id| {
                 WorkerInfo::new(
                     WorkerWithDpRank::new(id, 0),
-                    WorkerCapacity::new(Some(10_000), Some(kv_blocks)),
+                    WorkerCapacity::new(Some(10_000), Some(kv_blocks[id as usize])),
                 )
             })
             .collect()
@@ -166,7 +176,7 @@ fn poll_once(admission: &mut Admission) -> Poll<Option<WorkerWithDpRank>> {
 
 struct Harness {
     scheduler: Arc<Scheduler>,
-    lifecycles: HashMap<String, RequestLifecycle>,
+    lifecycles: HashMap<String, (RequestLifecycle, usize)>,
 }
 
 impl Harness {
@@ -177,7 +187,8 @@ impl Harness {
             .begin_request_lifecycle(&request_id)
             .unwrap()
             .unwrap();
-        self.lifecycles.insert(request_id, lifecycle);
+        self.lifecycles
+            .insert(request_id, (lifecycle, request.isl_tokens));
         let scheduler = Arc::clone(&self.scheduler);
         let mut admission: Admission =
             Box::pin(async move { scheduler.schedule_request_admitted(request).await });
@@ -187,8 +198,17 @@ impl Harness {
     }
 
     fn finish_with_context(&mut self, request_id: &str, context_tokens: usize) {
-        let lifecycle = self.lifecycles.get_mut(request_id).unwrap();
-        lifecycle.sent(worker());
+        self.finish_on(request_id, worker(), context_tokens);
+    }
+
+    /// Complete a turn as the router reports it: the generated token IDs stream, then the
+    /// engine reports the final context. Duru charges the streamed output.
+    fn finish_on(&mut self, request_id: &str, target: WorkerWithDpRank, context_tokens: usize) {
+        let (lifecycle, prompt_tokens) = self.lifecycles.get_mut(request_id).unwrap();
+        lifecycle.sent(target);
+        let output = context_tokens.saturating_sub(*prompt_tokens);
+        lifecycle.observe_output_tokens(output);
+        lifecycle.observe_output_token_ids(&vec![0; output]);
         lifecycle.observe_context_tokens(context_tokens);
         lifecycle.complete();
     }
@@ -443,10 +463,7 @@ async fn duru_selector_follows_the_gate_target_when_allowed() {
             })
             .await;
         assert_eq!(poll_once(&mut admission), Poll::Ready(Some(target)));
-        let lifecycle = harness.lifecycles.get_mut(id).unwrap();
-        lifecycle.sent(target);
-        lifecycle.observe_context_tokens(129);
-        lifecycle.complete();
+        harness.finish_on(id, target, 129);
         harness.settle().await;
     }
 
@@ -477,10 +494,7 @@ async fn default_alpha_wakes_continuations_pinned_to_each_others_workers() {
     for (id, session, target) in [("a1", "a", a), ("b1", "b", b)] {
         let mut seed = harness.submit(pinned(id, session, target)).await;
         assert_eq!(poll_once(&mut seed), Poll::Ready(Some(target)));
-        let lifecycle = harness.lifecycles.get_mut(id).unwrap();
-        lifecycle.sent(target);
-        lifecycle.observe_context_tokens(401);
-        lifecycle.complete();
+        harness.finish_on(id, target, 401);
     }
     harness.settle().await;
 
@@ -546,6 +560,41 @@ async fn impossible_resume_does_not_block_a_new_session() {
     let mut fresh = harness.submit(turn("b1", "b", None, 460, false)).await;
     assert_eq!(poll_once(&mut fresh), Poll::Ready(Some(worker())));
     assert!(poll_once(&mut paused).is_pending());
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hidden_resumable_turn_does_not_block_a_new_session() {
+    // Two idle ranks of 640 and 1,024 tokens. Resume ceilings are 544 and 870.
+    let (scheduler, cancel, _configs) =
+        scheduler_with_duru_capacities(&[10, 16], "\n    alpha: null");
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let small = worker();
+    let on_small = |id, session, tokens| ScheduleRequest {
+        pinned_worker: Some(small),
+        ..turn(id, session, None, tokens, false)
+    };
+    // A's program grows past the small rank's pause threshold and pauses with 621 tokens.
+    let mut seed = harness.submit(on_small("a1", "a", 520)).await;
+    assert_eq!(poll_once(&mut seed), Poll::Ready(Some(small)));
+    harness.finish_on("a1", small, 521);
+    harness.settle().await;
+
+    // A's head stays on the small rank, where 621 tokens never fit under the resume ceiling.
+    // Its next turn could resume on the large rank but waits behind that head.
+    let mut head = harness.submit(on_small("a2", "a", 521)).await;
+    let mut hidden = harness.submit(turn("a3", "a", None, 521, false)).await;
+    assert!(poll_once(&mut head).is_pending());
+    assert!(poll_once(&mut hidden).is_pending());
+
+    // B needs 560 tokens on the small rank. Only the full 640-token limit admits it.
+    let mut fresh = harness.submit(on_small("b1", "b", 460)).await;
+    assert_eq!(poll_once(&mut fresh), Poll::Ready(Some(small)));
+    assert!(poll_once(&mut head).is_pending());
+    assert!(poll_once(&mut hidden).is_pending());
     cancel.cancel();
 }
 

@@ -176,6 +176,7 @@ impl LiveU {
         Some(self.entitlement.get(root)?.total(self.shared_seconds))
     }
 
+    #[cfg(test)]
     pub fn measured(&self, root: &str) -> Option<f64> {
         let w = self.work.get(root).copied().unwrap_or(0.0);
         if !w.is_finite() || w <= 0.0 {
@@ -187,7 +188,9 @@ impl LiveU {
     }
 
     /// Effective score for ranking: measured `E / W` when `W > 0`, else five-step lookahead
-    /// `E / next_five` for zero-work roots.
+    /// `E / next_five` for zero-work roots. Production code reads it with its alpha wake
+    /// through [`Self::score_and_alpha_wake`].
+    #[cfg(test)]
     pub fn effective_score(
         &self,
         root: &str,
@@ -196,26 +199,85 @@ impl LiveU {
         model: &CostModel,
         prefill_budget: usize,
     ) -> Option<f64> {
-        if let Some(u) = self.measured(root) {
-            return Some(u);
-        }
-        let e = self.entitlement_secs(root)?;
-        let lookahead = model.next_five_secs(prompt_tokens, known_cached_tokens, prefill_budget)?;
-        let u = e / lookahead;
+        let denom = self.score_denominator(
+            root,
+            prompt_tokens,
+            known_cached_tokens,
+            model,
+            prefill_budget,
+        )?;
+        self.score_over(root, denom)
+    }
+
+    /// A waiting request's effective score and, while it is below `alpha`, the instant it
+    /// will reach `alpha` if active counts and capacity stay unchanged. Both use the same
+    /// denominator, so a change in the root's work moves them together: when a retry removes
+    /// all measured work, the score and its wake both fall back to the request's lookahead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_and_alpha_wake(
+        &self,
+        root: &str,
+        prompt_tokens: usize,
+        known_cached_tokens: usize,
+        model: &CostModel,
+        prefill_budget: usize,
+        alpha: Option<f64>,
+        now: Instant,
+    ) -> (Option<f64>, Option<Instant>) {
+        let Some(denom) = self.score_denominator(
+            root,
+            prompt_tokens,
+            known_cached_tokens,
+            model,
+            prefill_budget,
+        ) else {
+            return (None, None);
+        };
+        let score = self.score_over(root, denom);
+        let wake = alpha
+            .filter(|alpha| !DuruPolicy::may_force_admit(Some(*alpha), score))
+            .and_then(|alpha| self.alpha_crossing(root, denom, alpha, now));
+        (score, wake)
+    }
+
+    /// The root's measured work, or this request's next-five-step lookahead while the root
+    /// has none.
+    fn score_denominator(
+        &self,
+        root: &str,
+        prompt_tokens: usize,
+        known_cached_tokens: usize,
+        model: &CostModel,
+        prefill_budget: usize,
+    ) -> Option<f64> {
+        self.work
+            .get(root)
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .or_else(|| model.next_five_secs(prompt_tokens, known_cached_tokens, prefill_budget))
+    }
+
+    fn score_over(&self, root: &str, denom: f64) -> Option<f64> {
+        // A root with measured work scores from zero entitlement; a lookahead needs a root
+        // that has started accruing.
+        let has_work = self
+            .work
+            .get(root)
+            .is_some_and(|w| w.is_finite() && *w > 0.0);
+        let e = if has_work {
+            self.entitlement_secs(root).unwrap_or(0.0)
+        } else {
+            self.entitlement_secs(root)?
+        };
+        let u = e / denom;
         u.is_finite().then_some(u)
     }
 
-    /// Earliest instant at which `root`'s effective score will reach `alpha` if active counts
-    /// and capacity stay unchanged, or `None` if `root` is not accruing entitlement or already
-    /// meets `alpha`.
-    pub fn next_alpha_crossing(
-        &self,
-        root: &str,
-        lookahead_secs: Option<f64>,
-        alpha: f64,
-        now: Instant,
-    ) -> Option<Instant> {
-        if !alpha.is_finite() || alpha <= 0.0 {
+    /// Earliest instant at which `root`'s score over `denom` will reach `alpha` if active
+    /// counts and capacity stay unchanged, or `None` if `root` is not accruing entitlement or
+    /// already meets `alpha`.
+    fn alpha_crossing(&self, root: &str, denom: f64, alpha: f64, now: Instant) -> Option<Instant> {
+        if !alpha.is_finite() || alpha <= 0.0 || !denom.is_finite() || denom <= 0.0 {
             return None;
         }
         let count = self.root_active.get(root)?.len();
@@ -223,12 +285,6 @@ impl LiveU {
         if !rate.is_finite() || rate <= 0.0 {
             return None;
         }
-        let denom = self
-            .work
-            .get(root)
-            .copied()
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .or(lookahead_secs)?;
         let e = self.entitlement_secs(root).unwrap_or(0.0);
         let needed_e = alpha * denom;
         if e >= needed_e {
@@ -321,10 +377,7 @@ mod tests {
         live.advance(at(12));
         assert_eq!(live.measured("a"), Some(8.0));
         assert_eq!(live.entitlement_secs("b"), Some(7.0));
-        assert_eq!(
-            live.next_alpha_crossing("a", None, 9.0, at(12)),
-            Some(at(14))
-        );
+        assert_eq!(live.alpha_crossing("a", 1.0, 9.0, at(12)), Some(at(14)));
     }
 
     #[test]
@@ -389,9 +442,45 @@ mod tests {
         }
         let now = start + Duration::from_millis(255);
         live.advance(now);
-        let next = live
-            .next_alpha_crossing("waiter", Some(0.085), 1.0, now)
-            .unwrap();
+        let next = live.alpha_crossing("waiter", 0.085, 1.0, now).unwrap();
         assert_eq!(next - now, MIN_RECHECK_DELAY);
+    }
+
+    #[test]
+    fn score_and_wake_fall_back_to_the_lookahead_together() {
+        let model = CostModel::LinearFallback {
+            prefill_ms_per_token: 0.05,
+            decode_ms_per_step: 15.0,
+        };
+        let lookahead = model.next_five_secs(64, 0, 512).unwrap();
+        let start = Instant::now();
+        let mut live = LiveU::new(1.0);
+        live.start_request("r", "running", start);
+        live.start_request("r", "waiting", start);
+        let now = start + Duration::from_millis(10);
+        live.advance(now);
+        let wake_after = |live: &LiveU, now| {
+            let (score, wake) = live.score_and_alpha_wake("r", 64, 0, &model, 512, Some(1.0), now);
+            (score.unwrap(), wake.map(|at| at - now))
+        };
+
+        // Output from the running request gives the root measured work.
+        live.record_work("r", 0.0032, now);
+        let (score, wake) = wake_after(&live, now);
+        assert!((score - 0.010 / 0.0032).abs() < 1e-9);
+        assert_eq!(wake, None, "the score already meets alpha");
+
+        // A retry discards that output. The score and its wake both use the lookahead again.
+        live.record_work("r", -0.0032, now);
+        let (score, wake) = wake_after(&live, now);
+        assert!((score - 0.010 / lookahead).abs() < 1e-9);
+        let wake = wake.expect("a waiting request below alpha needs a wake");
+        let at = now + wake;
+        live.advance(at);
+        let (score, _) = wake_after(&live, at);
+        assert!(
+            (score - 1.0).abs() < 1e-6,
+            "the wake is when the score reaches alpha"
+        );
     }
 }

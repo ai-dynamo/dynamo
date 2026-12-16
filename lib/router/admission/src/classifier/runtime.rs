@@ -1403,6 +1403,7 @@ mod tests {
             .unwrap();
         assert_eq!(classified.progress().prompt_tokens(), None);
         assert!(classified.progress().output_tokens().is_empty());
+        assert_eq!(classified.progress().output_token_count(), 0);
 
         let prompt_only_rt = RequestClassifierRuntime::new(
             Box::new(TokenInputClassifier {
@@ -1529,6 +1530,7 @@ mod tests {
             lc.observe_output_tokens(4);
             lc.observe_output_token_ids(&[101, 102, 103, 104]);
             assert_eq!(progress.output_tokens(), vec![101, 102, 103, 104]);
+            assert_eq!(progress.output_token_count(), 4);
             assert_eq!(progress.context_tokens(), 7);
 
             lc.prepare_retry();
@@ -1537,12 +1539,14 @@ mod tests {
             lc.observe_prompt_tokens(&prompt);
             lc.observe_context_tokens(prompt.len());
             assert!(progress.output_tokens().is_empty());
+            assert_eq!(progress.output_token_count(), 0);
             lc.sent(worker2);
             lc.observe_output_tokens(1);
             lc.observe_output_token_ids(&[202]);
             lc.complete();
 
             assert_eq!(progress.output_tokens(), vec![202]);
+            assert_eq!(progress.output_token_count(), 1);
             assert_eq!(
                 progress.prompt_tokens(),
                 expect_prompt.then_some(prompt.as_slice())

@@ -18,6 +18,8 @@ struct SessionEntry {
     root_id: Option<String>,
     closing: bool,
     blocks: HashSet<u64>,
+    /// Changes whenever `blocks` changes; see [`SessionBlockHistory::blocks_version`].
+    blocks_version: u64,
     active: usize,
     last_end: Option<Instant>,
 }
@@ -27,6 +29,7 @@ pub struct SessionBlockHistory {
     max_blocks_per_session: usize,
     sessions: HashMap<String, SessionEntry>,
     idle: BTreeSet<(Instant, String)>,
+    last_blocks_version: u64,
 }
 
 impl SessionBlockHistory {
@@ -35,7 +38,17 @@ impl SessionBlockHistory {
             max_blocks_per_session: max_tokens_per_session.checked_div(block_size).unwrap_or(0),
             sessions: HashMap::new(),
             idle: BTreeSet::new(),
+            last_blocks_version: 0,
         }
+    }
+
+    /// Identifies the session's recorded blocks, so a prefix credit computed from them can be
+    /// reused until they change. Zero means the session has no blocks; versions are never
+    /// reused, so a session that is dropped and recorded again reads as changed.
+    pub fn blocks_version(&self, session_id: &str) -> u64 {
+        self.sessions
+            .get(session_id)
+            .map_or(0, |entry| entry.blocks_version)
     }
 
     /// Mark a request active for `session_id` and return how many prompt tokens this session
@@ -127,6 +140,8 @@ impl SessionBlockHistory {
         now: Instant,
     ) {
         if let Some(entry) = self.sessions.get_mut(session_id) {
+            let blocks_before = entry.blocks.len();
+            let mut replaced = false;
             if record_hashes {
                 let turn = prompt_hashes
                     .iter()
@@ -140,6 +155,7 @@ impl SessionBlockHistory {
                         // Keep a contiguous prefix of this turn. Forgotten branches lose
                         // standalone reuse credit until a later turn records them again.
                         entry.blocks = turn.collect();
+                        replaced = true;
                         break;
                     }
                 }
@@ -149,9 +165,15 @@ impl SessionBlockHistory {
             if entry.active == 0 {
                 entry.last_end = Some(now);
                 self.idle.insert((now, session_id.to_owned()));
-                if entry.closing {
+                if entry.closing && !entry.blocks.is_empty() {
                     entry.blocks = HashSet::new();
+                    replaced = true;
                 }
+            }
+            // Blocks are only added, or the set is replaced, so its size reveals any addition.
+            if replaced || entry.blocks.len() != blocks_before {
+                self.last_blocks_version += 1;
+                entry.blocks_version = self.last_blocks_version;
             }
         }
         self.prune_idle(now);
@@ -222,6 +244,53 @@ mod tests {
             assert_eq!(history.sessions["s"].blocks.len(), credit / 16);
             assert_eq!(history.cached_tokens("s", &prompt, 48, 16), credit);
         }
+    }
+
+    #[test]
+    fn blocks_version_changes_exactly_when_the_blocks_do() {
+        let mut history = SessionBlockHistory::new(48, 16); // Three complete blocks.
+        let now = Instant::now();
+        assert_eq!(history.blocks_version("s"), 0);
+        history.begin_turn("s", &[1, 2], 32, 16, now);
+        assert_eq!(
+            history.blocks_version("s"),
+            0,
+            "an empty entry has no blocks"
+        );
+
+        // Recording new blocks changes the version. Recording the same blocks does not.
+        history.finish_turn("s", &[1, 2], &[], true, false, now);
+        let recorded = history.blocks_version("s");
+        assert_ne!(recorded, 0);
+        history.begin_turn("s", &[1, 2], 32, 16, now);
+        history.finish_turn("s", &[1, 2], &[], true, false, now);
+        assert_eq!(history.blocks_version("s"), recorded);
+
+        // Overflow replaces the set with the latest turn.
+        history.begin_turn("s", &[1, 2], 32, 16, now);
+        history.finish_turn("s", &[1, 2], &[3], true, false, now);
+        let grown = history.blocks_version("s");
+        assert_ne!(grown, recorded);
+        history.begin_turn("s", &[4, 5], 32, 16, now);
+        history.finish_turn("s", &[4, 5], &[6], true, false, now);
+        let replaced = history.blocks_version("s");
+        assert_ne!(replaced, grown);
+
+        // A final turn clears the blocks.
+        history.begin_turn("s", &[4, 5], 32, 16, now);
+        history.finish_turn("s", &[4, 5], &[], true, true, now);
+        assert_ne!(history.blocks_version("s"), replaced);
+
+        // Idle pruning drops the session. Recording it again never reuses an old version.
+        history.begin_turn("t", &[7], 16, 16, now);
+        history.finish_turn("t", &[7], &[], true, false, now);
+        let before_prune = history.blocks_version("t");
+        let later = now + IDLE_SESSION_TTL;
+        history.begin_turn("u", &[], 0, 16, later);
+        assert_eq!(history.blocks_version("t"), 0);
+        history.begin_turn("t", &[7], 16, 16, later);
+        history.finish_turn("t", &[7], &[], true, false, later);
+        assert!(history.blocks_version("t") > before_prune);
     }
 
     #[test]
