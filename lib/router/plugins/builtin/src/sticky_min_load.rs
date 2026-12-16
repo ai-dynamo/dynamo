@@ -6,8 +6,10 @@
 //! A session's first request selects the least-loaded eligible worker, breaking ties uniformly at
 //! random, and binds the session to it. Later requests in the session return to the bound worker
 //! while it remains a candidate, regardless of load or cache overlap. A session is rebound only
-//! when its worker is no longer a candidate. Requests without a session ID create no binding and
-//! take the worker with the fewest active requests.
+//! when its worker is no longer a candidate or when the session has been idle for longer than
+//! `max_idle_secs`. After such a timeout, the session's next request selects a worker as a new
+//! session would, even if the old worker is still a candidate. Requests without a session ID
+//! create no binding and take the worker with the fewest active requests.
 //!
 //! `balance_by` sets what "least loaded" means for a new session. `active_requests` (the default) counts the
 //! requests in flight on each worker. `bound_sessions` counts the live sessions bound to each
