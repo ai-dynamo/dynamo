@@ -43,6 +43,15 @@ func retuneDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 			{name: "negative router startup value", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(-1))}
 			}), wantSchemaErr: "spec.components[1].retune.router.balanceRelThreshold: Invalid value: -1: spec.components[1].retune.router.balanceRelThreshold in body should be greater than or equal to 1"},
+			{name: "router cacheThreshold above one", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(1.5))}
+			}), wantSchemaErr: "spec.components[1].retune.router.cacheThreshold: Invalid value: 1.5: spec.components[1].retune.router.cacheThreshold in body should be less than or equal to 1"},
+			{name: "router fractional balanceAbsThreshold", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{BalanceAbsThreshold: new(float64(2.5))}
+			}), wantSchemaErr: "spec.components[1].retune.router.balanceAbsThreshold: Invalid value: 2.5: spec.components[1].retune.router.balanceAbsThreshold in body should be a multiple of 1"},
+			{name: "router balanceRelThreshold below one", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(0.5))}
+			}), wantSchemaErr: "spec.components[1].retune.router.balanceRelThreshold: Invalid value: 0.5: spec.components[1].retune.router.balanceRelThreshold in body should be greater than or equal to 1"},
 			{name: "disabled without frontend or storage", deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[1].Retune = &v1beta1.RetuneSpec{}
 				dgd.Spec.Components = dgd.Spec.Components[1:]
