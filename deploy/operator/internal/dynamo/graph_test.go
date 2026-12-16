@@ -1327,7 +1327,7 @@ func TestGenerateGrovePodCliqueSet_AddsTopologyLabelAnnotationToWorkerCliques(t 
 }
 
 func TestGenerateGrovePodCliqueSet_BoundsLongSelectorLabel(t *testing.T) {
-	t.Log("Build the DYN-6151 repro graph: its worker selector would be 75 bytes, over the 63-byte label limit")
+	t.Log("Build the reported repro graph: its worker selector would be 75 bytes, over the 63-byte label limit")
 	dgd := &v1beta1.DynamoGraphDeployment{
 		Name:      "repro-grove-selector-overflow-longname-1",
 		Namespace: "default",
