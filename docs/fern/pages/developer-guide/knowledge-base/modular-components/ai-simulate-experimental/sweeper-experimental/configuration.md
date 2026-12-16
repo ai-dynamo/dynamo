@@ -1,12 +1,9 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Sweeper Configuration
-subtitle: Core fields and optional adapter-owned search spaces
+title: Configure a Sweep
+subtitle: Core fields, optional adapter-owned search spaces, and the provider interface that adds them
 ---
-
-> [!WARNING]
-> **Experimental.** Sweeper's configuration schema may change without a standard deprecation period.
 
 `SmartSearchConfig.search_space` contains backend and deployment fields. Optional feature-specific
 search spaces are mappings under `SmartSearchConfig.adapters`.
@@ -92,7 +89,7 @@ sweeper = Sweeper(
 ```
 
 Sweeper loads only names present under `adapters`. See [Sweep Configuration
-Providers](sweep-config-provider.md) for the complete ABI.
+Providers](#sweep-configuration-providers) below for the complete ABI.
 
 ## Sampler Algorithm Override
 
@@ -106,3 +103,59 @@ AISimulate variable takes precedence.
 Sweeper rejects the old KVBM block-count, transfer-bandwidth, offload-batch-size, and cache-hit
 fields. The AISimulate engine and replay path do not support them, and they have no adapter
 migration.
+
+## Sweep Configuration Providers
+
+A `SweepConfigProvider` lets an optional feature package contribute search dimensions without
+making `aisim` depend on that package.
+
+### Contract
+
+```python
+class ExampleProvider:
+    name = "example.policy"
+    api_version = 1
+
+    def generate_search_space(self, search_spec, context):
+        return AdapterSearchPlan(
+            fragment=SearchSpaceFragment(
+                choices_by_branch={
+                    "agg": {"mode": list(search_spec["mode"])}
+                }
+            )
+        )
+
+    def materialize_replay(self, plan, selection, context):
+        return AdapterReplaySpec(config={"mode": selection["mode"]})
+```
+
+`generate_search_space` receives the complete adapter-owned search-space mapping plus an isolated
+`SweepContext`. It may validate composite settings, derive dimensions, and store JSON-compatible
+state in `AdapterSearchPlan`.
+
+`materialize_replay` receives that plan, one concrete local selection, and an isolated
+`CandidateContext`. It returns the concrete adapter config and any versioned `RuntimeHookSpec`
+objects needed by replay.
+
+### Registration
+
+Expose a zero-argument factory from the `aisim.sweep_config_providers` entry-point group:
+
+```toml
+[project.entry-points."aisim.sweep_config_providers"]
+"example.policy" = "example_package.simulation:create_provider"
+```
+
+The factory and provider implementation are imported only when configuration selects
+`adapters.example.policy`. Direct constructor injection takes precedence over installed entry
+points.
+
+### ABI Rules
+
+- `name` must equal the configured adapter key.
+- `api_version` must match the core provider API version.
+- Plans, concrete config, diagnostics, state, and runtime-hook config must be strict JSON values.
+- A provider must not mutate `SweepContext`, `CandidateContext`, or previously returned values.
+- Runtime hooks must be declared during search preparation so runner compatibility can be checked
+  before runner creation.
+- Providers run in the main process. Spawned replay workers receive `ReplaySpec` values only.

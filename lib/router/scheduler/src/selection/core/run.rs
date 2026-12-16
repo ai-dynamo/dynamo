@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
 /// `try_acquire` then `join_initializing` attempts before a commit that finds
@@ -84,7 +85,6 @@ impl SelectionCore {
         };
         let (selected, endpoint) = self
             .select_or_reject(SelectionOperation {
-                accounting_attribution: Default::default(),
                 key: RoutingPartitionId::new(req.model_name, req.routing_group),
                 prompt: req.prompt.view(),
                 router_config_override: req.router_config_override,
@@ -128,7 +128,6 @@ impl SelectionCore {
         let session = session_binding(session_context.as_ref(), is_steerable, true);
         let (selected, endpoint) = self
             .select_or_reject(SelectionOperation {
-                accounting_attribution: Default::default(),
                 key: RoutingPartitionId::new(req.model_name, req.routing_group),
                 prompt: req.prompt.view(),
                 router_config_override: req.router_config_override,
@@ -258,6 +257,34 @@ impl SelectionCore {
         operation: SelectionOperation<'_>,
         allow_cache_credit: bool,
     ) -> SelectionRun {
+        self.run_selection_with_refresh(operation, allow_cache_credit, None)
+            .await
+    }
+
+    /// Select with an optional host-owned eligibility refresh for this request.
+    pub async fn run_selection_with_refresh(
+        &self,
+        operation: SelectionOperation<'_>,
+        allow_cache_credit: bool,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    ) -> SelectionRun {
+        self.run_selection_with_normalized_prompt(
+            operation,
+            allow_cache_credit,
+            eligibility_refresh,
+            None,
+        )
+        .await
+    }
+
+    /// Use the normalization already performed for this operation's classifier, if present.
+    pub async fn run_selection_with_normalized_prompt(
+        &self,
+        operation: SelectionOperation<'_>,
+        allow_cache_credit: bool,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+        normalized: Option<Box<crate::selection::input::NormalizedPrompt>>,
+    ) -> SelectionRun {
         let mut lookup = None;
         let result = match self.ensure_running() {
             Err(error) => Err(error),
@@ -266,7 +293,7 @@ impl SelectionCore {
                 _ = self.cancel_token.cancelled() => {
                     Err(SelectionError::Scheduler(KvSchedulerError::SubscriberShutdown))
                 }
-                result = self.run_selection_inner(operation, &mut lookup, allow_cache_credit) => result,
+                result = self.run_selection_inner(operation, &mut lookup, allow_cache_credit, eligibility_refresh, normalized) => result,
             },
         };
         SelectionRun { result, lookup }
@@ -277,11 +304,12 @@ impl SelectionCore {
         operation: SelectionOperation<'_>,
         lookup: &mut Option<LookupTimings>,
         allow_cache_credit: bool,
+        eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+        normalized: Option<Box<crate::selection::input::NormalizedPrompt>>,
     ) -> Result<SelectionOutcome, SelectionError> {
         let SelectionOperation {
             key,
             prompt,
-            accounting_attribution,
             router_config_override,
             expected_output_tokens,
             priority_jump,
@@ -368,6 +396,7 @@ impl SelectionCore {
             .prepare_selection_inputs(
                 &entry,
                 &prompt,
+                normalized,
                 track_active_blocks
                     .then(|| self.config.assume_kv_reuse(router_config_override.as_ref())),
                 allow_cache_credit,
@@ -414,7 +443,6 @@ impl SelectionCore {
             (
                 id,
                 sequence_hashes.clone(),
-                prompt.lora_name.map(str::to_string),
                 track_prefill_tokens,
                 match &session {
                     SessionBinding::Query { session_id } => Some(session_id.clone()),
@@ -423,16 +451,6 @@ impl SelectionCore {
                 hint_session_context.clone(),
             )
         });
-        let allowed_worker_ids = match self.host.eligibility.lora_worker_filter.as_deref() {
-            Some(filter) => narrow_allowed_worker_ids_by_lora(
-                filter,
-                prompt.lora_name,
-                allowed_worker_ids,
-                pinned_worker.as_ref(),
-                || entry.workers_tx.borrow().keys().copied().collect(),
-            ),
-            None => allowed_worker_ids,
-        };
         // Bookings (now, or later via the pending-selection cache) are recorded
         // into an approximate indexer; keep the public hashes for that.
         let routing_hashes = (entry.indexer.records_routing_decisions()
@@ -453,8 +471,6 @@ impl SelectionCore {
             kv_transfer_candidates,
             retain_kv_transfer_chain,
             router_config_override,
-            lora_name: prompt.lora_name.map(str::to_string),
-            accounting_attribution,
             priority_jump,
             strict_priority,
             policy_class,
@@ -471,7 +487,7 @@ impl SelectionCore {
         let scheduled = if matches!(admission, SelectionAdmission::Advisory { .. }) {
             entry
                 .scheduler
-                .select_without_admission(schedule_request)
+                .select_without_admission_with_refresh(schedule_request, eligibility_refresh)
                 .instrument(tracing::info_span!("kv_router.select_without_admission"))
                 .await
                 .map(|advisory| {
@@ -485,7 +501,11 @@ impl SelectionCore {
         } else {
             entry
                 .scheduler
-                .schedule_request_with_booking(schedule_request)
+                .schedule_request_with_booking_and_refresh(
+                    schedule_request,
+                    tokio::time::Instant::now(),
+                    eligibility_refresh,
+                )
                 .instrument(tracing::info_span!("kv_router.schedule"))
                 .await
                 .map(|(admitted, booking)| {
@@ -569,7 +589,6 @@ impl SelectionCore {
         if let Some((
             cache_id,
             sequence_hashes,
-            lora_name,
             track_prefill_tokens,
             session_id,
             session_context,
@@ -585,8 +604,6 @@ impl SelectionCore {
                     effective_prefill_tokens: effective_prefill,
                     expected_output_tokens,
                     track_prefill_tokens,
-                    lora_name,
-                    accounting_attribution,
                     routing_hashes,
                     session_id,
                     session_context,
@@ -768,21 +785,25 @@ impl SelectionCore {
         &self,
         entry: &SelectionEntry,
         prompt: &PromptView<'_>,
+        normalized: Option<Box<crate::selection::input::NormalizedPrompt>>,
         tracking_assume_kv_reuse: Option<bool>,
         allow_cache_credit: bool,
         query_shared_cache: bool,
         retain_kv_transfer_chain: bool,
         lookup: &mut Option<LookupTimings>,
     ) -> Result<PreparedSelectionInputs, SelectionError> {
-        let normalized = prompt.normalize_for_selection(
-            entry.block_size,
-            entry.is_eagle,
-            tracking_assume_kv_reuse.map(|assume_kv_reuse| TrackingHashInput {
-                context: &self.tracking_hash,
-                scope: tracking_scope(entry),
-                assume_kv_reuse,
-            }),
-        )?;
+        let normalized = match normalized {
+            Some(normalized) => *normalized,
+            None => prompt.normalize_for_selection(
+                entry.block_size,
+                entry.lookahead_tokens,
+                tracking_assume_kv_reuse.map(|assume_kv_reuse| TrackingHashInput {
+                    context: &self.tracking_hash,
+                    scope: tracking_scope(entry),
+                    assume_kv_reuse,
+                }),
+            )?,
+        };
         let indexer_lookup = async {
             let started = Instant::now();
             let tiered = if !allow_cache_credit || normalized.block_hashes.is_empty() {
@@ -790,11 +811,12 @@ impl SelectionCore {
             } else {
                 entry
                     .indexer
-                    .find_tiered_matches_ref_with_options(
+                    .find_tiered_matches_ref_with_limit(
                         &normalized.block_hashes,
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain,
                         },
+                        Some(max_reusable_blocks(normalized.isl_tokens, entry.block_size)),
                     )
                     .instrument(tracing::info_span!("kv_router.find_matches"))
                     .await

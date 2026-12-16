@@ -14,6 +14,8 @@ import pytest
 import pytest_asyncio
 
 try:
+    import soundfile as sf
+
     import dynamo.common.http as dynamo_http
     from dynamo.common.http import (
         AiohttpClient,
@@ -824,6 +826,17 @@ class TestResolveRefAudio:
         handler = _make_audio_handler()
         with pytest.raises(ValueError, match="not readable audio"):
             asyncio.run(handler._resolve_ref_audio(self._data_uri(payload)))
+
+    @pytest.mark.parametrize("code", [2, 17], ids=["system", "allocation"])
+    def test_preserves_soundfile_host_errors(self, code, monkeypatch):
+        handler = _make_audio_handler()
+        uri = self._data_uri(self._wav_bytes())
+        error = sf.LibsndfileError(code)
+        monkeypatch.setattr(sf, "SoundFile", MagicMock(side_effect=error))
+
+        with pytest.raises(sf.LibsndfileError) as excinfo:
+            asyncio.run(handler._resolve_ref_audio(uri))
+        assert excinfo.value is error
 
     def test_rejects_an_oversized_data_uri_before_decoding(self):
         handler = _make_audio_handler(tts_ref_audio_max_bytes=16)

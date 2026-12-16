@@ -7,11 +7,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_sidecar_common::{
+use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
     protocol_error, status_to_dynamo,
 };
+use dynamo_llm::grpc::service::kserve::inference;
 
 use crate::client::wait_until_ready;
 

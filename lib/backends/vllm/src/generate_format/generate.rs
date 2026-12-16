@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use base64::Engine as _;
-use dynamo_protocols::types::ChatCompletionTokenLogprob;
+use dynamo_protocols::types::{ChatCompletionTokenLogprob, CompletionUsage};
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -436,6 +436,9 @@ pub struct GenerateLogprobs {
 pub struct GenerateResponse {
     pub request_id: String,
 
+    /// The backend's token counts, as vLLM's own `/inference/v1/generate` reports them.
+    pub usage: Option<CompletionUsage>,
+
     pub choices: Vec<GenerateResponseChoice>,
 
     pub prompt_logprobs: Option<PromptLogprobs>,
@@ -624,6 +627,7 @@ fn parse_prompt_logprobs(prompt_logprobs: Value) -> Result<PromptLogprobs> {
 /// `token_ids` keyed by `index` (default 0).
 pub(crate) struct GenerateAggregator {
     request_id: String,
+    usage: Option<CompletionUsage>,
     choices: HashMap<u32, GenerateChoiceAcc>,
     prompt_logprobs: Option<PromptLogprobs>,
     kv_transfer_params: Option<Value>,
@@ -636,6 +640,7 @@ impl GenerateAggregator {
     pub(crate) fn new(request_id: String) -> Self {
         Self {
             request_id,
+            usage: None,
             choices: HashMap::new(),
             prompt_logprobs: None,
             kv_transfer_params: None,
@@ -680,6 +685,9 @@ impl GenerateAggregator {
         {
             self.kv_transfer_params = output.disaggregated_params.take().map(|params| *params);
         }
+        if let Some(usage) = output.completion_usage.take() {
+            self.usage = Some(usage);
+        }
         let index = output.index.unwrap_or(0);
         let choice = self.choices.entry(index).or_insert(GenerateChoiceAcc {
             index,
@@ -715,6 +723,7 @@ impl GenerateAggregator {
     pub(crate) fn finish(self, options: GenerateResponseOptions) -> Result<GenerateResponse> {
         let GenerateAggregator {
             request_id,
+            usage,
             choices,
             prompt_logprobs,
             kv_transfer_params,
@@ -750,6 +759,7 @@ impl GenerateAggregator {
 
         Ok(GenerateResponse {
             request_id,
+            usage,
             choices,
             prompt_logprobs,
             kv_transfer_params,

@@ -79,6 +79,8 @@ impl<
         match command {
             AdmissionCommand::Enqueue {
                 request,
+                ingress_priority,
+                eligibility_refresh,
                 attempt_tx,
                 block_hashes,
                 prepared,
@@ -93,11 +95,13 @@ impl<
                 let cleanup_ready = drain_cleanup && self.drain_cleanup();
                 let enqueue_ready = self.handle_enqueue(
                     request,
+                    ingress_priority,
                     attempt_tx,
                     lifecycle_transfer,
                     block_hashes,
                     prepared,
                     queue_metadata,
+                    eligibility_refresh,
                 );
                 if cleanup_ready {
                     self.handle_update(Some(RecheckScope::All));
@@ -109,8 +113,16 @@ impl<
                 }
                 let _ = ack_tx.send(lease);
             }
-            AdmissionCommand::SelectWithoutAdmission { request, resp_tx } => {
-                let result = self.select_without_admission_inner(request, Instant::now());
+            AdmissionCommand::SelectWithoutAdmission {
+                request,
+                eligibility_refresh,
+                resp_tx,
+            } => {
+                let result = self.select_without_admission_inner_with_refresh(
+                    request,
+                    Instant::now(),
+                    eligibility_refresh.as_ref(),
+                );
                 if drain_cleanup && self.drain_cleanup() {
                     self.handle_update(Some(RecheckScope::All));
                 }

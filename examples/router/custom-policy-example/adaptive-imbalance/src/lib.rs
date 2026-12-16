@@ -5,7 +5,6 @@
 
 mod controller;
 mod math;
-mod picker;
 mod scorer;
 mod state;
 mod ticker;
@@ -267,9 +266,15 @@ fn provider(
                 params.interval(),
                 params.stale_after(),
             ))],
-            Box::new(picker::AdaptivePicker::new(temperature)),
+            picker(SoftmaxPicker::new(temperature)),
         )
     }))
+}
+
+/// The picker of every adaptive-imbalance policy: `softmax`, set to honor a request's temperature
+/// override. The tests build their seeded picker here too, so they cover this setting.
+fn picker(softmax: SoftmaxPicker) -> Box<dyn WorkerPicker> {
+    Box::new(softmax.with_request_temperature_override(true))
 }
 
 /// Register the `adaptive-imbalance` policy type.
@@ -499,7 +504,7 @@ mod tests {
                 interval,
                 view_ttl,
             ))],
-            Box::new(picker::AdaptivePicker::with_seed(temperature, PICKER_SEED)),
+            picker(SoftmaxPicker::with_seed(temperature, PICKER_SEED)),
         );
         (shared, policy)
     }
@@ -507,11 +512,9 @@ mod tests {
     /// A query-only request with a load projection for each listed worker and none for the rest.
     fn request_with_loads(loads: &[(WorkerWithDpRank, usize)]) -> SchedulingRequest {
         let mut request = SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly { request_id: None },
             token_seq: None,
             isl_tokens: 16,
-            lora_name: None,
             caller_hints: Default::default(),
             affinity_target: None,
             pinned_worker: None,

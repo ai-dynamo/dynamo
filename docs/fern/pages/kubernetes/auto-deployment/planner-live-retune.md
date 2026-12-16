@@ -2,14 +2,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Planner Live Retune
-subtitle: Let the Planner tune the KV router and its own scaling parameters on a running DynamoGraphDeployment from its recorded traffic, through DGDR v1beta2 search runs.
+subtitle: Re-evaluate router and scaling settings against recent traffic on a development deployment.
 ---
+
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
 
 > [!CAUTION]
 > **Experimental, development clusters only.** Live retune builds on DGDR v1beta2, which is
 > available without an API feature gate. Retune remains disabled by default and writes
 > router parameters through the frontend admin API, which has no authentication. Do not enable it
 > on a cluster that serves production traffic.
+
+Autoscaling changes how many workers serve traffic. Retune changes the router
+and Planner settings used to serve that traffic. Use it to test whether settings
+that worked for an earlier workload still suit the current request mix.
 
 Live retune is the Kubernetes form of [Periodic Retune](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#periodic-retune-experimental).
 Every `retune.interval_seconds`, the Planner cuts the window of request traces that just ended,
@@ -18,7 +26,7 @@ router and Planner parameters, scores the candidates the Runs report on `retune.
 keeps the current parameters unless a candidate beats them by more than
 `retune.min_improvement_percentage`. Outside advisory mode it then sets the winning router
 parameters on every frontend router with `PATCH /router_policy` and applies the winning Planner
-parameters to itself.
+parameters to itself. A simulated improvement still needs validation on the live workload.
 
 Live retune searches the three router knobs a DGDR Request can express,
 `overlap_score_credit`, `prefill_load_scale` and `temperature`, in one of two setups:
@@ -595,5 +603,5 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Several frontends without router replica sync | AISimulate simulates one router |
 | EPP or Gateway API Inference Extension frontends, `frontendSidecar`, TLS frontends | No `/router_policy` there, different addressing, or certificates |
 | Run Job resources, deadline and tolerations | Fixed by the DGDR Run Job |
-| Time-based segment rotation and a segment count limit | The frontend trace writer rotates by size only |
+| A segment count limit | The frontend does not prune request trace segments |
 | A separate or authenticated admin listener | Not available in the frontend yet |

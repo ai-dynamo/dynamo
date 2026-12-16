@@ -8,8 +8,8 @@ use std::net::SocketAddr;
 
 use anyhow::Context;
 use clap::Parser;
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_mocker::common::protocols::MockerConfig;
-use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_vllm::proto::control_server::ControlServer;
 use dynamo_vllm::proto::inference_server::InferenceServer;
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};

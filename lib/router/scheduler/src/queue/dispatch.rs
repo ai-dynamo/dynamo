@@ -5,13 +5,12 @@
 
 use super::*;
 
-/// Whether a head's eligible ranks are the class's: no pin, caller allow-list, LoRA, or
+/// Whether a head's eligible ranks are the class's: no pin, caller allow-list, or
 /// required taint. Such heads share one room answer per class unless an exclusive selector
 /// narrows them to an affinity target.
 fn unconstrained(request: &SchedulingRequest) -> bool {
     request.pinned_worker.is_none()
         && request.allowed_worker_ids.is_none()
-        && request.lora_name.is_none()
         && !request.routing_constraints.has_hard_constraints()
 }
 
@@ -25,11 +24,16 @@ fn gate_allows(
     recheck_at: &Cell<Option<Instant>>,
 ) -> bool {
     match gate.check(&queued.dispatch_head(policy_class)) {
-        DispatchDecision::Go { target } => {
+        DispatchDecision::Go {
+            target,
+            backend_priority,
+        } => {
             queued.gate_target.set(target);
+            queued.gate_backend_priority.set(backend_priority);
             true
         }
         DispatchDecision::Hold { until } => {
+            queued.gate_backend_priority.set(None);
             // A deadline that already passed arms nothing: re-arming it would wake the actor
             // again at once while the gate still holds.
             if let Some(until) = until.filter(|until| *until > Instant::now()) {
@@ -62,6 +66,31 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
 }
 
 impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C> {
+    /// Ask the gate which keyed lane may run. The drain alone wakes the chosen lane.
+    fn prepare(&mut self, pending: &PolicyQueue<QueuedRequest>) -> Option<(usize, LaneKey)> {
+        let gate = self.gate?;
+        let mut winner = None;
+        gate.prepare(&mut |key, request_id, target| {
+            for index in 0..pending.class_count() {
+                let Some((class, queued)) = pending.keyed_head(index, key) else {
+                    continue;
+                };
+                if queued.request.mode.request_id() != Some(request_id) {
+                    continue;
+                }
+                let previous = queued.gate_target.replace(target);
+                let fits = self.host_capacity(index, class, queued) == LaneCheck::Dispatch;
+                queued.gate_target.set(previous);
+                if fits {
+                    winner = Some((index, key));
+                }
+                return fits;
+            }
+            false
+        });
+        winner
+    }
+
     fn check(
         &mut self,
         class_index: usize,
@@ -73,13 +102,23 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         {
             return LaneCheck::Blocked(BlockReason::Gate);
         }
+        self.host_capacity(class_index, class, queued)
+    }
+
+    fn host_capacity(
+        &mut self,
+        class_index: usize,
+        class: &PolicyClassConfig,
+        queued: &QueuedRequest,
+    ) -> LaneCheck {
         if !class.queueing_enabled() {
             return LaneCheck::Dispatch;
         }
         let request = &queued.request;
         let target = queued.affinity_target();
         let has_exclusive_target = self.eligibility.exclusive && target.is_some();
-        let shared_answer = !has_exclusive_target && unconstrained(request);
+        let shared_answer =
+            !has_exclusive_target && queued.eligibility_refresh.is_none() && unconstrained(request);
         if shared_answer && let Some(room) = self.class_room[class_index] {
             return if room {
                 LaneCheck::Dispatch
@@ -95,12 +134,13 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             }
             self.full_ranks_fresh = true;
         }
-        let check = self.eligibility.with(
+        let check = self.eligibility.with_refresh(
             request,
             target,
             self.workers,
             self.full_ranks,
             false,
+            queued.eligibility_refresh.as_ref(),
             |configs, routing, _, _, _| {
                 if !all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
@@ -113,7 +153,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                     && request.pinned_worker.is_none()
                     && !routing.has_affinity_target()
                 {
-                    // `QueueEligibility::with` keeps an exclusive target only while it is
+                    // `QueueEligibility::with_refresh` keeps an exclusive target only while it is
                     // eligible. It is gone: the head may go anywhere with room, so it
                     // competes on every pass.
                     LaneCheck::Blocked(BlockReason::Fallback)
@@ -156,6 +196,7 @@ impl<
         }
         let gate = self.dispatch_gate.get().cloned();
         self.with_dispatch_pass(gate.as_deref(), Instant::now(), |pending, pass, _| {
+            let _ = pass.prepare(pending);
             pending
                 .any_ready_head(|class_index, class, queued| pass.check(class_index, class, queued))
         })
@@ -272,6 +313,9 @@ impl<
             // two reads, as they can right after the gate.
             let extracted =
                 self.with_dispatch_pass(gate.as_deref(), decay_now, |pending, pass, refresher| {
+                    if let Some((index, key)) = pass.prepare(pending) {
+                        pending.wake_keyed_head(index, key);
+                    }
                     let check =
                         |class_index: usize, class: &PolicyClassConfig, queued: &QueuedRequest| {
                             pass.check(class_index, class, queued)
@@ -306,15 +350,19 @@ impl<
             }
             // The request selects under the target its dispatch check judged; the gate learns
             // the head left the queue once, here.
-            if let Some(gate) = &gate {
+            let gate_backend_priority = if let Some(gate) = &gate {
                 queued.request.affinity_target = queued.affinity_target();
                 let target = queued.gate_target.take();
+                let priority = queued.gate_backend_priority.take();
                 let policy_class = &self.profile.class(class_index).name;
                 gate.dispatched(
                     &queued.dispatch_head(policy_class),
                     queued.request.pinned_worker.or(target),
                 );
-            }
+                priority
+            } else {
+                None
+            };
             let prepared = self
                 .turn_prepared
                 .take_for(queued.enqueue_turn, was_refreshed);
@@ -327,6 +375,8 @@ impl<
                 due_at: queued.due_at,
                 attempt_tx: queued.attempt_tx,
                 lifecycle_transfer: queued.lifecycle_transfer,
+                eligibility_refresh: queued.eligibility_refresh,
+                backend_priority: gate_backend_priority.or(queued.ingress_priority),
             };
             // Admission checks the due time again before selection and before booking or
             // delivery.

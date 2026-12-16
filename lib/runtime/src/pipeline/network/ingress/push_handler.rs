@@ -19,7 +19,6 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::Instrument;
-use tracing::info_span;
 use velo::streaming::ByteItemBuilder;
 
 /// Metrics configuration for profiling work handlers
@@ -349,7 +348,7 @@ where
     /// frame. Captures the per-frame metrics, the publish-failure error
     /// classification (client-side disconnect vs. real failure), and the
     /// health-check notifier policy (notify only on non-error chunks and
-    /// at clean stream end).
+    /// at clean stream end, while the request is live).
     async fn pump_response_stream<U>(
         &self,
         mut stream: ManyOut<U>,
@@ -407,7 +406,12 @@ where
             saw_error_response |= is_error;
             // Notify before the publish: engine progress counts even if the send fails.
             // Error chunks do not prove health, so they never reset the canary.
-            if !is_error && let Some(notifier) = self.endpoint_health_check_notifier.get() {
+            // Neither do chunks of a stopped or killed request: the backend answers
+            // the cancel with an abort frame even when its engine is stuck.
+            if !is_error
+                && let Some(notifier) = self.endpoint_health_check_notifier.get()
+                && !context.is_stopped()
+            {
                 notifier.notify_one();
             }
             let payload = encoded.bytes;
@@ -520,11 +524,11 @@ where
                     }
                 }
             }
-            // Only notify on stream completion if no error responses were seen
-            if let (false, Some(notifier)) = (
-                saw_error_response,
-                self.endpoint_health_check_notifier.get(),
-            ) {
+            // Only notify on clean completion of a live request with no error responses.
+            if !saw_error_response
+                && let Some(notifier) = self.endpoint_health_check_notifier.get()
+                && !context.is_stopped()
+            {
                 notifier.notify_one();
             }
         }
@@ -1607,14 +1611,8 @@ mod tests {
         /// Frontend sent `ControlMessage::Stop`; the control reader called
         /// `context.stop()` (see `tcp/client.rs`).
         Stop,
-        /// Frontend sent `ControlMessage::Kill`; the control reader called
-        /// `context.kill()`.
+        /// Frontend sent `ControlMessage::Kill` (or TCP read error killed the context).
         Kill,
-        /// The response-stream reader hit a TCP read error and called
-        /// `context.kill()` (`tcp/client.rs`, "tcp stream read error").
-        /// Indistinguishable from `Kill` at the context level, which is
-        /// exactly why `is_stopped()` alone is too coarse a guard.
-        ConnectionReadError,
         /// The transport died with the client still attached and the context
         /// live — a genuine failure that must stay classified as an error.
         TransportOnly,
@@ -1683,7 +1681,7 @@ mod tests {
         // drops the request, which kills the worker's writer task.
         match teardown {
             Teardown::Stop => engine_ctx.stop(),
-            Teardown::Kill | Teardown::ConnectionReadError => engine_ctx.kill(),
+            Teardown::Kill => engine_ctx.kill(),
             Teardown::TransportOnly => {}
         }
         drop(rx);
@@ -1729,18 +1727,6 @@ mod tests {
         assert_eq!(
             publish_final, 1,
             "a killed context is not a graceful teardown and must still be counted"
-        );
-    }
-
-    /// The concrete regression: `tcp/client.rs` calls `context.kill()` on a TCP
-    /// read error ("tcp stream read error, closing connection"). That path must
-    /// remain visible in `dynamo_component_errors_total`.
-    #[tokio::test]
-    async fn test_publish_final_after_connection_read_error_is_still_an_error() {
-        let (publish_final, _) = run_teardown_race(3, Teardown::ConnectionReadError).await;
-        assert_eq!(
-            publish_final, 1,
-            "a dropped connection must not be silently reclassified as a benign teardown"
         );
     }
 
@@ -1817,12 +1803,14 @@ mod tests {
         );
     }
 
-    /// Run the pump with a health-check notifier set and a publisher whose
-    /// receiver is already gone, so every `send` fails. This models a client
-    /// that left before the engine produced its first chunk.
+    /// Run the pump with a health-check notifier set, after `teardown` stops or
+    /// kills the request context (`TransportOnly` leaves it live). With
+    /// `receiver_alive` false every `send` fails, as when the client has left.
     /// Returns whether the pump left a notification permit for the canary.
-    async fn pump_with_dead_publisher(
+    async fn pump_resets_canary(
         engine: impl Stream<Item = TestResponse> + Send + 'static,
+        teardown: Teardown,
+        receiver_alive: bool,
     ) -> bool {
         let ingress = TestIngress::new();
         let notifier = Arc::new(tokio::sync::Notify::new());
@@ -1831,12 +1819,18 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        drop(rx);
+        let _rx = receiver_alive.then_some(rx);
         let publisher = StreamSender { tx, prologue: None };
 
         let ctx = Context::new(serde_json::json!({}));
+        let engine_ctx = ctx.context();
+        match teardown {
+            Teardown::Stop => engine_ctx.stop(),
+            Teardown::Kill => engine_ctx.kill(),
+            Teardown::TransportOnly => {}
+        }
         let response_stream: ManyOut<TestResponse> =
-            ResponseStream::new(Box::pin(engine), ctx.context());
+            ResponseStream::new(Box::pin(engine), engine_ctx);
         ingress
             .pump_response_stream(response_stream, &publisher, RequestPlanePayloadCodec::Json)
             .await;
@@ -1853,7 +1847,7 @@ mod tests {
     async fn publish_failure_with_engine_progress_still_resets_canary() {
         let chunk = TestResponse::from_data(serde_json::json!({ "token": 0 }));
         assert!(
-            pump_with_dead_publisher(stream::iter([chunk])).await,
+            pump_resets_canary(stream::iter([chunk]), Teardown::TransportOnly, false).await,
             "a produced non-error chunk must reset the canary even when the publish fails"
         );
     }
@@ -1863,8 +1857,40 @@ mod tests {
     #[tokio::test]
     async fn error_only_output_does_not_reset_canary() {
         assert!(
-            !pump_with_dead_publisher(stream::iter(vec![TestResponse::from_error("boom")])).await,
+            !pump_resets_canary(
+                stream::iter(vec![TestResponse::from_error("boom")]),
+                Teardown::TransportOnly,
+                false,
+            )
+            .await,
             "an error-only chunk must not reset the canary"
+        );
+    }
+
+    /// A client timeout kills the request, and the backend answers
+    /// with a token-less `cancelled` frame even when its engine is frozen.
+    /// Neither that frame (dead receiver: the per-frame site) nor the clean end
+    /// of the cancelled stream (live receiver: the end-of-stream site) may
+    /// reset the canary. The clean end of a live stream, even an empty one,
+    /// still does.
+    #[tokio::test]
+    async fn cancelled_request_does_not_reset_canary() {
+        let cancelled = || {
+            stream::iter([TestResponse::from_data(
+                serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),
+            )])
+        };
+        for teardown in [Teardown::Stop, Teardown::Kill] {
+            for receiver_alive in [false, true] {
+                assert!(
+                    !pump_resets_canary(cancelled(), teardown, receiver_alive).await,
+                    "{teardown:?} (receiver_alive={receiver_alive}): a cancelled request must not reset the canary"
+                );
+            }
+        }
+        assert!(
+            pump_resets_canary(stream::empty(), Teardown::TransportOnly, true).await,
+            "the clean end of a live stream must reset the canary"
         );
     }
 }

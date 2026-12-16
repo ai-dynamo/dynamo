@@ -1,0 +1,187 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-llm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Dynamo LLM Library"
+
+[features]
+default = []
+
+# Forward the NVTX feature to dynamo-runtime (build with --features nvtx or dynamo-llm/nvtx)
+nvtx = ["dynamo-runtime/nvtx"]
+integration = ["dynamo-runtime/integration"]
+# Frontend video decoding, which lives in dynamo-preprocessor; that crate turns on the
+# matching feature of the model card.
+media-ffmpeg = ["dynamo-preprocessor/media-ffmpeg"]
+bench = ["dynamo-kv-router/bench"]
+kv-router-stress = ["dep:clap", "dep:indicatif", "dep:minijinja", "bench"]
+# Multimodal-aware KV routing info, which the preprocessor in dynamo-preprocessor builds.
+mm-routing = ["dynamo-preprocessor/mm-routing"]
+request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
+# S3 destination for the request-trace sink, which lives in dynamo-telemetry.
+request-trace-s3 = ["dynamo-telemetry/request-trace-s3"]
+
+[[bench]]
+name = "kv_router_bench"
+harness = false
+required-features = ["kv-router-stress"]
+
+[[bench]]
+name = "request_trace_finish_metadata"
+harness = false
+required-features = ["request-trace-bench"]
+
+[dependencies]
+dynamo-metrics = { workspace = true }
+dynamo-generate-format = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
+dynamo-preprocessor = { workspace = true }
+# repo
+dynamo-backend-common = { workspace = true }
+dynamo-http-server = { workspace = true }
+dynamo-admission = { workspace = true }
+dynamo-error = { workspace = true, features = ["http"] }
+dynamo-kv-router = { workspace = true, features = ["metrics", "ingest-zmq"] }
+dynamo-lora = { workspace = true }
+dynamo-discovery = { workspace = true }
+dynamo-router-host = { workspace = true }
+dynamo-router-protocol = { workspace = true }
+dynamo-scheduler = { workspace = true }
+dynamo-telemetry = { workspace = true }
+dynamo-state-sync = { workspace = true }
+dynamo-rl = { workspace = true }
+dynamo-runtime = { workspace = true }
+dynamo-tokenizers = { workspace = true }
+
+# workspace
+anyhow = { workspace = true }
+dynamo-protocols = { workspace = true, features = ["protocol-schema", "experimental-openpi"] }
+dynamo-decisions = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+derive_builder = { workspace = true }
+futures = { workspace = true }
+half = { version = "2", features = ["serde", "num-traits"] }
+http-body-util = "0.1"
+oneshot = { workspace = true }
+parking_lot = { workspace = true }
+prometheus = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+validator = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+
+
+
+# input/text
+dialoguer = { version = "0.11", default-features = false, features = [
+  "editor",
+  "history",
+] }
+
+# kv_router_bench
+clap = { version = "4.5.49", features = ["derive"], optional = true }
+indicatif = { version = "0.18.0", optional = true }
+minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"], optional = true }
+
+# http-service
+axum = { workspace = true, features = ["multipart"] }
+mime = "0.3"
+tokio-rustls = { workspace = true }
+# Keep on the tungstenite that axum's `ws` feature resolves to. openpi.rs downcasts
+# axum's WebSocket error to this crate's `tungstenite::Error` to answer an oversized frame
+# with 1009; with two tungstenite versions in the build the downcast never matches.
+tokio-tungstenite = "0.26"
+tower-http = { workspace = true, features = ["decompression-zstd"] }
+tower = { workspace = true }
+utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_order"] }
+# Depends on utoipa 6; openapi_docs.rs passes it only the spec URL, so utoipa 5 above is unaffected.
+utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
+
+
+# grpc-service
+# ping version to 0.13.1 so it depends on prost 0.13.5
+# which is used across other libraries
+tonic = { version = "0.13.1", features = ["zstd"] }
+# Request prost specifically so tonic-build properly compiles protobuf message
+prost = { version = "0.13.5" }
+
+# http-service: image edits, batch proxy, System One
+reqwest = { workspace = true }
+base64 = { version = "0.22" }
+image = { version = "0.25", features = ["serde"] }
+
+[dev-dependencies]
+dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-generate-format = { workspace = true, features = ["testing"] }
+dynamo-discovery = { workspace = true, features = ["testing"] }
+dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
+dynamo-preprocessor = { workspace = true, features = ["testing"] }
+dynamo-kv-router = { workspace = true, features = ["testing"] }
+dynamo-runtime = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+dynamo-parsers = { workspace = true }
+async-nats = { workspace = true }
+rayon = "1"
+rmp-serde = { workspace = true }
+zmq = { workspace = true }
+hf-hub = { workspace = true, features = ["tokio", "rustls-tls", "ureq"] }
+reqwest = { workspace = true, features = ["http2"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rstest = "0.18.2"
+serial_test = "3"
+temp-env = { version = "0.3.6", features = ["async_closure"] }
+tempfile = { workspace = true }
+dynamo-kv-events = { workspace = true }
+dynamo-kv-hashing = { workspace = true }
+dynamo-renderer = { workspace = true }
+dynamo-router-policies = { workspace = true }
+dynamo-slot-tracker = { workspace = true }
+tokenizers = { version = "0.23.2", default-features = false, features = [
+  "onig",
+  "esaxx_fast",
+  "rustls-tls",
+] }
+tracing-subscriber = { workspace = true }
+insta = { version = "1.41", features = [
+  "glob",
+  "json",
+  "redactions",
+  "filters",
+] }
+proptest = "1.5"
+
+mockito = "1.7.0"
+dynamo-bench = { path = "../../bench", default-features = false, features = [
+  "kv-router-stress-support",
+] }
+# kv_router_bench replays the mocker's load sequences.
+dynamo-mocker = { workspace = true }
+zstd = "0.13"
+
+[[bin]]
+name = "generate-frontend-openapi"
+path = "src/bin/generate_frontend_openapi.rs"
+
+[build-dependencies]
+tonic-build = { version = "0.13.1" }

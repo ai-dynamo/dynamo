@@ -31,27 +31,15 @@
 
 use std::fmt;
 
-use crate::{
-    config::HealthStatus,
-    distributed::RequestPlaneMode,
-    metrics::{MetricsHierarchy, MetricsRegistry, prometheus_names},
-    service::ServiceClient,
-    service::ServiceSet,
-};
+use crate::metrics::{MetricsHierarchy, MetricsRegistry};
 
 use super::{DistributedRuntime, Runtime, traits::*, transports::nats::Slug, utils::Duration};
 
-use crate::pipeline::network::{
-    PushWorkHandler, RequestPlanePayloadCodec, ingress::push_endpoint::PushEndpoint,
-};
+use crate::pipeline::network::RequestPlanePayloadCodec;
 use crate::protocols::EndpointId;
-use async_nats::{
-    rustls::quic,
-    service::{Service, ServiceExt},
-};
+use async_nats::service::Service;
 use dashmap::DashMap;
 use derive_builder::Builder;
-use derive_getters::Getters;
 use educe::Educe;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -71,7 +59,7 @@ pub mod service;
 
 pub(crate) use client::EndpointDiscoverySource;
 pub(crate) use client::RoutingInstances;
-pub use client::{Client, RoutingInstanceCounts};
+pub use client::{Client, DeviceTypes, RoutingInstanceCounts};
 pub use endpoint::{StartedEndpoint, build_transport_type};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
@@ -289,7 +277,6 @@ impl Component {
         let endpoint = Endpoint {
             component: self.clone(),
             name: endpoint.into(),
-            labels: Vec::new(),
             metrics_registry: crate::MetricsRegistry::new(),
             inflight_requests: Arc::new(OnceLock::new()),
             track_response_completion: false,
@@ -376,9 +363,6 @@ pub struct Endpoint {
     // todo - restrict alphabet
     /// Endpoint name
     name: String,
-
-    /// Additional labels for metrics
-    labels: Vec<(String, String)>,
 
     /// This hierarchy's own metrics registry
     metrics_registry: crate::MetricsRegistry,
@@ -526,10 +510,6 @@ pub struct Namespace {
 
     #[builder(default = "None")]
     parent: Option<Arc<Namespace>>,
-
-    /// Additional labels for metrics
-    #[builder(default = "Vec::new()")]
-    labels: Vec<(String, String)>,
 
     /// This hierarchy's own metrics registry
     #[builder(default = "crate::MetricsRegistry::new()")]

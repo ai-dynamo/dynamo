@@ -12,6 +12,8 @@
 //! silently change the request's meaning, or when the response could not
 //! carry the result back.
 
+use tonic_v14 as tonic;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

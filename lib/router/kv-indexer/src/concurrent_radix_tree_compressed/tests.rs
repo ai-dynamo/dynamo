@@ -18,6 +18,91 @@ fn worker(worker_id: u64) -> WorkerWithDpRank {
     WorkerWithDpRank::new(worker_id, 0)
 }
 
+#[test]
+fn an_edge_is_reported_once_after_its_blocks_are_compared() {
+    type Trace = Arc<parking_lot::Mutex<Vec<(char, usize)>>>;
+
+    struct Sequence {
+        blocks: Vec<LocalBlockHash>,
+        trace: Trace,
+    }
+
+    impl HashSequence for Sequence {
+        fn len(&self) -> usize {
+            self.blocks.len()
+        }
+
+        fn at(&self, index: usize) -> LocalBlockHash {
+            self.trace.lock().push(('c', index));
+            self.blocks[index]
+        }
+    }
+
+    struct Observer(Trace);
+
+    impl MatchObserver for Observer {
+        fn observe_edge(&mut self, edge: crate::MatchEdge<'_>) {
+            assert!(edge.first_node);
+            let mut trace = self.0.lock();
+            trace.push(('e', edge.first_position));
+            trace.extend((0..edge.blocks.len()).map(|offset| ('o', edge.first_position + offset)));
+        }
+
+        fn observe_worker(&mut self, _worker: WorkerWithDpRank) {
+            panic!("the edge supplies candidate coverage");
+        }
+
+        fn observe_block(&mut self, _position: usize, _hash: ExternalSequenceBlockHash) {
+            panic!("the edge supplies its blocks");
+        }
+    }
+
+    let tree = ConcurrentRadixTreeCompressed::new();
+    apply_direct(
+        &tree,
+        &mut direct_lookup(),
+        make_store_event(1, &[11, 12, 13, 14]),
+    );
+    let trace = Trace::default();
+    let sequence = Sequence {
+        blocks: local_hashes(&[11, 12, 13, 99]),
+        trace: trace.clone(),
+    };
+    let mut active = WorkerSet::default();
+    let mut scores = OverlapScores::default();
+    let outcome = tree
+        .root
+        .child_snapshot(LocalBlockHash(11))
+        .unwrap()
+        .find_match_step(FindStepInput {
+            sequence: &sequence,
+            seq_pos: 0,
+            first_node: true,
+            prev_depth: 0,
+            prev_edge_last_hash: None,
+            active: &mut active,
+            scores: &mut scores,
+            last_matched_hashes: None,
+            kv_transfer_chain: None,
+            observer: Some(&mut Observer(trace.clone())),
+        });
+
+    assert_eq!(outcome.edge_match_len, 3);
+    assert_eq!(outcome.active_count, 1);
+    assert_eq!(
+        *trace.lock(),
+        [
+            ('c', 1),
+            ('c', 2),
+            ('c', 3),
+            ('e', 1),
+            ('o', 1),
+            ('o', 2),
+            ('o', 3)
+        ],
+    );
+}
+
 fn direct_lookup() -> DirectLookup {
     LaneLookup::default()
 }

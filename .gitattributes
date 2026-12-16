@@ -14,15 +14,15 @@
 *.woff2             binary -eol
 
 # Exclude test data files from linguist language detection
-lib/llm/tests/data/** linguist-vendored
-lib/llm/tests/snapshots/** linguist-vendored
-lib/preprocessor/tests/snapshots/** linguist-vendored
+lib/frontend/llm/tests/data/** linguist-vendored
+lib/frontend/llm/tests/snapshots/** linguist-vendored
+lib/frontend/preprocessor/tests/snapshots/** linguist-vendored
 
 # Preserve the released vLLM proto byte-for-byte, including its trailing blank line.
 lib/backend/vllm-sidecar/proto/vllm_grpc.proto -text diff whitespace=-blank-at-eof
 
 # Generated from the Rust media types: see scripts/generate_media_protocols.py.
-lib/frontend-protocols/src/openai/media_schemas/*.json linguist-generated
+lib/frontend/protocols/src/openai/media_schemas/*.json linguist-generated
 components/src/dynamo/common/protocols/audio_protocol.py linguist-generated
 components/src/dynamo/common/protocols/image_protocol.py linguist-generated
 components/src/dynamo/common/protocols/video_protocol.py linguist-generated

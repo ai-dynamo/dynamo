@@ -50,6 +50,11 @@ impl WorkerInputs {
     /// A scorer that reads it commits the selected worker to its offer: the copy becomes the
     /// booking's committed copy, which the role's `Commitments::KV_COPY` hint policy sends.
     pub const KV_COPY: Self = Self(1 << 6);
+    /// A picker that reads `WorkerInputView::device` declares this, so that a host that supplies
+    /// no devices rejects the policy at startup. Only `PushRouter`'s hosted path supplies them;
+    /// the KV path rejects any policy that declares it.
+    #[doc(hidden)]
+    pub const DEVICE: Self = Self(1 << 7);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

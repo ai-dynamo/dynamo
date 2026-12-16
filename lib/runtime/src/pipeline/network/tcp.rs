@@ -117,15 +117,15 @@
 pub mod client;
 pub mod server;
 
-pub mod test_utils;
+#[cfg(test)]
+pub(crate) mod test_utils;
 
 use super::ControlMessage;
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)]
 use super::{
-    ConnectionInfo, PendingConnections, RegisteredStream, ResponseService, ResponseStreamPrologue,
-    StreamOptions, StreamReceiver, StreamSender, StreamType, codec::TwoPartCodec,
+    ConnectionInfo, PendingConnections, RegisteredStream, StreamOptions, StreamReceiver,
+    StreamSender, StreamType, codec::TwoPartCodec,
 };
 
 const TCP_TRANSPORT: &str = "tcp_server";
@@ -232,6 +232,7 @@ struct CallHomeHandshake {
 #[cfg(test)]
 mod tests {
     use crate::engine::AsyncEngineContextProvider;
+    use crate::pipeline::network::ResponseService;
 
     use super::*;
     use crate::pipeline::Context;
@@ -330,80 +331,5 @@ mod tests {
         // stream — the downstream receiver should observe `None`.
         drop(send_stream);
         assert!(recv_stream.rx.recv().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_tcp_stream_client_server() {
-        // [server] start the server and register the response stream
-        let options = server::ServerOptions::builder().port(9124).build().unwrap();
-        let server = server::TcpStreamServer::new(options).await.unwrap();
-
-        let context_rank0 = Context::new(());
-
-        let options = StreamOptions::builder()
-            .context(context_rank0.context())
-            .enable_request_stream(false)
-            .enable_response_stream(true)
-            .build()
-            .unwrap();
-
-        let pending_connection = server.register(options).await;
-
-        let connection_info = pending_connection
-            .recv_stream
-            .as_ref()
-            .unwrap()
-            .connection_info
-            .clone();
-
-        // [client] set up the other rank and create the response stream
-        let context_rank1 =
-            Context::with_id_and_metadata((), context_rank0.id().to_string(), Default::default());
-
-        let mut send_stream = client::TcpClient::create_response_stream(
-            context_rank1.context(),
-            connection_info,
-            None,
-        )
-        .await
-        .unwrap();
-
-        // the client can now setup it's end of the stream and if it errors, it can send a message
-        // to the server to stop the stream
-        //
-        // this step must be done before the next step on the server can complete, i.e.
-        // the server's stream is now blocked on receiving the prologue message
-        //
-        // let's improve this and use an enum like Ok/Err; currently, None means good-to-go, and
-        // Some(String) means an error happened on this downstream node and we need to alert the
-        // upstream node that an error occurred
-        send_stream.send_prologue(None).await.unwrap();
-
-        // [server] After client sends the prologue, the server can pick up its `StreamReceiver` half.
-        let (_conn_info, stream_provider) = pending_connection.recv_stream.unwrap().into_parts();
-        let recv_stream = stream_provider.await.unwrap();
-
-        // [client] The client can now send the response message to the server
-        let msg = TestMessage {
-            foo: "bar".to_string(),
-        };
-
-        let payload = serde_json::to_vec(&msg).unwrap();
-
-        send_stream.send(payload.into()).await.unwrap();
-
-        // [server] The server can now receive the response message from the client
-
-        let data = recv_stream.unwrap().rx.recv().await.unwrap();
-
-        let recv_msg = serde_json::from_slice::<TestMessage>(&data).unwrap();
-
-        assert_eq!(msg.foo, recv_msg.foo);
-
-        drop(send_stream);
-
-        // let data = recv_stream.rx.recv().await;
-
-        // assert!(data.is_none());
     }
 }

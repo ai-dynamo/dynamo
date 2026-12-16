@@ -1441,13 +1441,14 @@ mod tests {
     }
 
     #[test]
-    fn prefill_load_model_preserves_legacy_wire_value_and_canonical_name() {
-        // The v1.5 reader recognizes only these two wire variants.
+    fn prefill_load_model_writes_ais_and_reads_both_spellings() {
+        // The v1.7 and v1.8 reader: it writes "aic" and reads both spellings.
         #[derive(Debug, PartialEq, Deserialize)]
         #[serde(rename_all = "lowercase")]
         enum LegacyPrefillLoadModel {
             None,
-            Aic,
+            #[serde(rename = "aic", alias = "ais")]
+            Ais,
         }
 
         for spelling in ["aic", "ais"] {
@@ -1456,10 +1457,10 @@ mod tests {
             assert_eq!(model, RouterPrefillLoadModel::Ais);
             assert_eq!(model.to_string(), "ais");
             let wire = serde_json::to_string(&model).unwrap();
-            assert_eq!(wire, r#""aic""#);
+            assert_eq!(wire, r#""ais""#);
             assert_eq!(
                 serde_json::from_str::<LegacyPrefillLoadModel>(&wire).unwrap(),
-                LegacyPrefillLoadModel::Aic
+                LegacyPrefillLoadModel::Ais
             );
 
             let config = config_from_values(&[("DYN_ROUTER_PREFILL_LOAD_MODEL", spelling)]);

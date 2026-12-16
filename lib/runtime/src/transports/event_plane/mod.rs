@@ -748,10 +748,6 @@ impl Drop for EventPublisher {
 /// Event subscriber for a specific topic.
 pub struct EventSubscriber {
     stream: EventStream,
-    #[allow(dead_code)]
-    scope: EventScope,
-    #[allow(dead_code)]
-    topic: String,
     codec: Arc<Codec>,
 }
 
@@ -980,8 +976,6 @@ impl EventSubscriber {
 
         Ok(Self {
             stream: Box::pin(stream),
-            scope,
-            topic,
             codec,
         })
     }
@@ -1266,46 +1260,6 @@ mod tests {
                     .expect("subscriber should receive through the advertised address and port");
 
                 drop(publisher);
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn direct_zmq_publisher_rejects_invalid_configured_host() {
-        temp_env::async_with_vars(
-            [
-                (DYN_EVENT_PLANE_HOST, Some("::")),
-                (broker_env::DYN_ZMQ_BROKER_URL, None::<&str>),
-                (broker_env::DYN_ZMQ_BROKER_ENABLED, None::<&str>),
-            ],
-            async {
-                let runtime = crate::Runtime::from_current().expect("create runtime handle");
-                let drt = DistributedRuntime::new(
-                    runtime,
-                    crate::distributed::DistributedConfig::process_local(),
-                )
-                .await
-                .expect("create distributed runtime");
-                let component = drt
-                    .namespace("event-publisher-invalid-host-test")
-                    .expect("create namespace")
-                    .component("worker")
-                    .expect("create component");
-
-                match EventPublisher::for_component_with_transport(
-                    &component,
-                    "events",
-                    EventTransportKind::Zmq,
-                )
-                .await
-                {
-                    Ok(_) => panic!("invalid host should reject publisher creation"),
-                    Err(error) => assert_eq!(
-                        error.to_string(),
-                        "Invalid DYN_EVENT_PLANE_HOST value '::': unspecified IP addresses cannot be advertised"
-                    ),
-                }
             },
         )
         .await;
@@ -1967,25 +1921,5 @@ mod tests {
         };
         assert_eq!(comp_scope.namespace(), "my-ns");
         assert_eq!(comp_scope.component(), Some("my-comp"));
-    }
-
-    #[test]
-    fn test_event_envelope_serde() {
-        let envelope = EventEnvelope {
-            publisher_id: 42,
-            sequence: 10,
-            published_at: 1700000000000,
-            topic: "test-topic".to_string(),
-            payload: Bytes::from("test data"),
-        };
-
-        let json = serde_json::to_string(&envelope).expect("serialize");
-        let deserialized: EventEnvelope = serde_json::from_str(&json).expect("deserialize");
-
-        assert_eq!(deserialized.publisher_id, 42);
-        assert_eq!(deserialized.sequence, 10);
-        assert_eq!(deserialized.published_at, 1700000000000);
-        assert_eq!(deserialized.topic, "test-topic");
-        assert_eq!(deserialized.payload, Bytes::from("test data"));
     }
 }

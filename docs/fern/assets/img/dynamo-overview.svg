@@ -1,0 +1,194 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 715" class="dyo dyo-compact dyo-w" role="img" aria-labelledby="dyo-title-w dyo-desc-w">
+<title id="dyo-title-w">NVIDIA Dynamo overview</title>
+<desc id="dyo-desc-w">A user workload (agents, RL, multimodal) sends requests and workload signals (priority, output length, session ID) to the Dynamo frontend. The frontend runs as replicas and contains the router, which does KV-aware routing with policy classes and priority queues, and dispatches each request to inference engine workers. The workers run whichever engine fits the workload, vLLM, SGLang, TensorRT-LLM, or your own, in process or as a sidecar beside the stock engine server, in pools on one cluster or several, and share Distributed KV Cache Management, model loading and fast startup, and NIXL for data transfer. Workers send metrics, KV state, load, and health back to the frontend, and pool metrics to the planner. The planner also reads request metrics (TTFT, ITL) from the frontend and SLO targets, and sends scale decisions to orchestration (the Dynamo Operator and Grove), which allocates and scales workers from the resource pool of compute, network, and storage. Observability and fault tolerance cover the whole system. Traces of the workload feed simulation for configuration search, and simulated configurations are validated by replaying traces on real hardware with AIPerf.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;
+--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;
+--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-frontend{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-nbox-solid{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo text{fill:var(--dyo-text);}
+.dyo .dyo-title{font-size:30px;font-weight:700;}
+.dyo .dyo-title-sm{font-size:25px;font-weight:700;}
+.dyo .dyo-gtitle{font-size:30px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .dyo-gtitle-sm{font-size:25px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .dyo-sub{font-size:24px;fill:var(--dyo-muted);}
+.dyo .dyo-sub-sm{font-size:22px;fill:var(--dyo-muted);}
+.dyo .dyo-sub-xs{font-size:20px;fill:var(--dyo-muted);}
+.dyo .dyo-engine{font-size:24px;fill:var(--dyo-muted);}
+.dyo .dyo-pool-title{font-size:23px;font-weight:700;}
+.dyo .dyo-badge{font-size:24px;fill:var(--dyo-muted);}
+.dyo .dyo-label{font-size:21px;fill:var(--dyo-muted);}
+.dyo .dyo-label-sm{font-size:20px;fill:var(--dyo-muted);}
+.dyo .dyo-label-strong{font-size:22px;}
+.dyo .dyo-italic{font-size:21px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .dyo-italic-sm{font-size:19px;font-style:italic;fill:var(--dyo-muted);}
+.dyo a.dyo-link{cursor:pointer;text-decoration:none !important;}
+.dyo a.dyo-link text{text-decoration:none !important;}
+.dyo a.dyo-link:hover rect.dyo-gbox,.dyo a.dyo-link:hover rect.dyo-nbox,.dyo a.dyo-link:hover rect.dyo-frontend,.dyo a.dyo-link:hover rect.dyo-pool{fill:var(--dyo-hover);}
+.dyo a.dyo-link:hover text{text-decoration:underline !important;}
+.dyo a.dyo-link:focus-visible rect{stroke-width:4;}
+
+.dyo.dyo-compact .dyo-title,.dyo.dyo-compact .dyo-gtitle{font-size:19px;}
+.dyo.dyo-compact .dyo-title-sm,.dyo.dyo-compact .dyo-gtitle-sm{font-size:17px;}
+.dyo.dyo-compact .dyo-sub,.dyo.dyo-compact .dyo-engine,.dyo.dyo-compact .dyo-badge{font-size:16px;}
+.dyo.dyo-compact .dyo-pool-title{font-size:16px;}
+.dyo.dyo-compact .dyo-label,.dyo.dyo-compact .dyo-label-strong,.dyo.dyo-compact .dyo-italic{font-size:15.5px;}
+.dyo.dyo-compact .dyo-frontend{stroke-width:3;}
+</style>
+<defs>
+<marker id="ah-solid-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<a href="../use-cases" class="dyo-link"><title>Use Cases</title>
+<rect x="10" y="10" width="240" height="90" class="dyo-nbox"/>
+<text x="130" y="48" text-anchor="middle" class="dyo-title">USER WORKLOAD</text>
+<text x="130" y="77" text-anchor="middle" class="dyo-sub">Agents · RL · Multimodal</text>
+</a>
+<polyline points="250,55 295,55" class="dyo-dash" marker-end="url(#ah-dash-w)"/>
+<text x="275" y="45" text-anchor="middle" class="dyo-label">Trace</text>
+<a href="concepts/simulation" class="dyo-link"><title>Simulation</title>
+<rect x="300" y="10" width="240" height="90" class="dyo-gbox"/>
+<text x="420" y="48" text-anchor="middle" class="dyo-gtitle">SIMULATION</text>
+<text x="420" y="77" text-anchor="middle" class="dyo-sub">Configuration search</text>
+</a>
+<polyline points="540,55 585,55" class="dyo-dash" marker-end="url(#ah-dash-w)"/>
+<text x="565" y="45" text-anchor="middle" class="dyo-label">Replay</text>
+<a href="../kubernetes/operations/benchmarking-with-ai-perf" class="dyo-link"><title>Benchmark with AIPerf</title>
+<rect x="590" y="10" width="240" height="90" class="dyo-gbox"/>
+<text x="710" y="48" text-anchor="middle" class="dyo-gtitle">VALIDATION</text>
+<text x="710" y="77" text-anchor="middle" class="dyo-sub">Trace replay with AIPerf</text>
+</a>
+<rect x="10" y="180" width="820" height="405" class="dyo-container"/>
+<text x="330" y="210" text-anchor="start" class="dyo-gtitle">NVIDIA DYNAMO</text>
+<a href="concepts/observability" class="dyo-link"><title>Observability</title>
+<polyline points="524,210 532,202 539,206 550,194" class="dyo-icon"/>
+<polyline points="520,192 520,216 552,216" class="dyo-icon"/>
+<text x="560" y="212" text-anchor="start" class="dyo-badge">Observability</text>
+</a>
+<a href="concepts/fault-tolerance" class="dyo-link"><title>Fault tolerance</title>
+<path d="M684,190 L696,194 L696,203 Q696,212 684,218 Q672,212 672,203 L672,194 Z" class="dyo-icon"/>
+<text x="704" y="212" text-anchor="start" class="dyo-badge">Fault tolerance</text>
+</a>
+<polyline points="60,100 60,221" class="dyo-solid" marker-end="url(#ah-solid-w)"/>
+<text x="68" y="140" text-anchor="start" class="dyo-label-strong">Requests</text>
+<polyline points="190,100 190,221" class="dyo-dash" marker-end="url(#ah-dash-w)"/>
+<text x="200" y="128" text-anchor="start" class="dyo-label">Workload signals</text>
+<text x="200" y="148" text-anchor="start" class="dyo-italic">Priority · output length · session ID</text>
+<rect x="37" y="213" width="215" height="190" class="dyo-shadow"/>
+<rect x="31" y="219" width="215" height="190" class="dyo-shadow"/>
+<a href="modular-components/frontend" class="dyo-link"><title>Frontend</title>
+<rect x="25" y="225" width="215" height="190" class="dyo-frontend"/>
+<text x="132" y="252" text-anchor="middle" class="dyo-gtitle">FRONTEND</text>
+<text x="132" y="400" text-anchor="middle" class="dyo-sub">Runs as replicas</text>
+</a>
+<a href="modular-components/router" class="dyo-link"><title>Router</title>
+<rect x="38" y="266" width="189" height="104" class="dyo-gbox"/>
+<text x="132" y="292" text-anchor="middle" class="dyo-gtitle-sm">ROUTER</text>
+<text x="132" y="318" text-anchor="middle" class="dyo-sub">KV-aware routing</text>
+<text x="132" y="344" text-anchor="middle" class="dyo-sub">Policy classes · queues</text>
+</a>
+<polyline points="252,300 375,300" class="dyo-solid" marker-end="url(#ah-solid-w)"/>
+<text x="318" y="272" text-anchor="middle" class="dyo-label">Decisions</text>
+<text x="318" y="290" text-anchor="middle" class="dyo-label">&amp; dispatch</text>
+<polyline points="380,340 256,340" class="dyo-dash" marker-end="url(#ah-dash-w)"/>
+<text x="318" y="330" text-anchor="middle" class="dyo-label">Worker signals</text>
+<text x="318" y="360" text-anchor="middle" class="dyo-italic">Metrics · KV state</text>
+<text x="318" y="378" text-anchor="middle" class="dyo-italic">Load · health</text>
+<polyline points="140,415 140,474" class="dyo-dash" marker-end="url(#ah-dash-w)"/>
+<text x="150" y="438" text-anchor="start" class="dyo-label">Request metrics</text>
+<text x="150" y="456" text-anchor="start" class="dyo-italic">TTFT · ITL</text>
+<a href="modular-components/planner" class="dyo-link"><title>Planner</title>
+<rect x="30" y="480" width="220" height="80" class="dyo-gbox"/>
+<text x="140" y="512" text-anchor="middle" class="dyo-gtitle">PLANNER</text>
+<text x="140" y="540" text-anchor="middle" class="dyo-sub">SLO-based scale-out</text>
+</a>
+<polyline points="380,528 256,528" class="dyo-dash" marker-end="url(#ah-dash-w)"/>
+<text x="318" y="518" text-anchor="middle" class="dyo-label">Pool metrics</text>
+<rect x="392" y="228" width="430" height="335" class="dyo-shadow"/>
+<rect x="386" y="234" width="430" height="335" class="dyo-shadow"/>
+<rect x="380" y="240" width="430" height="335" class="dyo-nbox-solid"/>
+<a href="modular-components/backends" class="dyo-link"><title>Engines</title>
+<text x="595" y="266" text-anchor="middle" class="dyo-gtitle">INFERENCE ENGINES</text>
+<text x="595" y="290" text-anchor="middle" class="dyo-engine">vLLM · SGLang · TensorRT-LLM · or your own</text>
+<text x="595" y="314" text-anchor="middle" class="dyo-sub">In-process or sidecar · pools across clusters</text>
+<rect x="390" y="328" width="130" height="58" class="dyo-pool"/>
+<text x="455" y="349" text-anchor="middle" class="dyo-pool-title">Pool A</text>
+<rect x="403" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="408" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="431" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="436" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="459" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="464" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="487" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="492" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="530" y="328" width="130" height="58" class="dyo-pool"/>
+<text x="595" y="349" text-anchor="middle" class="dyo-pool-title">Pool B</text>
+<rect x="543" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="548" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="571" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="576" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="599" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="604" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="627" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="632" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="670" y="328" width="130" height="58" class="dyo-pool"/>
+<text x="735" y="349" text-anchor="middle" class="dyo-pool-title">Pool C</text>
+<rect x="683" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="688" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="711" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="716" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="739" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="744" y="364" width="10" height="10" class="dyo-chip-core"/>
+<rect x="767" y="359" width="20" height="20" class="dyo-chip"/>
+<rect x="772" y="364" width="10" height="10" class="dyo-chip-core"/>
+</a>
+<a href="../kv-offload" class="dyo-link"><title>Distributed KV Cache Management</title>
+<rect x="390" y="400" width="410" height="34" class="dyo-gbox"/>
+<text x="595" y="423" text-anchor="middle" class="dyo-gtitle-sm">Distributed KV Cache Management</text>
+</a>
+<a href="modular-components/model-express" class="dyo-link"><title>Model Loading &amp; Fast Startup</title>
+<rect x="390" y="444" width="410" height="34" class="dyo-gbox"/>
+<text x="595" y="467" text-anchor="middle" class="dyo-gtitle-sm">Model Loading &amp; Fast Startup</text>
+</a>
+<a href="modular-components/nixl" class="dyo-link"><title>NIXL</title>
+<rect x="390" y="488" width="410" height="34" class="dyo-gbox"/>
+<text x="595" y="511" text-anchor="middle" class="dyo-gtitle-sm">NIXL</text>
+</a>
+<rect x="10" y="640" width="240" height="65" class="dyo-nbox"/>
+<text x="130" y="666" text-anchor="middle" class="dyo-title-sm">SLO TARGETS</text>
+<text x="130" y="690" text-anchor="middle" class="dyo-sub">TTFT · ITL</text>
+<polyline points="60,640 60,566" class="dyo-dash" marker-end="url(#ah-dash-w)"/>
+<text x="68" y="612" text-anchor="start" class="dyo-label">Targets</text>
+<polyline points="180,560 180,605 420,605 420,634" class="dyo-green" marker-end="url(#ah-green-w)"/>
+<text x="300" y="597" text-anchor="middle" class="dyo-label">Scale decisions</text>
+<a href="modular-components/orchestration" class="dyo-link"><title>Orchestration</title>
+<rect x="300" y="640" width="240" height="65" class="dyo-gbox"/>
+<text x="420" y="666" text-anchor="middle" class="dyo-gtitle-sm">ORCHESTRATION</text>
+<text x="420" y="690" text-anchor="middle" class="dyo-sub">Dynamo Operator · Grove</text>
+</a>
+<polyline points="500,640 500,579" class="dyo-green" marker-end="url(#ah-green-w)"/>
+<text x="508" y="618" text-anchor="start" class="dyo-label">Allocate / scale</text>
+<rect x="590" y="640" width="240" height="65" class="dyo-nbox"/>
+<text x="710" y="666" text-anchor="middle" class="dyo-title-sm">RESOURCE POOL</text>
+<text x="710" y="690" text-anchor="middle" class="dyo-sub">Compute · Network · Storage</text>
+<polyline points="590,672 546,672" class="dyo-green" marker-end="url(#ah-green-w)"/>
+</svg>

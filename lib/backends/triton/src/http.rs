@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 use dynamo_backend_common::error::{
     backend_error, cannot_connect, connection_timeout, invalid_argument,
 };
-use dynamo_backend_common::{BackendError, DynamoError};
-use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_sidecar_common::{
+use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcTransportConfig, HttpEndpoint, format_error_chain,
 };
+use dynamo_backend_common::{BackendError, DynamoError};
+use dynamo_llm::grpc::service::kserve::inference;
 use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;
 
@@ -308,9 +308,9 @@ fn error_detail(body: &[u8]) -> String {
 pub(crate) mod tests {
     use std::time::Duration;
 
+    use dynamo_backend_common::transport::{GrpcTransportConfig, HttpEndpoint};
     use dynamo_backend_common::{BackendError, ErrorType};
     use dynamo_llm::grpc::service::kserve::inference;
-    use dynamo_sidecar_common::{GrpcTransportConfig, HttpEndpoint};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
