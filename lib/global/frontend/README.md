@@ -207,8 +207,11 @@ this is not: the Global Frontend does not validate credentials, and selection
 happens before the pool authorizes the request, so a request the pool will
 reject can still create or refresh a binding. Treat the store as writable by
 anyone who can reach the frontend, and keep the frontend behind whatever admits
-traffic to the deployment. Give each tenant its own `--affinity-scope` where
-their bindings must not share a table or container at all.
+traffic to the deployment. Give each tenant its own `--affinity-scope` to keep
+their bindings apart. The scope only changes the key: frontends with different
+scopes over one table or container store their bindings side by side. Where
+tenants must not share storage at all, give each its own table
+(`--affinity-ddb-table`) or container (`--affinity-cosmos-container`).
 
 #### DynamoDB IAM
 

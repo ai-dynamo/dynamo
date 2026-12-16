@@ -19,6 +19,11 @@ use dynamo_global_router_store_dynamodb::DynamoDbAffinityStore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+/// How long opening the Cosmos DB container may take at startup: fetching
+/// its metadata and its partition topology, both far slower than a request's
+/// affinity deadline.
+const COSMOS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum Store {
     #[default]
@@ -264,7 +269,7 @@ impl AffinityArgs {
     /// this also checks the account, credential and container at startup.
     async fn cosmos_store(&self, config: &AffinityConfig) -> Result<CosmosDbAffinityStore> {
         use azure_data_cosmos::options::{
-            EndToEndOperationLatencyPolicy, OperationOptions, Region,
+            ContainerClientOptions, EndToEndOperationLatencyPolicy, OperationOptions, Region,
         };
         use azure_data_cosmos::{AccountReference, CosmosClient, RoutingStrategy};
         use azure_identity::{
@@ -317,9 +322,14 @@ impl AffinityArgs {
             )
             .await
             .context("connect to the Cosmos DB account")?;
+        // Requests default to the affinity deadline; opening the container
+        // would otherwise inherit it, and fail on a distant account.
+        let mut opening = ContainerClientOptions::default();
+        opening.operation.end_to_end_latency_policy =
+            Some(EndToEndOperationLatencyPolicy::new(COSMOS_OPEN_TIMEOUT));
         let container = client
             .database_client(database.to_owned())
-            .container_client(container.to_owned(), None)
+            .container_client(container.to_owned(), Some(opening))
             .await
             .with_context(|| format!("open Cosmos DB container {database}/{container}"))?;
         Ok(CosmosDbAffinityStore::new(container, self.consistent_reads))
