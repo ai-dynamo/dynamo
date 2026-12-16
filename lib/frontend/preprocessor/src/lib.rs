@@ -5309,31 +5309,28 @@ impl OpenAIPreprocessor {
         Self::dimensions_from_image_bytes(&bytes, dimension_policy, true)
     }
 
-    /// `bytes` may be a prefix of the image. An EXIF block it cuts off is an
-    /// error, so the caller can fetch more, unless `last_attempt`; then the
-    /// stored size is used.
+    /// `bytes` may be a prefix of the image. `dynamo-multimodal` reads the
+    /// stored size from the header, as Pillow's `Image.open(...).size` does.
+    /// An EXIF block that the prefix cuts off is an error, so the caller can
+    /// fetch more, unless `last_attempt`; then the stored size is used.
     #[cfg(feature = "mm-routing")]
     fn dimensions_from_image_bytes(
         bytes: &[u8],
         dimension_policy: RoutingImageDimensionPolicy,
         last_attempt: bool,
     ) -> Result<(u32, u32)> {
-        use image::{ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
-        use std::io::Cursor;
+        use image::metadata::Orientation;
 
-        let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let format = reader.format();
-        let mut decoder = reader.into_decoder()?;
-        let (width, height) = decoder.dimensions();
+        let (height, width) = dynamo_multimodal::image::decode::dimensions(bytes)?;
+        let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
         if dimension_policy == RoutingImageDimensionPolicy::Encoded {
             return Ok((width, height));
         }
 
-        let exif = if format == Some(ImageFormat::WebP) {
-            media::exif_orientation(bytes, ImageFormat::WebP)
-        } else {
-            decoder.orientation().map_err(Into::into)
-        };
+        // The EXIF orientation stays with this crate's reader.
+        let exif = image::guess_format(bytes)
+            .map_err(anyhow::Error::from)
+            .and_then(|format| media::exif_orientation(bytes, format));
         let orientation = match exif {
             Ok(orientation) => orientation,
             Err(_) if last_attempt => Orientation::NoTransforms,
@@ -21196,6 +21193,236 @@ mod tests {
         let mut huge = webp[..chunk + 8].to_vec();
         huge[chunk + 4..].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
         assert_eq!(dims(&huge, true).unwrap(), (2, 1));
+    }
+
+    /// The size that this crate read from `bytes` with the `image` crate,
+    /// before it took `dynamo-multimodal`'s probe.
+    #[cfg(feature = "mm-routing")]
+    fn image_crate_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        use image::ImageDecoder;
+
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        Some(reader.into_decoder().ok()?.dimensions())
+    }
+
+    #[cfg(feature = "mm-routing")]
+    fn probed_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        OpenAIPreprocessor::dimensions_from_image_bytes(
+            bytes,
+            RoutingImageDimensionPolicy::Encoded,
+            false,
+        )
+        .ok()
+    }
+
+    /// The first prefix length of `bytes` that gives a size.
+    #[cfg(feature = "mm-routing")]
+    fn first_probed_length(bytes: &[u8], probe: fn(&[u8]) -> Option<(u32, u32)>) -> Option<usize> {
+        (0..=bytes.len()).find(|&len| probe(&bytes[..len]).is_some())
+    }
+
+    #[cfg(feature = "mm-routing")]
+    fn probe_noise(width: u32, height: u32) -> image::DynamicImage {
+        let mut state = 0x1234_5678u32;
+        let mut pixels = image::RgbImage::new(width, height);
+        for value in pixels.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *value = (state >> 24) as u8;
+        }
+        image::DynamicImage::ImageRgb8(pixels)
+    }
+
+    #[cfg(feature = "mm-routing")]
+    fn probe_encode(image: &image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
+    /// A little-endian TIFF block of `len` bytes with orientation 6.
+    #[cfg(feature = "mm-routing")]
+    fn probe_exif(len: usize) -> Vec<u8> {
+        let mut exif = vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
+            0,
+        ];
+        exif.resize(len, 0);
+        exif
+    }
+
+    /// JPEG, PNG and WebP: the probe gives the size, or fails, at the same
+    /// prefix lengths as the `image` crate did. The lengths cover every byte
+    /// of the first 6000, then every 499th, and both fetch sizes (4 KiB and
+    /// 64 KiB), so a prefix that fails still leads to the same refetch.
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn probed_dimensions_match_the_image_crate_on_jpeg_png_and_webp_prefixes() {
+        use image::codecs::{jpeg::JpegEncoder, webp::WebPEncoder};
+        use image::{ExtendedColorType, ImageEncoder, ImageFormat};
+
+        let (small, large) = (probe_noise(64, 48), probe_noise(640, 480));
+        let mut images: Vec<(String, Vec<u8>, (u32, u32))> = Vec::new();
+        for (name, format) in [
+            ("jpeg", ImageFormat::Jpeg),
+            ("png", ImageFormat::Png),
+            ("webp", ImageFormat::WebP),
+        ] {
+            images.push((
+                format!("{name} 64x48"),
+                probe_encode(&small, format),
+                (64, 48),
+            ));
+            let bytes = probe_encode(&large, format);
+            assert!(bytes.len() > 64 * 1024, "{name}");
+            images.push((format!("{name} 640x480"), bytes, (640, 480)));
+        }
+        // An EXIF block of 8 KiB puts the JPEG size after the 4 KiB fetch; one
+        // of 60 KiB puts it near the end of the 64 KiB fetch.
+        for kib in [8, 60] {
+            let mut jpeg = Vec::new();
+            let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, 100);
+            encoder.set_exif_metadata(probe_exif(kib * 1024)).unwrap();
+            encoder
+                .encode(large.as_bytes(), 640, 480, ExtendedColorType::Rgb8)
+                .unwrap();
+            images.push((format!("jpeg with {kib} KiB EXIF"), jpeg, (640, 480)));
+
+            let mut webp = Vec::new();
+            let mut encoder = WebPEncoder::new_lossless(&mut webp);
+            encoder.set_exif_metadata(probe_exif(kib * 1024)).unwrap();
+            encoder
+                .write_image(small.as_bytes(), 64, 48, ExtendedColorType::Rgb8)
+                .unwrap();
+            images.push((format!("webp with {kib} KiB EXIF"), webp, (64, 48)));
+        }
+        // A JPEG segment between the frame header and the scan: the size is
+        // known before the header is complete.
+        let jpeg = probe_encode(&small, ImageFormat::Jpeg);
+        let frame_header = jpeg
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC0])
+            .unwrap()
+            + 19;
+        let mut late_scan = jpeg[..frame_header].to_vec();
+        late_scan.extend([0xFF, 0xE5, 0x20, 0x02]);
+        late_scan.extend(std::iter::repeat_n(0, 0x2000));
+        late_scan.extend(&jpeg[frame_header..]);
+        images.push(("jpeg with a late scan".to_string(), late_scan, (64, 48)));
+        // PNG text chunks before the pixels: 8 KiB, and 100 KiB, which no fetch reaches.
+        let png = probe_encode(&small, ImageFormat::Png);
+        for kib in [8, 100] {
+            let mut text = b"Comment\0".to_vec();
+            text.resize(kib * 1024, b'x');
+            let mut crc = flate2::Crc::new();
+            crc.update(b"tEXt");
+            crc.update(&text);
+            let mut with_text = png[..33].to_vec();
+            with_text.extend((text.len() as u32).to_be_bytes());
+            with_text.extend(b"tEXt");
+            with_text.extend(&text);
+            with_text.extend(crc.sum().to_be_bytes());
+            with_text.extend(&png[33..]);
+            images.push((format!("png with {kib} KiB text"), with_text, (64, 48)));
+        }
+
+        for (name, bytes, size) in &images {
+            assert_eq!(probed_dimensions(bytes), Some(*size), "{name}");
+            let mut lengths: Vec<usize> = (0..=bytes.len().min(6000)).collect();
+            lengths.extend((6000..bytes.len()).step_by(499));
+            lengths.extend([4 * 1024, 64 * 1024, bytes.len()]);
+            for len in lengths {
+                let Some(prefix) = bytes.get(..len) else {
+                    continue;
+                };
+                assert_eq!(
+                    probed_dimensions(prefix),
+                    image_crate_dimensions(prefix),
+                    "{name}: prefix of {len} bytes"
+                );
+            }
+        }
+    }
+
+    /// GIF: `dynamo-multimodal` reads the first frame, as Pillow does, where
+    /// the `image` crate read the logical screen only. The results differ in
+    /// three ways.
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn gif_probe_reads_the_first_frame() {
+        let gif = probe_encode(&probe_noise(64, 48), image::ImageFormat::Gif);
+        assert_eq!(probed_dimensions(&gif), Some((64, 48)));
+        assert_eq!(probed_dimensions(&gif[..4 * 1024]), Some((64, 48)));
+
+        // 1. The probe needs the first frame's descriptor and color table: up
+        // to 778 bytes past the point where the `image` crate had the size.
+        let before = first_probed_length(&gif, image_crate_dimensions).unwrap();
+        let after = first_probed_length(&gif, probed_dimensions).unwrap();
+        assert_eq!((before, after), (29, 807));
+        // So a comment that ends just before a fetch boundary costs one more
+        // fetch: here the 4 KiB prefix holds the screen but not the frame.
+        let color_table = match gif[10] {
+            flags if flags & 0x80 != 0 => 3 << ((flags & 7) + 1),
+            _ => 0,
+        };
+        let screen_end = 13 + color_table;
+        let mut commented = gif[..screen_end].to_vec();
+        commented.extend([0x21, 0xFE]);
+        for _ in 0..15 {
+            commented.push(255);
+            commented.extend([b'c'; 255]);
+        }
+        commented.push(0);
+        commented.extend(&gif[screen_end..]);
+        let cut = &commented[..4 * 1024];
+        assert_eq!(image_crate_dimensions(cut), Some((64, 48)));
+        assert_eq!(probed_dimensions(cut), None);
+        assert_eq!(probed_dimensions(&commented), Some((64, 48)));
+
+        // 2. A first frame past the screen widens the canvas.
+        let mut past_screen = gif.clone();
+        past_screen[6..8].copy_from_slice(&32u16.to_le_bytes());
+        past_screen[8..10].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(image_crate_dimensions(&past_screen), Some((32, 24)));
+        assert_eq!(probed_dimensions(&past_screen), Some((64, 48)));
+
+        // 3. A screen of 0x0 no longer gives a size of 0x0.
+        let mut no_screen = gif.clone();
+        no_screen[6..10].fill(0);
+        assert_eq!(image_crate_dimensions(&no_screen), Some((0, 0)));
+        assert_eq!(probed_dimensions(&no_screen), Some((64, 48)));
+    }
+
+    /// JPEG: libjpeg-turbo reads the size of lossless, arithmetic-coded and
+    /// 12-bit files, which the `image` crate refused.
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn jpeg_probe_reads_frame_headers_that_the_image_crate_refused() {
+        let jpeg = probe_encode(&probe_noise(64, 48), image::ImageFormat::Jpeg);
+        let frame = jpeg
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC0])
+            .unwrap();
+        // The frame marker, and the sample precision at offset 4.
+        for (name, marker, precision, refused) in [
+            ("extended sequential", 0xC1, 8, false),
+            ("progressive", 0xC2, 8, false),
+            ("lossless", 0xC3, 8, true),
+            ("arithmetic", 0xC9, 8, true),
+            ("progressive arithmetic", 0xCA, 8, true),
+            ("12-bit", 0xC1, 12, true),
+        ] {
+            let mut bytes = jpeg.clone();
+            bytes[frame + 1] = marker;
+            bytes[frame + 4] = precision;
+            assert_eq!(probed_dimensions(&bytes), Some((64, 48)), "{name}");
+            assert_eq!(
+                image_crate_dimensions(&bytes),
+                (!refused).then_some((64, 48)),
+                "{name}"
+            );
+        }
     }
 
     /// Rotating S3 / GCS / Azure SAS signatures change the URL and
