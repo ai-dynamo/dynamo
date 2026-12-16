@@ -1232,6 +1232,26 @@ impl Decoder {
     /// Updates the exemption phase from decoded markers, evaluating no stops. The
     /// below-min_tokens path calls this too: a closer decoded there would otherwise be
     /// missed, leaving stop strings disabled for the rest of the request.
+    /// Whitespace-tolerant containment check for two-segment channel headers
+    /// ("<|close|>think"). The Kimi parser accepts spaced headers too
+    /// (`<|close|> think <|sep|>`); stop matching must recognize the same forms or
+    /// the exemption would never exit on spaced streams.
+    fn channel_header_contains(tail: &str, header: &str) -> bool {
+        let Some(split) = header.find('>').map(|index| index + 1) else {
+            return tail.contains(header);
+        };
+        let (control, channel) = header.split_at(split);
+        let mut offset = 0;
+        while let Some(found) = tail[offset..].find(control) {
+            let after = offset + found + control.len();
+            if tail[after..].trim_start().starts_with(channel) {
+                return true;
+            }
+            offset = after;
+        }
+        false
+    }
+
     fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) {
         if !self.in_reasoning || self.stop_exempt_until.is_none() {
             return;
@@ -1239,8 +1259,10 @@ impl Decoder {
         if let Some(token_text) = decoded_text {
             self.reasoning_tail.push_str(token_text);
             let closer = self.stop_exempt_until.as_deref().unwrap_or("");
-            let reasoning_closed = !closer.is_empty() && self.reasoning_tail.contains(closer);
-            let content_opened = self.reasoning_tail.contains("<|open|>response");
+            let reasoning_closed =
+                !closer.is_empty() && Self::channel_header_contains(&self.reasoning_tail, closer);
+            let content_opened =
+                Self::channel_header_contains(&self.reasoning_tail, "<|open|>response");
             if reasoning_closed || content_opened {
                 self.in_reasoning = false;
                 self.reasoning_tail.clear();
@@ -2828,6 +2850,66 @@ mod tests {
         let mut retry = migrate(&attempt, stops);
         let step = retry
             .process_decoded_text(Some("answer </block> tail".to_string()))
+            .unwrap();
+        assert!(matches!(
+            step.stop_trigger,
+            Some(StopTrigger::HiddenStopSequenceDetected(_))
+        ));
+    }
+
+    #[test]
+    fn test_spaced_channel_headers_end_reasoning_exemption() {
+        let stops = || StopConditions {
+            stop: Some(vec!["</block>".to_string()]),
+            stop_exempt_until: Some("<|close|>think".to_string()),
+            ..Default::default()
+        };
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer.clone(), &[], false),
+            stops(),
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let step = decoder
+            .process_decoded_text(Some("reasoning </block> done <|close|> th".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder
+            .process_decoded_text(Some("ink".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder
+            .process_decoded_text(Some("answer </block> tail".to_string()))
+            .unwrap();
+        assert!(matches!(
+            step.stop_trigger,
+            Some(StopTrigger::HiddenStopSequenceDetected(_))
+        ));
+
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            stops(),
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let step = decoder
+            .process_decoded_text(Some("<|open|> resp".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder
+            .process_decoded_text(Some("onse".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder
+            .process_decoded_text(Some("hi </block> tail".to_string()))
             .unwrap();
         assert!(matches!(
             step.stop_trigger,
