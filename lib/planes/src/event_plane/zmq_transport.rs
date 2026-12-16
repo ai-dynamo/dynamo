@@ -69,7 +69,8 @@ fn configured_zmq_context(value: Option<&OsStr>) -> Result<Context> {
 /// This controls the maximum number of messages that can be queued.
 /// Default ZMQ HWM is 1000, which limits scalability.
 const ZMQ_SNDHWM: i32 = 100_000; // Send buffer: 100K messages
-pub(super) const DEFAULT_SNDHWM: i32 = ZMQ_SNDHWM;
+/// The send mark a publisher uses when its caller does not set one.
+pub const DEFAULT_SNDHWM: i32 = ZMQ_SNDHWM;
 const ZMQ_RCVHWM: i32 = 100_000; // Receive buffer: 100K messages
 const ZMQ_SNDTIMEOUT_MS: i32 = 0; // Send timeout: fail fast under pressure
 const ZMQ_RCVTIMEOUT_MS: i32 = 100; // Receive timeout: 100ms (avoids blocking forever)
