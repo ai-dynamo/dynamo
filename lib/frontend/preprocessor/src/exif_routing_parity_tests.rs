@@ -3,18 +3,22 @@
 
 //! The routing size of an image after its EXIF orientation, read two ways:
 //!
-//! - `in_house`: this crate's reader, `media::exif_orientation`, which the
-//!   frontend image decoder also uses. It reads what the `image` crate's
-//!   decoders read, and a WebP `EXIF` chunk in place.
-//! - `with_the_crate`: `dimensions_exif_transposed_with` of `dynamo-multimodal`
-//!   under `ExifSources::ImageCrate`.
+//! - `with_the_crate`: the routing path, which reads the orientation with
+//!   `dimensions_exif_transposed_with` of `dynamo-multimodal` under
+//!   `ExifSources::ImageCrate`. It keeps one check of its own, for a JPEG
+//!   header that the `image` crate's decoder refuses.
+//! - `in_house`: the routing path before that. It read the orientation with
+//!   this crate's reader, `media::exif_orientation`, which the frontend image
+//!   decoder still uses: what the `image` crate's decoders read, and a WebP
+//!   `EXIF` chunk in place.
 //!
 //! The tests run both over generated files and over prefixes of them, as the
 //! ranged fetches of `fetch_image_dims_uncached` see them, and compare what
 //! the fetch does next: use a size, fetch more, or give up.
 //!
-//! The two agree on every case here but one, which
-//! `a_jpeg_header_that_the_image_crate_refuses_is_the_one_difference` pins.
+//! The two agree on every case here. For the JPEG headers of that check,
+//! `a_jpeg_header_that_the_image_crate_refuses_has_no_orientation` also shows
+//! what `dynamo-multimodal` reads on its own.
 
 use std::io::{Cursor, Write as _};
 use std::sync::LazyLock;
@@ -34,26 +38,44 @@ const LARGE_FETCH: usize = 64 * 1024;
 /// `(width, height)` of `bytes` after the EXIF orientation, or an error.
 type Read = fn(&[u8], bool) -> Result<(u32, u32)>;
 
-/// The routing path as it is today.
+/// The routing path before it took the orientation from `dynamo-multimodal`:
+/// the stored size from `dynamo-multimodal`, the orientation from this
+/// crate's reader. An orientation that cannot be read is an error until the
+/// last attempt.
 fn in_house(bytes: &[u8], last_attempt: bool) -> Result<(u32, u32)> {
+    use image::metadata::Orientation;
+
+    let (height, width) = dimensions(bytes)?;
+    let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
+    let exif = image::guess_format(bytes)
+        .map_err(anyhow::Error::from)
+        .and_then(|format| crate::media::exif_orientation(bytes, format));
+    let orientation = match exif {
+        Ok(orientation) => orientation,
+        Err(_) if last_attempt => Orientation::NoTransforms,
+        Err(error) => return Err(error),
+    };
+    let swaps_axes = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    Ok(if swaps_axes {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+/// The routing path as it is today.
+fn with_the_crate(bytes: &[u8], last_attempt: bool) -> Result<(u32, u32)> {
     OpenAIPreprocessor::dimensions_from_image_bytes(
         bytes,
         RoutingImageDimensionPolicy::ExifTransposed,
         last_attempt,
     )
-}
-
-/// The same read with `dynamo-multimodal`. An EXIF block that cannot be read
-/// is an error until the last attempt, and so is one that `bytes` cut off.
-fn with_the_crate(bytes: &[u8], last_attempt: bool) -> Result<(u32, u32)> {
-    let mut options = ExifOptions::default();
-    options.sources = ExifSources::ImageCrate;
-    options.ignore_unreadable = last_attempt;
-    let size = dimensions_exif_transposed_with(bytes, &options)?;
-    if size.exif_cut_off && !last_attempt {
-        anyhow::bail!("image ends inside its EXIF data");
-    }
-    Ok((u32::try_from(size.width)?, u32::try_from(size.height)?))
 }
 
 /// What the dimension fetch does with the result of one read.
@@ -1075,35 +1097,6 @@ fn stored_size(bytes: &[u8]) -> (u32, u32) {
     (width as u32, height as u32)
 }
 
-/// Compares the two reads of `bytes`. Returns `true` for the one known
-/// difference, after it checked that this is the difference.
-fn differs_as_pinned(name: &str, bytes: &[u8], last_attempt: bool) -> bool {
-    let ours = outcome(in_house(bytes, last_attempt), last_attempt);
-    let theirs = outcome(with_the_crate(bytes, last_attempt), last_attempt);
-    if ours == theirs {
-        return false;
-    }
-    assert!(
-        image_crate_refuses_jpeg(bytes),
-        "{name}, last_attempt={last_attempt}: in-house {ours:?}, crate {theirs:?}"
-    );
-    let (width, height) = stored_size(bytes);
-    // In-house: the EXIF read fails with the header, so one more fetch, then
-    // the stored size.
-    let expected = if last_attempt {
-        Outcome::Size(width, height)
-    } else {
-        Outcome::FetchMore
-    };
-    assert_eq!(ours, expected, "{name}");
-    // The crate reads the EXIF segments on its own.
-    assert!(
-        theirs == Outcome::Size(width, height) || theirs == Outcome::Size(height, width),
-        "{name}: {theirs:?}"
-    );
-    true
-}
-
 /// The values that a byte of a seed file takes.
 fn some_values(byte: u8) -> Vec<u8> {
     vec![
@@ -1124,28 +1117,21 @@ fn all_values(_: u8) -> Vec<u8> {
 }
 
 /// Sets each byte of the header of each seed file to each of `values`, and
-/// compares the two reads. Returns the number of differences per seed, each
-/// one checked by `differs_as_pinned`.
+/// compares the two reads. Returns, per seed, the number of changed files
+/// that are JPEGs with a stored size whose header the `image` crate refuses.
 fn changed_bytes(values: fn(u8) -> Vec<u8>) -> Vec<(&'static str, usize)> {
     let base = &*TINY;
     let turn = exif(6, false);
     let jpeg = base.jpeg_with(&[(APP1, &jpeg_exif(&turn))]);
     let jpeg_header = jpeg_marker(&jpeg, 0xDA) + 14;
     let tiff_header = 8 + 2 + 12 * 10 + 4;
-    let seeds: Vec<(&str, Vec<u8>, usize, bool)> = vec![
+    let webp_last = base.webp_exif_last(&turn);
+    let webp_first = base.webp_exif_first(&turn);
+    let png = base.png_with(&[(b"eXIf", &turn)], &[]);
+    let seeds: [(&str, Vec<u8>, usize, bool); 6] = [
         ("jpeg", jpeg, jpeg_header, false),
-        (
-            "webp, exif last",
-            base.webp_exif_last(&turn),
-            usize::MAX,
-            false,
-        ),
-        (
-            "webp, exif first",
-            base.webp_exif_first(&turn),
-            usize::MAX,
-            false,
-        ),
+        ("webp, exif last", webp_last, usize::MAX, false),
+        ("webp, exif first", webp_first, usize::MAX, false),
         (
             "tiff II",
             base.tiff(Some((3, 6)), false),
@@ -1154,14 +1140,9 @@ fn changed_bytes(values: fn(u8) -> Vec<u8>) -> Vec<(&'static str, usize)> {
         ),
         ("tiff MM", base.tiff(Some((3, 6)), true), tiff_header, false),
         // The header chunk and the eXIf chunk, with their checksums set right.
-        (
-            "png",
-            base.png_with(&[(b"eXIf", &turn)], &[]),
-            33 + 12 + turn.len(),
-            true,
-        ),
+        ("png", png, 33 + 12 + turn.len(), true),
     ];
-    let mut differences = Vec::new();
+    let mut refused = Vec::new();
     for (name, seed, header, checksums) in seeds {
         assert_eq!(inline(in_house, &seed), size(base.turned()), "{name}");
         let mut count = 0;
@@ -1177,47 +1158,54 @@ fn changed_bytes(values: fn(u8) -> Vec<u8>) -> Vec<(&'static str, usize)> {
                 }
                 let name = format!("{name}: byte {position} set to {value:#04x}");
                 for last_attempt in [false, true] {
-                    count += usize::from(differs_as_pinned(&name, &bytes, last_attempt));
+                    same_outcome(&name, &bytes, last_attempt);
                 }
+                count +=
+                    usize::from(image_crate_refuses_jpeg(&bytes) && dimensions(&bytes).is_ok());
             }
         }
-        differences.push((name, count));
+        refused.push((name, count));
     }
-    differences
+    refused
 }
 
-/// Headers with one byte changed: the two reads agree, or the file is a JPEG
-/// that the `image` crate refuses.
+/// Headers with one byte changed give the same outcome. Some of the changed
+/// JPEG headers are of the kind that the `image` crate refuses.
 #[test]
-fn changed_header_bytes_give_the_same_outcome_or_the_pinned_difference() {
-    for (name, differences) in changed_bytes(some_values) {
-        match name {
-            "jpeg" => assert!(differences > 0, "{name}"),
-            _ => assert_eq!(differences, 0, "{name}"),
-        }
+fn changed_header_bytes_give_the_same_outcome() {
+    for (name, refused) in changed_bytes(some_values) {
+        assert_eq!(refused > 0, name == "jpeg", "{name}: {refused}");
     }
 }
 
 /// The same with every value of every byte: about 550,000 files.
 #[test]
 #[ignore = "takes about a minute"]
-fn every_changed_header_byte_gives_the_same_outcome_or_the_pinned_difference() {
-    for (name, differences) in changed_bytes(all_values) {
-        println!("{name}: {differences} differences, each one the pinned difference");
-        match name {
-            "jpeg" => assert!(differences > 0, "{name}"),
-            _ => assert_eq!(differences, 0, "{name}"),
-        }
+fn every_changed_header_byte_gives_the_same_outcome() {
+    for (name, refused) in changed_bytes(all_values) {
+        println!("{name}: the same outcome; the image crate refuses {refused} JPEG headers");
+        assert_eq!(refused > 0, name == "jpeg", "{name}: {refused}");
     }
 }
 
-/// The one difference. libjpeg-turbo, which reads the stored size, reads
-/// headers that the `image` crate's JPEG decoder refuses. For such a file
-/// the in-house reader has no orientation: it asks for the second fetch and
-/// then uses the stored size. `dynamo-multimodal` finds the EXIF segment
-/// without a JPEG decoder, so it turns the size on the first fetch.
+/// `(width, height)` that `dynamo-multimodal` reads on its own on the last
+/// attempt, without the check of the routing path.
+fn crate_alone(bytes: &[u8]) -> (u32, u32) {
+    let mut options = ExifOptions::default();
+    options.sources = ExifSources::ImageCrate;
+    options.ignore_unreadable = true;
+    let size = dimensions_exif_transposed_with(bytes, &options).unwrap();
+    (size.width as u32, size.height as u32)
+}
+
+/// libjpeg-turbo, which reads the stored size, reads headers that the
+/// `image` crate's JPEG decoder refuses. The in-house reader had no
+/// orientation for such a file: it asked for the second fetch and then used
+/// the stored size. The routing path keeps that with a check of its own,
+/// because `dynamo-multimodal` alone finds the EXIF segment without a JPEG
+/// decoder and turns the size.
 #[test]
-fn a_jpeg_header_that_the_image_crate_refuses_is_the_one_difference() {
+fn a_jpeg_header_that_the_image_crate_refuses_has_no_orientation() {
     let base = &*TINY;
     let frame = |bytes: &[u8]| jpeg_marker(bytes, 0xC0);
     // (name, refused by the image crate, change to a JPEG with one EXIF segment)
@@ -1255,27 +1243,22 @@ fn a_jpeg_header_that_the_image_crate_refuses_is_the_one_difference() {
             assert_eq!(stored_size(&bytes), base.stored, "{name}");
 
             let shown = match tag {
-                6 | 8 => size(base.turned()),
-                _ => size(base.stored),
+                6 | 8 => base.turned(),
+                _ => base.stored,
             };
-            assert_eq!(
-                fetched(with_the_crate, &bytes),
-                (1, shown.clone()),
-                "{name}"
-            );
-            assert_eq!(inline(with_the_crate, &bytes), shown, "{name}");
-            if refused {
-                assert_eq!(fetched(in_house, &bytes), (2, size(base.stored)), "{name}");
-                assert_eq!(inline(in_house, &bytes), size(base.stored), "{name}");
-            } else {
-                assert_eq!(fetched(in_house, &bytes), (1, shown.clone()), "{name}");
-                assert_eq!(inline(in_house, &bytes), shown, "{name}");
+            // What the crate reads on its own: the orientation of the file.
+            assert_eq!(crate_alone(&bytes), shown, "{name}");
+            // What routing uses: no orientation when the header is refused.
+            let (fetches, routed) = match refused {
+                true => (2, size(base.stored)),
+                false => (1, size(shown)),
+            };
+            for read in [in_house as Read, with_the_crate] {
+                assert_eq!(fetched(read, &bytes), (fetches, routed.clone()), "{name}");
+                assert_eq!(inline(read, &bytes), routed, "{name}");
             }
             for last_attempt in [false, true] {
-                let differs = differs_as_pinned(&name, &bytes, last_attempt);
-                // On the last attempt the two differ only when EXIF turns the size.
-                let expected = refused && (!last_attempt || matches!(tag, 6 | 8));
-                assert_eq!(differs, expected, "{name}, last_attempt={last_attempt}");
+                same_outcome(&name, &bytes, last_attempt);
             }
         }
     }

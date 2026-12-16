@@ -5313,43 +5313,67 @@ impl OpenAIPreprocessor {
 
     /// `bytes` may be a prefix of the image. `dynamo-multimodal` reads the
     /// stored size from the header, as Pillow's `Image.open(...).size` does.
-    /// An EXIF block that the prefix cuts off is an error, so the caller can
-    /// fetch more, unless `last_attempt`; then the stored size is used.
+    /// For `ExifTransposed` it also reads the EXIF orientation, from the data
+    /// that the `image` crate's decoders read (`ExifSources::ImageCrate`),
+    /// and swaps the axes for orientations 5 to 8. EXIF that cannot be read,
+    /// or that the prefix cuts off, is an error, so the caller can fetch
+    /// more, unless `last_attempt`; then the stored size is used.
     #[cfg(feature = "mm-routing")]
     fn dimensions_from_image_bytes(
         bytes: &[u8],
         dimension_policy: RoutingImageDimensionPolicy,
         last_attempt: bool,
     ) -> Result<(u32, u32)> {
-        use image::metadata::Orientation;
-
-        let (height, width) = dynamo_multimodal::image::decode::dimensions(bytes)?;
-        let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
-        if dimension_policy == RoutingImageDimensionPolicy::Encoded {
-            return Ok((width, height));
-        }
-
-        // The EXIF orientation stays with this crate's reader.
-        let exif = image::guess_format(bytes)
-            .map_err(anyhow::Error::from)
-            .and_then(|format| media::exif_orientation(bytes, format));
-        let orientation = match exif {
-            Ok(orientation) => orientation,
-            Err(_) if last_attempt => Orientation::NoTransforms,
-            Err(error) => return Err(error),
+        use dynamo_multimodal::image::decode::{
+            ExifOptions, ExifSources, dimensions, dimensions_exif_transposed_with,
         };
-        let swaps_axes = matches!(
-            orientation,
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        );
-        Ok(if swaps_axes {
-            (height, width)
-        } else {
-            (width, height)
-        })
+
+        let (height, width) = match dimension_policy {
+            RoutingImageDimensionPolicy::Encoded => dimensions(bytes)?,
+            // No orientation for this file, as before: see the function.
+            RoutingImageDimensionPolicy::ExifTransposed
+                if Self::image_crate_refuses_jpeg_header(bytes) =>
+            {
+                let stored = dimensions(bytes)?;
+                if !last_attempt {
+                    bail!("the image crate cannot read the JPEG header");
+                }
+                stored
+            }
+            RoutingImageDimensionPolicy::ExifTransposed => {
+                let mut options = ExifOptions::default();
+                options.sources = ExifSources::ImageCrate;
+                options.ignore_unreadable = last_attempt;
+                let size = dimensions_exif_transposed_with(bytes, &options)?;
+                if size.exif_cut_off && !last_attempt {
+                    bail!("image ends inside its EXIF data");
+                }
+                (size.height, size.width)
+            }
+        };
+        Ok((u32::try_from(width)?, u32::try_from(height)?))
+    }
+
+    /// Whether `bytes` are a JPEG whose header the `image` crate's JPEG
+    /// decoder refuses. libjpeg-turbo, which reads the stored size, reads
+    /// some of these headers: lossless, arithmetic-coded and 12-bit frames,
+    /// for example.
+    ///
+    /// This check keeps a result, it is not a rule of its own. Routing read
+    /// the EXIF orientation through that decoder until it took the
+    /// orientation from `dynamo-multimodal`, so such a file had no
+    /// orientation: one more fetch, then the stored size.
+    /// `dynamo-multimodal` needs no JPEG decoder to find the EXIF segment.
+    /// Without this check the size of such a file follows its orientation,
+    /// and the first fetch is enough.
+    #[cfg(feature = "mm-routing")]
+    fn image_crate_refuses_jpeg_header(bytes: &[u8]) -> bool {
+        use image::ImageFormat::Jpeg;
+
+        matches!(image::guess_format(bytes), Ok(Jpeg))
+            && image::ImageReader::with_format(std::io::Cursor::new(bytes), Jpeg)
+                .into_decoder()
+                .is_err()
     }
 
     /// Tokenize the request and return the token ids alongside any annotations

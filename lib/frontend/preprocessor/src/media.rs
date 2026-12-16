@@ -17,7 +17,8 @@ use dynamo_protocols::types::ChatCompletionRequestMessageContentPartImage;
 
 pub use common::EncodedMediaData;
 pub use decoders::Decoder;
-#[cfg(feature = "mm-routing")]
+// For the test that compares this reader with the one that routing uses.
+#[cfg(all(test, feature = "mm-routing"))]
 pub(crate) use decoders::image::exif_orientation;
 pub use loader::MediaFetcherPolicy;
 pub(crate) use loader::MediaLoader;
