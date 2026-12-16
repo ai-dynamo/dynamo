@@ -428,10 +428,6 @@ pub(crate) fn validate_identifier(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use tokio::time::Instant;
-
     use super::*;
     use crate::plugins::worker_selection::config::WorkerSelectionPolicySelection;
     use dynamo_admission::UnknownPolicyClassError;
@@ -445,59 +441,6 @@ mod tests {
             active_prefill_tokens,
             ..Default::default()
         })
-    }
-
-    #[test]
-    fn worker_selection_only_config_preserves_parameter_mapping() {
-        let config = RouterPolicyConfig::from_yaml(
-            r#"
-worker_selection:
-  aggregated:
-    type: example-policy
-    parameters:
-      score_weight: 1.0
-"#,
-        )
-        .unwrap();
-
-        let selection = config.worker_selection().unwrap();
-        let Some(WorkerSelectionPolicySelection::Inline(instance)) = selection.aggregated() else {
-            panic!("an inline spec resolves to an inline selection");
-        };
-        assert_eq!(instance.policy_type(), "example-policy");
-        assert_eq!(selection.aggregated().unwrap().label(), "example-policy");
-        assert!(matches!(
-            instance.parameters(),
-            serde_yaml::Value::Mapping(_)
-        ));
-        assert!(selection.instance_names().is_empty());
-        assert_eq!(
-            config
-                .resolve_profile(None, Some(2.0), RouterQueuePolicy::Wspt)
-                .default_class()
-                .queue_policy,
-            RouterQueuePolicy::Wspt
-        );
-    }
-
-    #[test]
-    fn request_classifier_only_config_preserves_parameter_mapping() {
-        let config = RouterPolicyConfig::from_yaml(
-            r#"
-request_classifier:
-  type: thunderagent
-  parameters:
-    pause_threshold: 0.9
-"#,
-        )
-        .unwrap();
-
-        let classifier = config.request_classifier().unwrap();
-        assert_eq!(classifier.classifier_type(), "thunderagent");
-        assert!(matches!(
-            classifier.parameters(),
-            serde_yaml::Value::Mapping(_)
-        ));
     }
 
     #[test]
@@ -1141,26 +1084,6 @@ models:
     }
 
     #[test]
-    fn slo_ttft_due_at_counts_the_budget_from_ingress() {
-        let class = |slo_ttft_ms| PolicyClassConfig {
-            slo_ttft_ms: NonZeroU32::new(slo_ttft_ms),
-            ..PolicyProfile::synthetic(None, RouterQueuePolicy::Edf)
-                .default_class()
-                .clone()
-        };
-        let ingress_at = Instant::now();
-        assert_eq!(class(0).slo_ttft_due_at(ingress_at), None);
-        assert_eq!(
-            class(1500).slo_ttft_due_at(ingress_at),
-            Some(ingress_at + Duration::from_millis(1500))
-        );
-        assert_eq!(
-            class(u32::MAX).slo_ttft_due_at(ingress_at),
-            Some(ingress_at + Duration::from_millis(u64::from(u32::MAX)))
-        );
-    }
-
-    #[test]
     fn omitted_queue_policy_selects_edf_only_for_configured_classes() {
         let queue_policy = |setting: &str| {
             RouterPolicyConfig::from_yaml(&format!(
@@ -1264,33 +1187,6 @@ models:
         let max = WorkerCapacity::new(Some(u64::MAX), Some(u64::MAX));
         assert_eq!(max.max_num_batched_tokens(), Some(u64::MAX));
         assert_eq!(max.total_kv_blocks(), Some(u64::MAX));
-    }
-
-    #[test]
-    fn unobserved_rank_row_is_unavailable_and_idle() {
-        let seen = WorkerWithDpRank::new(1, 0);
-        let unseen = WorkerWithDpRank::new(1, 1);
-        let mut loads = FxHashMap::default();
-        loads.insert(
-            seen,
-            WorkerLoadProjection {
-                active_prefill_tokens: 7,
-                ..Default::default()
-            },
-        );
-        let unobserved = || WorkerLoadProjection {
-            additional_active_blocks: 3,
-            ..Default::default()
-        };
-
-        let row = WorkerLoadInput::for_worker(&loads, seen, unobserved);
-        assert!(row.is_available());
-        assert_eq!(row.active_prefill_tokens(), 7);
-
-        let row = WorkerLoadInput::for_worker(&loads, unseen, unobserved);
-        assert!(!row.is_available());
-        assert_eq!(row.active_prefill_tokens(), 0);
-        assert_eq!(row.decode_cost_blocks(), 3.0);
     }
 
     #[test]

@@ -184,6 +184,36 @@ async def test_prefill_forwards_first_token_logprob_options(wrapped, options, ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_prefill_rejects_incompatible_structural_tag_before_generation(wrapped):
+    handler = PrefillWorkerHandler.__new__(PrefillWorkerHandler)
+    handler.engine = SimpleNamespace(async_generate=AsyncMock())
+    handler.config = SimpleNamespace(
+        server_args=SimpleNamespace(grammar_backend="llguidance"),
+        dynamo_args=SimpleNamespace(enable_rl=False),
+    )
+    handler._default_sampling_params = {}
+    tag = {
+        "type": "structural_tag",
+        "format": {"type": "json_schema", "json_schema": {"type": "object"}},
+    }
+    request = {"token_ids": [1]}
+    if wrapped:
+        request = {
+            "request": request,
+            "sampling_params": {"structural_tag": json.dumps(tag)},
+        }
+    else:
+        request["sampling_options"] = {"guided_decoding": {"structural_tag": tag}}
+
+    context = SimpleNamespace(id=lambda: "request-id")
+    async with aclosing(handler.generate(request, context)) as stream:
+        with pytest.raises(InvalidArgument, match="'llguidance'.*structural tag"):
+            await anext(stream)
+    handler.engine.async_generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("enable_rl", "nvext", "expected_top_k"),
     [(False, {}, 20), (True, {"token_data": [1, 2]}, None)],
@@ -1603,6 +1633,10 @@ def test_build_sampling_params_maps_guided_decoding_to_json_schema():
         ({"regex": "a+"}, {"regex": "a+"}),
         ({"choice": ["yes", "no"]}, {"regex": "(yes|no)"}),
         ({"grammar": 'root ::= "a"'}, {"ebnf": 'root ::= "a"'}),
+        (
+            {"grammar": 'root ::= "a"', "ebnf_full_assistant": True},
+            {"ebnf": 'root ::= "a"', "ebnf_full_assistant": True},
+        ),
     ],
 )
 def test_build_sampling_params_maps_non_json_guided_decoding(guided_decoding, expected):
@@ -1617,6 +1651,47 @@ def test_build_sampling_params_maps_non_json_guided_decoding(guided_decoding, ex
 
     for key, value in expected.items():
         assert sampling_params[key] == value
+
+
+@pytest.mark.parametrize(
+    ("backend", "tag_format", "rejected"),
+    [
+        ("xgrammar", "modern", False),
+        ("xgrammar", "legacy", False),
+        ("llguidance", "modern", True),
+        ("llguidance", "legacy", False),
+        ("outlines", "modern", True),
+        ("outlines", "legacy", True),
+        ("none", "modern", True),
+        ("custom-backend", "modern", False),
+        ("llguidance", "json", False),
+    ],
+)
+def test_build_sampling_params_checks_structural_tag_backend(
+    backend, tag_format, rejected
+):
+    handler = _new_decode_handler(grammar_backend=backend)
+    schema = {"type": "object"}
+    tag = {
+        "modern": {
+            "type": "structural_tag",
+            "format": {"type": "json_schema", "json_schema": schema},
+        },
+        "legacy": {
+            "triggers": ["<tool>"],
+            "structures": [{"begin": "<tool>", "end": "</tool>", "schema": schema}],
+        },
+    }.get(tag_format)
+    guidance = {"json": schema} if tag is None else {"structural_tag": tag}
+    request = {"sampling_options": {"guided_decoding": guidance}}
+
+    if rejected:
+        with pytest.raises(InvalidArgument, match=rf"{backend!r}.*structural tag"):
+            handler._build_sampling_params(request)
+    else:
+        sampling = handler._build_sampling_params(request)
+        key = "json_schema" if tag is None else "structural_tag"
+        assert json.loads(sampling[key]) == (schema if tag is None else tag)
 
 
 def test_build_sampling_params_degenerate_choice_does_not_hide_later_constraint():
@@ -1646,6 +1721,7 @@ def test_build_sampling_params_degenerate_choice_does_not_hide_later_constraint(
         {"regex": "a+"},
         {"choice": ["yes", "no"]},
         {"grammar": 'root ::= "a"'},
+        {"grammar": 'root ::= "a"', "ebnf_full_assistant": True},
         # Modifiers ride along with a constraint on the wire. SGLang has no
         # SamplingParams field for either, so they must not be forwarded.
         {"json": {"type": "object"}, "whitespace_pattern": "[\n ]?"},
@@ -1816,6 +1892,49 @@ def test_multimodal_logit_bias_survives_handoff_and_reaches_sampling_params(
         assert sampling_params["logit_bias"] == expected
     else:
         assert "logit_bias" not in sampling_params
+
+
+@pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
+@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+def test_worker_output_ceiling(use_sglang_tokenizer, requested):
+    handler = _new_decode_handler(use_sglang_tokenizer=use_sglang_tokenizer)
+    handler.max_output_tokens = 131072
+    stop = {"max_tokens": requested, "ignore_eos": True}
+    request = (
+        {"max_tokens": requested} if use_sglang_tokenizer else {"stop_conditions": stop}
+    )
+    params = handler._build_sampling_params(request)
+    # SGLang's scheduler bounds an omitted budget via SGLANG_MAX_NEW_TOKENS_LIMIT.
+    assert params["max_new_tokens"] == (
+        None if requested is None else min(requested, 131072)
+    )
+    if not use_sglang_tokenizer:
+        assert params["ignore_eos"] is True
+
+
+def test_worker_ceiling_checks_floor_with_tokenizer_skipped():
+    handler = _new_decode_handler(skip_tokenizer_init=True)
+    handler.max_output_tokens = 131072
+    with pytest.raises(InvalidArgument):
+        handler._build_sampling_params(
+            {"stop_conditions": {"max_tokens": 1000000, "min_tokens": 131073}}
+        )
+
+
+@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+def test_multimodal_output_ceiling(requested):
+    request = SglangMultimodalRequest(
+        request=PreprocessedRequest(
+            token_ids=[1, 2, 3],
+            stop_conditions=StopConditions(max_tokens=requested, ignore_eos=True),
+            sampling_options=SamplingOptions(),
+        )
+    )
+    params = SglangUtils.build_sampling_params(request, max_output_tokens=131072)
+    assert params.get("max_new_tokens") == (
+        None if requested is None else min(requested, 131072)
+    )
+    assert params["ignore_eos"] is True
 
 
 @pytest.mark.parametrize("value", [True, "32", 1.0, -1, 2**32])
@@ -2348,7 +2467,8 @@ async def test_process_token_stream_waits_for_complete_usage_metadata(missing_fi
 
 
 @pytest.mark.asyncio
-async def test_process_token_stream_reports_metadata_changes_per_choice():
+@pytest.mark.parametrize("has_reasoning", [True, False])
+async def test_process_token_stream_reports_metadata_changes_per_choice(has_reasoning):
     handler = _new_decode_handler()
     responses = [
         {
@@ -2360,6 +2480,9 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "cached_tokens": cached_tokens,
+                "reasoning_tokens": (
+                    ({0: 4, 1: 8}[index] if reason else 1) if has_reasoning else 0
+                ),
             },
         }
         for index, prompt_tokens, completion_tokens, cached_tokens, reason in [
@@ -2376,7 +2499,7 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
     ]
 
     chunks = await _collect(
-        handler._process_token_stream(_stream(responses), _Context())
+        handler._process_token_stream(_stream(responses), _Context(), num_choices=2)
     )
 
     assert ["completion_usage" in chunk for chunk in chunks] == [
@@ -2399,7 +2522,18 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
     }
     assert "prompt_tokens_details" not in chunks[0]["completion_usage"]
     assert chunks[-2]["completion_usage"]["completion_tokens"] == 2
-    assert chunks[-1]["completion_usage"]["completion_tokens"] == 5
+    assert all(
+        "completion_tokens_details" not in chunk.get("completion_usage", {})
+        for chunk in chunks[:-1]
+    )
+    assert chunks[-1]["completion_usage"]["completion_tokens"] == 7
+    assert chunks[-1]["completion_usage"]["total_tokens"] == 11
+    if has_reasoning:
+        assert chunks[-1]["completion_usage"]["completion_tokens_details"] == {
+            "reasoning_tokens": 6
+        }
+    else:
+        assert "completion_tokens_details" not in chunks[-1]["completion_usage"]
 
 
 @pytest.mark.asyncio
@@ -2560,6 +2694,7 @@ async def test_generate_limits_prompt_and_completion_logprobs_independently(
     handler = _new_decode_handler(serving_mode=mode)
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False
@@ -3193,6 +3328,7 @@ async def test_supported_sampling_reaches_engine(mode, n):
     handler.serving_mode = mode
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False
@@ -3239,6 +3375,7 @@ async def test_parallel_sampling_omits_kv_cache_hit(n):
     handler = _new_decode_handler()
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False
@@ -3302,6 +3439,7 @@ async def test_disagg_decode_passes_prefill_dp_rank_to_engine(rank_kwarg, dp_ran
     handler.serving_mode = DisaggregationMode.DECODE
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False
