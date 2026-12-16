@@ -17,7 +17,7 @@ use crate::tracking_hash::{
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::BlockHashOptions;
 use dynamo_router_protocol::WorkerType;
-use dynamo_worker_selection::host::SelectionConfigHostExt;
+use dynamo_worker_selection::host::{SelectionConfigHostExt, TwoTierThresholdsHostExt};
 pub use dynamo_worker_selection::{ConditionalDisaggConfig, ConditionalDisaggPolicyKind};
 pub use dynamo_worker_selection::{SelectionConfig, SharedCacheType, TwoTierThresholds};
 use dynamo_worker_selection::{
@@ -218,13 +218,13 @@ fn kv_router_config_from_lookup(
     let mut config = KvRouterConfig::default();
 
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_CACHE_THRESHOLD") {
-        config.two_tier.cache_threshold = value;
+        config.two_tier = config.two_tier.with_cache_threshold(value);
     }
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_BALANCE_ABS_THRESHOLD") {
-        config.two_tier.balance_abs_threshold = value;
+        config.two_tier = config.two_tier.with_balance_abs_threshold(value);
     }
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_BALANCE_REL_THRESHOLD") {
-        config.two_tier.balance_rel_threshold = value;
+        config.two_tier = config.two_tier.with_balance_rel_threshold(value);
     }
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT") {
         config.overlap_score_credit = value;
@@ -419,9 +419,9 @@ impl Default for KvRouterConfigSerde {
     fn default() -> Self {
         let config = KvRouterConfig::default();
         Self {
-            cache_threshold: config.two_tier.cache_threshold,
-            balance_abs_threshold: config.two_tier.balance_abs_threshold,
-            balance_rel_threshold: config.two_tier.balance_rel_threshold,
+            cache_threshold: config.two_tier.cache_threshold(),
+            balance_abs_threshold: config.two_tier.balance_abs_threshold(),
+            balance_rel_threshold: config.two_tier.balance_rel_threshold(),
 
             overlap_score_credit: config.overlap_score_credit,
             overlap_score_credit_decay: config.overlap_score_credit_decay,
@@ -729,11 +729,10 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
         }
 
         let config = Self {
-            two_tier: TwoTierThresholds {
-                cache_threshold: compat.cache_threshold,
-                balance_abs_threshold: compat.balance_abs_threshold,
-                balance_rel_threshold: compat.balance_rel_threshold,
-            },
+            two_tier: TwoTierThresholds::default()
+                .with_cache_threshold(compat.cache_threshold)
+                .with_balance_abs_threshold(compat.balance_abs_threshold)
+                .with_balance_rel_threshold(compat.balance_rel_threshold),
             overlap_score_credit,
             overlap_score_credit_decay: compat.overlap_score_credit_decay,
             prefill_load_scale,
@@ -1368,7 +1367,7 @@ mod tests {
         ] {
             assert!(defaults.get(key).is_none());
         }
-        config.two_tier.cache_threshold = 0.25;
+        config.two_tier = config.two_tier.with_cache_threshold(0.25);
         let tuned = serde_json::to_value(&config).unwrap();
         assert_eq!(tuned["cache_threshold"], 0.25);
         let restored: KvRouterConfig = serde_json::from_value(tuned).unwrap();

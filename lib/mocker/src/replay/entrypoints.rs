@@ -1638,6 +1638,7 @@ mod tests {
         ReplayScalingSnapshot,
     };
     use aisim_core::replay::{PerRequestRecord, PerRequestRoutingRecord};
+    use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
     use rstest::rstest;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
@@ -2483,7 +2484,7 @@ mod tests {
         let host_offload = NativeHostOffloadConfig::new(64).with_bandwidths(0.0, 0.0);
         // Two weighted host blocks score 1.5 of three request blocks.
         let mut config = KvRouterConfig::default();
-        config.two_tier.cache_threshold = 0.4;
+        config.two_tier = config.two_tier.with_cache_threshold(0.4);
         let report = replay_with_router_config(
             host_offload_args(Some(host_offload)),
             Some(config),

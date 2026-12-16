@@ -43,6 +43,7 @@ use dynamo_scheduler::host::{
     TrackingHashAlgorithm as RsTrackingHashAlgorithm,
 };
 use dynamo_worker_selection::host::ConditionalDisaggPolicyKind as RsConditionalDisaggPolicyKind;
+use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
 
 use super::ais_callback::create_ais_prefill_load_estimator;
 use super::replay::{
@@ -203,11 +204,10 @@ impl KvRouterConfig {
         }
 
         let mut inner = RsKvRouterConfig {
-            two_tier: dynamo_worker_selection::TwoTierThresholds {
-                cache_threshold,
-                balance_abs_threshold,
-                balance_rel_threshold,
-            },
+            two_tier: dynamo_worker_selection::TwoTierThresholds::default()
+                .with_cache_threshold(cache_threshold)
+                .with_balance_abs_threshold(balance_abs_threshold)
+                .with_balance_rel_threshold(balance_rel_threshold),
             overlap_score_credit,
             overlap_score_credit_decay,
             prefill_load_scale,

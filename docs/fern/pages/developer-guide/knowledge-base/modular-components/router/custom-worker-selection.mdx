@@ -238,6 +238,8 @@ fn provider(
 
 Branch on `context.worker_type()` when prefill, decode or other pools need different components.
 
+`context.selection_config().two_tier()` returns the router's startup thresholds for the two-tier policy, set by `--router-cache-threshold`, `--router-balance-abs-threshold` and `--router-balance-rel-threshold` or a worker's model card. Read them with `cache_threshold()` (a fraction of the request's blocks in `[0.0, 1.0]`, compared strictly), `balance_abs_threshold()` (a non-negative whole number of active requests) and `balance_rel_threshold()` (a ratio of at least `1.0`). A policy that applies the same gates can use them as defaults for its own parameters, as `dynamo-two-tier-cost-fn` does for the keys a role omits. A runtime update to another policy does not change them.
+
 ### Register the Policy
 
 Expose a registration function from the policy crate, and call it from the catalog. Choose a stable, unique type name; unknown types, duplicate registrations and invalid parameters stop startup.

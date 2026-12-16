@@ -20,21 +20,13 @@ pub use linear::{
 };
 pub use two_tier_cost_fn::{default_factory, default_factory_with_rng};
 
-/// The startup map comes from the same factory as live selection and replay.
+/// The parameter map the default policy starts with for `role`, as live selection and replay
+/// report it. The two-tier thresholds are the same for every role.
 pub fn startup_policy_parameters(
     config: &worker_selection::SelectionConfig,
-    role: worker_selection::WorkerType,
+    _role: worker_selection::WorkerType,
 ) -> serde_json::Map<String, serde_json::Value> {
-    use worker_selection::*;
-    default_factory()(WorkerSelectionPolicyContext::new(
-        config,
-        role,
-        RoutingPartitionRef::new("startup", "default"),
-    ))
-    .runtime_config()
-    .expect("the default policy must support retuning")
-    .parameters()
-    .clone()
+    two_tier_cost_fn::startup_parameters(config)
 }
 
 /// Registry every host links: the required default plus the routing modes
@@ -130,6 +122,41 @@ worker_selection:
                 partition,
             ));
         }
+    }
+
+    /// A role that names the two-tier policy follows the router's thresholds for each key its
+    /// `parameters` omit, so the threshold flags and environment variables apply to it.
+    #[test]
+    fn named_two_tier_role_follows_the_routers_thresholds_for_omitted_keys() {
+        use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
+
+        let (mut config, resolved) = resolve(
+            r#"
+worker_selection:
+  aggregated:
+    type: dynamo-two-tier-cost-fn
+    parameters:
+      balance_abs_threshold: 8
+"#,
+        );
+        config.two_tier = config
+            .two_tier
+            .with_cache_threshold(0.3)
+            .with_balance_abs_threshold(64.0);
+        let factory = resolved
+            .unwrap()
+            .expect("a configured instance resolves to a factory");
+
+        let policy = factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&config),
+            WorkerType::Aggregated,
+            RoutingPartitionRef::new("model", "default"),
+        ));
+        let runtime = policy.runtime_config().unwrap();
+        let parameters = runtime.parameters();
+        assert_eq!(parameters["cache_threshold"], 0.3);
+        assert_eq!(parameters["balance_abs_threshold"], 8.0);
+        assert_eq!(parameters["balance_rel_threshold"], 1.1);
     }
 
     #[test]
