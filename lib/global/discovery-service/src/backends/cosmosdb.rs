@@ -34,8 +34,7 @@ use azure_data_cosmos::diagnostics::DiagnosticsContext;
 use azure_data_cosmos::feed::FeedScope;
 use azure_data_cosmos::models::TimeToLive;
 use azure_data_cosmos::options::{
-    EndToEndOperationLatencyPolicy, ItemReadOptions, ItemWriteOptions, OperationOptions,
-    Precondition, QueryOptions, ReadConsistencyStrategy, Region,
+    EndToEndOperationLatencyPolicy, ItemWriteOptions, OperationOptions, Precondition, Region,
 };
 use azure_data_cosmos::{AccountReference, CosmosClient, CosmosError, Query, RoutingStrategy};
 use dynamo_global_common::PoolKey;
@@ -310,16 +309,6 @@ impl Container {
         )
     }
 
-    /// Reads see the latest write committed in the region they reach, not
-    /// only what this client has seen: a poll that returned an older item
-    /// than this replica already has would make watchers see the pool change
-    /// back and forth.
-    fn consistent() -> OperationOptions {
-        let mut operation = OperationOptions::default();
-        operation.read_consistency_strategy = Some(ReadConsistencyStrategy::LatestCommitted);
-        operation
-    }
-
     /// Every item in `partition`, page by page, and the region that served
     /// them: `None` if it is not known for a page, or pages came from
     /// different regions.
@@ -327,14 +316,19 @@ impl Container {
         &self,
         partition: &str,
     ) -> Result<(Vec<Value>, Option<String>), CosmosError> {
-        let mut options = QueryOptions::default();
-        options.operation = Self::consistent();
+        // Reads use the account's Session consistency: the client sends the
+        // session token of every write and read it has made, so a poll shows
+        // this replica's own writes and never an older item than one it has
+        // already read. Do not ask for `LatestCommitted`: the client then
+        // drops the session token, and a multi-region-write account was
+        // measured serving such reads from a single replica, which missed a
+        // write made 15 ms earlier one time in four.
         let mut pages = self
             .client
             .query_items::<Value>(
                 Query::from("SELECT * FROM c"),
                 FeedScope::partition(partition.to_owned()),
-                Some(options),
+                None,
             )
             .await?
             .into_pages();
@@ -357,12 +351,7 @@ impl Container {
         partition: &str,
         id: &str,
     ) -> Result<Option<(Value, Precondition)>, CosmosError> {
-        let options = ItemReadOptions::default().with_operation_options(Self::consistent());
-        match self
-            .client
-            .read_item(partition.to_owned(), id, Some(options))
-            .await
-        {
+        match self.client.read_item(partition.to_owned(), id, None).await {
             Ok(response) => {
                 // Cosmos DB sends an ETag with every item. Without one, the
                 // replace that follows fails its precondition, as after a

@@ -77,9 +77,19 @@ serves up to 10,000 RU/s, far above the expected scale (see "Cost").
 
 `register` is one upsert with no condition: the whole item is last writer
 wins, as with DynamoDB. A poll is `SELECT * FROM c` in the `pool` partition,
-paged, with `ReadConsistencyStrategy::LatestCommitted`, so it sees every write
-the region it reads committed before it began, whatever the account's
-default consistency. An item that does not decode is logged and skipped.
+paged, at the account's Session consistency: the client sends the session
+token of everything it has written and read, so a poll shows this replica's
+own writes and never an item older than one it has already read. Other
+replicas' writes show once they reach the replica set that serves the read,
+measured at 8 to 40 ms within one region. The account's default consistency
+must be Session (or Bounded Staleness or Strong). An item that does not
+decode is logged and skipped.
+
+Reads do not ask for `ReadConsistencyStrategy::LatestCommitted`. The client
+then drops its session token, and on a Session account with four write
+regions such reads cost no more than an eventual read and missed a write made
+15 ms earlier, in the same region, about one time in four: they lost
+read-your-writes and gained nothing.
 
 Router registration reads the replica's item, refuses it if the URL differs
 or the stored renewal is later than this one, and then creates it, or

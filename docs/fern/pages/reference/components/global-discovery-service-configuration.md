@@ -267,8 +267,9 @@ only pools written elsewhere. When the region that served a read is not known, e
 `written_in` gets the grace. A registration is one upsert without a condition; when another region
 takes it than the store last recorded, as after the account's write region moved, the item is written
 again with that region. Each replica reads the partition with one
-paginated query, at the latest committed version in the region it reads, every
-`--cosmos-poll-interval-secs`.
+paginated query, at the account's Session consistency, every `--cosmos-poll-interval-secs`, so it
+sees its own writes at once and other replicas' writes once replicated. The account's default
+consistency must be Session, Bounded Staleness or Strong.
 
 Router registrations use the partition `router`, with `id` set to `router-` and the BLAKE3 digest of the
 replica ID, and fields `replica`, `url`, `writer_region` (strings), `renewed_at_ms`, `lease_ms`, and `ttl`

@@ -34,9 +34,7 @@ use azure_core::credentials::{AccessToken, TokenCredential, TokenRequestOptions}
 use azure_core::time::OffsetDateTime;
 use azure_data_cosmos::clients::ContainerClient;
 use azure_data_cosmos::feed::FeedScope;
-use azure_data_cosmos::options::{
-    EndToEndOperationLatencyPolicy, OperationOptions, QueryOptions, ReadConsistencyStrategy, Region,
-};
+use azure_data_cosmos::options::{EndToEndOperationLatencyPolicy, OperationOptions, Region};
 use azure_data_cosmos::{AccountReference, CosmosClient, Query, RoutingStrategy};
 use azure_identity::DeveloperToolsCredential;
 use common::{conformance, find, lease, mocker, next_change};
@@ -122,6 +120,27 @@ fn fresh_prefix() -> String {
     format!("test-{nanos}-{}-", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Runs `attempt` until it succeeds, at most five times. Opening a client
+/// first fetches the account's properties from its global endpoint, and with
+/// several tests doing so at once that fetch sometimes fails in transport, as
+/// the service's own startup does and retries.
+async fn with_retries<T, E, F>(doing: &str, mut attempt: impl FnMut() -> F) -> T
+where
+    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    for _ in 1..5 {
+        match attempt().await {
+            Ok(value) => return value,
+            Err(error) => eprintln!("{doing}: {error}; retrying"),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    attempt()
+        .await
+        .unwrap_or_else(|error| panic!("{doing}: {error}"))
+}
+
 /// A container, a partition prefix of its own, a clock the test moves, and
 /// stores over them.
 struct Fixture {
@@ -143,22 +162,25 @@ impl Fixture {
         );
         config.partition_prefix = fresh_prefix();
         config.poll_interval = POLL;
-        let mut operation = OperationOptions::default();
-        operation.end_to_end_latency_policy =
-            Some(EndToEndOperationLatencyPolicy::new(Duration::from_secs(15)));
-        let client = CosmosClient::builder()
-            .with_default_operation_options(operation)
-            .build(
-                AccountReference::with_credential(account.endpoint.clone().into(), credential()),
-                RoutingStrategy::ProximityTo(Region::new(account.region.clone())),
-            )
-            .await
-            .unwrap();
-        let container = client
-            .database_client(account.database.clone())
-            .container_client(account.container.clone(), None)
-            .await
-            .unwrap();
+        let container = with_retries("open the container", || async {
+            let mut operation = OperationOptions::default();
+            operation.end_to_end_latency_policy =
+                Some(EndToEndOperationLatencyPolicy::new(Duration::from_secs(15)));
+            CosmosClient::builder()
+                .with_default_operation_options(operation)
+                .build(
+                    AccountReference::with_credential(
+                        account.endpoint.clone().into(),
+                        credential(),
+                    ),
+                    RoutingStrategy::ProximityTo(Region::new(account.region.clone())),
+                )
+                .await?
+                .database_client(account.database.clone())
+                .container_client(account.container.clone(), None)
+                .await
+        })
+        .await;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -194,18 +216,28 @@ impl Fixture {
         format!("{}{kind}", self.config.partition_prefix)
     }
 
-    /// Every item in this fixture's `kind` partition, as stored. The fixture
-    /// has its own client, which has no session token for the stores' writes,
-    /// so it asks for the latest committed items, as the stores do.
+    /// The items in this fixture's `kind` partition, read until there are
+    /// `count`, for at most five seconds: for writes from another client.
+    async fn raw_items_eventually(&self, kind: &str, count: usize) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let items = self.raw_items(kind).await;
+            if items.len() == count || tokio::time::Instant::now() > deadline {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Every item in this fixture's `kind` partition, as stored. The stores
+    /// share the fixture's client, so this read carries the session token of
+    /// their writes and shows them.
     async fn raw_items(&self, kind: &str) -> Vec<Value> {
-        let mut options = QueryOptions::default();
-        options.operation.read_consistency_strategy =
-            Some(ReadConsistencyStrategy::LatestCommitted);
         self.container
             .query_items::<Value>(
                 Query::from("SELECT * FROM c"),
                 FeedScope::partition(self.partition(kind)),
-                Some(options),
+                None,
             )
             .await
             .unwrap()
@@ -359,15 +391,20 @@ async fn an_item_that_does_not_decode_is_skipped() {
 async fn connect_checks_the_container() {
     let account = skip_without_cosmos!();
     let fixture = Fixture::new(&account).await;
-    let store =
+    let store = with_retries("connect", || {
         CosmosDbPoolStore::connect_with_credential(lease(), fixture.config.clone(), credential())
-            .await
-            .unwrap();
+    })
+    .await;
     let _ = store.register(mocker("checked", "m1")).await.unwrap();
-    // The check wrote only its own item, in a partition no list reads.
-    assert_eq!(fixture.raw_items("pool").await.len(), 1);
+    // The check wrote only its own item, in a partition no list reads. The
+    // store has a client of its own, and the fixture's client has no session
+    // token for its writes, so they show there only once replicated.
+    assert_eq!(fixture.raw_items_eventually("pool", 1).await.len(), 1);
+    assert_eq!(
+        fixture.raw_items_eventually("access-check", 1).await.len(),
+        1
+    );
     assert!(fixture.raw_items("router").await.is_empty());
-    assert_eq!(fixture.raw_items("access-check").await.len(), 1);
 
     let mut missing = fixture.config.clone();
     missing.container = format!("missing-{}", fresh_prefix());
