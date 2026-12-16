@@ -213,7 +213,7 @@ It covers single-choice aggregated requests with a positive effective output lim
 - `reply_tool_call()` is `None` until a choice finishes, which can be just after the terminal event, so keep the `progress()` handle. It stays `None` when the reply did not finish, for `/v1/completions`, with a Python chat processor, and outside the frontend process.
 - To reject, return a typed `DynamoError`. `ErrorClass::CapacityExhausted` gives HTTP 529, or 429 with `DYN_HTTP_OVERLOAD_STATUS_CODE=429`; `ErrorClass::RateLimited` gives 429.
 - Rows cover every eligible rank, including overloaded ones, in unspecified order. A group only selection supplies, such as `KV_COPY`, reads as `None`. The rows are a snapshot lent for the call; selection takes its own later and can pick another worker.
-- The factory receives a `RequestClassifierContext` with `block_size()` and `workers()`, the registered ranks as `WorkerInfo`, updated as registrations change. Each factory-created classifier owns its state, so frontend replicas do not share it.
+- The factory receives a `RequestClassifierContext` with `block_size()` and `workers()`, the registered ranks as `WorkerInfo`, updated as registrations change. `block_size()` can change when a disaggregated prefill worker set is replaced, so read it where you use it, not once in the factory. Each factory-created classifier owns its state, so frontend replicas do not share it.
 
 ### Sequence Hashes
 
@@ -244,6 +244,8 @@ Each eligible scheduling attempt, including retries, copies `8 * hashes.len()` b
 | `Responding` | The worker started responding. |
 | `Completed` | Release state; read final context tokens when available. |
 | `Aborted` | Release state after rejection, cancellation or failure. |
+
+In disaggregated serving, an event's `worker` is a prefill worker, including while a decode worker streams the response. The decode worker is not reported, and the `workers` view and a gate's targets are prefill workers. `Sent`, `Responding`, and `Completed` name the prefill worker that received the request. `Aborted` names the prefill worker that was selected, also when dispatch to it failed, and names none when the request failed before selection. No retry is classified again. A retry on a KV-routed prefill hop reports the prefill worker it is sent to. A retry that runs while the decode worker set has no prefill worker set to pair with, or while the prefill hop is not KV-routed, reports no worker of its own, and its final event names the prefill worker of the classified attempt.
 
 ## Testing Helpers
 
