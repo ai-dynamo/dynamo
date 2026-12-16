@@ -30,6 +30,7 @@ from dynamo.cpu_scheduler.driver import (
     NativeCommand,
     NativeExit,
     NativeSandbox,
+    NativeSnapshot,
     NativeTemplate,
     SandboxDriver,
 )
@@ -44,7 +45,7 @@ from dynamo.cpu_scheduler.types import (
 
 T = TypeVar("T")
 
-MARKER_PATH = "/tmp/dynamo-sandbox-conformance"
+MARKER_PATH = "/tmp/dynamo-cpu-scheduler-conformance"
 
 
 class ConformanceError(AssertionError):
@@ -100,6 +101,8 @@ class _Checker:
         await self._check_cancel(sandbox)
         sandbox = await self._check_pause(caps, sandbox)
         sandbox = await self._check_release(caps, sandbox)
+        if not (caps.suspend_pause or caps.suspend_release):
+            await self._expect_unsupported(self.driver.resume(sandbox), "resume")
         await self._check_snapshot(caps, template, sandbox)
         await self._check_destroy(sandbox)
 
@@ -189,14 +192,17 @@ class _Checker:
         task = asyncio.create_task(
             self._exec(sandbox, ["sleep", "300"], name, exec_id=exec_id)
         )
-        await asyncio.sleep(1.0)
-        _expect(not task.done(), name, "sleep 300 ended on its own")
-        await self._call(self.driver.cancel_exec(sandbox, exec_id), name)
         try:
-            await asyncio.wait_for(task, self.timeout_s)
-        except asyncio.TimeoutError:
-            task.cancel()
-            raise ConformanceError(f"{name}: the command still runs") from None
+            await asyncio.sleep(1.0)
+            _expect(not task.done(), name, "sleep 300 ended on its own")
+            await self._call(self.driver.cancel_exec(sandbox, exec_id), name)
+            done, _ = await asyncio.wait([task], timeout=self.timeout_s)
+            _expect(bool(done), name, "the command still runs")
+            task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         self.report.passed.append(name)
 
     async def _check_pause(
@@ -260,45 +266,64 @@ class _Checker:
     async def _check_snapshot(
         self, caps: Capabilities, template: NativeTemplate, sandbox: NativeSandbox
     ) -> None:
-        if not caps.snapshot:
+        snapshot: Optional[NativeSnapshot] = None
+        if caps.snapshot:
+            name = "snapshot"
+            await self._write_marker(sandbox, name)
+            snapshot = await self._call(self.driver.snapshot(sandbox), name)
+            _expect(isinstance(snapshot, NativeSnapshot), name, "not a NativeSnapshot")
+            _expect(
+                snapshot.fidelity == caps.snapshot_fidelity,
+                name,
+                f"fidelity {snapshot.fidelity}, advertised {caps.snapshot_fidelity}",
+            )
+            await self._expect_alive(sandbox, f"{name}: the source")
+            self.report.passed.append(name)
+        else:
             await self._expect_unsupported(self.driver.snapshot(sandbox), "snapshot")
-        if not caps.restore and caps.snapshot:
-            snapshot = await self._call(self.driver.snapshot(sandbox), "snapshot")
+        # An optional call the driver does not advertise must refuse even a
+        # snapshot it never made.
+        any_snapshot = snapshot or NativeSnapshot(
+            native_id=f"conformance-{uuid.uuid4().hex}",
+            fidelity=Fidelity.VOLUMES,
+            durable=False,
+        )
+        restored: Optional[NativeSandbox] = None
+        if not caps.restore:
             await self._expect_unsupported(
-                self.driver.restore(snapshot, template, {}), "restore"
+                self.driver.restore(any_snapshot, template, {}), "restore"
             )
+        elif snapshot is None:
+            self.report.skipped.append("restore (no snapshot call)")
+        else:
+            name = "restore"
+            restored = await self._call(
+                self.driver.restore(snapshot, template, {"dynamo.conformance": "1"}),
+                name,
+            )
+            _expect(isinstance(restored, NativeSandbox), name, "not a NativeSandbox")
+            self.sandboxes.append(restored)
+            _expect(
+                restored.native_id != sandbox.native_id,
+                name,
+                "restore reused the source",
+            )
+            await self._expect_alive(restored, name)
+            await self._expect_marker(restored, name)
+            self.report.passed.append(name)
         if not caps.delete_snapshot:
-            self.report.skipped.append("delete_snapshot")
-        if not (caps.snapshot and caps.restore):
-            if caps.snapshot:
-                self.report.passed.append("snapshot")
-            return
-        name = "snapshot and restore"
-        await self._write_marker(sandbox, name)
-        snapshot = await self._call(self.driver.snapshot(sandbox), name)
-        _expect(
-            snapshot.fidelity == caps.snapshot_fidelity,
-            name,
-            f"fidelity {snapshot.fidelity}, advertised {caps.snapshot_fidelity}",
-        )
-        await self._expect_alive(sandbox, f"{name}: the source")
-        restored = await self._call(
-            self.driver.restore(snapshot, template, {"dynamo.conformance": "1"}), name
-        )
-        self.sandboxes.append(restored)
-        _expect(
-            restored.native_id != sandbox.native_id, name, "restore reused the source"
-        )
-        await self._expect_alive(restored, name)
-        await self._expect_marker(restored, name)
-        self.report.passed.append(name)
-        if caps.delete_snapshot:
-            await self._call(self.driver.delete_snapshot(snapshot), "delete_snapshot")
-            await self._call(
-                self.driver.delete_snapshot(snapshot), "delete_snapshot (again)"
+            await self._expect_unsupported(
+                self.driver.delete_snapshot(any_snapshot), "delete_snapshot"
             )
-            self.report.passed.append("delete_snapshot")
-        await self._check_destroy(restored)
+        elif snapshot is None:
+            self.report.skipped.append("delete_snapshot (no snapshot call)")
+        else:
+            name = "delete_snapshot"
+            await self._call(self.driver.delete_snapshot(snapshot), name)
+            await self._call(self.driver.delete_snapshot(snapshot), f"{name} (again)")
+            self.report.passed.append(name)
+        if restored is not None:
+            await self._check_destroy(restored)
 
     async def _check_destroy(self, sandbox: NativeSandbox) -> None:
         name = "destroy"
@@ -385,12 +410,15 @@ class _Checker:
 
     async def _expect_unsupported(self, call: Awaitable[object], name: str) -> None:
         try:
-            await asyncio.wait_for(call, self.timeout_s)
-        except SandboxError as error:
+            await self._call(call, name)
+        except ConformanceError as error:
+            cause = error.__cause__
+            if not isinstance(cause, SandboxError):
+                raise
             _expect(
-                error.reason is ErrorReason.UNSUPPORTED,
+                cause.reason is ErrorReason.UNSUPPORTED,
                 name,
-                f"not advertised, but raised {error.reason.value}",
+                f"not advertised, but raised {cause.reason.value}",
             )
             self.report.skipped.append(name)
             return

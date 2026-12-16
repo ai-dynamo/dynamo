@@ -146,11 +146,13 @@ async def test_noop_driver_keeps_the_contract():
         "suspend pause",
         "suspend release",
         "suspend release, durable",
-        "snapshot and restore",
+        "snapshot",
+        "restore",
         "delete_snapshot",
         "destroy",
     ]
     assert driver.live == set()
+    assert driver.snapshots == set()
 
 
 async def test_optional_calls_default_to_unsupported():
@@ -160,7 +162,9 @@ async def test_optional_calls_default_to_unsupported():
         "cancel_exec (running command)",
         "suspend pause",
         "suspend release",
+        "resume",
         "snapshot",
+        "restore",
         "delete_snapshot",
     ]
     template = await driver.prepare_template(SPEC)
@@ -232,6 +236,40 @@ async def test_snapshot_must_name_its_fidelity():
 
     with pytest.raises(ConformanceError, match="without snapshot_fidelity"):
         await check_driver(NoFidelity({}), SPEC, runs_commands=False)
+
+
+async def test_a_snapshot_must_have_the_advertised_fidelity():
+    class SnapshotOnly(NoopDriver):
+        def capabilities(self):
+            caps = super().capabilities()
+            caps.restore = False
+            return caps
+
+        async def snapshot(self, sandbox):
+            snapshot = await super().snapshot(sandbox)
+            snapshot.fidelity = Fidelity.ROOTFS
+            return snapshot
+
+    with pytest.raises(ConformanceError, match="snapshot: fidelity"):
+        await check_driver(SnapshotOnly({}), SPEC, runs_commands=False)
+
+
+async def test_an_unadvertised_call_must_not_succeed():
+    class SilentDelete(MinimalDriver):
+        async def delete_snapshot(self, snapshot):
+            pass
+
+    with pytest.raises(ConformanceError, match="delete_snapshot: not advertised"):
+        await check_driver(SilentDelete({}), SPEC, runs_commands=False)
+
+
+async def test_an_unadvertised_call_must_raise_a_sandbox_error():
+    class Crashes(MinimalDriver):
+        async def snapshot(self, sandbox):
+            raise RuntimeError("no snapshots here")
+
+    with pytest.raises(ConformanceError, match="snapshot: raised RuntimeError"):
+        await check_driver(Crashes({}), SPEC, runs_commands=False)
 
 
 async def test_a_destroyed_sandbox_must_be_gone():
