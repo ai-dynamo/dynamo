@@ -36,7 +36,7 @@ The example manifests pull the Dynamo images from `nvcr.io/nvidia/ai-dynamo` and
 | Frontend image | `<engine>-runtime` | `dynamo-frontend` |
 | Worker `main` image | `nvcr.io/nvidia/ai-dynamo/<engine>-runtime` | Upstream engine image: `vllm/vllm-openai`, `lmsysorg/sglang`, or `nvcr.io/nvidia/tensorrt-llm/release` |
 | Worker `main` command | `python3 -m dynamo.<engine> ...` | The engine's native server with gRPC enabled (below) |
-| Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always` |
+| Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always`. If `runtime` uses a Dynamo runtime image instead, set `command: [python3, -m, dynamo.<engine>.sidecar]`: those images have no native sidecar executable |
 | Worker health probes | Dynamo system endpoint | Probes on `main` against the engine's gRPC health: `grpc` probes for vLLM and multinode TensorRT-LLM (`liveness`/`inference`); `exec` probes that call the engine's health RPC for SGLang and single-node TensorRT-LLM (see the example manifests) |
 
 The container names `main` and `runtime` turn on the operator's sidecar handling.
@@ -45,7 +45,7 @@ Engine commands, with gRPC on port 30001:
 
 | Engine | `main` command |
 |---|---|
-| vLLM | `vllm serve <model> --grpc-port 30001 --reasoning-parser none`, with `VLLM_USE_RUST_FRONTEND=1` set |
+| vLLM | `vllm serve <model> --grpc-port 30001`, with `VLLM_USE_RUST_FRONTEND=1` set; for `--reasoning-parser`, see [Where Flags Go](#where-flags-go) |
 | SGLang | `python3 -m sglang.launch_server --model-path <model> --grpc-port 30001 --incremental-streaming-output`, with `SGLANG_RUST_SERVER=1` set |
 | TensorRT-LLM | `python3 -m tensorrt_llm.commands.serve <model> --grpc --grpc-protocol openengine --port 30001` |
 
@@ -66,7 +66,76 @@ In-process workers take engine and Dynamo flags on one command line. With a side
 | Tool-call and reasoning parsers, namespace, endpoint types | Sidecar, as flags or `DYN_*` variables | `--dyn-tool-call-parser`, `--dyn-reasoning-parser`, `--endpoint-types` |
 | Routing and request migration | Frontend | `DYN_ROUTER_MODE=kv`, `--migration-limit` |
 
-Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engine's parser off (`--reasoning-parser none`) and set the Dynamo parser on the sidecar.
+Dynamo parses tool calls and reasoning in the frontend, so set the Dynamo parsers on the sidecar. With vLLM, choose the engine's `--reasoning-parser` by model and engine version:
+
+- **Reasoning model, engine on `vllm-proto` 0.6.0 or later:** keep vLLM's reasoning parser on by passing `--reasoning-parser <name>` with vLLM's parser name for the model. Under `vllm serve`, leaving the flag unset runs no parser, the same as `none`, and `vllm serve` does not accept `auto`. Also set `--dyn-reasoning-parser` on the sidecar. vLLM's parser decides when tool-call and structured-output grammars start, and Dynamo's parser fills `reasoning_content` and sends each request's thinking settings to vLLM. With `--reasoning-parser none`, grammars apply from the first generated token, and the sidecar rejects requests that set `max_thinking_tokens`. Parser names can differ between vLLM and Dynamo; see [Reasoning Parsing](../../use-cases/tool-calling-and-reasoning/reasoning-parsing.mdx).
+- **Engine older than `vllm-proto` 0.6.0:** start vLLM with `--reasoning-parser none`. If a Dynamo parser is set, the sidecar refuses to register an older engine that runs a reasoning parser. On these engines, grammars apply from the first generated token and thinking budgets are not available.
+- **Model that does not reason:** start vLLM with `--reasoning-parser none`.
+
+To find the `vllm-proto` version a vLLM release serves, see the [vLLM release notes](https://github.com/vllm-project/vllm/releases). [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions) lists the version built into each Dynamo sidecar.
+
+## Engine Metrics
+
+An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`, so the platform chart's `dynamo-worker` PodMonitor collects them with no extra setup. A sidecar does not, by design: the engine is a stock upstream server, so you scrape it the way you would without Dynamo. Port `9090` on `runtime` serves only Dynamo's own metrics, so the Dynamo Grafana dashboards keep working. Dashboards and alerts you built on engine metric names, such as `vllm:*` or `sglang:*`, go blank until you add the scrape below.
+
+| Engine | Metrics endpoint in gRPC mode |
+|---|---|
+| vLLM | `/metrics` on the engine's HTTP port (`--port`, default `8000`) |
+| SGLang | `/metrics` on the engine's HTTP port (`--port`), with `--enable-metrics` |
+| TensorRT-LLM | None: `--grpc` mode serves no metrics endpoint |
+
+Prometheus must reach that port from outside the pod. The example SGLang manifests bind `--host 127.0.0.1`, so change it to `0.0.0.0`; this also exposes the engine's HTTP API on the pod IP. For SGLang, add to `main`:
+
+```yaml
+args:
+- --host
+- 0.0.0.0
+- --port
+- "30000"
+- --enable-metrics
+ports:
+- name: engine-metrics
+  containerPort: 30000
+```
+
+Then add a PodMonitor for that port:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: dynamo-engine
+spec:
+  podMetricsEndpoints:
+  - port: engine-metrics
+    path: /metrics
+  selector:
+    matchExpressions:
+    - key: nvidia.com/dynamo-component-type
+      operator: In
+      values: [worker, decode, prefill]
+```
+
+For vLLM, the example manifests already bind `0.0.0.0`; declare port `8000` and use the same PodMonitor. See [PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart) for what the chart scrapes.
+
+## Model Files
+
+The sidecar loads the tokenizer and chat template itself. With a Hugging Face model ID, `runtime` downloads them with the `hf-token-secret` it already mounts. With a local path, such as a PVC or a custom tokenizer path, mount the volume into `runtime` too:
+
+- vLLM and SGLang: the sidecar opens the paths the engine reports, so mount the volume at the same path in both containers.
+- TensorRT-LLM: the sidecar reads its own `--model-path`, listed above. It must name the same model as the engine; mount any local path it uses into `runtime`.
+
+See [Shared Files Between Engine and Sidecar](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#shared-files-between-engine-and-sidecar).
+
+## Timeouts
+
+SGLang's native gRPC server has a deadline that in-process `dynamo.sglang` workers do not. It ends a stream with `DEADLINE_EXCEEDED` when the engine sends no output for `--grpc-response-timeout-secs` seconds, 300 by default. The wait for the first output counts, so time a request spends in SGLang's scheduler queues counts too. For a disaggregated prefill request, that is the wait for decode to reserve KV (prefill `#bootstrap-req`, decode `#prealloc-req` in SGLang's logs), prefill compute (`#queue-req`), and the KV transfer (`#inflight-req`, `#transfer-req`). In-process workers call SGLang's `Engine` API, which has no such deadline.
+
+If requests can queue for longer, for example at high concurrency or while long prompts warm the prefix cache, set the flag on every SGLang engine (`main`), prefill and decode: `--grpc-response-timeout-secs 3600`. SGLang's Rust server honors it from v1.0.0; v0.5.23 accepts the flag but keeps 300 seconds, so upgrade to raise it. vLLM's gRPC server has no such deadline. The frontend logs an expiry as `Generate: Stream chunk timed out (DeadlineExceeded)`. With request migration on, it retries the request, which runs prefill again.
+
+`DYN_TCP_REQUEST_TIMEOUT` on the frontend, 5 seconds by default, bounds the wait for a worker to accept a request on the TCP request plane. A worker accepts before its engine sees the request, in both modes, so engine queue time does not count toward it.
+
+Long queues can also hit timeouts that apply in both modes, so a load that already ran in-process has them set. SGLang's `--watchdog-timeout` and its disaggregation timeouts, `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` and `SGLANG_DISAGGREGATION_WAITING_TIMEOUT`, default to 300 s (see the [NIXL configuration reference](../../developer-guide/knowledge-base/modular-components/nixl/nixl-configuration-reference.md)). On the frontend, set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above the longest expected request (see [Frontend Configuration](../../reference/components/frontend-configuration.mdx)).
 
 ## Restart the Engine and Sidecar Together
 

@@ -126,9 +126,9 @@ impl RoutingHost {
     where
         Fut: Future<Output = Result<(WorkerSelection, Option<Hold>), Error>>,
     {
-        // Decode/aggregated routing owns the logical request's classifier.
-        // A retry can run prefill again with the same MigrationState; that hop
-        // must leave the parked decode lifecycle for the decode host to resume.
+        // Decode/aggregated routing owns its classifier lifecycle here.
+        // In disagg, PrefillRouter owns the lifecycle above Prefill/Decode,
+        // so RequestPhase::Prefill leaves migration_state untouched.
         match phase {
             RequestPhase::Prefill => return select().await,
             RequestPhase::Decode | RequestPhase::Aggregated => {}
@@ -685,7 +685,7 @@ impl RoutingHost {
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
-        let plan = self
+        let mut plan = self
             .plan_kv_route(
                 &request,
                 RequestPhase::Prefill,
@@ -693,6 +693,8 @@ impl RoutingHost {
                 CleanupBudget::default(),
             )
             .await?;
+        let backend_priority = plan.selection.backend_priority;
+        let policy_class = plan.selection.policy_class.take();
         let metadata = match prepare(&mut request, route_target(plan.worker())) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -706,6 +708,8 @@ impl RoutingHost {
             metadata,
             stream,
             booking,
+            backend_priority,
+            policy_class,
         })
     }
 }

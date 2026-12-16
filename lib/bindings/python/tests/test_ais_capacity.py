@@ -266,3 +266,37 @@ def test_canonical_capacity_forwards_scheduler_options(monkeypatch):
             },
         }
     ]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_resolved_capacity_skips_pin_verification(monkeypatch, resolved, pinned):
+    import aisim.capacity
+    from aisim_core.data.ensure import ensuring
+
+    from dynamo._internal import ais
+
+    resolver_calls = []
+    prepared = []
+
+    def resolve(config):
+        resolver_calls.append(config)
+        return dict(config)
+
+    def materialize(raw):
+        prepared.append(ensuring())
+        return {**raw, "num_gpu_blocks": 123}
+
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    if pinned:
+        monkeypatch.setenv("AISIM_DATA_LOCAL", "/pinned")
+    else:
+        monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.setattr(ais, "resolve_config_systems_paths", resolve)
+    monkeypatch.setattr(aisim.capacity, "materialize_aic_num_gpu_blocks", materialize)
+    config = {"model": "model", "system": "h200_sxm", "backend": "vllm"}
+    assert ais.estimate_canonical_num_gpu_blocks(config, resolved=resolved) == 123
+    assert len(resolver_calls) == (0 if resolved else 1)
+    # Only a verified environment pin skips best_available's own dataset lookup.
+    assert prepared == [resolved and pinned]
+    assert not ensuring()
