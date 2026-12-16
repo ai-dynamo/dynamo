@@ -37,7 +37,10 @@ use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
 use dynamo_model_card::router_config::RouterConfig as RsRouterConfig;
 use dynamo_preprocessor::request_envelope::RequestEnvelope;
-use dynamo_router_host::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
+use dynamo_router_host::session_affinity::{
+    DecodeSessionAffinityMode as RsDecodeSessionAffinityMode,
+    SessionAffinityMode as RsSessionAffinityMode,
+};
 use dynamo_scheduler::host::{
     RouterPrefillLoadModel as RsRouterPrefillLoadModel,
     TrackingHashAlgorithm as RsTrackingHashAlgorithm,
@@ -439,13 +442,14 @@ pub struct RouterConfig {
     active_prefill_tokens_threshold_frac: Option<f64>,
     session_affinity_ttl_secs: Option<u64>,
     session_affinity_mode: RsSessionAffinityMode,
+    decode_session_affinity_mode: Option<RsDecodeSessionAffinityMode>,
 }
 
 #[pymethods]
 impl RouterConfig {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (mode, config=None, active_decode_blocks_threshold=None, active_prefill_tokens_threshold=None, active_prefill_tokens_threshold_frac=None, enforce_disagg=false, session_affinity_ttl_secs=None, session_affinity_mode="hard"))]
+    #[pyo3(signature = (mode, config=None, active_decode_blocks_threshold=None, active_prefill_tokens_threshold=None, active_prefill_tokens_threshold_frac=None, enforce_disagg=false, session_affinity_ttl_secs=None, session_affinity_mode="hard", decode_session_affinity_mode=None))]
     pub fn new(
         mode: RouterMode,
         config: Option<KvRouterConfig>,
@@ -455,6 +459,7 @@ impl RouterConfig {
         enforce_disagg: bool,
         session_affinity_ttl_secs: Option<u64>,
         session_affinity_mode: &str,
+        decode_session_affinity_mode: Option<&str>,
     ) -> PyResult<Self> {
         if enforce_disagg {
             static WARN_ONCE: std::sync::Once = std::sync::Once::new();
@@ -475,6 +480,9 @@ impl RouterConfig {
         let session_affinity_mode = session_affinity_mode
             .parse()
             .map_err(PyValueError::new_err)?;
+        let decode_session_affinity_mode = decode_session_affinity_mode
+            .map(|value| value.parse().map_err(PyValueError::new_err))
+            .transpose()?;
         Ok(Self {
             router_mode: mode,
             kv_router_config: config.unwrap_or_default(),
@@ -483,6 +491,7 @@ impl RouterConfig {
             active_prefill_tokens_threshold_frac,
             session_affinity_ttl_secs,
             session_affinity_mode,
+            decode_session_affinity_mode,
         })
     }
 }
@@ -500,6 +509,7 @@ impl From<RouterConfig> for RsRouterConfig {
             enforce_disagg: false,
             session_affinity_ttl_secs: rc.session_affinity_ttl_secs,
             session_affinity_mode: rc.session_affinity_mode,
+            decode_session_affinity_mode: rc.decode_session_affinity_mode,
         }
     }
 }
