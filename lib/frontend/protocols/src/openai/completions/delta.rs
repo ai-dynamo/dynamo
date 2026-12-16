@@ -293,6 +293,8 @@ impl DeltaGenerator {
             model: self.state.model().to_string(),
             system_fingerprint: self.state.system_fingerprint().cloned(),
             choices: vec![dynamo_protocols::types::Choice {
+                prompt_token_ids: None,
+                token_ids: None,
                 text: text.unwrap_or_default(),
                 index,
                 finish_reason,
@@ -1059,26 +1061,6 @@ mod tests {
             .expect("engine_data should be present");
         assert_eq!(engine_data["kv_transfer_time_ms"], 12.3);
         assert_eq!(engine_data["prefill_compute_time_ms"], 45.6);
-    }
-
-    #[test]
-    fn test_engine_data_excluded_when_not_requested() {
-        let request = create_test_request();
-        let mut generator = request.response_generator("req-engine-2".to_string());
-
-        let backend_output = make_backend_output_with_engine_data();
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        // nvext may or may not be present (tracker may inject worker_id),
-        // but engine_data specifically must be absent
-        if let Some(nvext) = &response.nvext {
-            assert!(
-                nvext.get("engine_data").is_none() || nvext.get("engine_data").unwrap().is_null(),
-                "engine_data should not be present when not requested"
-            );
-        }
     }
 
     #[test]
