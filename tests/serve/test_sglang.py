@@ -1193,17 +1193,19 @@ sglang_configs = {
         directory=sglang_dir,
         script_name="diffusion_llada.sh",
         # diffusion_llada.sh forwards "$@"; 0.4 OOMs the sglang scheduler. At 0.7
-        # on an idle 80 GiB card, 30.3 GB of weights leave a 24.8 GB KV pool.
+        # on an idle 80 GiB card, 30.3 GiB of weights leave a 24.8 GiB KV pool.
         # SGLang counts whole-device free memory, so other tests' allocations
-        # during weight load shrink that pool; the VRAM markers below cap them.
+        # during weight load shrink that pool; profiled_vram_gib below is what
+        # limits how much the scheduler lets other tests on the card allocate.
         script_args=["--mem-fraction-static", "0.7"],
         marks=[
             # Text diffusion LM (not image/video), so component marker is core.
             pytest.mark.core,
             pytest.mark.gpu_1,
             pytest.mark.h100,
-            pytest.mark.profiled_vram_gib(56.0),
-            pytest.mark.requested_sglang_vram_gib(56.0),
+            # Peak measured on an idle A100 80 GB up to the first forward pass.
+            pytest.mark.profiled_vram_gib(56.5),
+            pytest.mark.requested_sglang_vram_gib(56.5),
             # 32-token H100 smoke runs ~135s; ~4.4x headroom for cold pulls.
             pytest.mark.timeout(600),
             pytest.mark.nightly,
