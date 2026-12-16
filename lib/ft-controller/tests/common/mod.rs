@@ -161,6 +161,14 @@ impl Default for Timing {
     }
 }
 
+pub fn recovery_timing() -> Timing {
+    Timing {
+        // Give fake workers time to check in when the test runner is busy.
+        checkin_timeout: Duration::from_secs(2),
+        ..Timing::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Healthy,
