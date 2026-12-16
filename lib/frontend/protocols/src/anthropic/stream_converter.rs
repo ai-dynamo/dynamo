@@ -40,6 +40,8 @@ pub struct AnthropicStreamConverter {
     published: AnthropicUsage,
     // Tool call tracking
     tool_call_states: Vec<ToolCallState>,
+    // Length of the contiguous prefix of emitted or rejected calls.
+    resolved_calls: usize,
     // The chat completion id, from the first chunk; `tool_use` ids derive from it.
     chat_id: String,
     // Content following a tool call waits for its block to be emitted.
@@ -105,6 +107,8 @@ struct PendingBlock {
     fragments: Vec<(String, AnthropicUsage)>,
 }
 
+type BufferedEvent = (&'static str, AnthropicStreamEvent, Option<AnthropicUsage>);
+
 struct ToolCallState {
     /// The backend's original tool call ID (e.g. `call_abc123`). Never emitted
     /// to the client; used only to determine that a real call has arrived.
@@ -148,6 +152,7 @@ impl AnthropicStreamConverter {
             saw_backend_usage: false,
             published: AnthropicUsage::default(),
             tool_call_states: Vec::new(),
+            resolved_calls: 0,
             chat_id: String::new(),
             pending_blocks: Vec::new(),
             tool_blocks_flushed: false,
@@ -208,7 +213,7 @@ impl AnthropicStreamConverter {
         }
 
         let state = &mut self.tool_call_states[tool_call_index];
-        if state.has_emitted || self.tool_blocks_flushed {
+        if tool_call_index < self.resolved_calls || state.has_emitted || self.tool_blocks_flushed {
             if !state.has_warned_late_arguments
                 && let Some(arguments) = tool_call
                     .function
@@ -257,14 +262,11 @@ impl AnthropicStreamConverter {
         }
     }
 
-    /// Drain tool calls and the content between them. Buffered deltas carry
-    /// the usage recorded with each fragment.
-    #[allow(clippy::type_complexity)]
-    fn drain_buffered_tool_events(
-        &mut self,
-        is_final: bool,
-    ) -> Vec<(&'static str, AnthropicStreamEvent, Option<AnthropicUsage>)> {
-        if self.tool_blocks_flushed {
+    /// Drain tool calls and the content between them.
+    fn drain_buffered_tool_events(&mut self, is_final: bool) -> Vec<BufferedEvent> {
+        if self.tool_blocks_flushed
+            || (!is_final && self.resolved_calls == self.tool_call_states.len())
+        {
             return Vec::new();
         }
         self.tool_blocks_flushed = is_final;
@@ -299,22 +301,29 @@ impl AnthropicStreamConverter {
             })
             .collect();
 
-        let mut emitted_count = 0;
-        for (call_index, tool_call) in self.tool_call_states.iter_mut().enumerate() {
-            if tool_call.has_emitted {
-                emitted_count += 1;
-                continue;
-            }
-            // A partial flush may skip an incomplete call, but must not send
-            // content that follows it until the call is emitted or dropped at EOF.
-            if !is_final
-                && emitted_count < call_index
-                && self
-                    .pending_blocks
-                    .first()
-                    .is_some_and(|block| block.after_calls <= call_index)
-            {
+        for (call_index, tool_call) in self
+            .tool_call_states
+            .iter_mut()
+            .enumerate()
+            .skip(self.resolved_calls)
+        {
+            let in_order = call_index == self.resolved_calls;
+            let before_call = self
+                .pending_blocks
+                .partition_point(|block| block.after_calls <= call_index);
+            if before_call > 0 && !in_order && !is_final {
+                // A later call cannot overtake content held behind an incomplete call.
                 break;
+            }
+            for block in self.pending_blocks.drain(..before_call) {
+                block.emit(block_index, &mut events, false);
+                block_index += 1;
+            }
+            if tool_call.has_emitted {
+                if in_order {
+                    self.resolved_calls += 1;
+                }
+                continue;
             }
             // Before the turn finishes, preserve call order and require parser evidence.
             if only_completed
@@ -344,13 +353,22 @@ impl AnthropicStreamConverter {
                 continue;
             }
             let parsed = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw);
-            // Keep an earlier incomplete call pending; it may still become valid.
-            if single_tool
-                && !is_final
-                && !raw.is_empty()
-                && parsed.as_ref().is_err_and(|error| error.is_eof())
-            {
-                break;
+            if !is_final && let Err(error) = &parsed {
+                // A length finish may arrive after parser completion. A malformed
+                // last member can still leave earlier members for EOF repair.
+                let may_repair = Some(call_index) == last_call
+                    && (truncated || self.stop_reason.is_none())
+                    && raw.trim_start().starts_with('{')
+                    && raw.contains(',');
+                if error.is_eof() {
+                    tool_call.needs_flush = false;
+                    if single_tool || only_completed {
+                        break;
+                    }
+                } else if in_order && !may_repair {
+                    self.resolved_calls += 1;
+                }
+                continue;
             }
             tool_call.needs_flush = false;
             let arguments_are_valid = if raw.is_empty() {
@@ -367,17 +385,8 @@ impl AnthropicStreamConverter {
                 .then(|| super::types::tool_use_input(&tool_call.name, &raw, true))
                 .flatten();
             if !arguments_are_valid && repaired_input.is_none() {
-                if only_completed {
-                    break;
-                }
                 continue;
             }
-            drain_pending_blocks(
-                &mut self.pending_blocks,
-                Some(call_index),
-                &mut block_index,
-                &mut events,
-            );
             let emitted_id = tool_use_id(
                 &self.chat_id,
                 &tool_call.backend_id,
@@ -437,7 +446,9 @@ impl AnthropicStreamConverter {
             ));
             block_index += 1;
             tool_call.has_emitted = true;
-            emitted_count += 1;
+            if in_order {
+                self.resolved_calls += 1;
+            }
             has_emitted = true;
         }
 
@@ -450,13 +461,22 @@ impl AnthropicStreamConverter {
             self.stop_reason = Some(AnthropicStopReason::EndTurn);
         }
 
-        if is_final {
-            drain_pending_blocks(
-                &mut self.pending_blocks,
-                None,
-                &mut block_index,
-                &mut events,
-            );
+        if single_tool && has_emitted {
+            // No later tool can emit or hold back content in single-tool mode.
+            self.tool_blocks_flushed = true;
+            self.resolved_calls = self.tool_call_states.len();
+        }
+        if is_final || self.resolved_calls == self.tool_call_states.len() {
+            // The last queued block can continue with the next live fragment.
+            let mut blocks = self.pending_blocks.drain(..).peekable();
+            while let Some(block) = blocks.next() {
+                let keep_open = !is_final && blocks.peek().is_none();
+                if keep_open {
+                    self.open_block = Some((block.kind, block_index));
+                }
+                block.emit(block_index, &mut events, keep_open);
+                block_index += 1;
+            }
         }
         self.next_block_index = block_index;
         events
@@ -673,7 +693,7 @@ impl AnthropicStreamConverter {
                 let Some(text) = fragment.filter(|text| !text.is_empty()) else {
                     continue;
                 };
-                if !self.tool_call_states.is_empty() {
+                if self.resolved_calls < self.tool_call_states.len() {
                     self.buffer_content(kind, text);
                     continue;
                 }
@@ -694,10 +714,13 @@ impl AnthropicStreamConverter {
             }
 
             if let Some(tool_calls) = &delta.tool_calls
-                && !tool_calls.is_empty()
+                && !self.tool_blocks_flushed
             {
-                self.close_block(events);
                 for tool_call in tool_calls {
+                    if self.open_block.is_some() && tool_call.index as usize >= self.resolved_calls
+                    {
+                        self.close_block(events);
+                    }
                     has_completed_tool |= self.record_tool_call(tool_call, &usage_snapshot);
                 }
             }
@@ -707,6 +730,7 @@ impl AnthropicStreamConverter {
         for completion in &chunk.tool_call_completion {
             if completion.choice_index == 0
                 && completion.complete
+                && completion.tool_index as usize >= self.resolved_calls
                 && let Some(call) = self
                     .tool_call_states
                     .get_mut(completion.tool_index as usize)
@@ -802,43 +826,28 @@ impl AnthropicStreamConverter {
     }
 }
 
-/// Emit the blocks that arrived before `before_call`, or all remaining blocks at EOF.
-#[allow(clippy::type_complexity)]
-fn drain_pending_blocks(
-    pending_blocks: &mut Vec<PendingBlock>,
-    before_call: Option<usize>,
-    block_index: &mut u32,
-    events: &mut Vec<(&'static str, AnthropicStreamEvent, Option<AnthropicUsage>)>,
-) {
-    let count = match before_call {
-        Some(call_index) => pending_blocks
-            .iter()
-            .take_while(|block| block.after_calls <= call_index)
-            .count(),
-        None => pending_blocks.len(),
-    };
-    for block in pending_blocks.drain(..count) {
-        let index = *block_index;
-        events.push(("content_block_start", block.kind.start(index), None));
-        // Keep the signature at this block's usage, even if later calls have arrived.
-        let signature = block.kind.signature(index).map(|event| {
-            let usage = block.fragments.last().map(|(_, usage)| usage.clone());
-            ("content_block_delta", event, usage)
-        });
-        for (fragment, usage) in block.fragments {
+impl PendingBlock {
+    fn emit(self, index: u32, events: &mut Vec<BufferedEvent>, keep_open: bool) {
+        events.push(("content_block_start", self.kind.start(index), None));
+        let signature_usage = self.fragments.last().map(|(_, usage)| usage.clone());
+        for (fragment, usage) in self.fragments {
             events.push((
                 "content_block_delta",
-                block.kind.delta(index, fragment),
+                self.kind.delta(index, fragment),
                 Some(usage),
             ));
         }
-        events.extend(signature);
+        if keep_open {
+            return;
+        }
+        if let Some(signature) = self.kind.signature(index) {
+            events.push(("content_block_delta", signature, signature_usage));
+        }
         events.push((
             "content_block_stop",
             AnthropicStreamEvent::ContentBlockStop { index },
             None,
         ));
-        *block_index += 1;
     }
 }
 
@@ -1020,7 +1029,6 @@ mod tests {
         chunk
     }
 
-    /// Read the same SSE stream as clients, excluding usage-only pings.
     #[derive(Debug)]
     struct TaggedEvent {
         event_type: String,
@@ -2994,6 +3002,136 @@ mod tests {
         .await;
     }
 
+    fn tool_completion(index: u32) -> NvCreateChatCompletionStreamResponse {
+        use crate::openai::chat_completions::ToolCallCompletion;
+
+        let mut chunk = text_chunk("");
+        chunk.inner.choices.clear();
+        chunk.tool_call_completion.push(ToolCallCompletion {
+            choice_index: 0,
+            tool_index: index,
+            complete: true,
+        });
+        chunk
+    }
+
+    #[tokio::test]
+    async fn parser_completion_releases_only_content_before_pending_call() {
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 0);
+        for chunk in [
+            tool_call_chunk(0, Some("a"), Some("list"), Some("{}")),
+            reasoning_chunk("Next."),
+            tool_call_chunk(1, Some("b"), Some("read"), Some("{}")),
+            text_chunk("Done."),
+        ] {
+            assert!(content_values(conv.process_chunk(&chunk)).await.is_empty());
+        }
+        let first = content_values(conv.process_chunk(&tool_completion(0))).await;
+        assert_eq!(block_types(&first), ["tool_use", "thinking"]);
+        assert_eq!(first[5]["delta"]["type"], "signature_delta");
+        let second = content_values(conv.process_chunk(&tool_completion(1))).await;
+        assert_eq!(second[0]["index"], 2);
+        assert_eq!(second[4]["delta"]["text"], "Done.");
+    }
+
+    #[tokio::test]
+    async fn suppressed_second_call_does_not_hold_live_text() {
+        let mut conv = AnthropicStreamConverter::with_context(
+            "test-model".into(),
+            0,
+            AnthropicContext {
+                disable_parallel_tool_use: true,
+                ..Default::default()
+            },
+        );
+        conv.process_chunk(&tool_call_chunk(0, Some("a"), Some("list"), Some("{}")));
+        conv.process_chunk(&tool_completion(0));
+        conv.process_chunk(&tool_call_chunk(1, Some("b"), Some("read"), None));
+        let text = content_values(conv.process_chunk(&text_chunk("Done."))).await;
+        assert_eq!(text.len(), 2);
+        assert_eq!(text[1]["delta"]["text"], "Done.");
+    }
+
+    #[test]
+    fn parser_completion_preserves_terminal_member_repair() {
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 0);
+        let call = tool_call_chunk(0, Some("a"), Some("read"), Some(r#"{"a":1,"b":!"#));
+        conv.process_chunk_tagged(&call);
+        assert!(conv.process_chunk_tagged(&tool_completion(0)).is_empty());
+        conv.process_chunk_tagged(&finish_chunk(FinishReason::Length));
+        assert_eq!(
+            streamed_tool_input(&conv.emit_end_events_tagged()),
+            r#"{"a":1}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_tool_releases_content_and_next_call_at_finish() {
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 0);
+        for chunk in [
+            tool_call_chunk(0, Some("a"), Some("invalid"), Some("[]")),
+            text_chunk("Next."),
+            tool_call_chunk(1, Some("b"), Some("read"), Some("{}")),
+        ] {
+            assert!(content_values(conv.process_chunk(&chunk)).await.is_empty());
+        }
+        let finish = finish_chunk(FinishReason::ToolCalls);
+        let values = content_values(conv.process_chunk(&finish)).await;
+        assert_eq!(block_types(&values), ["text", "tool_use"]);
+        assert_eq!(values[1]["delta"]["text"], "Next.");
+        assert_eq!(values[3]["content_block"]["name"], "read");
+        assert!(content_values(conv.process_chunk(&finish)).await.is_empty());
+        let tail = content_values(conv.process_chunk(&text_chunk("Done."))).await;
+        assert_eq!(tail[1]["delta"]["text"], "Done.");
+        assert_eq!(tail[1]["index"], 2);
+    }
+
+    #[rstest::rstest]
+    #[case::queued(true)]
+    #[case::live(false)]
+    #[tokio::test]
+    async fn parser_completion_releases_content_before_next_tool(#[case] queued: bool) {
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 0);
+        let first = tool_call_chunk(0, Some("a"), Some("list"), Some("{}"));
+        let mut events = conv.process_chunk(&first);
+        if queued {
+            events.extend(conv.process_chunk(&reasoning_chunk("Check")));
+        }
+        assert!(content_values(events).await.is_empty());
+
+        let mut values = content_values(conv.process_chunk(&tool_completion(0))).await;
+        assert_eq!(values[2]["type"], "content_block_stop");
+        if !queued {
+            assert_eq!(values.len(), 3);
+            values.extend(content_values(conv.process_chunk(&reasoning_chunk("Check"))).await);
+        }
+        assert_eq!(values.len(), 5);
+        assert_eq!(values[4]["delta"]["thinking"], "Check");
+
+        let more = content_values(conv.process_chunk(&reasoning_chunk(" again."))).await;
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0]["delta"]["thinking"], " again.");
+        values.extend(more);
+        let text = content_values(conv.process_chunk(&text_chunk("Reading."))).await;
+        assert_eq!(text[0]["delta"]["type"], "signature_delta");
+        assert_eq!(text[3]["delta"]["text"], "Reading.");
+        values.extend(text);
+
+        let second = tool_call_chunk(1, Some("b"), Some("read"), Some("{}"));
+        let stop = content_values(conv.process_chunk(&second)).await;
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0]["type"], "content_block_stop");
+        values.extend(stop);
+        let tool = content_values(conv.process_chunk(&tool_completion(1))).await;
+        assert_eq!(tool[0]["content_block"]["name"], "read");
+        values.extend(tool);
+        assert_eq!(
+            block_types(&values),
+            ["tool_use", "thinking", "text", "tool_use"]
+        );
+        assert_eq!(content_values(conv.emit_end_events()).await.len(), 2);
+    }
+
     #[tokio::test]
     async fn test_interleaved_thinking_waits_for_parameterless_tool() {
         assert_stream_blocks(
@@ -3330,7 +3468,7 @@ mod tests {
     fn test_suppressed_repeat_keeps_trace_id_alignment() {
         let mut conv = AnthropicStreamConverter::new("test-model".into(), 0);
 
-        // Non-object arguments: suppressed at the final drain.
+        // Rejected calls still count toward backend ID occurrences.
         conv.process_chunk_tagged(&tool_call_chunk(
             0,
             Some("call_1"),
