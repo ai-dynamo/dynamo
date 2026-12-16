@@ -142,7 +142,7 @@ python -m dynamo.indexer --port 8090 [--threads 4] [--block-size 16 --model-name
 | `--threads` | `4` | Number of indexer threads (1 = single-threaded, >1 = thread pool) |
 | `--workers` | (none) | Initial workers as `instance_id[:dp_rank]=zmq_address,...` pairs (dp_rank defaults to 0) |
 | `--engine-owned-mm-identity` | `false` | Enable [wide-pad exclusion](#multimodal-event-sources) for every initial `--workers` entry. Later HTTP registrations use their own field. |
-| `--mm-request-cache-scope` | `false` | Enable canonical routing IDs and span translation for initial `--workers` that meet the [routing-label prerequisites](../backends/sglang/multimodal.md#routing-labels). Later HTTP registrations use their own field. |
+| `--mm-request-cache-scope` | `false` | Enable canonical routing IDs and span translation for initial `--workers` that meet the [routing-label prerequisites](../backends/multimodal.mdx#routing-labels). Later HTTP registrations use their own field. |
 | `--idempotent-stores` | `false` | Do not count [repeated block stores](#repeated-block-stores) for every initial `--workers` entry. Set it for SGLang sources. Later HTTP registrations use their own field. |
 | `--model-name` | `default` | Model name for initial `--workers` |
 | `--routing-group` | `default` | Routing group for initial `--workers` |
@@ -257,7 +257,7 @@ curl -X POST http://localhost:8090/register \
 | `dp_rank` | no | `0` | Data parallel rank |
 | `replay_endpoint` | no | — | ZMQ ROUTER address for gap replay (e.g. `tcp://host:5560`) |
 | `engine_owned_mm_identity` | no | `false` | Boolean: enable [wide-pad exclusion](#multimodal-event-sources) for this source. |
-| `mm_request_cache_scope` | no | `false` | Boolean: enable canonical IDs and routing-label translation for a source meeting the [routing-label prerequisites](../backends/sglang/multimodal.md#routing-labels). |
+| `mm_request_cache_scope` | no | `false` | Boolean: enable canonical IDs and routing-label translation for a source meeting the [routing-label prerequisites](../backends/multimodal.mdx#routing-labels). |
 | `idempotent_stores` | no | `false` | Boolean: do not count [repeated block stores](#repeated-block-stores) for this source. Set it to `true` for SGLang sources. |
 | `additional_salt` | no | — | Per-tenant salt (Mooncake RFC #1403 `additionalsalt`, alias accepted). Currently parsed for forward compatibility — engines apply their own salting today. |
 
@@ -286,7 +286,7 @@ For initial `--workers`, the indexer's `--idempotent-stores` flag applies to eve
 
 #### Multimodal Event Sources
 
-For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer excludes media blocks and their descendants from predicted cache hits. For sources meeting the complete [routing-label and request-namespace contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true` to enable span translation and canonical IDs. This independent boolean defaults to `false`; wide-pad exclusion alone preserves native text IDs. Leave it `false` for text-only models and for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
+For direct sources using [wide-token SGLang builds](../backends/multimodal.mdx#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer excludes media blocks and their descendants from predicted cache hits. For sources meeting the complete [routing-label and request-namespace contract](../backends/multimodal.mdx#routing-labels), also set `mm_request_cache_scope: true` to enable span translation and canonical IDs. This independent boolean defaults to `false`; wide-pad exclusion alone preserves native text IDs. Leave it `false` for text-only models and for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
 
 ```bash
 curl -X POST http://localhost:8090/register \
@@ -588,56 +588,11 @@ address needs `DELETE /workers/{worker_id}` before the new `POST /workers`.
 
 ### Standalone Mode
 
-```mermaid
-graph TD
-    subgraph Workers
-        W1[Worker 1<br/>ZMQ PUB]
-        W2[Worker 2<br/>ZMQ PUB]
-    end
-
-    subgraph "Standalone Indexer (HTTP)"
-        REG[Worker Registry]
-        ZMQ[ZMQ SUB Listeners]
-        IDX["Indexer Map<br/>(model, routing group) → Radix Tree"]
-        HTTP[HTTP API<br/>/query /dump /register /health]
-    end
-
-    CLIENT[External Client]
-
-    W1 -->|ZMQ events| ZMQ
-    W2 -->|ZMQ events| ZMQ
-    CLIENT -->|POST /register| REG
-    REG -->|spawn listeners| ZMQ
-    ZMQ -->|apply events| IDX
-    CLIENT -->|POST /query, GET /dump| HTTP
-    HTTP -->|query| IDX
-
-    style W1 fill:#f3e5f5,stroke:#333,color:#333
-    style W2 fill:#f3e5f5,stroke:#333,color:#333
-    style IDX fill:#2e8b57,stroke:#333,color:#fff
-    style ZMQ fill:#2e8b57,stroke:#333,color:#fff
-    style REG fill:#2e8b57,stroke:#333,color:#fff
-    style HTTP fill:#2e8b57,stroke:#333,color:#fff
-    style CLIENT fill:#fff3e0,stroke:#333,color:#333
-```
+![Workers publish KV events from ZMQ PUB sockets. Inside the standalone indexer, ZMQ listeners receive the events and apply them to the indexer map, which keeps one radix tree per model and routing group. An external client registers workers with POST /register; the worker registry then starts a listener for each worker. The client queries cache overlap with POST /query and reads the tree with GET /dump through the HTTP API, which reads the indexer map.](../../../../../assets/img/router-standalone-indexer.svg)
 
 ### P2P Recovery Flow
 
-```mermaid
-sequenceDiagram
-    participant B as Replica B (new)
-    participant A as Replica A (healthy)
-    participant W as Workers (ZMQ PUB)
-
-    B->>W: Connect ZMQ SUB sockets
-    Note over B,W: 1s delay for peer tree to advance past connection point
-    B->>A: GET /dump
-    A-->>B: Radix tree snapshot + block sizes
-    Note over B: Apply dump events
-    Note over B: Unblock ZMQ listeners
-    B->>W: Start draining buffered events
-    Note over B: Ready to serve queries
-```
+![A new indexer replica B starts with peers configured. It connects its ZMQ SUB sockets to the workers and buffers their events (step 1), waits one second so the peer's tree has moved past that point, then requests GET /dump from healthy replica A (step 2). A returns a radix tree snapshot with block sizes (step 3). B applies the dump (step 4), then unblocks its listeners and applies the buffered events (step 5). B is then ready to serve queries.](../../../../../assets/img/router-indexer-peer-recovery.svg)
 
 ## See Also
 
