@@ -261,32 +261,23 @@ privileges.
 
 ### Hugging Face credentials
 
-For gated or private models, create or update the Kubernetes Secret `hf-token-secret`
-with key `HF_TOKEN` in the workload namespace. Use a read-only token scoped to the
-repositories the workload needs. Set `NAMESPACE` to the workload namespace and
-prepare a file containing the token without a trailing newline.
-
-```bash
-kubectl create secret generic hf-token-secret \
-  --namespace "$NAMESPACE" \
-  --from-file=HF_TOKEN=/path/to/token \
-  --dry-run=client -o yaml | kubectl apply -f -
-```
-
-For a hand-authored deployment, set `HF_TOKEN` on each container that downloads
-models, tokenizers, or simulation data. Reference the single Secret key so other
-keys stay out of the container environment. Set `optional: true` for workloads
-that can also run without credentials.
+For gated or private models, provide `hf-token-secret` in the workload namespace.
+Use a read-only token scoped to the repositories the workload needs.
 
 ```yaml
-env:
-  - name: HF_TOKEN
-    valueFrom:
-      secretKeyRef:
-        name: hf-token-secret
-        key: HF_TOKEN
-        optional: true
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hf-token-secret
+  namespace: inference
+type: Opaque
+stringData:
+  HF_TOKEN: "<your-read-only-token>"
 ```
+
+For a hand-authored deployment, use `env[].valueFrom.secretKeyRef` to expose only
+`HF_TOKEN` to containers that download models, tokenizers, or simulation data.
+Set `optional: true` for containers that can run without credentials.
 
 New [DGDR v1beta2 searches](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face)
 use this optional key reference in the AISimulate container and in generated
