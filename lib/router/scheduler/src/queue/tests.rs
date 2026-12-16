@@ -2005,7 +2005,11 @@ async fn exclusive_affinity_head_queues_on_the_gate_target_not_its_own() {
             PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs),
             None,
         );
-        assert!(queue.install_dispatch_gate(Arc::new(TargetGate(b))));
+        assert!(
+            queue
+                .install_dispatch_gate(Arc::new(TargetGate(b)))
+                .is_some()
+        );
         let (mut held, held_rx) = make_request("held", 48);
         held.pinned_worker = Some(full);
         queue.enqueue(held).await;
@@ -2050,7 +2054,10 @@ async fn capacity_change_does_not_re_ask_gate_held_lanes() {
         checks: AtomicUsize::new(0),
         recheck: OnceLock::new(),
     });
-    assert!(queue.install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>));
+    let recheck = queue
+        .install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>)
+        .expect("no gate is installed yet");
+    gate.attach(recheck.clone());
     for (request_id, session) in [("a1", "a"), ("b1", "b")] {
         let (mut request, _rx) = make_request(request_id, 256);
         in_session(&mut request, session);
@@ -2107,7 +2114,11 @@ async fn readiness_probe_preserves_a_nominated_lanes_hold_until_dispatch() {
 
     let (queue, slots) = make_queue(1, 16, 256, Some(0.5));
     let gate = Arc::new(Gate::default());
-    assert!(queue.install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>));
+    assert!(
+        queue
+            .install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>)
+            .is_some()
+    );
     let mut actor = actor_for_test(&queue, &slots);
     let (request, mut rx) = make_request("request", 16);
     let mut metadata = queue
@@ -2152,7 +2163,11 @@ impl DispatchGate for DeadlineGate {
 async fn cleanup_that_exposes_a_held_root_arms_its_gate_deadline() {
     let (queue, slots) = make_queue(1, 16, 256, Some(0.5));
     let gate = Arc::new(DeadlineGate(parking_lot::Mutex::new(None)));
-    assert!(queue.install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>));
+    assert!(
+        queue
+            .install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>)
+            .is_some()
+    );
     let mut actor = actor_for_test(&queue, &slots);
     let metadata = |request: &SchedulingRequest| {
         queue
@@ -2694,7 +2709,11 @@ async fn prepared_rows_are_rebuilt_when_the_gate_changes_an_exclusive_affinity_t
     let prepared_queue = make_prepared_queue_with(2, 1, true, Box::new(LeastLoaded));
     let queue = &prepared_queue.queue;
     let gate_target = WorkerWithDpRank::new(1, 0);
-    assert!(queue.install_dispatch_gate(Arc::new(TargetGate(gate_target))));
+    assert!(
+        queue
+            .install_dispatch_gate(Arc::new(TargetGate(gate_target)))
+            .is_some()
+    );
 
     // Preparation held only worker 0's rows. Both workers are idle, and the gate sends
     // the request to worker 1 in the turn it arrives.

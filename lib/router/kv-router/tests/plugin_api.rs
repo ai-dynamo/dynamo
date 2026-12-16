@@ -36,6 +36,7 @@ impl WorkerFilter for ContractPolicy {
         let _: Option<&SessionContext> = request.info().session_context();
         let _: Option<u32> = request.info().expected_output_tokens();
         let _: WorkerWithDpRank = candidate.worker();
+        let _: Option<u64> = candidate.info().max_num_seqs();
         let cache = candidate.cache().expect("requested cache inputs");
         Ok(cache.device_overlap_blocks() + cache.host_overlap_blocks() >= 0.0)
     }
@@ -157,6 +158,10 @@ fn plugins_resolve_through_the_registry() {
     let _: Box<dyn WorkerFilter> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerScorer> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerPicker> = Box::new(ContractPolicy);
+    let _: Box<dyn WorkerPicker> =
+        Box::new(SoftmaxPicker::new(0.0).with_request_temperature_override(false));
+    let _: Box<dyn WorkerPicker> = Box::new(SoftmaxPicker::with_seed(0.5, 42));
+    let _: Option<usize> = SoftmaxPicker::pick_index(&[], 0.0);
     let _: Box<dyn RequestClassifier> = Box::new(ContractClassifier);
 
     let mut registry = RouterPluginRegistry::default();

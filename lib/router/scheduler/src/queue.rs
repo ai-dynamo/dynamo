@@ -587,6 +587,9 @@ pub struct SchedulerQueue<
     actor_writes: Arc<AtomicU64>,
     load_maps: Arc<LoadMapPool>,
     dispatch_gate: Arc<OnceLock<Arc<dyn DispatchGate>>>,
+    /// The handle the dispatch gate wakes this queue through. Owned here so that the wake
+    /// ends with the queue.
+    dispatch_recheck: OnceLock<DispatchRecheck>,
     /// Wakes the actor for a full lane recheck, whether or not any class queues.
     actor_wake: Arc<CapacityUpdates>,
     #[allow(clippy::type_complexity)]
@@ -816,6 +819,7 @@ impl<
             actor_writes,
             load_maps,
             dispatch_gate,
+            dispatch_recheck: OnceLock::new(),
             actor_wake,
             _marker: PhantomData,
         }
@@ -833,18 +837,23 @@ impl<
             .is_ok()
     }
 
-    /// Install the request classifier's dispatch gate. Returns `false` when one is already
-    /// installed. The gate is asked about every queued head and receives a recheck handle that
-    /// wakes the actor to re-ask every blocked lane, the ones it holds included. A class with a
-    /// zero queue limit never queues, so its requests are admitted without asking the gate; the
-    /// classifier sees them at `Sent`.
-    pub(crate) fn install_dispatch_gate(&self, gate: Arc<dyn DispatchGate>) -> bool {
-        if self.dispatch_gate.set(Arc::clone(&gate)).is_err() {
-            return false;
+    /// Install the request classifier's dispatch gate. Returns `None` when one is already
+    /// installed. The gate is asked about every queued head. The returned recheck handle wakes
+    /// the actor to re-ask every blocked lane, the ones the gate holds included; the caller
+    /// connects it to the gate. A class with a zero queue limit never queues, so its requests
+    /// are admitted without asking the gate; the classifier sees them at `Sent`.
+    pub(crate) fn install_dispatch_gate(
+        &self,
+        gate: Arc<dyn DispatchGate>,
+    ) -> Option<&DispatchRecheck> {
+        if self.dispatch_gate.set(gate).is_err() {
+            return None;
         }
         let wake = Arc::clone(&self.actor_wake);
-        gate.attach(DispatchRecheck::new(Arc::new(move || wake.record_gate())));
-        true
+        Some(
+            self.dispatch_recheck
+                .get_or_init(|| DispatchRecheck::new(Arc::new(move || wake.record_gate()))),
+        )
     }
 
     /// Install per-candidate cost capture for admitted selections.
