@@ -320,3 +320,9 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
+
+# DO NOT MERGE. Temporary, for DIS-3712: build against the local integration
+# branch of ai-dynamo/frontend-crates until the dynamo-multimodal release with
+# these changes exists. A pin bump replaces this section.
+[patch.crates-io]
+dynamo-multimodal = { path = "../crates-integration/multimodal" }

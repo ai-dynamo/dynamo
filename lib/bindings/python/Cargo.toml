@@ -186,3 +186,7 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 inherits = "release"
 debug = true
 strip = false
+
+# DO NOT MERGE. Temporary, for DIS-3712: see the same section in the root Cargo.toml.
+[patch.crates-io]
+dynamo-multimodal = { path = "../../../../crates-integration/multimodal" }
