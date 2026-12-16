@@ -73,10 +73,11 @@ pub mod plugins;
 pub mod prefill_router;
 mod request_lease;
 pub mod role_routing;
+pub mod route_request;
 mod routing_host;
 pub(crate) use routing_host::hosted_picker;
 pub(crate) use routing_host::hosted_request;
-pub(crate) mod stage_router;
+pub mod stage_router;
 pub mod worker_set_target;
 
 pub mod lora_routing;
@@ -93,9 +94,11 @@ mod test_utils;
 pub use encoder_router::EncoderRouter;
 pub use managed::ManagedKvRouter;
 pub use prefill_router::PrefillRouter;
+pub use route_request::RouteRequest;
 pub use routing_host::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use routing_host::{
-    KvPushRouter, LlmDispatch, MultimodalCache, RoutingHost, RoutingHostBuilder,
+    KvPushRouter, LlmDispatch, MultimodalCache, RouteBooking, RoutePlan, RoutingHost,
+    RoutingHostBuilder,
 };
 
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
@@ -639,6 +642,7 @@ impl AdmittedBooking {
         (self.handle.commit(), self.demand)
     }
 
+    #[cfg(test)]
     pub(crate) async fn release(self) -> Result<(), SequenceError> {
         drop(self.demand);
         self.handle.release().await

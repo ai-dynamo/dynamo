@@ -9,6 +9,8 @@ use anyhow::Result;
 use dynamo_frontend_protocols::worker::llm_backend::PreprocessedRequest;
 use dynamo_runtime::{engine::AsyncEngineContext, pipeline::SingleIn};
 
+use crate::RouteRequest;
+
 /// One routing stage of a disaggregated request.
 ///
 /// A stage router answers three questions, each as a separate call:
@@ -27,13 +29,16 @@ use dynamo_runtime::{engine::AsyncEngineContext, pipeline::SingleIn};
 ///
 /// `PrefillRouter::generate` runs the prefill stage through these methods. A
 /// host that does not send requests itself, such as the inference-gateway
-/// EPP, can call `schedule` and `preview` and hand the result to the
-/// frontend.
+/// EPP, calls `schedule`, keeps the plan's booking, and hands the chosen
+/// worker to the frontend, which sends.
 ///
-/// The methods are native `async` trait methods, so no call boxes its future.
-/// That makes the trait unusable as `dyn StageRouter`; callers name the
-/// router type.
-pub(crate) trait StageRouter: Send + Sync {
+/// `schedule` reads the request through [`RouteRequest`], so such a host need
+/// not build a [`PreprocessedRequest`]. `preview` and `dispatch` take one.
+///
+/// The methods return `impl Future + Send` and are implemented with `async
+/// fn`, so no call boxes its future. That makes the trait unusable as
+/// `dyn StageRouter`; callers name the router type.
+pub trait StageRouter: Send + Sync {
     /// Where the stage runs for one request.
     type Plan: Send;
     /// What the next stage looks like for one request.
@@ -43,15 +48,17 @@ pub(crate) trait StageRouter: Send + Sync {
     type Dispatched: Send;
 
     /// Choose and book where this stage runs for `request`, the stage's own
-    /// request. A caller that does not dispatch the plan must give its
-    /// booking back through the plan type.
+    /// request. A caller that does not dispatch the plan keeps or gives back
+    /// its booking through the plan type.
     fn schedule(
         &self,
-        request: &SingleIn<PreprocessedRequest>,
+        request: &dyn RouteRequest,
     ) -> impl Future<Output = Result<Self::Plan>> + Send;
 
     /// Look at the next stage for the request this stage serves, without
-    /// dispatching anything.
+    /// dispatching anything. It takes the frontend's request: the prefill
+    /// stage's preview reads the request's encoder export, which a
+    /// [`RouteRequest`] does not carry.
     fn preview(
         &self,
         request: &SingleIn<PreprocessedRequest>,

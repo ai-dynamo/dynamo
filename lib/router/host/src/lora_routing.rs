@@ -13,15 +13,22 @@ use dynamo_scheduler::host::{KvSchedulerError, RequestEligibilityRefresh, Routin
 use dynamo_worker_selection::host::HostedWorkerPicker;
 
 use crate::{
-    hosted_request,
+    RouteRequest, hosted_request,
     lora_demand::{LoraDemand, LoraDemandLease},
 };
-use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::preprocessor::{PreprocessedRequest, RoutingHints};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 pub(crate) fn request_policy(request: &PreprocessedRequest) -> RequestPolicy {
-    let version = request.routing.as_ref().and_then(|routing| {
+    routing_policy(request.routing.as_ref())
+}
+
+/// The LoRA policy a request's routing hints imply. It reads only the hints,
+/// so a host that plans without the frontend's request, such as the Runtime
+/// EPP, gets the same answer.
+pub(crate) fn routing_policy(routing: Option<&RoutingHints>) -> RequestPolicy {
+    let version = routing.and_then(|routing| {
         routing.runtime_lora.lora_resolution_version.or_else(|| {
             (routing.runtime_lora.base_model_name.is_some()
                 || routing.runtime_lora.lora_source_uri.is_some())
@@ -37,6 +44,26 @@ pub(crate) fn allows_replay(request: &PreprocessedRequest) -> bool {
 
 pub(crate) fn requires_policy(request: &PreprocessedRequest) -> bool {
     request_policy(request).requires_candidate_policy()
+}
+
+/// The frontend's request, for the LoRA policies that read all of it. A host
+/// that plans without one, such as the Runtime EPP, cannot apply them: a
+/// request whose routing hints require them fails closed, and any other
+/// request plans without them.
+pub(crate) fn policy_request(
+    request: &dyn RouteRequest,
+) -> Result<Option<&PreprocessedRequest>, Error> {
+    match request.preprocessed() {
+        Some(request) => Ok(Some(request)),
+        None if routing_policy(request.routing_hints()).requires_candidate_policy() => {
+            Err(dynamo_runtime::error::DynamoError::builder()
+                .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
+                .message("runtime LoRA routing requires the frontend's preprocessed request")
+                .build()
+                .into())
+        }
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn counts_demand(request: &PreprocessedRequest) -> bool {
@@ -90,8 +117,11 @@ pub(crate) fn check_candidate_policy(
     Ok(())
 }
 
-pub(crate) fn check_stage(request: &PreprocessedRequest, stage: Stage) -> Result<(), Error> {
-    request_policy(request).check_stage(stage)?;
+/// Whether a request with these routing hints may run `stage`. It reads only
+/// the hints, so a host that plans without the frontend's request gets the
+/// same answer.
+pub(crate) fn check_stage(routing: Option<&RoutingHints>, stage: Stage) -> Result<(), Error> {
+    routing_policy(routing).check_stage(stage)?;
     Ok(())
 }
 
@@ -557,8 +587,8 @@ mod tests {
             assert!(requires_policy(&request));
             assert!(!counts_demand(&request));
             assert!(check_candidate_policy(&request, true).is_err());
-            assert!(check_stage(&request, Stage::Prefill).is_err());
-            assert!(check_stage(&request, Stage::Encoder).is_err());
+            assert!(check_stage(request.routing.as_ref(), Stage::Prefill).is_err());
+            assert!(check_stage(request.routing.as_ref(), Stage::Encoder).is_err());
         }
         request.routing = Some(complete.clone());
         assert!(check_candidate_policy(&request, true).is_ok());

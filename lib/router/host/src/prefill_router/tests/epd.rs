@@ -372,7 +372,7 @@ async fn active_prefill_binding_reads_do_not_wait_for_target_publication() {
                     request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
                 }
                 assert!(Arc::ptr_eq(
-                    &router.binding_for_request(&request).unwrap().unwrap(),
+                    &router.binding_for_request(Some(&request)).unwrap().unwrap(),
                     &binding
                 ));
             }
