@@ -784,9 +784,16 @@ mod tests {
         // An owned file that is already gone is still dropped from `owned_files`,
         // so `keep_alive` stops touching it.
         bucket.insert(&key, "value".into(), 0).await.unwrap();
-        std::fs::remove_file(bucket.p.join(key.url_safe().as_ref())).unwrap();
+        let path = bucket.p.join(key.url_safe().as_ref());
+        fs::remove_file(&path).unwrap();
         bucket.delete(&key).await.unwrap();
         assert!(bucket.owned_files.lock().is_empty());
+
+        fs::create_dir(path).unwrap();
+        assert!(matches!(
+            bucket.delete(&key).await,
+            Err(StoreError::FilesystemError(_))
+        ));
 
         cancel_token.cancel();
     }
