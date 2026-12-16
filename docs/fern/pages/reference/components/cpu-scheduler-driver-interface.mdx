@@ -1,0 +1,144 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: CPU Scheduler Driver Interface
+subtitle: The contract a driver implements so the CPU Scheduler can run agents' tool calls on a sandbox runtime
+---
+
+<Warning>
+`dynamo.cpu_scheduler` is experimental. The interface can change between releases.
+</Warning>
+
+Agents call tools, and many tools run commands: a test suite, a build, a search over a repository. The Dynamo CPU Scheduler runs those commands in sandboxes. A sandbox runtime, such as a container runtime, a user-space kernel or a microVM, plugs in through a driver: a Python class that implements `dynamo.cpu_scheduler.driver.SandboxDriver`, usually a thin adapter over the runtime's own API. The CPU Scheduler calls one driver per runtime.
+
+A driver only translates calls into the runtime's own operations. IDs, leases, deadlines, output caps, timing, notifications and the order of lifecycle steps belong to the CPU Scheduler, so every runtime behaves the same and a driver stays small. Each call is named after the CPU Scheduler operation it serves and takes the same arguments, with handles in place of IDs.
+
+This release ships the interface, a reference driver that runs nothing (`noop`) and conformance checks any driver can run against itself.
+
+## Loading a driver
+
+`load_driver(name, options)` takes the name of a built-in driver, or `module:Class` for a driver shipped outside Dynamo. `options` is a mapping the driver reads in its constructor.
+
+```python
+from dynamo.cpu_scheduler.driver import load_driver
+
+driver = load_driver("my_package.sandbox:MyDriver", {"state_dir": "/var/lib/my-runtime"})
+await driver.start()
+```
+
+## Calls
+
+Required calls are abstract. An optional call raises `SandboxError` with reason `unsupported` unless the driver overrides it and advertises it in `capabilities()`. The caller checks the capabilities before an optional call, so a driver never sees a call it did not advertise.
+
+### Lifecycle
+
+| Method | Kind | What it does |
+| --- | --- | --- |
+| `start()` | Optional, no-op by default | Prepares the driver once, before any other call: connects to the runtime, checks the host and clears what an earlier run left behind. |
+| `stop()` | Optional, no-op by default | Releases what the driver itself holds, such as connections and helper processes. The caller destroys its sandboxes first. |
+| `capabilities()` | Required | Returns the driver's `Capabilities`. |
+
+### Sandboxes
+
+| Method | Kind | What it does |
+| --- | --- | --- |
+| `prepare_template(spec)` | Required | Pulls and converts the image and warms whatever the first `create` would otherwise pay for. Idempotent per spec. Returns a `NativeTemplate`. |
+| `create(template, labels)` | Required | Starts a sandbox that accepts commands when the call returns. Returns a `NativeSandbox`. |
+| `destroy(sandbox)` | Required | Removes the sandbox. A missing sandbox is not an error, so a second call succeeds. Returns the runtime's own trace spans for it, if it keeps any. |
+| `is_alive(sandbox)` | Required | Whether the sandbox still exists. The caller asks after a call fails. |
+
+### Commands
+
+| Method | Kind | What it does |
+| --- | --- | --- |
+| `exec(sandbox, command)` | Required | Runs one `NativeCommand` and yields its output as `Chunk` events in the order written, then exactly one `NativeExit`, last. The command ends when its direct child exits. Closing the iterator before the exit kills the command's process group inside the sandbox. |
+| `cancel_exec(sandbox, exec_id)` | Required | Kills a running command's process group inside the sandbox. The caller uses it when its client cancels and at the command's deadline; `watchdog_s` is only the runtime's backstop. A command that already ended is not an error. |
+
+A command that runs and exits non-zero is a `NativeExit` with its exit code, never an error. `SandboxError` reports a call that failed, for example because the sandbox is gone.
+
+### Suspend and resume
+
+| Method | Kind | Capability | What it does |
+| --- | --- | --- | --- |
+| `suspend(sandbox, mode, durable)` | Optional | `suspend_pause`, `suspend_release`, `durable_suspend` | With `SuspendMode.PAUSE`, freezes the sandbox's processes, keeps their memory and returns `None`. With `SuspendMode.RELEASE`, captures the sandbox's state, frees its memory and CPU and returns the `NativeSnapshot` to resume from. With `durable`, that state survives the loss of the host. |
+| `resume(sandbox, snapshot)` | Optional | as above | Brings a suspended sandbox back: a paused one with no snapshot, a released one from the snapshot its `suspend` returned. Returns the sandbox's handle, which may be new, and the `Fidelity` restored (`None` after a pause). |
+
+### Snapshots
+
+| Method | Kind | Capability | What it does |
+| --- | --- | --- | --- |
+| `snapshot(sandbox)` | Optional | `snapshot` | Captures the sandbox's state and leaves the sandbox as it was. |
+| `restore(snapshot, template, labels)` | Optional | `restore` | Starts a new sandbox from a snapshot. |
+| `delete_snapshot(snapshot)` | Optional | `delete_snapshot` | Frees a snapshot's storage. A missing snapshot is not an error. |
+
+A fork of `n` sandboxes needs no call of its own: the caller takes one snapshot, restores it `n` times and deletes it.
+
+## Handles
+
+The caller keeps the handles a driver returns and passes them back; it maps them to its own public IDs. `native_id` is the runtime's own name for the object, and `data` is private to the driver.
+
+| Handle | Fields | Returned by |
+| --- | --- | --- |
+| `NativeTemplate` | `native_id`, `spec`, `effective_capabilities`, `data` | `prepare_template` |
+| `NativeSandbox` | `native_id`, `template`, `host`, `visible_cpus`, `data` | `create`, `restore`, `resume` |
+| `NativeSnapshot` | `native_id`, `fidelity`, `durable`, `locality`, `data` | `snapshot`, `suspend` with `RELEASE` |
+| `NativeCommand` | `exec_id`, `argv`, `cwd`, `env`, `stdin`, `watchdog_s`, `max_output_bytes`, `labels` | Passed to `exec` |
+| `Chunk`, `NativeExit` | `stream`, `data`; `exit_code`, `guest_run_s` | Yielded by `exec` |
+
+## Capabilities
+
+| Field | Meaning |
+| --- | --- |
+| `isolation` | `container`, `user_space_kernel`, `microvm` or `none` |
+| `suspend_pause` | `suspend` with `PAUSE` works |
+| `suspend_release` | `suspend` with `RELEASE` works; `release_fidelity` must then be set |
+| `release_fidelity` | What a released sandbox keeps: `volumes`, `rootfs` or `memory`, each including those before it |
+| `resume_on_other_host` | A released sandbox may come back on another host |
+| `durable_suspend` | A release can survive the loss of the host; requires `suspend_release` |
+| `snapshot`, `restore`, `delete_snapshot` | The snapshot calls of the same names work |
+| `snapshot_fidelity` | What a snapshot keeps, in the same levels as `release_fidelity`; must be set when `snapshot` is |
+| `exec_stdin_native` | The runtime passes stdin to a command itself |
+| `concurrent_execs` | A sandbox runs several commands at once |
+| `network_modes` | The `NetworkMode` values a template may ask for |
+| `cpu_limit_enforced`, `memory_limit_enforced` | The runtime enforces the template's shape |
+| `host_requirements` | What the host must offer, such as `kvm` |
+
+## Errors
+
+Drivers raise `SandboxError(reason, message)`. Any other exception from a driver is a bug in the driver.
+
+| Reason | Retryable | Meaning |
+| --- | --- | --- |
+| `capacity_exhausted` | Yes | No room for the sandbox now |
+| `conflict` | Yes | A concurrent call changed the object |
+| `runtime_unavailable` | Yes | The runtime did not answer or failed |
+| `too_large` | No | The request exceeds what the runtime can ever give |
+| `invalid_state` | No | The sandbox is not in a state that allows the call |
+| `sandbox_lost` | No | The sandbox no longer exists |
+| `template_not_ready` | No | The template is not prepared |
+| `not_found` | No | No such object |
+| `unsupported` | No | The driver does not offer the call |
+| `invalid_spec` | No | The request is malformed |
+
+## Conformance checks
+
+`dynamo.cpu_scheduler.conformance.check_driver` exercises every call a driver advertises and checks that each call it does not advertise raises `unsupported`. It raises `ConformanceError` at the first broken rule, names the check, and destroys what it created.
+
+```python
+from dynamo.cpu_scheduler.conformance import check_driver
+from dynamo.cpu_scheduler.types import TemplateSpec
+
+report = await check_driver(driver, TemplateSpec(image="python:3.12-slim"))
+print(report.passed, report.skipped)
+```
+
+With `runs_commands=True`, the default, the checks run real commands, so the image needs `sh`, `printf`, `cat` and `sleep` and a writable `/tmp`. They check output, stdin and exit codes, that `cancel_exec` ends a running command, and that a file written before a pause, a release (at `rootfs` fidelity or above) or a snapshot is still there afterwards. Pass `runs_commands=False` for a driver that runs nothing, such as `noop`.
+
+## Not yet in the interface
+
+These are planned and may change the interface:
+
+- `health()`, reporting whether the runtime can take work.
+- A stream of events a driver sends without being called: a sandbox died, the runtime stopped answering, and hints such as memory pressure or an idle sandbox.
+- Writing stdin to a running command and signalling it.
+- A copy-on-write clone of a running sandbox.
