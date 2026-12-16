@@ -103,6 +103,8 @@ base64 = { version = "0.22" }
 # zlib compression for NIXL metadata
 flate2 = { version = "1" }
 image = { version = "0.25", features = ["serde"] }
+# The video decoder probes for libvpx at model load (media-ffmpeg).
+libloading = "0.8"
 tokio-rayon = { version = "2" }
 ndarray = { version = "0.16" }
 
