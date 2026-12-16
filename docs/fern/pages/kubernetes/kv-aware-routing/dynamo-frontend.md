@@ -104,8 +104,10 @@ Most deployments should leave this at `1.0`. Lower it only when cache-rich worke
 
 ## Swap the Worker-Selection Policy
 
-The knobs above tune Dynamo's built-in cost model. To replace the worker-ranking step entirely, select
-one of the built-in worker-selection policies that ship with the Dynamo frontend. This needs
+The cache-overlap credit and prompt-side load weight above tune `dynamo-linear-cost-fn`. The default
+two-tier policy ignores them, except that a credit of `0.0` turns its cache inputs off. To run
+`dynamo-linear-cost-fn`, or to replace the worker-ranking step with another policy, select one of
+the built-in worker-selection policies that ship with the Dynamo frontend. This needs
 configuration only — no custom image. It applies to this Frontend topology; the standalone EPP in
 the [GAIE topology](gateway-api.mdx) links no policy catalog.
 

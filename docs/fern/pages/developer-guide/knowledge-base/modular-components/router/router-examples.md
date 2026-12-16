@@ -120,7 +120,7 @@ if __name__ == "__main__":
 
 | Field | Effect |
 |---|---|
-| `track_prefill_tokens` | Whether the request's prompt counts as prefill load, both when scoring workers and in the selected worker's tracked load. Set it to `False` when another worker already ran the prefill. |
+| `track_prefill_tokens` | Whether the request's prompt counts as prefill load in the selected worker's tracked load. `dynamo-linear-cost-fn` also reads it when scoring workers; the default policy does not score prefill load. Set it to `False` when another worker already ran the prefill. |
 | `assume_kv_reuse` | Whether active-block tracking counts the request's prefix blocks once when the same blocks are already active on the worker. Set it to `False` when the worker does not deduplicate those blocks, such as KV blocks transferred from a prefill worker. |
 
 For example, to select a decode worker for a request whose prompt was prefilled elsewhere:

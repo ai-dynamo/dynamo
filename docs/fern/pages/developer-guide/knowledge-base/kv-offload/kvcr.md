@@ -18,7 +18,7 @@ Reusing cache across workers needs a cluster-wide view to decide, and fast local
 
 Splitting the two lets the router decide early, when it schedules the request and before any data moves. Because the decision does not wait on a transfer, the router has room to weigh every worker, every tier, and every possible source, and makes a better scheduling decision than a worker that sees only its own cache. KVCR keeps no cluster-wide inventory of its own, and the router leaves local cache policy to KVCR. See [How KV Hints Work](kv-hints.md) for when hints are sent and how sources are chosen.
 
-By default the router credits only blocks a worker already holds; it does not choose a worker because that worker could fetch a prefix. To make fetchable blocks count, set `shared_cache_multiplier`; see [Tune Routing for KVCR](kvcr-routing-tuning.md).
+By default the router credits only blocks a worker already holds; it does not choose a worker because that worker could fetch a prefix. To make fetchable blocks count, select the `kvcr` policy and set its `shared_cache_multiplier`; see [Tune Routing for KVCR](kvcr-routing-tuning.md).
 
 ## Events and Hints
 
