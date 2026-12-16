@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::Context;
 use async_trait::async_trait;
 use dynamo_global_common::{PoolKey, RouterRegistration, RouterReplica, RouterReplicaId};
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use redis::{Client, Script};
+use dynamo_global_redis::Connection;
+use redis::{Client, RedisResult, Script};
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -96,12 +96,7 @@ impl RedisRegistrationStore {
             !namespace.trim().is_empty(),
             "Redis namespace must be nonempty"
         );
-        let connection = client.get_connection_manager_lazy(
-            ConnectionManagerConfig::new()
-                .set_connection_timeout(Some(IO_TIMEOUT))
-                .set_response_timeout(Some(IO_TIMEOUT))
-                .set_number_of_retries(0),
-        )?;
+        let connection = Arc::new(Connection::new(client, IO_TIMEOUT));
         let namespace = blake3::hash(namespace.as_bytes()).to_hex();
         let prefix = format!("dynamo:discovery:v1:{{{namespace}}}");
         Ok(Self {
@@ -123,7 +118,7 @@ impl RedisRegistrationStore {
 }
 
 struct Registry {
-    connection: ConnectionManager,
+    connection: Arc<Connection>,
     key: String,
     lease: Lease,
     poll_interval: Duration,
@@ -141,7 +136,7 @@ type Leased<T> = BTreeMap<String, (T, Instant)>;
 
 impl Registry {
     fn new(
-        connection: ConnectionManager,
+        connection: Arc<Connection>,
         key: String,
         lease: Lease,
         poll_interval: Duration,
@@ -175,9 +170,12 @@ impl Registry {
         if let Some((key, url)) = endpoint {
             write.key(key).arg(url).arg(millis(ROUTER_ID_RETENTION));
         }
-        let result = write
-            .invoke_async::<bool>(&mut self.connection.clone())
-            .await;
+        let result = async {
+            let (generation, mut connection) = self.connection.get().await?;
+            let result = write.invoke_async::<bool>(&mut connection).await;
+            self.connection.check(generation, result)
+        }
+        .await;
         match result {
             Ok(true) => Ok(self.lease),
             Ok(false) => Err(DiscoveryError::Rejected(
@@ -207,11 +205,12 @@ impl Registry {
         R: DeserializeOwned,
     {
         let started = Instant::now();
-        let result: redis::RedisResult<Vec<(String, Vec<u8>, u64)>> = self
-            .read
-            .key(&self.key)
-            .invoke_async(&mut self.connection.clone())
-            .await;
+        let result: RedisResult<Vec<(String, Vec<u8>, u64)>> = async {
+            let (generation, mut connection) = self.connection.get().await?;
+            let result = self.read.key(&self.key).invoke_async(&mut connection).await;
+            self.connection.check(generation, result)
+        }
+        .await;
         let rows = result
             .context("reading Redis registrations")
             .and_then(|rows| {
@@ -290,24 +289,40 @@ impl Registry {
                         (live, Completeness::Estimated)
                     }
                 };
-                for (field, (item, _)) in &previous {
-                    if !current.contains_key(field) {
-                        yield Ok(WatchEvent::Removed(key(item)));
-                    }
-                }
-                for (field, (item, _)) in &current {
-                    if previous.get(field).is_none_or(|(prior, _)| prior != item) {
-                        yield Ok(WatchEvent::Upserted(item.clone()));
-                    }
-                }
-                if current_completeness != completeness {
-                    yield Ok(WatchEvent::Resync(snapshot(&current, current_completeness)));
+                for event in changes(&previous, &current, completeness, current_completeness, key) {
+                    yield Ok(event);
                 }
                 previous = current;
                 completeness = current_completeness;
             }
         }))
     }
+}
+
+fn changes<T: Clone + PartialEq, K>(
+    previous: &Leased<T>,
+    current: &Leased<T>,
+    completeness: Completeness,
+    current_completeness: Completeness,
+    key: fn(&T) -> K,
+) -> Vec<WatchEvent<T, K>> {
+    // A Resync replaces all earlier state. Sent alone, it keeps a reader from
+    // seeing a complete list with a removal applied before the completeness changes.
+    if current_completeness != completeness {
+        return vec![WatchEvent::Resync(snapshot(current, current_completeness))];
+    }
+    let mut events = Vec::new();
+    for (field, (item, _)) in previous {
+        if !current.contains_key(field) {
+            events.push(WatchEvent::Removed(key(item)));
+        }
+    }
+    for (field, (item, _)) in current {
+        if previous.get(field).is_none_or(|(prior, _)| prior != item) {
+            events.push(WatchEvent::Upserted(item.clone()));
+        }
+    }
+    events
 }
 
 fn snapshot<T: Clone>(rows: &Leased<T>, completeness: Completeness) -> Snapshot<T> {
@@ -404,17 +419,86 @@ impl Directory<RouterReplica, RouterReplicaId> for RedisRegistrationStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use dynamo_global_common::PoolLocation;
+    use dynamo_global_redis::testing::{Plan, StandIn};
     use futures::StreamExt;
 
     use super::*;
+
+    #[test]
+    fn a_completeness_change_sends_only_the_resync() {
+        let now = Instant::now();
+        let previous: Leased<u32> =
+            BTreeMap::from([("gone".into(), (1, now)), ("kept".into(), (2, now))]);
+        let current: Leased<u32> = BTreeMap::from([("kept".into(), (2, now))]);
+
+        let events = changes(
+            &previous,
+            &current,
+            Completeness::Exact,
+            Completeness::Estimated,
+            |item| *item,
+        );
+        assert!(
+            matches!(events.as_slice(), [WatchEvent::Resync(snapshot)]
+                if snapshot.items == [2] && snapshot.completeness == Completeness::Estimated),
+            "{events:?}"
+        );
+        let events = changes(
+            &previous,
+            &current,
+            Completeness::Estimated,
+            Completeness::Estimated,
+            |item| *item,
+        );
+        assert!(
+            matches!(events.as_slice(), [WatchEvent::Removed(1)]),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovers_after_a_rejected_setup_and_keeps_the_connection_on_command_errors() {
+        let server = StandIn::start(Plan {
+            refuse_auth: 1,
+            refuse_select: 2,
+            ..Plan::default()
+        })
+        .await;
+        let store = RedisRegistrationStore::new(
+            &server.url,
+            "namespace",
+            Lease::new(30, 60).unwrap(),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        let pools: &dyn Directory<PoolListing, PoolKey> = &store;
+        let routers: &dyn Directory<RouterReplica, RouterReplicaId> = &store;
+
+        // One store recovers from a refused AUTH, then from a refused SELECT.
+        let refused = format!("{:?}", pools.list().await.err());
+        assert!(refused.contains("WRONGPASS"), "{refused}");
+        let refused = format!("{:?}", routers.list().await.err());
+        assert!(refused.contains("refused to switch database"), "{refused}");
+        assert!(pools.list().await.is_ok());
+        assert!(routers.list().await.is_ok());
+        assert_eq!(server.accepted(), 3);
+
+        // A command error keeps the connection.
+        server.fail_next.store(true, Ordering::SeqCst);
+        assert!(pools.list().await.is_err());
+        assert!(pools.list().await.is_ok());
+        assert_eq!(server.accepted(), 3);
+    }
 
     #[tokio::test]
     #[ignore = "requires a local Redis 7.4+ server (GLOBAL_ROUTER_TEST_REDIS_URL)"]
     async fn replicas_share_registrations_watches_and_router_endpoint_fencing() {
         let url = std::env::var("GLOBAL_ROUTER_TEST_REDIS_URL").unwrap();
         let namespace = uuid::Uuid::new_v4().to_string();
-        let lease = Lease::new(1, 2).unwrap();
+        let lease = Lease::new(30, 60).unwrap();
         let a = RedisRegistrationStore::new(&url, &namespace, lease, Duration::from_millis(20))
             .unwrap();
         let b = RedisRegistrationStore::new(&url, &namespace, lease, Duration::from_millis(20))
@@ -482,9 +566,18 @@ mod tests {
             Err(DiscoveryError::Rejected(_))
         ));
 
-        tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(a.register(registration.clone()).await.unwrap(), lease);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        // Leases end through Redis, so no assertion depends on sleep timing.
+        let (_, mut redis) = a.pools.connection.get().await.unwrap();
+        let expire = |key: &str, field: &str| {
+            let mut cmd = redis::cmd("HPEXPIRE");
+            cmd.arg(key).arg(0).arg("FIELDS").arg(1).arg(field);
+            cmd
+        };
+        expire(&a.routers.key, &conflicting.replica)
+            .exec_async(&mut redis)
+            .await
+            .unwrap();
         assert!(router_directory.list().await.unwrap().items.is_empty());
         assert!(matches!(
             b.register_router(conflicting).await,
@@ -492,6 +585,13 @@ mod tests {
         ));
         assert_eq!(pool_directory.list().await.unwrap().items.len(), 1);
 
+        expire(
+            &a.pools.key,
+            &serde_json::to_string(&registration.key).unwrap(),
+        )
+        .exec_async(&mut redis)
+        .await
+        .unwrap();
         let removed = tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(event) = watch.next().await {
                 if let WatchEvent::Removed(key) = event.unwrap() {

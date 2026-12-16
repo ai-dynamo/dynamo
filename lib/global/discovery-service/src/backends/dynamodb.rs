@@ -254,6 +254,12 @@ struct Seen {
     lease_until_ms: u64,
 }
 
+/// A `Resync` replaces all earlier state. Sent alone, it keeps a watcher from
+/// applying a removal while it still holds the view as complete.
+fn resync_or(events: Vec<PoolEvent>, resync: Option<PoolEvent>) -> Vec<PoolEvent> {
+    resync.map_or(events, |resync| vec![resync])
+}
+
 impl Watched {
     fn snapshot(&self) -> Option<Snapshot<PoolListing>> {
         let pools = self.pools.as_ref()?;
@@ -329,6 +335,25 @@ impl Watched {
         }
         self.exact = exact;
         self.snapshot().map(WatchEvent::Resync)
+    }
+
+    /// The events of one poll with the completeness it read.
+    fn poll_events(
+        &mut self,
+        live: HashMap<PoolKey, Seen>,
+        began: u64,
+        completeness: Completeness,
+    ) -> Vec<PoolEvent> {
+        let events = self.apply_poll(live, began);
+        // After the poll's changes, so a `Resync` holds the new view.
+        resync_or(events, self.set_completeness(completeness))
+    }
+
+    /// The events after a failed poll: lapsed pools drop out, and the view
+    /// is no longer complete.
+    fn outage_events(&mut self, now_ms: u64) -> Vec<PoolEvent> {
+        let events = self.expire(now_ms);
+        resync_or(events, self.set_completeness(Completeness::Estimated))
     }
 
     /// Drops the pools whose leases have lapsed at `now_ms`, with a `Removed`
@@ -716,10 +741,7 @@ impl Shared {
             _ if on_trust => Completeness::Estimated,
             completeness => completeness,
         };
-        let mut events = watched.apply_poll(live, began);
-        // After the poll's changes, so a `Resync` holds the new view.
-        events.extend(watched.set_completeness(completeness));
-        for event in events {
+        for event in watched.poll_events(live, began, completeness) {
             // No subscribers is not an error.
             let _ = self.events.send(event);
         }
@@ -737,10 +759,7 @@ impl Shared {
     /// or confirm a pool while the table cannot be reached.
     fn outage(&self) {
         let now_ms = self.clock.now_ms();
-        let mut watched = self.lock();
-        let mut events = watched.expire(now_ms);
-        events.extend(watched.set_completeness(Completeness::Estimated));
-        for event in events {
+        for event in self.lock().outage_events(now_ms) {
             // No subscribers is not an error.
             let _ = self.events.send(event);
         }
@@ -1035,6 +1054,48 @@ mod tests {
         let listed: Vec<_> = watched.snapshot().unwrap().items;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].key, key("b"));
+    }
+
+    /// A `Resync` replaces all earlier state. When the completeness changes,
+    /// it is the only event, so no watcher applies a removal while it still
+    /// holds the view as complete.
+    #[test]
+    fn a_completeness_change_sends_only_the_resync() {
+        let only_resync = |events: Vec<PoolEvent>, completeness, keys: &[&str]| match &events[..] {
+            [WatchEvent::Resync(snapshot)] => {
+                assert_eq!(snapshot.completeness, completeness);
+                let listed: HashSet<_> =
+                    snapshot.items.iter().map(|item| item.key.clone()).collect();
+                assert_eq!(listed, keys.iter().map(|dgd| key(dgd)).collect());
+            }
+            other => panic!("expected only a Resync, got {other:?}"),
+        };
+
+        // A poll that drops a pool and turns the view estimated.
+        let mut watched = Watched::default();
+        let _ = watched.poll_events(polled(&[("a", "m1"), ("b", "m1")]), 0, Completeness::Exact);
+        only_resync(
+            watched.poll_events(polled(&[("a", "m1")]), 0, Completeness::Estimated),
+            Completeness::Estimated,
+            &["a"],
+        );
+        // Without a completeness change, the per-pool events stay.
+        assert_eq!(
+            described(&watched.poll_events(polled(&[]), 0, Completeness::Estimated)),
+            set(&["-a"])
+        );
+
+        // An outage that drops a lapsed pool from a complete view.
+        let mut watched = Watched::default();
+        let mut view = polled(&[("a", "m1"), ("b", "m1")]);
+        view.get_mut(&key("a")).unwrap().live_until_ms = 17_000;
+        view.get_mut(&key("b")).unwrap().live_until_ms = 30_000;
+        let _ = watched.poll_events(view, 0, Completeness::Exact);
+        only_resync(
+            watched.outage_events(17_001),
+            Completeness::Estimated,
+            &["b"],
+        );
     }
 
     #[test]

@@ -354,7 +354,14 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let mut command = Args::command();
+    parse_command(Args::command(), args)
+}
+
+fn parse_command<I, T>(mut command: clap::Command, args: I) -> Result<Args, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
     let matches = command.try_get_matches_from_mut(args)?;
     let parsed = Args::from_arg_matches(&matches)?;
     let refused = match parsed.pool_discovery {
@@ -870,7 +877,9 @@ mod tests {
 
     #[test]
     fn redis_requires_a_url_and_valid_poll_interval() {
-        assert!(parse_args(["gds", "--registration-storage=redis"]).is_err());
+        // A DYN_GLOBAL_DISCOVERY_REDIS_URL in the runner must not supply the missing URL.
+        let without_env_url = Args::command().mut_arg("redis_url", |arg| arg.env(None));
+        assert!(parse_command(without_env_url, ["gds", "--registration-storage=redis"]).is_err());
         let args = parse_args([
             "gds",
             "--registration-storage=redis",

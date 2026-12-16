@@ -420,7 +420,28 @@ async fn shutdown_signal() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::{CommandFactory, FromArgMatches};
+
     use super::*;
+
+    /// Parses as the binary does, without the environment sources, so a
+    /// `DYN_GLOBAL_*` variable in the runner cannot supply a flag a test omits.
+    fn parse<I, T>(args: I) -> Result<Args, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let mut command = Args::command();
+        let bound: Vec<_> = command
+            .get_arguments()
+            .filter(|arg| arg.get_env().is_some())
+            .map(|arg| arg.get_id().clone())
+            .collect();
+        for id in bound {
+            command = command.mut_arg(id, |arg| arg.env(None));
+        }
+        Args::from_arg_matches(&command.try_get_matches_from(args)?)
+    }
 
     #[test]
     fn parses_model_paths_and_multiple_frontends() {
@@ -459,20 +480,20 @@ mod tests {
 
         let pool = "--pool=ohio/dynamo/blue=qwen@http://blue:8000";
         let affinity = ["global-frontend", pool, "--router-policy", "affinity"];
-        assert!(Args::try_parse_from(affinity).is_err());
-        let args = Args::try_parse_from([&affinity[..], &["--region", "ohio"]].concat()).unwrap();
+        assert!(parse(affinity).is_err());
+        let args = parse([&affinity[..], &["--region", "ohio"]].concat()).unwrap();
         assert_eq!(args.router_policy, RouterPolicy::Affinity);
-        let args = Args::try_parse_from(["global-frontend", pool]).unwrap();
+        let args = parse(["global-frontend", pool]).unwrap();
         assert_eq!(args.router_policy, RouterPolicy::RoundRobin);
     }
 
     #[test]
     fn the_overload_status_code_is_an_error_status() {
         let pool = "--pool=ohio/dynamo/blue=qwen@http://blue:8000";
-        let args = Args::try_parse_from(["global-frontend", pool]).unwrap();
+        let args = parse(["global-frontend", pool]).unwrap();
         assert_eq!(args.overload_status_code, 529);
         let status = |code| {
-            Args::try_parse_from(["global-frontend", pool, "--overload-status-code", code])
+            parse(["global-frontend", pool, "--overload-status-code", code])
                 .map(|args| args.overload_status_code)
         };
         assert_eq!(status("429").unwrap(), 429);
@@ -496,27 +517,24 @@ mod tests {
             "--router-advertise-url",
             "http://10.0.0.1:50051",
         ];
-        assert!(Args::try_parse_from([base.as_slice(), registration.as_slice()].concat()).is_ok());
-        assert!(Args::try_parse_from([base.as_slice(), &registration[..2]].concat()).is_err());
-        assert!(Args::try_parse_from([base.as_slice(), &registration[2..]].concat()).is_err());
-        assert!(Args::try_parse_from([&base[..1], registration.as_slice()].concat()).is_err());
+        assert!(parse([base.as_slice(), registration.as_slice()].concat()).is_ok());
+        assert!(parse([base.as_slice(), &registration[..2]].concat()).is_err());
+        assert!(parse([base.as_slice(), &registration[2..]].concat()).is_err());
+        assert!(parse([&base[..1], registration.as_slice()].concat()).is_err());
     }
 
     #[test]
     fn requires_a_pool() {
-        assert!(Args::try_parse_from(["global-frontend"]).is_err());
+        assert!(parse(["global-frontend"]).is_err());
         let discovery = [
             "global-frontend",
             "--global-discovery-url",
             "http://discovery:8080",
         ];
-        assert!(Args::try_parse_from(discovery).is_err());
+        assert!(parse(discovery).is_err());
+        assert!(parse([&discovery[..], &["--relay-view-port", "50051"]].concat()).is_ok());
         assert!(
-            Args::try_parse_from([&discovery[..], &["--relay-view-port", "50051"]].concat())
-                .is_ok()
-        );
-        assert!(
-            Args::try_parse_from(
+            parse(
                 [
                     &discovery[..],
                     &[
@@ -543,9 +561,9 @@ mod tests {
         ];
         let url = ["--affinity-redis-url=redis://localhost"];
         let scope = ["--affinity-scope=production"];
-        assert!(Args::try_parse_from([&base[..], &url].concat()).is_err());
-        assert!(Args::try_parse_from([&base[..], &scope].concat()).is_err());
-        let args = Args::try_parse_from([&base[..], &url, &scope].concat()).unwrap();
+        assert!(parse([&base[..], &url].concat()).is_err());
+        assert!(parse([&base[..], &scope].concat()).is_err());
+        let args = parse([&base[..], &url, &scope].concat()).unwrap();
         assert!(args.affinity.validate(true).is_ok());
         assert!(args.affinity.validate(false).is_err());
     }
@@ -559,13 +577,9 @@ mod tests {
             "--region=east",
             "--affinity-store=dynamodb",
         ];
-        assert!(Args::try_parse_from(base).is_err());
-        assert!(
-            Args::try_parse_from([&base[..], &["--affinity-ddb-table=sessions"]].concat()).is_err()
-        );
-        assert!(
-            Args::try_parse_from([&base[..], &["--affinity-scope=production"]].concat()).is_err()
-        );
+        assert!(parse(base).is_err());
+        assert!(parse([&base[..], &["--affinity-ddb-table=sessions"]].concat()).is_err());
+        assert!(parse([&base[..], &["--affinity-scope=production"]].concat()).is_err());
         let complete = [
             &base[..],
             &[
@@ -577,12 +591,8 @@ mod tests {
             ],
         ]
         .concat();
-        assert!(Args::try_parse_from(&complete).is_ok());
-        assert!(
-            Args::try_parse_from([&complete[..], &["--affinity-timeout-ms=0"]].concat()).is_err()
-        );
-        assert!(
-            Args::try_parse_from([&complete[..], &["--session-idle-secs=0"]].concat()).is_err()
-        );
+        assert!(parse(&complete).is_ok());
+        assert!(parse([&complete[..], &["--affinity-timeout-ms=0"]].concat()).is_err());
+        assert!(parse([&complete[..], &["--session-idle-secs=0"]].concat()).is_err());
     }
 }
