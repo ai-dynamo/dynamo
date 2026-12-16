@@ -887,6 +887,7 @@ fn opens_json_value(text: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn starts_bare_json(content: &str) -> bool {
     matches!(content.trim_start().as_bytes().first(), Some(b'[' | b'{'))
 }
@@ -1200,10 +1201,10 @@ fn first_reasoning_marker_outside_call(
         (!parser.has_pending_native_tool_call()).then_some(at)
     };
     let marker = if quote_aware
-        && !entry
+        && entry
             .descriptor
             .native_tool_call_marker
-            .is_some_and(|marker| first_unquoted_marker_position(content, marker).is_some())
+            .is_none_or(|marker| first_unquoted_marker_position(content, marker).is_none())
     {
         scan_unquoted_markers(content, &markers, &mut inspect)
     } else {
