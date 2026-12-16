@@ -52,10 +52,31 @@ fn is_worker_overloaded(err: &(dyn std::error::Error + 'static)) -> bool {
     worker_overload(err).is_some()
 }
 
+/// Whether a disaggregated KV-transfer failure (`RetryHint::KvTransferFailed`)
+/// appears anywhere in an error chain.
+///
+/// A decode worker emits this hint when it cannot load the KV cache staged by
+/// its prefill peer. Even when a pre-stream rejection wraps the failure in
+/// `CannotConnect`, the reporting decode worker is healthy; the prefill hop
+/// inhibits the prefill peer instead.
+pub fn is_kv_transfer_failed(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.retry_hint() == Some(crate::error::RetryHint::KvTransferFailed)
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 /// Check if an error chain indicates the worker should be reported as down.
 ///
-/// Never for a chain that carries a worker's overload, whatever wraps it: see
-/// [`is_worker_overloaded`].
+/// Never for a chain that carries a worker's overload or a peer's KV-transfer
+/// failure, whatever wraps it: see [`is_worker_overloaded`] and
+/// [`is_kv_transfer_failed`].
 pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     const INHIBITED: &[ErrorType] = &[
         ErrorType::CannotConnect,
@@ -74,6 +95,7 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     // Pre-stream request rejections can carry an outer CannotConnect wrapper.
     // A `Conflict` is a worker refusing a request id it is still serving.
     !is_worker_overloaded(err)
+        && !is_kv_transfer_failed(err)
         && match_error_chain(
             err,
             INHIBITED,
@@ -113,6 +135,19 @@ where
     T: Data + Serialize,
     U: Data + for<'de> Deserialize<'de> + MaybeError,
 {
+    /// Report an instance down on this router's client when fault detection is
+    /// enabled, matching [`Self::wrap_with_fault_detection`].
+    ///
+    /// As with direct transport failures, [`Client::report_instance_down`](crate::component::Client::report_instance_down)
+    /// removes the instance until the client's next periodic reconciliation
+    /// pass or discovery update rather than tracking a per-report expiry.
+    pub fn report_instance_down_if_enabled(&self, instance_id: u64) {
+        if !self.fault_detection_enabled {
+            return;
+        }
+        self.client.report_instance_down(instance_id);
+    }
+
     /// Reject early if the selected worker is overloaded and fault detection
     /// is enabled. The request_id is only used for the debug-level "checked
     /// worker overload state" trace; pass an empty string from callers that
@@ -677,5 +712,36 @@ mod tests {
                 "unexpected route classification for {error_type:?}: {error}"
             );
         }
+    }
+
+    /// A disaggregated decode worker emits `RetryHint::KvTransferFailed` when it
+    /// cannot load the KV cache staged by its prefill peer. That failure must
+    /// never inhibit the reporting decode worker, even when the request plane
+    /// wraps a pre-stream rejection in `ErrorType::CannotConnect`.
+    #[test]
+    fn kv_transfer_failure_never_inhibits_the_reporting_decode_worker() {
+        use crate::{
+            error::RetryHint,
+            pipeline::network::{
+                StreamPrologueError, egress::addressed_router::pre_stream_failure_error,
+            },
+        };
+
+        let kv_transfer_failed = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message("decode could not load the prefill worker's KV cache")
+            .retry_hint(RetryHint::KvTransferFailed)
+            .build();
+        assert!(!is_inhibited(&kv_transfer_failed));
+
+        let pre_stream = pre_stream_failure_error(StreamPrologueError::new(
+            "Generate Error",
+            kv_transfer_failed,
+        ));
+        assert_eq!(pre_stream.error_type(), ErrorType::CannotConnect);
+        assert!(
+            !is_inhibited(&pre_stream),
+            "a pre-stream KV-transfer failure belongs to the prefill peer, not the decode worker"
+        );
     }
 }

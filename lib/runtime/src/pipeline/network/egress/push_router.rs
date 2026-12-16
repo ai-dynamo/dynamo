@@ -28,6 +28,7 @@ mod test_support;
 mod transport;
 mod watchers;
 
+pub use fault_detection::is_kv_transfer_failed;
 pub use pinned_route::PinnedRoute;
 
 use fault_detection::{response_inactivity_timeout, response_stream_establish_timeout};

@@ -681,10 +681,7 @@ impl RoutingHost {
                 {
                     hold.invalidate();
                 }
-                let typed_error = error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<DynamoError>().cloned());
-                guard.record_migration_failure(typed_error);
+                guard.record_migration_failure(super::typed_migration_error(&error));
                 if !crate::migration::is_migratable(error.as_ref())
                     || !guard.release_for_retry().await
                 {

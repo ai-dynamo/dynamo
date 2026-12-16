@@ -22,6 +22,14 @@ use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 /// response in `engine_data`. Prefill reports no tokens and fails on backend
 /// errors, since decode would never start.
 pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoError> {
+    inspect_with_decode(response, is_prefill, false)
+}
+
+pub(crate) fn inspect_with_decode(
+    response: Value,
+    is_prefill: bool,
+    is_decode: bool,
+) -> Result<Inspected, DynamoError> {
     let prefill = is_prefill;
     let token_ids = match response.get("output_ids") {
         Some(ids) if !prefill => Vec::<u32>::deserialize(ids).map_err(|error| {
@@ -50,6 +58,11 @@ pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoErr
             .unwrap_or(default)
             .to_string()
     };
+    if let Some(finish) = finish
+        && let Some(error) = crate::protocol::kv_transfer_error(finish, is_decode)
+    {
+        return Err(error);
+    }
     let mut output = match (response.get("error"), finish) {
         (Some(error), _) => LLMEngineOutput::error(message(error, "SGLang generation failed")),
         (None, Some(finish)) if prefill => match finish.get("type").and_then(Value::as_str) {
@@ -129,6 +142,50 @@ mod tests {
     use dynamo_backend_common::error::ErrorType;
     use dynamo_frontend_protocols::worker::FinishReason;
     use serde_json::json;
+
+    #[test]
+    fn transfer_abort_migrates_only_disaggregated_decode() {
+        use dynamo_runtime::error::RetryHint;
+        for (is_decode, status, message, migrates) in [
+            (
+                true,
+                500,
+                "Decode transfer failed for request rank=0 rid=req",
+                true,
+            ),
+            (
+                false,
+                500,
+                "Decode transfer failed for request rank=0 rid=req",
+                false,
+            ),
+            (
+                true,
+                400,
+                "Decode transfer failed for request rank=0 rid=req",
+                false,
+            ),
+            (true, 500, "Grammar compiler failed internally", false),
+        ] {
+            let response = json!({"meta_info": {"finish_reason": {
+                "type": "abort", "status_code": status, "message": message,
+            }}});
+            let result = inspect_with_decode(response, false, is_decode);
+            if migrates {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.error_type(),
+                    ErrorType::Backend(BackendError::Disconnected)
+                );
+                assert_eq!(error.retry_hint(), Some(RetryHint::KvTransferFailed));
+            } else {
+                assert!(matches!(
+                    result.unwrap().output.finish_reason,
+                    Some(FinishReason::Error(_))
+                ));
+            }
+        }
+    }
 
     #[test]
     fn native_output_moves_expert_payload_into_envelope() {

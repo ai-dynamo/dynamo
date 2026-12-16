@@ -87,6 +87,21 @@ pub(crate) fn is_cancelled(error: &Error) -> bool {
     match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[])
 }
 
+pub(super) fn typed_migration_error(error: &Error) -> Option<DynamoError> {
+    let mut first = None;
+    for cause in error.chain() {
+        if let Some(typed) = cause.downcast_ref::<DynamoError>() {
+            if typed.retry_hint().is_some() {
+                return Some(typed.clone());
+            }
+            if first.is_none() {
+                first = Some(typed.clone());
+            }
+        }
+    }
+    first
+}
+
 fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     error.chain().find_map(|cause| {
         let error = cause.downcast_ref::<KvSchedulerError>()?;
@@ -409,6 +424,10 @@ impl RoutingHost {
             .available_instance_ids()
             .map(|ids| ids.as_ref().clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn report_worker_down(&self, worker_id: u64) {
+        self.inner.report_instance_down_if_enabled(worker_id);
     }
 
     #[cfg(test)]
