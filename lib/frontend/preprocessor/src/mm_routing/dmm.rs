@@ -19,7 +19,7 @@ use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
     ExpansionPart, MediaMetadata, MmFamilyProcessor, Segment, TextEncoder, TokenLayout,
 };
-use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
+use dynamo_multimodal::registry::{MediaTokenIds, ProcessorSpec, spec_from_model_dir};
 
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::{EncodeSegment, Encoding, traits::Tokenizer};
@@ -73,11 +73,12 @@ impl ImageRoutingProcessor {
         let spec = spec_from_model_dir(model_dir).with_context(|| {
             format!("mm-routing: no dynamo-multimodal image planner for model_id={model_id:?}")
         })?;
-        let image_token_id = TokenIdType::try_from(spec.model_facts()?.token_ids.image)
+        let token_ids = spec.model_facts()?.token_ids;
+        let image_token_id = TokenIdType::try_from(token_ids.image)
             .context("mm-routing: image token id is negative")?;
         let markers = match &spec {
             ProcessorSpec::NemotronVl(spec) if is_nano_omni_vllm(spec) => {
-                nemotron_markers(spec).to_vec()
+                nemotron_markers(&token_ids)?.to_vec()
             }
             _ => Vec::new(),
         };
@@ -260,12 +261,15 @@ fn is_nano_omni_vllm(spec: &NemotronVlSpec) -> bool {
 
 /// dynamo-multimodal reads these ids from tokenizer.json's added_tokens, but the
 /// tokenizers library keeps the vocab id when the two disagree.
-fn nemotron_markers(spec: &NemotronVlSpec) -> [(&'static str, i32); 3] {
-    [
-        ("<image>", spec.image_token_id),
-        ("<img>", spec.image_start_token_id),
-        ("</img>", spec.image_end_token_id),
-    ]
+fn nemotron_markers(token_ids: &MediaTokenIds) -> Result<[(&'static str, i32); 3]> {
+    let (Some(image_start), Some(image_end)) = (token_ids.image_start, token_ids.image_end) else {
+        bail!("mm-routing: dynamo-multimodal names no <img> and </img> ids for this checkpoint");
+    };
+    Ok([
+        ("<image>", token_ids.image),
+        ("<img>", image_start),
+        ("</img>", image_end),
+    ])
 }
 
 fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<()> {
@@ -316,21 +320,29 @@ pub(super) struct DmmQwenVideo {
 
 impl DmmQwenVideo {
     pub(super) fn try_new(model_dir: &Path) -> Result<Self> {
-        let ProcessorSpec::QwenVl(spec) = spec_from_model_dir(model_dir)
-            .context("mm-routing: failed to resolve the Qwen video processor configuration")?
-        else {
+        let spec = spec_from_model_dir(model_dir)
+            .context("mm-routing: failed to resolve the Qwen video processor configuration")?;
+        let token_ids = spec.model_facts().map(|facts| facts.token_ids);
+        let ProcessorSpec::QwenVl(spec) = spec else {
             bail!("mm-routing: config.json does not resolve to a Qwen-VL processor");
         };
-        let video = spec.video.as_ref().context(
+        let token_ids = token_ids?;
+        // The facts name a video id only when the spec holds a video processor.
+        let video_token_id = token_ids.video.context(
             "mm-routing: dynamo-multimodal resolves no Qwen video processor for this checkpoint",
         )?;
+        // A spec with a video processor always names both wrappers: the two
+        // read the same `config.json` keys.
+        let wrapper = |id: Option<i32>| {
+            id.context("mm-routing: dynamo-multimodal names no Qwen vision wrapper token id")
+        };
         let token_id = |id: i32| {
             TokenIdType::try_from(id).context("mm-routing: Qwen video token id is negative")
         };
         Ok(Self {
-            video_token_id: token_id(video.video_token_id)?,
-            vision_start_token_id: token_id(video.vision_start_token_id)?,
-            vision_end_token_id: token_id(video.vision_end_token_id)?,
+            video_token_id: token_id(video_token_id)?,
+            vision_start_token_id: token_id(wrapper(token_ids.image_start)?)?,
+            vision_end_token_id: token_id(wrapper(token_ids.image_end)?)?,
             processor: Box::new(QwenVlProcessor::new(spec)?),
         })
     }
@@ -375,16 +387,18 @@ impl DmmNemotronVideo {
         tokenizer: Arc<dyn Tokenizer>,
         pruning_rate: f64,
     ) -> Result<Self> {
-        let ProcessorSpec::NemotronVl(mut spec) = spec_from_model_dir(model_dir)
-            .context("mm-routing: failed to resolve the Nemotron video processor configuration")?
-        else {
+        let spec = spec_from_model_dir(model_dir)
+            .context("mm-routing: failed to resolve the Nemotron video processor configuration")?;
+        let token_ids = spec.model_facts().map(|facts| facts.token_ids);
+        let ProcessorSpec::NemotronVl(mut spec) = spec else {
             bail!("mm-routing: config.json does not resolve to a Nemotron Nano Omni processor");
         };
         anyhow::ensure!(
             is_nano_omni_vllm(&spec),
             "mm-routing: config.json does not resolve to a Nemotron Nano Omni processor"
         );
-        check_markers(&nemotron_markers(&spec), tokenizer.as_ref())?;
+        let token_ids = token_ids?;
+        check_markers(&nemotron_markers(&token_ids)?, tokenizer.as_ref())?;
         let video = spec.video.as_mut().context(
             "mm-routing: dynamo-multimodal resolves no Nemotron video processor for this checkpoint",
         )?;
@@ -403,7 +417,7 @@ impl DmmNemotronVideo {
         let target_tokens = encode(&format!("{}\n", video.placeholder))?;
         let trailing_tokens = encode("\n")?;
         Ok(Self {
-            image_token_id: TokenIdType::try_from(spec.image_token_id)
+            image_token_id: TokenIdType::try_from(token_ids.image)
                 .context("mm-routing: Nemotron image token id is negative")?,
             processor: Box::new(NemotronVlProcessor::new(spec)?),
             target_tokens,
