@@ -28,7 +28,9 @@ pub use crate::selection::core::{
     SelectionPartition, SelectionRun, SelectionScheduler, SessionBinding,
 };
 pub use crate::selection::ingress::{KvEventIngress, LocalIndexIngress};
-pub use crate::selection::input::{PromptRequest, PromptView};
+pub use crate::selection::input::{
+    NormalizedPrompt, PromptRequest, PromptView, TrackingHashInput, normalize_tokens_for_selection,
+};
 pub use crate::selection::membership::{CatalogReconciler, WorkerCatalogSource};
 pub use crate::selection::pending::SelectionCacheConfig;
 /// The service request and response DTOs a host or the composed router's HTTP server hands in
@@ -49,8 +51,8 @@ pub use crate::selector::{
     WorkerCapacityExt, WorkerInfoExt, WorkerSelectionInput, WorkerSelector, worker_input_rows,
 };
 pub use crate::shared_cache::SharedKvCache;
+pub use crate::tracking_hash::{KeyedTrackingHash, TrackingHashConfig, TrackingHashContext};
 pub use crate::tracking_hash::{TrackingHashAlgorithm, TrackingHashScope};
-pub use crate::tracking_hash::{TrackingHashConfig, TrackingHashContext};
 pub use crate::types::{
     KvSchedulerError, ScheduleMode, ScheduleRequest, SchedulingContext, SchedulingRequest,
 };

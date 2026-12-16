@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: dsv41-flash-sglang-gb300-disagg-agentic-roce-4
+spec:
+  spec:
+    devices:
+      requests:
+      - name: roce
+        exactly:
+          deviceClassName: roce.networking.k8s.aws
+          allocationMode: ExactCount
+          count: 4
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: dsv41-flash-sglang-gb300-disagg-agentic-roce-8
+spec:
+  spec:
+    devices:
+      requests:
+      - name: roce
+        exactly:
+          deviceClassName: roce.networking.k8s.aws
+          allocationMode: ExactCount
+          count: 8
