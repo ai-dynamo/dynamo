@@ -444,6 +444,36 @@ with `experimental.checkpoint` enabled, or a worker with `experimental.failover`
 
 #### Dependency compatibility
 
+##### Snapshot 0.3.2
+
+**Change:** The platform chart bundles Snapshot 0.3.2. Existing Snapshot 0.2.0
+captures cannot be restored after the upgrade.
+
+**Affected:** DynamoGraphDeployments (DGDs) with checkpointing enabled on at
+least one worker. This Snapshot change does not roll workers in DGDs that do
+not use checkpointing.
+
+> [!WARNING]
+> Plan for two worker rollouts per affected DGD. Both can replace every worker
+> in that DGD, including workers without checkpointing. The first rollout
+> starts workers cold. The second can reduce serving capacity or interrupt
+> service while Dynamo takes new snapshots. Reserve GPUs for capture and
+> replacement workers or schedule a maintenance window.
+
+**Action:** Follow the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020)
+before upgrading either Snapshot or Dynamo. Disable checkpointing on affected
+components and wait for the rollout to finish. Upgrade external Snapshot
+installations to 0.3.2 or later before upgrading Dynamo. For the bundled chart,
+use `--reset-then-reuse-values` with default timeouts. For custom 0.2.0 timeouts,
+migrate the keys and use `--reset-values -f platform-overrides.yaml`.
+
+**Existing deployments:** After the platform upgrade, apply matching worker
+images, capture image overrides and checkpoint settings together in one update
+per DGD. Replace explicit `checkpointRef` values with ready, compatible snapshots
+in that update. During automatic capture, `Immediate` allows new workers to
+start cold. `WaitForCheckpoint` holds new replicas at zero until the snapshot
+is ready. Availability depends on whether old workers keep serving.
+
 ##### Grove and KAI Scheduler
 
 Dynamo 1.8.0 bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.19.1`.
