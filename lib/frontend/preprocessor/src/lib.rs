@@ -5330,16 +5330,6 @@ impl OpenAIPreprocessor {
 
         let (height, width) = match dimension_policy {
             RoutingImageDimensionPolicy::Encoded => dimensions(bytes)?,
-            // No orientation for this file, as before: see the function.
-            RoutingImageDimensionPolicy::ExifTransposed
-                if Self::image_crate_refuses_jpeg_header(bytes) =>
-            {
-                let stored = dimensions(bytes)?;
-                if !last_attempt {
-                    bail!("the image crate cannot read the JPEG header");
-                }
-                stored
-            }
             RoutingImageDimensionPolicy::ExifTransposed => {
                 let mut options = ExifOptions::default();
                 options.sources = ExifSources::ImageCrate;
@@ -5352,28 +5342,6 @@ impl OpenAIPreprocessor {
             }
         };
         Ok((u32::try_from(width)?, u32::try_from(height)?))
-    }
-
-    /// Whether `bytes` are a JPEG whose header the `image` crate's JPEG
-    /// decoder refuses. libjpeg-turbo, which reads the stored size, reads
-    /// some of these headers: lossless, arithmetic-coded and 12-bit frames,
-    /// for example.
-    ///
-    /// This check keeps a result, it is not a rule of its own. Routing read
-    /// the EXIF orientation through that decoder until it took the
-    /// orientation from `dynamo-multimodal`, so such a file had no
-    /// orientation: one more fetch, then the stored size.
-    /// `dynamo-multimodal` needs no JPEG decoder to find the EXIF segment.
-    /// Without this check the size of such a file follows its orientation,
-    /// and the first fetch is enough.
-    #[cfg(feature = "mm-routing")]
-    fn image_crate_refuses_jpeg_header(bytes: &[u8]) -> bool {
-        use image::ImageFormat::Jpeg;
-
-        matches!(image::guess_format(bytes), Ok(Jpeg))
-            && image::ImageReader::with_format(std::io::Cursor::new(bytes), Jpeg)
-                .into_decoder()
-                .is_err()
     }
 
     /// Tokenize the request and return the token ids alongside any annotations
