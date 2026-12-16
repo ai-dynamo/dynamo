@@ -141,6 +141,18 @@ set other transfer fields, or delete the transfer model with `null`.
   or `kubectl apply --server-side`.
 </Note>
 
+### v1beta2 Hugging Face Credentials
+
+New Run Jobs give the AISimulate container an optional `HF_TOKEN` environment
+variable from the `HF_TOKEN` key of `hf-token-secret` in the Run namespace by
+default. [`spec.aisim.huggingFaceToken`](#hugging-face-token-and-data-cache-v1beta2)
+selects a required Secret key for that container. Candidate preparation replaces
+conventional whole-Secret imports in generated containers with the same optional
+key binding after applying DGD overrides. An explicit `HF_TOKEN` binding or
+container `envFrom` override takes precedence. Existing Runs and published Candidates
+retain their original configuration. See
+[Hugging Face credentials](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials).
+
 ### v1beta2 DGD Overrides
 
 DGDR v1beta2 is available without a feature gate and is not feature complete.
@@ -1671,8 +1683,9 @@ kubectl get pvc request-traces -n "$NAMESPACE" -o json \
 
 ## Hugging Face token and data cache (v1beta2)
 
-Two optional `spec.aisim` fields change only the Run Job. Neither is part of the AISimulate
-input, and a Request that sets neither gets the same Job as before.
+Two optional `spec.aisim` fields configure the Run Job's environment and mounts.
+AISimulate input stays independent of these fields. A new Run that omits both
+uses the optional `HF_TOKEN` reference and has no persistent AISimulate data cache.
 
 | Field | Run Job effect |
 |---|---|
