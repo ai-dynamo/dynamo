@@ -26,10 +26,10 @@ def _check_layer_order() -> None:
     )[1]
     apt = runtime.index("apt-get install")
     first_wheel_builder_input = re.search(r"\bfrom=wheel_builder\b", runtime)
-    assert first_wheel_builder_input is not None
-    assert (
-        apt < first_wheel_builder_input.start()
-    ), "Runtime APT layer must be independent of the wheel builder outputs"
+    if first_wheel_builder_input is None or apt >= first_wheel_builder_input.start():
+        raise AssertionError(
+            "Runtime APT layer must be independent of the wheel builder outputs"
+        )
 
 
 def test_apt_layer_does_not_depend_on_wheel_builder_outputs() -> None:
