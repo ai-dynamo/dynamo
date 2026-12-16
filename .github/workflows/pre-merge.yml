@@ -495,7 +495,7 @@ jobs:
         languages: rust
         service: ai-dynamo
         api_key: ${{ secrets.DD_API_KEY }}
-        rust-tracer-version: v0.2.1
+        rust-tracer-version: v0.3.0
         site: datadoghq.com
     # Have an explicit step to build tests first to separate time spent on build vs execution.
     - name: Compile Tests
@@ -572,7 +572,7 @@ jobs:
         languages: rust
         service: ai-dynamo
         api_key: ${{ secrets.DD_API_KEY }}
-        rust-tracer-version: v0.2.1
+        rust-tracer-version: v0.3.0
         site: datadoghq.com
     - name: Run kv-router adapter feature tests
       # No workspace member enables the http adapter, so these tests run only here.
