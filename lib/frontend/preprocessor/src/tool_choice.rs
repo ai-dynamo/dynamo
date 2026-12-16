@@ -3088,6 +3088,26 @@ mod tests {
                 "an out-of-range or empty bound keeps the fallback"
             );
         }
+        // XGrammar refuses a `false` schema except as the whole of `items` or
+        // `additionalProperties`.
+        let list = |items: Value| {
+            tool(
+                "search",
+                true,
+                json!({"values": {"type": "array", "items": items}}),
+            )
+        };
+        assert_eq!(
+            tag(
+                json!([
+                    set_flag(true),
+                    list(json!({"anyOf": [false, {"type": "string"}]}))
+                ]),
+                json!("auto")
+            ),
+            None
+        );
+        assert!(tag(json!([set_flag(true), list(json!(false))]), json!("auto")).is_some());
         // A tool the client opted out of is not enforced, so its schema does
         // not stop the other tools from keeping theirs.
         let opted_out = tool(

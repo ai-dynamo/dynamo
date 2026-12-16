@@ -572,13 +572,14 @@ fn build_without_refused_tools(
 
 /// Whether the grammar backend is known to compile `schema` once it is in a
 /// tag: only these keywords, whole-number bounds within 2^53 (XGrammar refuses a
-/// fractional or out-of-range bound on an integer), and no empty range. A
-/// recovered tag carries schemas that the request-wide fallback never sent, so
-/// anything else keeps that fallback.
+/// fractional or out-of-range bound on an integer), no empty range, and a `false`
+/// schema only as the whole of `additionalProperties` or `items` (XGrammar
+/// refuses one anywhere else). A recovered tag carries schemas that the
+/// request-wide fallback never sent, so anything else keeps that fallback.
 fn schema_known_to_compile(schema: &serde_json::Value) -> bool {
     const MAX_BOUND: f64 = 9_007_199_254_740_991.0;
     let Some(map) = schema.as_object() else {
-        return schema.is_boolean();
+        return schema.as_bool() == Some(true);
     };
     let bound = |key: &str| map.get(key).and_then(serde_json::Value::as_f64);
     let size = |key: &str| map.get(key).and_then(serde_json::Value::as_u64);
@@ -609,7 +610,9 @@ fn schema_known_to_compile(schema: &serde_json::Value) -> bool {
             "properties" => value
                 .as_object()
                 .is_some_and(|properties| properties.values().all(schema_known_to_compile)),
-            "additionalProperties" | "items" => schema_known_to_compile(value),
+            "additionalProperties" | "items" => {
+                value.is_boolean() || schema_known_to_compile(value)
+            }
             "anyOf" => value
                 .as_array()
                 .is_some_and(|schemas| schemas.iter().all(schema_known_to_compile)),
