@@ -1597,6 +1597,28 @@ fn invalid_guided_payload_policy(guided_streaming: bool) -> InvalidGuidedPayload
     }
 }
 
+fn native_marker_precedes_reasoning_closer(
+    descriptor: &dynamo_parsers_v2::unified::UnifiedParserDescriptor,
+    content: &str,
+) -> bool {
+    let Some((_, closer)) = descriptor.batch_markers.or(descriptor.reasoning_markers) else {
+        return false;
+    };
+    if closer.is_empty() {
+        return false;
+    }
+    let Some(close_at) = content.find(closer) else {
+        return false;
+    };
+    descriptor
+        .native_tool_call_marker
+        .into_iter()
+        .chain(descriptor.native_bare_invoke_marker)
+        .filter(|marker| !marker.is_empty())
+        .filter_map(|marker| content.find(marker))
+        .any(|tool_at| tool_at < close_at)
+}
+
 /// Select the complete-output grammar from the bytes that actually arrived.
 ///
 /// A remote frontend can reconstruct a forced request as guided JSON without seeing
@@ -3622,8 +3644,7 @@ pub(crate) fn parse_complete_with_eos(
     let tools = to_v2_tools(Some(tool_definitions));
     let requested_mode = tool_output_mode(guided_tool_constraint);
     let mode = batch_tool_output_mode_with_tools(family, content, guided_tool_constraint, &tools);
-    if !matches!(mode, UnifiedToolOutputMode::Native)
-        && matches!(requested_mode, UnifiedToolOutputMode::GuidedJson { .. })
+    if matches!(requested_mode, UnifiedToolOutputMode::GuidedJson { .. })
         && match StructuredJsonDocument::default().scan(content) {
             JsonDocumentScan::Open => false,
             JsonDocumentScan::Closed(end) => !content[end..].trim().is_empty(),
@@ -3633,15 +3654,7 @@ pub(crate) fn parse_complete_with_eos(
             let descriptor = &entry.descriptor;
             descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker
                 && !descriptor.native_call_owns_following_markers
-                && descriptor
-                    .batch_markers
-                    .or(descriptor.reasoning_markers)
-                    .is_some_and(|(_, closer)| !closer.is_empty() && content.contains(closer))
-                && descriptor
-                    .native_tool_call_marker
-                    .into_iter()
-                    .chain(descriptor.native_bare_invoke_marker)
-                    .any(|marker| !marker.is_empty() && content.contains(marker))
+                && native_marker_precedes_reasoning_closer(descriptor, content)
         })
         && let Ok(parsed) = parse_complete_in_mode(
             family,
@@ -5137,7 +5150,18 @@ where
                     };
                     let mut probe = undecided_guided_prefix.remove(&original.index).unwrap_or_default();
                     probe.push(text);
-                    let probe_decision = if original.finish_reason.is_some()
+                    let guided_native_reasoning = guided_tool_constraint.installs_guided_json()
+                        && prefill == UnifiedParserStartingState::Reasoning
+                        && registration(family).is_some_and(|entry| {
+                            let descriptor = &entry.descriptor;
+                            descriptor.prompt_style == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker
+                                && !descriptor.native_call_owns_following_markers
+                                && native_marker_precedes_reasoning_closer(descriptor, &probe.text)
+                        })
+                        && !StructuredJsonDocument::spans(family, &probe.text);
+                    let probe_decision = if guided_native_reasoning {
+                        Some(UnifiedParserStartingState::Reasoning)
+                    } else if original.finish_reason.is_some()
                         && policy.bare_json_answer(family, &guided_tool_constraint)
                         && matches!(StructuredJsonDocument::default().scan(&probe.text), JsonDocumentScan::Open)
                     {
