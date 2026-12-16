@@ -1271,6 +1271,11 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
 
                         if let Some(cached) = signal.cached_tokens {
                             cached_prefix_tokens = Some(cached);
+                            native_timing.record_prompt(
+                                prompt_tokens_count,
+                                cached,
+                                is_local_prefill,
+                            );
                         }
 
                         let token_ids = if effective_max_output_tokens == 0 {

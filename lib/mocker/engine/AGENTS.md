@@ -11,3 +11,11 @@
 ```bash
 cargo test -p dynamo-mocker-engine
 ```
+
+## Token Counters
+
+`src/metrics.rs` counts tokens where each engine does, so tools that map engine token counters, such as model-serving-signals, can test their mappings against the mocker. `NativeRequestTiming::record_prompt` takes the prompt and its prefix cache hit from the request's first output.
+
+- vLLM: `vllm:prompt_tokens_total` adds the whole prompt, cache hits included, once, with the first output token; a decode worker adds the prompt it received from prefill again, as vLLM does. `vllm:generation_tokens_total` adds each output token as it is emitted.
+- SGLang: `sglang:prompt_tokens_total` and `sglang:generation_tokens_total` add when the request finishes. `sglang:realtime_tokens_total` adds per DP rank: `prefill_compute` and `prefill_cache` with the first output token on the worker that prefilled the request, and `decode` for each output token after the first (SGLang's prefill batch samples the first).
+- TensorRT-LLM has no token counters.
