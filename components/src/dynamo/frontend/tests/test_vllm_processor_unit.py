@@ -7929,3 +7929,58 @@ async def test_backend_checks_surviving_caller_and_parser_tags(
             request, **(kwargs | {"structural_tag_backend": "auto"})
         )
         assert result.guided_decoding == known.guided_decoding
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 64])
+def test_tool_parser_keeps_its_text_at_reasoning_end(tokenizer, chunk_size):
+    """minimax_m2_append_think returns reasoning as content, with its own prefix.
+
+    The tool parser reads that content before and after the end of reasoning, so
+    its text must not restart there: hermes then skipped the text after it.
+    """
+    request, _, _, _, _ = _prepare_request(
+        {**TOOL_REQUEST, "tool_choice": "auto"},
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+    )
+    post = StreamingPostProcessor(
+        tokenizer=tokenizer,
+        request_for_sampling=request,
+        sampling_params=SamplingParams(),
+        prompt_token_ids=[],
+        tool_parser=ToolParserManager.get_tool_parser("hermes")(
+            tokenizer, request.tools
+        ),
+        reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+            "minimax_m2_append_think"
+        ),
+        chat_template_kwargs={},
+    )
+    text = "I need the weather.</think>Let me check the weather in Paris for you. "
+    ids = tokenizer.encode(
+        text + '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+        "</tool_call>",
+        add_special_tokens=False,
+    )
+    content, calls = [], []
+    for start in range(0, len(ids), chunk_size):
+        chunk = ids[start : start + chunk_size]
+        choice = post.process_output(
+            SimpleNamespace(
+                index=0,
+                text=tokenizer.decode(chunk),
+                token_ids=chunk,
+                finish_reason="stop" if start + chunk_size >= len(ids) else None,
+                logprobs=None,
+            )
+        )
+        if choice is not None:
+            content.append(choice["delta"].get("content") or "")
+            calls.extend(choice["delta"].get("tool_calls") or [])
+
+    assert "".join(content) == "<think>" + text
+    assert [c["function"]["name"] for c in calls if c["function"].get("name")] == [
+        "get_weather"
+    ]
+    arguments = "".join(c["function"].get("arguments") or "" for c in calls)
+    assert json.loads(arguments) == {"city": "Paris"}

@@ -1553,6 +1553,8 @@ class StreamingPostProcessor:
         # this correctly, so we accumulate text here and fall back to the
         # non-streaming extract_tool_calls() once the buffer is complete.
         self._tool_text_buffer: str | None = None
+        # Content the tool parser has read before the end of reasoning.
+        self._tool_parser_text = ""
         self._pending_tool_opener = ""
         self._dynamo_json_fallback_chunks: dict[int, list[str]] = {}
         # Whole output of a fallback request whose reasoning is split at the end.
@@ -1886,12 +1888,15 @@ class StreamingPostProcessor:
         delta_text: str,
         delta_token_ids: list[int],
         current_token_ids: list[int],
+        previous_text: str | None = None,
     ) -> DeltaMessage | None:
         if self.tool_parser is None:
             return None
         self._tool_parser_streaming_started = True
         return self.tool_parser.extract_tool_calls_streaming(
-            previous_text=self.previous_text,
+            previous_text=(
+                self.previous_text if previous_text is None else previous_text
+            ),
             current_text=current_text,
             delta_text=delta_text,
             previous_token_ids=self.previous_token_ids,
@@ -2259,7 +2264,37 @@ class StreamingPostProcessor:
                     current_token_ids, delta_token_ids
                 )
 
-            if reasoning_ended:
+            # The parser returned content (not reasoning) and tools may follow.
+            # The model may have skipped reasoning and gone straight to tool
+            # calls (e.g. Mistral [TOOL_CALLS] without [THINK]...[/THINK]).
+            content_for_tools = (
+                delta_message.content
+                if delta_message
+                and not delta_message.reasoning
+                and self._should_parse_tools()
+                and not self._uses_dynamo_json_tool_call_fallback
+                else None
+            )
+            if content_for_tools and (
+                not reasoning_ended or self._tool_parser_streaming_started
+            ):
+                # Let the tool parser decide. It counts what it sent from the
+                # start of its text, so it reads one text across the end of
+                # reasoning: the content, not the raw output.
+                previous_text = self._tool_parser_text
+                self._tool_parser_text += content_for_tools
+                delta_message = self._extract_tool_calls_streaming(
+                    current_text=self._tool_parser_text,
+                    delta_text=content_for_tools,
+                    current_token_ids=current_token_ids,
+                    delta_token_ids=delta_token_ids,
+                    previous_text=previous_text,
+                )
+                if reasoning_ended:
+                    self._reasoning_parser_streaming_started = False
+                    self.reasoning_is_done = True
+                    current_text = self._tool_parser_text
+            elif reasoning_ended:
                 delta_message = self._merge_delta_messages(
                     delta_message,
                     self._finish_engine_parser(self.reasoning_parser),
@@ -2344,23 +2379,6 @@ class StreamingPostProcessor:
                         reasoning=saved_reasoning,
                         content=post_content if post_content else None,
                     )
-            elif (
-                delta_message
-                and delta_message.content
-                and not delta_message.reasoning
-                and self._should_parse_tools()
-                and not self._uses_dynamo_json_tool_call_fallback
-            ):
-                # Reasoning parser returned content (not reasoning).
-                # The model may have skipped reasoning and gone straight
-                # to tool calls (e.g. Mistral [TOOL_CALLS] without
-                # [THINK]...[/THINK]).  Let the tool parser decide.
-                delta_message = self._extract_tool_calls_streaming(
-                    current_text=current_text,
-                    delta_text=delta_text,
-                    current_token_ids=current_token_ids,
-                    delta_token_ids=delta_token_ids,
-                )
         else:
             if self._should_parse_tools():
                 no_prev_reasoning = (
