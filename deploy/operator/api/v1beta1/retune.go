@@ -23,7 +23,9 @@ type RetuneSpec struct {
 	TraceStorage *RetuneTraceStorageSpec `json:"traceStorage,omitempty"`
 
 	// router supplies initial serving values, not Planner search domains. The
-	// operator injects these through existing frontend environment variables.
+	// operator injects these through the frontend environment variables
+	// DYN_ROUTER_CACHE_THRESHOLD, DYN_ROUTER_BALANCE_ABS_THRESHOLD, and
+	// DYN_ROUTER_BALANCE_REL_THRESHOLD.
 	// Explicit CLI arguments and router-policy configuration retain their normal
 	// precedence; effective runtime validation is not provided by this setting.
 	// Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
@@ -31,23 +33,33 @@ type RetuneSpec struct {
 	Router *RetuneRouterSpec `json:"router,omitempty"`
 }
 
-// RetuneRouterSpec supplies the supported startup settings for Retune.
+// RetuneRouterSpec supplies the supported startup settings for Retune: the
+// thresholds of the router's two-tier worker selection. When both load gates
+// hold, the router selects the least-loaded worker. Otherwise, when the cache
+// gate holds, it selects the least-loaded of the workers with the largest
+// cached overlap. When neither applies, it selects the least-loaded worker.
 type RetuneRouterSpec struct {
-	// cacheThreshold is the minimum fraction of cached request blocks.
+	// cacheThreshold is the cache gate, a fraction from 0 to 1. The gate holds
+	// when the largest fraction of the request's blocks that any worker has
+	// cached is strictly greater than this value. Defaults to 0.5.
 	// +optional
 	// +kubebuilder:default=0.5
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=1
 	CacheThreshold *float64 `json:"cacheThreshold,omitempty"`
 
-	// balanceAbsThreshold is the active request spread gate.
+	// balanceAbsThreshold is the absolute load gate, a non-negative integer.
+	// The gate holds when the active request counts of the most and the least
+	// loaded workers differ by more than this value. Defaults to 32.
 	// +optional
 	// +kubebuilder:default=32
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:MultipleOf=1
 	BalanceAbsThreshold *float64 `json:"balanceAbsThreshold,omitempty"`
 
-	// balanceRelThreshold is the active request ratio gate.
+	// balanceRelThreshold is the relative load gate, at least 1. The gate holds
+	// when the largest active request count among the workers is greater than
+	// this multiple of the smallest. Defaults to 1.1.
 	// +optional
 	// +kubebuilder:default=1.1
 	// +kubebuilder:validation:Minimum=1

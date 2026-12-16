@@ -157,11 +157,13 @@ search strategy or replica-scaling mode. Exactly one frontend and exactly one Pl
 are supported in a Retune-enabled DGD. Without enabled Retune, multiple ordinary Planners remain
 allowed. An enabled standalone DCD cannot provide this graph-wide wiring.
 
-The optional `router` fields must be finite, non-negative numbers. The operator supplies them
-through existing frontend environment variables, enables KV routing and replica synchronization,
-and passes the same values to the Planner. The remaining router settings use ordinary SDK
-defaults, not a version-pinned profile. These are startup values; the Planner's `retune.router`
-configuration below defines the search space instead.
+The optional `router` fields are the two-tier thresholds: `cacheThreshold` from `0` to `1`,
+`balanceAbsThreshold` a non-negative integer, and `balanceRelThreshold` at least `1`. The operator
+supplies them through the frontend environment variables `DYN_ROUTER_CACHE_THRESHOLD`,
+`DYN_ROUTER_BALANCE_ABS_THRESHOLD`, and `DYN_ROUTER_BALANCE_REL_THRESHOLD`, enables KV routing and
+replica synchronization, and passes the same values to the Planner. The remaining router settings
+use ordinary SDK defaults, not a version-pinned profile. These are startup values; the Planner's
+`retune.router` configuration below defines the search space instead.
 
 Use otherwise default router settings on the frontend and workers. Do not override these values
 through command-line arguments or router policy files. Normal frontend precedence still applies;
