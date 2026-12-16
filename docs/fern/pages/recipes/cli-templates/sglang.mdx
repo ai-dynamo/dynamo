@@ -357,6 +357,7 @@ The default model is `inclusionAI/LLaDA2.0-mini-preview`. The script declares a 
 | `ENDPOINT` | `generate` | Dynamo endpoint name registered by the diffusion worker. |
 | `HTTP_PORT` | `8001` | Port used by the corresponding service or worker. |
 | `TP_SIZE` | `1` | Tensor-parallel degree used by the backend. |
+| `CUDA_VISIBLE_DEVICES` | `0` | GPU the diffusion worker runs on. |
 
 ```bash
 ./launch/diffusion_llada.sh
