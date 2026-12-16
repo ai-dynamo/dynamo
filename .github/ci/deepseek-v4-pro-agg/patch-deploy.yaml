@@ -17,6 +17,7 @@ spec:
           tags.datadoghq.com/service: dsv4-pro-agg-nightly
         annotations:
           nvidia.com/disable-image-pull-secret-discovery: "true"
+          ad.datadoghq.com/tags: '{"inference_engine": "vllm"}'
           ad.datadoghq.com/main.checks: |-
             {
               "dynamo": {
@@ -58,6 +59,7 @@ spec:
           tags.datadoghq.com/service: dsv4-pro-agg-nightly
         annotations:
           nvidia.com/disable-image-pull-secret-discovery: "true"
+          ad.datadoghq.com/tags: '{"inference_engine": "vllm"}'
           ad.datadoghq.com/main.checks: |-
             {
               "dynamo": {
