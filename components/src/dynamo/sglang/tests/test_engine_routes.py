@@ -198,6 +198,11 @@ def test_repeated_cli_and_environment_configuration(monkeypatch):
         "flush_cache update_weights_from_distributed:tm",
     )
     assert parse() == ["flush_cache", "update_weights_from_distributed:tm"]
+    assert parse("--engine-route", "server_info=get_server_info") == [
+        "flush_cache",
+        "update_weights_from_distributed:tm",
+        "server_info=get_server_info",
+    ]
 
 
 @pytest.mark.asyncio
