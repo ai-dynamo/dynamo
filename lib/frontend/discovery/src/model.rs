@@ -684,7 +684,8 @@ impl Model {
         self.has_ready_worker_set(WorkerSet::has_any_serving_engine)
     }
 
-    pub(crate) fn has_ready_worker_set(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
+    /// Whether this model has a routable worker set matching the caller's requirements.
+    pub fn has_ready_worker_set(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
         self.select_worker_set_with(|ws| matches(ws).then_some(()))
             .is_some()
     }

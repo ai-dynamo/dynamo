@@ -766,24 +766,30 @@ impl State {
 
     pub(crate) fn has_any_http_ready_model(&self) -> bool {
         self.manager().has_any_ready_worker_set(|worker_set| {
-            worker_set
-                .engine_model_types()
-                .as_endpoint_types()
-                .into_iter()
-                .any(|endpoint| {
-                    self.flags.get(&endpoint)
-                        && (endpoint != EndpointType::AnthropicMessages
-                            || self.anthropic_api_enabled)
-                })
-                || (self.flags.get(&EndpointType::SystemOne)
-                    && worker_set.has_ready_decision_engine())
-                || (self.flags.get(&EndpointType::Generate)
-                    && worker_set.has_generate_engine()
-                    && self
-                        .generate_capabilities
-                        .iter()
-                        .any(|capability| worker_set.supports_runtime_capability(capability)))
+            self.worker_set_has_enabled_http_route(worker_set)
         })
+    }
+
+    pub(super) fn has_http_ready_worker_set(&self, model: &dynamo_discovery::Model) -> bool {
+        model.has_ready_worker_set(|worker_set| self.worker_set_has_enabled_http_route(worker_set))
+    }
+
+    fn worker_set_has_enabled_http_route(&self, worker_set: &dynamo_discovery::WorkerSet) -> bool {
+        worker_set
+            .engine_model_types()
+            .as_endpoint_types()
+            .into_iter()
+            .any(|endpoint| {
+                self.flags.get(&endpoint)
+                    && (endpoint != EndpointType::AnthropicMessages || self.anthropic_api_enabled)
+            })
+            || (self.flags.get(&EndpointType::SystemOne) && worker_set.has_ready_decision_engine())
+            || (self.flags.get(&EndpointType::Generate)
+                && worker_set.has_generate_engine()
+                && self
+                    .generate_capabilities
+                    .iter()
+                    .any(|capability| worker_set.supports_runtime_capability(capability)))
     }
 
     pub fn start_draining(&self) {
@@ -2832,6 +2838,12 @@ mod tests {
             .enable_model_endpoint(EndpointType::Chat, true)
             .unwrap();
         assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let tensor_ready_url = format!("{base}/v1/models/tensor-only/ready");
+        let response = client.get(&tensor_ready_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["ready"], false);
+
         state.manager().remove_worker_set("tensor-only", "decode");
         control
             .enable_model_endpoint(EndpointType::Chat, false)
@@ -2847,11 +2859,7 @@ mod tests {
             .enable_model_endpoint(EndpointType::Chat, true)
             .unwrap();
         assert_eq!(probe().await, reqwest::StatusCode::OK);
-        let response = client
-            .get(format!("{base}/v1/models/tensor-only/ready"))
-            .send()
-            .await
-            .unwrap();
+        let response = client.get(&tensor_ready_url).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
         let body = response.json::<serde_json::Value>().await.unwrap();
         assert_eq!(body["ready"], false);

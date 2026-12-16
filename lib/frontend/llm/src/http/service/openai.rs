@@ -6600,7 +6600,8 @@ pub(super) fn get_model_readiness(
             Some(format!("frontend is {}", state.service_stage()))
         } else if !model.is_ready_to_serve() {
             Some("model has no usable serving engine".to_string())
-        } else if !state.model_http_routes_ready(&model) {
+        } else if !state.model_http_routes_ready(&model) || !state.has_http_ready_worker_set(&model)
+        {
             Some("model HTTP inference routes are not ready".to_string())
         } else {
             None
