@@ -36,7 +36,6 @@ areas:
   - lib/lora/
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
-  - lib/frontend/preprocessor/src/tools/
   - lib/frontend/protocols/
   - lib/frontend/protocols/src/lib.rs
   - lib/frontend/protocols/src/
@@ -239,6 +238,7 @@ areas:
   - lib/sidecar/SUPPORT_NOTES.md
   - lib/sidecar/common/
   - lib/sidecar/testkit/
+  - lib/sidecar/tilert/
   - lib/bindings/
   - lib/bindings/python/
   - lib/error/
@@ -1310,6 +1310,10 @@ shared:
   owners:
   - runtime
   - sidecar
+- glob: lib/sidecar/tilert/
+  owners:
+  - runtime
+  - sidecar
 - glob: lib/sidecar/triton/
   owners:
   - backend-triton
@@ -1350,15 +1354,18 @@ shared:
   owners:
   - runtime
   - sidecar
-- glob: tests/deploy/
-  owners:
-  - ops
-  - operator
 - glob: tests/deploy/test_dynamocheckpoint.py
   owners:
-  - ops
   - operator
   - gms
+- glob: tests/deploy/test_vcluster_kubectl.py
+  owners:
+  - ops
+  - operator
+- glob: tests/deploy/vcluster_utils.py
+  owners:
+  - ops
+  - operator
 - glob: tests/fault_tolerance/cancellation/utils.py
   owners:
   - fault-tolerance

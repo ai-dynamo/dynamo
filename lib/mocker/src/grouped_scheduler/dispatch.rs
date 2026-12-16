@@ -128,6 +128,7 @@ async fn dispatch_pass_completion(
     let dispatch_result = async {
         let mut publications = Vec::with_capacity(completed.effects.by_rank.len());
         let mut delivery_failures = Vec::new();
+        let iteration_id = (ranks.len() > 1).then_some(completed.pass_id.get());
         for rank in completed.effects.by_rank {
             let dispatch = rank_dispatch(ranks, rank.dp_rank)?;
             let effects = rank.effects;
@@ -139,6 +140,7 @@ async fn dispatch_pass_completion(
                     .context("deferred command effect rank is out of range")?
                     .kv,
                 effects.forward_pass_metrics,
+                iteration_id,
             );
             let outputs = effects
                 .outputs
@@ -290,10 +292,11 @@ pub(super) fn publish_pass_router_effects(
     completion_kv: Vec<KvEvent>,
     deferred_command_kv: &mut Vec<KvEvent>,
     fpm: ForwardPassMetrics,
+    iteration_id: Option<u64>,
 ) {
     dispatch.publish_kv(completion_kv);
     dispatch.publish_kv(std::mem::take(deferred_command_kv));
-    dispatch.publish_fpm(fpm);
+    dispatch.publish_fpm(fpm, iteration_id);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,9 +520,13 @@ impl RankDispatch {
         }
     }
 
-    fn publish_fpm(&self, metrics: ForwardPassMetrics) {
+    fn publish_fpm(&self, metrics: ForwardPassMetrics, iteration_id: Option<u64>) {
         let snapshot = dynamo_forward_pass_snapshot(self.external_dp_rank, metrics);
-        if let Err(error) = self.fpm_publisher.publish(snapshot) {
+        let iteration_id = iteration_id.filter(|_| snapshot.wall_time_secs > 0.0);
+        if let Err(error) = self
+            .fpm_publisher
+            .publish_with_iteration_id(snapshot, iteration_id)
+        {
             tracing::warn!(dp_rank = self.external_dp_rank, error = ?error, "failed to publish grouped forward-pass metrics");
         }
     }

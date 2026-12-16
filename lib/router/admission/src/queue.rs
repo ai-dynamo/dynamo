@@ -1314,6 +1314,30 @@ impl<T> PolicyQueue<T> {
         }
     }
 
+    /// Return the actual head of a classifier-keyed lane, including held heads.
+    pub fn keyed_head(&self, class_index: usize, key: LaneKey) -> Option<(&PolicyClassConfig, &T)> {
+        let class = self.classes.get(class_index)?;
+        Some((
+            &class.config,
+            class
+                .ready_by_lane
+                .get(&LaneId::Keyed(key))?
+                .peek()?
+                .payload(),
+        ))
+    }
+
+    /// Reconsider the specific lane nominated by the gate, preserving queue order.
+    pub fn wake_keyed_head(&mut self, class_index: usize, key: LaneKey) {
+        let class = &mut self.classes[class_index];
+        let lane = LaneId::Keyed(key);
+        if class.unblock(lane) {
+            let head = LaneHead::new(lane, lane_root(&class.ready_by_lane, lane));
+            class.fallback_heads.remove(&head);
+            class.candidate_lane_heads.insert(head);
+        }
+    }
+
     pub fn any_ready_head<V: Into<LaneCheck>>(
         &self,
         mut predicate: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
