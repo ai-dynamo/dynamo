@@ -6,14 +6,14 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use common::{
     FakeWorld, FrontEnd, RETIRED, Running, SCALING, STORE_PORT_BASE, Status, Timing, file_store,
-    ms, settings, store_host, wait_until,
+    ms, recovery_timing, settings, store_host, wait_until,
 };
 use dynamo_ft_controller::controller::{ConfigError, Event, Outcome};
 use dynamo_ft_controller::decision::StoreAddr;
@@ -21,14 +21,6 @@ use dynamo_ft_controller::engine::{ApplyError, EngineFt, HttpEngine, http_client
 use dynamo_ft_controller::protocol::{ApplyRequest, Instruction, round_params};
 use dynamo_ft_controller::round::{FileRoundStore, MemoryRoundStore, RoundRecord, RoundStore};
 use serde_json::{Value, json};
-
-fn recovery_timing() -> Timing {
-    Timing {
-        // Give fake workers time to check in when the test runner is busy.
-        checkin_timeout: Duration::from_secs(2),
-        ..Timing::default()
-    }
-}
 
 fn assert_clean(fake: &FakeWorld) {
     assert_eq!(fake.violations(), Vec::<String>::new());
@@ -528,6 +520,13 @@ async fn a_round_that_cannot_be_recorded_is_never_sent() {
 struct SlowDisk {
     delay: Duration,
     records: MemoryRoundStore,
+    write_times: Mutex<RoundWriteTimes>,
+}
+
+#[derive(Default)]
+struct RoundWriteTimes {
+    initial_finished: Option<Instant>,
+    confirmation_started: Option<Instant>,
 }
 
 impl SlowDisk {
@@ -535,6 +534,7 @@ impl SlowDisk {
         Self {
             delay,
             records: MemoryRoundStore::default(),
+            write_times: Mutex::default(),
         }
     }
 }
@@ -545,10 +545,18 @@ impl RoundStore for SlowDisk {
     }
 
     fn save(&self, record: &RoundRecord) -> Result<()> {
-        if !record.escalated && !record.recovered {
-            std::thread::sleep(self.delay);
+        if record.recovered {
+            self.write_times.lock().unwrap().confirmation_started = Some(Instant::now());
+            return self.records.save(record);
         }
-        self.records.save(record)
+        if record.escalated {
+            return self.records.save(record);
+        }
+
+        std::thread::sleep(self.delay);
+        self.records.save(record)?;
+        self.write_times.lock().unwrap().initial_finished = Some(Instant::now());
+        Ok(())
     }
 
     fn last(&self) -> Result<Option<RoundRecord>> {
@@ -584,7 +592,8 @@ async fn a_round_whose_time_runs_out_while_it_is_recorded_is_never_sent() {
 async fn a_round_is_timed_from_when_it_is_sent() {
     let fake = FakeWorld::start(4, recovery_timing()).await;
     let save = ms(500);
-    let mut controller = Running::start(&fake, settings("w-timed"), Arc::new(SlowDisk::new(save)));
+    let disk = Arc::new(SlowDisk::new(save));
+    let mut controller = Running::start(&fake, settings("w-timed"), disk.clone());
     controller.formed().await;
 
     fake.engine_dies(2);
@@ -592,7 +601,14 @@ async fn a_round_is_timed_from_when_it_is_sent() {
     assert_eq!(rounds.len(), 1);
     // The slow save counts before the round is sent, not in the round.
     assert!(recovery.detect >= save, "{recovery:?}");
-    assert!(recovery.round < save, "{recovery:?}");
+    let round_window = {
+        let times = disk.write_times.lock().unwrap();
+        times.confirmation_started.unwrap() - times.initial_finished.unwrap()
+    };
+    assert!(
+        recovery.round <= round_window,
+        "{recovery:?}, {round_window:?}"
+    );
     assert_clean(&fake);
     assert_eq!(controller.stop().await, Outcome::Stopped);
 }
@@ -1241,7 +1257,6 @@ impl FlakyConfirmationStore {
 impl RoundStore for FlakyConfirmationStore {
     fn begin_epoch(&self) -> Result<u64> {
         let epoch = self.records.begin_epoch()?;
-        // Fail the first read of an existing record after startup.
         if self.records.last()?.is_some() {
             self.fail_read.store(true, Ordering::Relaxed);
         }
@@ -1451,7 +1466,7 @@ async fn dry_run_sends_nothing_writes_nothing_and_keeps_watching() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_ids_never_repeat_across_incidents_and_restarts() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut ids = Vec::new();
 
