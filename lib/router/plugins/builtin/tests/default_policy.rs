@@ -990,6 +990,16 @@ fn selector_runtime_update_keeps_the_seeded_random_stream() {
     };
     let fixed = seeded(&config, "prefill", 42);
     let mut updated = seeded(&config, "prefill", 42);
+    // Advance both streams before the update: a rebuild that restarted the stream from its seed
+    // would otherwise match a selector that had drawn nothing.
+    for round in 0..8 {
+        let input = selection_input(&workers, &request, 16);
+        assert_eq!(
+            updated.select_worker(input).unwrap().worker,
+            fixed.select_worker(input).unwrap().worker,
+            "round={round} before the update"
+        );
+    }
     // Sampling at a nonzero temperature draws from the seeded stream on every selection, so the
     // rebuilt policy must keep drawing from the same stream to stay in lockstep.
     let applied = updated

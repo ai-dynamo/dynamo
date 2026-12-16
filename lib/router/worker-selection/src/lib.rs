@@ -31,6 +31,7 @@ mod runtime;
 /// router config in `lib/router/kv-router` shares.
 mod selection_config;
 mod shared_cache;
+mod softmax_picker;
 mod trace;
 
 pub use conditional_disagg::{
@@ -66,6 +67,7 @@ pub use selection_config::{
     validate_overlap_score_credit, validate_range,
 };
 pub use shared_cache::SharedCacheHits;
+pub use softmax_picker::SoftmaxPicker;
 pub use trace::{SelectionTrace, SelectionTraceRow, SelectionTraceSpec};
 
 /// Adds one finite cost contribution to each eligible worker.

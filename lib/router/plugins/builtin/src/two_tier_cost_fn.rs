@@ -34,7 +34,6 @@ use dynamo_kv_router::plugins::worker_selection::*;
 
 use parking_lot::Mutex;
 
-use crate::linear::sample_minimum;
 use TwoTierThresholds as Parameters;
 
 /// Policy type selected under a `worker_selection` role.
@@ -81,9 +80,23 @@ fn least_loaded(
             Some(ties[rng.lock().usize(0..ties.len())])
         });
     }
-    sample_minimum(rows.map(costs), f64::INFINITY, |ties| {
-        fastrand::usize(0..ties)
-    })
+    // Reservoir sampling keeps production ties uniform without buffering rows.
+    let mut best = None;
+    let mut best_cost = f64::INFINITY;
+    let mut ties = 0;
+    for (row, cost) in rows.map(costs) {
+        if cost < best_cost {
+            best_cost = cost;
+            best = Some(row);
+            ties = 1;
+        } else if cost == best_cost {
+            ties += 1;
+            if fastrand::usize(0..ties) == 0 {
+                best = Some(row);
+            }
+        }
+    }
+    best
 }
 
 /// Add disjoint device and host matches with weighted host credit.

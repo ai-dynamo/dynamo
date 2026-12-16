@@ -1553,6 +1553,17 @@ class FpmEventRelay:
         """
         ...
 
+    @staticmethod
+    def for_ranks(
+        endpoint: Endpoint, first_rank: int, zmq_endpoints: list[str]
+    ) -> FpmEventRelay:
+        """Subscribe to the ZMQ PUB endpoints of one worker-local group.
+
+        Frames carry DP ranks in ``range(first_rank, first_rank + len(zmq_endpoints))``.
+        TCP and IPC endpoints may be supplied in any order.
+        """
+        ...
+
     def shutdown(self) -> None:
         """Shut down the relay task."""
         ...

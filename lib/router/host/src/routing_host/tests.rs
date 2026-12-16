@@ -3300,7 +3300,7 @@ impl DispatchGate for PausingGate {
             self.checked.notify_one();
             DispatchDecision::Hold { until: None }
         } else {
-            DispatchDecision::Go { target: None }
+            DispatchDecision::go(None)
         }
     }
 

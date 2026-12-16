@@ -117,7 +117,7 @@ _LOAD_AWARE_KWARG_OVERRIDES = {
 # release. Keep wire/config compatibility fields until their own N-2 window ends.
 def _policy_parameter(parameter: str) -> Deprecated:
     return Deprecated(
-        f"{parameter} in the default policy parameters in --router-policy-config",
+        f"{parameter} in the linear policy parameters in --router-policy-config",
         remove_in="v1.7",
     )
 
@@ -808,7 +808,7 @@ class KvRouterArgGroup(ArgGroup):
                 "E.g. 0.5 means each shared hit counts as half a device-local hit. "
                 "Under the kvcr worker-selection policy, also credits blocks a worker can "
                 "copy from a peer through a KV fetch hint. "
-                "The default policy uses 0.5 when shared cache is enabled."
+                "The linear policy uses 0.5 when shared cache is enabled."
             ),
             arg_type=float,
             env=self.env,

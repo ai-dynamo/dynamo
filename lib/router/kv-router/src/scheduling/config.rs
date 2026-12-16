@@ -88,13 +88,6 @@ pub fn min_initial_workers_from_env() -> anyhow::Result<usize> {
     }
 }
 
-// Default-valued post-v1.3 fields are omitted so v1.3 frontends can read v1.4 MDCs during
-// rolling upgrades. Non-default values still serialize and fail closed on the older frontend.
-// TODO(v1.5): Remove these compatibility skips when v1.3 falls outside the N-1 window.
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    value == &T::default()
-}
-
 fn validate_min(field: &str, value: f64, min: f64) -> Result<(), String> {
     if value >= min {
         return Ok(());
@@ -193,20 +186,20 @@ fn kv_router_config_from_lookup(
         let value = get_env(key)?;
         let replacement = match key {
             "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT" => {
-                Some("default policy parameters.overlap_score_credit")
+                Some("linear policy parameters.overlap_score_credit")
             }
             "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT_DECAY" => {
-                Some("default policy parameters.overlap_score_credit_decay")
+                Some("linear policy parameters.overlap_score_credit_decay")
             }
             "DYN_ROUTER_PREFILL_LOAD_SCALE"
             | "DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT"
-            | "DYN_OVERLAP_SCORE_WEIGHT" => Some("default policy parameters.prefill_load_scale"),
+            | "DYN_OVERLAP_SCORE_WEIGHT" => Some("linear policy parameters.prefill_load_scale"),
             "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT" => {
-                Some("default policy parameters.decode_active_request_weight")
+                Some("linear policy parameters.decode_active_request_weight")
             }
-            "DYN_ROUTER_TEMPERATURE" => Some("default policy parameters.router_temperature"),
+            "DYN_ROUTER_TEMPERATURE" => Some("linear policy parameters.router_temperature"),
             "DYN_SHARED_CACHE_MULTIPLIER" => {
-                Some("default policy parameters.shared_cache_multiplier")
+                Some("linear policy parameters.shared_cache_multiplier")
             }
             DYN_ROUTER_PREFILL_POLICY => Some("worker_selection.prefill"),
             DYN_ROUTER_DECODE_POLICY => Some("worker_selection.decode"),
@@ -388,11 +381,6 @@ struct KvRouterConfigSerde {
     disk_cache_hit_weight: f64,
     router_temperature: f64,
     use_kv_events: bool,
-    // Compatibility with v1.3 MDCs during v1.4 rolling upgrades. These fields remain private
-    // because the removed JetStream behavior is not supported by the current router.
-    // TODO(v1.5): Remove when v1.3 falls outside the N-1 window.
-    #[serde(rename = "durable_kv_events")]
-    legacy_durable_kv_events: bool,
     router_replica_sync: bool,
     router_track_active_blocks: bool,
     router_track_output_blocks: bool,
@@ -444,7 +432,6 @@ impl Default for KvRouterConfigSerde {
             disk_cache_hit_weight: config.disk_cache_hit_weight,
             router_temperature: config.router_temperature,
             use_kv_events: config.use_kv_events,
-            legacy_durable_kv_events: false,
             router_replica_sync: config.router_replica_sync,
             router_track_active_blocks: config.router_track_active_blocks,
             router_track_output_blocks: config.router_track_output_blocks,
@@ -505,7 +492,7 @@ pub struct KvRouterConfig {
     /// Block-equivalent cost added for each active request on a candidate
     /// worker. This can balance decode batch size when per-request decode
     /// compute matters more than resident KV footprint. Defaults to 0.0.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub decode_active_request_weight: f64,
 
     #[serde(default = "default_host_cache_hit_weight")]
@@ -540,7 +527,7 @@ pub struct KvRouterConfig {
     pub router_track_prefill_tokens: bool,
 
     /// Hash algorithm used for router-derived active-sequence identities.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub router_tracking_hash: TrackingHashAlgorithm,
 
     /// File containing the 32-byte provider key used by keyed tracking mode.
@@ -572,6 +559,14 @@ pub struct KvRouterConfig {
 
     /// Optional startup-only YAML configuration for policy-class queues and custom worker selection.
     pub router_policy_config: Option<String>,
+
+    /// Makes this router's policy-class queue a pass-through while keeping the class names
+    /// resolvable: see `PolicyProfile::without_queueing`. Set for a decode set, whose
+    /// requests the prefill hop has already admitted.
+    ///
+    /// This process-local value is not serialized into worker model cards.
+    #[serde(skip)]
+    pub disable_queueing: bool,
 
     /// Optional prefill worker-selection instance override.
     ///
@@ -615,7 +610,7 @@ pub struct KvRouterConfig {
     pub serve_indexer: bool,
 
     /// Enable bounded per-session logical prefix tracking.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub enable_session_prefix_index: bool,
 
     /// Deprecated default-policy parameter. `None` lets the policy choose its default.
@@ -638,25 +633,19 @@ pub struct KvRouterConfig {
 
     /// Enable conditional-disagg bypass. When true, the `PrefillRouter`
     /// may short-circuit selected requests to prefill+decode on a decode worker.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub conditional_disagg_enabled: bool,
 
     /// Which conditional-disagg policy to run.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub conditional_disagg_policy: ConditionalDisaggPolicyKind,
 
     /// `IslBoundingPolicy` absolute effective-ISL cutoff in tokens.
-    #[serde(
-        default = "default_conditional_disagg_eff_isl_threshold",
-        skip_serializing_if = "is_default_conditional_disagg_eff_isl_threshold"
-    )]
+    #[serde(default = "default_conditional_disagg_eff_isl_threshold")]
     pub conditional_disagg_eff_isl_threshold: usize,
 
     /// `IslBoundingPolicy` effective-ISL/prompt-token ratio cutoff.
-    #[serde(
-        default = "default_conditional_disagg_eff_isl_ratio_threshold",
-        skip_serializing_if = "is_default_conditional_disagg_eff_isl_ratio_threshold"
-    )]
+    #[serde(default = "default_conditional_disagg_eff_isl_ratio_threshold")]
     pub conditional_disagg_eff_isl_ratio_threshold: f64,
 
     /// `PrefillLoadPolicy` busy-line fraction for the chosen prefill worker.
@@ -670,16 +659,8 @@ pub struct KvRouterConfig {
     pub conditional_disagg_decode_busy_threshold: Option<f64>,
 }
 
-fn is_default_conditional_disagg_eff_isl_threshold(value: &usize) -> bool {
-    *value == default_conditional_disagg_eff_isl_threshold()
-}
-
 fn is_default_two_tier(value: &TwoTierThresholds) -> bool {
     *value == TwoTierThresholds::default()
-}
-
-fn is_default_conditional_disagg_eff_isl_ratio_threshold(value: &f64) -> bool {
-    *value == default_conditional_disagg_eff_isl_ratio_threshold()
 }
 
 impl Default for KvRouterConfig {
@@ -707,6 +688,7 @@ impl Default for KvRouterConfig {
             router_approximate_cache_policy: ApproximateCachePolicyKind::default(),
             router_queue_threshold: None,
             router_policy_config: None,
+            disable_queueing: false,
             router_prefill_policy: None,
             router_decode_policy: None,
             policy_model_name: None,
@@ -735,10 +717,6 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
     type Error = String;
 
     fn try_from(compat: KvRouterConfigSerde) -> Result<Self, Self::Error> {
-        if compat.legacy_durable_kv_events {
-            return Err("durable_kv_events=true is not supported by this runtime".to_string());
-        }
-
         let mut overlap_score_credit = compat.overlap_score_credit;
         let mut prefill_load_scale = compat.prefill_load_scale;
 
@@ -777,6 +755,7 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             router_approximate_cache_policy: ApproximateCachePolicyKind::default(),
             router_queue_threshold: compat.router_queue_threshold,
             router_policy_config: compat.router_policy_config,
+            disable_queueing: false,
             router_prefill_policy: None,
             router_decode_policy: None,
             policy_model_name: None,
@@ -881,8 +860,18 @@ fn validate_kv_router_config(config: &KvRouterConfig) -> Result<(), String> {
             "conditional_disagg decode-busy guard enabled: bypass is disabled when the selected decode worker's projected decode load exceeds this fraction of KV capacity"
         );
     }
-    if let Err(error) = config.loaded_policy_config() {
-        return Err(format!("router_policy_config: {error}"));
+    match config.loaded_policy_config() {
+        Err(error) => return Err(format!("router_policy_config: {error}")),
+        Ok(Some(policy_config))
+            if config.conditional_disagg_enabled
+                && policy_config.request_classifier().is_some() =>
+        {
+            return Err(
+                "conditional_disagg_enabled cannot be combined with a request_classifier in router_policy_config"
+                    .to_string(),
+            );
+        }
+        Ok(_) => {}
     }
     Ok(())
 }
@@ -933,17 +922,22 @@ impl KvRouterConfig {
         model_name: Option<&str>,
     ) -> Result<super::policy_config::PolicyProfile, super::policy_config::RouterPolicyConfigError>
     {
-        let Some(policy_config) = self.loaded_policy_config()? else {
-            return Ok(super::policy_config::PolicyProfile::synthetic(
+        let profile = match self.loaded_policy_config()? {
+            None => super::policy_config::PolicyProfile::synthetic(
                 self.router_queue_threshold,
                 self.router_queue_policy,
-            ));
+            ),
+            Some(policy_config) => policy_config.resolve_profile(
+                model_name,
+                self.router_queue_threshold,
+                self.router_queue_policy,
+            ),
         };
-        Ok(policy_config.resolve_profile(
-            model_name,
-            self.router_queue_threshold,
-            self.router_queue_policy,
-        ))
+        Ok(if self.disable_queueing {
+            profile.without_queueing()
+        } else {
+            profile
+        })
     }
 
     /// Return the custom worker-selection configuration from `router_policy_config`, if any.
@@ -1188,6 +1182,9 @@ impl KvRouterConfig {
         const DEFAULT_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
         const PREFILL_LOAD_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+        if self.disable_queueing {
+            return DEFAULT_RECHECK_INTERVAL;
+        }
         // `validate` parses router_policy_config at startup. Preserve the old
         // conservative behavior if this helper is called before validation, but do
         // not treat a worker-selection-only document as a queue policy profile.
@@ -2251,31 +2248,59 @@ worker_selection:
     }
 
     #[test]
-    fn kv_router_config_preserves_v1_3_wire_compatibility() {
+    fn kv_router_config_serializes_defaults_and_rejects_durable_kv_events() {
         let _: KvRouterConfig = serde_json::from_value(serde_json::json!({
-            "durable_kv_events": false,
             "router_snapshot_threshold": 1_000_000,
             "router_reset_states": false,
         }))
         .unwrap();
 
-        let value = serde_json::to_value(KvRouterConfig::default()).unwrap();
-        for post_v1_3_field in [
-            "decode_active_request_weight",
-            "router_tracking_hash",
+        let config = KvRouterConfig::default();
+        let value = serde_json::to_value(&config).unwrap();
+        for (field, expected) in [
+            (
+                "decode_active_request_weight",
+                serde_json::json!(config.decode_active_request_weight),
+            ),
+            (
+                "router_tracking_hash",
+                serde_json::to_value(config.router_tracking_hash).unwrap(),
+            ),
+            (
+                "enable_session_prefix_index",
+                serde_json::json!(config.enable_session_prefix_index),
+            ),
+            (
+                "conditional_disagg_enabled",
+                serde_json::json!(config.conditional_disagg_enabled),
+            ),
+            (
+                "conditional_disagg_policy",
+                serde_json::to_value(config.conditional_disagg_policy).unwrap(),
+            ),
+            (
+                "conditional_disagg_eff_isl_threshold",
+                serde_json::json!(config.conditional_disagg_eff_isl_threshold),
+            ),
+            (
+                "conditional_disagg_eff_isl_ratio_threshold",
+                serde_json::json!(config.conditional_disagg_eff_isl_ratio_threshold),
+            ),
+        ] {
+            assert_eq!(value.get(field), Some(&expected), "{field}");
+        }
+        for absent_field in [
             "router_tracking_key_file",
             "router_tracking_key_id",
-            "conditional_disagg_enabled",
-            "conditional_disagg_policy",
-            "conditional_disagg_eff_isl_threshold",
-            "conditional_disagg_eff_isl_ratio_threshold",
             "conditional_disagg_prefill_busy_threshold",
             "conditional_disagg_decode_busy_threshold",
-            "enable_session_prefix_index",
+            "router_approximate_cache_policy",
         ] {
-            assert!(value.get(post_v1_3_field).is_none(), "{post_v1_3_field}");
+            assert!(value.get(absent_field).is_none(), "{absent_field}");
         }
-        assert!(value.get("router_approximate_cache_policy").is_none());
+
+        let decoded: KvRouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
 
         let frontend_config = KvRouterConfig {
             router_prefill_policy: Some("prefill-policy".to_string()),
@@ -2286,15 +2311,17 @@ worker_selection:
         assert!(value.get("router_prefill_policy").is_none());
         assert!(value.get("router_decode_policy").is_none());
 
-        let error = serde_json::from_value::<KvRouterConfig>(serde_json::json!({
-            "durable_kv_events": true,
-        }))
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("durable_kv_events=true is not supported")
-        );
+        for durable_kv_events in [false, true] {
+            let error = serde_json::from_value::<KvRouterConfig>(serde_json::json!({
+                "durable_kv_events": durable_kv_events,
+            }))
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("unknown field `durable_kv_events`"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -2660,5 +2687,75 @@ models:
         };
         // With a threshold set, queueing is enabled
         assert!(with_threshold.queueing_enabled(None).unwrap());
+    }
+
+    #[test]
+    fn disable_queueing_clears_thresholds_and_preserves_classes() {
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            r#"
+default_policy_class: interactive
+policy_classes:
+  - name: interactive
+    quantum: 1
+    queue_policy: edf
+    slo_ttft_ms: 500
+    controlled_delay: true
+    prefill_busy_threshold_frac: 0.5
+  - name: batch
+    quantum: 1
+    queue_policy: fcfs
+    prefill_busy_threshold_frac: 0.8
+"#,
+        )
+        .unwrap();
+
+        let enabled = KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            router_prefill_load_model: RouterPrefillLoadModel::Ais,
+            router_policy_config: Some(policy_file.path().display().to_string()),
+            ..Default::default()
+        };
+        assert!(enabled.queueing_enabled(None).unwrap());
+        assert_eq!(
+            enabled.router_queue_recheck_interval(),
+            Duration::from_millis(100)
+        );
+
+        let disabled = KvRouterConfig {
+            disable_queueing: true,
+            ..enabled
+        };
+        assert!(!disabled.queueing_enabled(None).unwrap());
+        assert_eq!(
+            disabled.router_queue_recheck_interval(),
+            Duration::from_secs(60)
+        );
+        let profile = disabled.policy_profile(None).unwrap();
+        assert_eq!(profile.resolve_class_index(Some("interactive")), Ok(0));
+        assert_eq!(profile.resolve_class_index(Some("batch")), Ok(1));
+    }
+
+    #[test]
+    fn conditional_disagg_rejects_request_classifier() {
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            r#"
+request_classifier:
+  type: thunderagent
+"#,
+        )
+        .unwrap();
+
+        let config = KvRouterConfig {
+            conditional_disagg_enabled: true,
+            router_policy_config: Some(policy_file.path().display().to_string()),
+            ..Default::default()
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("conditional_disagg_enabled"));
+        assert!(err.contains("request_classifier"));
     }
 }
