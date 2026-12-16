@@ -307,6 +307,7 @@ pub(crate) fn build_generate_request(
         media_io_kwargs: None,
         stream_interval: None,
         kv_hints,
+        extra_args_json: None,
     })
 }
 
