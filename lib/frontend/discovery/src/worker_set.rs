@@ -204,7 +204,7 @@ pub struct WorkerSet {
     /// The model deployment card used to build this set's pipeline
     card: ModelDeploymentCard,
     /// Cached to avoid reading model metadata on each request.
-    is_ergo_model: bool,
+    preserve_native_thinking: bool,
     pub(crate) native_parser_overrides: dynamo_model_card::local_model::NativeParserOverrides,
 
     /// Image support belongs to the serving pool, including for adapter views.
@@ -278,7 +278,7 @@ impl WorkerSet {
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
         let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
-        let is_ergo_model = card.is_ergo_model();
+        let preserve_native_thinking = card.chat_capabilities().preserve_native_thinking;
         let decision_profile = card.decision_profile();
         Self {
             namespace,
@@ -286,7 +286,7 @@ impl WorkerSet {
             topology_target: None,
             mdcsum,
             card,
-            is_ergo_model,
+            preserve_native_thinking,
             native_parser_overrides: Default::default(),
             excludes_images,
             chat_engine: None,
@@ -529,7 +529,7 @@ impl WorkerSet {
     /// Build ParsingOptions from this WorkerSet's card configuration.
     pub fn parsing_options(&self) -> dynamo_frontend_protocols::openai::ParsingOptions {
         dynamo_frontend_protocols::openai::ParsingOptions {
-            preserve_native_thinking: self.is_ergo_model,
+            preserve_native_thinking: self.preserve_native_thinking,
             default_thinking_mode: self
                 .card
                 .runtime_config
@@ -765,7 +765,7 @@ impl WorkerSet {
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,
-            is_ergo_model: self.is_ergo_model,
+            preserve_native_thinking: self.preserve_native_thinking,
             native_parser_overrides: Default::default(),
             excludes_images: self.excludes_images,
             chat_engine: lora_context_engine(&self.chat_engine, &lora_name),

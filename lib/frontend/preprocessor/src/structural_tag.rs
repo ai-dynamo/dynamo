@@ -944,29 +944,9 @@ pub(super) fn validate_runtime_config(
     if dynamo_model_card::parser_family::configured_family(
         runtime_config.tool_call_parser.as_deref(),
         runtime_config.reasoning_parser.as_deref(),
-    ) == Some("ergo")
+    ) == Some(dynamo_model_card::parser_family::ERGO_UNIFIED_FAMILY)
     {
-        // Ergo is model-bound and deliberately has no generic V2 builder. Its
-        // native suffix always leaves reasoning to the worker's CONTROL gate.
-        anyhow::ensure!(
-            runtime_config.reasoning_parser.as_deref() == Some("ergo"),
-            "Ergo structural tags require the native ergo reasoning parser"
-        );
-        anyhow::ensure!(
-            configured_boundary != StructuralTagReasoningBoundary::StructuralTag,
-            "Ergo structural tags require backend-owned reasoning; use reasoning_boundary=auto or backend"
-        );
-        if let Some(config) = runtime_config.structural_tag.as_ref() {
-            anyhow::ensure!(
-                !config.allow_tool_calls_with_structured_output,
-                "Ergo does not support structural_tag.allow_tool_calls_with_structured_output"
-            );
-            anyhow::ensure!(
-                config.exclude_special_tokens != Some(false),
-                "Ergo requires structural_tag.exclude_special_tokens to be true or omitted"
-            );
-        }
-        return Ok(ResolvedReasoningBoundary::Backend);
+        return ergo::validate_runtime_config(runtime_config, configured_boundary);
     }
     if is_muse_spark_parser(structural_tag_parser(
         runtime_config.tool_call_parser.as_deref(),

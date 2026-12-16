@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.sglang import thinking_budget
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     extract_thinking_budget,
@@ -359,3 +362,153 @@ def test_global_token_filter_activation_is_not_cached(monkeypatch):
     assert apply_thinking_budget(request, {}, args) == {
         "custom_params": {"thinking_budget": 16}
     }
+
+
+@pytest.mark.parametrize("excluded_ids", [[1, 248], []], ids=["active", "inactive"])
+@pytest.mark.parametrize(
+    "text_exclusions", [[], ["<tool>"]], ids=["id-only", "id-first"]
+)
+def test_thinking_budget_uses_token_id_exclusions(
+    monkeypatch, excluded_ids, text_exclusions
+):
+    monkeypatch.setenv("SGLANG_MAX_THINK_TOKENS", "-1")
+    tokenizer = SimpleNamespace(excluded_ids=excluded_ids)
+    excluded_id_getter = Mock(side_effect=lambda tokenizer: tokenizer.excluded_ids)
+    detector = SimpleNamespace(
+        think_excluded_tokens=text_exclusions,
+        get_think_excluded_token_ids=excluded_id_getter,
+    )
+    monkeypatch.setattr(
+        thinking_budget,
+        "_create_reasoning_parser",
+        lambda *_args: SimpleNamespace(detector=detector),
+    )
+    engine = SimpleNamespace(tokenizer_manager=SimpleNamespace(tokenizer=tokenizer))
+    request = {
+        "stop_conditions": {"max_thinking_tokens": 16},
+        "require_reasoning": True,
+    }
+
+    if excluded_ids:
+        assert apply_thinking_budget(request, {}, _server_args(), engine=engine) == {
+            "custom_params": {"thinking_budget": 16}
+        }
+    else:
+        with pytest.raises(InvalidArgument, match="token filter is inactive"):
+            apply_thinking_budget(request, {}, _server_args(), engine=engine)
+    excluded_id_getter.assert_called_once_with(tokenizer)
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [None, SimpleNamespace(), SimpleNamespace(tokenizer_manager=SimpleNamespace())],
+    ids=["no-engine", "no-manager", "no-tokenizer"],
+)
+def test_token_id_exclusions_require_loaded_worker_tokenizer(monkeypatch, engine):
+    monkeypatch.setenv("SGLANG_MAX_THINK_TOKENS", "-1")
+    excluded_id_getter = Mock()
+    monkeypatch.setattr(
+        thinking_budget,
+        "_create_reasoning_parser",
+        lambda *_args: SimpleNamespace(
+            detector=SimpleNamespace(
+                think_excluded_tokens=[],
+                get_think_excluded_token_ids=excluded_id_getter,
+            )
+        ),
+    )
+
+    with pytest.raises(InvalidArgument, match="token filter is inactive"):
+        apply_thinking_budget(
+            {"stop_conditions": {"max_thinking_tokens": 16}, "require_reasoning": True},
+            {},
+            _server_args(),
+            engine=engine,
+        )
+    excluded_id_getter.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "excluded_tokens", [["<tool>"], []], ids=["active", "inactive"]
+)
+def test_thinking_budget_preserves_text_detector_validation(
+    monkeypatch, excluded_tokens
+):
+    monkeypatch.setenv("SGLANG_MAX_THINK_TOKENS", "-1")
+    monkeypatch.setattr(
+        thinking_budget,
+        "_create_reasoning_parser",
+        lambda *_args: SimpleNamespace(
+            detector=SimpleNamespace(think_excluded_tokens=excluded_tokens)
+        ),
+    )
+    request = {
+        "stop_conditions": {"max_thinking_tokens": 16},
+        "require_reasoning": True,
+    }
+
+    if excluded_tokens:
+        assert apply_thinking_budget(request, {}, _server_args()) == {
+            "custom_params": {"thinking_budget": 16}
+        }
+    else:
+        with pytest.raises(InvalidArgument, match="token filter is inactive"):
+            apply_thinking_budget(request, {}, _server_args())
+
+
+def test_token_id_exclusions_are_not_cached_by_parser_name(monkeypatch):
+    monkeypatch.setenv("SGLANG_MAX_THINK_TOKENS", "-1")
+    monkeypatch.setattr(
+        thinking_budget,
+        "_create_reasoning_parser",
+        lambda *_args: SimpleNamespace(
+            detector=SimpleNamespace(
+                think_excluded_tokens=[],
+                get_think_excluded_token_ids=lambda tokenizer: tokenizer.excluded_ids,
+            )
+        ),
+    )
+    engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(tokenizer=SimpleNamespace(excluded_ids=[1]))
+    )
+    request = {
+        "stop_conditions": {"max_thinking_tokens": 16},
+        "require_reasoning": True,
+    }
+    args = _server_args()
+
+    assert apply_thinking_budget(request, {}, args, engine=engine) == {
+        "custom_params": {"thinking_budget": 16}
+    }
+    engine.tokenizer_manager.tokenizer = SimpleNamespace(excluded_ids=[])
+    with pytest.raises(InvalidArgument, match="token filter is inactive"):
+        apply_thinking_budget(request, {}, args, engine=engine)
+
+
+def test_token_id_filter_supports_legacy_parser_constructor(monkeypatch):
+    monkeypatch.setenv("SGLANG_MAX_THINK_TOKENS", "-1")
+    parser_module = importlib.import_module("sglang.srt.parser.reasoning_parser")
+    tokenizer = SimpleNamespace()
+    excluded_id_getter = Mock(return_value=[1])
+    constructed = []
+
+    def legacy_constructor(model_type):
+        constructed.append(model_type)
+        return SimpleNamespace(
+            detector=SimpleNamespace(
+                think_excluded_tokens=[],
+                get_think_excluded_token_ids=excluded_id_getter,
+            )
+        )
+
+    monkeypatch.setattr(parser_module, "ReasoningParser", legacy_constructor)
+    engine = SimpleNamespace(tokenizer_manager=SimpleNamespace(tokenizer=tokenizer))
+
+    assert apply_thinking_budget(
+        {"stop_conditions": {"max_thinking_tokens": 16}, "require_reasoning": True},
+        {},
+        _server_args(),
+        engine=engine,
+    ) == {"custom_params": {"thinking_budget": 16}}
+    assert constructed == ["qwen3"]
+    excluded_id_getter.assert_called_once_with(tokenizer)

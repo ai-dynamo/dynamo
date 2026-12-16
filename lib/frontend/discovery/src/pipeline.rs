@@ -290,6 +290,8 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
     })
 }
 
+/// Resolved once per model, so the Rust and engine-native chat processors
+/// share one migration policy.
 fn pipeline_migration(
     card: &ModelDeploymentCard,
     configured_limit: u32,
@@ -297,12 +299,10 @@ fn pipeline_migration(
     metrics: Arc<Metrics>,
     requires_continuation: bool,
 ) -> Arc<Migration> {
-    // Both Rust and Python Ergo processors retain native state that replay
-    // cannot restore. Resolve that policy once while assembling the pipeline.
-    let limit = if card.is_ergo_model() {
-        0
-    } else {
+    let limit = if card.chat_capabilities().supports_migration {
         configured_limit
+    } else {
+        0
     };
     if requires_continuation {
         Migration::requiring_continuation(card, limit, max_seq_len, metrics)
@@ -332,12 +332,33 @@ impl PreprocessedRouting {
                 Pin<Box<dyn AsyncEngineStream<Annotated<BackendOutput>>>>,
             >,
     {
+        self.link_pipeline(
+            preprocessor,
+            tokenizer,
+            pipeline_migration(card, migration_limit, migration_max_seq_len, metrics, false),
+        )
+    }
+
+    fn link_pipeline<Req, Resp>(
+        &self,
+        preprocessor: Arc<OpenAIPreprocessor>,
+        tokenizer: dynamo_tokenizers::Tokenizer,
+        migration: Arc<Migration>,
+    ) -> anyhow::Result<ServiceEngine<SingleIn<Req>, ManyOut<Annotated<Resp>>>>
+    where
+        Req: Data,
+        Resp: Data,
+        OpenAIPreprocessor: Operator<
+                Context<Req>,
+                Pin<Box<dyn AsyncEngineStream<Annotated<Resp>>>>,
+                Context<PreprocessedRequest>,
+                Pin<Box<dyn AsyncEngineStream<Annotated<BackendOutput>>>>,
+            >,
+    {
         let frontend = SegmentSource::<SingleIn<Req>, ManyOut<Annotated<Resp>>>::new();
         let preprocessor_op = preprocessor.into_operator();
         let token_backend = Backend::from_tokenizer(tokenizer).into_operator();
-        let migration =
-            pipeline_migration(card, migration_limit, migration_max_seq_len, metrics, false)
-                .into_operator_for::<BackendOutput>();
+        let migration = migration.into_operator_for::<BackendOutput>();
         let prefill_op = self.prefill_router.into_operator();
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
@@ -406,14 +427,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::{Error, Result};
+    use dynamo_frontend_protocols::openai::ParsingOptions;
+    use dynamo_frontend_protocols::openai::chat_completions::unified_parser::ergo_tokens;
+    use dynamo_frontend_protocols::openai::chat_completions::{
+        NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+        aggregator::DeltaAggregator,
+    };
     use dynamo_frontend_protocols::request_state::migration::RequestContinuation;
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::checked_file::CheckedFile;
     use dynamo_model_card::model_card::{ModelInfoType, TokenizerKind};
-    use dynamo_router_host::migration::HasTokenIds;
+    use dynamo_model_card::model_type::ModelType;
+    use dynamo_model_card::parser_family::ERGO_UNIFIED_FAMILY;
     use dynamo_runtime::DistributedRuntime;
     use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContextProvider};
     use dynamo_runtime::error::{DynamoError, ErrorType};
+    use dynamo_runtime::pipeline::RouterMode;
     use dynamo_runtime::pipeline::{ResponseStream, ServerStreamingEngine, async_trait};
     use dynamo_runtime::protocols::maybe_error::MaybeError;
     use futures::StreamExt;
@@ -468,20 +497,52 @@ mod tests {
         }
     }
 
-    async fn assert_pipeline_dispatches<Resp: Data + HasTokenIds + DeserializeOwned>(
+    // Ergo request migration through the production pipeline assembly.
+
+    const ERGO_TOKENIZER: &[u8] =
+        include_bytes!("../../llm/tests/data/sample-models/mock-ergo/tokenizer.model");
+
+    fn routing_with_worker(
+        worker: ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
+    ) -> PreprocessedRouting {
+        // Aggregated serving: production uses these disabled pass-through hops.
+        PreprocessedRouting {
+            backend_engine: worker,
+            prefill_router: PrefillRouter::disabled(
+                Arc::new(ModelManager::new()),
+                RouterMode::RoundRobin,
+                None,
+            ),
+            encoder_router: EncoderRouter::disabled(),
+        }
+    }
+
+    /// Python processors (`--dyn-chat-processor sglang|vllm`) use
+    /// `build_preprocessed_pipeline`. Returns the number of worker dispatches.
+    async fn python_pipeline_dispatches(
         card: &ModelDeploymentCard,
-        output: fn(u32) -> Resp,
         requires_continuation: bool,
         midstream: bool,
-        expected_calls: usize,
-    ) {
+    ) -> usize {
         let calls = Arc::new(AtomicUsize::new(0));
-        let worker: ServerStreamingEngine<PreprocessedRequest, Annotated<Resp>> =
+        let worker: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
             Arc::new(FailingWorker {
                 calls: calls.clone(),
                 midstream,
-                output,
+                output: |id| LLMEngineOutput {
+                    token_ids: vec![id],
+                    ..Default::default()
+                },
             });
+        let engine = routing_with_worker(worker)
+            .build_preprocessed_pipeline(
+                card,
+                3,
+                None,
+                Arc::new(Metrics::new()),
+                requires_continuation,
+            )
+            .unwrap();
         let mut request = PreprocessedRequest::builder()
             .model(card.display_name.clone())
             .token_ids(vec![1, 2, 3])
@@ -493,49 +554,27 @@ mod tests {
             .output_options(OutputOptions::default())
             .build()
             .unwrap();
-        request.extra_args = Some(serde_json::json!({
-            "sglang_tito": {"sampling_params": {"max_new_tokens": 8}}
-        }));
-        // Python-native processors do not set the Rust parser guard. The
-        // pipeline's configured budget must prevent replay independently.
-        assert!(!request.token_id_parsing);
         if requires_continuation {
             request.continuation = Some(Arc::new(ReplayContinuation));
         }
-        let metrics = Arc::new(Metrics::new());
-        let migration = pipeline_migration(card, 3, None, metrics.clone(), requires_continuation);
-        let result = migration.generate(Context::new(request), worker).await;
-        if midstream {
-            let responses = result.unwrap().collect::<Vec<_>>().await;
-            assert_eq!(responses.len(), 4);
-            assert!(responses[..3].iter().all(|response| !response.is_error()));
-            assert_eq!(
-                responses[3].err().unwrap().error_type(),
-                ErrorType::Disconnected
-            );
-        } else {
-            assert!(result.is_err());
+        match engine.generate(Context::new(request)).await {
+            Ok(stream) => {
+                let responses = stream.collect::<Vec<_>>().await;
+                assert!(responses.last().unwrap().is_error());
+            }
+            Err(_) => assert!(!midstream),
         }
-        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
-        if expected_calls == 1 {
-            assert_eq!(
-                metrics.get_migration_new_request_count(&card.display_name),
-                0
-            );
-            assert_eq!(
-                metrics.get_migration_ongoing_request_count(&card.display_name),
-                0
-            );
-        }
+        calls.load(Ordering::SeqCst)
     }
 
     #[tokio::test]
-    async fn ergo_pipeline_migration_does_not_replay_native_state() {
-        for (model_type, tokenizer_class, expect_ergo) in [
-            (Some("ergo"), None, true),
-            (Some("llama"), Some("ErgoTokenizer"), true),
-            (None, Some("ErgoTokenizer"), true),
-            (Some("llama"), Some("LlamaTokenizer"), false),
+    async fn python_pipelines_follow_the_family_migration_capability() {
+        let mut fixtures = Vec::new();
+        for (model_type, tokenizer_class, expected_dispatches) in [
+            (Some("ergo"), None, 1),
+            (Some("llama"), Some("ErgoTokenizer"), 1),
+            (None, Some("ErgoTokenizer"), 1),
+            (Some("llama"), Some("LlamaTokenizer"), 4),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut card = ModelDeploymentCard::with_name_only("migration-fixture");
@@ -566,44 +605,488 @@ mod tests {
             card.tokenizer = Some(TokenizerKind::TikTokenModel(
                 CheckedFile::from_disk(&tokenizer_path).unwrap(),
             ));
-            assert!(card.runtime_config.tool_call_parser.is_none());
-            assert!(card.runtime_config.reasoning_parser.is_none());
-            let rust_output = |id| BackendOutput {
-                token_ids: vec![id],
-                ..Default::default()
-            };
-            let python_output = |id| LLMEngineOutput {
-                token_ids: vec![id],
-                ..Default::default()
-            };
-            if expect_ergo {
+            let label = format!("{model_type:?}/{tokenizer_class:?}");
+            assert_eq!(
+                card.required_chat_family(),
+                (tokenizer_class != Some("LlamaTokenizer")).then_some(ERGO_UNIFIED_FAMILY),
+                "{label}"
+            );
+            fixtures.push((label, card, expected_dispatches, Some(dir)));
+        }
+        for (tool, reasoning, expected_dispatches) in [
+            (Some("ergo"), Some("ergo"), 1),
+            (Some("ergo"), None, 1),
+            (None, Some("ergo"), 1),
+            (Some("ergo"), Some("qwen3"), 4),
+            (Some("qwen3"), Some("qwen3"), 4),
+        ] {
+            let mut card = ModelDeploymentCard::with_name_only("parser-only-fixture");
+            card.runtime_config.tool_call_parser = tool.map(str::to_owned);
+            card.runtime_config.reasoning_parser = reasoning.map(str::to_owned);
+            assert_eq!(card.required_chat_family(), None);
+            fixtures.push((
+                format!("tool={tool:?}, reasoning={reasoning:?}"),
+                card,
+                expected_dispatches,
+                None,
+            ));
+        }
+        let mut failures = Vec::new();
+        for (label, card, expected_dispatches, _directory) in fixtures {
+            for requires_continuation in [false, true] {
                 for midstream in [false, true] {
-                    assert_pipeline_dispatches(&card, rust_output, false, midstream, 1).await;
-                    for requires_continuation in [false, true] {
-                        assert_pipeline_dispatches(
-                            &card,
-                            python_output,
-                            requires_continuation,
-                            midstream,
-                            1,
-                        )
-                        .await;
+                    let dispatches =
+                        python_pipeline_dispatches(&card, requires_continuation, midstream).await;
+                    if dispatches != expected_dispatches {
+                        failures.push(format!(
+                            "{label}, continuation={requires_continuation}, midstream={midstream}: \
+                             expected {expected_dispatches} dispatches, got {dispatches}"
+                        ));
                     }
-                }
-            } else {
-                assert_pipeline_dispatches(&card, rust_output, false, false, 4).await;
-                for requires_continuation in [false, true] {
-                    assert_pipeline_dispatches(
-                        &card,
-                        python_output,
-                        requires_continuation,
-                        false,
-                        4,
-                    )
-                    .await;
                 }
             }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        /// The dispatch fails before the worker accepts the request.
+        Refuse,
+        /// The worker streams up to this many output tokens, then disconnects.
+        DisconnectAfter(usize),
+    }
+
+    /// One dispatch as the worker received it.
+    #[derive(Clone, Debug)]
+    struct ErgoAttempt {
+        token_ids: Vec<u32>,
+        max_tokens: Option<u32>,
+        token_id_parsing: bool,
+        guided_decoding: bool,
+    }
+
+    /// A scripted token source that resumes `output` from the replayed prefix
+    /// and honors the remaining `max_tokens`. This exercises frontend replay
+    /// and parser state; it does not model a native worker's reasoning filter
+    /// or prove that worker state survives migration. `faults[i]` makes attempt
+    /// `i` fail; later attempts complete.
+    struct ScriptedErgoWorker {
+        output: Vec<u32>,
+        faults: Vec<Fault>,
+        attempts: Arc<std::sync::Mutex<Vec<ErgoAttempt>>>,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+        for ScriptedErgoWorker
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+            let (request, context) = request.into_parts();
+            let (attempt, prompt_len) = {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push(ErgoAttempt {
+                    token_ids: request.token_ids.to_vec(),
+                    max_tokens: request.stop_conditions.max_tokens,
+                    token_id_parsing: request.token_id_parsing,
+                    guided_decoding: request.sampling_options.guided_decoding.is_some(),
+                });
+                (attempts.len() - 1, attempts[0].token_ids.len())
+            };
+            // The test separately asserts that the replayed suffix is exactly
+            // the generated prefix; here the worker only needs its length.
+            let start = request
+                .token_ids
+                .len()
+                .saturating_sub(prompt_len)
+                .min(self.output.len());
+            let budget = request
+                .stop_conditions
+                .max_tokens
+                .map_or(usize::MAX, |tokens| tokens as usize);
+            let end = self.output.len().min(start.saturating_add(budget));
+            let token = |id: u32| {
+                Annotated::from_data(LLMEngineOutput {
+                    token_ids: vec![id],
+                    ..Default::default()
+                })
+            };
+            let failure = |error_type| {
+                DynamoError::builder()
+                    .error_type(error_type)
+                    .message("scripted worker failure")
+                    .build()
+            };
+            let chunks: Vec<_> = match self.faults.get(attempt) {
+                Some(Fault::Refuse) => return Err(failure(ErrorType::CannotConnect).into()),
+                Some(Fault::DisconnectAfter(delivered)) => self.output
+                    [start..end.min(start + delivered)]
+                    .iter()
+                    .copied()
+                    .map(token)
+                    .chain(std::iter::once(Annotated::from_err(failure(
+                        ErrorType::Disconnected,
+                    ))))
+                    .collect(),
+                None => self.output[start..end]
+                    .iter()
+                    .copied()
+                    .map(token)
+                    .chain(std::iter::once(Annotated::from_data(
+                        if end == self.output.len() {
+                            LLMEngineOutput::stop()
+                        } else {
+                            LLMEngineOutput::length()
+                        },
+                    )))
+                    .collect(),
+            };
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter(chunks)),
+                context.context(),
+            ))
+        }
+    }
+
+    struct ErgoChatFixture {
+        card: ModelDeploymentCard,
+        preprocessor: Arc<OpenAIPreprocessor>,
+        tokenizer: dynamo_tokenizers::Tokenizer,
+        reasoning_close: u32,
+        interaction_close: u32,
+        _dir: tempfile::TempDir,
+    }
+
+    /// The same mock Ergo checkpoint the preprocessor's native tests load.
+    fn ergo_chat_fixture() -> ErgoChatFixture {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({
+                "architectures": [], "model_type": "ergo", "vocab_size": 400,
+                "bos_token_id": 2, "eos_token_id": 1, "max_position_embeddings": 8192
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("tokenizer.model"), ERGO_TOKENIZER).unwrap();
+        let mut card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
+        card.model_type = ModelType::Chat;
+        assert_eq!(card.required_chat_family(), Some(ERGO_UNIFIED_FAMILY));
+        let preprocessor = OpenAIPreprocessor::new(card.clone()).unwrap();
+        let tokenizer = card.tokenizer().unwrap();
+        let protocol = ergo_tokens(&**tokenizer).unwrap().protocol;
+        ErgoChatFixture {
+            card,
+            preprocessor,
+            reasoning_close: protocol.reasoning_close,
+            interaction_close: protocol.interaction_close,
+            tokenizer,
+            _dir: dir,
+        }
+    }
+
+    /// Byte tokens, so multi-byte UTF-8 characters span several output tokens.
+    fn byte_ids(tokenizer: &dynamo_tokenizers::Tokenizer, text: &str) -> Vec<u32> {
+        text.bytes()
+            .map(|byte| {
+                tokenizer
+                    .token_to_id(&format!("<0x{byte:02X}>"))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    async fn run_ergo_chat(
+        fixture: &ErgoChatFixture,
+        request: &serde_json::Value,
+        output: &[u32],
+        faults: Vec<Fault>,
+        migration_override: Option<Arc<Migration>>,
+    ) -> (
+        std::result::Result<Vec<Annotated<NvCreateChatCompletionStreamResponse>>, String>,
+        Vec<ErgoAttempt>,
+    ) {
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let routing = routing_with_worker(Arc::new(ScriptedErgoWorker {
+            output: output.to_vec(),
+            faults,
+            attempts: attempts.clone(),
+        }));
+        let engine = if let Some(migration) = migration_override {
+            routing.link_pipeline::<NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse>(
+                fixture.preprocessor.clone(),
+                fixture.tokenizer.clone(),
+                migration,
+            )
+        } else {
+            routing.build_pipeline::<NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse>(
+                &fixture.card,
+                fixture.preprocessor.clone(),
+                fixture.tokenizer.clone(),
+                3,
+                None,
+                Arc::new(Metrics::new()),
+            )
+        }
+        .unwrap();
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request.clone()).unwrap();
+        let items = match engine.generate(Context::new(request)).await {
+            Ok(stream) => Ok(stream.collect::<Vec<_>>().await),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        let attempts = attempts.lock().unwrap().clone();
+        (items, attempts)
+    }
+
+    // Deliberately bypass model policy to test frontend replay until worker state can be restored.
+    fn ungated_migration(fixture: &ErgoChatFixture) -> Arc<Migration> {
+        Migration::from_mdc(&fixture.card, 3, None, Arc::new(Metrics::new()))
+    }
+
+    /// What the client sees: stream errors, then the aggregated message.
+    async fn client_view(
+        items: std::result::Result<Vec<Annotated<NvCreateChatCompletionStreamResponse>>, String>,
+    ) -> serde_json::Value {
+        let items = match items {
+            Ok(items) => items,
+            Err(error) => return serde_json::json!({"request_error": error}),
+        };
+        let errors: Vec<String> = items
+            .iter()
+            .filter_map(|item| item.err().map(|error| error.to_string()))
+            .collect();
+        match DeltaAggregator::apply(
+            futures::stream::iter(items),
+            ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+        )
+        .await
+        {
+            Ok(response) => {
+                let choice = &response.inner.choices[0];
+                serde_json::json!({
+                    "stream_errors": errors,
+                    "content": choice.message.content,
+                    "reasoning_content": choice.message.reasoning_content,
+                    "tool_calls": choice.message.tool_calls,
+                    "finish_reason": choice.finish_reason,
+                    "usage": response.inner.usage,
+                })
+            }
+            Err(error) => {
+                serde_json::json!({"stream_errors": errors, "aggregate_error": error.to_string()})
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_chat_pipeline_gets_no_retries() {
+        let fixture = ergo_chat_fixture();
+        let request = serde_json::json!({
+            "model": "ergo-fixture",
+            "messages": [{"role": "user", "content": "go"}],
+            "stream": true,
+            "max_tokens": 64,
+        });
+        let output = [
+            byte_ids(&fixture.tokenizer, "plan"),
+            vec![fixture.reasoning_close],
+            byte_ids(&fixture.tokenizer, "answer"),
+            vec![fixture.interaction_close],
+        ]
+        .concat();
+        let mut failures = Vec::new();
+        for fault in [Fault::Refuse, Fault::DisconnectAfter(2)] {
+            let (items, attempts) =
+                run_ergo_chat(&fixture, &request, &output, vec![fault], None).await;
+            let view = client_view(items).await;
+            let has_error = match fault {
+                Fault::Refuse => view.get("request_error").is_some(),
+                Fault::DisconnectAfter(_) => view["stream_errors"]
+                    .as_array()
+                    .is_some_and(|errors| !errors.is_empty()),
+            };
+            if attempts.len() != 1 || !has_error {
+                failures.push(format!(
+                    "{fault:?}: expected one attempt and an error, got {} attempts, view={view}",
+                    attempts.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn ergo_chat_replay_preserves_frontend_output_at_scripted_failure_points() {
+        let fixture = ergo_chat_fixture();
+        let ids = |text: &str| byte_ids(&fixture.tokenizer, text);
+        let request = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "model": "ergo-fixture",
+                "messages": [{"role": "user", "content": "Summarize Hamlet."}],
+                "max_tokens": 64,
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            value
+        };
+        let thinking_off = serde_json::json!({"thinking": false});
+        let usage = serde_json::json!({"include_usage": true});
+        // (name, request, worker output, expected content, reasoning, finish)
+        let scenarios = [
+            (
+                "thinking, streamed with usage",
+                request(serde_json::json!({"stream": true, "stream_options": usage})),
+                [
+                    ids("plan é"),
+                    vec![fixture.reasoning_close],
+                    ids("Hamlet ✓"),
+                    vec![fixture.interaction_close],
+                ]
+                .concat(),
+                "Hamlet ✓",
+                Some("plan é"),
+                "stop",
+            ),
+            (
+                "thinking off, unary",
+                request(serde_json::json!({
+                    "stream": false, "chat_template_kwargs": thinking_off
+                })),
+                [ids("café ✓"), vec![fixture.interaction_close]].concat(),
+                "café ✓",
+                None,
+                "stop",
+            ),
+            (
+                "stop string across the failure",
+                request(serde_json::json!({
+                    "stream": true, "stop": ["STOP"], "chat_template_kwargs": thinking_off
+                })),
+                [ids("abSTOPcd"), vec![fixture.interaction_close]].concat(),
+                "ab",
+                None,
+                "stop",
+            ),
+            (
+                "max_tokens budget across the failure",
+                request(serde_json::json!({
+                    "stream": true, "max_tokens": 6, "stream_options": usage,
+                    "chat_template_kwargs": thinking_off
+                })),
+                ids("abcdefghij"),
+                "abcdef",
+                None,
+                "length",
+            ),
+        ];
+        for (name, request, output, content, reasoning, finish) in scenarios {
+            let (items, attempts) = run_ergo_chat(
+                &fixture,
+                &request,
+                &output,
+                vec![],
+                Some(ungated_migration(&fixture)),
+            )
+            .await;
+            let baseline = client_view(items).await;
+            assert_eq!(attempts.len(), 1, "{name}");
+            assert!(
+                !attempts[0].guided_decoding,
+                "{name}: no shared grammar rule"
+            );
+            assert!(attempts[0].token_id_parsing, "{name}");
+            assert_eq!(baseline["stream_errors"], serde_json::json!([]), "{name}");
+            assert_eq!(baseline["content"], content, "{name}: {baseline}");
+            assert_eq!(
+                baseline["reasoning_content"].as_str(),
+                reasoning,
+                "{name}: {baseline}"
+            );
+            assert_eq!(baseline["finish_reason"], finish, "{name}: {baseline}");
+
+            let mut plans = vec![vec![Fault::Refuse]];
+            for delivered in 0..=output.len() {
+                plans.push(vec![Fault::DisconnectAfter(delivered)]);
+                plans.push(vec![
+                    Fault::DisconnectAfter(delivered),
+                    Fault::DisconnectAfter(1),
+                ]);
+                plans.push(vec![Fault::Refuse, Fault::DisconnectAfter(delivered)]);
+            }
+            for faults in plans {
+                let (items, attempts) = run_ergo_chat(
+                    &fixture,
+                    &request,
+                    &output,
+                    faults.clone(),
+                    Some(ungated_migration(&fixture)),
+                )
+                .await;
+                if matches!(faults.first(), Some(Fault::Refuse)) {
+                    assert!(attempts.len() > 1, "{name}: {faults:?}");
+                }
+                let view = client_view(items).await;
+                assert_eq!(
+                    view, baseline,
+                    "{name}: faults={faults:?}, attempts={attempts:#?}"
+                );
+                // Each retry replays exactly a prefix of the generated output,
+                // never shrinking, and asks only for the remaining budget.
+                let prompt = &attempts[0].token_ids;
+                let mut replayed = 0;
+                for attempt in &attempts {
+                    assert!(attempt.token_id_parsing, "{name}: {faults:?}");
+                    assert!(attempt.token_ids.starts_with(prompt), "{name}: {faults:?}");
+                    let suffix = &attempt.token_ids[prompt.len()..];
+                    assert!(suffix.len() >= replayed, "{name}: {faults:?}");
+                    replayed = suffix.len();
+                    assert_eq!(suffix, &output[..replayed], "{name}: {faults:?}");
+                    assert_eq!(
+                        attempt.max_tokens,
+                        attempts[0].max_tokens.map(|max| max - replayed as u32),
+                        "{name}: {faults:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_tool_grammar_requests_keep_the_shared_no_migration_rule() {
+        let fixture = ergo_chat_fixture();
+        let request = serde_json::json!({
+            "model": "ergo-fixture",
+            "messages": [{"role": "user", "content": "go"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "chat_template_kwargs": {"thinking": false},
+            "stream": true, "max_tokens": 64,
+        });
+        let output = [
+            byte_ids(&fixture.tokenizer, "hi"),
+            vec![fixture.interaction_close],
+        ]
+        .concat();
+        let (items, attempts) = run_ergo_chat(
+            &fixture,
+            &request,
+            &output,
+            vec![Fault::DisconnectAfter(1)],
+            Some(ungated_migration(&fixture)),
+        )
+        .await;
+        // Guided decoding cannot resume on another worker for any model.
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].guided_decoding);
+        let view = client_view(items).await;
+        assert_ne!(view["stream_errors"], serde_json::json!([]), "{view}");
     }
 
     #[tokio::test]

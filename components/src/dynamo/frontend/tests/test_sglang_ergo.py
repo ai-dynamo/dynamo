@@ -572,6 +572,7 @@ def bridge_config_kwargs():
     [
         ({"model_type": "ergo"}, {}, None),
         ({"architectures": ["ErgoForCausalLM"]}, {}, None),
+        ({"tokenizer_class": "ErgoTokenizer"}, {}, None),
         ({"model_type": "llama"}, {"tokenizer_class": "ErgoTokenizer"}, None),
         ({"model_type": "llama"}, {}, "ergo"),
     ],
@@ -598,6 +599,23 @@ def test_non_ergo_keeps_renderer_without_native_adapter(
     monkeypatch, tmp_path, bridge_config_kwargs
 ):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+
+    def missing(name):
+        raise ModuleNotFoundError("missing native adapter API", name=name)
+
+    monkeypatch.setattr(native.importlib, "import_module", missing)
+    assert (
+        native.resolve_bridge_config(str(tmp_path), object(), **bridge_config_kwargs)
+        is None
+    )
+
+
+@pytest.mark.parametrize("tokenizer_metadata", [b"{", b"[]", b"\xff"])
+def test_non_ergo_with_unusable_tokenizer_metadata_keeps_renderer(
+    monkeypatch, tmp_path, bridge_config_kwargs, tokenizer_metadata
+):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (tmp_path / "tokenizer_config.json").write_bytes(tokenizer_metadata)
 
     def missing(name):
         raise ModuleNotFoundError("missing native adapter API", name=name)

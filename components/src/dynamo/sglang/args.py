@@ -16,6 +16,7 @@ from typing import Any, Dict, Generator, Optional
 import yaml
 from sglang.srt.server_args import ServerArgs
 
+from dynamo.common.chat_protocol import declares_ergo
 from dynamo.common.config_dump import register_encoder
 from dynamo.common.configuration.groups import DynamoRuntimeConfig
 from dynamo.common.configuration.groups.router_args import (
@@ -144,8 +145,7 @@ class Config:
         Call this on ``engine.server_args`` before the engine takes a request
         of any kind, including a warmup one.
         """
-        _validate_ergo_worker_tokenizer(server_args)
-        _validate_ergo_worker_parsers(server_args)
+        _validate_native_chat_protocol(server_args)
         _validate_dcp_attention_backend(
             server_args, backend_from_cli=self.attention_backend_from_cli
         )
@@ -157,15 +157,28 @@ class Config:
         return self.server_args
 
 
-def _validate_ergo_worker_tokenizer(server_args: Any) -> None:
-    """Keep Ergo's grammar and implicit stop-token support on every worker."""
-    if not getattr(server_args, "skip_tokenizer_init", False):
+def _validate_native_chat_protocol(server_args: Any) -> None:
+    """Check tokenizer and parser overrides together at launch and engine setup."""
+    resolved = resolved_server_args(server_args)
+    skip_tokenizer = getattr(resolved, "skip_tokenizer_init", False)
+    # SGLang resolves auto before we check the native parser contract.
+    incompatible = {
+        flag: parser
+        for flag in ("reasoning_parser", "tool_call_parser")
+        if (parser := getattr(resolved, flag, None)) not in (None, "ergo")
+    }
+    if not skip_tokenizer and not incompatible:
         return
 
-    hf_config = get_sglang_model_config(server_args).hf_config
-    if getattr(hf_config, "model_type", None) == "ergo" or (
-        "ErgoForCausalLM" in (getattr(hf_config, "architectures", None) or [])
+    tokenizer_path = getattr(resolved, "tokenizer_path", None) or getattr(
+        resolved, "model_path", None
+    )
+    if not declares_ergo(
+        get_sglang_model_config(server_args).hf_config, tokenizer_path
     ):
+        return
+
+    if skip_tokenizer:
         raise ValueError(
             "--skip-tokenizer-init is not supported for Ergo workers. Keep the "
             "SGLang worker tokenizer initialized for tool grammars, strict thinking, "
@@ -174,23 +187,7 @@ def _validate_ergo_worker_tokenizer(server_args: Any) -> None:
             "and decode workers."
         )
 
-
-def _validate_ergo_worker_parsers(server_args: Any) -> None:
-    """Retain the native token grammar's reasoning terminator for Ergo."""
-    # The native Ergo runtime resolves omitted parsers to ergo. Inspect that
-    # resolved view so an explicit auto selection is handled by SGLang too.
-    resolved = resolved_server_args(server_args)
-    incompatible = {
-        flag: parser
-        for flag in ("reasoning_parser", "tool_call_parser")
-        if (parser := getattr(resolved, flag, None)) not in (None, "ergo")
-    }
-    if not incompatible:
-        return
-    hf_config = get_sglang_model_config(server_args).hf_config
-    if getattr(hf_config, "model_type", None) == "ergo" or (
-        "ErgoForCausalLM" in (getattr(hf_config, "architectures", None) or [])
-    ):
+    if incompatible:
         flags = ", ".join(
             f"--{flag.replace('_', '-')} {parser}"
             for flag, parser in incompatible.items()
@@ -999,8 +996,7 @@ async def parse_args(args: list[str]) -> Config:
         )
 
     backend_from_cli = _attention_backend_from_cli(parsed_args)
-    _validate_ergo_worker_tokenizer(server_args)
-    _validate_ergo_worker_parsers(server_args)
+    _validate_native_chat_protocol(server_args)
     _validate_dcp_attention_backend(server_args, backend_from_cli=backend_from_cli)
 
     if dynamo_config.use_sglang_tokenizer:

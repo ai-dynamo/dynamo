@@ -58,8 +58,8 @@ use uuid::Uuid;
 
 use crate::openai::GuidedToolConstraint;
 use dynamo_model_card_types::parser_family::{
-    BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY,
-    MISTRAL_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY,
+    BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, ERGO_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY,
+    KIMI_K3_UNIFIED_FAMILY, MISTRAL_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY,
     NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY, SOLAR_OPEN2_UNIFIED_FAMILY,
     configured_family,
 };
@@ -209,18 +209,22 @@ fn required_token(family: &str) -> Option<&'static RequiredToken> {
         .find(|required| required.family == family)
 }
 
+/// Framing and grammar exclusions must come from the same tokenizer.
+pub struct ErgoTokens {
+    pub protocol: dynamo_parsers_v2::unified::ergo::ErgoProtocol,
+    pub special_ids: Vec<u32>,
+}
+
 /// The tokenizer implementation validates piece types when it loads the model.
 /// Requiring special membership here also rejects ordinary spelling lookalikes.
-pub fn ergo_protocol(
-    tokenizer: &dyn dynamo_tokenizers::traits::Tokenizer,
-) -> anyhow::Result<dynamo_parsers_v2::unified::ergo::ErgoProtocol> {
-    let special = tokenizer.special_token_ids()?;
+pub fn ergo_tokens(tokenizer: &dyn Tokenizer) -> anyhow::Result<ErgoTokens> {
+    let special_ids = tokenizer.special_token_ids()?;
     let id = |piece: &str| -> anyhow::Result<u32> {
         let id = tokenizer
             .token_to_id(piece)?
             .with_context(|| format!("Ergo tokenizer is missing {piece}"))?;
         anyhow::ensure!(
-            special.contains(&id),
+            special_ids.contains(&id),
             "Ergo {piece} must be a CONTROL/EOS piece"
         );
         Ok(id)
@@ -235,7 +239,10 @@ pub fn ergo_protocol(
         eos: id("<eos>")?,
     };
     protocol.validate()?;
-    Ok(protocol)
+    Ok(ErgoTokens {
+        protocol,
+        special_ids,
+    })
 }
 
 /// Reject model setup when the configured unified family needs a vocabulary token
@@ -245,13 +252,12 @@ pub fn check_family_tokens(
     reasoning_parser: Option<&str>,
     tokenizer: &dyn Tokenizer,
 ) -> anyhow::Result<()> {
-    if configured_family(tool_call_parser, reasoning_parser) == Some("ergo") {
-        ergo_protocol(tokenizer)?;
+    let family = configured_family(tool_call_parser, reasoning_parser);
+    if family == Some(ERGO_UNIFIED_FAMILY) {
+        ergo_tokens(tokenizer)?;
         return Ok(());
     }
-    let Some(required) =
-        configured_family(tool_call_parser, reasoning_parser).and_then(required_token)
-    else {
+    let Some(required) = family.and_then(required_token) else {
         return Ok(());
     };
     let token = required.token;

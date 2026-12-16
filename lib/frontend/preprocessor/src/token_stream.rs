@@ -3,8 +3,8 @@
 
 //! Token-aware response ingestion, coordinating decoding, stops and parser events.
 //!
-//! Ergo is the first supported family. Its CONTROL identities travel beside the
-//! admitted text; the existing decoder owns byte decoding and stop trimming.
+//! The decoder owns byte decoding and stop trimming. Only admitted text and
+//! ordered control IDs reach the protocol parser.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -13,17 +13,13 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use dynamo_parsers_v2::unified::ergo::{ErgoParser, ErgoProtocol};
-use dynamo_parsers_v2::{
-    UnifiedParser, UnifiedParserInit, UnifiedParserOutput, UnifiedParserStartingState,
-};
+use dynamo_parsers_v2::{UnifiedParser, UnifiedParserOutput};
 use dynamo_runtime::{engine::AsyncEngineContext, protocols::annotated::Annotated};
 use dynamo_tokenizers::{Tokenizer, traits::Tokenizer as TokenizerTrait};
 use futures::{Stream, StreamExt};
 
 use crate::backend::{Decoder, StopTrigger};
 use dynamo_frontend_protocols::{
-    openai::chat_completions::NvCreateChatCompletionRequest,
     request_state::{token_parser::TokenParserOutput, tracker::RequestTracker},
     worker::{
         StopConditions,
@@ -31,60 +27,37 @@ use dynamo_frontend_protocols::{
     },
 };
 
-pub(crate) use dynamo_frontend_protocols::openai::chat_completions::unified_parser::ergo_protocol;
+/// Per-request protocol state. Dispatch once when wrapping the response,
+/// keeping the decoder and parser concrete throughout the token loop.
+pub(super) trait TokenProtocol: Send + Sync + 'static {
+    type Parser: UnifiedParser;
+    fn new_parser(&self) -> Result<Self::Parser>;
+    fn is_boundary(&self, id: u32) -> bool;
+    fn is_end(&self, id: u32) -> bool;
+    fn control(parser: &mut Self::Parser, id: u32, out: &mut UnifiedParserOutput) -> Result<()>;
+    fn text(parser: &mut Self::Parser, text: &str, out: &mut UnifiedParserOutput) -> Result<()>;
+}
 
-pub(super) struct ErgoStreamConfig {
+pub(super) struct TokenStreamConfig<P> {
     tokenizer: Tokenizer,
-    protocol: ErgoProtocol,
+    protocol: P,
     stops: StopConditions,
     include_stop: bool,
     no_stop_trim: bool,
     skip_special_tokens: bool,
-    starts_in_reasoning: bool,
-    parse_tools: bool,
     streaming: bool,
     choices: usize,
     tracker: Option<Arc<RequestTracker>>,
 }
 
-impl ErgoStreamConfig {
+impl<P: TokenProtocol> TokenStreamConfig<P> {
     pub(super) fn prepare(
+        protocol: P,
         tokenizer: Arc<dyn TokenizerTrait>,
-        request: &NvCreateChatCompletionRequest,
         original_stream_flag: bool,
         common: &mut PreprocessedRequest,
         tracker: Option<Arc<RequestTracker>>,
-    ) -> Result<Self> {
-        let protocol = ergo_protocol(tokenizer.as_ref())?;
-        if common.output_options.logprobs.is_some() {
-            return Err(super::invalid_argument_error(
-                "Ergo token-native chat logprobs are not yet supported",
-            ));
-        }
-        if common.jail_seed.is_some() || common.migration_state.is_some() {
-            return Err(super::invalid_argument_error(
-                "Ergo token-native chat does not support decoder migration checkpoints yet",
-            ));
-        }
-        let thinking =
-            dynamo_renderer::ergo::thinking_enabled(request.chat_template_args.as_ref())?;
-        // Native Chat keeps this worker flag true on thinking continuations,
-        // even though its output parser starts in the response channel.
-        common.require_reasoning = thinking;
-        if !common.stop_conditions.ignore_eos.unwrap_or(false) {
-            let hidden = common
-                .stop_conditions
-                .stop_token_ids_hidden
-                .get_or_insert_default();
-            for id in [protocol.eos, protocol.interaction_close] {
-                if !hidden.contains(&id) {
-                    hidden.push(id);
-                }
-                if !common.eos_token_ids.contains(&id) {
-                    common.eos_token_ids.push(id);
-                }
-            }
-        }
+    ) -> Self {
         let config = Self {
             tokenizer: tokenizer.into(),
             protocol,
@@ -95,13 +68,6 @@ impl ErgoStreamConfig {
                 .unwrap_or(false),
             no_stop_trim: common.output_options.no_stop_trim.unwrap_or(false),
             skip_special_tokens: common.output_options.skip_special_tokens.unwrap_or(false),
-            starts_in_reasoning: thinking
-                && !(request.common.continue_final_message == Some(true)
-                    && matches!(
-                        request.inner.messages.last(),
-                        Some(dynamo_protocols::types::ChatCompletionRequestMessage::Assistant(_))
-                    )),
-            parse_tools: super::OpenAIPreprocessor::tool_call_parsing_enabled(request),
             streaming: original_stream_flag,
             choices: common.sampling_options.n.unwrap_or(1) as usize,
             tracker,
@@ -114,10 +80,10 @@ impl ErgoStreamConfig {
         // CONTROL IDs reach the parser independently of decoded worker text.
         common.output_options.skip_special_tokens = Some(false);
         common.token_id_parsing = true;
-        Ok(config)
+        config
     }
 
-    fn choice(&self) -> Result<Choice> {
+    fn choice(&self) -> Result<Choice<P>> {
         let decoder = Decoder::new(
             self.tokenizer.decode_stream(&[], self.skip_special_tokens),
             self.stops.clone(),
@@ -127,18 +93,9 @@ impl ErgoStreamConfig {
             self.tracker.clone(),
             None,
         );
-        let mut parser = ErgoParser::from_decoded_pieces(self.protocol, self.parse_tools)?;
-        parser.initialize_request(UnifiedParserInit {
-            starting_state: if self.starts_in_reasoning {
-                UnifiedParserStartingState::Reasoning
-            } else {
-                UnifiedParserStartingState::Response
-            },
-            ..Default::default()
-        })?;
         Ok(Choice {
             decoder,
-            parser,
+            parser: self.protocol.new_parser()?,
             pending: VecDeque::new(),
             finished: false,
             engine_finished: false,
@@ -151,15 +108,15 @@ enum Piece {
     Control(u32),
 }
 
-struct Choice {
+struct Choice<P: TokenProtocol> {
     decoder: Decoder,
-    parser: ErgoParser,
+    parser: P::Parser,
     pending: VecDeque<Piece>,
     finished: bool,
     engine_finished: bool,
 }
 
-impl Choice {
+impl<P: TokenProtocol> Choice<P> {
     fn enqueue(&mut self, source: Option<String>, control: Option<u32>) {
         if let Some(text) = source.filter(|text| !text.is_empty()) {
             self.pending.push_back(Piece::Text(text));
@@ -175,19 +132,19 @@ impl Choice {
         let mut remaining = admitted.unwrap_or("");
         while let Some(piece) = self.pending.pop_front() {
             match piece {
-                Piece::Control(id) => self.parser.parse_token_piece_into(id, None, out)?,
+                Piece::Control(id) => P::control(&mut self.parser, id, out)?,
                 Piece::Text(mut text) => {
                     let count = text.len().min(remaining.len());
                     ensure!(
                         text.is_char_boundary(count) && remaining.is_char_boundary(count),
-                        "Ergo stop filter split UTF-8"
+                        "Token stop filter split UTF-8"
                     );
                     ensure!(
                         text[..count] == remaining[..count],
-                        "Ergo decoder and stop-filter prefixes differ"
+                        "Token decoder and stop-filter prefixes differ"
                     );
                     if count != 0 {
-                        self.parser.parse_text_piece_into(&text[..count], out)?;
+                        P::text(&mut self.parser, &text[..count], out)?;
                     }
                     remaining = &remaining[count..];
                     if count < text.len() {
@@ -199,7 +156,7 @@ impl Choice {
         }
         ensure!(
             remaining.is_empty(),
-            "Ergo stop filter released bytes without token provenance"
+            "Token stop filter released bytes without token provenance"
         );
         Ok(())
     }
@@ -225,7 +182,7 @@ impl Choice {
         // default EOF policy for streaming and other finish reasons.
         let suppress_call_tail = suppress_unterminated_call
             && trigger.is_none()
-            && self.parser.has_unterminated_tool_call();
+            && self.parser.has_pending_native_tool_call();
         out.events
             .extend(self.parser.finish()?.events.into_iter().filter(|event| {
                 !suppress_call_tail
@@ -235,7 +192,7 @@ impl Choice {
         Ok(trigger)
     }
 
-    fn process(&mut self, data: &mut BackendOutput, config: &ErgoStreamConfig) -> Result<()> {
+    fn process(&mut self, data: &mut BackendOutput, config: &TokenStreamConfig<P>) -> Result<()> {
         // Preserve the engine's finish before decoding can synthesize a local stop.
         self.engine_finished |= data.finish_reason.is_some();
         if self.finished {
@@ -260,13 +217,14 @@ impl Choice {
         }
         ensure!(
             data.text.as_deref().is_none_or(str::is_empty) || !data.token_ids.is_empty(),
-            "Ergo requires generated token IDs; a text-only worker chunk cannot preserve CONTROL framing"
+            "Token parsing requires generated token IDs; a text-only worker chunk cannot preserve CONTROL framing"
         );
         let mut out = UnifiedParserOutput::default();
         let mut consumed = 0;
         let mut stop = None;
         for &id in &data.token_ids {
-            let (step, source) = if config.protocol.is_boundary(id) {
+            let boundary = config.protocol.is_boundary(id);
+            let (step, source) = if boundary {
                 self.decoder.step_control_with_decoded_text(
                     id,
                     &config.tokenizer,
@@ -277,12 +235,9 @@ impl Choice {
             };
             consumed += 1;
             // Ignoring an end token must also keep the native parser open.
-            let ignored_end = config.stops.ignore_eos.unwrap_or(false)
-                && [config.protocol.eos, config.protocol.interaction_close].contains(&id);
-            self.enqueue(
-                source,
-                (config.protocol.is_boundary(id) && !ignored_end).then_some(id),
-            );
+            let ignored_end =
+                config.stops.ignore_eos.unwrap_or(false) && config.protocol.is_end(id);
+            self.enqueue(source, (boundary && !ignored_end).then_some(id));
             self.admit(step.released_text.as_deref(), &mut out)?;
             if step.stop_trigger.is_some() {
                 stop = step.stop_trigger;
@@ -310,7 +265,6 @@ impl Choice {
                 Some(FinishReason::Error(_) | FinishReason::Cancelled)
             );
             let suppress_unterminated_call = !config.streaming
-                && config.parse_tools
                 && stop.is_none()
                 && matches!(data.finish_reason, Some(FinishReason::Length));
             let flush_stop = self.finish(
@@ -335,9 +289,9 @@ impl Choice {
     }
 }
 
-pub(super) fn parse_stream<S>(
+pub(super) fn parse_stream<S, P: TokenProtocol>(
     stream: S,
-    config: ErgoStreamConfig,
+    config: TokenStreamConfig<P>,
     context: Arc<dyn AsyncEngineContext>,
 ) -> Pin<Box<dyn Stream<Item = Annotated<BackendOutput>> + Send>>
 where
@@ -345,7 +299,7 @@ where
 {
     Box::pin(async_stream::stream! {
         let mut stream = Box::pin(stream);
-        let mut choices: HashMap<u32, Choice> = HashMap::new();
+        let mut choices: HashMap<u32, Choice<P>> = HashMap::new();
         let mut failed = false;
         while let Some(mut response) = stream.next().await {
             if response.error.is_some() { failed = true; yield response; break; }
@@ -354,7 +308,7 @@ where
                 if index as usize >= config.choices {
                     context.stop_generating();
                     failed = true;
-                    yield Annotated::from_error("Ergo worker returned an out-of-range choice index");
+                    yield Annotated::from_error("Worker returned an out-of-range choice index");
                     break;
                 }
                 let result = (|| -> Result<()> {
@@ -403,8 +357,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat_protocol::ergo::ErgoRequest;
+    use dynamo_frontend_protocols::openai::chat_completions::{
+        NvCreateChatCompletionRequest, unified_parser::ergo_tokens,
+    };
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions};
     use dynamo_parsers_v2::UnifiedParserEvent;
+    use dynamo_parsers_v2::unified::ergo::ErgoProtocol;
     use dynamo_tokenizers::{Encoding, traits};
     use serde_json::json;
 
@@ -450,7 +409,11 @@ mod tests {
         }
     }
 
-    struct CountingTokenizer(Arc<std::sync::atomic::AtomicUsize>);
+    #[derive(Default)]
+    struct CountingTokenizer {
+        decoded_ids: std::sync::atomic::AtomicUsize,
+        vocabulary_reads: std::sync::atomic::AtomicUsize,
+    }
 
     impl traits::Encoder for CountingTokenizer {
         fn encode(&self, text: &str) -> Result<Encoding> {
@@ -464,7 +427,7 @@ mod tests {
 
     impl traits::Decoder for CountingTokenizer {
         fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<traits::DecodeResult> {
-            self.0
+            self.decoded_ids
                 .fetch_add(ids.len(), std::sync::atomic::Ordering::Relaxed);
             TestTokenizer.decode(ids, skip_special_tokens)
         }
@@ -472,10 +435,14 @@ mod tests {
 
     impl traits::Tokenizer for CountingTokenizer {
         fn token_to_id(&self, piece: &str) -> Result<Option<u32>> {
+            self.vocabulary_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TestTokenizer.token_to_id(piece)
         }
 
         fn special_token_ids(&self) -> Result<Vec<u32>> {
+            self.vocabulary_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TestTokenizer.special_token_ids()
         }
     }
@@ -487,7 +454,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        let protocol = ergo_protocol(native.as_ref()).unwrap();
+        let protocol = ergo_tokens(native.as_ref()).unwrap().protocol;
         // The vendor replay [475, 9, 379, 421] has the same byte/CONTROL shape.
         // Resolve the byte pieces in the checked-in synthetic tokenizer instead.
         let token = |piece| native.token_to_id(piece).unwrap().unwrap();
@@ -502,14 +469,17 @@ mod tests {
     fn ids(text: &str) -> Vec<u32> {
         text.chars().map(|ch| ch as u32 + 1000).collect()
     }
-    fn setup(extra: serde_json::Value, stops: &[&str]) -> (ErgoStreamConfig, PreprocessedRequest) {
+    fn requests(
+        extra: serde_json::Value,
+        stops: &[&str],
+    ) -> (NvCreateChatCompletionRequest, PreprocessedRequest) {
         let mut request = json!({"model":"neutral-name", "messages":[{"role":"user", "content":"go"}], "tools":[{"type":"function", "function":{"name":"f", "parameters":{"type":"object"}}}], "chat_template_kwargs":{"thinking":false}});
         request
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let request: NvCreateChatCompletionRequest = serde_json::from_value(request).unwrap();
-        let mut common = PreprocessedRequest::builder()
+        let common = PreprocessedRequest::builder()
             .model("neutral-name".into())
             .token_ids(vec![])
             .stop_conditions(StopConditions {
@@ -521,18 +491,58 @@ mod tests {
             .output_options(OutputOptions::default())
             .build()
             .unwrap();
-        let config = ErgoStreamConfig::prepare(
+        (request, common)
+    }
+
+    #[test]
+    fn ergo_grammar_and_stream_share_one_vocabulary_binding() {
+        use crate::chat_protocol::ChatProtocol;
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use std::sync::atomic::Ordering;
+
+        let counter = Arc::new(CountingTokenizer::default());
+        let tokenizer: Arc<dyn traits::Tokenizer> = counter.clone();
+        let protocol =
+            ChatProtocol::bind(&mut Default::default(), Some("ergo"), tokenizer.as_ref()).unwrap();
+        let reads = counter.vocabulary_reads.load(Ordering::Relaxed);
+        assert!(reads > 0);
+        for streaming in [false, true] {
+            let (request, mut common) = requests(json!({}), &[]);
+            assert!(
+                protocol
+                    .prepare_token_stream(&tokenizer, &request, streaming, &mut common, None)
+                    .unwrap()
+                    .is_some()
+            );
+            let tools = request.validated_effective_tools().unwrap();
+            assert!(matches!(
+                protocol
+                    .apply_tool_grammar(&request, tools.as_ref(), None, &mut common)
+                    .unwrap(),
+                Some(GuidedToolConstraint::StructuralTag)
+            ));
+        }
+        assert_eq!(counter.vocabulary_reads.load(Ordering::Relaxed), reads);
+    }
+
+    fn setup(
+        extra: serde_json::Value,
+        stops: &[&str],
+    ) -> (TokenStreamConfig<ErgoRequest>, PreprocessedRequest) {
+        let (request, mut common) = requests(extra, stops);
+        let ids = ergo_tokens(&TestTokenizer).unwrap().protocol;
+        let protocol = ErgoRequest::prepare(ids, &request, &mut common).unwrap();
+        let config = TokenStreamConfig::prepare(
+            protocol,
             Arc::new(TestTokenizer),
-            &request,
             request.inner.stream.unwrap_or(false),
             &mut common,
             None,
-        )
-        .unwrap();
+        );
         (config, common)
     }
     fn process(
-        config: &ErgoStreamConfig,
+        config: &TokenStreamConfig<ErgoRequest>,
         tokens: &[u32],
         chunk_size: usize,
     ) -> (Vec<UnifiedParserEvent>, BackendOutput) {
@@ -741,7 +751,7 @@ mod tests {
             for chunk_size in 1..=tokens.len() {
                 let (mut config, _) = setup(json!({"chat_template_kwargs":{"thinking":true}}), &[]);
                 config.tokenizer = tokenizer.clone();
-                config.protocol = protocol;
+                config.protocol.ids = protocol;
                 config.skip_special_tokens = skip_special_tokens;
                 let mut choice = config.choice().unwrap();
                 let mut events = Vec::new();
@@ -776,7 +786,7 @@ mod tests {
         for chunk_size in 1..=tokens.len() {
             let (mut config, _) = setup(json!({"chat_template_kwargs":{"thinking":true}}), &[stop]);
             config.tokenizer = tokenizer.clone();
-            config.protocol = protocol;
+            config.protocol.ids = protocol;
             config.skip_special_tokens = true;
             let (events, terminal) = process(&config, &tokens, chunk_size);
             assert!(reasoning(&events).is_empty());
@@ -791,16 +801,16 @@ mod tests {
 
     #[test]
     fn repeated_control_decoding_does_linear_work_and_keeps_accounting() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
 
         let mut previous_work = None;
         for count in [2048, 4096] {
-            let work = Arc::new(AtomicUsize::new(0));
-            let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CountingTokenizer(work.clone()));
+            let work = Arc::new(CountingTokenizer::default());
+            let tokenizer: Arc<dyn traits::Tokenizer> = work.clone();
             let (mut config, _) = setup(json!({}), &[]);
             config.tokenizer = tokenizer.into();
             let mut choice = config.choice().unwrap();
-            let tokens = vec![config.protocol.reasoning_open; count];
+            let tokens = vec![config.protocol.ids.reasoning_open; count];
             let mut frame = BackendOutput {
                 token_ids: tokens.clone(),
                 finish_reason: Some(FinishReason::Length),
@@ -810,7 +820,7 @@ mod tests {
             assert_eq!(frame.token_ids, tokens);
             assert!(frame.token_parser_output.unwrap().events.is_empty());
             assert_eq!(frame.finish_reason, Some(FinishReason::Length));
-            let current_work = work.load(Ordering::Relaxed);
+            let current_work = work.decoded_ids.load(Ordering::Relaxed);
             assert!(
                 current_work <= count * 2,
                 "decoded {current_work} IDs for {count} inputs"

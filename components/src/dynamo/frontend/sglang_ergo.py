@@ -27,6 +27,8 @@ from uuid import uuid4
 
 import msgspec
 
+from dynamo.common.chat_protocol import declares_ergo
+
 from .thinking import apply_default_thinking_mode_to_template_kwargs
 
 logger = logging.getLogger(__name__)
@@ -106,36 +108,8 @@ def _config_namespace(model_path: str) -> SimpleNamespace | None:
     return SimpleNamespace(
         architectures=config.get("architectures") or [],
         model_type=config.get("model_type") or "",
+        tokenizer_class=config.get("tokenizer_class"),
     )
-
-
-def _declares_ergo(
-    model_path: str,
-    hf_config: SimpleNamespace | None,
-    tokenizer: Any,
-    tool_call_parser: str | None,
-    reasoning_parser: str | None,
-) -> bool:
-    if "ergo" in (tool_call_parser, reasoning_parser):
-        return True
-    if hf_config is not None and (
-        hf_config.model_type == "ergo"
-        or (
-            isinstance(hf_config.architectures, list)
-            and "ErgoForCausalLM" in hf_config.architectures
-        )
-    ):
-        return True
-    if type(tokenizer).__name__ == "ErgoTokenizer":
-        return True
-    try:
-        with open(
-            os.path.join(model_path, "tokenizer_config.json"), encoding="utf-8"
-        ) as f:
-            config = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return False
-    return isinstance(config, dict) and config.get("tokenizer_class") == "ErgoTokenizer"
 
 
 def resolve_bridge_config(
@@ -152,8 +126,10 @@ def resolve_bridge_config(
 ) -> ChatEncodingBridgeConfig | None:
     """Select the token-native Ergo adapter without rerouting other models."""
     hf_config = _config_namespace(model_path)
-    requires_ergo = _declares_ergo(
-        model_path, hf_config, tokenizer, tool_call_parser, reasoning_parser
+    requires_ergo = (
+        "ergo" in (tool_call_parser, reasoning_parser)
+        or type(tokenizer).__name__ == "ErgoTokenizer"
+        or declares_ergo(hf_config, model_path)
     )
     if chat_template_override is not None:
         if requires_ergo:

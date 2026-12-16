@@ -295,11 +295,7 @@ impl Migration {
 
     /// The retries `request` may make on this pipeline.
     fn retry_limit(&self, request: &PreprocessedRequest) -> u32 {
-        // Token-native parsers retain ordered CONTROL state outside this replay
-        // operator. A new worker attempt cannot restore that parser checkpoint.
-        if request.token_id_parsing
-            || (self.requires_continuation && request.continuation.is_none())
-        {
+        if self.requires_continuation && request.continuation.is_none() {
             0
         } else {
             self.migration_limit
@@ -1588,15 +1584,6 @@ mod tests {
         fn next_attempt(&self, _: usize, _: &mut PreprocessedRequest) -> Result<(), String> {
             Err("the test format refuses".to_string())
         }
-    }
-
-    #[test]
-    fn token_native_parser_state_disables_migration() {
-        let migration = Migration::new(3, None, TEST_MODEL.to_string(), Arc::new(Metrics::new()));
-        let mut request = create_mock_request(1);
-        assert_eq!(migration.retry_limit(&request), 3);
-        request.token_id_parsing = true;
-        assert_eq!(migration.retry_limit(&request), 0);
     }
 
     #[test]

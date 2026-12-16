@@ -23,6 +23,7 @@ use crate::local_model::runtime_config::{
     SPEC_DECODE_RUNTIME_KEY, TokenizerBackend, VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
 };
 use crate::model_type::{ModelInput, ModelType};
+use crate::parser_family::{ERGO_UNIFIED_FAMILY, configured_family};
 use crate::router_config::RouterConfig;
 use crate::tensor_model::TensorModelConfig;
 use anyhow::{Context, Result};
@@ -40,6 +41,33 @@ const MAX_DEFAULT_TOKENIZER_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 // Cache RSS measures 1.3-3.3x the token-ID budget once per-entry metadata is included.
 const TOKENIZER_CACHE_MEMORY_FRACTION: u64 = 16;
 static TOKENIZER_CACHE: OnceLock<dynamo_tokenizers::SharedTokenizerCache> = OnceLock::new();
+
+/// Frontend policy shared by Rust and engine-native chat processors. Derived
+/// locally so adding a protocol never changes the discovery wire or checksum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatCapabilities {
+    pub preserve_native_thinking: bool,
+    /// Whether a failed request may be replayed on another worker.
+    pub supports_migration: bool,
+}
+
+impl ChatCapabilities {
+    pub fn for_family(family: Option<&str>) -> Self {
+        match family {
+            Some(ERGO_UNIFIED_FAMILY) => Self {
+                // The native boolean/null argument must reach the renderer unchanged.
+                preserve_native_thinking: true,
+                // A replacement worker restarts its strict-thinking filter instead
+                // of restoring the reasoning phase from the replayed prompt.
+                supports_migration: false,
+            },
+            _ => Self {
+                preserve_native_thinking: false,
+                supports_migration: true,
+            },
+        }
+    }
+}
 
 fn append_runtime_contract_checksum(
     bytes: &mut Vec<u8>,
@@ -1758,7 +1786,7 @@ impl ModelDeploymentCard {
         if let Some(model_info) = &self.model_info {
             return model_info.get_model_info().map(Some);
         }
-        if self.has_native_ergo_metadata() {
+        if self.required_chat_family() == Some(ERGO_UNIFIED_FAMILY) {
             let path = self
                 .tokenizer
                 .as_ref()
@@ -1776,7 +1804,7 @@ impl ModelDeploymentCard {
             let vocab_size = dynamo_tokenizers::traits::Tokenizer::vocab_size(&tokenizer)
                 .context("Ergo tokenizer has no vocabulary bound")?;
             return Ok(Some(Arc::new(NativeModelInfo {
-                model_type: "ergo",
+                model_type: ERGO_UNIFIED_FAMILY,
                 bos_token_id: tokenizer.bos_token_id(),
                 eos_token_ids: tokenizer.eos_token_id().into_iter().collect(),
                 vocab_size,
@@ -1798,19 +1826,23 @@ impl ModelDeploymentCard {
         })))
     }
 
-    /// Identify native Ergo processing from model metadata or parser selection.
-    pub fn is_ergo_model(&self) -> bool {
-        self.has_native_ergo_metadata()
-            || dynamo_model_card_types::parser_family::configured_family(
-                self.runtime_config.tool_call_parser.as_deref(),
-                self.runtime_config.reasoning_parser.as_deref(),
-            ) == Some("ergo")
-    }
-
-    /// Positive checkpoint metadata, independent of requested parser overrides.
-    pub fn has_native_ergo_metadata(&self) -> bool {
+    /// A checkpoint can require a particular renderer and parser even when
+    /// neither selector was supplied. Parser flags alone cannot prove this.
+    pub fn required_chat_family(&self) -> Option<&'static str> {
         self.has_ergo_metadata(self.tokenizer.as_ref().map(TokenizerKind::checked_file))
             .unwrap_or(false)
+            .then_some(ERGO_UNIFIED_FAMILY)
+    }
+
+    /// Discovery also serves engine-native processors whose only advertised
+    /// protocol information may be the configured parser pair.
+    pub fn chat_capabilities(&self) -> ChatCapabilities {
+        ChatCapabilities::for_family(self.required_chat_family().or_else(|| {
+            configured_family(
+                self.runtime_config.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            )
+        }))
     }
 
     fn has_ergo_metadata(&self, tokenizer_file: Option<&CheckedFile>) -> Result<bool> {
@@ -1826,7 +1858,7 @@ impl ModelDeploymentCard {
             .as_ref()
             .map(ModelInfoType::get_model_info)
             .transpose()?
-            .is_some_and(|info| info.model_type() == "ergo"))
+            .is_some_and(|info| info.model_type() == ERGO_UNIFIED_FAMILY))
     }
 
     /// Load the tokenizer as a generic, backend-agnostic `Tokenizer` trait object.
@@ -3060,7 +3092,7 @@ pub(crate) fn declares_ergo_tokenizer(directory: &Path) -> Result<bool> {
                     .model_type
                     .as_ref()
                     .and_then(serde_json::Value::as_str)
-                    == Some("ergo")
+                    == Some(ERGO_UNIFIED_FAMILY)
             }
             _ => {
                 metadata
@@ -3209,9 +3241,36 @@ fn check_valid_local_repo_path(path: impl AsRef<Path>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckedFile, HFConfig, ModelDeploymentCard};
+    use super::{CheckedFile, ERGO_UNIFIED_FAMILY, HFConfig, ModelDeploymentCard};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn configured_chat_capabilities_do_not_imply_native_checkpoint_metadata() {
+        for (tool, reasoning, preserve_native_thinking) in [
+            (None, None, false),
+            (Some("qwen3"), Some("qwen3"), false),
+            (Some("ergo"), None, true),
+            (None, Some("ergo"), true),
+            (Some("ergo"), Some("ergo"), true),
+            (Some("ergo"), Some("qwen3"), false),
+        ] {
+            let mut card = ModelDeploymentCard::with_name_only("configured-chat");
+            card.runtime_config.tool_call_parser = tool.map(str::to_owned);
+            card.runtime_config.reasoning_parser = reasoning.map(str::to_owned);
+            assert_eq!(card.required_chat_family(), None);
+            assert_eq!(
+                card.chat_capabilities().preserve_native_thinking,
+                preserve_native_thinking,
+                "tool={tool:?}, reasoning={reasoning:?}"
+            );
+            assert_eq!(
+                card.chat_capabilities().supports_migration,
+                !preserve_native_thinking,
+                "tool={tool:?}, reasoning={reasoning:?}"
+            );
+        }
+    }
 
     #[test]
     fn ergo_artifact_discovery_prefers_native_model_over_hf_conversion() {
@@ -3284,7 +3343,7 @@ mod tests {
             card.tokenizer,
             Some(super::TokenizerKind::HfTokenizerJson(_))
         ));
-        assert!(!card.is_ergo_model());
+        assert_eq!(card.required_chat_family(), None);
         assert_eq!(
             card.tokenizer()
                 .unwrap()
@@ -3532,7 +3591,7 @@ mod tests {
         )
         .unwrap();
         let card = ModelDeploymentCard::load_from_disk(directory.path(), None).unwrap();
-        assert!(card.is_ergo_model());
+        assert_eq!(card.required_chat_family(), Some(ERGO_UNIFIED_FAMILY));
         assert!(matches!(
             card.tokenizer,
             Some(super::TokenizerKind::TikTokenModel(_))
@@ -3545,7 +3604,7 @@ mod tests {
             Some(ReleasedTokenizerKind::TikTokenModel(_))
         ));
         let read = ModelDeploymentCard::load_from_json_str(&wire).unwrap();
-        assert!(read.is_ergo_model());
+        assert_eq!(read.required_chat_family(), Some(ERGO_UNIFIED_FAMILY));
         assert_eq!(read.mdcsum(), card.mdcsum());
         let expected = card.tokenizer().unwrap();
         let actual = read.tokenizer().unwrap();
@@ -3598,7 +3657,8 @@ mod tests {
         let card = ModelDeploymentCard::load_from_disk(directory.path(), None).unwrap();
         assert!(card.runtime_config.tool_call_parser.is_none());
         assert!(card.runtime_config.reasoning_parser.is_none());
-        assert!(card.is_ergo_model());
+        assert_eq!(card.required_chat_family(), Some(ERGO_UNIFIED_FAMILY));
+        assert!(!card.chat_capabilities().supports_migration);
         let tokenizer = card.tokenizer().unwrap();
         let encoded = tokenizer.encode("boxes").unwrap();
         assert_eq!(
@@ -3615,7 +3675,7 @@ mod tests {
         renamed.tokenizer = Some(super::TokenizerKind::TikTokenModel(
             CheckedFile::from_disk(renamed_file).unwrap(),
         ));
-        assert!(renamed.is_ergo_model());
+        assert_eq!(renamed.required_chat_family(), Some(ERGO_UNIFIED_FAMILY));
         assert!(
             renamed
                 .tokenizer()
@@ -3630,7 +3690,7 @@ mod tests {
             r#"{"tokenizer_class":"PreTrainedTokenizerFast"}"#,
         )
         .unwrap();
-        assert!(!card.is_ergo_model());
+        assert_eq!(card.required_chat_family(), None);
         assert!(
             card.tokenizer()
                 .err()

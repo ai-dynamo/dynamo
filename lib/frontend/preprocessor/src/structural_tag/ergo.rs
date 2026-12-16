@@ -9,7 +9,8 @@
 
 use anyhow::{Result, bail};
 use dynamo_model_card::local_model::runtime_config::{
-    StructuralTagConfig, StructuralTagSchemaMode as ConfigSchemaMode,
+    ModelRuntimeConfig, StructuralTagConfig, StructuralTagReasoningBoundary,
+    StructuralTagSchemaMode as ConfigSchemaMode,
 };
 use dynamo_parsers_v2::structural_tag::{
     StructuralTagContext, StructuralTagOptions, StructuralTagSchemaMode, StructuralTagToolChoice,
@@ -20,6 +21,34 @@ use dynamo_protocols::types::{ChatCompletionTool, ChatCompletionToolChoiceOption
 use serde_json::Value;
 
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+
+pub(super) fn validate_runtime_config(
+    runtime_config: &ModelRuntimeConfig,
+    configured_boundary: StructuralTagReasoningBoundary,
+) -> Result<super::ResolvedReasoningBoundary> {
+    // Ergo is model-bound and deliberately has no generic V2 builder. Its
+    // native suffix always leaves reasoning to the worker's CONTROL gate.
+    anyhow::ensure!(
+        runtime_config.reasoning_parser.as_deref()
+            == Some(dynamo_model_card::parser_family::ERGO_UNIFIED_FAMILY),
+        "Ergo structural tags require the native ergo reasoning parser"
+    );
+    anyhow::ensure!(
+        configured_boundary != StructuralTagReasoningBoundary::StructuralTag,
+        "Ergo structural tags require backend-owned reasoning; use reasoning_boundary=auto or backend"
+    );
+    if let Some(config) = runtime_config.structural_tag.as_ref() {
+        anyhow::ensure!(
+            !config.allow_tool_calls_with_structured_output,
+            "Ergo does not support structural_tag.allow_tool_calls_with_structured_output"
+        );
+        anyhow::ensure!(
+            config.exclude_special_tokens != Some(false),
+            "Ergo requires structural_tag.exclude_special_tokens to be true or omitted"
+        );
+    }
+    Ok(super::ResolvedReasoningBoundary::Backend)
+}
 
 /// Build from validated effective OpenAI tools, preserving omitted `strict`.
 pub(crate) fn tool_grammar(

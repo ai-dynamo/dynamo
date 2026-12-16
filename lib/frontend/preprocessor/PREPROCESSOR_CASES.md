@@ -18,6 +18,26 @@ When adding a new parser, walk every PRE.\* row in the truth table below
 and decide the value explicitly (including `N/A`). Don't silently inherit
 the default — write the row.
 
+## Choosing parser input
+
+Decoded text is the default. A checkpoint whose framing disappears during
+decoding needs a token protocol. A SentencePiece file alone tells us nothing
+about the chat grammar.
+
+1. Declare the required family from checkpoint metadata on the model card,
+   and set its native-thinking and migration policy in
+   `ChatCapabilities::for_family`. Frontend parser and decoder state survives
+   retries; set `supports_migration: false` when the worker keeps state that
+   replay cannot rebuild, as Ergo's strict-thinking filter does.
+2. Bind the protocol once in [ChatProtocol](src/chat_protocol.rs). Reuse the
+   same vocabulary for tool constraints, worker stops and response parsing.
+3. Implement [TokenProtocol](src/token_stream.rs) for the request state.
+   Each choice gets a fresh parser. The stream delivers stop-filtered text
+   and control IDs in order, then `TokenEvents` bypasses text parsing.
+
+[Ergo](src/chat_protocol/ergo.rs) shows how to keep admission, continuation
+and worker settings in the adapter.
+
 ---
 
 ## PRE.1 — `skip_special_tokens` default

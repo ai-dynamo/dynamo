@@ -59,8 +59,7 @@ from dynamo.sglang.args import (
     _export_output_token_limit,
     _forward_pass_metrics_source,
     _normalize_multimodal_disaggregation_args,
-    _validate_ergo_worker_parsers,
-    _validate_ergo_worker_tokenizer,
+    _validate_native_chat_protocol,
     parse_args,
     should_fetch_model,
     use_modelexpress_remote_instance,
@@ -758,8 +757,9 @@ def _dcp_server_args_stub(**overrides):
     [
         SimpleNamespace(model_type="ergo", architectures=[]),
         SimpleNamespace(architectures=["ErgoForCausalLM"]),
+        SimpleNamespace(tokenizer_class="ErgoTokenizer"),
     ],
-    ids=["model-type", "architecture"],
+    ids=["model-type", "architecture", "tokenizer-class"],
 )
 def test_ergo_requires_initialized_worker_tokenizer(mode, hf_config):
     server_args = _dcp_server_args_stub(
@@ -770,21 +770,33 @@ def test_ergo_requires_initialized_worker_tokenizer(mode, hf_config):
     )
 
     with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
-        _validate_ergo_worker_tokenizer(server_args)
+        _validate_native_chat_protocol(server_args)
 
 
-@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
-def test_ergo_accepts_initialized_worker_tokenizer_without_loading_config(mode):
-    config_getter = Mock(side_effect=AssertionError("config should not be loaded"))
-    server_args = _dcp_server_args_stub(
-        disaggregation_mode=mode,
-        skip_tokenizer_init=False,
-        get_model_config=config_getter,
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"skip_tokenizer_init": True}, "--skip-tokenizer-init.*Ergo"),
+        ({"reasoning_parser": "qwen3"}, "Ergo requires the native ergo"),
+        ({"tool_call_parser": "qwen25"}, "Ergo requires the native ergo"),
+    ],
+)
+@pytest.mark.parametrize("path_field", ["tokenizer_path", "model_path"])
+def test_ergo_tokenizer_metadata_enforces_worker_protocol(
+    tmp_path, override, error, path_field
+):
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"tokenizer_class":"ErgoTokenizer"}'
     )
-
-    _validate_ergo_worker_tokenizer(server_args)
-
-    config_getter.assert_not_called()
+    server_args = _dcp_server_args_stub(
+        **{path_field: str(tmp_path)},
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="llama")
+        ),
+        **override,
+    )
+    with pytest.raises(ValueError, match=error):
+        _validate_native_chat_protocol(server_args)
 
 
 def test_ergo_worker_tokenizer_requirement_does_not_use_served_model_name():
@@ -798,7 +810,7 @@ def test_ergo_worker_tokenizer_requirement_does_not_use_served_model_name():
         ),
     )
 
-    _validate_ergo_worker_tokenizer(server_args)
+    _validate_native_chat_protocol(server_args)
 
 
 @pytest.mark.parametrize("field", ["reasoning_parser", "tool_call_parser"])
@@ -812,7 +824,7 @@ def test_ergo_rejects_incompatible_native_worker_parsers(monkeypatch, field):
     monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
 
     with pytest.raises(ValueError, match="Ergo requires the native ergo"):
-        _validate_ergo_worker_parsers(server_args)
+        _validate_native_chat_protocol(server_args)
 
 
 @pytest.mark.parametrize("parser", [None, "ergo"])
@@ -823,7 +835,7 @@ def test_ergo_accepts_native_worker_defaults_and_explicit_parsers(monkeypatch, p
     )
     monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
 
-    _validate_ergo_worker_parsers(server_args)
+    _validate_native_chat_protocol(server_args)
 
     config_getter.assert_not_called()
 
@@ -838,7 +850,7 @@ def test_ergo_worker_parser_validation_uses_resolved_auto_selection(monkeypatch)
         lambda _: SimpleNamespace(reasoning_parser="ergo", tool_call_parser="ergo"),
     )
 
-    _validate_ergo_worker_parsers(server_args)
+    _validate_native_chat_protocol(server_args)
 
 
 def test_ergo_worker_parser_validation_preserves_other_model_parsers(monkeypatch):
@@ -854,7 +866,24 @@ def test_ergo_worker_parser_validation_preserves_other_model_parsers(monkeypatch
     )
     monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
 
-    _validate_ergo_worker_parsers(server_args)
+    _validate_native_chat_protocol(server_args)
+
+
+@pytest.mark.parametrize("tokenizer_metadata", [b"{", b"[]", b"\xff"])
+def test_native_protocol_ignores_unusable_other_model_tokenizer_metadata(
+    tmp_path, tokenizer_metadata
+):
+    (tmp_path / "tokenizer_config.json").write_bytes(tokenizer_metadata)
+    server_args = _dcp_server_args_stub(
+        tokenizer_path=str(tmp_path),
+        skip_tokenizer_init=True,
+        reasoning_parser="qwen3",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen3")
+        ),
+    )
+
+    _validate_native_chat_protocol(server_args)
 
 
 @pytest.mark.asyncio

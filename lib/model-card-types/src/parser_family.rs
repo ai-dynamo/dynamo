@@ -20,6 +20,7 @@ pub const DEEPSEEK_V41_UNIFIED_FAMILY: &str = "deepseek_v41";
 pub const DEEPSEEK_V4_UNIFIED_FAMILY: &str = "deepseek_v4";
 pub const GEMMA4_UNIFIED_FAMILY: &str = "gemma4";
 pub const GLM47_UNIFIED_FAMILY: &str = "glm47";
+pub const ERGO_UNIFIED_FAMILY: &str = "ergo";
 pub const MUSE_UNIFIED_FAMILY: &str = "muse_glimmer";
 /// The `dynamo-parsers-v2` unified family that serves Beam. Dynamo has no v1 Beam
 /// parser, so the `beam` + `beam` pair routes to the unified parser without
