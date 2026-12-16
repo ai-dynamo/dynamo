@@ -130,8 +130,8 @@ fn one_applied(outcomes: [WriteOutcome; 2]) -> bool {
 #[ignore = "requires an Azure Cosmos DB account (COSMOS_ENDPOINT and friends)"]
 async fn conditional_writes_and_expiration_match_the_store_contract() {
     let container = container().await;
-    let a = Arc::new(CosmosDbAffinityStore::new(container.clone(), true));
-    let b = Arc::new(CosmosDbAffinityStore::new(container, true));
+    let a = Arc::new(CosmosDbAffinityStore::new(container.clone()));
+    let b = Arc::new(CosmosDbAffinityStore::new(container));
     let key = key();
     assert_eq!(a.read(&key).await.unwrap(), None);
 
@@ -197,7 +197,7 @@ async fn conditional_writes_and_expiration_match_the_store_contract() {
 #[ignore = "requires an Azure Cosmos DB account (COSMOS_ENDPOINT and friends)"]
 async fn an_undecodable_item_is_reported_and_repaired() {
     let container = container().await;
-    let store = CosmosDbAffinityStore::new(container.clone(), true);
+    let store = CosmosDbAffinityStore::new(container.clone());
     let key = key();
     let id = CosmosDbAffinityStore::item_id(&key);
     container

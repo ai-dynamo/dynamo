@@ -274,8 +274,10 @@ credential or model name is stored in the clear, and an item that cannot be
 decoded is replaced as in DynamoDB. A conditional write is atomic in the
 account's write region. An account with several write regions resolves
 conflicting writes by last writer wins, so pins are soft across regions, as
-with a Global Table. `--affinity-consistent-reads` (default true) reads the
-latest write committed in the contacted region.
+with a Global Table. Reads use the account's Session consistency, so a
+frontend sees its own writes at once and other frontends' writes once
+replicated; the account's default consistency must be Session, Bounded
+Staleness or Strong. `--affinity-consistent-reads` applies to DynamoDB only.
 
 Use provisioned or autoscale throughput, and give the account a region where
 the frontend runs: `--affinity-cosmos-region` names the frontend's region, and

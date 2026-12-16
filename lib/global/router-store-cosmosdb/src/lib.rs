@@ -15,9 +15,7 @@ mod item;
 use async_trait::async_trait;
 use azure_data_cosmos::CosmosError;
 use azure_data_cosmos::clients::ContainerClient;
-use azure_data_cosmos::options::{
-    ItemReadOptions, ItemWriteOptions, OperationOptions, Precondition, ReadConsistencyStrategy,
-};
+use azure_data_cosmos::options::{ItemWriteOptions, Precondition};
 use dynamo_global_router::affinity::{
     AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected, WriteOutcome,
 };
@@ -28,17 +26,22 @@ use serde_json::Value;
 /// infrastructure.
 pub struct CosmosDbAffinityStore {
     container: ContainerClient,
-    consistent_reads: bool,
 }
 
 impl CosmosDbAffinityStore {
-    /// With `consistent_reads`, a read returns the latest write committed in
-    /// the contacted region, not only what this client has seen.
-    pub fn new(container: ContainerClient, consistent_reads: bool) -> Self {
-        Self {
-            container,
-            consistent_reads,
-        }
+    /// Reads use the account's Session consistency: the client sends the
+    /// session token of every write and read it has made, so a read shows
+    /// this client's own writes and never an older binding than one it has
+    /// already read. Other frontends' writes show once replicated, and a
+    /// stale read costs only a conditional write that conflicts.
+    ///
+    /// Reads do not ask for `ReadConsistencyStrategy::LatestCommitted`: the
+    /// client then drops the session token, and a Session account with four
+    /// write regions was measured serving such reads from a single replica,
+    /// at the price of an eventual read, missing a write made 15 ms earlier
+    /// in the same region about one time in four.
+    pub fn new(container: ContainerClient) -> Self {
+        Self { container }
     }
 
     /// The id, which is also the partition key, that `key`'s binding is
@@ -47,21 +50,9 @@ impl CosmosDbAffinityStore {
         item::id(key)
     }
 
-    fn read_options(&self) -> ItemReadOptions {
-        let mut operation = OperationOptions::default();
-        if self.consistent_reads {
-            operation.read_consistency_strategy = Some(ReadConsistencyStrategy::LatestCommitted);
-        }
-        ItemReadOptions::default().with_operation_options(operation)
-    }
-
     /// The stored item and its ETag, or `None` when there is no item.
     async fn read_item(&self, id: &str) -> Result<Option<(Value, Precondition)>, AffinityError> {
-        match self
-            .container
-            .read_item(id.to_owned(), id, Some(self.read_options()))
-            .await
-        {
+        match self.container.read_item(id.to_owned(), id, None).await {
             Ok(response) => {
                 let etag = response
                     .headers()

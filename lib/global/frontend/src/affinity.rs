@@ -107,8 +107,9 @@ pub(crate) struct AffinityArgs {
         env = "DYN_GLOBAL_AFFINITY_DDB_ENDPOINT"
     )]
     endpoint: Option<Url>,
-    /// Strong reads within the contacted region; does not provide global
-    /// consistency on DynamoDB MREC or Cosmos DB with several write regions.
+    /// DynamoDB only: strong reads within the contacted region; does not
+    /// provide global consistency on MREC tables. Cosmos DB reads always use
+    /// the account's Session consistency.
     #[arg(long = "affinity-consistent-reads", env = "DYN_GLOBAL_AFFINITY_CONSISTENT_READS", default_value_t = true, action = clap::ArgAction::Set)]
     consistent_reads: bool,
     /// Cosmos DB for NoSQL account endpoint, for example
@@ -332,7 +333,7 @@ impl AffinityArgs {
             .container_client(container.to_owned(), Some(opening))
             .await
             .with_context(|| format!("open Cosmos DB container {database}/{container}"))?;
-        Ok(CosmosDbAffinityStore::new(container, self.consistent_reads))
+        Ok(CosmosDbAffinityStore::new(container))
     }
 }
 
