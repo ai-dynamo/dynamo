@@ -791,6 +791,12 @@ pub mod router {
     /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
     /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
     pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
+
+    /// Opt-in flag enabling the experimental per-endpoint `WorkerMetricsStore` and hosted
+    /// pickers that declare `WorkerInputs::WORKER_METRICS` (such as `dynamo-metric-load` with
+    /// a `metric` parameter). Defaults to `false`.
+    pub const DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS: &str =
+        "DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS";
 }
 
 /// Request plane transport environment variables
@@ -1240,6 +1246,7 @@ mod tests {
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
             router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
+            router::DYN_ENABLE_EXPERIMENTAL_WORKER_METRICS,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,

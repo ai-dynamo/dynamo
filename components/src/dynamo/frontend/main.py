@@ -601,6 +601,13 @@ async def async_main():
             await run_input(runtime, "text", engine)
         elif config.kserve_grpc_server:
             await run_input(runtime, "grpc", engine)
+        elif config.zmq_endpoint is not None:
+            await run_input(
+                runtime,
+                f"zmq:{config.zmq_endpoint}",
+                engine,
+                frontend_route_extensions,
+            )
         else:
             await run_input(runtime, "http", engine, frontend_route_extensions)
     except asyncio.exceptions.CancelledError:

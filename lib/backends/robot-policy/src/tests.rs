@@ -3,21 +3,26 @@
 
 use super::*;
 use bytes::Bytes;
-use dynamo_runtime::pipeline::{Context, RequestStream};
-use std::sync::{Arc, Mutex, atomic::AtomicU64};
+use dynamo_backend_common::experimental::actions::{
+    ActionFrameKind, PolicyObservation, policy_replies,
+};
+use futures::StreamExt;
+use std::sync::Mutex;
+use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Endpoint;
 use tonic::{Request, Response, Status};
 use wire::{
-    Observation, PolicyInfo, Prediction,
+    Observation, Prediction,
     policy_scheduler_server::{PolicyScheduler, PolicySchedulerServer},
 };
 
 struct Scheduler {
     name: &'static [u8],
     model: Arc<Mutex<String>>,
+    metadata: Arc<Mutex<Bytes>>,
     estimate: Arc<AtomicU64>,
-    last_obs: Arc<Mutex<Option<Observation>>>,
+    last_obs: watch::Sender<Option<Observation>>,
 }
 #[tonic::async_trait]
 impl PolicyScheduler for Scheduler {
@@ -28,14 +33,14 @@ impl PolicyScheduler for Scheduler {
         Ok(Response::new(PolicyInfo {
             model: self.model.lock().unwrap().clone(),
             max_batch: 2,
-            metadata: Bytes::from_static(self.name),
+            metadata: self.metadata.lock().unwrap().clone(),
             estimated_finish_ms: self.estimate.load(Ordering::Relaxed),
             ..Default::default()
         }))
     }
     async fn predict(&self, request: Request<Observation>) -> Result<Response<Prediction>, Status> {
         let request = request.into_inner();
-        *self.last_obs.lock().unwrap() = Some(request.clone());
+        self.last_obs.send_replace(Some(request.clone()));
         // A test scripts the scheduler with the last word of its observation.
         let script = request.observation;
         let ends = |word: &[u8]| script.ends_with(word);
@@ -101,10 +106,11 @@ const DOWN: u64 = u64::MAX;
 
 struct TestServer {
     url: String,
-    client: Client,
+    client: Channel,
     model: Arc<Mutex<String>>,
+    metadata: Arc<Mutex<Bytes>>,
     estimate: Arc<AtomicU64>,
-    last_obs: Arc<Mutex<Option<Observation>>>,
+    last_obs: watch::Receiver<Option<Observation>>,
 }
 
 async fn spawn_server(name: &'static [u8], delay: u64) -> TestServer {
@@ -112,12 +118,14 @@ async fn spawn_server(name: &'static [u8], delay: u64) -> TestServer {
     let address = listener.local_addr().unwrap();
     let model = Arc::new(Mutex::new("test".to_string()));
     let estimate = Arc::new(AtomicU64::new(delay));
-    let last_obs = Arc::new(Mutex::new(None));
+    let metadata = Arc::new(Mutex::new(Bytes::from_static(name)));
+    let (observed, last_obs) = watch::channel(None);
     let scheduler = Scheduler {
         name,
         model: model.clone(),
+        metadata: metadata.clone(),
         estimate: estimate.clone(),
-        last_obs: last_obs.clone(),
+        last_obs: observed,
     };
     tokio::spawn(
         tonic::transport::Server::builder()
@@ -125,11 +133,16 @@ async fn spawn_server(name: &'static [u8], delay: u64) -> TestServer {
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let url = format!("http://{address}");
-    let client = Client::connect(url.clone()).await.unwrap();
+    let client = Endpoint::from_shared(url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
     TestServer {
         url,
         client,
         model,
+        metadata,
         estimate,
         last_obs,
     }
@@ -142,17 +155,30 @@ async fn started_replica(server: &TestServer) -> PolicyReplica {
     replica
 }
 
+async fn one_reply(
+    engine: &dyn ActionEngine,
+    operation: PolicyOperation,
+) -> Result<ActionFrame, DynamoError> {
+    let input = SingleIn::new(operation);
+    let id = input.context().id().to_owned();
+    let mut replies = engine.generate(input).await?;
+    assert_eq!(replies.context().id(), id);
+    let frame = replies.next().await.unwrap().0.data.unwrap();
+    assert!(replies.next().await.is_none());
+    Ok(frame)
+}
+
 /// A client whose every connection attempt is refused: a call on it fails as unavailable.
-fn down() -> Client {
+fn down() -> Channel {
     let connector = tower::service_fn(|_: tonic::transport::Uri| async {
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         Err::<hyper_util::rt::TokioIo<tokio::net::TcpStream>, _>(refused)
     });
-    Client::new(Endpoint::from_static("http://replica").connect_with_connector_lazy(connector))
+    Endpoint::from_static("http://replica").connect_with_connector_lazy(connector)
 }
 
 #[tokio::test]
-async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata() {
+async fn plugin_registers_and_builds_per_url_policy_engine_and_serves_metadata() {
     use dynamo_backend_common::{
         EngineKind, ModelInput, WorkerConfig,
         plugins::{
@@ -167,7 +193,6 @@ async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata()
         registry.hosts(plugin::ENGINE_TYPE),
         Some(&[EngineHost::Direct][..])
     );
-    // The engine type takes no parameters.
     let parameters = EngineParameters::from_json(r#"{"model": "robot-policy"}"#).unwrap();
     assert!(
         registry
@@ -207,44 +232,57 @@ async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata()
     let engine_config = engine.start(42).await.unwrap();
     assert_eq!(engine_config.model, "test");
 
-    let frames = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
-        ActionFrame::binary(vec![0x80]),
-    ]))));
-    let mut stream = engine.generate(frames).await.unwrap();
-    let frame0 = stream.next().await.unwrap().0.data.unwrap();
-    assert_eq!(frame0.data.as_ref(), b"meta-a");
-    let action = stream.next().await.unwrap().0.data.unwrap();
-    assert_eq!(action.data.as_ref(), b"meta-a");
+    let contract = engine_config.runtime_data[OPENPI_PREDICTION_CONTRACT]
+        .as_array()
+        .unwrap();
+    assert_eq!(contract[0], "test");
+    assert_eq!(contract[1], blake3::hash(b"meta-a").to_hex().as_str());
 
-    engine.cleanup().await.unwrap();
-    let after_cleanup = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
-        ActionFrame::binary(vec![0x80]),
-    ]))));
-    assert!(engine.generate(after_cleanup).await.is_err());
+    let metadata = one_reply(engine.as_ref(), PolicyOperation::Metadata)
+        .await
+        .unwrap();
+    assert_eq!(metadata.data.as_ref(), b"meta-a");
+    let observation = PolicyObservation::decode(stock("observe"), "open-socket", 17).unwrap();
+    let action = one_reply(engine.as_ref(), PolicyOperation::Predict(observation))
+        .await
+        .unwrap();
+    assert_eq!(action.data.as_ref(), b"meta-a");
+    let received = server.last_obs.borrow().clone().unwrap();
+    assert_eq!(
+        (
+            received.robot.as_str(),
+            received.episode.as_str(),
+            received.tick
+        ),
+        ("open-socket", "open-socket", 17)
+    );
 }
 
 #[tokio::test]
-async fn open_sessions_end_with_1012_when_replica_is_cleaned_up() {
-    let server = spawn_server(b"a", 1).await;
+async fn cleanup_cancels_an_in_flight_prediction_and_refuses_new_work() {
+    let mut server = spawn_server(b"a", 1).await;
     let replica = started_replica(&server).await;
-    let input = || {
-        Context::new(RequestStream::new(Box::pin(futures::stream::iter([
-            ActionFrame::binary(vec![0x80]),
-        ]))))
+    let observation = || {
+        PolicyOperation::Predict(PolicyObservation::decode(stock("hang"), "episode", 0).unwrap())
     };
-    let mut active = replica.generate(input()).await.unwrap();
-    assert_eq!(
-        active.next().await.unwrap().0.data.unwrap().data.as_ref(),
-        b"a"
-    );
-    replica.cleanup().await.unwrap();
-    let stopped = active.next().await.unwrap().0.data.unwrap();
-    assert_eq!(
-        (stopped.kind, stopped.code),
-        (ActionFrameKind::Close, Some(1012))
-    );
-    assert!(active.next().await.is_none());
-    assert!(replica.generate(input()).await.is_err());
+    let predict = one_reply(&replica, observation());
+    tokio::pin!(predict);
+    tokio::time::timeout(BUDGET, async {
+        tokio::select! {
+            result = &mut predict => panic!("prediction ended before cleanup: {result:?}"),
+            result = server.last_obs.changed() => result.unwrap(),
+        }
+        replica.cleanup().await.unwrap();
+        assert!(predict.await.is_err());
+        assert!(one_reply(&replica, observation()).await.is_err());
+        assert!(
+            one_reply(&replica, PolicyOperation::Metadata)
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .expect("cleanup did not cancel the pending prediction");
 }
 
 #[tokio::test(start_paused = true)]
@@ -258,7 +296,7 @@ async fn the_replica_is_lost_after_consecutive_failed_health_rounds_only() {
         async move {
             match served {
                 true => Ok(()),
-                false => Err(cannot_connect("scheduler down")),
+                false => Err(ProbeFailure::NoAnswer),
             }
         }
     })
@@ -269,58 +307,43 @@ async fn the_replica_is_lost_after_consecutive_failed_health_rounds_only() {
     );
 }
 
-#[tokio::test]
-async fn a_scheduler_that_reports_no_model_does_not_start() {
-    let server = spawn_server(b"a", 1).await;
-    server.model.lock().unwrap().clear();
-    let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
-    let err = replica.start(1).await.unwrap_err().to_string();
-    assert!(err.contains("reports empty model name"), "{err}");
+#[tokio::test(start_paused = true)]
+async fn changed_contract_withdraws_on_the_first_health_round() {
+    let mut calls = 0;
+    let failure = lost_after(|| {
+        calls += 1;
+        std::future::ready(Err(ProbeFailure::OtherMetadata))
+    })
+    .await;
+    assert!(matches!(failure, ProbeFailure::OtherMetadata));
+    assert_eq!(calls, 1);
 }
 
 #[tokio::test]
-async fn a_replica_that_is_not_serving_refuses_new_sessions() {
-    use dynamo_backend_common::error::{BackendError, ErrorType};
+async fn health_check_tracks_estimated_finish_and_detects_down_or_model_change() {
+    let server = spawn_server(b"a", 15).await;
+    let replica = started_replica(&server).await;
+    assert_eq!(replica.service_ms.load(Ordering::Relaxed), 15);
+    assert_eq!(
+        replica.estimated_finish_ms.load(Ordering::Relaxed),
+        15 + replica.rtt_ms.load(Ordering::Relaxed)
+    );
 
-    let server = spawn_server(b"a", 1).await;
-    let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
-    let open = || {
-        replica.generate(Context::new(RequestStream::new(Box::pin(
-            futures::stream::iter([ActionFrame::binary(vec![0x80])]),
-        ))))
-    };
-    // Before `start`, the replica has no metadata to open a session with.
-    assert!(open().await.is_err());
-    replica.start(1).await.unwrap();
-    assert!(open().await.is_ok());
+    server.estimate.store(42, Ordering::Relaxed);
+    replica.check().await.unwrap();
+    assert_eq!(
+        replica.estimated_finish_ms.load(Ordering::Relaxed),
+        42 + replica.rtt_ms.load(Ordering::Relaxed)
+    );
 
-    // One failed health round is enough, although the replica is withdrawn only after three:
-    // this error type makes the router inhibit the replica for its inhibition period.
-    for (failing, reported) in [
-        ("down", "Unavailable: down"),
-        ("another model", "other-model"),
-    ] {
-        match failing {
-            "down" => server.estimate.store(DOWN, Ordering::Relaxed),
-            _ => *server.model.lock().unwrap() = "other-model".to_string(),
-        }
-        let failed = replica.check().await.unwrap_err().to_string();
-        assert!(failed.contains(reported), "{failed}");
-        let Err(refused) = open().await else {
-            panic!("a replica whose scheduler is {failing} must refuse a new session");
-        };
-        assert_eq!(
-            refused.error_type(),
-            ErrorType::Backend(BackendError::CannotConnect),
-            "{failing}"
-        );
+    server.estimate.store(DOWN, Ordering::Relaxed);
+    let err = replica.check().await.unwrap_err().to_string();
+    assert!(err.contains("Unavailable: down"), "{err}");
 
-        // The next round that succeeds puts the replica back in service.
-        server.estimate.store(1, Ordering::Relaxed);
-        *server.model.lock().unwrap() = "test".to_string();
-        replica.check().await.unwrap();
-        assert!(open().await.is_ok(), "{failing}");
-    }
+    server.estimate.store(1, Ordering::Relaxed);
+    *server.model.lock().unwrap() = "other-model".to_string();
+    let err = replica.check().await.unwrap_err().to_string();
+    assert!(err.contains("other-model"), "{err}");
 }
 
 #[tokio::test]
@@ -338,12 +361,12 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
     );
     let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope7).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 0).unwrap();
-    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET, None).await;
     let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
         rmp_serde::from_slice(&reply.data).unwrap();
     assert_eq!((version, id, status), ("result/1", "request-9", "ok"));
     assert_eq!(action.as_ref(), b"packed action");
-    let obs = server.last_obs.lock().unwrap().clone().unwrap();
+    let obs = server.last_obs.borrow().clone().unwrap();
     assert_eq!((obs.client_rtt_ms, obs.replan_interval_ms), (None, None));
 
     // 9-element predict/1 with optional client_rtt_ms and replan_interval_ms.
@@ -360,44 +383,21 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
     );
     let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope9).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 1).unwrap();
-    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET, None).await;
     let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
         rmp_serde::from_slice(&reply.data).unwrap();
     assert_eq!((version, id, status), ("result/1", "request-10", "ok"));
-    let obs = server.last_obs.lock().unwrap().clone().unwrap();
+    let obs = server.last_obs.borrow().clone().unwrap();
     assert_eq!(
         (obs.client_rtt_ms, obs.replan_interval_ms),
         (Some(12), Some(250))
-    );
-
-    // 8-element predict/1: client_rtt_ms with no replan_interval_ms after it.
-    let envelope8 = (
-        "predict/1",
-        "request-11",
-        "arm",
-        "episode",
-        9,
-        Some(400u32),
-        serde_bytes::Bytes::new(b"packed observation"),
-        Some(12u32),
-    );
-    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope8).unwrap());
-    let request = PolicyRequest::decode(frame, "stock-session", 2).unwrap();
-    let reply = request.predict(server.client.clone(), BUDGET).await;
-    let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
-        rmp_serde::from_slice(&reply.data).unwrap();
-    assert_eq!((version, id, status), ("result/1", "request-11", "ok"));
-    let obs = server.last_obs.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        (obs.client_rtt_ms, obs.replan_interval_ms),
-        (Some(12), None)
     );
 }
 
 #[tokio::test]
 async fn stock_scheduler_errors_are_text_frames() {
     let request = PolicyRequest::decode(ActionFrame::binary(vec![0x80]), "session", 0).unwrap();
-    let reply = request.predict(down(), BUDGET).await;
+    let reply = request.predict(down(), BUDGET, None).await;
     assert_eq!(reply.kind, ActionFrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: unavailable");
 }
@@ -408,7 +408,7 @@ async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
     let request = PolicyRequest::decode(stock("hang"), "session", 0).unwrap();
     let reply = tokio::time::timeout(
         BUDGET,
-        request.predict(server.client.clone(), Duration::from_millis(100)),
+        request.predict(server.client.clone(), Duration::from_millis(100), None),
     )
     .await
     .expect("a Predict call with no budget must still end");
@@ -416,35 +416,37 @@ async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
     assert_eq!(reply.data.as_ref(), b"policy scheduler: deadline_exceeded");
 }
 
+fn replies(
+    replica: &PolicyReplica,
+    frames: [ActionFrame; 2],
+) -> impl futures::Stream<Item = ActionFrame> + '_ {
+    policy_replies(
+        futures::stream::iter(frames),
+        "robot".into(),
+        move |observation| async move {
+            one_reply(replica, PolicyOperation::Predict(observation))
+                .await
+                .unwrap()
+        },
+    )
+}
+
 #[tokio::test]
 async fn pipelined_stock_observations_are_answered_in_order() {
     let server = spawn_server(b"a", 1).await;
     let replica = started_replica(&server).await;
-    let frames = futures::stream::iter([stock("slow"), stock("fast")]);
-    let mut session = replica
-        .generate(Context::new(RequestStream::new(Box::pin(frames))))
-        .await
-        .unwrap();
-    let mut reply = async || session.next().await.unwrap().0.data.unwrap().data;
-    assert_eq!(reply().await.as_ref(), b"a", "metadata comes first");
+    let session = replies(&replica, [stock("slow"), stock("fast")]);
+    tokio::pin!(session);
     for script in ["slow", "fast"] {
         assert!(
-            reply().await.ends_with(script.as_bytes()),
-            "the reply to {script} is out of order"
+            session
+                .next()
+                .await
+                .unwrap()
+                .data
+                .ends_with(script.as_bytes())
         );
     }
-}
-
-/// A session over `frames`, past its metadata frame.
-async fn session(replica: &PolicyReplica, frames: [ActionFrame; 2]) -> ManyOut<ActionResponse> {
-    let frames = futures::stream::iter(frames);
-    let mut session = replica
-        .generate(Context::new(RequestStream::new(Box::pin(frames))))
-        .await
-        .unwrap();
-    let metadata = session.next().await.unwrap().0.data.unwrap();
-    assert_eq!(metadata.data.as_ref(), b"a", "metadata comes first");
-    session
 }
 
 #[tokio::test]
@@ -452,13 +454,10 @@ async fn a_rejected_frame_waits_for_earlier_stock_replies() {
     let server = spawn_server(b"a", 1).await;
     let replica = started_replica(&server).await;
     let rejected = ActionFrame::text("not MessagePack");
-    let mut session = session(&replica, [stock("slow"), rejected]).await;
-    let mut reply = async || session.next().await.unwrap().0.data.unwrap();
-    assert!(
-        reply().await.data.ends_with(b"slow"),
-        "the Close must not overtake the reply to the stock observation"
-    );
-    let close = reply().await;
+    let session = replies(&replica, [stock("slow"), rejected]);
+    tokio::pin!(session);
+    assert!(session.next().await.unwrap().data.ends_with(b"slow"));
+    let close = session.next().await.unwrap();
     assert_eq!(
         (close.kind, close.code),
         (ActionFrameKind::Close, Some(1003))
@@ -470,12 +469,12 @@ async fn a_client_close_ends_the_session_at_once() {
     let server = spawn_server(b"a", 1).await;
     let replica = started_replica(&server).await;
     let close = ActionFrame::close(Some(1000), None);
-    let mut session = session(&replica, [stock("hang"), close]).await;
-    let ended = tokio::time::timeout(Duration::from_secs(1), session.next())
+    let session = replies(&replica, [stock("hang"), close]);
+    tokio::pin!(session);
+    let ended = tokio::time::timeout(BUDGET, session.next())
         .await
         .expect("a client Close must not wait for a stock reply");
-    assert_eq!(ended.unwrap().0.data.unwrap().kind, ActionFrameKind::Close);
-    assert!(session.next().await.is_none());
+    assert_eq!(ended.unwrap().kind, ActionFrameKind::Close);
 }
 
 #[tokio::test]
@@ -491,7 +490,7 @@ async fn tagged_replies_carry_the_scheduler_status() {
     ] {
         let frame = tagged("request-1", remaining_ms, script);
         let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-        let reply = request.predict(server.client.clone(), BUDGET).await;
+        let reply = request.predict(server.client.clone(), BUDGET, None).await;
         let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
             rmp_serde::from_slice(&reply.data).unwrap();
         assert_eq!(
@@ -511,7 +510,7 @@ async fn a_tagged_budget_covers_a_connection_that_is_not_ready() {
     let channel = Endpoint::from_static("http://replica").connect_with_connector_lazy(never);
     let frame = tagged("request-1", Some(50), "observation");
     let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-    let reply = tokio::time::timeout(BUDGET, request.predict(Client::new(channel), BUDGET))
+    let reply = tokio::time::timeout(BUDGET, request.predict(channel, BUDGET, None))
         .await
         .expect("the request's budget must bound the whole call");
     let (_, _, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
@@ -524,7 +523,7 @@ async fn a_reply_for_another_request_closes_the_session() {
     let server = spawn_server(b"a", 1).await;
     let frame = tagged("request-1", None, "wrong-id");
     let request = PolicyRequest::decode(frame, "session", 0).unwrap();
-    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let reply = request.predict(server.client.clone(), BUDGET, None).await;
     assert_eq!(
         (reply.kind, reply.code),
         (ActionFrameKind::Close, Some(1011))
@@ -566,4 +565,27 @@ fn rejects_malformed_and_unknown_envelopes() {
         assert_eq!(reply.kind, ActionFrameKind::Close);
         assert_eq!(reply.code, Some(1007));
     }
+}
+
+#[tokio::test]
+async fn changed_metadata_withdraws_the_published_contract() {
+    let server = spawn_server(b"original handshake", 1).await;
+    let replica = started_replica(&server).await;
+    *server.metadata.lock().unwrap() = Bytes::from_static(b"different handshake");
+    let loss = tokio::time::timeout(BUDGET, replica.engine_lost())
+        .await
+        .unwrap();
+    assert!(loss.to_string().contains("handshake metadata changed"));
+    assert!(
+        one_reply(&replica, PolicyOperation::Metadata)
+            .await
+            .is_err()
+    );
+    let observation = PolicyObservation::decode(stock("observe"), "episode", 0).unwrap();
+    assert!(
+        one_reply(&replica, PolicyOperation::Predict(observation))
+            .await
+            .is_err()
+    );
+    assert!(server.last_obs.borrow().is_none());
 }

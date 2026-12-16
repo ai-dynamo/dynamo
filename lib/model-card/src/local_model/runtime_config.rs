@@ -134,6 +134,9 @@ pub const VLLM_GENERATE_CONTENT_PARTS_CAPABILITY: &str = "vllm_generate_content_
 /// Absence means unsupported, including workers predating this transport.
 pub const JSON_MULTIMODAL_CAPABILITY: &str = "custom_json_v1";
 
+/// Direct OpenPI prediction contract (reported model and handshake metadata digest).
+pub const OPENPI_PREDICTION_CONTRACT: &str = "openpi_prediction_contract";
+
 /// Worker-reported Qwen3 video prompt-expansion contract used by vLLM.
 ///
 /// Absence disables exact video routing so a newer frontend remains safe with

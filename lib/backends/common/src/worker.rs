@@ -444,7 +444,7 @@ const READINESS_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// lifecycle (driven via the forwarders below); they differ in the adapter
 /// that serves their requests: `Llm` → token pipeline ([`EngineAdapter`]),
 /// `Raw` → JSON passthrough ([`RawEngineAdapter`]) for media, `Action` →
-/// opaque bidirectional frames. A new media modality is a new `Raw` engine,
+/// individual OpenPI operations. A new media modality is a new `Raw` engine,
 /// not a new variant.
 #[derive(Clone)]
 #[non_exhaustive]

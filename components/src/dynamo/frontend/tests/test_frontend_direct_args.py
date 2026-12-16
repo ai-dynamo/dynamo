@@ -130,6 +130,37 @@ def test_policy_scheduler_accepts_supported_router_modes(
     assert config.router_mode == expected
 
 
+def test_policy_scheduler_accepts_router_policy_config_without_router_mode() -> None:
+    config = parse_frontend_config(
+        [
+            "--direct",
+            "--direct-backend",
+            "policy-scheduler",
+            "--engine-url",
+            "grpc://a:50051",
+            "--router-policy-config",
+            "metric_load.yaml",
+        ]
+    )
+    assert config.router_mode == "round-robin"
+    assert config.router_policy_config == "metric_load.yaml"
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        parse_frontend_config(
+            [
+                "--direct",
+                "--direct-backend",
+                "policy-scheduler",
+                "--engine-url",
+                "grpc://a:50051",
+                "--router-mode",
+                "least-loaded",
+                "--router-policy-config",
+                "metric_load.yaml",
+            ]
+        )
+
+
 def test_policy_scheduler_rejects_other_router_modes() -> None:
     with pytest.raises(
         ValueError,

@@ -554,6 +554,9 @@ def build_router_config(
     # imply tuning that is never read. The frontend rejects a policy file with
     # any other mode, so nothing it was given is dropped here.
     kv_router_config = (
-        KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None
+        KvRouterConfig(**config.kv_router_kwargs())
+        if mode == RouterMode.KV
+        or getattr(config, "router_policy_config", None) is not None
+        else None
     )
     return RouterConfig(mode, kv_router_config, **router_kwargs)

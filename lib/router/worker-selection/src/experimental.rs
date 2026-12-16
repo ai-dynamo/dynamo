@@ -8,3 +8,4 @@
 
 pub mod decode_progress;
 pub mod resident_blocks;
+pub mod worker_metrics;

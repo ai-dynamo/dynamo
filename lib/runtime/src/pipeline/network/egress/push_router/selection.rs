@@ -96,10 +96,20 @@ where
             });
         }
         let device_type = self.device_type_lookup();
+        let metrics = self.worker_metrics.as_deref();
         if !selector.reads_active_requests() {
-            let instance_id = selector
-                .select_instance(candidates, &|_| 0, &device_type, false)
-                .ok_or_else(|| self.empty_free_pool_error(&routing_instances))?;
+            let instance_id = if selector.reads_worker_metrics() {
+                selector.select_instance_with_metrics(
+                    candidates,
+                    &|_| 0,
+                    &device_type,
+                    &|id, key| metrics.and_then(|store| store.get(id, key)),
+                    false,
+                )
+            } else {
+                selector.select_instance(candidates, &|_| 0, &device_type, false)
+            }
+            .ok_or_else(|| self.empty_free_pool_error(&routing_instances))?;
             return Ok(SelectedInstance {
                 instance_id,
                 candidate_count: candidates.len(),
@@ -110,7 +120,13 @@ where
         let state = self.occupancy_state()?;
         let selection = state.select_and_reserve_with(candidates, |active_requests| {
             selector
-                .select_instance(candidates, active_requests, &device_type, false)
+                .select_instance_with_metrics(
+                    candidates,
+                    active_requests,
+                    &device_type,
+                    &|id, key| metrics.and_then(|store| store.get(id, key)),
+                    false,
+                )
                 .ok_or_else(|| self.empty_free_pool_error(&routing_instances))
         })?;
         Ok(SelectedInstance {

@@ -17,6 +17,7 @@ pub mod endpoint;
 pub mod grpc;
 pub mod http;
 pub mod text;
+pub mod zmq;
 
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_runtime::protocols::ENDPOINT_SCHEME;
@@ -40,6 +41,10 @@ pub enum Input {
 
     // Run an KServe compatible gRPC server
     Grpc,
+
+    /// Experimental: relay robot action-policy sessions from a ZeroMQ ROUTER socket
+    /// bound at this endpoint. Parsed from `zmq` or `zmq:<endpoint>`.
+    Zmq(String),
 }
 
 impl FromStr for Input {
@@ -59,6 +64,10 @@ impl TryFrom<&str> for Input {
             "grpc" => Ok(Input::Grpc),
             "text" => Ok(Input::Text),
             "stdin" => Ok(Input::Stdin),
+            "zmq" => Ok(Input::Zmq(zmq::DEFAULT_ENDPOINT.to_string())),
+            zmq_input if zmq_input.starts_with("zmq:") => {
+                Ok(Input::Zmq(zmq_input["zmq:".len()..].to_string()))
+            }
             endpoint_path if endpoint_path.starts_with(ENDPOINT_SCHEME) => {
                 Ok(Input::Endpoint(endpoint_path.to_string()))
             }
@@ -75,6 +84,7 @@ impl fmt::Display for Input {
             Input::Text => "text",
             Input::Stdin => "stdin",
             Input::Endpoint(path) => path,
+            Input::Zmq(endpoint) => return write!(f, "zmq:{endpoint}"),
         };
         write!(f, "{s}")
     }
@@ -131,7 +141,9 @@ pub async fn run_input_with_plugins_and_extensions(
 ) -> anyhow::Result<()> {
     // A bad or conflicting parser setting stops startup here, not a request later.
     dynamo_frontend_protocols::parser_version::validate_parser_environment()?;
-    if !matches!(&in_opt, Input::Http | Input::Grpc) && !frontend_route_extensions.is_empty() {
+    if !matches!(&in_opt, Input::Http | Input::Grpc | Input::Zmq(_))
+        && !frontend_route_extensions.is_empty()
+    {
         anyhow::bail!(
             "frontend route extensions are only supported by inputs with an HTTP system listener"
         );
@@ -145,7 +157,7 @@ pub async fn run_input_with_plugins_and_extensions(
     // caller's token, and this input owns their teardown.
     let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
 
-    // HTTP, gRPC, and text run through the frontend host, which initializes the
+    // HTTP, gRPC, ZMQ, and text run through the frontend host, which initializes the
     // trace sinks itself.
     if matches!(&in_opt, Input::Endpoint(_)) {
         crate::frontend_input::initialize_trace_sinks(&drt, &engine_config).await;
@@ -169,6 +181,16 @@ pub async fn run_input_with_plugins_and_extensions(
             text::run_with_plugins(drt, Some(prompt), engine_config, plugins).await
         }
         Input::Endpoint(path) => endpoint::run(drt, path, engine_config).await,
+        Input::Zmq(endpoint) => {
+            zmq::run(
+                drt,
+                endpoint,
+                engine_config,
+                plugins,
+                frontend_route_extensions,
+            )
+            .await
+        }
     };
 
     // Nothing above this frame waits for the sinks; the caller's next step is
