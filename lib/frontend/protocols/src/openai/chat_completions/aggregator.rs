@@ -2855,6 +2855,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn beam_prefix_flush_keeps_parsed_answers_and_other_choices() {
+        use super::super::unified_parser::{UnifiedRequestPolicy, apply_stream_with_policy};
+        use dynamo_parsers_v2::UnifiedParserStartingState;
+        use serde_json::json;
+
+        let frame = |choices| {
+            Annotated::from_data(
+                serde_json::from_value::<NvCreateChatCompletionStreamResponse>(json!({
+                    "id": "test", "object": "chat.completion.chunk", "model": "beam",
+                    "created": 0, "choices": choices,
+                }))
+                .unwrap(),
+            )
+        };
+        let answer = r#"{"x":"<|end|>"}"#;
+        for multiple_choices in [false, true] {
+            for split_frame in [false, true] {
+                let index = u32::from(multiple_choices);
+                let mut input = vec![frame(json!([
+                    {"index": 0, "delta": {"content": " "}},
+                ]))];
+                if multiple_choices {
+                    let thought = json!({"index": 1, "delta": {"reasoning_content": "thought"}});
+                    if split_frame {
+                        input.push(frame(json!([thought])));
+                    } else {
+                        input[0]
+                            .data
+                            .as_mut()
+                            .unwrap()
+                            .inner
+                            .choices
+                            .push(serde_json::from_value(thought).unwrap());
+                    }
+                }
+                let thought = json!({"index": 0, "delta": {"reasoning_content": "other"}});
+                let content = json!({
+                    "index": index, "delta": {"content": answer}, "finish_reason": "stop",
+                });
+                if split_frame || !multiple_choices {
+                    input.push(frame(json!([thought])));
+                    input.push(frame(json!([content])));
+                } else {
+                    input.push(frame(json!([thought, content])));
+                }
+                let parsed: Vec<_> = apply_stream_with_policy(
+                    stream::iter(input),
+                    None,
+                    crate::openai::GuidedToolConstraint::None,
+                    UnifiedParserStartingState::Reasoning,
+                    "beam",
+                    true,
+                    UnifiedRequestPolicy {
+                        structured_response: true,
+                        ..Default::default()
+                    },
+                )
+                .collect()
+                .await;
+                assert!(
+                    parsed.iter().all(|item| {
+                        item.data
+                            .as_ref()
+                            .is_some_and(|data| data.unified_parser_processed)
+                    }),
+                    "multiple_choices={multiple_choices} split_frame={split_frame}"
+                );
+                let mut options = ParsingOptions::new(Some("beam".into()), Some("beam".into()));
+                options.structured_response = true;
+                let result = DeltaAggregator::apply_for_selected_unified_parser(
+                    stream::iter(parsed),
+                    options,
+                )
+                .await
+                .unwrap();
+                let message = &result
+                    .inner
+                    .choices
+                    .iter()
+                    .find(|choice| choice.index == index)
+                    .unwrap()
+                    .message;
+                assert_eq!(
+                    message.content,
+                    Some(ChatCompletionMessageContent::Text(answer.into()))
+                );
+                assert_eq!(
+                    message.reasoning_content.as_deref(),
+                    Some(if multiple_choices {
+                        "thought"
+                    } else {
+                        " other"
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn aggregation_recovers_unparsed_beam_prefix_at_eof() {
         use super::super::unified_parser::{UnifiedRequestPolicy, apply_stream_with_policy};
         use dynamo_parsers_v2::UnifiedParserStartingState;

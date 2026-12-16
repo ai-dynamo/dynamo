@@ -1010,7 +1010,7 @@ fn detect_prefill_with(
     ) && descriptor.prompt_style
         == dynamo_parsers_v2::unified::prefill::PromptStyle::Marker;
     let marker_position = |marker: &str| {
-        if quote_aware || marker_prompt {
+        if quote_aware {
             first_unquoted_marker_position(content, marker)
         } else {
             content.find(marker)
@@ -1019,7 +1019,7 @@ fn detect_prefill_with(
     if let Some((opener, closer)) = descriptor.batch_markers.or(descriptor.reasoning_markers) {
         let open = marker_position(opener);
         let close = marker_position(closer);
-        if descriptor.native_call_owns_following_markers
+        if (descriptor.native_call_owns_following_markers || marker_prompt)
             && descriptor
                 .native_tool_call_marker
                 .into_iter()
@@ -4413,9 +4413,10 @@ where
                 if chat.inner.usage.is_some()
                     && let Some(template) = &template {
                     for choice in flush_undecided_guided_prefixes(&mut undecided_guided_prefix, policy, prefill) {
+                        let processed = choice.delta.content.is_none();
                         let mut response = response_with_choice(template, choice, &states, &records);
                         if let Some(data) = response.data.as_mut() {
-                            data.unified_parser_processed = false;
+                            data.unified_parser_processed = processed;
                         }
                         yield response;
                     }
@@ -4448,6 +4449,7 @@ where
 
             let originals = std::mem::take(&mut chat.inner.choices);
             let mut emitted: Vec<ChatChoiceStream> = Vec::new();
+            let mut unprocessed_prefixes = HashSet::new();
             let mut phase_boundaries = HashMap::new();
             let mut deferred_qwen_responses = Vec::new();
             let mut qwen_source_metadata_deferred = false;
@@ -4455,7 +4457,9 @@ where
                 if already_parsed(&original) {
                     if let Some(prefix) = undecided_guided_prefix.remove(&original.index)
                         && let Some(choice) = resolve_guided_prefix(original.index, prefix, policy, prefill) {
-                        chat.unified_parser_processed = false;
+                        if choice.delta.content.is_some() {
+                            unprocessed_prefixes.insert(emitted.len());
+                        }
                         emitted.push(choice);
                     }
                     // Record this index exists even if no `ChoiceState` is ever
@@ -5100,6 +5104,7 @@ where
                 };
                 let is_last = Some(position) == last;
                 let mut data = chat.clone();
+                data.unified_parser_processed = !unprocessed_prefixes.contains(&position);
                 data.message_boundary = phase_boundaries.get(&position).cloned();
                 if !is_last {
                     data.tool_call_completion.clear();
@@ -5128,9 +5133,10 @@ where
         // Backstop: the stream ended without a terminating chunk for some choice.
         if let Some(template) = &template {
             for choice in flush_undecided_guided_prefixes(&mut undecided_guided_prefix, policy, prefill) {
+                let processed = choice.delta.content.is_none();
                 let mut response = response_with_choice(template, choice, &states, &records);
                 if let Some(data) = response.data.as_mut() {
-                    data.unified_parser_processed = false;
+                    data.unified_parser_processed = processed;
                 }
                 yield response;
             }
@@ -12964,7 +12970,18 @@ pub(crate) mod tests {
     // from reasoning controls.
     #[tokio::test]
     async fn quoted_control_markers_follow_quote_policy_in_batch_and_streaming() {
-        assert_quoted_control_markers(true, true).await;
+        for disable_quote_awareness in ["1", "0"] {
+            if !crate::test_utils::run_isolated(
+                concat!(
+                    module_path!(),
+                    "::quoted_control_markers_follow_quote_policy_in_batch_and_streaming"
+                ),
+                &[(DISABLE_QUOTE_AWARE_PARSING_ENV, disable_quote_awareness)],
+            ) {
+                assert_quoted_control_markers(true, true).await;
+                return;
+            }
+        }
     }
 
     async fn assert_quoted_control_markers(check_streaming: bool, include_deferred: bool) {
@@ -12977,6 +12994,7 @@ pub(crate) mod tests {
             "gemma4",
             "kimi_k3",
             "muse_glimmer",
+            "minimax_m3",
         ] {
             if matches!(family, "gemma4" | "kimi_k3" | "muse_glimmer") && !include_deferred {
                 continue;
