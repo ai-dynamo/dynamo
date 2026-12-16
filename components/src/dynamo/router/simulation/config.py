@@ -28,9 +28,9 @@ from dynamo.aisimulate.domains import (
     stepped_numeric_values,
 )
 from dynamo.common.ais_perf_model import has_relative_paths
+from dynamo.common.configuration.utils import join_names
 from dynamo.common.router_thresholds import (
     DEFAULT_THRESHOLDS,
-    ROUTER_PUBLIC_TO_LIVE,
     THRESHOLD_DOMAINS,
     validate_threshold,
 )
@@ -55,6 +55,30 @@ LoadModelTypeDomain: TypeAlias = Annotated[
     CHOICE_FORM,
 ]
 ROUTER_KNOB_DEFAULTS = THRESHOLD_DOMAINS
+# Knobs of the linear policy, under the names a router section took while that
+# policy was the default; ``router_temperature`` is the live name of ``temperature``.
+_LINEAR_POLICY_KNOBS = (
+    "overlap_score_credit",
+    "prefill_load_scale",
+    "temperature",
+    "router_temperature",
+    "overlap_score_credit_decay",
+    "decode_active_request_weight",
+)
+
+
+def _reject_linear_policy_knobs(value: Any) -> None:
+    """Fail on a linear-policy knob with the names of the knobs to tune instead."""
+    if not isinstance(value, Mapping):
+        return
+    written = [name for name in _LINEAR_POLICY_KNOBS if name in value]
+    if written:
+        raise ValueError(
+            f"{join_names(written)} {'belongs' if len(written) == 1 else 'belong'} "
+            "to the dynamo-linear-cost-fn policy; the default two-tier policy is "
+            "tuned with cache_threshold, balance_abs_threshold and "
+            "balance_rel_threshold"
+        )
 
 
 class PrefillLoadModel(BaseModel):
@@ -130,6 +154,12 @@ class RouterPredictionConfig(BaseModel):
     # Router policy YAML, the file the live router takes as ``--router-policy-config``.
     # A worker-selection policy it selects replaces the default cost function.
     policy_config: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_no_linear_policy_knobs(cls, value: Any) -> Any:
+        _reject_linear_policy_knobs(value)
+        return value
 
     @field_validator("ais_perf_model", mode="before")
     @classmethod
@@ -213,6 +243,7 @@ class RouterRecommendationConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _apply_conditional_defaults(cls, value: Any) -> Any:
+        _reject_linear_policy_knobs(value)
         if not isinstance(value, Mapping):
             return value
         raw_policy = value.get("policy")
@@ -300,10 +331,8 @@ class RouterRecommendationConfig(BaseModel):
 
 
 # Live names a retune domain might be written with -> the public name to use.
+# The thresholds have the same public and live name.
 _ROUTER_LIVE_NAME_HINTS = {
-    **{
-        live: public for public, live in ROUTER_PUBLIC_TO_LIVE.items() if live != public
-    },
     "router_mode": "policy",
     "router_prefill_load_model": "prefill_load_model.type",
 }
@@ -364,6 +393,7 @@ class RouterSearchSpace(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _normalize_public_schema(cls, value: Any) -> Any:
+        _reject_linear_policy_knobs(value)
         if not isinstance(value, Mapping) or "policy" not in value:
             return value
         public = dict(value)

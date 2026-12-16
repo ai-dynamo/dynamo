@@ -29,10 +29,10 @@ from dynamo.common.ais_perf_model import (
     router_perf_config,
 )
 from dynamo.common.configuration.utils import Deprecated
+from dynamo.common.router_thresholds import ROUTER_PUBLIC_TO_LIVE
 
 from .config import (
     ROUTER_KNOB_DEFAULTS,
-    ROUTER_PUBLIC_TO_LIVE,
     USE_ENGINE_PERF_MODEL,
     RouterPredictionConfig,
     RouterRecommendationConfig,

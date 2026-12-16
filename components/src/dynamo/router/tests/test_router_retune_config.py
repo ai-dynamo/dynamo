@@ -15,12 +15,14 @@ pytest.importorskip(
     reason="AI Simulate is an optional Dynamo simulation dependency",
 )
 
-from dynamo.common.router_thresholds import DEFAULT_THRESHOLDS
+from dynamo.common.router_thresholds import DEFAULT_THRESHOLDS, ROUTER_PUBLIC_TO_LIVE
 from dynamo.llm import KvRouterConfig
 from dynamo.router.simulation.config import (
     ROUTER_KNOB_DEFAULTS,
-    ROUTER_PUBLIC_TO_LIVE,
+    RouterPredictionConfig,
+    RouterRecommendationConfig,
     RouterRetuneConfig,
+    RouterSearchSpace,
 )
 
 pytestmark = [
@@ -52,6 +54,58 @@ def test_retune_domain_matches_live_policy() -> None:
 def test_reject_invalid_threshold(invalid):
     with pytest.raises(ValidationError):
         RouterRetuneConfig.model_validate(invalid)
+
+
+_LINEAR_POLICY_KNOBS = (
+    "overlap_score_credit",
+    "prefill_load_scale",
+    "temperature",
+    "router_temperature",
+    "overlap_score_credit_decay",
+    "decode_active_request_weight",
+)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        RouterPredictionConfig,
+        RouterRecommendationConfig,
+        RouterRetuneConfig,
+        RouterSearchSpace,
+    ],
+)
+@pytest.mark.parametrize("knob", _LINEAR_POLICY_KNOBS)
+def test_router_sections_name_the_thresholds_for_a_linear_policy_knob(
+    schema, knob
+) -> None:
+    with pytest.raises(
+        ValidationError,
+        match=(
+            f"{knob} belongs to the dynamo-linear-cost-fn policy; the default "
+            "two-tier policy is tuned with cache_threshold, balance_abs_threshold "
+            "and balance_rel_threshold"
+        ),
+    ):
+        schema.model_validate({"policy": "kv_router", knob: 1.0})
+
+
+def test_router_section_names_every_linear_policy_knob_it_sets() -> None:
+    with pytest.raises(
+        ValidationError,
+        match=(
+            "overlap_score_credit, prefill_load_scale and temperature belong to "
+            "the dynamo-linear-cost-fn policy"
+        ),
+    ):
+        RouterPredictionConfig.model_validate(
+            {
+                "policy": "kv_router",
+                "temperature": 0.0,
+                "prefill_load_scale": 1.0,
+                "overlap_score_credit": 1.0,
+            }
+        )
 
 
 def test_retune_router_section_rejects_key() -> None:

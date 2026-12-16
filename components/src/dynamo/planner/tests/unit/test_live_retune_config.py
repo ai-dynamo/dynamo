@@ -282,11 +282,22 @@ def test_p2_requires_a_router_domain():
 
 
 @pytest.mark.parametrize(
-    "knob", ["overlap_score_credit_decay", "decode_active_request_weight"]
+    "knob",
+    [
+        "overlap_score_credit",
+        "prefill_load_scale",
+        "temperature",
+        "router_temperature",
+        "overlap_score_credit_decay",
+        "decode_active_request_weight",
+    ],
 )
-def test_p3_rejects_retune_extension_knobs(knob):
+def test_p3_rejects_linear_policy_knobs_with_the_thresholds_to_tune(knob):
+    # A config written for the additive default names the knobs that replaced it.
     _rejects(
-        rf"retune.router.{knob}: Extra inputs",
+        rf"retune\.router: {knob} belongs to the dynamo-linear-cost-fn policy; the "
+        "default two-tier policy is tuned with cache_threshold, "
+        "balance_abs_threshold and balance_rel_threshold",
         _retune(router={knob: {"choices": [0.0, 1.0]}}),
     )
 

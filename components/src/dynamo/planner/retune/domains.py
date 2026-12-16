@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 from pydantic import BaseModel, ValidationError
 
+from dynamo.common.router_thresholds import ROUTER_PUBLIC_TO_LIVE
 from dynamo.planner.core.types import RetuneParams
 
 if TYPE_CHECKING:
@@ -325,10 +326,7 @@ def expand_router_domain(
     if spec is None:
         return {}
     from dynamo.aisimulate.domains import finite_values
-    from dynamo.router.simulation.config import (
-        ROUTER_KNOB_DEFAULTS,
-        ROUTER_PUBLIC_TO_LIVE,
-    )
+    from dynamo.router.simulation.config import ROUTER_KNOB_DEFAULTS
 
     public = parse_retune_section("router", spec)
     if startup_load_model is not None:
@@ -779,7 +777,6 @@ def describe_grid(
     product of the planner dimensions."""
 
     from dynamo.planner.simulation.config import PLANNER_RETUNE_KNOBS
-    from dynamo.router.simulation.config import ROUTER_PUBLIC_TO_LIVE
 
     parts = []
     for section, domain, names in (
