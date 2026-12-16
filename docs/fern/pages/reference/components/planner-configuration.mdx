@@ -118,7 +118,7 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
 </ParamField>
 
 <ParamField path="profile_results_dir" type="string" default="profiling_results">
-  Directory holding profiler-generated performance data (npz or JSON), used to bootstrap or tune the performance model when the `get_perf_metrics` endpoint is unavailable.
+  Directory holding profiler-generated performance data (npz or JSON), used to bootstrap or tune the performance model when AIC interpolation is not configured or yields no data.
 </ParamField>
 
 <ParamField path="ais_perf_model" type="object or list of objects" default="null">

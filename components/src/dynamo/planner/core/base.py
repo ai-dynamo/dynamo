@@ -795,9 +795,6 @@ class NativePlannerBase:
                 )
                 return after
 
-    def _runtime_namespace(self) -> str:
-        return self.environment.runtime_namespace()
-
     def _required_worker_info(self, component: SubComponentType) -> "WorkerInfo":
         state = self.environment.deployment_state()
         info = (

@@ -37,18 +37,16 @@ async def _fetch_benchmark_fpms(
     component: SubComponentType,
     label: Optional[str] = None,
 ) -> Optional[list[ForwardPassMetrics]]:
-    """Resolve one role's worker info and fetch its pre-deployment FPMs.
+    """Fetch the pre-deployment FPMs of one role that has a worker.
 
     Returns ``None`` and logs a warning (labelled ``label``, or the role name
     by default) when no source has data. Any other error, including missing
     worker info, propagates so the caller does not install a regression.
     """
     try:
-        worker_info = planner._required_worker_info(component)
+        # Raises when the role has no worker, so nothing is installed for it.
+        planner._required_worker_info(component)
         return await fetch_pre_deployment_metrics(
-            runtime=planner.runtime,
-            namespace=planner._runtime_namespace(),
-            worker_info=worker_info,
             profile_results_dir=planner.config.profile_results_dir,
             component_type=component,
             aic_spec=planner.config.aic_interpolation,

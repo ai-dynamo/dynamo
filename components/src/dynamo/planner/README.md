@@ -27,8 +27,7 @@ The SLA Planner supports two scaling modes that can be used independently or tog
 
 Uses traffic prediction and the engine performance model to compute the number
 of replicas needed to meet TTFT and ITL SLA targets. The model can bootstrap
-from worker self-benchmarks, native AI Configurator estimates, profiler output,
-or live FPM regression.
+from native AI Configurator estimates, profiler output, or live FPM regression.
 
 ### Load-Based Scaling
 
