@@ -106,7 +106,7 @@ import threading
 import time
 import uuid
 from array import array
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
@@ -3285,6 +3285,12 @@ class InstrumentedScheduler(AsyncScheduler):
     _bench_power_gpus: list[tuple[str, Any]] | None = None
     _bench_power_gpu_reason: str | None = "gpu_mapping_unavailable"
     _bench_last_prefill: tuple[list[list[int]], list[str] | None] | None = None
+    # 16 MiB of retained buffers per scheduler, plus at most 32 entries.
+    _BENCH_SYNTHETIC_CHAIN_CACHE_ENTRIES = 32
+    _BENCH_SYNTHETIC_CHAIN_ENTRY_BYTES = 512 * 1024
+    _bench_synthetic_chain_cache: OrderedDict[
+        int, tuple[array, int, array]
+    ] | None = None
 
     def _bench_init(self, vllm_config: "VllmConfig") -> None:
         """Parse benchmark config and initialise state machine."""
@@ -4982,13 +4988,11 @@ class InstrumentedScheduler(AsyncScheduler):
             # prompts are built exactly like ground-truth serving prompts
             # (same dataset, same concatenation). The offset keeps these
             # derived chain indices clear of the grid's own chain range.
-            # Synthetic points and power repeats introduce new salts throughout
-            # the sweep, so keep their shuffled orders and tokens local.
             idx = 20_000_000 + (
                 int.from_bytes(hashlib.sha256(seed.encode()).digest()[:4], "big")
                 % 1_000_000
             )
-            return self._kvwarm_chain_token_ids(idx, length, retain=False)
+            return self._kvwarm_chain_token_ids(idx, length, synthetic=True)
         rng = random.Random(seed)
         return rng.choices(range(1, vocab_size), k=length)
 
@@ -6395,6 +6399,7 @@ class InstrumentedScheduler(AsyncScheduler):
             "_kvwarm_token_cache",
             "_kvwarm_chain_prompts",
             "_bench_prefill_pool",
+            "_bench_synthetic_chain_cache",
         ):
             if hasattr(self, attr):
                 setattr(self, attr, None)
@@ -6656,21 +6661,27 @@ class InstrumentedScheduler(AsyncScheduler):
         return tok
 
     def _kvwarm_chain_token_ids(
-        self, chain_index: int, depth: int, *, retain: bool = True
+        self, chain_index: int, depth: int, *, synthetic: bool = False
     ) -> list[int]:
         """Deterministic chain assembly: seed = (content seed, dp_rank, chain);
-        conversation-level shuffle and packing. Retained real-KV chains extend
-        across generations. Synthetic chains rebuild from the same seed so
-        their prefixes remain identical without retaining per-chain state.
+        conversation-level shuffle and packing. Real-KV chains extend across
+        generations. Synthetic chains use a bounded cache for prefix reuse and
+        rebuild from the same seed after eviction.
         """
-        tokens, cursor, order = [], 0, None
-        cache = None
-        if retain:
-            cache = getattr(self, "_kvwarm_token_cache", None)
-            if cache is None:
-                cache = {}
-                self._kvwarm_token_cache = cache
-            tokens, cursor, order = cache.get(chain_index, (tokens, cursor, order))
+        if synthetic:
+            if depth == 0:
+                return []
+            synthetic_cache = self._bench_synthetic_chain_cache
+            if synthetic_cache is None:
+                synthetic_cache = OrderedDict()
+                self._bench_synthetic_chain_cache = synthetic_cache
+            tokens, cursor, order = synthetic_cache.pop(chain_index, ([], 0, None))
+        else:
+            warmup_cache = getattr(self, "_kvwarm_token_cache", None)
+            if warmup_cache is None:
+                warmup_cache = {}
+                self._kvwarm_token_cache = warmup_cache
+            tokens, cursor, order = warmup_cache.get(chain_index, ([], 0, None))
         if order is None:
             texts = self._kvwarm_load_texts()
             seed = f"content-v1:{self._bench_content_seed}:{self._fpm_dp_rank}:{chain_index}"
@@ -6690,9 +6701,22 @@ class InstrumentedScheduler(AsyncScheduler):
                     f"KVWARM: dataset too small for chain depth {depth} "
                     f"(got {len(tokens)} tokens)"
                 )
-        if cache is not None:
-            cache[chain_index] = (tokens, cursor, order)
-        return tokens[:depth]
+        if not synthetic:
+            warmup_cache[chain_index] = (tokens, cursor, order)
+            return tokens[:depth]
+
+        # Store compact copies so the bound includes both buffers, even when
+        # the tokenizer packs more tokens than the requested depth.
+        compact_tokens = tokens if isinstance(tokens, array) else array("I", tokens)
+        compact_order = order if isinstance(order, array) else array("I", order)
+        if (
+            sys.getsizeof(compact_tokens) + sys.getsizeof(compact_order)
+            <= self._BENCH_SYNTHETIC_CHAIN_ENTRY_BYTES
+        ):
+            synthetic_cache[chain_index] = (compact_tokens, cursor, compact_order)
+            if len(synthetic_cache) > self._BENCH_SYNTHETIC_CHAIN_CACHE_ENTRIES:
+                synthetic_cache.popitem(last=False)
+        return list(tokens[:depth]) if isinstance(tokens, array) else tokens[:depth]
 
     # ------- Ladder plan: derived entirely from the grid + the pool -------
 

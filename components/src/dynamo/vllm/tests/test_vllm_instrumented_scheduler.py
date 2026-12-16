@@ -24,6 +24,7 @@ import textwrap
 import threading
 import time
 import uuid
+from array import array
 from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -5656,7 +5657,7 @@ def test_synthetic_content_pool_windows_share_prefix_across_lengths(monkeypatch)
     assert len(wrapped) == 1_500 and wrapped[:320] == long
 
 
-def test_synthetic_content_chain_mode_preserves_prefix_without_retaining_chains(
+def test_synthetic_content_chain_cache_preserves_prefix_across_eviction(
     monkeypatch,
 ):
     monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", "sharegpt_chain")
@@ -5669,17 +5670,36 @@ def test_synthetic_content_chain_mode_preserves_prefix_without_retaining_chains(
     short = stub._bench_synthetic_token_ids("salt", 6)
     assert short == reference[:6]
     assert getattr(stub, "_kvwarm_token_cache", None) is None
+    cache = stub._bench_synthetic_chain_cache
+    tokens, _, order = cache[chain_index]
+    assert isinstance(tokens, array) and isinstance(order, array)
 
     # Synthetic requests must also leave an existing real-KV cache intact.
     real_prefix = stub._kvwarm_chain_token_ids(0, 6)
     real_entry = stub._kvwarm_token_cache[0]
     for i in range(128):
         stub._bench_synthetic_token_ids(f"other:{i}", 10)
+    assert len(cache) == stub._BENCH_SYNTHETIC_CHAIN_CACHE_ENTRIES
+    assert chain_index not in cache
     assert stub._bench_synthetic_token_ids("salt", 15) == reference
     assert stub._bench_synthetic_token_ids("salt", 6) == short
     assert list(stub._kvwarm_token_cache) == [0]
     assert stub._kvwarm_token_cache[0] is real_entry
     assert stub._kvwarm_chain_token_ids(0, 15)[:6] == real_prefix
+    stub._kvwarm_release_heavy_state()
+    assert stub._bench_synthetic_chain_cache is None
+    assert stub._kvwarm_token_cache is None
+
+
+def test_synthetic_content_chain_cache_skips_oversized_entries(monkeypatch):
+    monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", "sharegpt_chain")
+    stub = _kvwarm_text_stub()
+    stub._bench_vocab_size = 1_000
+    stub._BENCH_SYNTHETIC_CHAIN_ENTRY_BYTES = 1024
+    stub._kvwarm_load_texts = lambda: ["alpha"] * 1024
+
+    assert stub._bench_synthetic_token_ids("salt", 5) == [97, 108, 112, 104, 97]
+    assert not stub._bench_synthetic_chain_cache
 
 
 def _stub_sharegpt_chain(stub):
@@ -10270,6 +10290,7 @@ def test_real_seed_aligned_zero_kv_repeats_keep_content_and_miss_cache(
         expected = 0 if content == "zeros" else 7
         assert all(set(prompt) == {expected} for prompt in measured[0])
     if content == "sharegpt_chain":
+        assert len(stub._bench_synthetic_chain_cache) == 2 * point.batch_size
         assert getattr(stub, "_kvwarm_token_cache", None) is None
     assert evidence[0] == evidence[1] == evidence[2]
     assert len(set(salts)) == 24  # warm and measured requests are all isolated
@@ -11232,6 +11253,9 @@ def test_prefill_power_repeat_keeps_prefix_and_salt_with_a_fresh_suffix(
         for repeat in range(3, 129):
             window.dispatched = repeat
             assert stub._bench_power_prefill_requests(point, window)[1] is None
+        assert len(stub._bench_synthetic_chain_cache) == (
+            stub._BENCH_SYNTHETIC_CHAIN_CACHE_ENTRIES
+        )
         assert getattr(stub, "_kvwarm_token_cache", None) is None
 
 
