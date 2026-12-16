@@ -5150,7 +5150,8 @@ where
                     };
                     let mut probe = undecided_guided_prefix.remove(&original.index).unwrap_or_default();
                     probe.push(text);
-                    let guided_native_reasoning = guided_tool_constraint.installs_guided_json()
+                    let guided_native_reasoning = original.finish_reason.is_some()
+                        && guided_tool_constraint.installs_guided_json()
                         && prefill == UnifiedParserStartingState::Reasoning
                         && registration(family).is_some_and(|entry| {
                             let descriptor = &entry.descriptor;
